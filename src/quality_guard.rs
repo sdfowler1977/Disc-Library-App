@@ -205,9 +205,7 @@ impl Settings {
     /// outside zero to one; the strength is carried in whole hundredths.
     pub fn new(bitrate_kbps: u32, deband: f64) -> Result<Self, String> {
         if bitrate_kbps == 0 {
-            return Err(
-                "an encode step carries a rate of zero kilobits per second".to_string()
-            );
+            return Err("an encode step carries a rate of zero kilobits per second".to_string());
         }
         if !deband.is_finite() || deband < 0.0 || deband > 1.0 {
             return Err(format!(
@@ -330,9 +328,7 @@ impl Bounds {
         max_passes: usize,
     ) -> Result<Self, String> {
         if min_bitrate_kbps == 0 {
-            return Err(
-                "the guard floor carries a rate of zero kilobits per second".to_string()
-            );
+            return Err("the guard floor carries a rate of zero kilobits per second".to_string());
         }
         if max_bitrate_kbps < min_bitrate_kbps {
             return Err(format!(
@@ -346,7 +342,7 @@ impl Bounds {
         }
         if max_passes == 0 {
             return Err(
-                "the guard allows zero passes, which can never answer a shortfall".to_string()
+                "the guard allows zero passes, which can never answer a shortfall".to_string(),
             );
         }
         Ok(Bounds {
@@ -506,12 +502,15 @@ impl Guard {
     /// rate or the filter, switching axes when one fails without gain, and
     /// returns to the best settings when a measurement falls back.
     pub fn step(&mut self, shot: usize) -> Result<Step, String> {
-        let name = self.shots.get(shot).ok_or_else(|| {
-            format!("the batch holds no shot numbered {shot}")
-        })?.name.clone();
-        let best = self.shots[shot].best.ok_or_else(|| {
-            format!("shot {name} carries no measurement yet")
-        })?;
+        let name = self
+            .shots
+            .get(shot)
+            .ok_or_else(|| format!("the batch holds no shot numbered {shot}"))?
+            .name
+            .clone();
+        let best = self.shots[shot]
+            .best
+            .ok_or_else(|| format!("shot {name} carries no measurement yet"))?;
         if self.shots[shot].converged {
             let settings = self.shots[shot].settings;
             self.record(format!(
@@ -531,21 +530,16 @@ impl Guard {
             .ok_or_else(|| format!("shot {name} carries no measurement yet"))?;
         let verdict = evaluate(&latest, &self.target);
         let list = shortfall_list(&verdict.shortfalls);
-        let rate_short = verdict
-            .shortfalls
-            .contains(&Shortfall::Psnr)
+        let rate_short = verdict.shortfalls.contains(&Shortfall::Psnr)
             || verdict.shortfalls.contains(&Shortfall::Ssim);
-        let filter_short = verdict
-            .shortfalls
-            .contains(&Shortfall::Banding)
+        let filter_short = verdict.shortfalls.contains(&Shortfall::Banding)
             || verdict.shortfalls.contains(&Shortfall::Distortion);
         let rate_room = self.shots[shot].settings.bitrate_kbps < self.bounds.max_bitrate_kbps;
         let filter_room = self.shots[shot].settings.deband < self.bounds.max_deband - 1e-9;
 
         // The recovery rule: a measurement that fell back below the best
         // returns the shot to the best settings.
-        if best.score - quality(&latest) > QUALITY_EPS
-            && self.shots[shot].settings != best.settings
+        if best.score - quality(&latest) > QUALITY_EPS && self.shots[shot].settings != best.settings
         {
             let restored = best.settings;
             self.shots[shot].settings = restored;
@@ -806,7 +800,9 @@ impl Guard {
         let multiplier = multiplier.clamp(RATE_STEP_FLOOR, RATE_STEP_CEIL);
         let scaled = (old as f64 * multiplier).ceil();
         let next = (scaled.min(self.bounds.max_bitrate_kbps as f64)) as u32;
-        let next = next.max(old.saturating_add(1)).min(self.bounds.max_bitrate_kbps);
+        let next = next
+            .max(old.saturating_add(1))
+            .min(self.bounds.max_bitrate_kbps);
         self.shots[shot].settings.bitrate_kbps = next;
         self.shots[shot].last_axis = Some(AXIS_RATE);
         self.shots[shot].passes += 1;

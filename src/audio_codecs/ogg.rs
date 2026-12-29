@@ -139,7 +139,15 @@ pub(crate) fn write_packed_audio_pages<P: AsRef<[u8]>>(
         let first_pkt = first_pkt.as_ref();
         let first_segs = first_pkt.len() / 255 + 1;
         if first_segs > 255 || (*first_gran == 0 && idx == 0 && count > 1) {
-            write_packet_pages(out, serial, seq, first_pkt, *first_gran, false, idx + 1 == count);
+            write_packet_pages(
+                out,
+                serial,
+                seq,
+                first_pkt,
+                *first_gran,
+                false,
+                idx + 1 == count,
+            );
             idx += 1;
             continue;
         }
@@ -269,9 +277,7 @@ pub(crate) fn demux_ogg(bytes: &[u8]) -> Result<Vec<OggStream>, String> {
 /// Each logical bitstream is `(headers, data_packets_with_granule)`.
 /// All BOS pages are written first, followed by secondary header pages, then
 /// data pages in interleaved order per RFC 3533 §4.
-pub(crate) fn mux_ogg_streams(
-    streams: &[(Vec<Vec<u8>>, Vec<(Vec<u8>, u64)>)],
-) -> Vec<u8> {
+pub(crate) fn mux_ogg_streams(streams: &[(Vec<Vec<u8>>, Vec<(Vec<u8>, u64)>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut seqs = vec![0u32; streams.len()];
     let serials: Vec<u32> = (0..streams.len())
@@ -407,7 +413,11 @@ fn vorbis_float32_unpack(x: u32) -> f64 {
     let sign = (x & 0x8000_0000) != 0;
     let exp = ((x & 0x7FE0_0000) >> 21) as i32;
     let val = mant * 2.0f64.powi(exp - 788);
-    if sign { -val } else { val }
+    if sign {
+        -val
+    } else {
+        val
+    }
 }
 
 fn floor1_from_db() -> &'static [f64; 256] {
@@ -586,7 +596,10 @@ impl VorbisCodebook {
                 tree[node].0 = child;
             }
             if let Some(p) = insert(tree, used, tree[node].0, depth + 1, target_depth, sym, path) {
-                if tree[node].0 != 0 && tree[node].1 != 0 && used[tree[node].0] && used[tree[node].1]
+                if tree[node].0 != 0
+                    && tree[node].1 != 0
+                    && used[tree[node].0]
+                    && used[tree[node].1]
                 {
                     used[node] = true;
                 }
@@ -607,7 +620,10 @@ impl VorbisCodebook {
                 sym,
                 path | (1u32 << depth),
             ) {
-                if tree[node].0 != 0 && tree[node].1 != 0 && used[tree[node].0] && used[tree[node].1]
+                if tree[node].0 != 0
+                    && tree[node].1 != 0
+                    && used[tree[node].0]
+                    && used[tree[node].1]
                 {
                     used[node] = true;
                 }
@@ -805,7 +821,9 @@ fn read_codebook(br: &mut LsbReader<'_>) -> Result<VorbisCodebook, String> {
             }
         }
     } else if lookup_type != 0 {
-        return Err(format!("Unsupported Vorbis codebook lookup type {lookup_type}"));
+        return Err(format!(
+            "Unsupported Vorbis codebook lookup type {lookup_type}"
+        ));
     }
     VorbisCodebook::from_lengths(dimensions, lengths, vq)
 }
@@ -861,7 +879,11 @@ fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
     let ady = dy.abs();
     let err = ady * (x - x0);
     let off = if adx != 0 { err / adx } else { 0 };
-    if dy < 0 { y0 - off } else { y0 + off }
+    if dy < 0 {
+        y0 - off
+    } else {
+        y0 + off
+    }
 }
 
 fn render_line(x0: i32, y0: i32, x1: i32, y1: i32, out: &mut [i32]) {
@@ -929,11 +951,11 @@ const ENC_PART_SIZE: usize = 32;
 const ENC_NUM_PARTS: usize = ENC_HALF_BLOCK / ENC_PART_SIZE; // 32
 
 struct EncSetup {
-    cb_floor: VorbisCodebook,     // cb 0: 256 entries, 8-bit uniform (dim 1)
-    cb_class: VorbisCodebook,     // cb 1: 4 entries, 2-bit uniform (dim 1, class 0..3)
-    cb_pass0: VorbisCodebook,     // cb 2: 16 entries, dim 1, min=-7.0, delta=1.0 -> [-7..+8] (scaled *8)
-    cb_pass1: VorbisCodebook,     // cb 3: 16 entries, dim 1, min=-7.0, delta=1.0 -> [-7..+8]
-    cb_pass2: VorbisCodebook,     // cb 4: 16 entries, dim 1, min=-0.875, delta=0.125 -> [-0.875..+1.0]
+    cb_floor: VorbisCodebook, // cb 0: 256 entries, 8-bit uniform (dim 1)
+    cb_class: VorbisCodebook, // cb 1: 4 entries, 2-bit uniform (dim 1, class 0..3)
+    cb_pass0: VorbisCodebook, // cb 2: 16 entries, dim 1, min=-7.0, delta=1.0 -> [-7..+8] (scaled *8)
+    cb_pass1: VorbisCodebook, // cb 3: 16 entries, dim 1, min=-7.0, delta=1.0 -> [-7..+8]
+    cb_pass2: VorbisCodebook, // cb 4: 16 entries, dim 1, min=-0.875, delta=0.125 -> [-0.875..+1.0]
     floor_cfg: Floor1Config,
 }
 
@@ -987,7 +1009,7 @@ fn build_vorbis_id_header(channels: u8, sample_rate: u32, bitrate_bps: i32) -> V
     out.extend_from_slice(&0i32.to_le_bytes()); // max
     out.extend_from_slice(&bitrate_bps.to_le_bytes()); // nominal
     out.extend_from_slice(&0i32.to_le_bytes()); // min
-    // blocksize_0 = 2^11 = 2048, blocksize_1 = 2^11 = 2048
+                                                // blocksize_0 = 2^11 = 2048, blocksize_1 = 2^11 = 2048
     out.push((11 << 4) | 11);
     out.push(1); // framing
     out
@@ -1026,7 +1048,12 @@ fn build_vorbis_setup_header() -> Vec<u8> {
     write_codebook(&mut bw, 1, &vec![2u8; 4], None); // cb 1: residue classes
     write_codebook(&mut bw, 1, &vec![4u8; 16], Some((-56.0, 8.0, 4, &mult16))); // cb 2
     write_codebook(&mut bw, 1, &vec![4u8; 16], Some((-7.0, 1.0, 4, &mult16))); // cb 3
-    write_codebook(&mut bw, 1, &vec![4u8; 16], Some((-0.875, 0.125, 4, &mult16))); // cb 4
+    write_codebook(
+        &mut bw,
+        1,
+        &vec![4u8; 16],
+        Some((-0.875, 0.125, 4, &mult16)),
+    ); // cb 4
 
     // Time domain transforms: 1 placeholder
     bw.write(0, 6);
@@ -1038,7 +1065,7 @@ fn build_vorbis_setup_header() -> Vec<u8> {
     bw.write(2, 5); // 2 partitions (each 8 points = 16 points total)
     bw.write(0, 4); // partition 0 -> class 0
     bw.write(0, 4); // partition 1 -> class 0
-    // Class 0: dim=8 (7+1), subclasses=0, book=0 (stored as book + 1)
+                    // Class 0: dim=8 (7+1), subclasses=0, book=0 (stored as book + 1)
     bw.write(7, 3); // class_dimensions - 1
     bw.write(0, 2); // class_subclasses = 0
     bw.write(1, 8); // subclass_books[0] = cb 0 (1 - 1 = 0)
@@ -1056,11 +1083,11 @@ fn build_vorbis_setup_header() -> Vec<u8> {
     bw.write((ENC_PART_SIZE - 1) as u32, 24); // partition_size - 1
     bw.write(3, 6); // classifications - 1 = 3 -> 4 classes (0..=3)
     bw.write(1, 8); // classbook = cb 1
-    // Cascades for classes 0..=3:
-    // class 0: 0b000 (empty/zero)
-    // class 1: 0b100 (pass 2 fine only: [-0.875..+1.0])
-    // class 2: 0b110 (pass 1 + pass 2: [-7.875..+9.0])
-    // class 3: 0b111 (pass 0 + pass 1 + pass 2: [-63.875..+73.0])
+                    // Cascades for classes 0..=3:
+                    // class 0: 0b000 (empty/zero)
+                    // class 1: 0b100 (pass 2 fine only: [-0.875..+1.0])
+                    // class 2: 0b110 (pass 1 + pass 2: [-7.875..+9.0])
+                    // class 3: 0b111 (pass 0 + pass 1 + pass 2: [-63.875..+73.0])
     for &mask in &[0u32, 0b100, 0b110, 0b111] {
         bw.write(mask & 7, 3);
         bw.write(0, 1); // high_bits flag = 0
@@ -1104,7 +1131,7 @@ fn encode_vorbis_audio_packet(specs: &[Vec<f64>], target_bits: usize) -> Vec<u8>
     let channels = specs.len();
     let mut bw = LsbWriter::new();
     bw.write(0, 1); // audio packet type = 0
-    // mode_number: ilog(1 - 1) = 0 bits!
+                    // mode_number: ilog(1 - 1) = 0 bits!
 
     let mut active_channels = vec![false; channels];
     for (ch, spec) in specs.iter().enumerate() {
@@ -1417,8 +1444,8 @@ pub fn encode_vorbis_packets(
 
     let win = vorbis_window(ENC_BLOCK_SIZE);
     let step = ENC_HALF_BLOCK; // 1024 samples per overlap-add hop
-    // Frame 0 primes the left half (granule 0); frames 1..=K output 1024 samples each,
-    // and final frame sets granule = total_frames so decoder trims to exact duration.
+                               // Frame 0 primes the left half (granule 0); frames 1..=K output 1024 samples each,
+                               // and final frame sets granule = total_frames so decoder trims to exact duration.
     let num_hops = total_frames.div_ceil(step) + 1;
     let mut packets = Vec::with_capacity(num_hops);
     let mut prev_half = vec![vec![0.0f64; step]; channels];
@@ -1431,8 +1458,7 @@ pub fn encode_vorbis_packets(
         .map(|h| (h.len() + 28 + h.len() / 255) * 8)
         .sum();
     let total_target_bits = ((bitrate_bps as f64) * duration_sec).max(256.0);
-    let audio_budget_bits = (total_target_bits - header_bits as f64)
-        .max(total_target_bits * 0.85);
+    let audio_budget_bits = (total_target_bits - header_bits as f64).max(total_target_bits * 0.85);
     let hop_target_bits = audio_budget_bits / (num_hops as f64);
     let mut reservoir_bits = 0.0f64;
 
@@ -1760,7 +1786,10 @@ impl VorbisDecoder {
         floor_idx: usize,
         n2: usize,
     ) -> Result<Option<Vec<f64>>, String> {
-        let cfg = self.floors.get(floor_idx).ok_or("Invalid Vorbis floor index")?;
+        let cfg = self
+            .floors
+            .get(floor_idx)
+            .ok_or("Invalid Vorbis floor index")?;
         if br.read(1)? == 0 {
             return Ok(None);
         }
@@ -1995,7 +2024,10 @@ impl VorbisDecoder {
         }
         let mode_bits = ilog((self.modes.len() as i32) - 1);
         let mode_idx = br.read(mode_bits)? as usize;
-        let mode = *self.modes.get(mode_idx).ok_or("Invalid Vorbis mode index")?;
+        let mode = *self
+            .modes
+            .get(mode_idx)
+            .ok_or("Invalid Vorbis mode index")?;
         let n = if mode.blockflag {
             self.blocksize_1
         } else {
@@ -2042,8 +2074,7 @@ impl VorbisDecoder {
                     skip.push(no_residue[ch]);
                 }
             }
-            let res_vecs =
-                self.decode_residue(&mut br, mapping.submap_residue[sub], n2, &skip)?;
+            let res_vecs = self.decode_residue(&mut br, mapping.submap_residue[sub], n2, &skip)?;
             for (local_c, &ch) in ch_indices.iter().enumerate() {
                 spectrum[ch] = res_vecs[local_c].clone();
             }
@@ -2057,7 +2088,11 @@ impl VorbisDecoder {
                 let m = spectrum[m_ch][k];
                 let a = spectrum[a_ch][k];
                 let (nm, na) = if m > 0.0 {
-                    if a > 0.0 { (m, m - a) } else { (m + a, m) }
+                    if a > 0.0 {
+                        (m, m - a)
+                    } else {
+                        (m + a, m)
+                    }
                 } else if a > 0.0 {
                     (m, m + a)
                 } else {
@@ -2069,7 +2104,13 @@ impl VorbisDecoder {
         }
 
         // Dot product with floor & IMDCT & windowing
-        let win = build_vorbis_window(n, self.blocksize_0, mode.blockflag, prev_win_flag, next_win_flag);
+        let win = build_vorbis_window(
+            n,
+            self.blocksize_0,
+            mode.blockflag,
+            prev_win_flag,
+            next_win_flag,
+        );
         let mut cur_pcm = Vec::with_capacity(self.channels);
         for ch in 0..self.channels {
             for k in 0..n2 {
@@ -2121,8 +2162,8 @@ impl VorbisDecoder {
             // Overlapped region
             for i in 0..overlap {
                 for ch in 0..self.channels {
-                    let s = self.prev_pcm[ch][prev_center + pre_copy + i]
-                        + cur_pcm[ch][left_start + i];
+                    let s =
+                        self.prev_pcm[ch][prev_center + pre_copy + i] + cur_pcm[ch][left_start + i];
                     pcm_out.push(s as f32);
                 }
             }
@@ -2232,9 +2273,7 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<Vec<PcmTrack>, String> {
             tracks.push(track);
         } else if bos.len() >= 9 && &bos[..5] == b"\x7fFLAC" {
             // Ogg FLAC mapping: BOS carries 9-byte mapping header + 4-byte fLaC + STREAMINFO
-            let header = bos
-                .get(9..)
-                .ok_or("Ogg FLAC BOS header is truncated")?;
+            let header = bos.get(9..).ok_or("Ogg FLAC BOS header is truncated")?;
             let audio_start = stream
                 .packets
                 .iter()
@@ -2293,10 +2332,10 @@ pub fn decode_ogg_prefix_from_file(
     let mut eos_granule: Option<u64> = None;
 
     let process_packet = |pkt: Vec<u8>,
-                              codec: &mut Option<StreamCodec>,
-                              samples: &mut Vec<f32>,
-                              frame_scratch: &mut Vec<f32>,
-                              decoded_frames: &mut usize|
+                          codec: &mut Option<StreamCodec>,
+                          samples: &mut Vec<f32>,
+                          frame_scratch: &mut Vec<f32>,
+                          decoded_frames: &mut usize|
      -> Result<(), String> {
         if *decoded_frames >= max_frames {
             return Ok(());
@@ -2341,7 +2380,8 @@ pub fn decode_ogg_prefix_from_file(
                 });
             }
             Some(StreamCodec::Opus { dec, .. }) => {
-                let added = dec.decode_packet_bounded(&pkt, samples, max_frames - *decoded_frames)?;
+                let added =
+                    dec.decode_packet_bounded(&pkt, samples, max_frames - *decoded_frames)?;
                 *decoded_frames += added;
             }
             Some(StreamCodec::Flac(dec)) => {
@@ -2410,9 +2450,10 @@ pub fn decode_ogg_prefix_from_file(
                     p += len;
                     if seg_len < 255 {
                         let pkt = std::mem::take(buf);
-                        let is_audio_bos = (pkt.len() >= 7 && pkt[0] == 1 && &pkt[1..7] == b"vorbis")
-                            || (pkt.len() >= 8 && &pkt[..8] == b"OpusHead")
-                            || (pkt.len() >= 9 && &pkt[..5] == b"\x7fFLAC");
+                        let is_audio_bos =
+                            (pkt.len() >= 7 && pkt[0] == 1 && &pkt[1..7] == b"vorbis")
+                                || (pkt.len() >= 8 && &pkt[..8] == b"OpusHead")
+                                || (pkt.len() >= 9 && &pkt[..5] == b"\x7fFLAC");
                         if is_audio_bos {
                             target_serial = Some(serial);
                             pending_bos.clear();
@@ -2535,9 +2576,11 @@ pub fn decode_ogg_prefix_from_file(
 /// Verify an Ogg Vorbis file's `OggS` CRC-32, `\x01vorbis` BOS header, and decodability.
 pub fn verify_ogg_vorbis(bytes: &[u8]) -> Result<(), String> {
     let streams = demux_ogg(bytes)?;
-    let has_vorbis = streams
-        .iter()
-        .any(|s| s.packets.first().is_some_and(|b| b.len() >= 7 && b[0] == 1 && &b[1..7] == b"vorbis"));
+    let has_vorbis = streams.iter().any(|s| {
+        s.packets
+            .first()
+            .is_some_and(|b| b.len() >= 7 && b[0] == 1 && &b[1..7] == b"vorbis")
+    });
     if !has_vorbis {
         return Err("Ogg Vorbis verification failed: missing Vorbis identification header".into());
     }
@@ -2587,7 +2630,8 @@ mod tests {
         let rms = |s: &[f32]| {
             (s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / s.len() as f64).sqrt()
         };
-        let db_diff = (20.0 * (rms(&decoded[0].samples[4096..]) / rms(&eng.samples[4096..])).log10()).abs();
+        let db_diff =
+            (20.0 * (rms(&decoded[0].samples[4096..]) / rms(&eng.samples[4096..])).log10()).abs();
         assert!(db_diff < 0.25, "Vorbis RMS drift {db_diff} dB");
     }
 

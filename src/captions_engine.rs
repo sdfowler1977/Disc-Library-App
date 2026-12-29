@@ -74,15 +74,30 @@ pub struct FrameRate {
 
 impl FrameRate {
     /// The 23.976 fps standard (24000/1001 frames per second).
-    pub const RATE_23976: FrameRate = FrameRate { numerator: 24000, denominator: 1001 };
+    pub const RATE_23976: FrameRate = FrameRate {
+        numerator: 24000,
+        denominator: 1001,
+    };
     /// The 24 fps standard.
-    pub const RATE_24: FrameRate = FrameRate { numerator: 24, denominator: 1 };
+    pub const RATE_24: FrameRate = FrameRate {
+        numerator: 24,
+        denominator: 1,
+    };
     /// The 25 fps standard.
-    pub const RATE_25: FrameRate = FrameRate { numerator: 25, denominator: 1 };
+    pub const RATE_25: FrameRate = FrameRate {
+        numerator: 25,
+        denominator: 1,
+    };
     /// The 29.97 fps standard (30000/1001 frames per second).
-    pub const RATE_2997: FrameRate = FrameRate { numerator: 30000, denominator: 1001 };
+    pub const RATE_2997: FrameRate = FrameRate {
+        numerator: 30000,
+        denominator: 1001,
+    };
     /// The 30 fps standard.
-    pub const RATE_30: FrameRate = FrameRate { numerator: 30, denominator: 1 };
+    pub const RATE_30: FrameRate = FrameRate {
+        numerator: 30,
+        denominator: 1,
+    };
 
     /// Build a rate from an exact numerator/denominator pair.
     pub fn new(numerator: u32, denominator: u32) -> R<FrameRate> {
@@ -92,7 +107,10 @@ impl FrameRate {
         if denominator == 0 {
             return Err("captions_engine: frame rate denominator must be non-zero".to_string());
         }
-        Ok(FrameRate { numerator, denominator })
+        Ok(FrameRate {
+            numerator,
+            denominator,
+        })
     }
 
     pub fn numerator(&self) -> u32 {
@@ -113,8 +131,8 @@ impl FrameRate {
     /// The value is rounded to three decimal places and trailing zeros are
     /// trimmed, so the pull-down standards label as `23.976` and `29.97`.
     pub fn label(&self) -> String {
-        let scaled =
-            ((self.numerator as u64) * 1000 * 2 + self.denominator as u64) / (self.denominator as u64 * 2);
+        let scaled = ((self.numerator as u64) * 1000 * 2 + self.denominator as u64)
+            / (self.denominator as u64 * 2);
         let whole = scaled / 1000;
         let frac = scaled % 1000;
         if frac == 0 {
@@ -349,7 +367,8 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
         }
         None => 0,
     };
-    hours.checked_mul(3600)?
+    hours
+        .checked_mul(3600)?
         .checked_add(mins.checked_mul(60)?)?
         .checked_add(secs)?
         .checked_mul(1000)?
@@ -381,7 +400,8 @@ pub fn parse_ass_time(text: &str) -> Option<u64> {
         return None;
     }
     let secs: u64 = seconds_part.parse().ok()?;
-    let mut ms = hours.checked_mul(3600)?
+    let mut ms = hours
+        .checked_mul(3600)?
         .checked_add(mins.checked_mul(60)?)?
         .checked_add(secs)?
         .checked_mul(1000)?;
@@ -556,8 +576,7 @@ pub fn parse_srt(input: &str) -> R<Vec<Cue>> {
         let end_ms = parse_timecode(end_field).ok_or_else(|| {
             format!(
                 "captions_engine: srt block {}: bad end timecode '{}'",
-                block_no,
-                end_field
+                block_no, end_field
             )
         })?;
         if end_ms < start_ms {
@@ -693,8 +712,7 @@ pub fn parse_vtt(input: &str) -> R<Vec<Cue>> {
         let end_ms = parse_timecode(end_field).ok_or_else(|| {
             format!(
                 "captions_engine: vtt block {}: bad end timecode '{}'",
-                block_no,
-                end_field
+                block_no, end_field
             )
         })?;
         if end_ms < start_ms {
@@ -912,8 +930,10 @@ pub fn parse_ass(input: &str) -> R<AssDocument> {
         if trimmed.starts_with('[') {
             let end = trimmed.find(']').unwrap_or(trimmed.len());
             let name = trimmed[1..end].to_string();
-            doc.header_sections
-                .push(AssHeaderSection { name, entries: Vec::new() });
+            doc.header_sections.push(AssHeaderSection {
+                name,
+                entries: Vec::new(),
+            });
             current_section = Some(doc.header_sections.len() - 1);
             continue;
         }
@@ -929,7 +949,8 @@ pub fn parse_ass(input: &str) -> R<AssDocument> {
         if in_styles && key.eq_ignore_ascii_case("Format") {
             doc.style_format = split_csv_fields(&value);
         } else if in_styles && key.eq_ignore_ascii_case("Style") {
-            doc.styles.push(split_record_fields(&value, doc.style_format.len()));
+            doc.styles
+                .push(split_record_fields(&value, doc.style_format.len()));
         } else if in_events && key.eq_ignore_ascii_case("Format") {
             doc.event_format = split_csv_fields(&value);
         } else if in_events && is_event_record_kind(&key) {
@@ -939,16 +960,23 @@ pub fn parse_ass(input: &str) -> R<AssDocument> {
                 fields: split_record_fields(&value, doc.event_format.len()),
             };
             if event.is_dialogue() {
-                let start = event.start_ms().ok_or_else(|| format!(
-                    "captions_engine: ass line {}: invalid Dialogue Start timestamp",
-                    line_no + 1
-                ))?;
-                let end = event.end_ms().ok_or_else(|| format!(
-                    "captions_engine: ass line {}: invalid Dialogue End timestamp",
-                    line_no + 1
-                ))?;
+                let start = event.start_ms().ok_or_else(|| {
+                    format!(
+                        "captions_engine: ass line {}: invalid Dialogue Start timestamp",
+                        line_no + 1
+                    )
+                })?;
+                let end = event.end_ms().ok_or_else(|| {
+                    format!(
+                        "captions_engine: ass line {}: invalid Dialogue End timestamp",
+                        line_no + 1
+                    )
+                })?;
                 if end < start {
-                    return Err(format!("captions_engine: ass line {}: Dialogue End precedes Start", line_no + 1));
+                    return Err(format!(
+                        "captions_engine: ass line {}: Dialogue End precedes Start",
+                        line_no + 1
+                    ));
                 }
             }
             doc.events.push(event);
@@ -1010,7 +1038,10 @@ impl AssDocument {
 
     /// Convert every `Dialogue` record with parseable times into a [`Cue`].
     pub fn to_cues(&self) -> Vec<Cue> {
-        self.events.iter().filter_map(|event| event.to_cue()).collect()
+        self.events
+            .iter()
+            .filter_map(|event| event.to_cue())
+            .collect()
     }
 
     /// Build a minimal document whose `[Events]` section carries one
@@ -1168,23 +1199,41 @@ const CEA608_PAC_ATTRIBUTES: [(u8, u8, u8); 32] = [
 
 fn cea608_basic(byte: u8) -> char {
     match byte {
-        0x2a => 'á', 0x5c => 'é', 0x5e => 'í', 0x5f => 'ó', 0x60 => 'ú',
-        0x7b => 'ç', 0x7c => '÷', 0x7d => 'Ñ', 0x7e => 'ñ', 0x7f => '█',
+        0x2a => 'á',
+        0x5c => 'é',
+        0x5e => 'í',
+        0x5f => 'ó',
+        0x60 => 'ú',
+        0x7b => 'ç',
+        0x7c => '÷',
+        0x7d => 'Ñ',
+        0x7e => 'ñ',
+        0x7f => '█',
         _ => byte as char,
     }
 }
 
 fn cea608_special(byte: u8) -> char {
-    const CHARS: [char; 16] = ['®','°','½','¿','™','¢','£','♪','à',' ','è','â','ê','î','ô','û'];
+    const CHARS: [char; 16] = [
+        '®', '°', '½', '¿', '™', '¢', '£', '♪', 'à', ' ', 'è', 'â', 'ê', 'î', 'ô', 'û',
+    ];
     CHARS[(byte - 0x30) as usize]
 }
 
 fn cea608_extended(family: u8, byte: u8) -> char {
-    const SPANISH: [char; 32] = ['Á','É','Ó','Ú','Ü','ü','‘','¡','*','\'','—','©','℠','•','“','”',
-        'À','Â','Ç','È','Ê','Ë','ë','Î','Ï','ï','Ô','Ù','ù','Û','«','»'];
-    const PORTUGUESE: [char; 32] = ['Ã','ã','Í','Ì','ì','Ò','ò','Õ','õ','{','}','\\','^','_','|','~',
-        'Ä','ä','Ö','ö','ß','¥','¤','│','Å','å','Ø','ø','┌','┐','└','┘'];
-    if family == 0x12 { SPANISH[(byte - 0x20) as usize] } else { PORTUGUESE[(byte - 0x20) as usize] }
+    const SPANISH: [char; 32] = [
+        'Á', 'É', 'Ó', 'Ú', 'Ü', 'ü', '‘', '¡', '*', '\'', '—', '©', '℠', '•', '“', '”', 'À', 'Â',
+        'Ç', 'È', 'Ê', 'Ë', 'ë', 'Î', 'Ï', 'ï', 'Ô', 'Ù', 'ù', 'Û', '«', '»',
+    ];
+    const PORTUGUESE: [char; 32] = [
+        'Ã', 'ã', 'Í', 'Ì', 'ì', 'Ò', 'ò', 'Õ', 'õ', '{', '}', '\\', '^', '_', '|', '~', 'Ä', 'ä',
+        'Ö', 'ö', 'ß', '¥', '¤', '│', 'Å', 'å', 'Ø', 'ø', '┌', '┐', '└', '┘',
+    ];
+    if family == 0x12 {
+        SPANISH[(byte - 0x20) as usize]
+    } else {
+        PORTUGUESE[(byte - 0x20) as usize]
+    }
 }
 
 /// The CEA-608 caption mode.
@@ -1582,7 +1631,8 @@ impl Cea608 {
             let from = j + 1;
             for col in 0..CEA608_COLUMNS {
                 screen.chars[j * CEA608_COLUMNS + col] = screen.chars[from * CEA608_COLUMNS + col];
-                screen.colors[j * CEA608_COLUMNS + col] = screen.colors[from * CEA608_COLUMNS + col];
+                screen.colors[j * CEA608_COLUMNS + col] =
+                    screen.colors[from * CEA608_COLUMNS + col];
             }
             screen.row_used[j] = screen.row_used[from];
         }
@@ -2031,7 +2081,9 @@ impl Cea708PrintDir {
             1 => Ok(Self::RightLeft),
             2 => Ok(Self::TopBottom),
             3 => Ok(Self::BottomTop),
-            other => Err(format!("captions_engine: invalid CEA-708 print direction {other}")),
+            other => Err(format!(
+                "captions_engine: invalid CEA-708 print direction {other}"
+            )),
         }
     }
 }
@@ -2127,7 +2179,9 @@ impl Cea708 {
     /// Create an empty decoder with eight undefined windows.
     pub fn new() -> Self {
         Self {
-            windows: (0..CEA708_MAX_WINDOWS).map(|_| Cea708Window::new()).collect(),
+            windows: (0..CEA708_MAX_WINDOWS)
+                .map(|_| Cea708Window::new())
+                .collect(),
             current_window: -1,
             pen_color: 0x00FFFFFF,
             prev_text: String::new(),
@@ -2196,7 +2250,8 @@ impl Cea708 {
             if id >= CEA708_MAX_WINDOWS {
                 return Err(format!("captions_engine: invalid CEA-708 window id {id}"));
             }
-            if win_snap.row_count > CEA708_WINDOW_ROWS || win_snap.col_count > CEA708_WINDOW_COLUMNS {
+            if win_snap.row_count > CEA708_WINDOW_ROWS || win_snap.col_count > CEA708_WINDOW_COLUMNS
+            {
                 return Err(format!(
                     "captions_engine: invalid CEA-708 window geometry {}x{}",
                     win_snap.row_count, win_snap.col_count
@@ -2401,8 +2456,10 @@ impl Cea708 {
     /// Length table for the C1 command set, indexed by `cmd - 0x80`.
     const C1_LENGTHS: [usize; 32] = [
         1, 1, 1, 1, 1, 1, 1, 1, // window select
-        2, 2, 2, 2, 2, 2, 1, 1, // clear, display, hide, toggle, delete, delay, delay cancel, reset
-        3, 4, 3, 1, 1, 1, 1, 5, // special character attributes, pen attributes, window attributes
+        2, 2, 2, 2, 2, 2, 1,
+        1, // clear, display, hide, toggle, delete, delay, delay cancel, reset
+        3, 4, 3, 1, 1, 1, 1,
+        5, // special character attributes, pen attributes, window attributes
         7, 7, 7, 7, 7, 7, 7, 7, // define window
     ];
 
@@ -2528,7 +2585,11 @@ impl Cea708 {
             };
             // The centred caption styles justify centre; every other style
             // left-justifies.
-            win.justify = if win_style == 3 || win_style == 6 { 2 } else { 0 };
+            win.justify = if win_style == 3 || win_style == 6 {
+                2
+            } else {
+                0
+            };
         }
         if !redefined {
             win.clear_text();
@@ -2902,16 +2963,23 @@ impl LayoutSettings {
             return Err("captions_engine: layout font size must be non-zero".to_string());
         }
         if !(char_width_ratio > 0.0) {
-            return Err("captions_engine: layout character width ratio must be positive".to_string());
+            return Err(
+                "captions_engine: layout character width ratio must be positive".to_string(),
+            );
         }
         if !(line_spacing > 0.0) {
             return Err("captions_engine: layout line spacing must be positive".to_string());
         }
         if !(max_cps >= 0.0) {
-            return Err("captions_engine: layout characters-per-second budget must not be negative".to_string());
+            return Err(
+                "captions_engine: layout characters-per-second budget must not be negative"
+                    .to_string(),
+            );
         }
         if margin_x.saturating_mul(2) >= frame_width || margin_y.saturating_mul(2) >= frame_height {
-            return Err("captions_engine: layout margins must leave a positive safe area".to_string());
+            return Err(
+                "captions_engine: layout margins must leave a positive safe area".to_string(),
+            );
         }
         Ok(LayoutSettings {
             frame_width,
@@ -3060,7 +3128,11 @@ pub fn layout_cues(cues: &[Cue], settings: &LayoutSettings) -> Vec<CueLayout> {
         .map(|(index, cue)| {
             let plain = cue.plain_text();
             let lines = wrap_lines(&plain, max_chars);
-            let widest = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
+            let widest = lines
+                .iter()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0);
             let block_width = widest as f32 * char_width;
             let block_height = lines.len() as f32 * line_height;
             let chars = plain.chars().filter(|c| !c.is_whitespace()).count() as f32;
@@ -3078,13 +3150,13 @@ pub fn layout_cues(cues: &[Cue], settings: &LayoutSettings) -> Vec<CueLayout> {
                 block_height_px: block_height,
                 top_y_px: safe.y as f32 + safe.height as f32 - block_height,
                 cps,
-                fits_safe_area: block_width <= safe.width as f32 && block_height <= safe.height as f32,
+                fits_safe_area: block_width <= safe.width as f32
+                    && block_height <= safe.height as f32,
                 cps_within_limit: settings.max_cps == 0.0 || cps <= settings.max_cps,
             }
         })
         .collect()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -3117,7 +3189,9 @@ mod tests {
     fn cea608_and_cea708_snapshots_preserve_mid_cue_state_losslessly() {
         // 1. CEA-608 pop-on cue split across a snapshot/restore boundary.
         let mut orig608 = Cea608::new(1);
-        assert!(orig608.feed(&[(0x14, 0x20), (0x4C, 0x49)], 1_000).is_empty());
+        assert!(orig608
+            .feed(&[(0x14, 0x20), (0x4C, 0x49)], 1_000)
+            .is_empty());
         let snap608 = orig608.snapshot();
         let json608 = serde_json::to_vec(&snap608).expect("serialize Cea608Snapshot");
         let parsed608: Cea608Snapshot =
@@ -3128,7 +3202,10 @@ mod tests {
         let tail608 = [(0x56, 0x45), (0x14, 0x2F)];
         let _ = orig608.feed(&tail608, 1_030);
         let _ = restored608.feed(&tail608, 1_030);
-        assert_eq!(orig608.current_visible(1_100), restored608.current_visible(1_100));
+        assert_eq!(
+            orig608.current_visible(1_100),
+            restored608.current_visible(1_100)
+        );
         let orig_flushed = orig608.flush(1_500);
         let restored_flushed = restored608.flush(1_500);
         assert_eq!(orig_flushed, restored_flushed);
@@ -3166,5 +3243,4 @@ mod tests {
         assert_eq!(restored708_flushed.len(), 1);
         assert_eq!(restored708_flushed[0].text, "OK");
     }
-
 }

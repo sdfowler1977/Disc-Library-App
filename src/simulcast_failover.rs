@@ -148,9 +148,7 @@ impl FailoverPolicy {
         let mut unknown: Vec<&str> = object
             .keys()
             .map(String::as_str)
-            .filter(|key| {
-                !["promote_after_failures", "failback", "hold_ms"].contains(key)
-            })
+            .filter(|key| !["promote_after_failures", "failback", "hold_ms"].contains(key))
             .collect();
         if !unknown.is_empty() {
             unknown.sort_unstable();
@@ -445,8 +443,8 @@ pub fn decide(
                 // consecutive-refusal count begins fresh so a still-dead
                 // primary earns one measured refusal per fan-out again.
                 record.primary_failures = 0;
-                record.last_reason = "the operator returned the stream to the primary endpoint"
-                    .to_string();
+                record.last_reason =
+                    "the operator returned the stream to the primary endpoint".to_string();
                 record.switched_at_ms = now_ms;
                 return FailoverDecision {
                     endpoint: record.active,
@@ -862,15 +860,7 @@ mod tests {
             switched_at_ms: 0,
             ..FailoverRecord::default()
         };
-        let decision = decide(
-            true,
-            &mut record,
-            &policy(),
-            None,
-            Some(false),
-            5_000,
-            None,
-        );
+        let decision = decide(true, &mut record, &policy(), None, Some(false), 5_000, None);
         assert!(!decision.changed);
         assert_eq!(record.active, FailoverEndpoint::Backup);
         assert!(record.last_reason.contains("backup"));
@@ -953,7 +943,10 @@ mod tests {
         assert_eq!(plan.encoders, 2);
         assert_eq!(plan.saved_encoders, 1);
         assert_eq!(plan.groups.len(), 2);
-        assert_eq!(plan.groups[0].members, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            plan.groups[0].members,
+            vec!["a".to_string(), "b".to_string()]
+        );
         assert_eq!(plan.groups[1].members, vec!["c".to_string()]);
     }
 
@@ -1002,7 +995,10 @@ mod tests {
             last_reason: "kept".to_string(),
             switched_at_ms: 7,
         };
-        assert_eq!(FailoverRecord::from_value(&record.to_value()).unwrap(), record);
+        assert_eq!(
+            FailoverRecord::from_value(&record.to_value()).unwrap(),
+            record
+        );
         let missing = FailoverRecord::from_value(&serde_json::json!({})).unwrap();
         assert_eq!(missing, FailoverRecord::default());
     }
@@ -1012,9 +1008,8 @@ mod tests {
         let error = FailoverPolicy::from_value(&serde_json::json!({"hold_ms": 1, "nope": 2}))
             .expect_err("an unknown field must be refused");
         assert!(error.contains("nope"), "{error}");
-        let record_error =
-            FailoverRecord::from_value(&serde_json::json!({"active": "sideways"}))
-                .expect_err("an unknown endpoint must be refused");
+        let record_error = FailoverRecord::from_value(&serde_json::json!({"active": "sideways"}))
+            .expect_err("an unknown endpoint must be refused");
         assert!(record_error.contains("sideways"), "{record_error}");
     }
 
@@ -1026,8 +1021,7 @@ mod tests {
         };
         assert!(zero.validate().is_err());
         assert!(
-            FailoverPolicy::from_value(&serde_json::json!({"promote_after_failures": 0}))
-                .is_err()
+            FailoverPolicy::from_value(&serde_json::json!({"promote_after_failures": 0})).is_err()
         );
         // Large runtime-configured values above old caps (64 refusals / 1 hour)
         // must be accepted without artificial ceilings.

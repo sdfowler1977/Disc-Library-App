@@ -84,14 +84,19 @@ pub const FORMAT_CHOICES: &[&str] = &[
 
 /// Compact ordered format cycle used by compact GUI buttons.
 pub const FORMAT_CYCLE: &[&str] = &[
-    "auto", "wav", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "ogg", "opus",
-    "mp4", "mkv", "mov",
+    "auto", "wav", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "ogg", "opus", "mp4",
+    "mkv", "mov",
 ];
 
 impl AudioFormat {
     /// Resolve a format from a file extension (without leading dot).
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "wav" | "wave" => Some(Self::Wav),
             "aif" | "aiff" => Some(Self::Aiff),
             "aifc" => Some(Self::Aifc),
@@ -267,7 +272,9 @@ pub fn order_english_first<T>(
     };
     let best = tracks
         .iter()
-        .position(|t| is_english(language_of(t)) && channels_of(t) == 2 && !is_secondary(name_of(t)))
+        .position(|t| {
+            is_english(language_of(t)) && channels_of(t) == 2 && !is_secondary(name_of(t))
+        })
         .or_else(|| {
             tracks
                 .iter()
@@ -296,12 +303,7 @@ pub fn order_english_first<T>(
 }
 
 /// High-precision windowed-sinc resampler for interleaved `f32` PCM.
-pub fn resample_f32(
-    samples: &[f32],
-    channels: usize,
-    src_rate: u32,
-    dst_rate: u32,
-) -> Vec<f32> {
+pub fn resample_f32(samples: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
     let ch = channels.max(1);
     if samples.len() < ch || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return samples.to_vec();

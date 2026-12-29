@@ -19,8 +19,7 @@ use disc_library::media_organizer::{probe_magic, MediaSignature};
 use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
 use crate::media_pipeline::{
     aac::{encode_adts_aac, AacEncoder},
-    aac_lc, ac3, active_topology, color,
-    containers,
+    aac_lc, ac3, active_topology, color, containers,
     h264::{strip_non_playback_sei, RealH264Encoder},
     metadata,
     mkv::{self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvVideoTrack},
@@ -118,7 +117,10 @@ fn validate_soundtracks_in_order(tracks: &mut Vec<Soundtrack>) -> Result<(), Str
             return Err(format!("Audio track {} is empty", idx + 1));
         }
         if tr.samples.iter().any(|v| !v.is_finite()) {
-            return Err(format!("Audio track {} contains nonfinite samples", idx + 1));
+            return Err(format!(
+                "Audio track {} contains nonfinite samples",
+                idx + 1
+            ));
         }
         tr.name = clean_track_name(&tr.name);
     }
@@ -127,12 +129,7 @@ fn validate_soundtracks_in_order(tracks: &mut Vec<Soundtrack>) -> Result<(), Str
 
 fn validate_soundtracks(tracks: &mut Vec<Soundtrack>) -> Result<(), String> {
     validate_soundtracks_in_order(tracks)?;
-    order_english_first(
-        tracks,
-        |t| t.language,
-        |t| t.channels,
-        |t| t.name.as_str(),
-    );
+    order_english_first(tracks, |t| t.language, |t| t.channels, |t| t.name.as_str());
     Ok(())
 }
 
@@ -222,13 +219,12 @@ fn read_isobmff_inner(
             |t| t.name.as_str(),
         );
     }
-    let defaults: Vec<bool> = if sound_tracks.iter().any(|t| t.enabled)
-        && sound_tracks.iter().any(|t| !t.enabled)
-    {
-        sound_tracks.iter().map(|t| t.enabled).collect()
-    } else {
-        (0..sound_tracks.len()).map(|idx| idx == 0).collect()
-    };
+    let defaults: Vec<bool> =
+        if sound_tracks.iter().any(|t| t.enabled) && sound_tracks.iter().any(|t| !t.enabled) {
+            sound_tracks.iter().map(|t| t.enabled).collect()
+        } else {
+            (0..sound_tracks.len()).map(|idx| idx == 0).collect()
+        };
 
     let mut audio = decode_movie_audio(&mut file, sound_tracks)?;
     if reorder_english_first {
@@ -366,11 +362,13 @@ fn read_mkv_inner(
         let mut dts_ms = 0i64;
         let mut composition_offsets = Vec::with_capacity(samples.len());
         for p in &v.packets {
-            let delta_frames = ((p.timestamp_ms as i64 - dts_ms) + if p.timestamp_ms as i64 >= dts_ms {
-                step_ms / 2
-            } else {
-                -(step_ms / 2)
-            }) / step_ms;
+            let delta_frames = ((p.timestamp_ms as i64 - dts_ms)
+                + if p.timestamp_ms as i64 >= dts_ms {
+                    step_ms / 2
+                } else {
+                    -(step_ms / 2)
+                })
+                / step_ms;
             composition_offsets.push(delta_frames as i32);
             dts_ms += p.duration_ms.max(1) as i64;
         }
@@ -750,11 +748,10 @@ fn write_matroska(
             let ts_ms = if let Some(pts_list) = v.pts_ms.as_ref().and_then(|l| l.get(i)).copied() {
                 pts_list
             } else {
-                let cto_frames = i64::from(v.composition_offsets.get(i).copied().unwrap_or(0))
-                    + cto_shift;
-                let pts_ticks = (ts_ticks as i128
-                    + i128::from(cto_frames) * i128::from(dur_ticks))
-                .max(0) as u64;
+                let cto_frames =
+                    i64::from(v.composition_offsets.get(i).copied().unwrap_or(0)) + cto_shift;
+                let pts_ticks = (ts_ticks as i128 + i128::from(cto_frames) * i128::from(dur_ticks))
+                    .max(0) as u64;
                 (pts_ticks.saturating_mul(1000)) / ts_scale
             };
             let dur_ms = ((dur_ticks.saturating_mul(1000)) / ts_scale).max(1);

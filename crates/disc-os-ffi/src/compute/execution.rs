@@ -405,7 +405,12 @@ fn expand_reservation(
     Ok(())
 }
 
-fn projected_graph_bytes(width: u32, height: u32, scale: u32, kernel: ResampleKernel) -> Result<u64, String> {
+fn projected_graph_bytes(
+    width: u32,
+    height: u32,
+    scale: u32,
+    kernel: ResampleKernel,
+) -> Result<u64, String> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("tile dimensions overflow")?;
@@ -1240,7 +1245,11 @@ fn dispatch_inner(
         u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
     let selected = adapters::select(npu)?;
     let device_key = format!("gpu:{}", selected.id);
-    let ktag = kernel_tag(if weights.is_some() { None } else { resample_kernel });
+    let ktag = kernel_tag(if weights.is_some() {
+        None
+    } else {
+        resample_kernel
+    });
     let key = (
         npu,
         device_key,
@@ -2086,7 +2095,10 @@ fn execute_model_cached(
         .exec_state
         .lock()
         .map_err(|_| "DirectML execution state lock poisoned")?;
-    if guard.as_ref().is_some_and(|st| st.shared && !shared_allowed) {
+    if guard
+        .as_ref()
+        .is_some_and(|st| st.shared && !shared_allowed)
+    {
         *guard = None;
     }
     if guard.is_none() {
@@ -2113,7 +2125,9 @@ fn execute_model_cached(
         }
         state.input_f16.clear();
         if state.input_f16.capacity() < pixels.len() {
-            state.input_f16.reserve(pixels.len() - state.input_f16.len());
+            state
+                .input_f16
+                .reserve(pixels.len() - state.input_f16.len());
         }
         for &v in pixels {
             state.input_f16.push(super::npu_tiles::half_finite(v)?);
@@ -2126,7 +2140,12 @@ fn execute_model_cached(
             &state.input_f16,
         )?;
         if let Some(upload_pixels) = &state.upload_pixels {
-            copy(state.list.0, state.input.0, upload_pixels.0, graph.input_bytes);
+            copy(
+                state.list.0,
+                state.input.0,
+                upload_pixels.0,
+                graph.input_bytes,
+            );
             transition(state.list.0, state.input.0, 0x400, 8);
         }
         set_heap(state.list.0, state.exec_heap.0);

@@ -257,8 +257,7 @@ const D3D12_CS_WORKGROUP_LIMITS: (u32, u32, u32) = (1024, 1024, 64);
 /// Shader Model 5.1+/6.x or D3D12 Feature Level >= 11.0 / 1.0 Core is
 /// verified, or `(0, 0, 0)` when unverified.
 unsafe fn query_d3d12_workgroup_on_device(device: *mut c_void) -> (u32, u32, u32) {
-    type CheckFeatureSupport =
-        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+    type CheckFeatureSupport = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
     // SAFETY: ID3D12Device::CheckFeatureSupport sits at vtable slot 13.
     let check: CheckFeatureSupport = slot(device, 13);
     // D3D12_FEATURE_SHADER_MODEL = 7; probe descending from SM 6.8 to SM 5.1.
@@ -337,7 +336,11 @@ fn viable_with_limits(adapter: &Com, feature_level: u32) -> Option<(u32, u32, u3
 
 /// Measure (and cache by adapter LUID) real D3D12 compute-shader workgroup
 /// limits for a DXCore GPU adapter. Called by `accel::dxcore::accelerators`.
-pub(crate) fn cached_d3d12_workgroup(adapter: *mut c_void, luid_key: u64, compute: bool) -> (u32, u32, u32) {
+pub(crate) fn cached_d3d12_workgroup(
+    adapter: *mut c_void,
+    luid_key: u64,
+    compute: bool,
+) -> (u32, u32, u32) {
     if !compute || adapter.is_null() {
         return (0, 0, 0);
     }
@@ -414,12 +417,13 @@ pub(crate) unsafe fn query_local_available_bytes(adapter: *mut c_void) -> Option
 
 fn named_htp(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
-    lower.contains("qcom0d0a")
-        || lower.contains("ven_qcom&dev_0d0a")
-        || lower.contains("hexagon")
+    lower.contains("qcom0d0a") || lower.contains("ven_qcom&dev_0d0a") || lower.contains("hexagon")
 }
 
-fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
+fn scan(
+    npu: bool,
+    requested_id: Option<&str>,
+) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
@@ -500,7 +504,9 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                 (false, (0, 0, 0))
             };
             if npu && matches && !usable {
-                rejected.push(format!("{description} ({id}): invalid, non-hardware, or missing adapter identity"));
+                rejected.push(format!(
+                    "{description} ({id}): invalid, non-hardware, or missing adapter identity"
+                ));
             }
             if usable
                 && !descriptions
@@ -561,7 +567,10 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         Some(choice) => {
             let prefix = if npu { "npu:" } else { "gpu:" };
             let target = choice.strip_prefix(prefix).ok_or_else(|| {
-                format!("job device {choice} does not match requested {}", if npu { "NPU" } else { "GPU" })
+                format!(
+                    "job device {choice} does not match requested {}",
+                    if npu { "NPU" } else { "GPU" }
+                )
             })?;
             Some(target)
         }
@@ -614,7 +623,11 @@ pub(super) fn select_npu() -> Result<DeviceInfo, String> {
             let mut named = devices.into_iter().filter(|device| named_htp(&device.name));
             match (named.next(), named.next()) {
                 (Some(device), None) => device,
-                _ => return Err(format!("OS HTP identity is ambiguous across {count} hardware NPUs")),
+                _ => {
+                    return Err(format!(
+                        "OS HTP identity is ambiguous across {count} hardware NPUs"
+                    ))
+                }
             }
         }
     };

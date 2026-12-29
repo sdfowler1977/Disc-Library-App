@@ -48,15 +48,12 @@ impl DiscFilesystem {
     /// The settings registry, the operation interface and the parser all
     /// read this one list, so a value the interface advertises is never
     /// refused by the settings rule.
-    pub const ALIASES: &'static [&'static str] =
-        crate::disc_filesystem::DISC_FILESYSTEM_ALIASES;
+    pub const ALIASES: &'static [&'static str] = crate::disc_filesystem::DISC_FILESYSTEM_ALIASES;
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "iso9660" | "iso" => Ok(Self::Iso9660),
-            "iso9660_udf" | "iso9660+udf" | "iso9660_udf250" | "bridge" => {
-                Ok(Self::Iso9660Udf250)
-            }
+            "iso9660_udf" | "iso9660+udf" | "iso9660_udf250" | "bridge" => Ok(Self::Iso9660Udf250),
             "udf250" | "udf" | "udf_250" => Ok(Self::Udf250),
             "udf102" | "iso9660_udf102" | "udf_102" => Ok(Self::Iso9660Udf102),
             other => Err(format!(
@@ -199,10 +196,7 @@ pub struct SessionSummary {
 enum FileSource {
     Disk(PathBuf),
     Memory(Vec<u8>),
-    ExistingExtent {
-        lba: u32,
-        sha256: String,
-    },
+    ExistingExtent { lba: u32, sha256: String },
 }
 
 #[derive(Debug, Clone)]
@@ -406,7 +400,10 @@ fn write_udf_tag(buf: &mut [u8], tag_id: u16, desc_ver: u16, crc_len: usize, loc
     buf[4] = udf_tag_checksum(&buf[..16]);
 }
 
-fn verify_udf_tag(buf: &[u8], expected_location: Option<u32>) -> Result<(u16, u16, usize, u32), String> {
+fn verify_udf_tag(
+    buf: &[u8],
+    expected_location: Option<u32>,
+) -> Result<(u16, u16, usize, u32), String> {
     if buf.len() < 16 {
         return Err("UDF descriptor shorter than 16-byte tag".to_owned());
     }
@@ -619,7 +616,8 @@ fn build_rr_root_dot_su(subdir_count: u32) -> Vec<u8> {
     su.extend_from_slice(&build_rr_px(true, 2 + subdir_count, 1));
     // SUSP ER entry declaring RRIP_1991A
     let id = b"RRIP_1991A";
-    let des = b"THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS";
+    let des =
+        b"THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS";
     let src = b"IEEE P1282";
     let er_len = 8 + id.len() + des.len() + src.len();
     su.extend_from_slice(&[
@@ -638,7 +636,13 @@ fn build_rr_root_dot_su(subdir_count: u32) -> Vec<u8> {
     su
 }
 
-fn build_rr_entry_su(name: &str, is_dir: bool, nlink: u32, ino: u32, base_rec_len: usize) -> Vec<u8> {
+fn build_rr_entry_su(
+    name: &str,
+    is_dir: bool,
+    nlink: u32,
+    ino: u32,
+    base_rec_len: usize,
+) -> Vec<u8> {
     let mut su = Vec::with_capacity(64 + name.len());
     let px = build_rr_px(is_dir, nlink, ino);
     let max_su = 254usize.saturating_sub(base_rec_len);
@@ -693,9 +697,9 @@ pub(crate) fn iso_file_extents_with_cap(
         if non_final {
             let step_sectors = u32::try_from(take / SECTOR_SIZE as u64)
                 .map_err(|_| "ISO 9660 extent sector step overflow".to_owned())?;
-            cur_lba = cur_lba
-                .checked_add(step_sectors)
-                .ok_or_else(|| "ISO 9660 multi-extent LBA overflowed 32-bit sector range".to_owned())?;
+            cur_lba = cur_lba.checked_add(step_sectors).ok_or_else(|| {
+                "ISO 9660 multi-extent LBA overflowed 32-bit sector range".to_owned()
+            })?;
         }
     }
     Ok(extents)
@@ -776,12 +780,7 @@ fn build_iso_file_records_with_su(
     Ok(recs)
 }
 
-fn build_iso_dir_record(
-    extent_lba: u32,
-    data_len: u32,
-    is_dir: bool,
-    file_id: &[u8],
-) -> Vec<u8> {
+fn build_iso_dir_record(extent_lba: u32, data_len: u32, is_dir: bool, file_id: &[u8]) -> Vec<u8> {
     build_iso_dir_record_with_su(extent_lba, data_len, is_dir, file_id, &[])
 }
 
@@ -977,7 +976,13 @@ fn build_udf_file_entry(
         sector[off + 4..off + 8].copy_from_slice(&pos.to_le_bytes());
     }
     let tag_id = if use_efe { 266 } else { 261 };
-    write_udf_tag(&mut sector, tag_id, desc_ver, ad_offset + l_ad - 16, fe_block);
+    write_udf_tag(
+        &mut sector,
+        tag_id,
+        desc_ver,
+        ad_offset + l_ad - 16,
+        fe_block,
+    );
     sector
 }
 
@@ -1089,8 +1094,8 @@ fn build_lvid_sectors(
     lvid[28..32].copy_from_slice(&u32::from(finalize).to_le_bytes());
     lvid[40..48].copy_from_slice(&next_unique_id.to_le_bytes());
     lvid[72..76].copy_from_slice(&1u32.to_le_bytes()); // num partitions
-    // OSTA UDF 2.50 §2.2.6.4: 46 standard Implementation Use bytes + 11 optional trailing bytes
-    // carrying the neutral multi-session counter and finalization flag ("MSESS1" + u32 + u8).
+                                                       // OSTA UDF 2.50 §2.2.6.4: 46 standard Implementation Use bytes + 11 optional trailing bytes
+                                                       // carrying the neutral multi-session counter and finalization flag ("MSESS1" + u32 + u8).
     lvid[76..80].copy_from_slice(&57u32.to_le_bytes()); // L_IU
     lvid[80..84].copy_from_slice(&0u32.to_le_bytes()); // free space
     lvid[84..88].copy_from_slice(&part_len_sectors.to_le_bytes()); // size table
@@ -1470,11 +1475,8 @@ pub fn append_iso_session(
                     .map(|&c| dirs[c].iso_name.clone())
                     .chain(dirs[cur].files.iter().map(|f| f.iso_name.clone()))
                     .collect();
-                let iso_name = ensure_unique_iso_name(
-                    &existing_names,
-                    sanitize_iso_segment(comp, true),
-                    true,
-                );
+                let iso_name =
+                    ensure_unique_iso_name(&existing_names, sanitize_iso_segment(comp, true), true);
                 let new_idx = dirs.len();
                 dirs.push(TreeDir {
                     name: comp.clone(),
@@ -1658,7 +1660,13 @@ fn write_tree_image(
                 dirs[parent].unique_id.max(1) as u32,
             );
             recs.push(build_iso_dir_record_with_su(0, 0, true, &[0x00], &dot_su));
-            recs.push(build_iso_dir_record_with_su(0, 0, true, &[0x01], &dotdot_su));
+            recs.push(build_iso_dir_record_with_su(
+                0,
+                0,
+                true,
+                &[0x01],
+                &dotdot_su,
+            ));
             for &child in &dirs[idx].children_dirs {
                 let id = dirs[child].iso_name.as_bytes();
                 let base_padded = 33 + id.len() + ((33 + id.len()) % 2);
@@ -1674,13 +1682,8 @@ fn write_tree_image(
             for f in &dirs[idx].files {
                 let id = f.iso_name.as_bytes();
                 let base_padded = 33 + id.len() + ((33 + id.len()) % 2);
-                let su = build_rr_entry_su(
-                    &f.name,
-                    false,
-                    1,
-                    f.unique_id.max(2) as u32,
-                    base_padded,
-                );
+                let su =
+                    build_rr_entry_su(&f.name, false, 1, f.unique_id.max(2) as u32, base_padded);
                 recs.extend(build_iso_file_records_with_su(0, f.size_bytes, id, &su)?);
             }
         } else {
@@ -1824,14 +1827,8 @@ fn write_tree_image(
                 .len();
             }
             for f in &dirs[idx].files {
-                fid_len += build_udf_fid(
-                    fs_kind.udf_desc_version(),
-                    0x00,
-                    Some(&f.name),
-                    0,
-                    0,
-                )
-                .len();
+                fid_len +=
+                    build_udf_fid(fs_kind.udf_desc_version(), 0x00, Some(&f.name), 0, 0).len();
             }
             dirs[idx].udf_fid_block = next_lba - final_part_start;
             dirs[idx].udf_fid_len = fid_len as u32;
@@ -1951,8 +1948,9 @@ fn write_tree_image(
         let mut remaining = copy_total;
         while remaining > 0 {
             let want = (remaining as usize).min(copy_buf.len());
-            src.read_exact(&mut copy_buf[..want])
-                .map_err(|e| format!("Read prior session {} failed: {e}", existing_path.display()))?;
+            src.read_exact(&mut copy_buf[..want]).map_err(|e| {
+                format!("Read prior session {} failed: {e}", existing_path.display())
+            })?;
             out.write_all(&copy_buf[..want])
                 .map_err(|e| format!("Copy prior session failed: {e}"))?;
             remaining -= want as u64;
@@ -1985,7 +1983,8 @@ fn write_tree_image(
         write_both_u32(&mut pvd[132..140], path_table_bytes);
         pvd[140..144].copy_from_slice(&pt_l_lba.to_le_bytes());
         pvd[148..152].copy_from_slice(&pt_m_lba.to_be_bytes());
-        let root_rec = build_iso_dir_record(dirs[0].iso_dir_lba, dirs[0].iso_dir_len, true, &[0x00]);
+        let root_rec =
+            build_iso_dir_record(dirs[0].iso_dir_lba, dirs[0].iso_dir_len, true, &[0x00]);
         pvd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
         write_iso_str(&mut pvd[190..318], &iso_label);
         write_iso_str(&mut pvd[318..446], "");
@@ -2126,7 +2125,12 @@ fn write_tree_image(
                         f.unique_id.max(2) as u32,
                         base_padded,
                     );
-                    recs.extend(build_iso_file_records_with_su(f.lba, f.size_bytes, id, &su)?);
+                    recs.extend(build_iso_file_records_with_su(
+                        f.lba,
+                        f.size_bytes,
+                        id,
+                        &su,
+                    )?);
                 }
             } else {
                 recs.push(build_iso_dir_record(
@@ -2209,7 +2213,11 @@ fn write_tree_image(
     if fs_kind.has_udf() {
         let vrs_base = if fs_kind.has_iso9660() { 18u32 } else { 16u32 };
         write_sector(&mut out, vrs_base, &build_vrs_sector(b"BEA01"))?;
-        write_sector(&mut out, vrs_base + 1, &build_vrs_sector(fs_kind.udf_nsr_id()))?;
+        write_sector(
+            &mut out,
+            vrs_base + 1,
+            &build_vrs_sector(fs_kind.udf_nsr_id()),
+        )?;
         write_sector(&mut out, vrs_base + 2, &build_vrs_sector(b"TEA01"))?;
 
         let main_vds = build_vds_sectors(
@@ -2249,7 +2257,10 @@ fn write_tree_image(
         let max_uid = dirs
             .iter()
             .map(|d| d.unique_id)
-            .chain(dirs.iter().flat_map(|d| d.files.iter().map(|f| f.unique_id)))
+            .chain(
+                dirs.iter()
+                    .flat_map(|d| d.files.iter().map(|f| f.unique_id)),
+            )
             .max()
             .unwrap_or(16)
             + 1;
@@ -2293,7 +2304,11 @@ fn write_tree_image(
             );
         }
         write_sector(&mut out, final_part_start + fsd_part_block, &fsd_pair[0])?;
-        write_sector(&mut out, final_part_start + fsd_part_block + 1, &fsd_pair[1])?;
+        write_sector(
+            &mut out,
+            final_part_start + fsd_part_block + 1,
+            &fsd_pair[1],
+        )?;
 
         // Directory FEs + FID streams.
         for idx in 0..dirs.len() {
@@ -2311,10 +2326,7 @@ fn write_tree_image(
             write_sector(&mut out, final_part_start + dirs[idx].udf_fe_block, &fe)?;
 
             let mut fid_stream = Vec::with_capacity(dirs[idx].udf_fid_len as usize);
-            let push_fid = |stream: &mut Vec<u8>,
-                            chars: u8,
-                            name: Option<&str>,
-                            target_fe: u32| {
+            let push_fid = |stream: &mut Vec<u8>, chars: u8, name: Option<&str>, target_fe: u32| {
                 let loc = dirs[idx].udf_fid_block + (stream.len() / SECTOR_SIZE) as u32;
                 let fid = build_udf_fid(fs_kind.udf_desc_version(), chars, name, target_fe, loc);
                 stream.extend_from_slice(&fid);
@@ -2331,7 +2343,11 @@ fn write_tree_image(
             for f in &dirs[idx].files {
                 push_fid(&mut fid_stream, 0x00, Some(&f.name), f.udf_fe_block);
             }
-            write_sector(&mut out, final_part_start + dirs[idx].udf_fid_block, &fid_stream)?;
+            write_sector(
+                &mut out,
+                final_part_start + dirs[idx].udf_fid_block,
+                &fid_stream,
+            )?;
         }
 
         // File FEs.
@@ -2384,13 +2400,16 @@ fn write_tree_image(
                         write_sector(&mut out, f.lba, bytes)?;
                     }
                     written_payload_bytes += bytes.len() as u64;
-                    on_progress("mastering", written_payload_bytes, total_payload_bytes.max(1));
+                    on_progress(
+                        "mastering",
+                        written_payload_bytes,
+                        total_payload_bytes.max(1),
+                    );
                     format!("{:x}", Sha256::digest(bytes))
                 }
                 FileSource::Disk(src_path) => {
-                    let mut src = File::open(src_path).map_err(|e| {
-                        format!("Cannot open source {}: {e}", src_path.display())
-                    })?;
+                    let mut src = File::open(src_path)
+                        .map_err(|e| format!("Cannot open source {}: {e}", src_path.display()))?;
                     let mut hasher = Sha256::new();
                     if f.size_bytes > 0 {
                         out.seek(SeekFrom::Start(u64::from(f.lba) * SECTOR_SIZE as u64))
@@ -2459,7 +2478,11 @@ fn write_tree_image(
     tmp_guard.committed = true;
 
     // Compute whole-image SHA-256.
-    on_progress("checksumming", 0, u64::from(total_sectors) * SECTOR_SIZE as u64);
+    on_progress(
+        "checksumming",
+        0,
+        u64::from(total_sectors) * SECTOR_SIZE as u64,
+    );
     let image_sha256 = sha256_file(output_path)?;
     on_progress(
         "checksumming",
@@ -2518,12 +2541,7 @@ fn read_sector(file: &mut File, lba: u32) -> Result<[u8; SECTOR_SIZE], String> {
     Ok(buf)
 }
 
-fn read_extent_bytes(
-    file: &mut File,
-    lba: u32,
-    len: u64,
-    max_len: u64,
-) -> Result<Vec<u8>, String> {
+fn read_extent_bytes(file: &mut File, lba: u32, len: u64, max_len: u64) -> Result<Vec<u8>, String> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -2607,8 +2625,7 @@ fn parse_iso_dir_tree(
             "ISO 9660 directory tree exceeds the depth bound of {MAX_DIR_TREE_DEPTH}"
         ));
     }
-    let bytes =
-        read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
+    let bytes = read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
     let mut pos = 0usize;
     let mut pending_multi: Option<(String, Vec<(u32, u32)>)> = None;
     while pos < bytes.len() {
@@ -2618,7 +2635,9 @@ fn parse_iso_dir_tree(
             continue;
         }
         if rec_len < 34 || pos + rec_len > bytes.len() {
-            return Err(format!("Malformed ISO 9660 directory record at offset {pos}"));
+            return Err(format!(
+                "Malformed ISO 9660 directory record at offset {pos}"
+            ));
         }
         let lba_le = u32::from_le_bytes(bytes[pos + 2..pos + 6].try_into().unwrap());
         let lba_be = u32::from_be_bytes(bytes[pos + 6..pos + 10].try_into().unwrap());
@@ -2628,7 +2647,9 @@ fn parse_iso_dir_tree(
         let len_le = u32::from_le_bytes(bytes[pos + 10..pos + 14].try_into().unwrap());
         let len_be = u32::from_be_bytes(bytes[pos + 14..pos + 18].try_into().unwrap());
         if len_le != len_be {
-            return Err(format!("ISO 9660 both-endian length mismatch at offset {pos}"));
+            return Err(format!(
+                "ISO 9660 both-endian length mismatch at offset {pos}"
+            ));
         }
         let flags = bytes[pos + 25];
         let id_len = bytes[pos + 32] as usize;
@@ -2703,12 +2724,18 @@ fn parse_iso_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+            if out
+                .insert(path.clone(), (first_lba, total_len, sha))
+                .is_some()
+            {
                 return Err(format!("Duplicate ISO 9660 path {path:?}"));
             }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+            if out
+                .insert(path.clone(), (lba_le, u64::from(len_le), sha))
+                .is_some()
+            {
                 return Err(format!("Duplicate ISO 9660 path {path:?}"));
             }
         }
@@ -2735,8 +2762,7 @@ fn parse_joliet_dir_tree(
             "Joliet directory tree exceeds the depth bound of {MAX_DIR_TREE_DEPTH}"
         ));
     }
-    let bytes =
-        read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
+    let bytes = read_extent_bytes(file, dir_lba, u64::from(dir_len), MAX_DIR_EXTENT_BYTES)?;
     let mut pos = 0usize;
     let mut pending_multi: Option<(String, Vec<(u32, u32)>)> = None;
     while pos < bytes.len() {
@@ -2756,7 +2782,9 @@ fn parse_joliet_dir_tree(
         let len_le = u32::from_le_bytes(bytes[pos + 10..pos + 14].try_into().unwrap());
         let len_be = u32::from_be_bytes(bytes[pos + 14..pos + 18].try_into().unwrap());
         if len_le != len_be {
-            return Err(format!("Joliet both-endian length mismatch at offset {pos}"));
+            return Err(format!(
+                "Joliet both-endian length mismatch at offset {pos}"
+            ));
         }
         let flags = bytes[pos + 25];
         let id_len = bytes[pos + 32] as usize;
@@ -2833,12 +2861,18 @@ fn parse_joliet_dir_tree(
             let first_lba = exts[0].0;
             let total_len: u64 = exts.iter().map(|&(_, l)| u64::from(l)).sum();
             let sha = sha256_extents(file, &exts)?;
-            if out.insert(path.clone(), (first_lba, total_len, sha)).is_some() {
+            if out
+                .insert(path.clone(), (first_lba, total_len, sha))
+                .is_some()
+            {
                 return Err(format!("Duplicate Joliet path {path:?}"));
             }
         } else {
             let sha = sha256_extent(file, lba_le, u64::from(len_le))?;
-            if out.insert(path.clone(), (lba_le, u64::from(len_le), sha)).is_some() {
+            if out
+                .insert(path.clone(), (lba_le, u64::from(len_le), sha))
+                .is_some()
+            {
                 return Err(format!("Duplicate Joliet path {path:?}"));
             }
         }
@@ -2973,7 +3007,15 @@ fn parse_udf_dir_tree(
                 ));
             }
             ancestors.push(child_fe);
-            parse_udf_dir_tree(file, part_start_lba, child_fe, &path, depth + 1, ancestors, out)?;
+            parse_udf_dir_tree(
+                file,
+                part_start_lba,
+                child_fe,
+                &path,
+                depth + 1,
+                ancestors,
+                out,
+            )?;
             ancestors.pop();
         } else {
             let (child_is_dir, child_len, child_extents) =
@@ -3010,7 +3052,9 @@ fn parse_udf_dir_tree(
                 remaining -= u64::from(ext_len).min(remaining);
             }
             if remaining != 0 {
-                return Err(format!("UDF file {path} extents shorter than information length"));
+                return Err(format!(
+                    "UDF file {path} extents shorter than information length"
+                ));
             }
             let sha = format!("{:x}", hasher.finalize());
             out.insert(path, (first_lba, child_len, sha));
@@ -3031,8 +3075,8 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
     }
     let total_sectors = (total_bytes / SECTOR_SIZE as u64) as u32;
     let image_sha256 = sha256_file(iso_path)?;
-    let mut file = File::open(iso_path)
-        .map_err(|e| format!("Cannot open {}: {e}", iso_path.display()))?;
+    let mut file =
+        File::open(iso_path).map_err(|e| format!("Cannot open {}: {e}", iso_path.display()))?;
 
     let mut has_iso9660_pvd = false;
     let mut has_joliet_svd = false;
@@ -3065,7 +3109,15 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
             let root_len = u32::from_le_bytes(sec[166..170].try_into().unwrap());
             let mut ancestors = Vec::new();
             ancestors.push((root_lba, root_len));
-            parse_iso_dir_tree(&mut file, root_lba, root_len, "", 0, &mut ancestors, &mut iso_files)?;
+            parse_iso_dir_tree(
+                &mut file,
+                root_lba,
+                root_len,
+                "",
+                0,
+                &mut ancestors,
+                &mut iso_files,
+            )?;
         } else if sec[0] == 0x02
             && &sec[1..6] == b"CD001"
             && sec[6] == 0x01
@@ -3076,7 +3128,15 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
             let root_len = u32::from_le_bytes(sec[166..170].try_into().unwrap());
             let mut ancestors = Vec::new();
             ancestors.push((root_lba, root_len));
-            parse_joliet_dir_tree(&mut file, root_lba, root_len, "", 0, &mut ancestors, &mut joliet_files)?;
+            parse_joliet_dir_tree(
+                &mut file,
+                root_lba,
+                root_len,
+                "",
+                0,
+                &mut ancestors,
+                &mut joliet_files,
+            )?;
         } else if &sec[1..6] == b"BEA01" {
             has_udf_bea01 = true;
         } else if &sec[1..6] == b"NSR02" || &sec[1..6] == b"NSR03" {
@@ -3095,7 +3155,9 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
         let avdp = read_sector(&mut file, 256)?;
         let (tag_id, _, _, _) = verify_udf_tag(&avdp, Some(256))?;
         if tag_id != 2 {
-            return Err(format!("Expected UDF AVDP tag 2 at sector 256, found {tag_id}"));
+            return Err(format!(
+                "Expected UDF AVDP tag 2 at sector 256, found {tag_id}"
+            ));
         }
         has_udf_avdp = true;
 
@@ -3155,10 +3217,8 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
                 && iu_off + 57 <= SECTOR_SIZE
                 && &lvid_sec[iu_off + 46..iu_off + 52] == b"MSESS1"
             {
-                let sc = u32::from_le_bytes(
-                    lvid_sec[iu_off + 52..iu_off + 56].try_into().unwrap(),
-                )
-                .max(1);
+                let sc = u32::from_le_bytes(lvid_sec[iu_off + 52..iu_off + 56].try_into().unwrap())
+                    .max(1);
                 let fin = lvid_sec[iu_off + 56] != 0 || integrity_type == 1;
                 (Some(sc), fin)
             } else {
@@ -3181,7 +3241,15 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
         }
         let root_fe_block = u32::from_le_bytes(fsd_sec[404..408].try_into().unwrap());
         let mut ancestors = vec![root_fe_block];
-        parse_udf_dir_tree(&mut file, p_start, root_fe_block, "", 0, &mut ancestors, &mut udf_files)?;
+        parse_udf_dir_tree(
+            &mut file,
+            p_start,
+            root_fe_block,
+            "",
+            0,
+            &mut ancestors,
+            &mut udf_files,
+        )?;
     }
 
     if !has_iso9660_pvd && !has_udf_avdp {
@@ -3270,21 +3338,53 @@ mod tests {
                 build_iso_dir_record(0, SECTOR_SIZE as u32, true, &[0]),
                 build_iso_dir_record(1, 0, false, name.as_bytes()),
             ];
-            let mut file = File::options().read(true).write(true).create(true).truncate(true).open(&image).unwrap();
-            file.write_all(&pack_iso_directory_records(&iso_records)).unwrap();
+            let mut file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&image)
+                .unwrap();
+            file.write_all(&pack_iso_directory_records(&iso_records))
+                .unwrap();
             file.set_len((2 * SECTOR_SIZE) as u64).unwrap();
-            let err = parse_iso_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0,
-                &mut vec![(0, SECTOR_SIZE as u32)], &mut BTreeMap::new()).unwrap_err();
+            let err = parse_iso_dir_tree(
+                &mut file,
+                0,
+                SECTOR_SIZE as u32,
+                "",
+                0,
+                &mut vec![(0, SECTOR_SIZE as u32)],
+                &mut BTreeMap::new(),
+            )
+            .unwrap_err();
             assert!(err.contains("Unsafe disc identifier"), "{name:?}: {err}");
 
             let joliet_records = vec![
                 build_iso_dir_record(0, SECTOR_SIZE as u32, true, &[0]),
-                build_iso_dir_record(1, 0, false, &name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>()),
+                build_iso_dir_record(
+                    1,
+                    0,
+                    false,
+                    &name
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect::<Vec<_>>(),
+                ),
             ];
             file.seek(SeekFrom::Start(0)).unwrap();
-            file.write_all(&pack_iso_directory_records(&joliet_records)).unwrap();
-            let err = parse_joliet_dir_tree(&mut file, 0, SECTOR_SIZE as u32, "", 0,
-                &mut vec![(0, SECTOR_SIZE as u32)], &mut BTreeMap::new()).unwrap_err();
+            file.write_all(&pack_iso_directory_records(&joliet_records))
+                .unwrap();
+            let err = parse_joliet_dir_tree(
+                &mut file,
+                0,
+                SECTOR_SIZE as u32,
+                "",
+                0,
+                &mut vec![(0, SECTOR_SIZE as u32)],
+                &mut BTreeMap::new(),
+            )
+            .unwrap_err();
             assert!(err.contains("Unsafe disc identifier"), "{name:?}: {err}");
         }
         fs::remove_dir_all(dir).unwrap();
@@ -3304,10 +3404,8 @@ mod tests {
 
         // 2. Round-trip multi-extent ISO 9660 and Joliet directory records on disk using a
         //    small 2-sector extent cap so we verify real sector hashing & coalescing fast!
-        let dir = std::env::temp_dir().join(format!(
-            "iso-l3-multi-extent-unit-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("iso-l3-multi-extent-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let img_path = dir.join("multi_extent.bin");
@@ -3383,8 +3481,16 @@ mod tests {
 
         let mut joliet_out = BTreeMap::new();
         let mut janc = vec![(1, SECTOR_SIZE as u32)];
-        parse_joliet_dir_tree(&mut f, 1, SECTOR_SIZE as u32, "", 0, &mut janc, &mut joliet_out)
-            .unwrap();
+        parse_joliet_dir_tree(
+            &mut f,
+            1,
+            SECTOR_SIZE as u32,
+            "",
+            0,
+            &mut janc,
+            &mut joliet_out,
+        )
+        .unwrap();
         assert_eq!(
             joliet_out.get("BigArchive.bin"),
             Some(&(2u32, payload.len() as u64, expected_sha))
@@ -3400,8 +3506,16 @@ mod tests {
         f.write_all(&bad_dir).unwrap();
         f.flush().unwrap();
         let mut bad_out = BTreeMap::new();
-        let err = parse_iso_dir_tree(&mut f, 0, SECTOR_SIZE as u32, "", 0, &mut vec![(0, 2048)], &mut bad_out)
-            .unwrap_err();
+        let err = parse_iso_dir_tree(
+            &mut f,
+            0,
+            SECTOR_SIZE as u32,
+            "",
+            0,
+            &mut vec![(0, 2048)],
+            &mut bad_out,
+        )
+        .unwrap_err();
         assert!(err.contains("Unterminated"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -3409,10 +3523,8 @@ mod tests {
 
     #[test]
     fn pure_udf250_persists_session_count_and_finalized_and_rejects_post_finalize_append() {
-        let dir = std::env::temp_dir().join(format!(
-            "pure-udf250-session-unit-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pure-udf250-session-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let iso_path = dir.join("pure_udf.iso");

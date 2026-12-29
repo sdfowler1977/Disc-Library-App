@@ -16,9 +16,7 @@ use std::sync::OnceLock;
 const MPEG1_BITRATES: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-const MPEG2_BITRATES: [u32; 15] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+const MPEG2_BITRATES: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 const SLEN1_MPEG1: [u8; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4];
 const SLEN2_MPEG1: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3];
 const PRETAB: [u8; 22] = [
@@ -30,39 +28,23 @@ const ALIAS_CI: [f64; 8] = [
 
 /// ISO/IEC 11172-3 Table B.3 synthesis window half (`D[0..=256]` scaled by 65536).
 pub(crate) const SYNTH_WINDOW_257: [i32; 257] = [
-    0, -1, -1, -1, -1, -1, -1, -2,
-    -2, -2, -2, -3, -3, -4, -4, -5,
-    -5, -6, -7, -7, -8, -9, -10, -11,
-    -13, -14, -16, -17, -19, -21, -24, -26,
-    -29, -31, -35, -38, -41, -45, -49, -53,
-    -58, -63, -68, -73, -79, -85, -91, -97,
-    -104, -111, -117, -125, -132, -139, -147, -154,
-    -161, -169, -176, -183, -190, -196, -202, -208,
-    213, 218, 222, 225, 227, 228, 228, 227,
-    224, 221, 215, 208, 200, 189, 177, 163,
-    146, 127, 106, 83, 57, 29, -2, -36,
-    -72, -111, -153, -197, -244, -294, -347, -401,
-    -459, -519, -581, -645, -711, -779, -848, -919,
-    -991, -1064, -1137, -1210, -1283, -1356, -1428, -1498,
-    -1567, -1634, -1698, -1759, -1817, -1870, -1919, -1962,
-    -2001, -2032, -2057, -2075, -2085, -2087, -2080, -2063,
-    2037, 2000, 1952, 1893, 1822, 1739, 1644, 1535,
-    1414, 1280, 1131, 970, 794, 605, 402, 185,
-    -45, -288, -545, -814, -1095, -1388, -1692, -2006,
-    -2330, -2663, -3004, -3351, -3705, -4063, -4425, -4788,
-    -5153, -5517, -5879, -6237, -6589, -6935, -7271, -7597,
-    -7910, -8209, -8491, -8755, -8998, -9219, -9416, -9585,
-    -9727, -9838, -9916, -9959, -9966, -9935, -9863, -9750,
-    -9592, -9389, -9139, -8840, -8492, -8092, -7640, -7134,
-    6574, 5959, 5288, 4561, 3776, 2935, 2037, 1082,
-    70, -998, -2122, -3300, -4533, -5818, -7154, -8540,
-    -9975, -11455, -12980, -14548, -16155, -17799, -19478, -21189,
-    -22929, -24694, -26482, -28289, -30112, -31947, -33791, -35640,
-    -37489, -39336, -41176, -43006, -44821, -46617, -48390, -50137,
-    -51853, -53534, -55178, -56778, -58333, -59838, -61289, -62684,
-    -64019, -65290, -66494, -67629, -68692, -69679, -70590, -71420,
-    -72169, -72835, -73415, -73908, -74313, -74630, -74856, -74992,
-    75038,
+    0, -1, -1, -1, -1, -1, -1, -2, -2, -2, -2, -3, -3, -4, -4, -5, -5, -6, -7, -7, -8, -9, -10,
+    -11, -13, -14, -16, -17, -19, -21, -24, -26, -29, -31, -35, -38, -41, -45, -49, -53, -58, -63,
+    -68, -73, -79, -85, -91, -97, -104, -111, -117, -125, -132, -139, -147, -154, -161, -169, -176,
+    -183, -190, -196, -202, -208, 213, 218, 222, 225, 227, 228, 228, 227, 224, 221, 215, 208, 200,
+    189, 177, 163, 146, 127, 106, 83, 57, 29, -2, -36, -72, -111, -153, -197, -244, -294, -347,
+    -401, -459, -519, -581, -645, -711, -779, -848, -919, -991, -1064, -1137, -1210, -1283, -1356,
+    -1428, -1498, -1567, -1634, -1698, -1759, -1817, -1870, -1919, -1962, -2001, -2032, -2057,
+    -2075, -2085, -2087, -2080, -2063, 2037, 2000, 1952, 1893, 1822, 1739, 1644, 1535, 1414, 1280,
+    1131, 970, 794, 605, 402, 185, -45, -288, -545, -814, -1095, -1388, -1692, -2006, -2330, -2663,
+    -3004, -3351, -3705, -4063, -4425, -4788, -5153, -5517, -5879, -6237, -6589, -6935, -7271,
+    -7597, -7910, -8209, -8491, -8755, -8998, -9219, -9416, -9585, -9727, -9838, -9916, -9959,
+    -9966, -9935, -9863, -9750, -9592, -9389, -9139, -8840, -8492, -8092, -7640, -7134, 6574, 5959,
+    5288, 4561, 3776, 2935, 2037, 1082, 70, -998, -2122, -3300, -4533, -5818, -7154, -8540, -9975,
+    -11455, -12980, -14548, -16155, -17799, -19478, -21189, -22929, -24694, -26482, -28289, -30112,
+    -31947, -33791, -35640, -37489, -39336, -41176, -43006, -44821, -46617, -48390, -50137, -51853,
+    -53534, -55178, -56778, -58333, -59838, -61289, -62684, -64019, -65290, -66494, -67629, -68692,
+    -69679, -70590, -71420, -72169, -72835, -73415, -73908, -74313, -74630, -74856, -74992, 75038,
 ];
 
 #[derive(Clone, Copy)]
@@ -697,7 +679,11 @@ fn decode_huffman(
         (r1, r2)
     };
 
-    let regions = [(0, r1, g.table_select[0]), (r1, r2, g.table_select[1]), (r2, big_end, g.table_select[2])];
+    let regions = [
+        (0, r1, g.table_select[0]),
+        (r1, r2, g.table_select[1]),
+        (r2, big_end, g.table_select[2]),
+    ];
     let mut idx = 0usize;
     for (start, end, table_id) in regions {
         idx = start;
@@ -838,9 +824,8 @@ fn requantize(
                 let width = sfb_s[sfb + 1] - sfb_s[sfb];
                 for w in 0..3 {
                     let s = if sfb < 12 { sf.short[sfb][w] } else { 0 };
-                    let exp = base_gain
-                        - 2.0 * f64::from(g.subblock_gain[w])
-                        - sf_mult * f64::from(s);
+                    let exp =
+                        base_gain - 2.0 * f64::from(g.subblock_gain[w]) - sf_mult * f64::from(s);
                     let scale = 2.0f64.powf(exp);
                     for _ in 0..width {
                         if i < nonzero_end && is[i] != 0 {
@@ -855,9 +840,8 @@ fn requantize(
                 let width = sfb_s[sfb + 1] - sfb_s[sfb];
                 for w in 0..3 {
                     let s = if sfb < 12 { sf.short[sfb][w] } else { 0 };
-                    let exp = base_gain
-                        - 2.0 * f64::from(g.subblock_gain[w])
-                        - sf_mult * f64::from(s);
+                    let exp =
+                        base_gain - 2.0 * f64::from(g.subblock_gain[w]) - sf_mult * f64::from(s);
                     let scale = 2.0f64.powf(exp);
                     for _ in 0..width {
                         if i < nonzero_end && is[i] != 0 {
@@ -1133,8 +1117,7 @@ fn inspect_xing_vbri_frame(hdr: &Mp3Header, frame: &[u8]) -> Option<(usize, usiz
     let hdr_bytes = 4 + if hdr.crc_protected { 2 } else { 0 };
     let xing_off = hdr_bytes + hdr.side_info_len;
     if xing_off + 8 <= frame.len()
-        && (&frame[xing_off..xing_off + 4] == b"Xing"
-            || &frame[xing_off..xing_off + 4] == b"Info")
+        && (&frame[xing_off..xing_off + 4] == b"Xing" || &frame[xing_off..xing_off + 4] == b"Info")
     {
         let flags = u32::from_be_bytes([
             frame[xing_off + 4],
@@ -1156,9 +1139,7 @@ fn inspect_xing_vbri_frame(hdr: &Mp3Header, frame: &[u8]) -> Option<(usize, usiz
             p += 4;
         }
         // Encoder info tag (optional): encoder delay (12 bits) + padding (12 bits) at p + 21..p + 24.
-        if p + 24 <= frame.len()
-            && (&frame[p..p + 4] == b"LAME" || &frame[p..p + 4] == b"Lavc")
-        {
+        if p + 24 <= frame.len() && (&frame[p..p + 4] == b"LAME" || &frame[p..p + 4] == b"Lavc") {
             let b0 = usize::from(frame[p + 21]);
             let b1 = usize::from(frame[p + 22]);
             let b2 = usize::from(frame[p + 23]);
@@ -1597,8 +1578,10 @@ mod tests {
         for i in 0..sr {
             let t = i as f64 / sr as f64;
             // Asymmetric multi-harmonic waveform (tests exact phase polarity, pitch, and multi-tone fidelity).
-            let l = (0.35 * (2.0 * PI * 440.0 * t).sin() + 0.15 * (2.0 * PI * 880.0 * t).cos()) as f32;
-            let r = (0.35 * (2.0 * PI * 660.0 * t).sin() + 0.15 * (2.0 * PI * 1320.0 * t).cos()) as f32;
+            let l =
+                (0.35 * (2.0 * PI * 440.0 * t).sin() + 0.15 * (2.0 * PI * 880.0 * t).cos()) as f32;
+            let r =
+                (0.35 * (2.0 * PI * 660.0 * t).sin() + 0.15 * (2.0 * PI * 1320.0 * t).cos()) as f32;
             stereo.push([l, r]);
         }
         let (mp3_bytes, kbps, frames) = encode_stereo_44k1_to_mp3(&stereo, 192).unwrap();
@@ -1608,8 +1591,16 @@ mod tests {
         let dec = decode_mp3_bytes(&mp3_bytes, Path::new("mem.mp3")).unwrap();
         assert_eq!(dec.sample_rate, 44_100);
         assert_eq!(dec.channels, 2);
-        let dec_l: Vec<f64> = dec.samples.chunks_exact(2).map(|c| f64::from(c[0])).collect();
-        let dec_r: Vec<f64> = dec.samples.chunks_exact(2).map(|c| f64::from(c[1])).collect();
+        let dec_l: Vec<f64> = dec
+            .samples
+            .chunks_exact(2)
+            .map(|c| f64::from(c[0]))
+            .collect();
+        let dec_r: Vec<f64> = dec
+            .samples
+            .chunks_exact(2)
+            .map(|c| f64::from(c[1]))
+            .collect();
         let src_l: Vec<f64> = stereo.iter().map(|s| f64::from(s[0])).collect();
         let src_r: Vec<f64> = stereo.iter().map(|s| f64::from(s[1])).collect();
 

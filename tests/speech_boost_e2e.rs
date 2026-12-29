@@ -155,9 +155,17 @@ fn the_extra_track_is_written_beside_the_untouched_original() {
     assert_eq!(report["detail"]["enabled"], json!(true), "{report}");
     assert_eq!(report["detail"]["original_tracks"], json!(1), "{report}");
     assert_eq!(report["detail"]["extra_track_index"], json!(1), "{report}");
-    assert_eq!(report["detail"]["default_track_index"], json!(0), "{report}");
+    assert_eq!(
+        report["detail"]["default_track_index"],
+        json!(0),
+        "{report}"
+    );
     assert_eq!(report["detail"]["source_track"], json!(0), "{report}");
-    assert_eq!(report["detail"]["track_name"], json!("Speech Boost"), "{report}");
+    assert_eq!(
+        report["detail"]["track_name"],
+        json!("Speech Boost"),
+        "{report}"
+    );
     assert_eq!(report["detail"]["language"], json!("eng"), "{report}");
     assert_eq!(report["sample_rate"], json!(48_000), "{report}");
     assert_eq!(report["frames"], json!(96_000), "{report}");
@@ -165,7 +173,11 @@ fn the_extra_track_is_written_beside_the_untouched_original() {
     // The container really carries the extra track: Matroska writes each
     // track's name, so the derivation's name is on disk.
     let bytes = fs::read(&output).unwrap();
-    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "not a Matroska file");
+    assert_eq!(
+        &bytes[0..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "not a Matroska file"
+    );
     assert!(
         bytes.windows(12).any(|w| w == b"Speech Boost"),
         "the extra track's name is not in the container"
@@ -225,8 +237,14 @@ fn default_lift_preserves_peaks_without_clipping_on_loud_speech() {
     assert_eq!(report["detail"]["limited"], json!(true), "{report}");
     let peak_after = report["detail"]["peak_after_db"].as_f64().unwrap();
     let tp_after = report["detail"]["true_peak_after_dbtp"].as_f64().unwrap();
-    assert!(peak_after <= -1.0 + 1e-2, "derived sample peak exceeded ceiling: {report}");
-    assert!(tp_after <= -1.0 + 1e-2, "derived true peak exceeded ceiling: {report}");
+    assert!(
+        peak_after <= -1.0 + 1e-2,
+        "derived sample peak exceeded ceiling: {report}"
+    );
+    assert!(
+        tp_after <= -1.0 + 1e-2,
+        "derived true peak exceeded ceiling: {report}"
+    );
 
     // Reload the written Matroska/FLAC container and verify the extra track is
     // non-default at index 1 and stays strictly unclipped below 0 dBTP.
@@ -238,8 +256,14 @@ fn default_lift_preserves_peaks_without_clipping_on_loud_speech() {
     assert_eq!(tracks[1]["name"], json!("Speech Boost"), "{reloaded}");
     let reloaded_peak = tracks[1]["loudness"]["sample_peak"].as_f64().unwrap();
     let reloaded_tp = tracks[1]["loudness"]["max_true_peak"].as_f64().unwrap();
-    assert!(reloaded_peak <= -0.95, "reloaded FLAC sample peak clipped: {reloaded}");
-    assert!(reloaded_tp <= -0.9, "reloaded FLAC true peak clipped: {reloaded}");
+    assert!(
+        reloaded_peak <= -0.95,
+        "reloaded FLAC sample peak clipped: {reloaded}"
+    );
+    assert!(
+        reloaded_tp <= -0.9,
+        "reloaded FLAC true peak clipped: {reloaded}"
+    );
 
     // Custom ceiling and limiter bypass remain runtime-configurable.
     let custom_out = dir.join("boosted-ceiling-3.mka");
@@ -343,10 +367,7 @@ fn disabling_the_extra_track_writes_only_the_original() {
 
     assert_eq!(report["audio_tracks"], json!(1), "{report}");
     assert_eq!(report["detail"]["enabled"], json!(false), "{report}");
-    assert!(
-        report["detail"]["extra_track_index"].is_null(),
-        "{report}"
-    );
+    assert!(report["detail"]["extra_track_index"].is_null(), "{report}");
 
     let bytes = fs::read(&output).unwrap();
     assert!(
@@ -661,7 +682,10 @@ fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
     again["output"] = json!(dir.join("cli.mka"));
     let expected = cli(&dir, &["--speech-boost", &again.to_string()]);
     let served_output = &served["structuredContent"];
-    assert_eq!(served_output["audio_tracks"], expected["audio_tracks"], "{served}");
+    assert_eq!(
+        served_output["audio_tracks"], expected["audio_tracks"],
+        "{served}"
+    );
     assert_eq!(
         served_output["detail"]["boost_db"], expected["detail"]["boost_db"],
         "{served}"
@@ -692,10 +716,7 @@ fn the_operations_widget_carries_the_contract_with_a_valid_digest() {
         .as_str()
         .expect("the widget carries a content digest")
         .to_owned();
-    document
-        .as_object_mut()
-        .unwrap()
-        .remove("content_digest");
+    document.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&document).expect("canonical sorted-key JSON");
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
     assert_eq!(
@@ -777,7 +798,8 @@ impl Endpoint {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         self.raw_body(&body)["result"].clone()
     }
 

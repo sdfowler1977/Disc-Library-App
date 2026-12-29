@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::net::SocketAddr;
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use disc_library::simulcast_failover::{
@@ -201,7 +201,9 @@ impl Endpoint {
                             stream_id = value.to_owned();
                         } else if key.eq_ignore_ascii_case("mode") {
                             if !matches!(value, "caller" | "listener" | "rendezvous" | "live") {
-                                return Err("SRT mode must be caller, listener or rendezvous".into());
+                                return Err(
+                                    "SRT mode must be caller, listener or rendezvous".into()
+                                );
                             }
                             mode = Some(if value == "live" { "caller" } else { value }.to_owned());
                         }
@@ -233,9 +235,19 @@ impl Endpoint {
                 let app = segments[0].to_owned();
                 let stream = segments[1..].join("/");
                 if scheme == "rtmps" {
-                    Ok(Endpoint::Rtmps { host, port, app, stream })
+                    Ok(Endpoint::Rtmps {
+                        host,
+                        port,
+                        app,
+                        stream,
+                    })
                 } else {
-                    Ok(Endpoint::Rtmp { host, port, app, stream })
+                    Ok(Endpoint::Rtmp {
+                        host,
+                        port,
+                        app,
+                        stream,
+                    })
                 }
             }
         }
@@ -868,7 +880,14 @@ pub fn rtmp_chunk_message(
     if !(1..=0x00FF_FFFF).contains(&chunk_size) {
         return Err(format!("The RTMP chunk size {chunk_size} is out of range"));
     }
-    let mut out = rtmp_message_header(0, csid, timestamp, payload.len() as u32, msg_type, stream_id)?;
+    let mut out = rtmp_message_header(
+        0,
+        csid,
+        timestamp,
+        payload.len() as u32,
+        msg_type,
+        stream_id,
+    )?;
     let extended = timestamp >= 0x00FF_FFFF;
     let mut first = true;
     for block in payload.chunks(chunk_size as usize) {
@@ -996,7 +1015,10 @@ fn read_basic_header<S: Read>(stream: &mut S) -> R<(u8, u32)> {
         Ok((fmt, read_n(stream, 1)?[0] as u32 + 64))
     } else if csid == 1 {
         // Two extra bytes, little-endian: channel 64..65599.
-        Ok((fmt, u16::from_le_bytes(read_n(stream, 2)?.try_into().unwrap()) as u32 + 64))
+        Ok((
+            fmt,
+            u16::from_le_bytes(read_n(stream, 2)?.try_into().unwrap()) as u32 + 64,
+        ))
     } else {
         Ok((fmt, csid))
     }
@@ -1385,10 +1407,7 @@ impl RtmpConnection {
             }
             connect_fields.push(("fourCcList", amf0_strict_array(&fourccs)));
         }
-        self.command(
-            "connect",
-            &[amf0_number(1.0), amf0_object(&connect_fields)],
-        )?;
+        self.command("connect", &[amf0_number(1.0), amf0_object(&connect_fields)])?;
         let reply = self.command("createStream", &[amf0_number(2.0), amf0_null()])?;
         if let Some(id) = parse_stream_id(&reply) {
             if id > 0 {
@@ -1417,15 +1436,24 @@ impl RtmpConnection {
             fields.push(("width", amf0_number(f64::from(meta.width))));
             fields.push(("height", amf0_number(f64::from(meta.height))));
             fields.push(("framerate", amf0_number(f64::from(meta.fps.max(1)))));
-            fields.push(("videocodecid", amf0_number(meta.video_codec.amf_videocodecid())));
-            fields.push(("videodatarate", amf0_number(f64::from(meta.video_bitrate_kbps))));
+            fields.push((
+                "videocodecid",
+                amf0_number(meta.video_codec.amf_videocodecid()),
+            ));
+            fields.push((
+                "videodatarate",
+                amf0_number(f64::from(meta.video_bitrate_kbps)),
+            ));
         }
         if tracks.audio {
             fields.push(("audiocodecid", amf0_number(10.0))); // AAC
             fields.push(("audiosamplerate", amf0_number(48_000.0)));
             fields.push(("audiosamplesize", amf0_number(16.0)));
             fields.push(("stereo", amf0_bool(true)));
-            fields.push(("audiodatarate", amf0_number(f64::from(meta.audio_bitrate_kbps))));
+            fields.push((
+                "audiodatarate",
+                amf0_number(f64::from(meta.audio_bitrate_kbps)),
+            ));
         }
         let mut payload = amf0_string("@setDataFrame");
         payload.extend_from_slice(&amf0_string("onMetaData"));
@@ -1469,7 +1497,8 @@ pub struct RtmpStreamSink {
     audio_tracks: u32,
     aac_encoder: crate::media_pipeline::aac::AacPcmStream,
     aac_config_sent: bool,
-    aux_audio_tracks: std::collections::BTreeMap<u8, (crate::media_pipeline::aac::AacPcmStream, bool)>,
+    aux_audio_tracks:
+        std::collections::BTreeMap<u8, (crate::media_pipeline::aac::AacPcmStream, bool)>,
     video_config_cache: Option<Vec<u8>>,
     needs_keyframe: bool,
     recovery: crate::streaming_outputs::ReconnectController,
@@ -1482,12 +1511,18 @@ pub struct RtmpStreamSink {
 fn rtmp_reconnect_policy() -> crate::streaming_outputs::ReconnectPolicy {
     if let Ok(reg) = crate::engine_cli::runtime_settings() {
         let auto = reg.get_bool("stream.auto_reconnect").unwrap_or(true);
-        let delay_ms = (reg.get_int("stream.reconnect_delay_sec").unwrap_or(2).max(1) as u64)
+        let delay_ms = (reg
+            .get_int("stream.reconnect_delay_sec")
+            .unwrap_or(2)
+            .max(1) as u64)
             .saturating_mul(1_000);
         let max_retries = if !auto {
             Some(0u32)
         } else {
-            let r = reg.get_int("stream.reconnect_max_retries").unwrap_or(20).max(0);
+            let r = reg
+                .get_int("stream.reconnect_max_retries")
+                .unwrap_or(20)
+                .max(0);
             (r > 0).then_some(r as u32)
         };
         if let Ok(p) = crate::streaming_outputs::ReconnectPolicy::new(
@@ -1608,7 +1643,8 @@ impl RtmpStreamSink {
                         now,
                         None,
                     );
-                    if let (Some(backup_ep), FailoverEndpoint::Backup) = (backup, decision.endpoint) {
+                    if let (Some(backup_ep), FailoverEndpoint::Backup) = (backup, decision.endpoint)
+                    {
                         open_conn(backup_ep).map_err(|backup_err| {
                             format!("{primary_err}; backup endpoint also refused: {backup_err}")
                         })?
@@ -1623,7 +1659,9 @@ impl RtmpStreamSink {
                         Ok(conn) => conn,
                         Err(backup_err) => {
                             let conn = open_conn(primary).map_err(|primary_err| {
-                                format!("{backup_err}; primary endpoint also refused: {primary_err}")
+                                format!(
+                                    "{backup_err}; primary endpoint also refused: {primary_err}"
+                                )
                             })?;
                             failover.active = FailoverEndpoint::Primary;
                             failover.primary_failures = 0;
@@ -1709,7 +1747,9 @@ impl RtmpStreamSink {
     }
 
     pub fn stream_id(&self) -> u32 {
-        self.connection.as_ref().map_or(0, RtmpConnection::stream_id)
+        self.connection
+            .as_ref()
+            .map_or(0, RtmpConnection::stream_id)
     }
 
     pub fn dropped_packets(&self) -> u64 {
@@ -1842,7 +1882,8 @@ impl RtmpStreamSink {
                     self.failover.primary_failures = 0;
                     self.failover.failbacks = self.failover.failbacks.saturating_add(1);
                     self.failover.last_reason =
-                        "the backup endpoint lost its connection; failed back to primary".to_string();
+                        "the backup endpoint lost its connection; failed back to primary"
+                            .to_string();
                     self.failover.switched_at_ms = now_unix;
                     self.connection = Some(conn);
                     self.recovery.reset("rtmp");
@@ -1947,7 +1988,11 @@ impl RtmpStreamSink {
                     .spawn(move || {
                         let res = (|| -> R<(FailoverEndpoint, RtmpConnection)> {
                             let mut conn = RtmpConnection::connect_endpoint(&endpoint, timeout)?;
-                            conn.publish_with_capabilities(&endpoint, meta.video_codec, multitrack_audio)?;
+                            conn.publish_with_capabilities(
+                                &endpoint,
+                                meta.video_codec,
+                                multitrack_audio,
+                            )?;
                             conn.send_metadata(tracks, meta)?;
                             Ok((target_kind, conn))
                         })();
@@ -2130,18 +2175,19 @@ impl PacketSink for RtmpStreamSink {
             }
             let aux_ids: Vec<u8> = self.aux_audio_tracks.keys().copied().collect();
             for track_id in aux_ids {
-                let (asc_opt, tail) = if let Some((enc, sent)) = self.aux_audio_tracks.get_mut(&track_id) {
-                    let tail = enc.finish();
-                    let asc = if !tail.is_empty() && !*sent {
-                        *sent = true;
-                        Some(enc.audio_specific_config())
+                let (asc_opt, tail) =
+                    if let Some((enc, sent)) = self.aux_audio_tracks.get_mut(&track_id) {
+                        let tail = enc.finish();
+                        let asc = if !tail.is_empty() && !*sent {
+                            *sent = true;
+                            Some(enc.audio_specific_config())
+                        } else {
+                            None
+                        };
+                        (asc, tail)
                     } else {
-                        None
+                        (None, Vec::new())
                     };
-                    (asc, tail)
-                } else {
-                    (None, Vec::new())
-                };
                 if let Some(asc) = asc_opt {
                     let seq = flv_enhanced_audio_multitrack_sequence_header(track_id, &asc);
                     let _ = self.write_rtmp(RTMP_MSG_AUDIO, 4, 0, &seq);
@@ -2173,32 +2219,43 @@ fn configured_srt_transport() -> R<(crate::transport_srt::TransportConfig, Durat
     let settings = crate::engine_cli::runtime_settings()?;
     let number = |name: &str| -> R<u64> {
         if let Some((variable, raw)) = crate::overrides::studio_environment(name)? {
-            return raw.parse::<u64>().map_err(|_| format!("{variable} must be a positive integer"));
+            return raw
+                .parse::<u64>()
+                .map_err(|_| format!("{variable} must be a positive integer"));
         }
         let value = settings.get_int(name).map_err(|e| e.to_string())?;
         u64::try_from(value).map_err(|_| format!("{name} must be nonnegative"))
     };
-    let mut latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    let mut latency =
+        u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
     if let Ok((val, origin)) = settings.get_with_origin("stream.low_latency_network") {
         if matches!(
             origin,
             disc_library::settings_registry::Origin::UserOverride
                 | disc_library::settings_registry::Origin::Profile
                 | disc_library::settings_registry::Origin::CliOrServeSession
-        ) && settings.get_with_origin("srt.latency_ms").is_ok_and(|(_, o)| {
-            o == disc_library::settings_registry::Origin::BuiltInDefault
-        }) {
+        ) && settings
+            .get_with_origin("srt.latency_ms")
+            .is_ok_and(|(_, o)| o == disc_library::settings_registry::Origin::BuiltInDefault)
+        {
             if val.as_bool() == Some(false) {
                 latency = latency.saturating_mul(2).max(240);
             }
         }
     }
     let mtu = usize::try_from(number("srt.mtu")?).map_err(|_| "invalid SRT MTU")?;
-    let window = usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
+    let window =
+        usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
     let timeout_ms = number("srt.timeout_ms")?;
     let timeout = Duration::from_millis(timeout_ms);
-    let config = crate::transport_srt::TransportConfig::new(latency, timeout_ms,
-        mtu, 0, crate::transport_srt::FecMatrix::new(2, 2)?, window)?;
+    let config = crate::transport_srt::TransportConfig::new(
+        latency,
+        timeout_ms,
+        mtu,
+        0,
+        crate::transport_srt::FecMatrix::new(2, 2)?,
+        window,
+    )?;
     Ok((config, timeout))
 }
 
@@ -2282,8 +2339,8 @@ pub fn srt_fragment(
 /// socket; this white-room path sends datagrams straight after connecting,
 /// which is what the engine's own receive side reads.
 pub fn connect_srt(endpoint: &Endpoint, timeout: Duration) -> R<UdpSocket> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .map_err(|e| format!("Could not bind the SRT socket: {e}"))?;
+    let socket =
+        UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("Could not bind the SRT socket: {e}"))?;
     socket
         .set_write_timeout(Some(timeout))
         .map_err(|e| format!("Could not set the SRT write timeout: {e}"))?;
@@ -2310,7 +2367,8 @@ pub struct SrtStreamSink {
     needs_keyframe: bool,
     dropped_packets: u64,
     wire_bytes_sent: u64,
-    reconnect_result: Option<std::sync::mpsc::Receiver<R<(FailoverEndpoint, crate::stream::LiveLink)>>>,
+    reconnect_result:
+        Option<std::sync::mpsc::Receiver<R<(FailoverEndpoint, crate::stream::LiveLink)>>>,
 }
 
 #[derive(Clone)]
@@ -2324,22 +2382,31 @@ struct SrtConnection {
 
 impl SrtConnection {
     fn from_endpoint(endpoint: &Endpoint, requested_timeout: Duration) -> R<Self> {
-        let Endpoint::Srt { mode, .. } = endpoint else { return Err("SRT endpoint required".into()); };
+        let Endpoint::Srt { mode, .. } = endpoint else {
+            return Err("SRT endpoint required".into());
+        };
         let settings = crate::engine_cli::runtime_settings()?;
         let text = |key: &str| -> R<String> {
-            if let Some((_, value)) = crate::overrides::studio_environment(key)? { return Ok(value); }
+            if let Some((_, value)) = crate::overrides::studio_environment(key)? {
+                return Ok(value);
+            }
             settings.get_text(key).map_err(|e| e.to_string())
         };
-        let role_text = mode.as_deref().filter(|s| !s.is_empty())
-            .map(str::to_owned).unwrap_or(text("srt.role")?);
+        let role_text = mode
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(text("srt.role")?);
         let role = match role_text.as_str() {
             "" | "caller" => crate::transport_srt::PeerRole::Caller,
             "listener" => crate::transport_srt::PeerRole::Listener,
             "rendezvous" => crate::transport_srt::PeerRole::Rendezvous,
             _ => return Err("SRT role must be caller, listener or rendezvous".into()),
         };
-        let endpoint_addr = (endpoint.host(), endpoint.port()).to_socket_addrs()
-            .map_err(|e| format!("resolve SRT endpoint: {e}"))?.next()
+        let endpoint_addr = (endpoint.host(), endpoint.port())
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve SRT endpoint: {e}"))?
+            .next()
             .ok_or("SRT endpoint has no address")?;
         let bind_text = text("srt.bind")?;
         let stream_bind_ip = settings.get_text("stream.bind_ip").unwrap_or_default();
@@ -2357,17 +2424,35 @@ impl SrtConnection {
                     }
                 }
                 crate::transport_srt::PeerRole::Listener => endpoint_addr,
-                crate::transport_srt::PeerRole::Rendezvous =>
-                    return Err("SRT rendezvous requires srt.bind".into()),
+                crate::transport_srt::PeerRole::Rendezvous => {
+                    return Err("SRT rendezvous requires srt.bind".into())
+                }
             }
-        } else { bind_text.parse().map_err(|e| format!("invalid srt.bind: {e}"))? };
+        } else {
+            bind_text
+                .parse()
+                .map_err(|e| format!("invalid srt.bind: {e}"))?
+        };
         let peer_text = text("srt.peer")?;
         let peer = if !peer_text.trim().is_empty() {
-            Some(peer_text.parse().map_err(|e| format!("invalid srt.peer: {e}"))?)
-        } else if role == crate::transport_srt::PeerRole::Listener { None }
-        else { Some(endpoint_addr) };
+            Some(
+                peer_text
+                    .parse()
+                    .map_err(|e| format!("invalid srt.peer: {e}"))?,
+            )
+        } else if role == crate::transport_srt::PeerRole::Listener {
+            None
+        } else {
+            Some(endpoint_addr)
+        };
         let (config, configured_timeout) = configured_srt_transport()?;
-        Ok(Self { role, bind, peer, config, timeout: requested_timeout.max(configured_timeout) })
+        Ok(Self {
+            role,
+            bind,
+            peer,
+            config,
+            timeout: requested_timeout.max(configured_timeout),
+        })
     }
 
     fn open(&self, passphrase: &str) -> R<crate::stream::LiveLink> {
@@ -2381,7 +2466,8 @@ impl SrtConnection {
             if let Some(peer) = self.peer {
                 options = options.with_peer(peer);
             }
-            let mut socket = crate::transport_srt::SocketLink::connect(options, self.config.clone())?;
+            let mut socket =
+                crate::transport_srt::SocketLink::connect(options, self.config.clone())?;
             socket.handshake(self.timeout)?;
             Ok(crate::stream::LiveLink::from_established_socket(socket))
         } else {
@@ -2407,7 +2493,8 @@ impl SrtStreamSink {
 
     pub fn connect(endpoint: &Endpoint, tracks: StreamTracks, timeout: Duration) -> R<Self> {
         let passphrase = crate::engine_cli::stream_passphrase()?
-            .filter(|s| !s.is_empty()).ok_or("SRT passphrase is not configured")?;
+            .filter(|s| !s.is_empty())
+            .ok_or("SRT passphrase is not configured")?;
         Self::connect_with_passphrase(endpoint, tracks, &passphrase, timeout)
     }
 
@@ -2511,7 +2598,10 @@ impl SrtStreamSink {
             use disc_library::settings_registry::Origin;
             let explicit = |k: &str| {
                 reg.get_with_origin(k).is_ok_and(|(_, o)| {
-                    matches!(o, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession)
+                    matches!(
+                        o,
+                        Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
+                    )
                 })
             };
             if explicit("stream.auto_reconnect")
@@ -2519,15 +2609,27 @@ impl SrtStreamSink {
                 || explicit("stream.reconnect_max_retries")
             {
                 let auto = reg.get_bool("stream.auto_reconnect").unwrap_or(true);
-                let delay_ms = (reg.get_int("stream.reconnect_delay_sec").unwrap_or(2).max(1) as u64)
+                let delay_ms = (reg
+                    .get_int("stream.reconnect_delay_sec")
+                    .unwrap_or(2)
+                    .max(1) as u64)
                     .saturating_mul(1_000);
                 let max_retries = if !auto {
                     Some(0u32)
                 } else {
-                    let r = reg.get_int("stream.reconnect_max_retries").unwrap_or(20).max(0);
+                    let r = reg
+                        .get_int("stream.reconnect_max_retries")
+                        .unwrap_or(20)
+                        .max(0);
                     (r > 0).then_some(r as u32)
                 };
-                crate::streaming_outputs::ReconnectPolicy::new(max_retries, delay_ms, 2.0, None, 0.0)?
+                crate::streaming_outputs::ReconnectPolicy::new(
+                    max_retries,
+                    delay_ms,
+                    2.0,
+                    None,
+                    0.0,
+                )?
             } else {
                 crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?
             }
@@ -2627,7 +2729,9 @@ impl SrtStreamSink {
         if self.studio_pcm && packet.kind == PacketKind::Audio && packet.bytes.len() > BLOCK {
             for (index, bytes) in packet.bytes.chunks(BLOCK).enumerate() {
                 let remaining = packet.bytes.len() - index * BLOCK - bytes.len();
-                let pts = packet.pts_ms.saturating_sub((remaining / BYTES_PER_MS) as u64);
+                let pts = packet
+                    .pts_ms
+                    .saturating_sub((remaining / BYTES_PER_MS) as u64);
                 self.send_live_kind(3, pts, bytes.to_vec())?;
             }
             return Ok(());
@@ -2744,8 +2848,17 @@ impl SrtStreamSink {
                 return Err(msg);
             }
         }
-        let live = crate::stream::LivePacket { kind, pts_ms, payload };
-        match self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
+        let live = crate::stream::LivePacket {
+            kind,
+            pts_ms,
+            payload,
+        };
+        match self
+            .link
+            .as_mut()
+            .ok_or("SRT link disconnected")?
+            .send(&live)
+        {
             Ok(written) => {
                 self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(written as u64);
                 Ok(())
@@ -2757,10 +2870,14 @@ impl SrtStreamSink {
         }
     }
 
-    pub fn dropped_packets(&self) -> u64 { self.dropped_packets }
+    pub fn dropped_packets(&self) -> u64 {
+        self.dropped_packets
+    }
 
     /// Cumulative SRT datagram wire bytes written by this sink.
-    pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
+    pub fn wire_bytes_sent(&self) -> u64 {
+        self.wire_bytes_sent
+    }
 
     /// The round-trip time the last SRT acknowledgement measured, in
     /// milliseconds, or `None` while no acknowledgement has arrived or the
@@ -2794,7 +2911,8 @@ impl SrtStreamSink {
                 measurement_sources: MetricSources {
                     rtt_ms: rtt_ms.map(|_| MetricOrigin::ReceiverMeasured),
                     jitter_ms: jitter_ms.map(|_| MetricOrigin::ReceiverMeasured),
-                    packet_loss_percent: packet_loss_percent.map(|_| MetricOrigin::ReceiverMeasured),
+                    packet_loss_percent: packet_loss_percent
+                        .map(|_| MetricOrigin::ReceiverMeasured),
                     bitrate_kbps: bitrate_kbps.map(|_| MetricOrigin::LocalEstimate),
                     dropped_frames: Some(MetricOrigin::LocalEstimate),
                     send_buffer_percent: Some(MetricOrigin::LocalEstimate),
@@ -2878,7 +2996,9 @@ impl SrtStreamSink {
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         match self.recovery.poll("srt", now_ms)? {
             ReconnectPoll::Waiting => {}
-            ReconnectPoll::GivenUp { .. } => return Err("SRT_RETRYABLE: retry policy exhausted".into()),
+            ReconnectPoll::GivenUp { .. } => {
+                return Err("SRT_RETRYABLE: retry policy exhausted".into())
+            }
             ReconnectPoll::Due(_) => {
                 let now_unix = now_unix_ms();
                 let has_backup = self.backup_connection.is_some();
@@ -2899,9 +3019,12 @@ impl SrtStreamSink {
                     ),
                 };
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                std::thread::Builder::new().name("srt-reconnect".into()).spawn(move || {
-                    let _ = sender.send(connection.open(&passphrase).map(|l| (target_kind, l)));
-                }).map_err(|error| format!("SRT_RETRYABLE: start reconnect: {error}"))?;
+                std::thread::Builder::new()
+                    .name("srt-reconnect".into())
+                    .spawn(move || {
+                        let _ = sender.send(connection.open(&passphrase).map(|l| (target_kind, l)));
+                    })
+                    .map_err(|error| format!("SRT_RETRYABLE: start reconnect: {error}"))?;
                 self.reconnect_result = Some(receiver);
             }
         }
@@ -2958,12 +3081,22 @@ impl Drop for SrtStreamSource {
 }
 
 impl SrtStreamSource {
-    pub fn open(role: crate::transport_srt::PeerRole, bind: std::net::SocketAddr,
-                peer: Option<std::net::SocketAddr>, passphrase: &str,
-                timeout: Duration) -> R<Self> {
+    pub fn open(
+        role: crate::transport_srt::PeerRole,
+        bind: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+        passphrase: &str,
+        timeout: Duration,
+    ) -> R<Self> {
         let (config, configured_timeout) = configured_srt_transport()?;
-        let link = crate::stream::LiveLink::open(role, bind, peer, passphrase, config,
-            timeout.max(configured_timeout))?;
+        let link = crate::stream::LiveLink::open(
+            role,
+            bind,
+            peer,
+            passphrase,
+            config,
+            timeout.max(configured_timeout),
+        )?;
         Ok(Self {
             link: Some(link),
             pending_accept: None,
@@ -3085,14 +3218,26 @@ impl SrtStreamSource {
         if self.link.as_ref().is_some_and(|link| link.peer_is_idle()) {
             self.reconnect()?;
         }
-        self.link.as_mut().ok_or("source disconnected")?.receive(wait)?.into_iter().map(|packet| {
-            let kind = match packet.kind {
-                0 => PacketKind::Config, 1 => PacketKind::KeyFrame,
-                2 => PacketKind::DeltaFrame, 3 => PacketKind::Audio,
-                _ => return Err("unknown encoded packet kind".into()),
-            };
-            Ok(Packet { kind, pts_ms: packet.pts_ms, bytes: packet.payload })
-        }).collect()
+        self.link
+            .as_mut()
+            .ok_or("source disconnected")?
+            .receive(wait)?
+            .into_iter()
+            .map(|packet| {
+                let kind = match packet.kind {
+                    0 => PacketKind::Config,
+                    1 => PacketKind::KeyFrame,
+                    2 => PacketKind::DeltaFrame,
+                    3 => PacketKind::Audio,
+                    _ => return Err("unknown encoded packet kind".into()),
+                };
+                Ok(Packet {
+                    kind,
+                    pts_ms: packet.pts_ms,
+                    bytes: packet.payload,
+                })
+            })
+            .collect()
     }
 
     pub fn reconnect(&mut self) -> R<()> {
@@ -3100,7 +3245,8 @@ impl SrtStreamSource {
         self.link.take();
         let next_gen = self.generation.wrapping_add(1);
         if self.role == crate::transport_srt::PeerRole::Listener {
-            let mut reopened = Self::open_listener_async(self.bind, &self.passphrase, self.timeout)?;
+            let mut reopened =
+                Self::open_listener_async(self.bind, &self.passphrase, self.timeout)?;
             reopened.generation = next_gen;
             *self = reopened;
         } else {
@@ -3117,7 +3263,9 @@ impl SrtStreamSource {
         Ok(())
     }
 
-    pub fn generation(&self) -> u64 { self.generation }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 // -- RIST (VSF TR-06-1 Simple & VSF TR-06-2 Main) ---------------------------
@@ -3133,7 +3281,10 @@ pub fn configured_rist_transport(
             if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
                 return raw.trim().parse::<u64>().ok();
             }
-            settings.get_int(name).ok().and_then(|v| u64::try_from(v).ok())
+            settings
+                .get_int(name)
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
         };
         let get_text = |name: &str| -> Option<String> {
             if let Ok(Some((_, raw))) = crate::overrides::studio_environment(name) {
@@ -3277,7 +3428,10 @@ impl RistStreamSink {
         passphrase: &str,
         timeout: Duration,
     ) -> R<Self> {
-        let Endpoint::Rist { url, host, port, .. } = endpoint else {
+        let Endpoint::Rist {
+            url, host, port, ..
+        } = endpoint
+        else {
             return Err("RIST endpoint required".into());
         };
         let parsed = crate::transport_rist::RistUrl::parse(url)?;
@@ -3535,22 +3689,37 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             let previous = std::env::var_os("DISC_LIBRARY_DATA");
             std::env::set_var("DISC_LIBRARY_DATA", path);
-            let transport = ["DISC_LIBRARY_SRT_ROLE", "DISC_LIBRARY_SRT_BIND", "DISC_LIBRARY_SRT_PEER"]
-                .into_iter().map(|key| {
-                    let saved = std::env::var_os(key);
-                    std::env::remove_var(key);
-                    (key, saved)
-                }).collect();
-            Self { data: previous, transport }
+            let transport = [
+                "DISC_LIBRARY_SRT_ROLE",
+                "DISC_LIBRARY_SRT_BIND",
+                "DISC_LIBRARY_SRT_PEER",
+            ]
+            .into_iter()
+            .map(|key| {
+                let saved = std::env::var_os(key);
+                std::env::remove_var(key);
+                (key, saved)
+            })
+            .collect();
+            Self {
+                data: previous,
+                transport,
+            }
         }
     }
     impl Drop for SrtTestSettings {
         fn drop(&mut self) {
-            if let Some(value) = &self.data { std::env::set_var("DISC_LIBRARY_DATA", value); }
-            else { std::env::remove_var("DISC_LIBRARY_DATA"); }
+            if let Some(value) = &self.data {
+                std::env::set_var("DISC_LIBRARY_DATA", value);
+            } else {
+                std::env::remove_var("DISC_LIBRARY_DATA");
+            }
             for (key, saved) in &self.transport {
-                if let Some(value) = saved { std::env::set_var(key, value); }
-                else { std::env::remove_var(key); }
+                if let Some(value) = saved {
+                    std::env::set_var(key, value);
+                } else {
+                    std::env::remove_var(key);
+                }
             }
         }
     }
@@ -3590,13 +3759,16 @@ mod tests {
         );
         let srt_default = Endpoint::parse("srt://localhost").unwrap();
         assert_eq!(srt_default.port(), 9_710);
-        let srt_query = Endpoint::parse("srt://localhost:1234?streamid=mystream&mode=live").unwrap();
+        let srt_query =
+            Endpoint::parse("srt://localhost:1234?streamid=mystream&mode=live").unwrap();
         assert_eq!(srt_query.rtmp_parts(), None);
         match srt_query {
-            Endpoint::Srt { stream_id, mode, .. } => {
+            Endpoint::Srt {
+                stream_id, mode, ..
+            } => {
                 assert_eq!(stream_id, "mystream");
                 assert_eq!(mode.as_deref(), Some("caller"));
-            },
+            }
             other => panic!("expected srt, got {other:?}"),
         }
         let caller = Endpoint::parse("srt://localhost:1234?mode=caller").unwrap();
@@ -3665,7 +3837,10 @@ mod tests {
 
         // AVC Sequence Header (avcC): 0x17, packet_type=0x00, CTS=0, raw avcC bytes (NO 4-byte length prefix).
         let seq = flv_avc_sequence_header(&[0x01, 0x64, 0x00, 0x28]);
-        assert_eq!(seq, vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x28]);
+        assert_eq!(
+            seq,
+            vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x28]
+        );
 
         // Pre-length-prefixed AVCC sample avoids double length-prefixing.
         let avcc_sample = vec![0x00, 0x00, 0x00, 0x02, 0x65, 0x88];
@@ -3690,8 +3865,14 @@ mod tests {
         assert_eq!(mono[0], 0x3E);
 
         // FLV v10.1 AAC sequence header (0xAF 0x00 + ASC) and raw AAC frame (0xAF 0x01 + data).
-        assert_eq!(flv_aac_sequence_header(&[0x11, 0x90]), vec![0xAF, 0x00, 0x11, 0x90]);
-        assert_eq!(flv_aac_frame_payload(&[0xDE, 0xAD]), vec![0xAF, 0x01, 0xDE, 0xAD]);
+        assert_eq!(
+            flv_aac_sequence_header(&[0x11, 0x90]),
+            vec![0xAF, 0x00, 0x11, 0x90]
+        );
+        assert_eq!(
+            flv_aac_frame_payload(&[0xDE, 0xAD]),
+            vec![0xAF, 0x01, 0xDE, 0xAD]
+        );
     }
 
     #[test]
@@ -3699,10 +3880,7 @@ mod tests {
         assert_eq!(amf0_number(1.0), vec![0x00, 0x3F, 0xF0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(amf0_bool(true), vec![0x01, 0x01]);
         assert_eq!(amf0_null(), vec![0x05]);
-        assert_eq!(
-            amf0_string("hi"),
-            vec![0x02, 0x00, 0x02, b'h', b'i']
-        );
+        assert_eq!(amf0_string("hi"), vec![0x02, 0x00, 0x02, b'h', b'i']);
         let object = amf0_object(&[("app", amf0_string("live"))]);
         assert_eq!(object[0], 0x03);
         assert_eq!(&object[object.len() - 3..], &[0x00, 0x00, 0x09]);
@@ -3796,7 +3974,11 @@ mod tests {
         let c0c1 = rtmp_c0c1(0, &random);
         assert_eq!(c0c1.len(), 1_537);
         assert_eq!(c0c1[0], 3);
-        assert_eq!(&c0c1[1..5], &[0, 0, 0, 0], "the C1 timestamp starts at zero");
+        assert_eq!(
+            &c0c1[1..5],
+            &[0, 0, 0, 0],
+            "the C1 timestamp starts at zero"
+        );
         assert_eq!(&c0c1[5..9], &[0, 0, 0, 0], "the C1 zero field follows");
         assert_eq!(&c0c1[9..9 + 1_528], &random);
         let s1 = [5u8; 1536];
@@ -3910,35 +4092,24 @@ mod tests {
 
                         let mut reply = amf0_string("_result");
                         reply.extend_from_slice(&amf0_number(1.0));
-                        reply.extend_from_slice(&amf0_object(&[("fmsVer", amf0_string("FMS/3,5"))]));
+                        reply
+                            .extend_from_slice(&amf0_object(&[("fmsVer", amf0_string("FMS/3,5"))]));
                         reply.extend_from_slice(&amf0_object(&[(
                             "code",
                             amf0_string("NetConnection.Connect.Success"),
                         )]));
-                        let out = rtmp_chunk_message(
-                            3,
-                            0,
-                            RTMP_MSG_COMMAND,
-                            0,
-                            out_chunk_size,
-                            &reply,
-                        )
-                        .unwrap();
+                        let out =
+                            rtmp_chunk_message(3, 0, RTMP_MSG_COMMAND, 0, out_chunk_size, &reply)
+                                .unwrap();
                         stream.write_all(&out).unwrap();
                     } else if cmd == "createStream" {
                         let mut reply = amf0_string("_result");
                         reply.extend_from_slice(&amf0_number(2.0));
                         reply.extend_from_slice(&amf0_null());
                         reply.extend_from_slice(&amf0_number(assigned_stream_id as f64));
-                        let out = rtmp_chunk_message(
-                            3,
-                            0,
-                            RTMP_MSG_COMMAND,
-                            0,
-                            out_chunk_size,
-                            &reply,
-                        )
-                        .unwrap();
+                        let out =
+                            rtmp_chunk_message(3, 0, RTMP_MSG_COMMAND, 0, out_chunk_size, &reply)
+                                .unwrap();
                         stream.write_all(&out).unwrap();
                     } else if cmd == "publish" {
                         let mut reply = amf0_string("onStatus");
@@ -3963,7 +4134,10 @@ mod tests {
                 }
                 collected.push((msg_type, assigned_stream_id, payload));
             }
-            assert!(ping_pong_seen, "client must answer server PingRequest with PingResponse");
+            assert!(
+                ping_pong_seen,
+                "client must answer server PingRequest with PingResponse"
+            );
             collected
         })
     }
@@ -3977,7 +4151,11 @@ mod tests {
         let endpoint = Endpoint::parse(&format!("rtmp://127.0.0.1:{port}/live/key")).unwrap();
         let mut sink =
             RtmpStreamSink::connect(&endpoint, StreamTracks::BOTH, Duration::from_secs(5)).unwrap();
-        assert_eq!(sink.stream_id(), 7, "the createStream reply must set the stream id");
+        assert_eq!(
+            sink.stream_id(),
+            7,
+            "the createStream reply must set the stream id"
+        );
 
         // Send avcC config, a large pre-length-prefixed AVCC keyframe (> 4096 bytes),
         // and 1024 stereo PCM samples (4096 bytes) so AAC-LC produces a real frame.
@@ -4033,7 +4211,10 @@ mod tests {
 
         assert_eq!(collected[4].0, RTMP_MSG_AUDIO);
         assert_eq!(&collected[4].2[0..2], &[0xAF, 0x01]);
-        assert!(collected[4].2.len() > 4, "AAC-LC frame must carry encoded bitstream bytes");
+        assert!(
+            collected[4].2.len() > 4,
+            "AAC-LC frame must carry encoded bitstream bytes"
+        );
     }
 
     #[test]
@@ -4144,8 +4325,12 @@ mod tests {
             let cfg = vec![0x81, 0x04, 0x0C, 0x00];
             let key_bytes = vec![0xAA, 0xBB, 0xCC, 0xDD];
             let delta_bytes = vec![0x11, 0x22, 0x33];
-            sink.send_packet(&Packet { kind: PacketKind::Config, pts_ms: 0, bytes: cfg.clone() })
-                .unwrap();
+            sink.send_packet(&Packet {
+                kind: PacketKind::Config,
+                pts_ms: 0,
+                bytes: cfg.clone(),
+            })
+            .unwrap();
             sink.send_packet(&Packet {
                 kind: PacketKind::KeyFrame,
                 pts_ms: 0,
@@ -4231,17 +4416,33 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         drop(socket);
         let receiver = std::thread::spawn(move || {
-            let config = crate::transport_srt::TransportConfig::new(200, 5_000, SRT_MTU + 16,
-                0, crate::transport_srt::FecMatrix::new(2, 2).unwrap(), 256).unwrap();
+            let config = crate::transport_srt::TransportConfig::new(
+                200,
+                5_000,
+                SRT_MTU + 16,
+                0,
+                crate::transport_srt::FecMatrix::new(2, 2).unwrap(),
+                256,
+            )
+            .unwrap();
             let mut link = crate::stream::LiveLink::open(
-                crate::transport_srt::PeerRole::Listener, addr, None,
-                "local stream phrase", config, Duration::from_secs(20)).unwrap();
+                crate::transport_srt::PeerRole::Listener,
+                addr,
+                None,
+                "local stream phrase",
+                config,
+                Duration::from_secs(20),
+            )
+            .unwrap();
             let received_by = Instant::now() + Duration::from_secs(20);
             loop {
                 if let Some(packet) = link.receive(Duration::from_millis(50)).unwrap().pop() {
                     return packet;
                 }
-                assert!(Instant::now() < received_by, "SRT sink did not send encoded packet");
+                assert!(
+                    Instant::now() < received_by,
+                    "SRT sink did not send encoded packet"
+                );
             }
         });
         let ready_by = Instant::now() + Duration::from_secs(20);
@@ -4250,9 +4451,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         let endpoint = Endpoint::parse(&format!("srt://{}:{}", addr.ip(), addr.port())).unwrap();
-        let mut sink =
-            SrtStreamSink::connect_with_passphrase(&endpoint, StreamTracks::BOTH,
-                "local stream phrase", Duration::from_secs(20)).unwrap();
+        let mut sink = SrtStreamSink::connect_with_passphrase(
+            &endpoint,
+            StreamTracks::BOTH,
+            "local stream phrase",
+            Duration::from_secs(20),
+        )
+        .unwrap();
         sink.send_packet(&Packet {
             kind: PacketKind::KeyFrame,
             pts_ms: 500,
@@ -4275,13 +4480,23 @@ mod tests {
         let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = reserved.local_addr().unwrap();
         drop(reserved);
-        let endpoint = Endpoint::parse(&format!("srt://127.0.0.1:{}?mode=listener", address.port())).unwrap();
+        let endpoint =
+            Endpoint::parse(&format!("srt://127.0.0.1:{}?mode=listener", address.port())).unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let sender = std::thread::spawn(move || {
-            let mut sink = SrtStreamSink::connect_with_passphrase(&endpoint,
-                StreamTracks::BOTH, "listener phrase", Duration::from_secs(20)).unwrap();
-            sink.send_packet(&Packet { kind: PacketKind::Audio, pts_ms: 81,
-                bytes: vec![3, 1, 4] }).unwrap();
+            let mut sink = SrtStreamSink::connect_with_passphrase(
+                &endpoint,
+                StreamTracks::BOTH,
+                "listener phrase",
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            sink.send_packet(&Packet {
+                kind: PacketKind::Audio,
+                pts_ms: 81,
+                bytes: vec![3, 1, 4],
+            })
+            .unwrap();
             done_rx.recv_timeout(Duration::from_secs(20)).unwrap();
         });
         let ready_by = Instant::now() + Duration::from_secs(20);
@@ -4289,16 +4504,31 @@ mod tests {
             assert!(Instant::now() < ready_by, "SRT listener did not bind");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let config = crate::transport_srt::TransportConfig::new(200, 5_000, SRT_MTU + 16,
-            0, crate::transport_srt::FecMatrix::new(2, 2).unwrap(), 256).unwrap();
+        let config = crate::transport_srt::TransportConfig::new(
+            200,
+            5_000,
+            SRT_MTU + 16,
+            0,
+            crate::transport_srt::FecMatrix::new(2, 2).unwrap(),
+            256,
+        )
+        .unwrap();
         let connect_by = Instant::now() + Duration::from_secs(20);
         let mut receiver = loop {
             match crate::stream::LiveLink::open(
-                crate::transport_srt::PeerRole::Caller, "127.0.0.1:0".parse().unwrap(),
-                Some(address), "listener phrase", config.clone(), Duration::from_secs(20)) {
+                crate::transport_srt::PeerRole::Caller,
+                "127.0.0.1:0".parse().unwrap(),
+                Some(address),
+                "listener phrase",
+                config.clone(),
+                Duration::from_secs(20),
+            ) {
                 Ok(link) => break link,
                 Err(reason) if reason.contains("Connection refused") => {
-                    assert!(Instant::now() < connect_by, "SRT caller did not connect: {reason}");
+                    assert!(
+                        Instant::now() < connect_by,
+                        "SRT caller did not connect: {reason}"
+                    );
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(reason) => panic!("SRT caller failed: {reason}"),
@@ -4309,7 +4539,10 @@ mod tests {
             if let Some(packet) = receiver.receive(Duration::from_millis(50)).unwrap().pop() {
                 break packet;
             }
-            assert!(Instant::now() < received_by, "SRT listener did not send encoded audio");
+            assert!(
+                Instant::now() < received_by,
+                "SRT listener did not send encoded audio"
+            );
         };
         done_tx.send(()).unwrap();
         sender.join().unwrap();
@@ -4323,168 +4556,170 @@ mod tests {
         let _lock = crate::overrides::test_env_lock();
         let _settings = SrtTestSettings::isolate();
 
-        let spawn_rtmp = |drop_after_video: Option<usize>| -> (u16, std::thread::JoinHandle<usize>) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = std::thread::spawn(move || {
-                let (mut s, _) = listener.accept().unwrap();
-                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut c0c1 = vec![0u8; 1537];
-                s.read_exact(&mut c0c1).unwrap();
-                let mut s0s1s2 = vec![3u8];
-                let s1 = vec![0x33u8; 1536];
-                s0s1s2.extend_from_slice(&s1);
-                s0s1s2.extend_from_slice(&c0c1[1..]);
-                s.write_all(&s0s1s2).unwrap();
-                let mut c2 = vec![0u8; 1536];
-                s.read_exact(&mut c2).unwrap();
-                let mut chunk_size = 128usize;
-                let mut headers: HashMap<u32, (usize, u8, u32)> = HashMap::new();
-                let mut video_count = 0usize;
-                let read_basic = |st: &mut TcpStream| -> Option<(u8, u32)> {
-                    let mut b = [0u8; 1];
-                    st.read_exact(&mut b).ok()?;
-                    let fmt = b[0] >> 6;
-                    let low = (b[0] & 0x3F) as u32;
-                    let csid = if low == 0 {
-                        let mut x = [0u8; 1];
-                        st.read_exact(&mut x).ok()?;
-                        u32::from(x[0]) + 64
-                    } else if low == 1 {
-                        let mut x = [0u8; 2];
-                        st.read_exact(&mut x).ok()?;
-                        u32::from(u16::from_le_bytes(x)) + 64
-                    } else {
-                        low
+        let spawn_rtmp =
+            |drop_after_video: Option<usize>| -> (u16, std::thread::JoinHandle<usize>) {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let handle = std::thread::spawn(move || {
+                    let (mut s, _) = listener.accept().unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut c0c1 = vec![0u8; 1537];
+                    s.read_exact(&mut c0c1).unwrap();
+                    let mut s0s1s2 = vec![3u8];
+                    let s1 = vec![0x33u8; 1536];
+                    s0s1s2.extend_from_slice(&s1);
+                    s0s1s2.extend_from_slice(&c0c1[1..]);
+                    s.write_all(&s0s1s2).unwrap();
+                    let mut c2 = vec![0u8; 1536];
+                    s.read_exact(&mut c2).unwrap();
+                    let mut chunk_size = 128usize;
+                    let mut headers: HashMap<u32, (usize, u8, u32)> = HashMap::new();
+                    let mut video_count = 0usize;
+                    let read_basic = |st: &mut TcpStream| -> Option<(u8, u32)> {
+                        let mut b = [0u8; 1];
+                        st.read_exact(&mut b).ok()?;
+                        let fmt = b[0] >> 6;
+                        let low = (b[0] & 0x3F) as u32;
+                        let csid = if low == 0 {
+                            let mut x = [0u8; 1];
+                            st.read_exact(&mut x).ok()?;
+                            u32::from(x[0]) + 64
+                        } else if low == 1 {
+                            let mut x = [0u8; 2];
+                            st.read_exact(&mut x).ok()?;
+                            u32::from(u16::from_le_bytes(x)) + 64
+                        } else {
+                            low
+                        };
+                        Some((fmt, csid))
                     };
-                    Some((fmt, csid))
-                };
-                let send_reply = |st: &mut TcpStream, csid: u8, sid: u32, payload: &[u8]| {
-                    let len = payload.len() as u32;
-                    let mut out = vec![
-                        csid,
-                        0,
-                        0,
-                        0,
-                        (len >> 16) as u8,
-                        (len >> 8) as u8,
-                        len as u8,
-                        0x14,
-                    ];
-                    out.extend_from_slice(&sid.to_le_bytes());
-                    for (i, ch) in payload.chunks(128).enumerate() {
-                        if i > 0 {
-                            out.push(0xC0 | csid);
-                        }
-                        out.extend_from_slice(ch);
-                    }
-                    let _ = st.write_all(&out);
-                };
-                while let Some((fmt, csid)) = read_basic(&mut s) {
-                    let prev = headers.get(&csid).copied();
-                    let (len, mtype, sid) = match fmt {
-                        0 => {
-                            let mut raw = [0u8; 11];
-                            if s.read_exact(&mut raw).is_err() {
-                                break;
+                    let send_reply = |st: &mut TcpStream, csid: u8, sid: u32, payload: &[u8]| {
+                        let len = payload.len() as u32;
+                        let mut out = vec![
+                            csid,
+                            0,
+                            0,
+                            0,
+                            (len >> 16) as u8,
+                            (len >> 8) as u8,
+                            len as u8,
+                            0x14,
+                        ];
+                        out.extend_from_slice(&sid.to_le_bytes());
+                        for (i, ch) in payload.chunks(128).enumerate() {
+                            if i > 0 {
+                                out.push(0xC0 | csid);
                             }
-                            let ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
-                            if ts == 0x00FF_FFFF {
-                                let mut ext = [0u8; 4];
-                                let _ = s.read_exact(&mut ext);
-                            }
-                            (
-                                u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
-                                raw[6],
-                                u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
-                            )
+                            out.extend_from_slice(ch);
                         }
-                        1 => {
-                            let mut raw = [0u8; 7];
-                            if s.read_exact(&mut raw).is_err() {
-                                break;
-                            }
-                            let (_, _, psid) = prev.unwrap();
-                            (
-                                u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
-                                raw[6],
-                                psid,
-                            )
-                        }
-                        2 => {
-                            let mut raw = [0u8; 3];
-                            if s.read_exact(&mut raw).is_err() {
-                                break;
-                            }
-                            prev.unwrap()
-                        }
-                        _ => prev.unwrap(),
+                        let _ = st.write_all(&out);
                     };
-                    headers.insert(csid, (len, mtype, sid));
-                    let mut payload = Vec::with_capacity(len);
-                    while payload.len() < len {
-                        if !payload.is_empty() && read_basic(&mut s).is_none() {
-                            break;
-                        }
-                        let want = (len - payload.len()).min(chunk_size);
-                        let mut part = vec![0u8; want];
-                        if s.read_exact(&mut part).is_err() {
-                            break;
-                        }
-                        payload.extend_from_slice(&part);
-                    }
-                    match mtype {
-                        0x01 if payload.len() >= 4 => {
-                            chunk_size =
-                                (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                    & 0x7FFF_FFFF) as usize;
-                        }
-                        0x14 => {
-                            if payload.windows(7).any(|w| w == b"connect") {
-                                let mut rep = Vec::new();
-                                rep.extend_from_slice(&[0x02, 0x00, 0x07]);
-                                rep.extend_from_slice(b"_result");
-                                rep.push(0x00);
-                                rep.extend_from_slice(&1.0f64.to_be_bytes());
-                                rep.push(0x05);
-                                rep.push(0x05);
-                                send_reply(&mut s, 3, 0, &rep);
-                            } else if payload.windows(12).any(|w| w == b"createStream") {
-                                let mut rep = Vec::new();
-                                rep.extend_from_slice(&[0x02, 0x00, 0x07]);
-                                rep.extend_from_slice(b"_result");
-                                rep.push(0x00);
-                                rep.extend_from_slice(&2.0f64.to_be_bytes());
-                                rep.push(0x05);
-                                rep.push(0x00);
-                                rep.extend_from_slice(&1.0f64.to_be_bytes());
-                                send_reply(&mut s, 3, 0, &rep);
-                            } else if payload.windows(7).any(|w| w == b"publish") {
-                                let mut rep = Vec::new();
-                                rep.extend_from_slice(&[0x02, 0x00, 0x08]);
-                                rep.extend_from_slice(b"onStatus");
-                                rep.push(0x00);
-                                rep.extend_from_slice(&0.0f64.to_be_bytes());
-                                rep.push(0x05);
-                                rep.push(0x05);
-                                send_reply(&mut s, 5, 1, &rep);
+                    while let Some((fmt, csid)) = read_basic(&mut s) {
+                        let prev = headers.get(&csid).copied();
+                        let (len, mtype, sid) = match fmt {
+                            0 => {
+                                let mut raw = [0u8; 11];
+                                if s.read_exact(&mut raw).is_err() {
+                                    break;
+                                }
+                                let ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                                if ts == 0x00FF_FFFF {
+                                    let mut ext = [0u8; 4];
+                                    let _ = s.read_exact(&mut ext);
+                                }
+                                (
+                                    u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                                    raw[6],
+                                    u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
+                                )
                             }
-                        }
-                        0x09 => {
-                            video_count += 1;
-                            if drop_after_video.is_some_and(|limit| video_count >= limit) {
-                                let _ = s.shutdown(std::net::Shutdown::Both);
-                                drop(s);
+                            1 => {
+                                let mut raw = [0u8; 7];
+                                if s.read_exact(&mut raw).is_err() {
+                                    break;
+                                }
+                                let (_, _, psid) = prev.unwrap();
+                                (
+                                    u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                                    raw[6],
+                                    psid,
+                                )
+                            }
+                            2 => {
+                                let mut raw = [0u8; 3];
+                                if s.read_exact(&mut raw).is_err() {
+                                    break;
+                                }
+                                prev.unwrap()
+                            }
+                            _ => prev.unwrap(),
+                        };
+                        headers.insert(csid, (len, mtype, sid));
+                        let mut payload = Vec::with_capacity(len);
+                        while payload.len() < len {
+                            if !payload.is_empty() && read_basic(&mut s).is_none() {
                                 break;
                             }
+                            let want = (len - payload.len()).min(chunk_size);
+                            let mut part = vec![0u8; want];
+                            if s.read_exact(&mut part).is_err() {
+                                break;
+                            }
+                            payload.extend_from_slice(&part);
                         }
-                        _ => {}
+                        match mtype {
+                            0x01 if payload.len() >= 4 => {
+                                chunk_size = (u32::from_be_bytes([
+                                    payload[0], payload[1], payload[2], payload[3],
+                                ]) & 0x7FFF_FFFF)
+                                    as usize;
+                            }
+                            0x14 => {
+                                if payload.windows(7).any(|w| w == b"connect") {
+                                    let mut rep = Vec::new();
+                                    rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                                    rep.extend_from_slice(b"_result");
+                                    rep.push(0x00);
+                                    rep.extend_from_slice(&1.0f64.to_be_bytes());
+                                    rep.push(0x05);
+                                    rep.push(0x05);
+                                    send_reply(&mut s, 3, 0, &rep);
+                                } else if payload.windows(12).any(|w| w == b"createStream") {
+                                    let mut rep = Vec::new();
+                                    rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                                    rep.extend_from_slice(b"_result");
+                                    rep.push(0x00);
+                                    rep.extend_from_slice(&2.0f64.to_be_bytes());
+                                    rep.push(0x05);
+                                    rep.push(0x00);
+                                    rep.extend_from_slice(&1.0f64.to_be_bytes());
+                                    send_reply(&mut s, 3, 0, &rep);
+                                } else if payload.windows(7).any(|w| w == b"publish") {
+                                    let mut rep = Vec::new();
+                                    rep.extend_from_slice(&[0x02, 0x00, 0x08]);
+                                    rep.extend_from_slice(b"onStatus");
+                                    rep.push(0x00);
+                                    rep.extend_from_slice(&0.0f64.to_be_bytes());
+                                    rep.push(0x05);
+                                    rep.push(0x05);
+                                    send_reply(&mut s, 5, 1, &rep);
+                                }
+                            }
+                            0x09 => {
+                                video_count += 1;
+                                if drop_after_video.is_some_and(|limit| video_count >= limit) {
+                                    let _ = s.shutdown(std::net::Shutdown::Both);
+                                    drop(s);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                video_count
-            });
-            (port, handle)
-        };
+                    video_count
+                });
+                (port, handle)
+            };
 
         // Primary drops after receiving sequence header + 1 keyframe (2 video messages).
         let (primary_port, primary_srv) = spawn_rtmp(Some(2));
@@ -4510,7 +4745,9 @@ mod tests {
         assert_eq!(sink.active_endpoint(), FailoverEndpoint::Primary);
 
         // Send AVCC config + initial keyframe to established primary.
-        let avcc = vec![1, 0x42, 0xE0, 0x1F, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xE0, 0x1F, 1, 0, 2, 0x68, 0xCE];
+        let avcc = vec![
+            1, 0x42, 0xE0, 0x1F, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xE0, 0x1F, 1, 0, 2, 0x68, 0xCE,
+        ];
         sink.write_packet(&Packet {
             kind: PacketKind::Config,
             pts_ms: 0,
@@ -4526,7 +4763,10 @@ mod tests {
 
         // Wait until primary server has closed the socket mid-stream.
         let primary_videos = primary_srv.join().unwrap();
-        assert_eq!(primary_videos, 2, "primary took config + first keyframe before dropping");
+        assert_eq!(
+            primary_videos, 2,
+            "primary took config + first keyframe before dropping"
+        );
 
         // Keep streaming packets until TCP write detects the closed primary socket
         // and triggers mid-stream automatic failover to backup!
@@ -4659,7 +4899,10 @@ mod tests {
         let wait_bound = |addr: SocketAddr| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while UdpSocket::bind(addr).is_ok() {
-                assert!(Instant::now() < deadline, "SRT listener did not bind {addr}");
+                assert!(
+                    Instant::now() < deadline,
+                    "SRT listener did not bind {addr}"
+                );
                 std::thread::sleep(Duration::from_millis(2));
             }
         };

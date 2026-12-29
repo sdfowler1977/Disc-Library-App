@@ -28,7 +28,9 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp");
         let dir = root.join(format!(
             "streaming-outputs-e2e-{tag}-{}-{id}",
             std::process::id()
@@ -119,7 +121,9 @@ fn read_exact<R: Read>(reader: &mut R, len: usize) -> Vec<u8> {
 fn post(port: u16, key: &str, body: Value) -> Value {
     let body = body.to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server listens");
-    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
     write!(
         stream,
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -134,9 +138,7 @@ fn post(port: u16, key: &str, body: Value) -> Value {
     let mut length = None;
     loop {
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("a header line arrives");
+        reader.read_line(&mut line).expect("a header line arrives");
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
@@ -287,7 +289,13 @@ fn amf0_obj(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-fn rtmp_chunk(csid: u8, msg_type: u8, stream_id: u32, chunk_size: usize, payload: &[u8]) -> Vec<u8> {
+fn rtmp_chunk(
+    csid: u8,
+    msg_type: u8,
+    stream_id: u32,
+    chunk_size: usize,
+    payload: &[u8],
+) -> Vec<u8> {
     let len = payload.len() as u32;
     let mut out = vec![
         csid & 0x3F,
@@ -481,8 +489,9 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
             }
             match hdr.msg_type {
                 0x01 if payload.len() >= 4 => {
-                    chunk_size = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                        & 0x7FFF_FFFF) as usize;
+                    chunk_size =
+                        (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                            & 0x7FFF_FFFF) as usize;
                 }
                 0x14 => {
                     let tokens = decode_amf0_strings(&payload);
@@ -559,11 +568,7 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
 
 /// Spawn the compiled `disc-library --transport-srt` `live-receive` listener
 /// subprocess over a real loopback UDP socket (`src/stream.rs` `LiveLink`).
-fn spawn_srt_binary_listener(
-    data: &Path,
-    passphrase: &str,
-    packet_count: usize,
-) -> (u16, Child) {
+fn spawn_srt_binary_listener(data: &Path, passphrase: &str, packet_count: usize) -> (u16, Child) {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("reserve UDP port");
     let port = sock.local_addr().unwrap().port();
     drop(sock);
@@ -670,15 +675,15 @@ const ACTION_FIELDS: [&[&str]; 11] = [
         "yolo",
     ],
     &[
-        "chord",
-        "binding",
-        "focus",
-        "remove",
-        "trigger",
-        "focused",
-        "pressed",
+        "chord", "binding", "focus", "remove", "trigger", "focused", "pressed",
     ],
-    &["id", "command", "failback", "promote_after_failures", "hold_ms"],
+    &[
+        "id",
+        "command",
+        "failback",
+        "promote_after_failures",
+        "hold_ms",
+    ],
 ];
 
 #[test]
@@ -698,7 +703,11 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             .args(["--settings-set", setting])
             .output()
             .expect("configure stream_health threshold");
-        assert!(out.status.success(), "{setting}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{setting}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let rtmp_key = "sk_rtmp_live_9f3a7c1e5b";
     let srt_key = "sk_srt_backup_2d8e4a";
@@ -805,7 +814,11 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "secret store permissions must be 0600, got {:o}", mode);
+        assert_eq!(
+            mode, 0o600,
+            "secret store permissions must be 0600, got {:o}",
+            mode
+        );
     }
     let get_out = command(&data)
         .args(["--settings-get", "streaming_outputs"])
@@ -824,7 +837,9 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert!(desc_out.status.success());
     let desc_text = String::from_utf8_lossy(&desc_out.stdout);
     assert!(
-        !desc_text.contains(rtmp_key) && !desc_text.contains(srt_key) && !desc_text.contains(whip_key),
+        !desc_text.contains(rtmp_key)
+            && !desc_text.contains(srt_key)
+            && !desc_text.contains(whip_key),
         "--settings-describe leaked plaintext stream key!"
     );
 
@@ -862,7 +877,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         }),
     );
     assert!(
-        no_vcam_source_err.contains("test_pattern") || no_vcam_source_err.contains("No live studio"),
+        no_vcam_source_err.contains("test_pattern")
+            || no_vcam_source_err.contains("No live studio"),
         "headless vcam publish without a source must truthfully refuse: {no_vcam_source_err}"
     );
 
@@ -895,19 +911,31 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(fanout["telemetry"]["samples"], json!(3));
     assert_eq!(fanout["targets"][0]["state"], json!("live"));
     assert_eq!(fanout["targets"][0]["frames_sent"], json!(3));
-    assert_eq!(fanout["targets"][0]["bytes_sent"], json!(3 * big_frame_bytes));
+    assert_eq!(
+        fanout["targets"][0]["bytes_sent"],
+        json!(3 * big_frame_bytes)
+    );
     assert_eq!(fanout["targets"][0]["codec"], json!("h264"));
-    assert_eq!(fanout["targets"][0]["audio_source"], json!("digital_silence"));
+    assert_eq!(
+        fanout["targets"][0]["audio_source"],
+        json!("digital_silence")
+    );
     assert_eq!(fanout["targets"][0]["audio_tracks_configured"], json!(2));
     assert_eq!(fanout["targets"][0]["audio_tracks_transmitted"], json!(2));
     assert_eq!(fanout["targets"][1]["state"], json!("live"));
     assert_eq!(fanout["targets"][1]["frames_sent"], json!(3));
-    assert_eq!(fanout["targets"][1]["bytes_sent"], json!(3 * small_frame_bytes));
+    assert_eq!(
+        fanout["targets"][1]["bytes_sent"],
+        json!(3 * small_frame_bytes)
+    );
     assert_eq!(fanout["targets"][1]["audio_tracks_configured"], json!(2));
     assert_eq!(fanout["targets"][1]["audio_tracks_transmitted"], json!(2));
     assert_eq!(fanout["targets"][2]["state"], json!("live"));
     assert_eq!(fanout["targets"][2]["frames_sent"], json!(3));
-    assert_eq!(fanout["targets"][2]["bytes_sent"], json!(3 * big_frame_bytes));
+    assert_eq!(
+        fanout["targets"][2]["bytes_sent"],
+        json!(3 * big_frame_bytes)
+    );
     assert_eq!(fanout["targets"][2]["audio_tracks_configured"], json!(2));
     assert_eq!(fanout["targets"][2]["audio_tracks_transmitted"], json!(1));
     let fanout_str = fanout.to_string();
@@ -935,10 +963,25 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         "1 AVC sequence header + 3 real H.264 coded video frames"
     );
     assert_eq!(rtmp_cap.video_messages[0].0, 7, "assigned RTMP stream id");
-    assert_eq!(&rtmp_cap.video_messages[0].2[..2], &[0x17, 0x00], "FLV AVC sequence header");
-    assert_eq!(rtmp_cap.video_messages[0].2[5], 0x01, "AVCDecoderConfigurationRecord v1");
-    assert_eq!(&rtmp_cap.video_messages[1].2[..2], &[0x17, 0x01], "Frame 0 must be FLV AVC IDR keyframe");
-    assert_eq!(rtmp_cap.video_messages[1].2[9] & 0x1F, 5, "Frame 0 must carry H.264 IDR slice NAL type 5");
+    assert_eq!(
+        &rtmp_cap.video_messages[0].2[..2],
+        &[0x17, 0x00],
+        "FLV AVC sequence header"
+    );
+    assert_eq!(
+        rtmp_cap.video_messages[0].2[5], 0x01,
+        "AVCDecoderConfigurationRecord v1"
+    );
+    assert_eq!(
+        &rtmp_cap.video_messages[1].2[..2],
+        &[0x17, 0x01],
+        "Frame 0 must be FLV AVC IDR keyframe"
+    );
+    assert_eq!(
+        rtmp_cap.video_messages[1].2[9] & 0x1F,
+        5,
+        "Frame 0 must carry H.264 IDR slice NAL type 5"
+    );
     for msg in &rtmp_cap.video_messages[2..] {
         assert_eq!(msg.0, 7);
         assert!(
@@ -957,15 +1000,19 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         rtmp_cap.audio_messages.len()
     );
     assert!(
-        rtmp_cap.connect_has_fourcc
-            && rtmp_cap
-                .connect_payload
-                .windows(4)
-                .any(|w| w == b"mp4a"),
+        rtmp_cap.connect_has_fourcc && rtmp_cap.connect_payload.windows(4).any(|w| w == b"mp4a"),
         "RTMP connect with audio_tracks=2 must announce mp4a in fourCcList"
     );
-    assert_eq!(&rtmp_cap.audio_messages[0].2[..2], &[0xAF, 0x00], "FLV AAC AudioSpecificConfig (Track 0)");
-    assert_eq!(&rtmp_cap.audio_messages[1].2[..2], &[0xAF, 0x01], "FLV AAC-LC raw frame (Track 0)");
+    assert_eq!(
+        &rtmp_cap.audio_messages[0].2[..2],
+        &[0xAF, 0x00],
+        "FLV AAC AudioSpecificConfig (Track 0)"
+    );
+    assert_eq!(
+        &rtmp_cap.audio_messages[1].2[..2],
+        &[0xAF, 0x01],
+        "FLV AAC-LC raw frame (Track 0)"
+    );
     assert!(
         rtmp_cap.audio_messages.iter().any(|(_, _, p)| {
             p.len() >= 7 && p[0] == 0x95 && p[1] == 0x00 && &p[2..6] == b"mp4a" && p[6] == 1
@@ -1014,26 +1061,40 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         .collect();
     assert_eq!(srt_video_pkts.len(), 3, "3 H.264 Annex-B video packets");
     assert_eq!(srt_audio_t0_pkts.len(), 4, "4 Track 0 AAC-LC audio packets");
-    assert_eq!(srt_audio_t1_pkts.len(), 4, "4 Track 1 auxiliary AAC-LC audio packets");
+    assert_eq!(
+        srt_audio_t1_pkts.len(),
+        4,
+        "4 Track 1 auxiliary AAC-LC audio packets"
+    );
     let first_srt_vid = base64::engine::general_purpose::STANDARD
         .decode(srt_video_pkts[0]["payload_base64"].as_str().unwrap())
         .unwrap();
     assert_eq!(&first_srt_vid[..4], &[0, 0, 0, 1], "Annex-B start code");
     assert_eq!(first_srt_vid[4] & 0x1F, 7, "Keyframe starts with SPS NAL");
     assert!(
-        first_srt_vid.windows(5).any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 8),
+        first_srt_vid
+            .windows(5)
+            .any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 8),
         "Annex-B PPS present"
     );
     assert!(
-        first_srt_vid.windows(5).any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 5),
+        first_srt_vid
+            .windows(5)
+            .any(|w| w[..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 5),
         "Annex-B IDR slice present"
     );
 
     // Verify wire RFC 9725 WHIP handshake (chunked SDP answer + ICE/STUN + DTLS 1.2 + SRTP + DELETE)!
     let whip_cap = whip_server.join().expect("WHIP server thread finishes");
     assert_eq!(whip_cap.offer_auth, format!("Bearer {whip_key}"));
-    assert!(whip_cap.offer_sdp.contains("a=ice-ufrag:"), "RFC 9725 SDP offer carries ICE ufrag");
-    assert!(whip_cap.offer_sdp.contains("a=fingerprint:sha-256 "), "RFC 9725 SDP offer carries DTLS fingerprint");
+    assert!(
+        whip_cap.offer_sdp.contains("a=ice-ufrag:"),
+        "RFC 9725 SDP offer carries ICE ufrag"
+    );
+    assert!(
+        whip_cap.offer_sdp.contains("a=fingerprint:sha-256 "),
+        "RFC 9725 SDP offer carries DTLS fingerprint"
+    );
     assert!(whip_cap.offer_sdp.contains("a=rtpmap:96 H264/90000"));
     assert!(whip_cap.offer_sdp.contains("a=rtpmap:111 opus/48000/2"));
     assert!(
@@ -1045,7 +1106,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         !whip_cap.audio_rtp_packets.is_empty(),
         "RFC 9725 WHIP server must decrypt Opus SRTP audio packets"
     );
-    assert!(whip_cap.deleted, "WHIP session sent RFC 9725 DELETE teardown");
+    assert!(
+        whip_cap.deleted,
+        "WHIP session sent RFC 9725 DELETE teardown"
+    );
 
     // 5. Partial-failure isolation vs all-unreachable refusal (zero fake success!).
     let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1212,7 +1276,9 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert!(camera["ring_depth"].as_u64().unwrap() >= 1);
     assert!(camera["frames_published"].as_u64().unwrap() >= 1);
     assert!(camera["sink_kind"].as_str().is_some());
-    assert!(camera["sink_status"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(camera["sink_status"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
     assert!(camera["os_sink_active"].is_boolean());
     assert_eq!(camera["vcam"]["width"], json!(1280));
     assert_eq!(camera["vcam"]["height"], json!(720));
@@ -1295,7 +1361,10 @@ fn the_whips_scheme_opens_tls_even_on_loopback_non_443_port() {
     assert!(!err.contains(token), "token must be redacted: {err}");
     let head = peer.join().expect("peer thread");
     assert!(head.len() >= 3, "sent {} bytes", head.len());
-    assert_eq!(head[0], 0x16, "whips:// must open TLS handshake record even on loopback non-443: {head:?}");
+    assert_eq!(
+        head[0], 0x16,
+        "whips:// must open TLS handshake record even on loopback non-443: {head:?}"
+    );
     assert_eq!(head[1], 0x03, "TLS version byte: {head:?}");
 }
 
@@ -1400,7 +1469,10 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         }),
     );
 
-    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}));
+    let err = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}),
+    );
     assert!(
         err.contains("delivered 0 frames"),
         "a peer that is not a TLS server cannot take the picture: {err}"
@@ -1409,7 +1481,10 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         !err.contains("refuses unencrypted TCP fallback"),
         "RTMPS is no longer refused as a transport the product cannot carry: {err}"
     );
-    assert!(!err.contains(key), "error output must redact the stream key: {err}");
+    assert!(
+        !err.contains(key),
+        "error output must redact the stream key: {err}"
+    );
 
     let head = peer.join().expect("the peer thread finishes");
     assert!(
@@ -1536,9 +1611,16 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     assert_eq!(vc1["published"], json!(true));
     assert_eq!(vc1["ring_depth"], json!(1));
     thread::sleep(Duration::from_millis(50));
-    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true, "test_pattern": true}));
+    let vc2 = server.call(
+        "streaming_outputs",
+        json!({"action": "vcam", "publish": true, "test_pattern": true}),
+    );
     assert_eq!(vc2["published"], json!(true));
-    assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
+    assert_eq!(
+        vc2["ring_depth"],
+        json!(2),
+        "persistent vcam ring must retain frames across calls"
+    );
     assert_eq!(vc2["frames_published"], json!(2));
 
     // Avoid debug-build CPU encoding latency/jitter under parallel test load
@@ -1640,13 +1722,9 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
     let baseline_state = fs::read_to_string(data.join("studio.json")).unwrap();
 
     // 1. Unknown top-level fields, per-action disallowed fields, mixed input+direct, and null/unknown actions.
-    let direct_bogus = server.fails(
-        "streaming_outputs",
-        json!({"action": "list", "bogus": 1}),
-    );
+    let direct_bogus = server.fails("streaming_outputs", json!({"action": "list", "bogus": 1}));
     assert!(
-        direct_bogus.contains("Unknown streaming_outputs field")
-            && direct_bogus.contains("bogus"),
+        direct_bogus.contains("Unknown streaming_outputs field") && direct_bogus.contains("bogus"),
         "{direct_bogus}"
     );
 
@@ -1758,9 +1836,15 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
         let cli_msg = cli_err(&data, bad.clone());
         assert!(!cli_msg.trim().is_empty(), "CLI must reject {bad}");
         let mcp_direct = server.fails("streaming_outputs", bad.clone());
-        assert!(!mcp_direct.trim().is_empty(), "MCP direct must reject {bad}");
+        assert!(
+            !mcp_direct.trim().is_empty(),
+            "MCP direct must reject {bad}"
+        );
         let mcp_wrapped = server.fails("streaming_outputs", json!({"input": bad}));
-        assert!(!mcp_wrapped.trim().is_empty(), "MCP wrapped must reject {bad}");
+        assert!(
+            !mcp_wrapped.trim().is_empty(),
+            "MCP wrapped must reject {bad}"
+        );
     }
 
     // Raw JSON with NaN/Infinity tokens is also rejected on CLI and wrapped JSON-text MCP.
@@ -1793,7 +1877,10 @@ fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
         overwrite_err.contains("already exists"),
         "existing recording output must be refused: {overwrite_err}"
     );
-    assert_eq!(fs::read(&existing_target).unwrap(), b"protected media bytes");
+    assert_eq!(
+        fs::read(&existing_target).unwrap(),
+        b"protected media bytes"
+    );
 
     #[cfg(unix)]
     {
@@ -1925,8 +2012,7 @@ fn canonical_digest(text: &str) -> String {
 #[test]
 fn the_operations_widget_carries_the_streaming_contract() {
     let source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
-    let document: Value =
-        serde_json::from_str(source).expect("the operations declaration parses");
+    let document: Value = serde_json::from_str(source).expect("the operations declaration parses");
     let control = document["controls"]["streaming_outputs"]
         .as_object()
         .expect("the declaration carries the streaming_outputs control");
@@ -1981,11 +2067,9 @@ fn the_operations_widget_carries_the_streaming_contract() {
     assert!(fields.contains(&json!("targets:list:id.text")));
     assert!(fields.contains(&json!("supported_formats:list:format.text")));
     assert!(fields.contains(&json!("scene_name:text")));
-    assert!(
-        !fields
-            .iter()
-            .any(|field| field.as_str().expect("the field is text") == "scene:text")
-    );
+    assert!(!fields
+        .iter()
+        .any(|field| field.as_str().expect("the field is text") == "scene:text"));
 
     let stored = document["content_digest"]
         .as_str()
@@ -2022,7 +2106,10 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     let expected_exts = ["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
-    assert_eq!(ext_enum, expected_exts, "MCP ext enum must match backend 1:1");
+    assert_eq!(
+        ext_enum, expected_exts,
+        "MCP ext enum must match backend 1:1"
+    );
 
     server.call(
         "streaming_outputs",
@@ -2052,7 +2139,10 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
                 "ext": unsupported
             }),
         );
-        assert!(!err.is_empty(), "MCP must reject unsupported ext {unsupported}");
+        assert!(
+            !err.is_empty(),
+            "MCP must reject unsupported ext {unsupported}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2146,7 +2236,10 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     assert_eq!(h264_target["audio_tracks_transmitted"], json!(1));
     assert_eq!(h264_target["audio_source"], json!("digital_silence"));
     let cap = rtmp_h264_srv.join().unwrap();
-    assert!(!cap.connect_has_fourcc, "1-track H.264 RTMP uses standard legacy connect");
+    assert!(
+        !cap.connect_has_fourcc,
+        "1-track H.264 RTMP uses standard legacy connect"
+    );
     assert_eq!(cap.video_messages.len(), 3, "1 AVC seq header + 2 frames");
     // 1-track RTMP must NOT emit Enhanced RTMP v2 multitrack audio (0x95).
     assert!(
@@ -2198,7 +2291,11 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     );
     let mid_keys = read_secret_store(&secret_file);
     let mid_map = mid_keys.as_object().unwrap();
-    assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
+    assert_eq!(
+        mid_map.len(),
+        1,
+        "MCP settings_set must prune removed targets: {mid_map:?}"
+    );
     assert!(mid_map.contains_key("h264_ok"));
 
     // Full clear via MCP settings_set ("{}"):
@@ -2289,11 +2386,13 @@ fn runtime_configurable_streaming_limits_and_yolo_uncapped_across_cli_rpc_settin
     assert_eq!(default_status["limits"]["yolo"], json!(false));
 
     // Default rejects buffer_frames > 1,024 and frames > 10,000 across MCP and CLI.
-    assert!(
-        !srv.fails("streaming_outputs", json!({"action": "vcam", "buffer_frames": 2_048}))
-            .trim()
-            .is_empty()
-    );
+    assert!(!srv
+        .fails(
+            "streaming_outputs",
+            json!({"action": "vcam", "buffer_frames": 2_048})
+        )
+        .trim()
+        .is_empty());
     let cli_vcam_err = cli_err(&data, json!({"action": "vcam", "buffer_frames": 2_048}));
     assert!(
         cli_vcam_err.contains("out of range") || cli_vcam_err.contains("1024"),
@@ -2361,7 +2460,11 @@ fn runtime_configurable_streaming_limits_and_yolo_uncapped_across_cli_rpc_settin
     assert_eq!(ok_at_cap["frames"], json!(2));
     assert_eq!(ok_at_cap["published"], json!(2));
     let cap = rtmp_srv.join().unwrap();
-    assert_eq!(cap.video_messages.len(), 3, "1 AVC seq header + 2 encoded frames");
+    assert_eq!(
+        cap.video_messages.len(),
+        3,
+        "1 AVC seq header + 2 encoded frames"
+    );
 
     // 3. CLI flags --max-fanout-frames and --max-buffer-frames override persisted
     //    settings for a single CLI invocation, raising buffer_frames above 1,024.
@@ -2499,7 +2602,8 @@ fn runtime_configurable_streaming_limits_and_yolo_uncapped_across_cli_rpc_settin
         json!({"action": "fanout", "targets": ["yolo_unreachable"], "frames": 15_000, "test_pattern": true}),
     );
     assert!(
-        !high_frames_err.contains("between 1 and") && high_frames_err.contains("delivered 0 frames"),
+        !high_frames_err.contains("between 1 and")
+            && high_frames_err.contains("delivered 0 frames"),
         "YOLO must pass frames=15_000 past validation to transport connect, got: {high_frames_err}"
     );
 
@@ -2542,7 +2646,9 @@ fn runtime_configurable_streaming_limits_and_yolo_uncapped_across_cli_rpc_settin
     assert!(srv_yolo_schema["inputSchema"]["properties"]["frames"]
         .get("maximum")
         .is_none());
-    assert!(srv_yolo_schema["inputSchema"]["properties"]["buffer_frames"]
-        .get("maximum")
-        .is_none());
+    assert!(
+        srv_yolo_schema["inputSchema"]["properties"]["buffer_frames"]
+            .get("maximum")
+            .is_none()
+    );
 }

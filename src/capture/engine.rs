@@ -5,17 +5,17 @@
 //! Both run behind the same handle, so the product starts and stops a
 //! capture the same way whichever mode it picked.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use std::sync::{Arc, Mutex};
+use super::studio::recorder::LiveCaptureControl;
 use crate::recording_pause::{self, PauseController, PauseStatus};
 use crate::replay_buffer::ReplayBuffer;
-use super::studio::recorder::LiveCaptureControl;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use super::studio::recorder::{self, StudioHandle, StudioSummary};
 use super::basic::{BasicHandle, BasicSummary};
 use super::config::EngineSettings;
 use super::frame::R;
+use super::studio::recorder::{self, StudioHandle, StudioSummary};
 
 /// The modes the engine runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,16 +77,33 @@ impl CaptureHandle {
     /// A stream-only output never opens a recording file. Explicit combined
     /// capture retains its original file and streaming destinations.
     pub fn studio_output(
-        settings: &EngineSettings, dir: &Path, name: &str,
-        replay: Option<Arc<Mutex<ReplayBuffer>>>, control: Arc<Mutex<LiveCaptureControl>>,
+        settings: &EngineSettings,
+        dir: &Path,
+        name: &str,
+        replay: Option<Arc<Mutex<ReplayBuffer>>>,
+        control: Arc<Mutex<LiveCaptureControl>>,
         output: recorder::Output,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> R<Self> {
         let pause = Arc::new(Mutex::new(PauseController::new()));
-        let handle = recorder::start_outputs(settings, dir.to_owned(), name, replay,
-            Some(control), Some(pause.clone()), output, cancel)?;
-        if output != recorder::Output::Stream { recording_pause::register_active(&pause); }
-        Ok(Self { mode: EngineMode::Studio, inner: Inner::Studio(handle), pause })
+        let handle = recorder::start_outputs(
+            settings,
+            dir.to_owned(),
+            name,
+            replay,
+            Some(control),
+            Some(pause.clone()),
+            output,
+            cancel,
+        )?;
+        if output != recorder::Output::Stream {
+            recording_pause::register_active(&pause);
+        }
+        Ok(Self {
+            mode: EngineMode::Studio,
+            inner: Inner::Studio(handle),
+            pause,
+        })
     }
 
     pub fn studio_monitor(&self) -> Option<recorder::Monitor> {

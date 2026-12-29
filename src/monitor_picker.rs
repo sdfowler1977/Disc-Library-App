@@ -19,8 +19,10 @@ pub const DECLARATION: &str =
     include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
-pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+pub const DOCUMENT_PATH: &str = concat!(
+    "design",
+    "/widgets/widget.disc-library.capture-monitor-picker.dzv3"
+);
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
@@ -71,11 +73,21 @@ impl fmt::Display for BindingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BindingError::Parse(message) => write!(f, "the declaration cannot be read: {message}"),
-            BindingError::Field(message) => write!(f, "the declaration departs from the contract: {message}"),
-            BindingError::Digest(message) => write!(f, "the declaration digest does not bind: {message}"),
-            BindingError::Slot(message) => write!(f, "the declaration departs from the slot catalog: {message}"),
+            BindingError::Field(message) => {
+                write!(f, "the declaration departs from the contract: {message}")
+            }
+            BindingError::Digest(message) => {
+                write!(f, "the declaration digest does not bind: {message}")
+            }
+            BindingError::Slot(message) => write!(
+                f,
+                "the declaration departs from the slot catalog: {message}"
+            ),
             BindingError::Text(message) => {
-                write!(f, "the declaration carries user-facing text that is not neutral: {message}")
+                write!(
+                    f,
+                    "the declaration carries user-facing text that is not neutral: {message}"
+                )
             }
         }
     }
@@ -307,9 +319,7 @@ impl Parser {
                             };
                             match char::from_u32(character) {
                                 Some(decoded) => out.push(decoded),
-                                None => {
-                                    return Err("a string escape is not a character".to_owned())
-                                }
+                                None => return Err("a string escape is not a character".to_owned()),
                             }
                         }
                         _ => return Err("a string escape is not known".to_owned()),
@@ -398,13 +408,13 @@ impl Parser {
         }
         let text: String = self.chars[start..self.position].iter().collect();
         if fractional || exponent {
-            text.parse::<f64>()
-                .map(Value::Float)
-                .map_err(|error| format!("the document carries a number that is not finite: {error}"))
+            text.parse::<f64>().map(Value::Float).map_err(|error| {
+                format!("the document carries a number that is not finite: {error}")
+            })
         } else {
-            text.parse::<i64>()
-                .map(Value::Number)
-                .map_err(|error| format!("the document carries a number that is too large: {error}"))
+            text.parse::<i64>().map(Value::Number).map_err(|error| {
+                format!("the document carries a number that is too large: {error}")
+            })
         }
     }
 }
@@ -549,7 +559,13 @@ const SHA256_KEYS: [u32; 64] = [
 /// The SHA-256 digest of the bytes, as lower hex.
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut state = [
-        0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
         0x5be0cd19,
     ];
     let mut data = bytes.to_vec();
@@ -593,8 +609,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
             let s0 = working[0].rotate_right(2)
                 ^ working[0].rotate_right(13)
                 ^ working[0].rotate_right(22);
-            let majority = (working[0] & working[1]) ^ (working[0] & working[2])
-                ^ (working[1] & working[2]);
+            let majority =
+                (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
             let second = s0.wrapping_add(majority);
             working[7] = working[6];
             working[6] = working[5];
@@ -896,7 +912,10 @@ pub fn diagnose_shipped_declaration() -> Result<Declaration, BindingError> {
         let candidate = root.join(DOCUMENT_PATH);
         if candidate.is_file() {
             let text = std::fs::read_to_string(&candidate).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
+                BindingError::Parse(format!(
+                    "{} could not be read: {error}",
+                    candidate.display()
+                ))
             })?;
             return validate_source(&text);
         }
@@ -953,7 +972,9 @@ fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingErro
     let format = object.get("format").and_then(Value::as_str);
     check(
         format == Some(SOURCE_FORMAT),
-        BindingError::Field(format!("{id} declares a format that is not {SOURCE_FORMAT}")),
+        BindingError::Field(format!(
+            "{id} declares a format that is not {SOURCE_FORMAT}"
+        )),
     )?;
     check(
         object.get("declaration_kind").and_then(Value::as_str) == Some("widget"),
@@ -979,15 +1000,16 @@ fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingErro
         }
     };
     let mut walk = TreeWalk::default();
-    let root = build(object.get("object_tree").ok_or_else(|| {
-        BindingError::Field(format!("{id} declares no object tree"))
-    })?, &mut walk)?;
+    let root = build(
+        object
+            .get("object_tree")
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no object tree")))?,
+        &mut walk,
+    )?;
     check_root(walk.nodes.first().expect("the root is built first"), &id)?;
     check(
         identity == walk.nodes[0].stable_id.as_str(),
-        BindingError::Field(format!(
-            "{id} and its root disagree on the stable identity"
-        )),
+        BindingError::Field(format!("{id} and its root disagree on the stable identity")),
     )?;
     collect_tokens(&value, &id, &mut walk.tokens)?;
     let actions = check_commands(&walk, &id)?;
@@ -1054,7 +1076,10 @@ fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingErro
         title,
         description,
         actions,
-        data_contracts: DATA_CONTRACTS.iter().map(|contract| (*contract).to_owned()).collect(),
+        data_contracts: DATA_CONTRACTS
+            .iter()
+            .map(|contract| (*contract).to_owned())
+            .collect(),
         nodes,
         tokens: walk.tokens,
     })
@@ -1098,9 +1123,7 @@ fn required_text(
         Some(_) => Err(BindingError::Field(format!(
             "{context} carries a {key} that is not text"
         ))),
-        None => Err(BindingError::Field(format!(
-            "{context} declares no {key}"
-        ))),
+        None => Err(BindingError::Field(format!("{context} declares no {key}"))),
     }
 }
 
@@ -1117,13 +1140,12 @@ fn check_stable_id(id: &str, stable_id: &str) -> Result<(), BindingError> {
     let characters: Vec<char> = stable_id.chars().collect();
     check(
         characters.len() == 36
-            && [8, 13, 18, 23].iter().all(|index| characters[*index] == '-')
-            && characters
+            && [8, 13, 18, 23]
                 .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }),
+                .all(|index| characters[*index] == '-')
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
         BindingError::Field(format!(
             "{id} carries the stable identifier {stable_id}, which is not an identifier"
         )),
@@ -1235,9 +1257,9 @@ fn check_slots(object: &BTreeMap<String, Value>) -> Result<Vec<CatalogSlot>, Bin
     let mut slots = Vec::with_capacity(WIDGET_CATALOG.len());
     for (index, entry) in declared.iter().enumerate() {
         let expected = WIDGET_CATALOG[index];
-        let entry = entry.as_object().ok_or_else(|| {
-            BindingError::Slot(format!("slot {index} is not an object"))
-        })?;
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| BindingError::Slot(format!("slot {index} is not an object")))?;
         let slot_id = required_text(entry, "id", &format!("slot {index}"))?;
         check(
             slot_id == expected.id,
@@ -1286,9 +1308,7 @@ fn check_slots(object: &BTreeMap<String, Value>) -> Result<Vec<CatalogSlot>, Bin
             })?;
         check(
             optional == expected.optional,
-            BindingError::Slot(format!(
-                "slot {slot_id} has the wrong optional flag"
-            )),
+            BindingError::Slot(format!("slot {slot_id} has the wrong optional flag")),
         )?;
         let nesting = entry
             .get("allowed_nesting")
@@ -1327,11 +1347,7 @@ fn check_slots(object: &BTreeMap<String, Value>) -> Result<Vec<CatalogSlot>, Bin
 }
 
 /// Read one required whole number field.
-fn number(
-    object: &BTreeMap<String, Value>,
-    key: &str,
-    context: &str,
-) -> Result<i64, BindingError> {
+fn number(object: &BTreeMap<String, Value>, key: &str, context: &str) -> Result<i64, BindingError> {
     match object.get(key).and_then(Value::as_i64) {
         Some(value) => Ok(value),
         None => Err(BindingError::Field(format!(
@@ -1401,8 +1417,7 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
         for (key, value) in properties {
             if let Some(text) = value.as_str() {
                 text_props.insert(key.clone(), text.to_owned());
-                if key.ends_with("_label")
-                    || matches!(key.as_str(), "title" | "label" | "summary")
+                if key.ends_with("_label") || matches!(key.as_str(), "title" | "label" | "summary")
                 {
                     walk.labels.push(text.to_owned());
                 }
@@ -1435,7 +1450,10 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
         }
     }
     let children = walk.nodes[index].children.clone();
-    let mut orders: Vec<i32> = children.iter().map(|&child| walk.nodes[child].order).collect();
+    let mut orders: Vec<i32> = children
+        .iter()
+        .map(|&child| walk.nodes[child].order)
+        .collect();
     orders.sort();
     check(
         orders.windows(2).all(|pair| pair[0] < pair[1]),
@@ -1506,7 +1524,10 @@ fn collect_tokens(
 
 /// Collect the labels the acceptance scenarios carry, next to the labels the
 /// tree walk already gathered.
-fn collect_labels(walk: &mut TreeWalk, object: &BTreeMap<String, Value>) -> Result<Vec<String>, BindingError> {
+fn collect_labels(
+    walk: &mut TreeWalk,
+    object: &BTreeMap<String, Value>,
+) -> Result<Vec<String>, BindingError> {
     let scenarios = object
         .get("acceptance_scenarios")
         .and_then(Value::as_array)
@@ -1518,9 +1539,9 @@ fn collect_labels(walk: &mut TreeWalk, object: &BTreeMap<String, Value>) -> Resu
         BindingError::Field("the declaration declares no acceptance scenarios".to_owned()),
     )?;
     for scenario in scenarios {
-        let scenario = scenario
-            .as_object()
-            .ok_or_else(|| BindingError::Field("an acceptance scenario is not an object".to_owned()))?;
+        let scenario = scenario.as_object().ok_or_else(|| {
+            BindingError::Field("an acceptance scenario is not an object".to_owned())
+        })?;
         for key in ["id", "statement"] {
             let text = required_text(scenario, key, "an acceptance scenario")?;
             walk.labels.push(text);
@@ -1712,14 +1733,12 @@ fn check_data_contracts(object: &BTreeMap<String, Value>, id: &str) -> Result<()
     let contracts = object
         .get("data_contracts")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            BindingError::Field(format!("{id} declares no data contracts"))
-        })?;
+        .ok_or_else(|| BindingError::Field(format!("{id} declares no data contracts")))?;
     let mut declared: Vec<String> = Vec::new();
     for item in contracts {
-        let text = item
-            .as_str()
-            .ok_or_else(|| BindingError::Field(format!("{id} declares a data contract that is not text")))?;
+        let text = item.as_str().ok_or_else(|| {
+            BindingError::Field(format!("{id} declares a data contract that is not text"))
+        })?;
         check(
             !text.is_empty(),
             BindingError::Field(format!("{id} declares an empty data contract")),
@@ -1773,9 +1792,7 @@ fn check_target_contract(object: &BTreeMap<String, Value>, id: &str) -> Result<(
     let references = dpi
         .get("reference_values")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            BindingError::Field(format!("{id} declares no reference display scales"))
-        })?;
+        .ok_or_else(|| BindingError::Field(format!("{id} declares no reference display scales")))?;
     check(
         !references.is_empty(),
         BindingError::Field(format!("{id} declares no reference display scales")),
@@ -1949,10 +1966,7 @@ impl MonitorLayout {
             let display = entry.display;
             let dx = i64::from(x) - i64::from(display.x);
             let dy = i64::from(y) - i64::from(display.y);
-            dx >= 0
-                && dy >= 0
-                && dx < i64::from(display.width)
-                && dy < i64::from(display.height)
+            dx >= 0 && dy >= 0 && dx < i64::from(display.width) && dy < i64::from(display.height)
         })
     }
 
@@ -2052,10 +2066,7 @@ impl Crop {
 
     /// Whether every edge of the crop sits on the even pixel grid.
     pub fn even(&self) -> bool {
-        self.left % 2 == 0
-            && self.top % 2 == 0
-            && self.right % 2 == 0
-            && self.bottom % 2 == 0
+        self.left % 2 == 0 && self.top % 2 == 0 && self.right % 2 == 0 && self.bottom % 2 == 0
     }
 }
 
@@ -2424,8 +2435,12 @@ fn tighten(
     }
     let width = baseline.width();
     let height = baseline.height();
-    let (top_shrink, bottom_shrink) =
-        shrink(height, suggestion.top, suggestion.bottom, max_shrink_percent);
+    let (top_shrink, bottom_shrink) = shrink(
+        height,
+        suggestion.top,
+        suggestion.bottom,
+        max_shrink_percent,
+    );
     let (left_shrink, right_shrink) =
         shrink(width, suggestion.left, suggestion.right, max_shrink_percent);
     let bounds = Crop {
@@ -2445,9 +2460,7 @@ fn tighten(
 /// stays on the even grid.
 fn shrink(extent: u32, first: u32, second: u32, max_shrink_percent: u32) -> (u32, u32) {
     let budget = (u64::from(extent) * u64::from(max_shrink_percent) / 100).min(u64::from(extent));
-    let extra = |percent: u32| -> u64 {
-        (u64::from(extent) * u64::from(percent) / 100) & !1
-    };
+    let extra = |percent: u32| -> u64 { (u64::from(extent) * u64::from(percent) / 100) & !1 };
     let first_extra = extra(first);
     let second_extra = extra(second);
     let total = first_extra + second_extra;
@@ -2481,7 +2494,10 @@ pub fn resolve(facts: &CropFacts, advisor: Option<&dyn Advisor>) -> Result<Verif
         return Err("The measured crop leaves the even grid".to_owned());
     }
     let Some(advisor) = advisor else {
-        return Ok(keep(baseline, "AI unavailable: no adviser is configured".to_owned()));
+        return Ok(keep(
+            baseline,
+            "AI unavailable: no adviser is configured".to_owned(),
+        ));
     };
     match advisor.advise(facts) {
         Err(note) => Ok(keep(baseline, note)),
@@ -2800,14 +2816,7 @@ mod tests {
     }
 
     /// A frame of `width` by `height` with black bars on all four edges.
-    fn framed(
-        width: u32,
-        height: u32,
-        top: u32,
-        bottom: u32,
-        left: u32,
-        right: u32,
-    ) -> Vec<u8> {
+    fn framed(width: u32, height: u32, top: u32, bottom: u32, left: u32, right: u32) -> Vec<u8> {
         let mut luma = vec![128u8; width as usize * height as usize];
         for y in 0..top {
             for x in 0..width {
@@ -2875,21 +2884,66 @@ mod tests {
         // Every shipped picker control, overlay, status surface, and action button
         // is declared in the widget object tree with its live runtime binding.
         for (node_id, expected_binding) in [
-            ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
-            ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),
-            ("control.disc-library.capture-monitor-picker.window-selector", "cap_win_toggle"),
-            ("control.disc-library.capture-monitor-picker.region-input", "capedit:region"),
-            ("control.disc-library.capture-monitor-picker.dpi-framing", "cap_dpi_framing"),
-            ("control.disc-library.capture-monitor-picker.mode-manual", "cap_region_mode:manual"),
-            ("control.disc-library.capture-monitor-picker.mode-ai", "cap_region_mode:ai"),
-            ("control.disc-library.capture-monitor-picker.window-method", "cap_window_method"),
-            ("control.disc-library.capture-monitor-picker.capture-cursor", "cap_capture_cursor"),
-            ("overlays.disc-library.capture-monitor-picker.crop", "cap_overlay_preview"),
-            ("action.disc-library.capture-monitor-picker.apply", "cap_crop_apply"),
-            ("action.disc-library.capture-monitor-picker.reset", "cap_region_clear"),
-            ("action.disc-library.capture-monitor-picker.detect", "cap_ai_detect"),
-            ("action.disc-library.capture-monitor-picker.accept", "cap_ai_accept"),
-            ("action.disc-library.capture-monitor-picker.refresh", "capture_refresh"),
+            (
+                "control.disc-library.capture-monitor-picker.display-list",
+                "cap_mon",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.source-list",
+                "cap_src",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.window-selector",
+                "cap_win_toggle",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.region-input",
+                "capedit:region",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.dpi-framing",
+                "cap_dpi_framing",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.mode-manual",
+                "cap_region_mode:manual",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.mode-ai",
+                "cap_region_mode:ai",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.window-method",
+                "cap_window_method",
+            ),
+            (
+                "control.disc-library.capture-monitor-picker.capture-cursor",
+                "cap_capture_cursor",
+            ),
+            (
+                "overlays.disc-library.capture-monitor-picker.crop",
+                "cap_overlay_preview",
+            ),
+            (
+                "action.disc-library.capture-monitor-picker.apply",
+                "cap_crop_apply",
+            ),
+            (
+                "action.disc-library.capture-monitor-picker.reset",
+                "cap_region_clear",
+            ),
+            (
+                "action.disc-library.capture-monitor-picker.detect",
+                "cap_ai_detect",
+            ),
+            (
+                "action.disc-library.capture-monitor-picker.accept",
+                "cap_ai_accept",
+            ),
+            (
+                "action.disc-library.capture-monitor-picker.refresh",
+                "capture_refresh",
+            ),
         ] {
             let node = declaration
                 .node(node_id)
@@ -2910,16 +2964,22 @@ mod tests {
     #[test]
     fn a_changed_text_breaks_the_digest() {
         let mut document = parse_declaration();
-        document
-            .as_object_mut()
-            .unwrap()
-            .insert("title".to_owned(), Value::Text("Capture monitor picker surface".to_owned()));
+        document.as_object_mut().unwrap().insert(
+            "title".to_owned(),
+            Value::Text("Capture monitor picker surface".to_owned()),
+        );
         let error = validate_source(&canonical(&document)).expect_err("the digest breaks");
         assert!(matches!(error, BindingError::Digest(_)));
-        assert_eq!(read_source(&canonical(&document), false).unwrap().title, "Capture monitor picker surface");
+        assert_eq!(
+            read_source(&canonical(&document), false).unwrap().title,
+            "Capture monitor picker surface"
+        );
         document.as_object_mut().unwrap().remove("content_digest");
         assert!(validate_source(&canonical(&document)).is_err());
-        assert_eq!(read_source(&canonical(&document), false).unwrap().id, WIDGET_ID);
+        assert_eq!(
+            read_source(&canonical(&document), false).unwrap().id,
+            WIDGET_ID
+        );
     }
 
     #[test]
@@ -2944,12 +3004,7 @@ mod tests {
                 "control.disc-library.capture-monitor-picker.focus-first",
             )
             .expect("the first focus toggle is found");
-            first
-                .as_object()
-                .unwrap()
-                .get("stable_id")
-                .unwrap()
-                .clone()
+            first.as_object().unwrap().get("stable_id").unwrap().clone()
         };
         let second = find_node_mut(
             &mut document,
@@ -2969,13 +3024,10 @@ mod tests {
     fn a_forbidden_word_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
         let scenarios = array_mut(&mut document, "acceptance_scenarios");
-        scenarios[2]
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "statement".to_owned(),
-                Value::Text("The advanced crop stands.".to_owned()),
-            );
+        scenarios[2].as_object_mut().unwrap().insert(
+            "statement".to_owned(),
+            Value::Text("The advanced crop stands.".to_owned()),
+        );
         reseal(&mut document);
         let error = validate_source(&canonical(&document)).expect_err("the word is refused");
         assert!(matches!(error, BindingError::Text(_)));
@@ -2984,10 +3036,10 @@ mod tests {
     #[test]
     fn a_digit_in_a_title_is_refused() {
         let mut document = parse_declaration();
-        document
-            .as_object_mut()
-            .unwrap()
-            .insert("title".to_owned(), Value::Text("Capture 2 monitors".to_owned()));
+        document.as_object_mut().unwrap().insert(
+            "title".to_owned(),
+            Value::Text("Capture 2 monitors".to_owned()),
+        );
         reseal(&mut document);
         let error = validate_source(&canonical(&document)).expect_err("the digit is refused");
         assert!(matches!(error, BindingError::Text(_)));
@@ -2997,13 +3049,10 @@ mod tests {
     fn a_version_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
         let scenarios = array_mut(&mut document, "acceptance_scenarios");
-        scenarios[0]
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "statement".to_owned(),
-                Value::Text("The crop at 1.0 scale stands.".to_owned()),
-            );
+        scenarios[0].as_object_mut().unwrap().insert(
+            "statement".to_owned(),
+            Value::Text("The crop at 1.0 scale stands.".to_owned()),
+        );
         reseal(&mut document);
         let error = validate_source(&canonical(&document)).expect_err("the version is refused");
         assert!(matches!(error, BindingError::Text(_)));
@@ -3012,8 +3061,11 @@ mod tests {
     #[test]
     fn an_undeclared_command_is_refused() {
         let mut document = parse_declaration();
-        let apply = find_node_mut(&mut document, "action.disc-library.capture-monitor-picker.apply")
-            .expect("the apply button is found");
+        let apply = find_node_mut(
+            &mut document,
+            "action.disc-library.capture-monitor-picker.apply",
+        )
+        .expect("the apply button is found");
         apply
             .as_object_mut()
             .unwrap()
@@ -3267,7 +3319,15 @@ mod tests {
         let one = layout.focus_scope(Focus::Single(0)).unwrap();
         let whole = layout.focus_scope(Focus::Both).unwrap();
         assert!(whole.area() > one.area());
-        assert_eq!(whole, Bounds { x: 0, y: 0, width: 5760, height: 2160 });
+        assert_eq!(
+            whole,
+            Bounds {
+                x: 0,
+                y: 0,
+                width: 5760,
+                height: 2160
+            }
+        );
     }
 
     #[test]
@@ -3295,22 +3355,42 @@ mod tests {
         };
         assert_eq!(
             primary.physical(),
-            Some(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
+            Some(Bounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
         );
         // Secondary sits at virtual-desktop x=1920 (right edge of primary), NOT 1920*1.5=2880.
         assert_eq!(
             secondary.physical(),
-            Some(Bounds { x: 1920, y: 0, width: 1920, height: 1080 })
+            Some(Bounds {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
         );
         // Negative-origin monitor keeps its virtual-desktop origin and meets x=0 cleanly.
         assert_eq!(
             left_negative.physical(),
-            Some(Bounds { x: -2560, y: 0, width: 2560, height: 1440 })
+            Some(Bounds {
+                x: -2560,
+                y: 0,
+                width: 2560,
+                height: 1440
+            })
         );
         let layout = MonitorLayout::measure(&[left_negative, primary, secondary]);
         assert_eq!(
             layout.focus_scope(Focus::Both).unwrap(),
-            Bounds { x: -2560, y: 0, width: 2560 + 1920 + 1920, height: 1440 }
+            Bounds {
+                x: -2560,
+                y: 0,
+                width: 2560 + 1920 + 1920,
+                height: 1440
+            }
         );
     }
 
@@ -3544,8 +3624,7 @@ mod tests {
     #[test]
     fn the_operator_crop_is_the_baseline_when_set() {
         let layout = two_monitor_layout();
-        let state =
-            select_focus(&PickerState::default(), &layout, Focus::Single(0)).unwrap();
+        let state = select_focus(&PickerState::default(), &layout, Focus::Single(0)).unwrap();
         let state = set_crop(
             &state,
             &layout,
@@ -3582,9 +3661,10 @@ mod tests {
 
     #[test]
     fn an_answer_wrapped_in_prose_still_reads() {
-        let suggestion =
-            Suggestion::from_answer("Sure. {\"top\": 5, \"bottom\": 0, \"left\": 10, \"right\": 2} done")
-                .unwrap();
+        let suggestion = Suggestion::from_answer(
+            "Sure. {\"top\": 5, \"bottom\": 0, \"left\": 10, \"right\": 2} done",
+        )
+        .unwrap();
         assert_eq!(
             suggestion,
             Suggestion {
@@ -3609,7 +3689,8 @@ mod tests {
 
     #[test]
     fn a_text_share_is_refused() {
-        let error = Suggestion::from_answer("{\"top\": \"five\"}").expect_err("the share is refused");
+        let error =
+            Suggestion::from_answer("{\"top\": \"five\"}").expect_err("the share is refused");
         assert_eq!(error, "The top share is not a number");
     }
 

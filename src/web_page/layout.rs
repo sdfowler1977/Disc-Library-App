@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use super::{
     apply_text_transform, is_block_element, measure_text, parse_length, resolve_reference,
-    ComputedStyle, Element, Fragment, InlineBuilder, LayoutBox, LayoutChild, LengthSpec,
-    LineFlow, Node, Picture, Rgba,
+    ComputedStyle, Element, Fragment, InlineBuilder, LayoutBox, LayoutChild, LengthSpec, LineFlow,
+    Node, Picture, Rgba,
 };
 use crate::motion_graphics::{Font, FontBook, Rect};
 
@@ -38,7 +38,10 @@ impl<'a> LayoutContext<'a> {
     }
 
     pub fn picture_of(&self, element: &Element) -> Option<Rc<Picture>> {
-        if let Some(pic) = self.element_pictures.get(&(element as *const Element as usize)) {
+        if let Some(pic) = self
+            .element_pictures
+            .get(&(element as *const Element as usize))
+        {
             return Some(Rc::clone(pic));
         }
         if let Some(src) = element.attribute("src") {
@@ -71,8 +74,20 @@ impl<'a> LayoutContext<'a> {
         None
     }
 
-    pub fn resolve_len(&self, spec: Option<LengthSpec>, pct_ref: f64, font_size: f64) -> Option<f64> {
-        spec.map(|s| s.resolve(pct_ref, font_size, self.viewport.width, self.viewport.height))
+    pub fn resolve_len(
+        &self,
+        spec: Option<LengthSpec>,
+        pct_ref: f64,
+        font_size: f64,
+    ) -> Option<f64> {
+        spec.map(|s| {
+            s.resolve(
+                pct_ref,
+                font_size,
+                self.viewport.width,
+                self.viewport.height,
+            )
+        })
     }
 }
 
@@ -173,19 +188,20 @@ fn resolve_element_width(
         };
         return (clamp_dimension(bw, min_w, max_w), true);
     } else if is_replaced_element(&element.name) {
-        let intrinsic = picture
-            .map(|p| p.width as f64)
-            .unwrap_or_else(|| match element.name.as_str() {
-                "iframe" | "video" | "svg" => 300.0,
-                "audio" => {
-                    if element.attribute("controls").is_some() {
-                        300.0
-                    } else {
-                        0.0
+        let intrinsic =
+            picture
+                .map(|p| p.width as f64)
+                .unwrap_or_else(|| match element.name.as_str() {
+                    "iframe" | "video" | "svg" => 300.0,
+                    "audio" => {
+                        if element.attribute("controls").is_some() {
+                            300.0
+                        } else {
+                            0.0
+                        }
                     }
-                }
-                _ => 0.0,
-            });
+                    _ => 0.0,
+                });
         intrinsic + chrome_h
     } else if element.name == "canvas" {
         300.0 + chrome_h
@@ -285,13 +301,34 @@ fn layout_element_inner(
 
     match style.display.as_str() {
         "flex" | "inline-flex" => {
-            return layout_flex(element, containing, ctx, positioned_cb, shrink_to_fit, warnings);
+            return layout_flex(
+                element,
+                containing,
+                ctx,
+                positioned_cb,
+                shrink_to_fit,
+                warnings,
+            );
         }
         "grid" | "inline-grid" => {
-            return layout_grid(element, containing, ctx, positioned_cb, shrink_to_fit, warnings);
+            return layout_grid(
+                element,
+                containing,
+                ctx,
+                positioned_cb,
+                shrink_to_fit,
+                warnings,
+            );
         }
         "table" => {
-            return layout_table(element, containing, ctx, positioned_cb, shrink_to_fit, warnings);
+            return layout_table(
+                element,
+                containing,
+                ctx,
+                positioned_cb,
+                shrink_to_fit,
+                warnings,
+            );
         }
         _ => {}
     }
@@ -350,7 +387,8 @@ fn layout_element_inner(
             if builder.current.fragments.is_empty() && builder.lines.is_empty() {
                 return;
             }
-            let (fl_left, fl_right) = float_insets_at(floats, content_y + *cursor, content_x, content_width);
+            let (fl_left, fl_right) =
+                float_insets_at(floats, content_y + *cursor, content_x, content_width);
             let avail_w = (content_width - fl_left - fl_right).max(1.0);
             let lines = super::place_inline(
                 builder,
@@ -382,11 +420,17 @@ fn layout_element_inner(
                                     x: builder.offset,
                                     style: style.clone(),
                                 });
-                                builder.offset += measure_text(ctx.font_for(&style), line_part, &style);
+                                builder.offset +=
+                                    measure_text(ctx.font_for(&style), line_part, &style);
                             }
                         }
                     } else {
-                        super::append_inline_text(ctx.font_for(&style), &mut builder, &transformed, &style);
+                        super::append_inline_text(
+                            ctx.font_for(&style),
+                            &mut builder,
+                            &transformed,
+                            &style,
+                        );
                     }
                 }
                 Node::Element(child_el) => {
@@ -420,10 +464,13 @@ fn layout_element_inner(
                             true,
                             warnings,
                         ) {
-                            let margin_w = fbox.rect.width + fbox.style.margin[1] + fbox.style.margin[3];
+                            let margin_w =
+                                fbox.rect.width + fbox.style.margin[1] + fbox.style.margin[3];
                             if !is_left {
-                                let target_x =
-                                    content_x + content_width - fl_right - fbox.style.margin[1] - fbox.rect.width;
+                                let target_x = content_x + content_width
+                                    - fl_right
+                                    - fbox.style.margin[1]
+                                    - fbox.rect.width;
                                 let dx = target_x - fbox.rect.x;
                                 shift_box(&mut fbox, dx, 0.0);
                             }
@@ -450,15 +497,11 @@ fn layout_element_inner(
                             avail_w,
                             containing.height,
                         );
-                        if let Some(mut ibox) = layout_element_inner(
-                            child_el,
-                            ib_cb,
-                            ctx,
-                            next_pos_cb,
-                            true,
-                            warnings,
-                        ) {
-                            let total_w = ibox.rect.width + ibox.style.margin[1] + ibox.style.margin[3];
+                        if let Some(mut ibox) =
+                            layout_element_inner(child_el, ib_cb, ctx, next_pos_cb, true, warnings)
+                        {
+                            let total_w =
+                                ibox.rect.width + ibox.style.margin[1] + ibox.style.margin[3];
                             if builder.offset > 0.0 && builder.offset + total_w > avail_w {
                                 flush_inline(&mut builder, &mut cursor, &floats, &mut children_out);
                                 let dx = content_x + fl_left + ibox.style.margin[3] - ibox.rect.x;
@@ -466,7 +509,8 @@ fn layout_element_inner(
                                 shift_box(&mut ibox, dx, dy);
                             }
                             builder.offset += total_w;
-                            let ib_h = ibox.rect.height + ibox.style.margin[0] + ibox.style.margin[2];
+                            let ib_h =
+                                ibox.rect.height + ibox.style.margin[0] + ibox.style.margin[2];
                             if ib_h > builder.current.height {
                                 builder.current.height = ib_h;
                             }
@@ -475,16 +519,16 @@ fn layout_element_inner(
                         continue;
                     }
 
-                    if is_block_like(child_el, &child_style) || child_el.name == "svg" && child_style.display != "inline" {
+                    if is_block_like(child_el, &child_style)
+                        || child_el.name == "svg" && child_style.display != "inline"
+                    {
                         flush_inline(&mut builder, &mut cursor, &floats, &mut children_out);
                         cursor = apply_clear(&child_style.clear_side, content_y, cursor, &floats);
                         let (fl_left, fl_right) =
                             float_insets_at(&floats, content_y + cursor, content_x, content_width);
                         let block_w = if child_style.overflow != "visible"
-                            || matches!(
-                                child_style.display.as_str(),
-                                "flex" | "grid" | "table"
-                            ) {
+                            || matches!(child_style.display.as_str(), "flex" | "grid" | "table")
+                        {
                             (content_width - fl_left - fl_right).max(0.0)
                         } else {
                             content_width
@@ -494,7 +538,8 @@ fn layout_element_inner(
                         } else {
                             content_x
                         };
-                        let child_cb = Rect::new(block_x, content_y + cursor, block_w, containing.height);
+                        let child_cb =
+                            Rect::new(block_x, content_y + cursor, block_w, containing.height);
                         if let Some(block) = layout_element_inner(
                             child_el,
                             child_cb,
@@ -503,7 +548,8 @@ fn layout_element_inner(
                             false,
                             warnings,
                         ) {
-                            cursor += block.rect.height + block.style.margin[0] + block.style.margin[2];
+                            cursor +=
+                                block.rect.height + block.style.margin[0] + block.style.margin[2];
                             children_out.push(LayoutChild::Block(block));
                         }
                     } else {
@@ -542,20 +588,21 @@ fn layout_element_inner(
             h + chrome_v
         }
     } else if is_replaced {
-        let intrinsic_h = picture
-            .as_ref()
-            .map(|p| p.height as f64)
-            .unwrap_or_else(|| match element.name.as_str() {
-                "iframe" | "video" | "svg" => 150.0,
-                "audio" => {
-                    if element.attribute("controls").is_some() {
-                        48.0
-                    } else {
-                        0.0
+        let intrinsic_h =
+            picture
+                .as_ref()
+                .map(|p| p.height as f64)
+                .unwrap_or_else(|| match element.name.as_str() {
+                    "iframe" | "video" | "svg" => 150.0,
+                    "audio" => {
+                        if element.attribute("controls").is_some() {
+                            48.0
+                        } else {
+                            0.0
+                        }
                     }
-                }
-                _ => 0.0,
-            });
+                    _ => 0.0,
+                });
         intrinsic_h + chrome_v
     } else if element.name == "canvas" {
         150.0 + chrome_v
@@ -579,7 +626,8 @@ fn layout_element_inner(
 
     // Apply `position: relative` / `sticky` offset
     if matches!(style.position.as_str(), "relative" | "sticky") {
-        let dx = if let Some(l) = ctx.resolve_len(style.left_spec, containing.width, style.font_size)
+        let dx = if let Some(l) =
+            ctx.resolve_len(style.left_spec, containing.width, style.font_size)
         {
             l
         } else if let Some(r) = ctx.resolve_len(style.right_spec, containing.width, style.font_size)
@@ -588,15 +636,16 @@ fn layout_element_inner(
         } else {
             0.0
         };
-        let dy = if let Some(t) = ctx.resolve_len(style.top_spec, containing.height, style.font_size)
-        {
-            t
-        } else if let Some(b) = ctx.resolve_len(style.bottom_spec, containing.height, style.font_size)
-        {
-            -b
-        } else {
-            0.0
-        };
+        let dy =
+            if let Some(t) = ctx.resolve_len(style.top_spec, containing.height, style.font_size) {
+                t
+            } else if let Some(b) =
+                ctx.resolve_len(style.bottom_spec, containing.height, style.font_size)
+            {
+                -b
+            } else {
+                0.0
+            };
         shift_box(&mut result, dx, dy);
     }
 
@@ -678,7 +727,9 @@ fn layout_out_of_flow_children(
             None
         };
         let stretch_h = if cs.height_spec.is_none() && top.is_some() && bottom.is_some() {
-            Some((cb.height - top.unwrap() - bottom.unwrap() - cs.margin[0] - cs.margin[2]).max(0.0))
+            Some(
+                (cb.height - top.unwrap() - bottom.unwrap() - cs.margin[0] - cs.margin[2]).max(0.0),
+            )
         } else {
             None
         };
@@ -809,11 +860,22 @@ fn layout_flex(
     });
 
     let is_row = matches!(style.flex_direction.as_str(), "row" | "row-reverse");
-    let reverse_main = matches!(style.flex_direction.as_str(), "row-reverse" | "column-reverse");
+    let reverse_main = matches!(
+        style.flex_direction.as_str(),
+        "row-reverse" | "column-reverse"
+    );
     let wrap = matches!(style.flex_wrap.as_str(), "wrap" | "wrap-reverse");
     let wrap_reverse = style.flex_wrap == "wrap-reverse";
-    let main_gap = if is_row { style.column_gap } else { style.row_gap };
-    let cross_gap = if is_row { style.row_gap } else { style.column_gap };
+    let main_gap = if is_row {
+        style.column_gap
+    } else {
+        style.row_gap
+    };
+    let cross_gap = if is_row {
+        style.row_gap
+    } else {
+        style.column_gap
+    };
     let main_limit = if is_row {
         content_width
     } else {
@@ -866,7 +928,11 @@ fn layout_flex(
         };
         let basis = ctx.resolve_len(
             cs.flex_basis,
-            if is_row { content_width } else { fixed_content_h.unwrap_or(containing.height) },
+            if is_row {
+                content_width
+            } else {
+                fixed_content_h.unwrap_or(containing.height)
+            },
             cs.font_size,
         );
         let explicit_main = if is_row {
@@ -893,14 +959,22 @@ fn layout_flex(
         let shrink_probe = is_row && explicit_main.is_none();
         let measured = layout_element_inner(el, probe_cb, ctx, next_pos_cb, shrink_probe, warnings);
         let base_main = if let Some(em) = explicit_main {
-            let chrome = if is_row { box_chrome_h(&cs) } else { box_chrome_v(&cs) };
+            let chrome = if is_row {
+                box_chrome_h(&cs)
+            } else {
+                box_chrome_v(&cs)
+            };
             if cs.box_sizing == "border-box" || basis.is_some() {
                 em
             } else {
                 em + chrome
             }
         } else if let Some(ref b) = measured {
-            if is_row { b.rect.width } else { b.rect.height }
+            if is_row {
+                b.rect.width
+            } else {
+                b.rect.height
+            }
         } else {
             0.0
         };
@@ -919,12 +993,20 @@ fn layout_flex(
     let mut line_used = 0.0f64;
     for (idx, item) in items.iter().enumerate() {
         let item_span = item.base_main + item.main_margin;
-        let gap_add = if current_line.is_empty() { 0.0 } else { main_gap };
+        let gap_add = if current_line.is_empty() {
+            0.0
+        } else {
+            main_gap
+        };
         if wrap && !current_line.is_empty() && line_used + gap_add + item_span > main_limit + 0.5 {
             lines.push(std::mem::take(&mut current_line));
             line_used = 0.0;
         }
-        line_used += if current_line.is_empty() { 0.0 } else { main_gap } + item_span;
+        line_used += if current_line.is_empty() {
+            0.0
+        } else {
+            main_gap
+        } + item_span;
         current_line.push(idx);
     }
     if !current_line.is_empty() {
@@ -961,7 +1043,10 @@ fn layout_flex(
 
         let mut resolved_main = vec![0.0f64; n];
         if free_space > 0.0 {
-            let total_grow: f64 = line.iter().map(|&i| items[i].style.flex_grow.max(0.0)).sum();
+            let total_grow: f64 = line
+                .iter()
+                .map(|&i| items[i].style.flex_grow.max(0.0))
+                .sum();
             for (pos, &i) in line.iter().enumerate() {
                 let extra = if total_grow > 0.0 {
                     free_space * (items[i].style.flex_grow.max(0.0) / total_grow)
@@ -1058,7 +1143,13 @@ fn layout_flex(
             l.main_sizes.iter().sum::<f64>()
                 + l.boxes
                     .iter()
-                    .map(|(_, s)| if is_row { s.margin[1] + s.margin[3] } else { s.margin[0] + s.margin[2] })
+                    .map(|(_, s)| {
+                        if is_row {
+                            s.margin[1] + s.margin[3]
+                        } else {
+                            s.margin[0] + s.margin[2]
+                        }
+                    })
                     .sum::<f64>()
                 + main_gap * (l.boxes.len().saturating_sub(1) as f64)
         })
@@ -1121,7 +1212,8 @@ fn layout_flex(
                 let dx = target_x - b.rect.x;
                 let dy = target_y - b.rect.y;
                 shift_box(&mut b, dx, dy);
-                main_cursor += b.rect.width + cs.margin[1] + cs.margin[3] + main_gap + extra_between;
+                main_cursor +=
+                    b.rect.width + cs.margin[1] + cs.margin[3] + main_gap + extra_between;
             } else {
                 let target_y = content_y + main_cursor + cs.margin[0];
                 let cross_avail = (line.cross_size - cs.margin[1] - cs.margin[3]).max(0.0);
@@ -1138,7 +1230,8 @@ fn layout_flex(
                 let dx = target_x - b.rect.x;
                 let dy = target_y - b.rect.y;
                 shift_box(&mut b, dx, dy);
-                main_cursor += b.rect.height + cs.margin[0] + cs.margin[2] + main_gap + extra_between;
+                main_cursor +=
+                    b.rect.height + cs.margin[0] + cs.margin[2] + main_gap + extra_between;
             }
             children_out.push(LayoutChild::Block(b));
         }
@@ -1226,13 +1319,12 @@ fn parse_grid_tracks(text: &str, font_size: f64) -> Vec<GridTrack> {
         if lower.is_empty() || lower == "none" {
             continue;
         }
-        if let Some(rest) = lower.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+        if let Some(rest) = lower
+            .strip_prefix("repeat(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
             if let Some((count_str, inner)) = rest.split_once(',') {
-                let count = count_str
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(1)
-                    .clamp(1, 128);
+                let count = count_str.trim().parse::<usize>().unwrap_or(1).clamp(1, 128);
                 let sub = parse_grid_tracks(inner, font_size);
                 for _ in 0..count {
                     tracks.extend(sub.clone());
@@ -1240,7 +1332,10 @@ fn parse_grid_tracks(text: &str, font_size: f64) -> Vec<GridTrack> {
             }
             continue;
         }
-        if let Some(rest) = lower.strip_prefix("minmax(").and_then(|s| s.strip_suffix(')')) {
+        if let Some(rest) = lower
+            .strip_prefix("minmax(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
             if let Some((min_s, max_s)) = rest.split_once(',') {
                 let min_t = parse_single_track(min_s, font_size);
                 let max_t = parse_single_track(max_s, font_size);
@@ -1308,7 +1403,12 @@ fn parse_grid_line_span(spec: &str) -> (Option<usize>, usize) {
         return (None, 1);
     }
     if let Some((start_s, end_s)) = s.split_once('/') {
-        let start = start_s.trim().parse::<usize>().ok().filter(|&n| n >= 1).map(|n| n - 1);
+        let start = start_s
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .map(|n| n - 1);
         let end_trimmed = end_s.trim().to_ascii_lowercase();
         if let Some(span_s) = end_trimmed.strip_prefix("span") {
             let span = span_s.trim().parse::<usize>().unwrap_or(1).max(1);
@@ -1519,8 +1619,8 @@ fn layout_grid(
                 let mut r = 0usize;
                 loop {
                     ensure_rows(&mut occupied, r + row_span, (c + col_span).max(max_cols));
-                    let free = (r..r + row_span)
-                        .all(|rr| (c..c + col_span).all(|cc| !occupied[rr][cc]));
+                    let free =
+                        (r..r + row_span).all(|rr| (c..c + col_span).all(|cc| !occupied[rr][cc]));
                     if free {
                         break (c, r);
                     }
@@ -1531,8 +1631,8 @@ fn layout_grid(
                 let mut c = 0usize;
                 loop {
                     ensure_rows(&mut occupied, r + row_span, (c + col_span).max(max_cols));
-                    let free = (r..r + row_span)
-                        .all(|rr| (c..c + col_span).all(|cc| !occupied[rr][cc]));
+                    let free =
+                        (r..r + row_span).all(|rr| (c..c + col_span).all(|cc| !occupied[rr][cc]));
                     if free {
                         break (c, r);
                     }
@@ -1590,7 +1690,8 @@ fn layout_grid(
             auto_col_w[p.col] = auto_col_w[p.col].max(iw);
         }
     }
-    let col_sizes = resolve_grid_track_sizes(&col_tracks, content_width, style.column_gap, &auto_col_w);
+    let col_sizes =
+        resolve_grid_track_sizes(&col_tracks, content_width, style.column_gap, &auto_col_w);
 
     let next_pos_cb = if is_positioned(&style) {
         Rect::new(
@@ -1604,13 +1705,19 @@ fn layout_grid(
     };
 
     // Lay out each grid item to determine intrinsic row heights
-    let mut laid_items: Vec<(usize, LayoutBox, ComputedStyle)> = Vec::with_capacity(placements.len());
+    let mut laid_items: Vec<(usize, LayoutBox, ComputedStyle)> =
+        Vec::with_capacity(placements.len());
     let mut auto_row_h = vec![0.0f64; max_rows];
     for (idx, p) in placements.iter().enumerate() {
         let cell_w: f64 = col_sizes[p.col..p.col + p.col_span].iter().sum::<f64>()
             + style.column_gap * (p.col_span.saturating_sub(1) as f64);
         let cs = ctx.style_of(p.el);
-        let cb = Rect::new(content_x, content_y, cell_w, fixed_content_h.unwrap_or(containing.height));
+        let cb = Rect::new(
+            content_x,
+            content_y,
+            cell_w,
+            fixed_content_h.unwrap_or(containing.height),
+        );
         if let Some(b) = layout_element_inner(p.el, cb, ctx, next_pos_cb, false, warnings) {
             let total_h = b.rect.height + cs.margin[0] + cs.margin[2];
             if p.row_span == 1 {
@@ -1694,8 +1801,8 @@ fn layout_grid(
         children_out.push(LayoutChild::Block(b));
     }
 
-    let total_rows_h: f64 = row_sizes.iter().sum::<f64>()
-        + style.row_gap * (max_rows.saturating_sub(1) as f64);
+    let total_rows_h: f64 =
+        row_sizes.iter().sum::<f64>() + style.row_gap * (max_rows.saturating_sub(1) as f64);
     let min_h = ctx.resolve_len(style.min_height, containing.height, style.font_size);
     let max_h = ctx.resolve_len(style.max_height, containing.height, style.font_size);
     let raw_h = if let Some(h) = specified_h {
@@ -1991,7 +2098,12 @@ fn layout_table(
     for cap in captions {
         if let Some(cap_box) = layout_element_inner(
             cap,
-            Rect::new(content_x, content_y + cursor_y, content_width, containing.height),
+            Rect::new(
+                content_x,
+                content_y + cursor_y,
+                content_width,
+                containing.height,
+            ),
             ctx,
             positioned_cb,
             false,
@@ -2014,10 +2126,18 @@ fn layout_table(
     let mut row_heights = vec![0.0f64; num_rows];
     let mut laid_cells: Vec<(usize, LayoutBox)> = Vec::with_capacity(cells.len());
     for (idx, cell) in cells.iter().enumerate() {
-        let span_w: f64 = col_widths[cell.col..cell.col + cell.colspan].iter().sum::<f64>()
+        let span_w: f64 = col_widths[cell.col..cell.col + cell.colspan]
+            .iter()
+            .sum::<f64>()
             + spacing * (cell.colspan.saturating_sub(1) as f64);
-        let cb = Rect::new(content_x + col_x[cell.col], grid_top, span_w, containing.height);
-        if let Some(mut cbox) = layout_element_inner(cell.el, cb, ctx, positioned_cb, false, warnings)
+        let cb = Rect::new(
+            content_x + col_x[cell.col],
+            grid_top,
+            span_w,
+            containing.height,
+        );
+        if let Some(mut cbox) =
+            layout_element_inner(cell.el, cb, ctx, positioned_cb, false, warnings)
         {
             cbox.rect.width = span_w;
             cbox.content.width = (span_w - box_chrome_h(&cbox.style)).max(0.0);
@@ -2031,9 +2151,10 @@ fn layout_table(
     for (idx, cbox) in &laid_cells {
         let cell = &cells[*idx];
         if cell.rowspan > 1 {
-            let current_span_h: f64 =
-                row_heights[cell.row..cell.row + cell.rowspan].iter().sum::<f64>()
-                    + spacing * (cell.rowspan.saturating_sub(1) as f64);
+            let current_span_h: f64 = row_heights[cell.row..cell.row + cell.rowspan]
+                .iter()
+                .sum::<f64>()
+                + spacing * (cell.rowspan.saturating_sub(1) as f64);
             if cbox.rect.height > current_span_h {
                 let extra = (cbox.rect.height - current_span_h) / cell.rowspan as f64;
                 for rr in cell.row..cell.row + cell.rowspan {
@@ -2078,7 +2199,9 @@ fn layout_table(
         let cell = &cells[idx];
         let target_x = content_x + col_x[cell.col];
         let target_y = grid_top + row_y[cell.row];
-        let span_h: f64 = row_heights[cell.row..cell.row + cell.rowspan].iter().sum::<f64>()
+        let span_h: f64 = row_heights[cell.row..cell.row + cell.rowspan]
+            .iter()
+            .sum::<f64>()
             + spacing * (cell.rowspan.saturating_sub(1) as f64);
         let extra_v = (span_h - cbox.rect.height).max(0.0);
         let dx = target_x - cbox.rect.x;

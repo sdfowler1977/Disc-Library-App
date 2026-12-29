@@ -148,9 +148,18 @@ fn capture_method_enum_portal_cursor_mode_and_xfixes_blend_are_exact() {
         assert_eq!(WindowCaptureMethod::parse(method.as_str()).unwrap(), method);
         assert!(!method.label().is_empty());
     }
-    assert_eq!(WindowCaptureMethod::parse("gdi").unwrap(), WindowCaptureMethod::BitBlt);
-    assert_eq!(WindowCaptureMethod::parse("dxgi").unwrap(), WindowCaptureMethod::DxgiDwm);
-    assert_eq!(WindowCaptureMethod::parse("wayland").unwrap(), WindowCaptureMethod::WaylandPipeWire);
+    assert_eq!(
+        WindowCaptureMethod::parse("gdi").unwrap(),
+        WindowCaptureMethod::BitBlt
+    );
+    assert_eq!(
+        WindowCaptureMethod::parse("dxgi").unwrap(),
+        WindowCaptureMethod::DxgiDwm
+    );
+    assert_eq!(
+        WindowCaptureMethod::parse("wayland").unwrap(),
+        WindowCaptureMethod::WaylandPipeWire
+    );
     assert!(WindowCaptureMethod::parse("not_a_real_method").is_err());
 
     // Wayland portal ScreenCast cursor_mode values (1 = Hidden, 2 = Embedded).
@@ -191,17 +200,27 @@ fn capture_method_enum_portal_cursor_mode_and_xfixes_blend_are_exact() {
 #[test]
 fn settings_registry_validates_audits_and_persists_method_and_cursor() {
     let mut reg = SettingsRegistry::new();
-    assert!(reg.audit().is_empty(), "registry must remain audit-clean: {:?}", reg.audit());
+    assert!(
+        reg.audit().is_empty(),
+        "registry must remain audit-clean: {:?}",
+        reg.audit()
+    );
     assert_eq!(reg.get_text("capture.window_method").unwrap(), "auto");
     assert!(reg.get_bool("capture.capture_cursor").unwrap());
 
     for method in WindowCaptureMethod::ALL_NAMES {
-        reg.set_user("capture.window_method", SettingValue::Text((*method).to_owned()))
-            .unwrap();
+        reg.set_user(
+            "capture.window_method",
+            SettingValue::Text((*method).to_owned()),
+        )
+        .unwrap();
         assert_eq!(reg.get_text("capture.window_method").unwrap(), *method);
     }
     assert!(reg
-        .set_user("capture.window_method", SettingValue::Text("invalid_backend".into()))
+        .set_user(
+            "capture.window_method",
+            SettingValue::Text("invalid_backend".into())
+        )
         .is_err());
 
     reg.set_user("capture.capture_cursor", SettingValue::Bool(false))
@@ -293,7 +312,10 @@ fn inapplicable_method_target_resolution_and_dispatch_metadata_are_truthful() {
     let (_, linux_used, linux_fb) = dispatch_capture_with_fallbacks(
         WindowCaptureMethod::X11Composite,
         false,
-        &[WindowCaptureMethod::WaylandPipeWire, WindowCaptureMethod::X11XImage],
+        &[
+            WindowCaptureMethod::WaylandPipeWire,
+            WindowCaptureMethod::X11XImage,
+        ],
         |m| {
             linux_ran.push(m);
             Ok(())
@@ -355,7 +377,11 @@ fn wgc_cursor_off_without_session2_refuses_wgc_and_falls_back_to_cursor_excludin
         ]
     );
     let fb = fallback_reason.expect("fallback from WGC must carry fallback_reason");
-    assert!(fb.contains("wgc") && fb.contains("IGraphicsCaptureSession2") && fb.contains("print_window"));
+    assert!(
+        fb.contains("wgc")
+            && fb.contains("IGraphicsCaptureSession2")
+            && fb.contains("print_window")
+    );
 
     // Under Auto with cursor-off and missing IGraphicsCaptureSession2, WGC is skipped and the
     // cursor-excluding backend executes directly with no misleading WGC claim.
@@ -727,7 +753,10 @@ mod real_window_windows {
                 WindowCaptureMethod::PrintWindow,
             ]
         } else {
-            vec![WindowCaptureMethod::BitBlt, WindowCaptureMethod::PrintWindow]
+            vec![
+                WindowCaptureMethod::BitBlt,
+                WindowCaptureMethod::PrintWindow,
+            ]
         };
 
         for method in required_methods {

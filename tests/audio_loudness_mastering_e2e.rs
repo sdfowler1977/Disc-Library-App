@@ -276,10 +276,7 @@ fn audio_loudness_normalizes_a_quiet_soundtrack_and_holds_the_ceiling() {
                 .to_string(),
         ],
     );
-    assert!(
-        err.contains("Limiter timing must be positive"),
-        "{err}"
-    );
+    assert!(err.contains("Limiter timing must be positive"), "{err}");
     assert!(!dir.join("bad-timing.wav").exists());
 
     // A non-numeric target is refused too.
@@ -468,7 +465,10 @@ fn audio_route_mixes_sources_onto_buses_and_writes_every_stem() {
     let unmuted = wav_samples(&dir.join("muted-stems/drums2.wav"));
     assert_eq!(program.len(), unmuted.len());
     for (a, b) in program.iter().zip(&unmuted) {
-        assert!((a - b).abs() < 1e-6, "the program must equal the unmuted bus");
+        assert!(
+            (a - b).abs() < 1e-6,
+            "the program must equal the unmuted bus"
+        );
     }
 
     // A monitor-only desk has no program to write and says so.
@@ -515,8 +515,7 @@ fn audio_route_mixes_sources_onto_buses_and_writes_every_stem() {
         &dir,
         &[
             "--audio-route",
-            &json!({"sources": [{"source": drums}]})
-                .to_string(),
+            &json!({"sources": [{"source": drums}]}).to_string(),
         ],
     );
     assert!(err.contains("Missing output"), "{err}");
@@ -585,10 +584,13 @@ fn live_voice_chain_keeps_video_and_routes_real_multitrack_media() {
     let endpoint = serve(&dir);
     let input = dir.join("voice.wav");
     tone(&input, 48_000, 2, 2, 320.0, 0.15);
-    let replay = endpoint.call("replay_save", json!({
-        "duration_seconds":2, "width":64, "height":48,
-        "name":"voice_input", "source_wav":input
-    }));
+    let replay = endpoint.call(
+        "replay_save",
+        json!({
+            "duration_seconds":2, "width":64, "height":48,
+            "name":"voice_input", "source_wav":input
+        }),
+    );
     assert_eq!(replay["isError"], false, "{replay}");
     let picture = dir.join("program.mkv");
     let rendered = endpoint.call("live_voice_chain", json!({
@@ -603,16 +605,30 @@ fn live_voice_chain_keeps_video_and_routes_real_multitrack_media() {
         pcm_tone(48_000, 2, 1, 840.0, 0.18, *b"eng", "First"),
     ];
     let multi = dir.join("languages.ogg");
-    fs::write(&multi, disc_library::audio_codecs::ogg::encode_ogg_vorbis(&tracks, 192).unwrap()).unwrap();
+    fs::write(
+        &multi,
+        disc_library::audio_codecs::ogg::encode_ogg_vorbis(&tracks, 192).unwrap(),
+    )
+    .unwrap();
     let all = dir.join("languages.mkv");
-    let result = cli(&dir, &["--live-voice-chain", &json!({
-        "source":multi, "output":all, "voice_preset":"podcast"
-    }).to_string()]);
+    let result = cli(
+        &dir,
+        &[
+            "--live-voice-chain",
+            &json!({
+                "source":multi, "output":all, "voice_preset":"podcast"
+            })
+            .to_string(),
+        ],
+    );
     assert_eq!(result["detail"]["tracks"].as_array().unwrap().len(), 2);
     let check = decode_and_check(&dir, &all, 2, 0.85);
     assert_eq!(check["audio_tracks"][0]["language"], "eng");
     assert_eq!(check["audio_tracks"][1]["language"], "spa");
-    for (name, mut args) in [("selected.wav", json!({"track":1})), ("mix.wav", json!({"downmix":true}))] {
+    for (name, mut args) in [
+        ("selected.wav", json!({"track":1})),
+        ("mix.wav", json!({"downmix":true})),
+    ] {
         let destination = dir.join(name);
         args["source"] = json!(multi);
         args["output"] = json!(destination);
@@ -621,7 +637,10 @@ fn live_voice_chain_keeps_video_and_routes_real_multitrack_media() {
         assert_eq!(converted["structuredContent"]["audio_tracks"], 1);
         assert_audio(&destination, -1.0);
     }
-    assert_ne!(wav_samples(&dir.join("selected.wav")), wav_samples(&dir.join("mix.wav")));
+    assert_ne!(
+        wav_samples(&dir.join("selected.wav")),
+        wav_samples(&dir.join("mix.wav"))
+    );
 }
 
 #[test]
@@ -631,25 +650,38 @@ fn live_voice_chain_rpc_settings_and_scoped_failure_match_cli_audio() {
     tone(&source, 48_000, 2, 1, 8_000.0, 0.36);
     let endpoint = serve(&dir);
     let tools = endpoint.rpc("tools/list", json!({}));
-    let schema = &tools["tools"].as_array().unwrap().iter()
-        .find(|tool| tool["name"] == "live_voice_chain").unwrap()["inputSchema"];
+    let schema = &tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "live_voice_chain")
+        .unwrap()["inputSchema"];
     assert_eq!(schema["required"], json!([]));
-    assert_eq!(schema["oneOf"][0]["required"], json!(["source","output"]));
+    assert_eq!(schema["oneOf"][0]["required"], json!(["source", "output"]));
     assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
     let wrapped = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
-    assert_eq!(wrapped["required"], json!(["source","output"]));
+    assert_eq!(wrapped["required"], json!(["source", "output"]));
     for &field in disc_library::live_voice_chain::FIELD_NAMES {
         assert!(schema["properties"][field].is_object(), "{field}");
         assert_eq!(schema["properties"][field], wrapped["properties"][field]);
     }
-    let set = endpoint.call("settings_set", json!({"key":"audio.voice_preset","value":"broadcast"}));
+    let set = endpoint.call(
+        "settings_set",
+        json!({"key":"audio.voice_preset","value":"broadcast"}),
+    );
     assert_eq!(set["isError"], false, "{set}");
     let defaults = json!({"voice_ride_ms": 360.0, "voice_target_lufs": -19.5});
-    cli(&dir, &["--settings-set", &format!("live_voice_chain={defaults}")]);
+    cli(
+        &dir,
+        &["--settings-set", &format!("live_voice_chain={defaults}")],
+    );
     let saved = fs::read(dir.join("studio.json")).unwrap();
-    let rejected = endpoint.call("settings_set", json!({
-        "key":"live_voice_chain", "value":r#"{"voice_limiter_release_ms":-1}"#
-    }));
+    let rejected = endpoint.call(
+        "settings_set",
+        json!({
+            "key":"live_voice_chain", "value":r#"{"voice_limiter_release_ms":-1}"#
+        }),
+    );
     assert_eq!(rejected["isError"], true, "{rejected}");
     assert_eq!(fs::read(dir.join("studio.json")).unwrap(), saved);
     let bad_path = dir.join("invalid.wav");
@@ -668,9 +700,12 @@ fn live_voice_chain_rpc_settings_and_scoped_failure_match_cli_audio() {
         assert_eq!(refused["isError"], true, "{refused}");
         assert!(!bad_path.exists());
     }
-    let other = endpoint.call("audio_loudness", json!({
-        "source":source, "output":dir.join("measured.wav")
-    }));
+    let other = endpoint.call(
+        "audio_loudness",
+        json!({
+            "source":source, "output":dir.join("measured.wav")
+        }),
+    );
     assert_eq!(other["isError"], false, "{other}");
     let served_path = dir.join("served.flac");
     let mut request = json!({"source":source, "output":served_path,
@@ -688,11 +723,17 @@ fn live_voice_chain_rpc_settings_and_scoped_failure_match_cli_audio() {
     request["output"] = json!(cli_path);
     let response = cli(&dir, &["--live-voice-chain", &request.to_string()]);
     assert_eq!(response["detail"], *detail);
-    assert_eq!(fs::read(&cli_path).unwrap(), fs::read(&served_path).unwrap());
+    assert_eq!(
+        fs::read(&cli_path).unwrap(),
+        fs::read(&served_path).unwrap()
+    );
     let decoded = dir.join("decoded.wav");
-    let again = endpoint.call("live_voice_chain", json!({"input":{
-        "source": served_path,"output":decoded,"voice_preset":"off"
-    }}));
+    let again = endpoint.call(
+        "live_voice_chain",
+        json!({"input":{
+            "source": served_path,"output":decoded,"voice_preset":"off"
+        }}),
+    );
     assert_eq!(again["isError"], false, "{again}");
     let samples = wav_samples(&decoded);
     assert_eq!(samples.len(), 96_000);
@@ -833,7 +874,12 @@ fn assert_real_format_signature(path: &Path) {
             flac::verify_flac(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         "alac" => {
-            assert_eq!(sig, Some(MediaSignature::IsoBaseMedia), "{}", path.display());
+            assert_eq!(
+                sig,
+                Some(MediaSignature::IsoBaseMedia),
+                "{}",
+                path.display()
+            );
             assert!(
                 bytes.windows(4).any(|w| w == b"alac"),
                 "{}: missing alac sample entry",
@@ -841,7 +887,12 @@ fn assert_real_format_signature(path: &Path) {
             );
         }
         "m4a" | "mp4" => {
-            assert_eq!(sig, Some(MediaSignature::IsoBaseMedia), "{}", path.display());
+            assert_eq!(
+                sig,
+                Some(MediaSignature::IsoBaseMedia),
+                "{}",
+                path.display()
+            );
         }
         "mov" => {
             assert_eq!(sig, Some(MediaSignature::QuickTime), "{}", path.display());
@@ -870,13 +921,11 @@ fn assert_real_format_signature(path: &Path) {
         }
         "aiff" => {
             assert_eq!(sig, Some(MediaSignature::Aiff), "{}", path.display());
-            aiff::verify_aiff(&bytes, false)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            aiff::verify_aiff(&bytes, false).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         "aifc" => {
             assert_eq!(sig, Some(MediaSignature::Aiff), "{}", path.display());
-            aiff::verify_aiff(&bytes, true)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            aiff::verify_aiff(&bytes, true).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         "ogg" => {
             assert_eq!(sig, Some(MediaSignature::Ogg), "{}", path.display());
@@ -931,13 +980,25 @@ fn all_three_operations_accept_non_wav_inputs_and_write_full_format_matrix() {
     let loud_mp3 = dir.join("input-loud.mp3");
     fs::write(&loud_mp3, mpeg_audio::encode_mp3(&loud_track, 192).unwrap()).unwrap();
     let voice_ogg = dir.join("input-voice.ogg");
-    fs::write(&voice_ogg, ogg::encode_ogg_vorbis(&[voice_track.clone()], 192).unwrap()).unwrap();
+    fs::write(
+        &voice_ogg,
+        ogg::encode_ogg_vorbis(&[voice_track.clone()], 192).unwrap(),
+    )
+    .unwrap();
     let quiet_opus = dir.join("input-quiet.opus");
-    fs::write(&quiet_opus, opus::encode_ogg_opus(&[quiet_track.clone()], 128).unwrap()).unwrap();
+    fs::write(
+        &quiet_opus,
+        opus::encode_ogg_opus(&[quiet_track.clone()], 128).unwrap(),
+    )
+    .unwrap();
     let quiet_aiff = dir.join("input-quiet.aiff");
     fs::write(&quiet_aiff, aiff::encode_aiff(&quiet_track, false).unwrap()).unwrap();
     let quiet_mp2 = dir.join("input-quiet.mp2");
-    fs::write(&quiet_mp2, mpeg_audio::encode_mp2(&quiet_track, 192).unwrap()).unwrap();
+    fs::write(
+        &quiet_mp2,
+        mpeg_audio::encode_mp2(&quiet_track, 192).unwrap(),
+    )
+    .unwrap();
 
     // Measure input baseline loudness via the product's own decoder.
     let before_check = decode_and_check(&dir, &quiet_flac, 2, 1.8);
@@ -1120,12 +1181,22 @@ fn multitrack_sources_preserve_all_tracks_with_english_first_and_default() {
         );
         assert_eq!(tracks[0]["language"], "eng", "{}: {check}", path.display());
         assert_eq!(tracks[0]["default"], true, "{}: {check}", path.display());
-        assert_eq!(tracks[0]["name"], "English Main", "{}: {check}", path.display());
+        assert_eq!(
+            tracks[0]["name"],
+            "English Main",
+            "{}: {check}",
+            path.display()
+        );
         let other_langs: Vec<&str> = tracks[1..]
             .iter()
             .map(|t| t["language"].as_str().unwrap())
             .collect();
-        assert_eq!(other_langs, vec!["spa", "fra"], "{}: {check}", path.display());
+        assert_eq!(
+            other_langs,
+            vec!["spa", "fra"],
+            "{}: {check}",
+            path.display()
+        );
         assert_eq!(tracks[1]["default"], false);
         assert_eq!(tracks[2]["default"], false);
         assert_eq!(tracks[1]["name"], "Spanish Track");
@@ -1372,7 +1443,9 @@ fn anti_spoofing_refusals_rpc_non_wav_and_settings_persistence() {
         let format_enum = tool["inputSchema"]["properties"]["format"]["enum"]
             .as_array()
             .unwrap_or_else(|| panic!("{name}: missing format enum in tools/list: {tool}"));
-        for fmt in ["auto", "wav", "flac", "mp3", "m4a", "ogg", "opus", "mp4", "mkv", "mov"] {
+        for fmt in [
+            "auto", "wav", "flac", "mp3", "m4a", "ogg", "opus", "mp4", "mkv", "mov",
+        ] {
             assert!(
                 format_enum.iter().any(|v| v == fmt),
                 "{name}: format enum missing {fmt}"
@@ -1434,7 +1507,10 @@ fn anti_spoofing_refusals_rpc_non_wav_and_settings_persistence() {
     // 4. Settings persistence for audio.format and audio.stem_format.
     cli(&dir, &["--settings-set", "audio.format=flac"]);
     cli(&dir, &["--settings-set", "audio.stem_format=opus"]);
-    assert_eq!(cli(&dir, &["--settings-get", "audio.format"])["value"], "flac");
+    assert_eq!(
+        cli(&dir, &["--settings-get", "audio.format"])["value"],
+        "flac"
+    );
     assert_eq!(
         cli(&dir, &["--settings-get", "audio.stem_format"])["value"],
         "opus"
@@ -1719,7 +1795,10 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
         }),
     );
     assert_eq!(reply["isError"], false, "{reply}");
-    assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
+    assert_eq!(
+        reply["structuredContent"]["video_preserved"], true,
+        "{reply}"
+    );
     assert_ffmpeg_decodes_cleanly(&rpc_loud_mkv);
 
     let rpc_master_mov = dir.join("rpc_master.mov");
@@ -1734,7 +1813,10 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
         }),
     );
     assert_eq!(reply["isError"], false, "{reply}");
-    assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
+    assert_eq!(
+        reply["structuredContent"]["video_preserved"], true,
+        "{reply}"
+    );
     assert_eq!(reply["structuredContent"]["audio_tracks"], 2, "{reply}");
     assert_ffmpeg_decodes_cleanly(&rpc_master_mov);
 
@@ -1753,7 +1835,10 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
         }),
     );
     assert_eq!(reply["isError"], false, "{reply}");
-    assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
+    assert_eq!(
+        reply["structuredContent"]["video_preserved"], true,
+        "{reply}"
+    );
     assert_ffmpeg_decodes_cleanly(&rpc_route_mkv);
     assert_ffmpeg_decodes_cleanly(&rpc_stems.join("program.flac"));
 
@@ -1841,7 +1926,9 @@ fn build_patched_esds_container(template: &[u8], orig_asc: [u8; 2], new_dsi: &[u
                             if buf.get(dpos + 1..dpos + 4) == Some(&[0x80, 0x80, 0x80]) {
                                 let dlen_pos = dpos + 4;
                                 let old_dlen = usize::from(buf[dlen_pos]);
-                                if dlen_pos < target && target <= dlen_pos + 1 + old_dlen + delta.max(0) as usize {
+                                if dlen_pos < target
+                                    && target <= dlen_pos + 1 + old_dlen + delta.max(0) as usize
+                                {
                                     buf[dlen_pos] = (old_dlen as isize + delta) as u8;
                                 }
                                 dpos = dlen_pos + 1 + if tag == 0x03 { 3 } else { 13 };
@@ -1849,7 +1936,9 @@ fn build_patched_esds_container(template: &[u8], orig_asc: [u8; 2], new_dsi: &[u
                             } else {
                                 let dlen_pos = dpos + 1;
                                 let old_dlen = usize::from(buf[dlen_pos]);
-                                if dlen_pos < target && target <= dlen_pos + 1 + old_dlen + delta.max(0) as usize {
+                                if dlen_pos < target
+                                    && target <= dlen_pos + 1 + old_dlen + delta.max(0) as usize
+                                {
                                     buf[dlen_pos] = (old_dlen as isize + delta) as u8;
                                 }
                                 dpos = dlen_pos + 1 + if tag == 0x03 { 3 } else { 13 };
@@ -2427,7 +2516,9 @@ fn strict_json_fields_booleans_sound_level_and_actions_rejected_across_cli_and_s
         assert!(
             tool["inputSchema"]["properties"]["format"]["enum"]
                 .as_array()
-                .is_some_and(|vals| vals.iter().any(|v| v == "flac") && vals.iter().any(|v| v == "mkv")),
+                .is_some_and(
+                    |vals| vals.iter().any(|v| v == "flac") && vals.iter().any(|v| v == "mkv")
+                ),
             "{name} missing format enum: {tool}"
         );
     }
@@ -2450,7 +2541,10 @@ fn strict_json_fields_booleans_sound_level_and_actions_rejected_across_cli_and_s
             direct["isError"], true,
             "{op}/{tag} MCP direct args must fail: {direct}"
         );
-        assert!(!rpc_direct_out.exists(), "{op}/{tag} MCP direct wrote output");
+        assert!(
+            !rpc_direct_out.exists(),
+            "{op}/{tag} MCP direct wrote output"
+        );
 
         // MCP wrapped input object
         let rpc_obj_out = dir.join(format!("rej_obj_{op}_{tag}.flac"));
@@ -2460,7 +2554,10 @@ fn strict_json_fields_booleans_sound_level_and_actions_rejected_across_cli_and_s
             wrapped_obj["isError"], true,
             "{op}/{tag} MCP input object must fail: {wrapped_obj}"
         );
-        assert!(!rpc_obj_out.exists(), "{op}/{tag} MCP input object wrote output");
+        assert!(
+            !rpc_obj_out.exists(),
+            "{op}/{tag} MCP input object wrote output"
+        );
 
         // MCP wrapped input text
         let rpc_txt_out = dir.join(format!("rej_txt_{op}_{tag}.flac"));
@@ -2470,7 +2567,10 @@ fn strict_json_fields_booleans_sound_level_and_actions_rejected_across_cli_and_s
             wrapped_txt["isError"], true,
             "{op}/{tag} MCP input text must fail: {wrapped_txt}"
         );
-        assert!(!rpc_txt_out.exists(), "{op}/{tag} MCP input text wrote output");
+        assert!(
+            !rpc_txt_out.exists(),
+            "{op}/{tag} MCP input text wrote output"
+        );
     };
 
     // 2. Unknown top-level fields and unknown actions rejected on all three ops.
@@ -2766,11 +2866,9 @@ fn relocated_binary_works_without_source_design_directory() {
         _server: server,
     };
     let tools = ep.rpc("tools/list", json!({}));
-    assert!(tools["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "audio_loudness" && t["inputSchema"]["additionalProperties"] == false));
+    assert!(tools["tools"].as_array().unwrap().iter().any(
+        |t| t["name"] == "audio_loudness" && t["inputSchema"]["additionalProperties"] == false
+    ));
     drop(ep);
 
     fs::remove_dir_all(&dir).unwrap();
@@ -2877,7 +2975,10 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
             err_master.contains("supports only 1 audio stream"),
             "mastering/{ext}: {err_master}"
         );
-        assert!(!out_master.exists(), "mastering/{ext} wrote file on failure");
+        assert!(
+            !out_master.exists(),
+            "mastering/{ext} wrote file on failure"
+        );
 
         let out_route = dir.join(format!("rej_route.{ext}"));
         let stems_route = dir.join(format!("rej_route_stems_{ext}"));
@@ -2898,7 +2999,10 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
             err_route.contains("supports only 1 audio stream"),
             "route/{ext}: {err_route}"
         );
-        assert!(!out_route.exists(), "route/{ext} wrote output file on failure");
+        assert!(
+            !out_route.exists(),
+            "route/{ext} wrote output file on failure"
+        );
         assert!(
             !stems_route.join(format!("main.{ext}")).exists(),
             "route/{ext} wrote stem file on failure"
@@ -2945,7 +3049,11 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
             ],
         );
         assert_eq!(res["audio_tracks"], 1, "{res}");
-        assert_eq!(res["detail"]["tracks"].as_array().unwrap().len(), 1, "{res}");
+        assert_eq!(
+            res["detail"]["tracks"].as_array().unwrap().len(),
+            1,
+            "{res}"
+        );
         assert_ffmpeg_decodes_cleanly(&out_loud);
         assert_eq!(ffprobe_audio_stream_count(&out_loud), 1);
 
@@ -3104,7 +3212,10 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             ],
         );
         assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI error");
-        assert!(!out_loud.exists(), "{tag}/{bad_kbps} CLI loudness wrote file");
+        assert!(
+            !out_loud.exists(),
+            "{tag}/{bad_kbps} CLI loudness wrote file"
+        );
 
         // 2. CLI --audio-mastering
         let out_master = dir.join(format!("rej_master_{tag}_{bad_kbps}.{ext}"));
@@ -3115,8 +3226,14 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
                 &json!({"source": src, "output": out_master, "bitrate_kbps": bad_kbps}).to_string(),
             ],
         );
-        assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI mastering error");
-        assert!(!out_master.exists(), "{tag}/{bad_kbps} CLI mastering wrote file");
+        assert!(
+            !err.trim().is_empty(),
+            "{tag}/{bad_kbps} empty CLI mastering error"
+        );
+        assert!(
+            !out_master.exists(),
+            "{tag}/{bad_kbps} CLI mastering wrote file"
+        );
 
         // 3. CLI --audio-route (both as output format and as stem_format)
         let out_route = dir.join(format!("rej_route_{tag}_{bad_kbps}.{ext}"));
@@ -3135,8 +3252,14 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
                 .to_string(),
             ],
         );
-        assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI route error");
-        assert!(!out_route.exists(), "{tag}/{bad_kbps} CLI route wrote output");
+        assert!(
+            !err.trim().is_empty(),
+            "{tag}/{bad_kbps} empty CLI route error"
+        );
+        assert!(
+            !out_route.exists(),
+            "{tag}/{bad_kbps} CLI route wrote output"
+        );
         assert!(
             !stems_route.join(format!("bus.{ext}")).exists(),
             "{tag}/{bad_kbps} CLI route wrote stem"
@@ -3148,7 +3271,10 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             "audio_loudness",
             json!({"source": src, "output": rpc_direct_out, "bitrate_kbps": bad_kbps}),
         );
-        assert_eq!(direct["isError"], true, "{tag}/{bad_kbps} MCP direct: {direct}");
+        assert_eq!(
+            direct["isError"], true,
+            "{tag}/{bad_kbps} MCP direct: {direct}"
+        );
         assert!(!rpc_direct_out.exists());
 
         let rpc_obj_out = dir.join(format!("rej_rpc_obj_{tag}_{bad_kbps}.{ext}"));
@@ -3156,7 +3282,10 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             "audio_mastering",
             json!({"input": {"source": src, "output": rpc_obj_out, "bitrate_kbps": bad_kbps}}),
         );
-        assert_eq!(wrapped_obj["isError"], true, "{tag}/{bad_kbps} MCP obj: {wrapped_obj}");
+        assert_eq!(
+            wrapped_obj["isError"], true,
+            "{tag}/{bad_kbps} MCP obj: {wrapped_obj}"
+        );
         assert!(!rpc_obj_out.exists());
 
         let rpc_txt_out = dir.join(format!("rej_rpc_txt_{tag}_{bad_kbps}.{ext}"));
@@ -3164,7 +3293,10 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             "audio_loudness",
             json!({"input": json!({"source": src, "output": rpc_txt_out, "bitrate_kbps": bad_kbps}).to_string()}),
         );
-        assert_eq!(wrapped_txt["isError"], true, "{tag}/{bad_kbps} MCP txt: {wrapped_txt}");
+        assert_eq!(
+            wrapped_txt["isError"], true,
+            "{tag}/{bad_kbps} MCP txt: {wrapped_txt}"
+        );
         assert!(!rpc_txt_out.exists());
     };
 
@@ -3272,9 +3404,15 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
     for bad_setting in ["0", "5", "15", "2305", "99999"] {
         let err = cli_error(
             &dir,
-            &["--settings-set", &format!("audio.bitrate_kbps={bad_setting}")],
+            &[
+                "--settings-set",
+                &format!("audio.bitrate_kbps={bad_setting}"),
+            ],
         );
-        assert!(err.contains("bitrate_kbps"), "write-time {bad_setting}: {err}");
+        assert!(
+            err.contains("bitrate_kbps"),
+            "write-time {bad_setting}: {err}"
+        );
     }
     // A globally valid setting (640 kbps, valid for AC-3) is accepted at write time,
     // and refused at use time when targeting MP3 (max 320 kbps).
@@ -3383,27 +3521,62 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
         let schema = &t["inputSchema"];
         assert_eq!(schema["additionalProperties"], json!(false), "{tool_name}");
         assert_eq!(schema["required"], json!([]));
-        assert_eq!(schema["oneOf"][0]["required"], json!(exp_req), "{tool_name} direct requirements");
+        assert_eq!(
+            schema["oneOf"][0]["required"],
+            json!(exp_req),
+            "{tool_name} direct requirements"
+        );
         assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
-        assert_eq!(schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"], json!(exp_req));
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"],
+            json!(exp_req)
+        );
         assert_eq!(
             schema["properties"]["bitrate_kbps"],
             json!({"type": "integer", "minimum": 16, "maximum": 2304}),
             "{tool_name} bitrate_kbps schema"
         );
     }
-    let loud_schema = &tools.iter().find(|v| v["name"] == "audio_loudness").unwrap()["inputSchema"]["properties"];
-    assert_eq!(loud_schema["target_lufs"], json!({"type": "number", "minimum": -70.0, "maximum": 0.0}));
-    assert_eq!(loud_schema["ceiling_db"], json!({"type": "number", "minimum": -70.0, "maximum": 0.0}));
-    assert_eq!(loud_schema["attack_ms"], json!({"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0}));
-    assert_eq!(loud_schema["release_ms"], json!({"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0}));
-    assert_eq!(loud_schema["lookahead_ms"], json!({"type": "number", "minimum": 0.0, "maximum": 250.0}));
+    let loud_schema = &tools
+        .iter()
+        .find(|v| v["name"] == "audio_loudness")
+        .unwrap()["inputSchema"]["properties"];
+    assert_eq!(
+        loud_schema["target_lufs"],
+        json!({"type": "number", "minimum": -70.0, "maximum": 0.0})
+    );
+    assert_eq!(
+        loud_schema["ceiling_db"],
+        json!({"type": "number", "minimum": -70.0, "maximum": 0.0})
+    );
+    assert_eq!(
+        loud_schema["attack_ms"],
+        json!({"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0})
+    );
+    assert_eq!(
+        loud_schema["release_ms"],
+        json!({"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0})
+    );
+    assert_eq!(
+        loud_schema["lookahead_ms"],
+        json!({"type": "number", "minimum": 0.0, "maximum": 250.0})
+    );
 
-    let route_props = &tools.iter().find(|v| v["name"] == "audio_route").unwrap()["inputSchema"]["properties"];
+    let route_props =
+        &tools.iter().find(|v| v["name"] == "audio_route").unwrap()["inputSchema"]["properties"];
     assert_eq!(route_props["stems_dir"]["minLength"], json!(1));
-    assert_eq!(route_props["sources"]["items"]["additionalProperties"], json!(false));
-    assert_eq!(route_props["buses"]["items"]["additionalProperties"], json!(false));
-    assert_eq!(route_props["buses"]["items"]["properties"]["channels"], json!({"type": "integer", "minimum": 1, "maximum": 8}));
+    assert_eq!(
+        route_props["sources"]["items"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(
+        route_props["buses"]["items"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(
+        route_props["buses"]["items"]["properties"]["channels"],
+        json!({"type": "integer", "minimum": 1, "maximum": 8})
+    );
 
     // 2. P1-1, P1-2, P2-11: Saved defaults + audio.* validation across ALL 3 write surfaces.
     let bad_defaults: &[(&str, &str)] = &[
@@ -3465,14 +3638,20 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             "CLI --settings-set mutated studio.json on {key}={val}"
         );
         let mcp_res = endpoint.call("settings_set", json!({"key": key, "value": val}));
-        assert_eq!(mcp_res["isError"], true, "MCP settings_set accepted {key}={val}: {mcp_res}");
+        assert_eq!(
+            mcp_res["isError"], true,
+            "MCP settings_set accepted {key}={val}: {mcp_res}"
+        );
         assert_eq!(
             fs::read(&studio_path).unwrap(),
             baseline_studio,
             "MCP settings_set mutated studio.json on {key}={val}"
         );
         let dot_res = endpoint.raw_rpc("settings.set", json!({"key": key, "value": val}));
-        assert!(dot_res.get("error").is_some(), "dotted settings.set accepted {key}={val}: {dot_res}");
+        assert!(
+            dot_res.get("error").is_some(),
+            "dotted settings.set accepted {key}={val}: {dot_res}"
+        );
         assert_eq!(
             fs::read(&studio_path).unwrap(),
             baseline_studio,
@@ -3481,10 +3660,22 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
     }
     // Also reject non-string null / [] on MCP settings_set and dotted settings.set, plus out-of-range audio.target_lufs=-500 and audio.bitrate_kbps=99999.
     for bad_json in [json!(null), json!([]), json!({})] {
-        let mcp_res = endpoint.call("settings_set", json!({"key": "audio_loudness", "value": bad_json}));
-        assert_eq!(mcp_res["isError"], true, "MCP settings_set accepted {bad_json}: {mcp_res}");
-        let dot_res = endpoint.raw_rpc("settings.set", json!({"key": "audio_loudness", "value": bad_json}));
-        assert!(dot_res.get("error").is_some(), "dotted settings.set accepted {bad_json}: {dot_res}");
+        let mcp_res = endpoint.call(
+            "settings_set",
+            json!({"key": "audio_loudness", "value": bad_json}),
+        );
+        assert_eq!(
+            mcp_res["isError"], true,
+            "MCP settings_set accepted {bad_json}: {mcp_res}"
+        );
+        let dot_res = endpoint.raw_rpc(
+            "settings.set",
+            json!({"key": "audio_loudness", "value": bad_json}),
+        );
+        assert!(
+            dot_res.get("error").is_some(),
+            "dotted settings.set accepted {bad_json}: {dot_res}"
+        );
     }
     for (skey, sval_str, sval_json) in [
         ("audio.target_lufs", "-500", json!(-500.0)),
@@ -3493,8 +3684,14 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
         ("audio.bitrate_kbps", "5", json!(5)),
     ] {
         let _ = cli_error(&dir, &["--settings-set", &format!("{skey}={sval_str}")]);
-        assert_eq!(endpoint.call("settings_set", json!({"key": skey, "value": sval_json}))["isError"], true);
-        assert!(endpoint.raw_rpc("settings.set", json!({"key": skey, "value": sval_json})).get("error").is_some());
+        assert_eq!(
+            endpoint.call("settings_set", json!({"key": skey, "value": sval_json}))["isError"],
+            true
+        );
+        assert!(endpoint
+            .raw_rpc("settings.set", json!({"key": skey, "value": sval_json}))
+            .get("error")
+            .is_some());
     }
     assert_eq!(fs::read(&studio_path).unwrap(), baseline_studio);
 
@@ -3521,7 +3718,11 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             .to_string(),
         ],
     );
-    assert_eq!(fs::read(&victim).unwrap(), victim_bytes, "victim.wav modified on CLI!");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        victim_bytes,
+        "victim.wav modified on CLI!"
+    );
     let mcp_victim = endpoint.call(
         "audio_route",
         json!({
@@ -3532,10 +3733,23 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
         }),
     );
     assert_eq!(mcp_victim["isError"], true, "{mcp_victim}");
-    assert_eq!(fs::read(&victim).unwrap(), victim_bytes, "victim.wav modified on MCP!");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        victim_bytes,
+        "victim.wav modified on MCP!"
+    );
 
     // Path traversal refused!
-    for bad_bus_name in ["../../escaped", "../escaped", "sub/stem", "sub\\stem", ".", "..", "", "   "] {
+    for bad_bus_name in [
+        "../../escaped",
+        "../escaped",
+        "sub/stem",
+        "sub\\stem",
+        ".",
+        "..",
+        "",
+        "   ",
+    ] {
         let _ = cli_error(
             &dir,
             &[
@@ -3597,7 +3811,10 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             .to_string(),
         ],
     );
-    assert!(coll_err.contains("collides with program output"), "{coll_err}");
+    assert!(
+        coll_err.contains("collides with program output"),
+        "{coll_err}"
+    );
     assert!(!stem_sandbox.join("master.wav").exists());
 
     // 4. P1-5 & P2-6: Ogg Vorbis and AAC/M4A/MP4 real bitrate targeting + discrete MP3/MP2/AC-3 refusal.
@@ -3635,13 +3852,20 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             "{ext} requested {req_kbps} kbps, measured real file rate {real_kbps:.1} kbps"
         );
     }
-    for (ext, non_discrete) in [("mp3", 100u32), ("mp2", 100), ("mp2", 80), ("ac3", 100), ("ac3", 200)] {
+    for (ext, non_discrete) in [
+        ("mp3", 100u32),
+        ("mp2", 100),
+        ("mp2", 80),
+        ("ac3", 100),
+        ("ac3", 200),
+    ] {
         let out_bad = dir.join(format!("snap_rej_{ext}_{non_discrete}.{ext}"));
         let err = cli_error(
             &dir,
             &[
                 "--audio-loudness",
-                &json!({"source": noise_wav, "output": out_bad, "bitrate_kbps": non_discrete}).to_string(),
+                &json!({"source": noise_wav, "output": out_bad, "bitrate_kbps": non_discrete})
+                    .to_string(),
             ],
         );
         assert!(err.contains("discrete"), "{ext}/{non_discrete}: {err}");
@@ -3654,8 +3878,18 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
         ("--audio-loudness", noise_wav.as_path(), -6.0, json!({})),
         ("--audio-loudness", noise_wav.as_path(), -20.0, json!({})),
         ("--audio-loudness", noise_wav.as_path(), -40.0, json!({})),
-        ("--audio-loudness", tone_wav.as_path(), -20.0, json!({"attack_ms": 0.01})),
-        ("--audio-loudness", tone_wav.as_path(), -20.0, json!({"attack_ms": 1000.0})),
+        (
+            "--audio-loudness",
+            tone_wav.as_path(),
+            -20.0,
+            json!({"attack_ms": 0.01}),
+        ),
+        (
+            "--audio-loudness",
+            tone_wav.as_path(),
+            -20.0,
+            json!({"attack_ms": 1000.0}),
+        ),
         ("--audio-mastering", noise_wav.as_path(), -6.0, json!({})),
         ("--audio-mastering", noise_wav.as_path(), -20.0, json!({})),
     ]
@@ -3687,21 +3921,63 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
     let assert_all_4_rejected = |tool: &str, payload: Value| {
         let flag = format!("--{}", tool.replace('_', "-"));
         let _ = cli_error(&dir, &[&flag, &payload.to_string()]);
-        assert_eq!(endpoint.call(tool, payload.clone())["isError"], true, "direct {tool} {payload}");
-        assert_eq!(endpoint.call(tool, json!({"input": payload}))["isError"], true, "obj {tool} {payload}");
-        assert_eq!(endpoint.call(tool, json!({"input": payload.to_string()}))["isError"], true, "txt {tool} {payload}");
+        assert_eq!(
+            endpoint.call(tool, payload.clone())["isError"],
+            true,
+            "direct {tool} {payload}"
+        );
+        assert_eq!(
+            endpoint.call(tool, json!({"input": payload}))["isError"],
+            true,
+            "obj {tool} {payload}"
+        );
+        assert_eq!(
+            endpoint.call(tool, json!({"input": payload.to_string()}))["isError"],
+            true,
+            "txt {tool} {payload}"
+        );
     };
     let dummy_out = dir.join("never_written.wav");
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "format": ""}));
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "format": "   "}));
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "target_lufs": -200}));
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "ceiling_db": -500}));
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "attack_ms": 5000}));
-    assert_all_4_rejected("audio_loudness", json!({"source": tone_wav, "output": dummy_out, "lookahead_ms": 500}));
-    assert_all_4_rejected("audio_route", json!({"sources": [{"source": tone_wav}], "output": dummy_out, "stem_format": ""}));
-    assert_all_4_rejected("audio_route", json!({"sources": [{"source": tone_wav}], "output": dummy_out, "stems_dir": ""}));
-    assert_all_4_rejected("audio_route", json!({"sources": [{"source": tone_wav}], "buses": [{"name": ""}], "output": dummy_out}));
-    assert_all_4_rejected("audio_route", json!({"sources": [{"source": tone_wav}], "buses": [{"name": "   "}], "output": dummy_out}));
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "format": ""}),
+    );
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "format": "   "}),
+    );
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "target_lufs": -200}),
+    );
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "ceiling_db": -500}),
+    );
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "attack_ms": 5000}),
+    );
+    assert_all_4_rejected(
+        "audio_loudness",
+        json!({"source": tone_wav, "output": dummy_out, "lookahead_ms": 500}),
+    );
+    assert_all_4_rejected(
+        "audio_route",
+        json!({"sources": [{"source": tone_wav}], "output": dummy_out, "stem_format": ""}),
+    );
+    assert_all_4_rejected(
+        "audio_route",
+        json!({"sources": [{"source": tone_wav}], "output": dummy_out, "stems_dir": ""}),
+    );
+    assert_all_4_rejected(
+        "audio_route",
+        json!({"sources": [{"source": tone_wav}], "buses": [{"name": ""}], "output": dummy_out}),
+    );
+    assert_all_4_rejected(
+        "audio_route",
+        json!({"sources": [{"source": tone_wav}], "buses": [{"name": "   "}], "output": dummy_out}),
+    );
     for bad_cleanup in [
         json!({"rumble_cutoff_hz": -100}),
         json!({"rumble_cutoff_hz": 1e9}),
@@ -3762,8 +4038,7 @@ fn file_safety_refuses_parent_dir_segments_existing_files_and_dangling_symlinks(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": source, "output": dir.join("sub/../loud-two.wav")})
-                .to_string(),
+            &json!({"source": source, "output": dir.join("sub/../loud-two.wav")}).to_string(),
         ],
     );
     assert!(err.contains("'..' segments are not accepted"), "{err}");
@@ -3783,8 +4058,7 @@ fn file_safety_refuses_parent_dir_segments_existing_files_and_dangling_symlinks(
         &dir,
         &[
             "--audio-mastering",
-            &json!({"source": source, "output": dir.join("sub/../master-two.wav")})
-                .to_string(),
+            &json!({"source": source, "output": dir.join("sub/../master-two.wav")}).to_string(),
         ],
     );
     assert!(err.contains("'..' segments are not accepted"), "{err}");
@@ -3838,16 +4112,14 @@ fn file_safety_refuses_parent_dir_segments_existing_files_and_dangling_symlinks(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": source, "output": dir.join("rerun.wav")})
-                .to_string(),
+            &json!({"source": source, "output": dir.join("rerun.wav")}).to_string(),
         ],
     );
     let err = cli_error(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": source, "output": dir.join("rerun.wav")})
-                .to_string(),
+            &json!({"source": source, "output": dir.join("rerun.wav")}).to_string(),
         ],
     );
     assert!(err.contains("new path"), "{err}");
@@ -3896,7 +4168,8 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
         for _ in 0..3 {
             samples.extend(std::iter::repeat_n(0i16, (sr as usize / 10) * 2 * 2));
             for i in 0..((sr as usize / 10) * 4) {
-                let s = (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / f64::from(sr)).sin()
+                let s = (0.5
+                    * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / f64::from(sr)).sin()
                     * 32767.0)
                     .round() as i16;
                 samples.push(s);
@@ -3940,7 +4213,8 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
         let frames = sr as usize * 2;
         let mut s = vec![0i16; frames * 3];
         for f in 0..frames {
-            s[f * 3 + 2] = (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
+            s[f * 3 + 2] = (0.25
+                * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
                 * 32767.0)
                 .round() as i16;
         }
@@ -3967,7 +4241,8 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
         let frames = sr as usize * 2;
         let mut s = vec![0i16; frames * 8];
         for f in 0..frames {
-            s[f * 8 + 3] = (0.5 * (2.0 * std::f64::consts::PI * 60.0 * f as f64 / f64::from(sr)).sin()
+            s[f * 8 + 3] = (0.5
+                * (2.0 * std::f64::consts::PI * 60.0 * f as f64 / f64::from(sr)).sin()
                 * 32767.0)
                 .round() as i16;
         }
@@ -3999,7 +4274,8 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
         }
         for f in 0..(sr as usize * 6) {
             s.push(
-                (0.01 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
+                (0.01
+                    * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
                     * 32767.0)
                     .round() as i16,
             );
@@ -4019,7 +4295,8 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
         let frames = sr as usize;
         let mut s = vec![0i16; frames * 5];
         for f in 0..frames {
-            s[f * 5 + 4] = (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
+            s[f * 5 + 4] = (0.5
+                * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / f64::from(sr)).sin()
                 * 32767.0)
                 .round() as i16;
         }
@@ -4101,8 +4378,14 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
     let sub = dir.join("sub");
     fs::create_dir_all(&sub).unwrap();
     let trav_check = sub.join("..").join("burst_grid.wav");
-    let err = cli_error(&dir, &["--audio-master-check", trav_check.to_str().unwrap()]);
-    assert!(err.contains("'..'"), "audio-master-check must reject '..': {err}");
+    let err = cli_error(
+        &dir,
+        &["--audio-master-check", trav_check.to_str().unwrap()],
+    );
+    assert!(
+        err.contains("'..'"),
+        "audio-master-check must reject '..': {err}"
+    );
 
     let nonexistent_src = dir.join("does_not_exist_never_decoded.wav");
     let trav_out = sub.join("..").join("never.wav");

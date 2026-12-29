@@ -12,8 +12,9 @@ pub fn saved_device(row: &str) -> &str {
 
 pub fn saved_device_is_cpu(data_dir: &Path) -> bool {
     let path = data_dir.join("settings");
-    path.is_file() && device_row(&std::fs::read_to_string(path).unwrap_or_default())
-        .eq_ignore_ascii_case("cpu")
+    path.is_file()
+        && device_row(&std::fs::read_to_string(path).unwrap_or_default())
+            .eq_ignore_ascii_case("cpu")
 }
 
 fn device_row(settings: &str) -> &str {

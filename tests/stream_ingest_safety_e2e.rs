@@ -23,8 +23,10 @@ impl TempRoot {
             .duration_since(UNIX_EPOCH)
             .expect("system clock")
             .as_nanos();
-        let path = std::env::temp_dir()
-            .join(format!("stream-ingest-safe-{tag}-{}-{stamp}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "stream-ingest-safe-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).expect("create temp root");
         Self(path)
     }
@@ -218,8 +220,8 @@ fn radio_track_writer_rejects_parent_traversal_existing_files_hardlinks_and_syml
 }
 
 #[test]
-fn podcast_feed_and_subscription_sync_reject_parent_traversal_existing_files_hardlinks_and_symlinks()
-{
+fn podcast_feed_and_subscription_sync_reject_parent_traversal_existing_files_hardlinks_and_symlinks(
+) {
     let tmp = TempRoot::new("podcast");
     let stop = AtomicBool::new(false);
 

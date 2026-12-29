@@ -11,8 +11,7 @@ use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
     ac3,
     h264::{BaselineH264Decoder, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
-    metadata,
-    mp2,
+    metadata, mp2,
     mp4::{self, AudioTrackSpec, Mp4Writer},
     mpeg2::{self, Mpeg2Reader},
     ps::{EsKind, PsDemuxer},
@@ -135,14 +134,9 @@ pub fn validate_no_parent_or_control(path: &Path, role: &str) -> R<()> {
         return Err(format!("{role} path must not be empty"));
     }
     if text.chars().any(char::is_control) {
-        return Err(format!(
-            "{role} path must not contain control characters"
-        ));
+        return Err(format!("{role} path must not contain control characters"));
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
             "{role} path must not contain '..' parent directory traversal: {}",
             path.display()
@@ -155,8 +149,8 @@ pub fn validate_no_parent_or_control(path: &Path, role: &str) -> R<()> {
 /// and refers directly to a regular file (never a symbolic link).
 pub fn validate_regular_source_path(path: &Path) -> R<()> {
     validate_no_parent_or_control(path, "source")?;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing symbolic link source path: {}",
@@ -176,8 +170,8 @@ pub fn validate_regular_source_path(path: &Path) -> R<()> {
 /// `..` traversal or control characters and is not a symbolic link.
 pub fn validate_media_source_path(path: &Path) -> R<()> {
     validate_no_parent_or_control(path, "source")?;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing symbolic link source path: {}",
@@ -406,11 +400,8 @@ pub fn decode_preserved_track_to_pcm(track: &PreservedAudio) -> R<Option<Decoded
                 ((*sample_rate).max(1), (*channels).max(1))
             };
             let ch = usize::from(ch_u16.max(1));
-            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
-                frames,
-                ch,
-                rate.max(1),
-            )?;
+            let pcm =
+                crate::media_pipeline::aac_lc::decode_audio_with_rate(frames, ch, rate.max(1))?;
             let priming = 1024 * ch;
             let trimmed = if frames.len() >= 2 && pcm.len() > priming {
                 &pcm[priming..]
@@ -516,12 +507,7 @@ pub fn encode_pcm_to_preserved_aac(
         pcm = adapt_channels_i16(&pcm, src_ch, out_ch);
     }
     if sample_rate.max(1) != out_rate {
-        pcm = aac::resample_pcm_i16(
-            &pcm,
-            usize::from(out_ch),
-            sample_rate.max(1),
-            out_rate,
-        );
+        pcm = aac::resample_pcm_i16(&pcm, usize::from(out_ch), sample_rate.max(1), out_rate);
     }
     let stride = 1024 * usize::from(out_ch);
     let mut stream = AacPcmStream::new(enc);
@@ -742,9 +728,7 @@ pub fn resolve_ifo_vobs(ifo_path: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
-            if name.starts_with(&vts_prefix)
-                && name.ends_with(".VOB")
-                && !name.ends_with("_0.VOB")
+            if name.starts_with(&vts_prefix) && name.ends_with(".VOB") && !name.ends_with("_0.VOB")
             {
                 candidates.push((name, path));
             }
@@ -812,9 +796,9 @@ const DV_AUDIO_SHUFFLE_625: [[usize; 9]; 12] = [
 ];
 
 const DV_ZIGZAG_88: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 const DV_ZIGZAG_248: [usize; 64] = [
@@ -1052,8 +1036,9 @@ fn dv_idct_tables() -> &'static DvIdctTables {
                 } else {
                     1.0
                 };
-                cos8[x][u] =
-                    0.5 * alpha * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
+                cos8[x][u] = 0.5
+                    * alpha
+                    * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
             }
         }
         let mut cos4 = [[0.0f64; 4]; 4];
@@ -1502,9 +1487,13 @@ pub(crate) fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec
     let af_size = usize::from(pack[1] & 0x3F);
     let samples_per_ch = min_samples + af_size;
     let track_count = if quant == 1 {
-        let has_second = (half..num_seqs)
-            .any(|seq| frame[seq * DV_SEQ_BYTES + 6 * DV_DIF_SIZE + 3] == 0x50);
-        if has_second { 2 } else { 1 }
+        let has_second =
+            (half..num_seqs).any(|seq| frame[seq * DV_SEQ_BYTES + 6 * DV_DIF_SIZE + 3] == 0x50);
+        if has_second {
+            2
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -1708,17 +1697,18 @@ pub fn decode_dv_frame_video(frame: &[u8]) -> R<LoadedFrame> {
                     (x << 2, y)
                 };
 
-                let put_8x8 = |plane: &mut [u8], stride: usize, px: usize, py: usize, b: &[u8; 64]| {
-                    for r in 0..8 {
-                        let dy = py + r;
-                        if dy >= height {
-                            continue;
+                let put_8x8 =
+                    |plane: &mut [u8], stride: usize, px: usize, py: usize, b: &[u8; 64]| {
+                        for r in 0..8 {
+                            let dy = py + r;
+                            if dy >= height {
+                                continue;
+                            }
+                            let dst = dy * stride + px;
+                            let len = 8.min(stride.saturating_sub(px));
+                            plane[dst..dst + len].copy_from_slice(&b[r * 8..r * 8 + len]);
                         }
-                        let dst = dy * stride + px;
-                        let len = 8.min(stride.saturating_sub(px));
-                        plane[dst..dst + len].copy_from_slice(&b[r * 8..r * 8 + len]);
-                    }
-                };
+                    };
 
                 let y_blocks: [[u8; 64]; 4] = std::array::from_fn(|idx| {
                     if blocks[idx].dct_mode == 0 {
@@ -2192,12 +2182,17 @@ fn load_transport_bytes(bytes: &[u8]) -> R<LoadedMedia> {
                 field_order,
             });
         }
-    } else if let Some(video) =
-        tracks.iter().find(|t| matches!(t.codec, TsCodec::Hevc | TsCodec::Vc1))
+    } else if let Some(video) = tracks
+        .iter()
+        .find(|t| matches!(t.codec, TsCodec::Hevc | TsCodec::Vc1))
     {
         return Err(format!(
             "This transport video codec ({}) is only supported in lossless preservation mode",
-            if video.codec == TsCodec::Hevc { "HEVC" } else { "VC-1" }
+            if video.codec == TsCodec::Hevc {
+                "HEVC"
+            } else {
+                "VC-1"
+            }
         ));
     } else {
         return Err("Transport stream holds no video track".into());
@@ -2351,8 +2346,7 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
         for index in 0..video.sizes.len() {
             let sample = mp4::read_sample(&mut file, video, index)?;
             let f = decoder.decode_avcc_sample(&sample)?;
-            let pts =
-                dts + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            let pts = dts + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
             let dur = video
                 .sample_durations
                 .get(index)
@@ -2364,8 +2358,8 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
                 H264FieldOrder::BottomFieldFirst => MediaFieldOrder::BottomFieldFirst,
                 H264FieldOrder::Unknown => match container_field_order {
                     Some(
-                        order @ (MediaFieldOrder::TopFieldFirst
-                        | MediaFieldOrder::BottomFieldFirst),
+                        order
+                        @ (MediaFieldOrder::TopFieldFirst | MediaFieldOrder::BottomFieldFirst),
                     ) => order,
                     _ => MediaFieldOrder::Unknown,
                 },
@@ -2438,11 +2432,7 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
     };
     let (width, height) = (first.width, first.height);
     let mut audio_tracks = Vec::new();
-    for (idx, track) in tracks
-        .iter()
-        .filter(|t| &t.handler == b"soun")
-        .enumerate()
-    {
+    for (idx, track) in tracks.iter().filter(|t| &t.handler == b"soun").enumerate() {
         let lang = track.language;
         let name = if track.name.trim().is_empty() {
             language_display_name(lang, idx)
@@ -2692,10 +2682,12 @@ fn load_avi_file(path: &Path) -> R<LoadedMedia> {
                             if y % 2 == 0 && x % 2 == 0 {
                                 let u = (128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)
                                     .round()
-                                    .clamp(0.0, 255.0) as u8;
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                                 let v = (128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)
                                     .round()
-                                    .clamp(0.0, 255.0) as u8;
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                                 cb[(y / 2) * (w / 2) + (x / 2)] = u;
                                 cr[(y / 2) * (w / 2) + (x / 2)] = v;
                             }
@@ -2783,7 +2775,10 @@ fn load_avi_file(path: &Path) -> R<LoadedMedia> {
             }
             legacy_intake::LegacyCodec::Pcm => {
                 let samples: Vec<f32> = match bits {
-                    8 => raw.iter().map(|&b| (f32::from(b) - 128.0) / 128.0).collect(),
+                    8 => raw
+                        .iter()
+                        .map(|&b| (f32::from(b) - 128.0) / 128.0)
+                        .collect(),
                     24 => raw
                         .chunks_exact(3)
                         .map(|c| {
@@ -2795,7 +2790,9 @@ fn load_avi_file(path: &Path) -> R<LoadedMedia> {
                         .collect(),
                     32 => raw
                         .chunks_exact(4)
-                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
+                        .map(|c| {
+                            i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0
+                        })
                         .collect(),
                     _ => raw
                         .chunks_exact(2)
@@ -2813,9 +2810,8 @@ fn load_avi_file(path: &Path) -> R<LoadedMedia> {
                 }
             }
             legacy_intake::LegacyCodec::Mp2 => {
-                let decoded = mp2::decode_pcm(&raw).map_err(|e| {
-                    format!("AVI MPEG audio track {} decode failed: {e}", idx + 1)
-                })?;
+                let decoded = mp2::decode_pcm(&raw)
+                    .map_err(|e| format!("AVI MPEG audio track {} decode failed: {e}", idx + 1))?;
                 if !decoded.samples.is_empty() {
                     audio_tracks.push(PreservedAudio::Pcm {
                         samples: decoded.samples,
@@ -2994,10 +2990,10 @@ pub fn load_media(
     }
     if is_dvd_ifo(&head) {
         let file_len = std::fs::symlink_metadata(p)
-        .map_err(|e| format!("read {path}: {e}"))?
-        .len();
-    check_tape_allocation_budget(file_len, "tape media file read")?;
-    let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
+            .map_err(|e| format!("read {path}: {e}"))?
+            .len();
+        check_tape_allocation_budget(file_len, "tape media file read")?;
+        let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
         let mut info = parse_ifo_info(&bytes)?;
         if &bytes[..12] == b"DVDVIDEO-VMG" {
             if let Some(vts_ifo) = p.parent().map(|d| d.join("VTS_01_0.IFO")) {
@@ -3115,9 +3111,8 @@ pub fn load_media(
     }
 
     // Raw 4:2:0 planar fallback requires explicit geometry.
-    let (w, h) = size.ok_or_else(|| {
-        format!("{path} is a raw picture file. Give --size WIDTHxHEIGHT.")
-    })?;
+    let (w, h) =
+        size.ok_or_else(|| format!("{path} is a raw picture file. Give --size WIDTHxHEIGHT."))?;
     if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
         return Err("Tape pictures use even 4:2:0 geometry".into());
     }
@@ -3211,7 +3206,15 @@ pub fn write_mp4_output(
     frames: &[(&[u8], &[u8], &[u8])],
     audio_tracks: &[PreservedAudio],
 ) -> R<Vec<WrittenAudioTrack>> {
-    write_scaled_mp4_output(output, (width, height), (width, height), fps, frames, audio_tracks, None)
+    write_scaled_mp4_output(
+        output,
+        (width, height),
+        (width, height),
+        fps,
+        frames,
+        audio_tracks,
+        None,
+    )
 }
 
 /// Keep only the current resampled picture resident, even for long captures.
@@ -3232,7 +3235,8 @@ pub fn write_scaled_mp4_output(
     } else {
         (30000, 1001)
     };
-    let approx_fps = ((u64::from(fps_num) + u64::from(fps_den) / 2) / u64::from(fps_den)).max(1) as u32;
+    let approx_fps =
+        ((u64::from(fps_num) + u64::from(fps_den) / 2) / u64::from(fps_den)).max(1) as u32;
     let bitrate_kbps = ((width as u64)
         .saturating_mul(height as u64)
         .saturating_mul(u64::from(approx_fps))
@@ -3249,14 +3253,8 @@ pub fn write_scaled_mp4_output(
         bitrate_kbps,
     ));
     let tags = metadata::playback_tags(&MediaTags::default());
-    let mut writer = Mp4Writer::create_exclusive(
-        output,
-        width as u32,
-        height as u32,
-        approx_fps,
-        &tags,
-        &[],
-    )?;
+    let mut writer =
+        Mp4Writer::create_exclusive(output, width as u32, height as u32, approx_fps, &tags, &[])?;
     writer.set_video_config(encoder.avcc_record());
     writer.set_picture_rate(fps_num, fps_den)?;
 
@@ -3380,8 +3378,17 @@ pub fn write_scaled_mp4_output(
         let scaled;
         let (y, u, v) = if source != (width, height) {
             use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
-            scaled = rescale_yuv420p(&topology, Resampler::Lanczos, y, u, v,
-                source.0, source.1, width, height);
+            scaled = rescale_yuv420p(
+                &topology,
+                Resampler::Lanczos,
+                y,
+                u,
+                v,
+                source.0,
+                source.1,
+                width,
+                height,
+            );
             (&scaled.0[..], &scaled.1[..], &scaled.2[..])
         } else {
             (y, u, v)
@@ -3395,7 +3402,9 @@ pub fn write_scaled_mp4_output(
     let mut reports = Vec::with_capacity(track_writers.len());
     for track in audio_tracks {
         match track {
-            PreservedAudio::Ac3 { frames: ac3_frames, .. } => {
+            PreservedAudio::Ac3 {
+                frames: ac3_frames, ..
+            } => {
                 if ac3_frames.is_empty() {
                     continue;
                 }
@@ -3407,7 +3416,9 @@ pub fn write_scaled_mp4_output(
                 }
                 reports.push(report);
             }
-            PreservedAudio::Aac { frames: aac_frames, .. } => {
+            PreservedAudio::Aac {
+                frames: aac_frames, ..
+            } => {
                 if aac_frames.is_empty() {
                     continue;
                 }

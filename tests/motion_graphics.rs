@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use motion_graphics::{
     layout_text, render_template, BezierSegment, Color, FillRule, Font, FontBook, Glyph,
     GlyphCoverage, Join, Layer, LinearGradient, Paint, Painter, Path, Pixel, Point, RadialGradient,
-    Rect, RenderOptions, ShapeLayer, ShapeSpec, Shadow, Stroke, Template, TextAlignment,
+    Rect, RenderOptions, Shadow, ShapeLayer, ShapeSpec, Stroke, Template, TextAlignment,
     TextBaseline, TextLayer, TextLayout, FORMAT,
 };
 
@@ -31,12 +31,20 @@ fn bitmap_glyph(rows: &[&str]) -> GlyphCoverage {
     let width = rows[0].chars().count() as u32;
     let mut data = Vec::new();
     for row in rows {
-        assert_eq!(row.chars().count() as u32, width, "every row of a letter is the same width");
+        assert_eq!(
+            row.chars().count() as u32,
+            width,
+            "every row of a letter is the same width"
+        );
         for mark in row.chars() {
             data.push(if mark == '#' { 1.0 } else { 0.0 });
         }
     }
-    GlyphCoverage::Bitmap { width, height, data }
+    GlyphCoverage::Bitmap {
+        width,
+        height,
+        data,
+    }
 }
 
 /// A letter of a font, drawn as the distance from its edge.
@@ -68,11 +76,21 @@ fn font() -> Font {
     let mut font = Font::new();
     font.insert(
         'A',
-        Glyph::new(6.0, 4.0, 1.0, bitmap_glyph(&["####", "#  #", "#  #", "####"])),
+        Glyph::new(
+            6.0,
+            4.0,
+            1.0,
+            bitmap_glyph(&["####", "#  #", "#  #", "####"]),
+        ),
     );
     font.insert(
         'B',
-        Glyph::new(6.0, 4.0, 1.0, bitmap_glyph(&["####", "#  #", "#  #", "####"])),
+        Glyph::new(
+            6.0,
+            4.0,
+            1.0,
+            bitmap_glyph(&["####", "#  #", "#  #", "####"]),
+        ),
     );
     font
 }
@@ -82,11 +100,21 @@ fn distinct_font() -> Font {
     let mut font = Font::new();
     font.insert(
         'A',
-        Glyph::new(6.0, 4.0, 1.0, bitmap_glyph(&["####", "####", "####", "####"])),
+        Glyph::new(
+            6.0,
+            4.0,
+            1.0,
+            bitmap_glyph(&["####", "####", "####", "####"]),
+        ),
     );
     font.insert(
         'B',
-        Glyph::new(6.0, 4.0, 1.0, bitmap_glyph(&["#  #", "#  #", "#  #", "#  #"])),
+        Glyph::new(
+            6.0,
+            4.0,
+            1.0,
+            bitmap_glyph(&["#  #", "#  #", "#  #", "#  #"]),
+        ),
     );
     font
 }
@@ -152,8 +180,14 @@ fn the_edge_of_a_shape_moves_with_the_shape() {
             pair[1]
         );
     }
-    assert!(coverages[0] > 0.99, "the edge of the shape does not start full");
-    assert!(coverages[4] < 0.51, "the edge of the shape does not end half");
+    assert!(
+        coverages[0] > 0.99,
+        "the edge of the shape does not start full"
+    );
+    assert!(
+        coverages[4] < 0.51,
+        "the edge of the shape does not end half"
+    );
 }
 
 #[test]
@@ -208,7 +242,10 @@ fn the_hole_of_a_shape_is_left_empty() {
         "the hole of the shape holds {} and not nothing",
         coverage.value(4, 4)
     );
-    assert!(coverage.value(1, 1) > 0.99, "the body of the shape is not filled");
+    assert!(
+        coverage.value(1, 1) > 0.99,
+        "the body of the shape is not filled"
+    );
 
     // The same two squares under the rule that counts the crossings odd or
     // even leave the same hole.
@@ -287,9 +324,19 @@ fn a_stroke_of_an_open_shape_stops_at_the_ends_of_its_line() {
     assert!(surface.coverage(8, 8).expect("the picture holds the pixel") < 1e-9);
     // The stroke is closed at the ends of the line and reaches no further.
     assert!(surface.coverage(2, 6).expect("the picture holds the pixel") > 0.99);
-    assert!(surface.coverage(15, 6).expect("the picture holds the pixel") > 0.99);
+    assert!(
+        surface
+            .coverage(15, 6)
+            .expect("the picture holds the pixel")
+            > 0.99
+    );
     assert!(surface.coverage(1, 6).expect("the picture holds the pixel") < 1e-6);
-    assert!(surface.coverage(16, 6).expect("the picture holds the pixel") < 1e-6);
+    assert!(
+        surface
+            .coverage(16, 6)
+            .expect("the picture holds the pixel")
+            < 1e-6
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -312,18 +359,30 @@ fn a_linear_gradient_runs_from_one_colour_to_the_other() {
     });
     {
         let mut painter = Painter::new(&mut surface, options());
-        painter.fill(&Path::rectangle(Rect::new(0.0, 0.0, 11.0, 4.0)), &gradient, FillRule::NonZero);
+        painter.fill(
+            &Path::rectangle(Rect::new(0.0, 0.0, 11.0, 4.0)),
+            &gradient,
+            FillRule::NonZero,
+        );
     }
     let left = surface.pixel(0, 0).expect("the picture holds the pixel");
     let middle = surface.pixel(5, 0).expect("the picture holds the pixel");
     let right = surface.pixel(10, 0).expect("the picture holds the pixel");
-    assert!(left.r < 4000, "the gradient starts at {} and not at nothing", left.r);
+    assert!(
+        left.r < 4000,
+        "the gradient starts at {} and not at nothing",
+        left.r
+    );
     assert!(
         (i32::from(middle.r) - 32767).abs() < 200,
         "the middle of the gradient holds {} and not the middle of the two ends",
         middle.r
     );
-    assert!(right.r > 61500, "the gradient ends at {} and not at the end", right.r);
+    assert!(
+        right.r > 61500,
+        "the gradient ends at {} and not at the end",
+        right.r
+    );
 }
 
 #[test]
@@ -341,12 +400,24 @@ fn a_radial_gradient_is_brightest_at_its_centre() {
     });
     {
         let mut painter = Painter::new(&mut surface, options());
-        painter.fill(&Path::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), &gradient, FillRule::NonZero);
+        painter.fill(
+            &Path::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)),
+            &gradient,
+            FillRule::NonZero,
+        );
     }
     let centre = surface.pixel(4, 4).expect("the picture holds the pixel");
     let corner = surface.pixel(0, 0).expect("the picture holds the pixel");
-    assert!(centre.r > 60000, "the centre of the gradient holds {}", centre.r);
-    assert!(corner.r < 6000, "the edge of the gradient holds {}", corner.r);
+    assert!(
+        centre.r > 60000,
+        "the centre of the gradient holds {}",
+        centre.r
+    );
+    assert!(
+        corner.r < 6000,
+        "the edge of the gradient holds {}",
+        corner.r
+    );
 }
 
 #[test]
@@ -366,11 +437,23 @@ fn a_fade_leaves_no_colour_where_it_fades_out() {
     });
     {
         let mut painter = Painter::new(&mut surface, options());
-        painter.fill(&Path::rectangle(Rect::new(0.0, 0.0, 11.0, 2.0)), &gradient, FillRule::NonZero);
+        painter.fill(
+            &Path::rectangle(Rect::new(0.0, 0.0, 11.0, 2.0)),
+            &gradient,
+            FillRule::NonZero,
+        );
     }
     let last = surface.pixel(10, 0).expect("the picture holds the pixel");
-    assert!(last.a < 200, "the end of the fade holds an alpha of {}", last.a);
-    assert!(last.r < 200, "the end of the fade holds a red of {}", last.r);
+    assert!(
+        last.a < 200,
+        "the end of the fade holds an alpha of {}",
+        last.a
+    );
+    assert!(
+        last.r < 200,
+        "the end of the fade holds a red of {}",
+        last.r
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -392,14 +475,44 @@ fn a_stroke_lies_along_the_edge_of_a_shape() {
         painter.stroke(&shape, &stroke, FillRule::NonZero);
     }
     // The stroke lies two pixels either side of the edge of the shape.
-    assert!(surface.coverage(5, 10).expect("the picture holds the pixel") > 0.99);
-    assert!(surface.coverage(6, 10).expect("the picture holds the pixel") > 0.99);
-    assert!(surface.coverage(3, 10).expect("the picture holds the pixel") > 0.99);
-    assert!(surface.coverage(4, 10).expect("the picture holds the pixel") > 0.99);
+    assert!(
+        surface
+            .coverage(5, 10)
+            .expect("the picture holds the pixel")
+            > 0.99
+    );
+    assert!(
+        surface
+            .coverage(6, 10)
+            .expect("the picture holds the pixel")
+            > 0.99
+    );
+    assert!(
+        surface
+            .coverage(3, 10)
+            .expect("the picture holds the pixel")
+            > 0.99
+    );
+    assert!(
+        surface
+            .coverage(4, 10)
+            .expect("the picture holds the pixel")
+            > 0.99
+    );
     // The middle of the shape is left alone.
-    assert!(surface.coverage(10, 10).expect("the picture holds the pixel") < 1e-9);
+    assert!(
+        surface
+            .coverage(10, 10)
+            .expect("the picture holds the pixel")
+            < 1e-9
+    );
     // And nothing lies beyond the stroke.
-    assert!(surface.coverage(18, 10).expect("the picture holds the pixel") < 1e-9);
+    assert!(
+        surface
+            .coverage(18, 10)
+            .expect("the picture holds the pixel")
+            < 1e-9
+    );
 }
 
 #[test]
@@ -425,7 +538,11 @@ fn a_stroke_is_as_wide_as_it_is_told() {
         // asked for, so the columns it holds count the width.
         let mut columns = 0;
         for column in 0..15u32 {
-            if surface.coverage(column, 15).expect("the picture holds the pixel") > 0.5 {
+            if surface
+                .coverage(column, 15)
+                .expect("the picture holds the pixel")
+                > 0.5
+            {
                 columns += 1;
             }
         }
@@ -441,15 +558,21 @@ fn a_rounded_corner_of_a_stroke_covers_more_than_a_cut_one() {
     let mut rounded = motion_graphics::Surface::new(30, 30).expect("the picture holds its pixels");
     let mut cut = motion_graphics::Surface::new(30, 30).expect("the picture holds its pixels");
     let shape = Path::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0));
-    for (surface, join) in [
-        (&mut rounded, Join::Round),
-        (&mut cut, Join::Bevel),
-    ] {
-        let stroke = Stroke::new(6.0, Paint::Solid(Color::rgb(65535, 65535, 65535)), join, 0.05);
+    for (surface, join) in [(&mut rounded, Join::Round), (&mut cut, Join::Bevel)] {
+        let stroke = Stroke::new(
+            6.0,
+            Paint::Solid(Color::rgb(65535, 65535, 65535)),
+            join,
+            0.05,
+        );
         let mut painter = Painter::new(surface, options());
         painter.stroke(&shape, &stroke, FillRule::NonZero);
     }
-    let rounded_area = rounded.pixels().iter().map(|pixel| pixel.a as f64).sum::<f64>();
+    let rounded_area = rounded
+        .pixels()
+        .iter()
+        .map(|pixel| pixel.a as f64)
+        .sum::<f64>();
     let cut_area = cut.pixels().iter().map(|pixel| pixel.a as f64).sum::<f64>();
     assert!(
         rounded_area > cut_area,
@@ -482,11 +605,16 @@ fn a_shadow_lies_beyond_the_edge_of_its_shape() {
     }
     // The shadow lies beyond the edge of the shape, where the shape itself
     // never reaches.
-    let beyond = surface.coverage(14, 8).expect("the picture holds the pixel");
+    let beyond = surface
+        .coverage(14, 8)
+        .expect("the picture holds the pixel");
     assert!(beyond > 0.05, "the shadow beyond the shape holds {beyond}");
     // And nowhere near the shape.
     let away = surface.coverage(0, 0).expect("the picture holds the pixel");
-    assert!(away < 1e-6, "the shadow reaches the far corner of the picture");
+    assert!(
+        away < 1e-6,
+        "the shadow reaches the far corner of the picture"
+    );
 }
 
 #[test]
@@ -508,8 +636,12 @@ fn a_shadow_falls_off_with_the_distance() {
             Some(&shadow),
         );
     }
-    let near = surface.coverage(11, 6).expect("the picture holds the pixel");
-    let far = surface.coverage(15, 6).expect("the picture holds the pixel");
+    let near = surface
+        .coverage(11, 6)
+        .expect("the picture holds the pixel");
+    let far = surface
+        .coverage(15, 6)
+        .expect("the picture holds the pixel");
     assert!(
         near > far,
         "the shadow holds {near} near the shape and {far} away from it"
@@ -538,7 +670,9 @@ fn the_edge_of_a_shadow_is_soft() {
     }
     // Just outside the edge of the shape the shadow is half there, not all
     // of it and not none of it.
-    let edge = surface.coverage(10, 7).expect("the picture holds the pixel");
+    let edge = surface
+        .coverage(10, 7)
+        .expect("the picture holds the pixel");
     assert!(
         edge > 0.02 && edge < 0.98,
         "the edge of the shadow holds {edge} and not a fraction of the pixel"
@@ -564,7 +698,10 @@ fn an_opaque_source_covers_the_destination_exactly() {
         a: 65535,
     };
     let result = Pixel::over(source, destination);
-    assert_eq!(result, source, "an opaque source does not cover the destination");
+    assert_eq!(
+        result, source,
+        "an opaque source does not cover the destination"
+    );
 }
 
 #[test]
@@ -577,7 +714,10 @@ fn a_clear_source_leaves_the_destination_alone() {
     };
     let source = Pixel::default();
     let result = Pixel::over(source, destination);
-    assert_eq!(result, destination, "a clear source changes the destination");
+    assert_eq!(
+        result, destination,
+        "a clear source changes the destination"
+    );
 }
 
 #[test]
@@ -634,7 +774,10 @@ fn the_compositor_is_within_a_step_of_the_exact_value() {
             }
         }
     }
-    assert!(worst <= 1.0, "the compositor is {worst} steps away from the exact value");
+    assert!(
+        worst <= 1.0,
+        "the compositor is {worst} steps away from the exact value"
+    );
 }
 
 #[test]
@@ -702,7 +845,10 @@ fn the_gap_between_two_letters_is_the_tracking() {
     let layout = TextLayout::new(TextAlignment::Left, TextBaseline::Top, 1.0, 2.0, 10.0);
     let placed = layout_text(&font, "AA", Rect::new(0.0, 0.0, 40.0, 10.0), &layout);
     let gap = placed[1].x - (placed[0].x + 6.0);
-    assert!((gap - 2.0).abs() < 1e-9, "the gap between the letters is {gap}");
+    assert!(
+        (gap - 2.0).abs() < 1e-9,
+        "the gap between the letters is {gap}"
+    );
 }
 
 #[test]
@@ -732,10 +878,7 @@ fn a_letter_is_drawn_where_it_is_laid_out() {
 fn a_letter_drawn_as_a_distance_field_is_drawn_where_it_is_laid_out() {
     let mut surface = motion_graphics::Surface::new(12, 12).expect("the picture holds its pixels");
     let mut font = Font::new();
-    font.insert(
-        'A',
-        Glyph::new(6.0, 6.0, 1.0, distance_glyph(6)),
-    );
+    font.insert('A', Glyph::new(6.0, 6.0, 1.0, distance_glyph(6)));
     let layout = TextLayout::new(TextAlignment::Left, TextBaseline::Top, 1.0, 0.0, 8.0);
     {
         let mut painter = Painter::new(&mut surface, options());
@@ -750,7 +893,12 @@ fn a_letter_drawn_as_a_distance_field_is_drawn_where_it_is_laid_out() {
     // The middle of the letter is covered and the far corner is not.
     assert!(surface.coverage(4, 4).expect("the picture holds the pixel") > 0.9);
     assert!(surface.coverage(2, 2).expect("the picture holds the pixel") < 0.5);
-    assert!(surface.coverage(11, 11).expect("the picture holds the pixel") < 1e-6);
+    assert!(
+        surface
+            .coverage(11, 11)
+            .expect("the picture holds the pixel")
+            < 1e-6
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -812,9 +960,14 @@ fn a_template_survives_a_trip_through_a_document() {
     let document = template.to_json();
     let read = Template::from_json(&document).expect("the template is read back");
     assert_eq!(read, template, "the template does not survive the document");
-    let text = template.to_json_string().expect("the template is written out");
+    let text = template
+        .to_json_string()
+        .expect("the template is written out");
     let read = Template::from_json_str(&text).expect("the template is read back");
-    assert_eq!(read, template, "the template does not survive the written form");
+    assert_eq!(
+        read, template,
+        "the template does not survive the written form"
+    );
 }
 
 #[test]
@@ -833,7 +986,10 @@ fn a_template_names_the_format_it_is_written_in() {
         );
     }
     let refused = Template::from_json(&wrong);
-    assert!(refused.is_err(), "a document of another format is read as a template");
+    assert!(
+        refused.is_err(),
+        "a document of another format is read as a template"
+    );
 }
 
 #[test]
@@ -847,12 +1003,11 @@ fn a_template_carries_no_record_of_who_wrote_it() {
         vec!["format", "height", "layers", "name", "parameters", "width"],
         "the document carries parts that have nothing to do with the template"
     );
-    let text = template().to_json_string().expect("the template is written out");
+    let text = template()
+        .to_json_string()
+        .expect("the template is written out");
     for word in ["user", "host", "author", "creator", "machine", "owner"] {
-        assert!(
-            !text.contains(word),
-            "the document mentions {word}"
-        );
+        assert!(!text.contains(word), "the document mentions {word}");
     }
 }
 
@@ -861,8 +1016,8 @@ fn a_parameter_is_laid_into_the_text_of_a_template() {
     let template = template();
     let mut given = BTreeMap::new();
     given.insert("title".to_string(), "B".to_string());
-    let picture = render_template(&template, &book(), options(), &given)
-        .expect("the template is drawn");
+    let picture =
+        render_template(&template, &book(), options(), &given).expect("the template is drawn");
     assert_eq!(picture.width(), 64);
     assert_eq!(picture.height(), 24);
 
@@ -871,8 +1026,8 @@ fn a_parameter_is_laid_into_the_text_of_a_template() {
     // different pictures.
     let mut other = BTreeMap::new();
     other.insert("title".to_string(), "A".to_string());
-    let second = render_template(&template, &book(), options(), &other)
-        .expect("the template is drawn");
+    let second =
+        render_template(&template, &book(), options(), &other).expect("the template is drawn");
     assert_ne!(
         picture.pixels(),
         second.pixels(),
@@ -880,7 +1035,12 @@ fn a_parameter_is_laid_into_the_text_of_a_template() {
     );
 
     // The plate of the template is drawn either way.
-    assert!(picture.coverage(6, 12).expect("the picture holds the pixel") > 0.5);
+    assert!(
+        picture
+            .coverage(6, 12)
+            .expect("the picture holds the pixel")
+            > 0.5
+    );
 }
 
 #[test]

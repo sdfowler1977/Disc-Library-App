@@ -640,7 +640,8 @@ impl Job {
                     record(&e.path().join("selection.json")).is_ok_and(|v| {
                         v["identity"] == idx["identity"]
                             && v["title"] == idx["title"]
-                            && v["audio_id"] == idx["audio_id"] && v["reader_audio"]==idx["reader_audio"]
+                            && v["audio_id"] == idx["audio_id"]
+                            && v["reader_audio"] == idx["reader_audio"]
                     })
                 })
                 .map(|e| e.path().join("feature.mpg"))
@@ -1214,12 +1215,7 @@ mod tests {
         )
         .unwrap();
         assert!(j.scene_search().unwrap().contains("Demo%20%26%20test"));
-        let res: R<()> = j.salvage(
-            &tx,
-            &data.join("recording.part"),
-            "One gap",
-            Some(48512),
-        );
+        let res: R<()> = j.salvage(&tx, &data.join("recording.part"), "One gap", Some(48512));
         assert!(
             res.unwrap_err().contains("Review copy"),
             "{}",
@@ -1375,8 +1371,13 @@ impl Job {
             &dir.join("Scenes.json"),
             &serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?,
         )?;
-        let resolved_sp = crate::overrides::resolve_search_peer(&home(), &Config::load().extra).value;
-        let path = if resolved_sp.is_empty() { home().join("search.peer") } else { PathBuf::from(resolved_sp) };
+        let resolved_sp =
+            crate::overrides::resolve_search_peer(&home(), &Config::load().extra).value;
+        let path = if resolved_sp.is_empty() {
+            home().join("search.peer")
+        } else {
+            PathBuf::from(resolved_sp)
+        };
         if !path.is_file() {
             return Ok(());
         }

@@ -85,6 +85,9 @@ pub struct Config {
     /// Whether a scan takes the content digest of every file the catalog
     /// does not hold one for.
     pub digest_content: bool,
+    /// Whether a library scan also writes standard collection metadata for
+    /// confidently detected movie franchises.
+    pub auto_group_franchises: bool,
 }
 
 /// Whether `path` is a media file: it carries one of the configured
@@ -95,11 +98,7 @@ pub fn is_media(path: &Path, options: &ScanOptions) -> bool {
 
 /// Whether `path` matches an explicit extension list or, when enabled, a
 /// recognized media signature on disk.
-pub fn is_media_with<S: AsRef<str>>(
-    path: &Path,
-    extensions: &[S],
-    probe_content: bool,
-) -> bool {
+pub fn is_media_with<S: AsRef<str>>(path: &Path, extensions: &[S], probe_content: bool) -> bool {
     crate::media_organizer::is_media_or_probe_with(path, extensions, probe_content)
 }
 
@@ -215,11 +214,7 @@ fn scan_season_episode(stem: &str) -> Option<(String, u32, u32)> {
             index += 1;
             continue;
         }
-        return Some((
-            show,
-            season.parse().ok()?,
-            episode.parse().ok()?,
-        ));
+        return Some((show, season.parse().ok()?, episode.parse().ok()?));
     }
     None
 }
@@ -230,8 +225,7 @@ fn scan_x_episode(stem: &str) -> Option<(String, u32, u32)> {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if !bytes[index].is_ascii_digit()
-            || (index > 0 && bytes[index - 1].is_ascii_alphanumeric())
+        if !bytes[index].is_ascii_digit() || (index > 0 && bytes[index - 1].is_ascii_alphanumeric())
         {
             index += 1;
             continue;
@@ -306,9 +300,11 @@ fn boundary(bytes: &[u8], index: usize) -> bool {
 /// The show name in front of a marker: separators become spaces and the
 /// product's own name rules clean it.
 fn show_name(prefix: &str) -> String {
-    clean(&prefix
-        .trim_end_matches([' ', '-', '.', '_'])
-        .replace(['.', '_'], " "))
+    clean(
+        &prefix
+            .trim_end_matches([' ', '-', '.', '_'])
+            .replace(['.', '_'], " "),
+    )
 }
 
 /// The season a folder name states: `Season 02`, `Season 2` or `S02`.
@@ -1074,7 +1070,10 @@ impl Catalog {
                 group.title = name;
             }
             group.paths.push(entry.path.clone());
-            if let Title::Episode { season, episode, .. } = &entry.title {
+            if let Title::Episode {
+                season, episode, ..
+            } = &entry.title
+            {
                 group.seasons.entry(*season).or_default().push(*episode);
             }
         }
@@ -1121,7 +1120,10 @@ impl Catalog {
                 continue;
             }
             if let Some(digest) = &entry.digest {
-                by_digest.entry(digest.clone()).or_default().push(entry.path.clone());
+                by_digest
+                    .entry(digest.clone())
+                    .or_default()
+                    .push(entry.path.clone());
             }
             if let Some(fingerprint) = &entry.fingerprint {
                 by_fingerprint
@@ -1208,9 +1210,7 @@ impl Catalog {
                     digest,
                 });
             }
-            return Err(
-                "The destination already holds a different file of that name.".into(),
-            );
+            return Err("The destination already holds a different file of that name.".into());
         }
         let staging_dir = dest_dir.join(STAGING_DIR);
         let job = job_id();
@@ -1320,7 +1320,8 @@ impl Catalog {
     /// cleaned or reported lost according to what is actually on the
     /// destination drive.
     pub fn recover_saves(&self) -> R<Vec<RecoveryOutcome>> {
-        self.recover_saves_with_integrity().map(|(outcomes, _)| outcomes)
+        self.recover_saves_with_integrity()
+            .map(|(outcomes, _)| outcomes)
     }
 
     /// Recovers every save job and returns both the per-job outcomes and the
@@ -1343,11 +1344,7 @@ impl Catalog {
         let scan = scan_journal_file(&journal)?;
         let integrity = if !scan.corrupt_lines.is_empty() {
             let quarantine_path = self.quarantine_path();
-            quarantine_corrupt_lines(
-                &quarantine_path,
-                &scan.corrupt_lines,
-                scan.torn_tail_bytes,
-            )?;
+            quarantine_corrupt_lines(&quarantine_path, &scan.corrupt_lines, scan.torn_tail_bytes)?;
             rewrite_journal(&journal, &scan.records)?;
             let line_nums = scan
                 .corrupt_lines
@@ -1515,13 +1512,17 @@ impl Catalog {
         };
         let detail = match &outcome {
             RecoveryAction::Confirmed => "The destination holds the committed file.".to_string(),
-            RecoveryAction::Committed => "The staged bytes were verified and committed.".to_string(),
+            RecoveryAction::Committed => {
+                "The staged bytes were verified and committed.".to_string()
+            }
             RecoveryAction::Cleared => {
                 "The commit had happened; the remnant was cleared.".to_string()
             }
             RecoveryAction::Resume => "No staging file; a later save restarts the job.".to_string(),
             RecoveryAction::Cleaned => "The failed job left no work behind.".to_string(),
-            RecoveryAction::Lost => "The destination holds nothing that matches the job.".to_string(),
+            RecoveryAction::Lost => {
+                "The destination holds nothing that matches the job.".to_string()
+            }
             RecoveryAction::Failed => "The staged bytes no longer match the job.".to_string(),
         };
         Ok(RecoveryOutcome {
@@ -1558,7 +1559,7 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
     let action = match map.get("action") {
         None | Some(Value::Null) => {
             return Err(
-                "The catalog operation needs an action: scan, report, save, recover or status."
+                    "The catalog operation needs an action: scan, report, save, recover, status or a collection action."
                     .into(),
             );
         }
@@ -1573,6 +1574,13 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "scan" => &["action", "root", "directory", "digest"],
         "report" | "recover" | "status" => &["action", "directory"],
         "save" => &["action", "source", "destination", "file_name", "directory"],
+        "collections" | "auto_group_franchises" => &["action", "root"],
+        "create_collection" => &["action", "root", "name"],
+        "rename_collection" => &["action", "root", "collection", "new_name"],
+        "order_collections" => &["action", "root", "names"],
+        "order_items" => &["action", "root", "collection", "items"],
+        "delete_collection" => &["action", "root", "collection"],
+        "assign_items" | "remove_items" => &["action", "root", "collection", "items"],
         other => return Err(format!("The catalog operation has no {other} action.")),
     };
     for key in map.keys() {
@@ -1586,6 +1594,15 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
         "save" => save(input, config),
         "recover" => recover(input, config),
         "status" => status(input, config),
+        "collections"
+        | "create_collection"
+        | "rename_collection"
+        | "order_collections"
+        | "order_items"
+        | "delete_collection"
+        | "assign_items"
+        | "remove_items"
+        | "auto_group_franchises" => crate::library::collection_operation(input),
         other => Err(format!("The catalog operation has no {other} action.")),
     }
 }
@@ -1612,6 +1629,11 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
     let duplicates = catalog.find_duplicates();
     let journal_scan = catalog.scan_journal()?;
     let integrity = read_only_integrity(&journal_scan);
+    let franchise_collections = if config.auto_group_franchises {
+        Some(crate::library::auto_group_franchises(&root)?)
+    } else {
+        None
+    };
     Ok(json!({
         "action": "scan",
         "root": root.display().to_string(),
@@ -1632,6 +1654,7 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
         "quality_duplicates": quality_duplicates_json(&catalog),
         "journal": journal_records_json(&journal_scan.records),
         "journal_integrity": journal_integrity_json(&integrity),
+        "franchise_collections": franchise_collections,
     }))
 }
 
@@ -1929,7 +1952,10 @@ fn titles_json_from(
             group.title = name;
         }
         group.present_paths.push(entry.path.clone());
-        if let Title::Episode { season, episode, .. } = &entry.title {
+        if let Title::Episode {
+            season, episode, ..
+        } = &entry.title
+        {
             group.seasons.entry(*season).or_default().push(*episode);
         }
     }
@@ -2166,12 +2192,7 @@ fn argument_dir(input: &Value, config: &Config) -> R<PathBuf> {
 
 /// Returns true when a stored catalog entry path belongs under the scanned root,
 /// handling trailing separators, relative segments, and symlinked ancestors.
-fn path_belongs_to_root(
-    key: &str,
-    root: &Path,
-    prefix: &str,
-    canon_root: Option<&Path>,
-) -> bool {
+fn path_belongs_to_root(key: &str, root: &Path, prefix: &str, canon_root: Option<&Path>) -> bool {
     if key.starts_with(prefix) || Path::new(key).starts_with(root) {
         return true;
     }
@@ -2191,7 +2212,10 @@ fn path_belongs_to_root(
 /// Parses a catalog state file into present and missing entry maps.
 fn parse_catalog(
     text: &str,
-) -> R<(BTreeMap<String, CatalogEntry>, BTreeMap<String, CatalogEntry>)> {
+) -> R<(
+    BTreeMap<String, CatalogEntry>,
+    BTreeMap<String, CatalogEntry>,
+)> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("The catalog state is damaged: {e}"))?;
     let entries = value
@@ -2279,10 +2303,12 @@ fn walk(
             let key = path.display().to_string();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let title = parse_title(stem, folder_season);
-            let fingerprint = fingerprint(&path, meta.len()).map(Some).unwrap_or_else(|e| {
-                report.errors.push(format!("{}: {e}", path.display()));
-                None
-            });
+            let fingerprint = fingerprint(&path, meta.len())
+                .map(Some)
+                .unwrap_or_else(|e| {
+                    report.errors.push(format!("{}: {e}", path.display()));
+                    None
+                });
             let modified = modified_ns(&meta);
             let existing = entries.get(&key);
             let changed = match existing {
@@ -2420,15 +2446,31 @@ mod tests {
     #[test]
     fn media_files_are_recognized_by_extension() {
         for name in [
-            "movie.mp4", "show.mkv", "clip.avi", "clip.m4v", "clip.mov", "tape.mpg",
-            "tape.mpeg", "clip.ts", "clip.webm", "clip.wmv", "MOVIE.MP4",
+            "movie.mp4",
+            "show.mkv",
+            "clip.avi",
+            "clip.m4v",
+            "clip.mov",
+            "tape.mpg",
+            "tape.mpeg",
+            "clip.ts",
+            "clip.webm",
+            "clip.wmv",
+            "MOVIE.MP4",
         ] {
             assert!(
                 is_media(Path::new(name), &ScanOptions::default()),
                 "{name} must be media"
             );
         }
-        for name in ["notes.txt", "cover.jpg", "catalog.json", "journal.jsonl", "movie", ""] {
+        for name in [
+            "notes.txt",
+            "cover.jpg",
+            "catalog.json",
+            "journal.jsonl",
+            "movie",
+            "",
+        ] {
             assert!(
                 !is_media(Path::new(name), &ScanOptions::default()),
                 "{name} must not be media"
@@ -2477,9 +2519,19 @@ mod tests {
             }
         );
         // A resolution tag is not a marker: no 'x' follows a digit run.
-        assert_eq!(parse_title("Movie.1080x1920", None), Title::Movie { name: "Movie 1080x1920".into() });
+        assert_eq!(
+            parse_title("Movie.1080x1920", None),
+            Title::Movie {
+                name: "Movie 1080x1920".into()
+            }
+        );
         // With no show name in front, the marker states nothing.
-        assert_eq!(parse_title("1x02", None), Title::Movie { name: "1x02".into() });
+        assert_eq!(
+            parse_title("1x02", None),
+            Title::Movie {
+                name: "1x02".into()
+            }
+        );
     }
 
     #[test]
@@ -2493,7 +2545,12 @@ mod tests {
             }
         );
         // Without a folder season the marker cannot be placed.
-        assert_eq!(parse_title("Show - E05", None), Title::Movie { name: "Show - E05".into() });
+        assert_eq!(
+            parse_title("Show - E05", None),
+            Title::Movie {
+                name: "Show - E05".into()
+            }
+        );
         // An explicit season marker wins over the folder.
         assert_eq!(
             parse_title("Show.S03E05", Some(2)),
@@ -2509,17 +2566,34 @@ mod tests {
     fn titles_without_episode_markers_are_movies() {
         assert_eq!(
             parse_title("The.Movie.2009", None),
-            Title::Movie { name: "The Movie 2009".into() }
+            Title::Movie {
+                name: "The Movie 2009".into()
+            }
         );
-        assert_eq!(parse_title("a_film_name", None), Title::Movie { name: "a film name".into() });
+        assert_eq!(
+            parse_title("a_film_name", None),
+            Title::Movie {
+                name: "a film name".into()
+            }
+        );
     }
 
     #[test]
     fn markers_inside_longer_words_are_not_read() {
         // The 's' of "shows" is part of the show name, not a marker.
-        assert_eq!(parse_title("Shows01E02", None), Title::Movie { name: "Shows01E02".into() });
+        assert_eq!(
+            parse_title("Shows01E02", None),
+            Title::Movie {
+                name: "Shows01E02".into()
+            }
+        );
         // An episode number glued to a letter is not a marker.
-        assert_eq!(parse_title("Show.S01E02x", None), Title::Movie { name: "Show S01E02x".into() });
+        assert_eq!(
+            parse_title("Show.S01E02x", None),
+            Title::Movie {
+                name: "Show S01E02x".into()
+            }
+        );
     }
 
     #[test]
@@ -2585,13 +2659,19 @@ mod tests {
         outside[66000] = 8;
         let po = write(&dir, "outside.mkv", &outside);
         let size_outside = outside.len() as u64;
-        assert_eq!(fingerprint(&pa, size).unwrap(), fingerprint(&po, size_outside).unwrap());
+        assert_eq!(
+            fingerprint(&pa, size).unwrap(),
+            fingerprint(&po, size_outside).unwrap()
+        );
         assert_ne!(content_digest(&pa).unwrap(), content_digest(&po).unwrap());
         // One byte inside the middle window changes the fingerprint.
         let mut inside = a.clone();
         inside[size as usize / 2] = 9;
         let pi = write(&dir, "inside.mkv", &inside);
-        assert_ne!(fingerprint(&pa, size).unwrap(), fingerprint(&pi, size).unwrap());
+        assert_ne!(
+            fingerprint(&pa, size).unwrap(),
+            fingerprint(&pi, size).unwrap()
+        );
     }
 
     #[test]
@@ -2649,7 +2729,11 @@ mod tests {
         write(&root, "Show Name/Season 01/Show.Name.S01E01.mkv", b"pilot");
         write(&root, "Show Name/Season 01/Show.Name.S01E02.mkv", b"second");
         write(&root, "Show Name/Season 01/Show.Name.S01E04.mkv", b"fourth");
-        write(&root, "Show Name/Season 02/Show.Name.S02E01.mkv", b"premiere");
+        write(
+            &root,
+            "Show Name/Season 02/Show.Name.S02E01.mkv",
+            b"premiere",
+        );
         write(&root, ".hidden/Hidden.S01E01.mkv", b"hidden");
 
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
@@ -2691,21 +2775,53 @@ mod tests {
         write(&root, "Other.mkv", b"other");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
         let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
-        assert_eq!((report.added, report.updated, report.unchanged, report.removed), (2, 0, 0, 0));
+        assert_eq!(
+            (
+                report.added,
+                report.updated,
+                report.unchanged,
+                report.removed
+            ),
+            (2, 0, 0, 0)
+        );
 
         // A second pass over untouched files changes nothing.
         let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
-        assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 2, 0));
+        assert_eq!(
+            (
+                report.added,
+                report.updated,
+                report.unchanged,
+                report.removed
+            ),
+            (0, 0, 2, 0)
+        );
 
         // The movie grows: the entry is updated and its digest dropped.
         fs::write(&movie, b"a longer movie").unwrap();
         let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
-        assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 1, 1, 0));
+        assert_eq!(
+            (
+                report.added,
+                report.updated,
+                report.unchanged,
+                report.removed
+            ),
+            (0, 1, 1, 0)
+        );
 
         // A file removed from the folder leaves the catalog.
         fs::remove_file(&movie).unwrap();
         let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
-        assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 1, 1));
+        assert_eq!(
+            (
+                report.added,
+                report.updated,
+                report.unchanged,
+                report.removed
+            ),
+            (0, 0, 1, 1)
+        );
         assert_eq!(catalog.entries().len(), 1);
     }
 
@@ -2715,7 +2831,9 @@ mod tests {
         let file = write(&dir, "file.txt", b"x");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
         assert!(catalog.scan(&file, &ScanOptions::default()).is_err());
-        assert!(catalog.scan(&dir.join("absent"), &ScanOptions::default()).is_err());
+        assert!(catalog
+            .scan(&dir.join("absent"), &ScanOptions::default())
+            .is_err());
     }
 
     #[test]
@@ -2798,7 +2916,9 @@ mod tests {
                 path: path.display().to_string(),
                 size: 11,
                 modified_ns: 0,
-                title: Title::Movie { name: "movie".into() },
+                title: Title::Movie {
+                    name: "movie".into(),
+                },
                 fingerprint: None,
                 digest: None,
             },
@@ -2806,7 +2926,10 @@ mod tests {
         let taken = catalog.digest_missing().unwrap();
         assert_eq!(taken, 1);
         let entry = &catalog.entries()[&path.display().to_string()];
-        assert_eq!(entry.digest.as_deref(), Some(content_digest(&path).unwrap().as_str()));
+        assert_eq!(
+            entry.digest.as_deref(),
+            Some(content_digest(&path).unwrap().as_str())
+        );
         // A second sweep has nothing left to do.
         assert_eq!(catalog.digest_missing().unwrap(), 0);
         // A file that is gone keeps its empty digest and is not an error.
@@ -2858,10 +2981,16 @@ mod tests {
         assert_eq!(receipt.size, 7);
         assert_eq!(receipt.digest, content_digest(&source).unwrap());
         assert_eq!(receipt.source, source.display().to_string());
-        assert_eq!(receipt.destination, dest.join("rip.mkv").display().to_string());
+        assert_eq!(
+            receipt.destination,
+            dest.join("rip.mkv").display().to_string()
+        );
         assert_eq!(fs::read(dest.join("rip.mkv")).unwrap(), b"the rip");
         // The staging file is gone and its directory holds nothing.
-        assert!(fs::read_dir(dest.join(STAGING_DIR)).unwrap().next().is_none());
+        assert!(fs::read_dir(dest.join(STAGING_DIR))
+            .unwrap()
+            .next()
+            .is_none());
         // The journal tells the whole story in order, as one job.
         let records = catalog.journal_records().unwrap();
         assert_eq!(
@@ -2905,11 +3034,20 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let catalog = Catalog::open(&dir.join("catalog")).unwrap();
         let first = catalog.save_to(&source, &dest, "rip.mkv").unwrap();
-        let before = fs::metadata(dest.join("rip.mkv")).unwrap().modified().unwrap();
+        let before = fs::metadata(dest.join("rip.mkv"))
+            .unwrap()
+            .modified()
+            .unwrap();
         let again = catalog.save_to(&source, &dest, "rip.mkv").unwrap();
         assert_eq!(first, again);
         // No second copy was made and no second job was journaled.
-        assert_eq!(fs::metadata(dest.join("rip.mkv")).unwrap().modified().unwrap(), before);
+        assert_eq!(
+            fs::metadata(dest.join("rip.mkv"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
         assert_eq!(catalog.journal_records().unwrap().len(), 4);
     }
 
@@ -2991,7 +3129,10 @@ mod tests {
             &JournalRecord {
                 job: job_b.into(),
                 source: "other.mkv".into(),
-                staging: staging_dir.join(format!("{job_b}.part")).display().to_string(),
+                staging: staging_dir
+                    .join(format!("{job_b}.part"))
+                    .display()
+                    .to_string(),
                 destination: dest.join("other.mkv").display().to_string(),
                 size: 3,
                 digest: "bbbb".into(),
@@ -3026,7 +3167,12 @@ mod tests {
         let journal = catalog.journal_path();
         let staging = staging_dir.join("job.part");
         fs::write(&staging, b"corrupted bytes").unwrap();
-        let rec = record("job", JobState::Staged, &staging.display().to_string(), &dest.join("rip.mkv").display().to_string());
+        let rec = record(
+            "job",
+            JobState::Staged,
+            &staging.display().to_string(),
+            &dest.join("rip.mkv").display().to_string(),
+        );
         append_record(&journal, &rec).unwrap();
         let outcomes = catalog.recover_saves().unwrap();
         assert_eq!(outcomes.len(), 1);
@@ -3067,7 +3213,12 @@ mod tests {
         append_record(&journal, &rec_a).unwrap();
 
         // Job b: the journal claims a commit but the file is gone.
-        let rec_b = record("job-b", JobState::Committed, "gone.part", &dest.join("b.mkv").display().to_string());
+        let rec_b = record(
+            "job-b",
+            JobState::Committed,
+            "gone.part",
+            &dest.join("b.mkv").display().to_string(),
+        );
         append_record(&journal, &rec_b).unwrap();
 
         let outcomes = catalog.recover_saves().unwrap();
@@ -3092,7 +3243,12 @@ mod tests {
         let journal = catalog.journal_path();
         let staging = staging_dir.join("job.part");
         fs::write(&staging, b"leftover").unwrap();
-        let mut rec = record("job", JobState::Failed, &staging.display().to_string(), &dest.join("rip.mkv").display().to_string());
+        let mut rec = record(
+            "job",
+            JobState::Failed,
+            &staging.display().to_string(),
+            &dest.join("rip.mkv").display().to_string(),
+        );
         rec.note = Some("the share dropped".into());
         append_record(&journal, &rec).unwrap();
         let outcomes = catalog.recover_saves().unwrap();
@@ -3166,6 +3322,7 @@ mod tests {
             catalog_dir: default_cat.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         assert!(!default_cat.exists());
         assert!(!explicit_cat.exists());
@@ -3174,7 +3331,10 @@ mod tests {
         assert_eq!(status["catalog"]["entries"], 0);
         assert_eq!(status["catalog"]["exists"], false);
         assert_eq!(status["catalog"]["directory_exists"], false);
-        assert!(!default_cat.exists(), "status must not create default catalog_dir");
+        assert!(
+            !default_cat.exists(),
+            "status must not create default catalog_dir"
+        );
 
         let report = operation(
             &json!({"action": "report", "directory": explicit_cat.display().to_string()}),
@@ -3183,7 +3343,10 @@ mod tests {
         .unwrap();
         assert_eq!(report["catalog"]["entries"], 0);
         assert_eq!(report["catalog"]["directory_exists"], false);
-        assert!(!explicit_cat.exists(), "report must not create explicit directory");
+        assert!(
+            !explicit_cat.exists(),
+            "report must not create explicit directory"
+        );
     }
 
     #[test]
@@ -3193,6 +3356,7 @@ mod tests {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!({"action": "status", "bogus_field": 1}),
@@ -3236,13 +3400,24 @@ mod tests {
             catalog_dir: cat_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         let catalog = Catalog::open(&cat_dir).unwrap();
         let journal = catalog.journal_path();
-        let mut rec1 = record("job-1", JobState::Committed, "s1.part", &file1.display().to_string());
+        let mut rec1 = record(
+            "job-1",
+            JobState::Committed,
+            "s1.part",
+            &file1.display().to_string(),
+        );
         rec1.size = 10;
         rec1.digest = content_digest(&file1).unwrap();
-        let mut rec2 = record("job-2", JobState::Committed, "s2.part", &file2.display().to_string());
+        let mut rec2 = record(
+            "job-2",
+            JobState::Committed,
+            "s2.part",
+            &file2.display().to_string(),
+        );
         rec2.size = 11;
         rec2.digest = content_digest(&file2).unwrap();
 
@@ -3259,18 +3434,35 @@ mod tests {
         let st = operation(&json!({"action": "status"}), &config).unwrap();
         assert_eq!(st["jobs"], 2, "both valid records preserved: {st}");
         assert_eq!(st["journal_integrity"]["state"], "mid_file_corruption");
-        assert_eq!(st["journal_integrity"]["corrupt_lines"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            st["journal_integrity"]["corrupt_lines"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(st["journal_integrity"]["corrupt_lines"][0]["line"], 2);
-        assert_eq!(fs::read(&journal).unwrap(), before_bytes, "status must not mutate journal");
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            before_bytes,
+            "status must not mutate journal"
+        );
 
         // Recover quarantines line 2 and preserves job-2 rather than truncating it.
         let rec = operation(&json!({"action": "recover"}), &config).unwrap();
         assert_eq!(rec["journal_integrity"]["state"], "quarantined");
         let jobs = rec["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 2, "both job-1 and job-2 recovered: {rec}");
-        assert!(jobs.iter().any(|j| j["job"] == "job-1" && j["action"] == "Confirmed"));
-        assert!(jobs.iter().any(|j| j["job"] == "job-2" && j["action"] == "Confirmed"));
-        assert!(catalog.quarantine_path().is_file(), "corrupt line quarantined");
+        assert!(jobs
+            .iter()
+            .any(|j| j["job"] == "job-1" && j["action"] == "Confirmed"));
+        assert!(jobs
+            .iter()
+            .any(|j| j["job"] == "job-2" && j["action"] == "Confirmed"));
+        assert!(
+            catalog.quarantine_path().is_file(),
+            "corrupt line quarantined"
+        );
         let kept = catalog.journal_records().unwrap();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].job, "job-1");
@@ -3283,21 +3475,38 @@ mod tests {
         let root = dir.join("library");
         let only = write(&root, "Movies/Solo.Film.2024.mp4", b"solo movie bytes");
         let kept = write(&root, "Movies/Kept.Film.2024.mp4", b"kept movie bytes");
-        let ep_s2 = write(&root, "Shows/Orbit/Season 02/Orbit.S02E01.mkv", b"season two ep one");
-        write(&root, "Shows/Orbit/Season 01/Orbit.S01E01.mkv", b"season one ep one");
+        let ep_s2 = write(
+            &root,
+            "Shows/Orbit/Season 02/Orbit.S02E01.mkv",
+            b"season two ep one",
+        );
+        write(
+            &root,
+            "Shows/Orbit/Season 01/Orbit.S01E01.mkv",
+            b"season one ep one",
+        );
         let config = Config {
             catalog_dir: dir.join("catalog"),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
 
-        let first = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        let first = operation(
+            &json!({"action": "scan", "root": root.display().to_string()}),
+            &config,
+        )
+        .unwrap();
         assert_eq!(first["catalog"]["entries"], 4);
         assert_eq!(first["catalog"]["missing"], 0);
 
         fs::remove_file(&only).unwrap();
         fs::remove_file(&ep_s2).unwrap();
-        let rescan = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        let rescan = operation(
+            &json!({"action": "scan", "root": root.display().to_string()}),
+            &config,
+        )
+        .unwrap();
         assert_eq!(rescan["scan"]["removed"], 2);
         assert_eq!(rescan["catalog"]["entries"], 2);
         assert_eq!(rescan["catalog"]["missing"], 2);
@@ -3306,27 +3515,55 @@ mod tests {
         assert_eq!(rep["catalog"]["entries"], 2);
         assert_eq!(rep["catalog"]["missing"], 2);
         let titles = rep["titles"].as_array().unwrap();
-        let solo = titles.iter().find(|t| t["title"] == "Solo Film 2024").expect("solo title listed as missing");
-        assert_eq!(solo["missing"], true, "deleted title must be marked missing: {solo}");
+        let solo = titles
+            .iter()
+            .find(|t| t["title"] == "Solo Film 2024")
+            .expect("solo title listed as missing");
+        assert_eq!(
+            solo["missing"], true,
+            "deleted title must be marked missing: {solo}"
+        );
         assert_eq!(solo["present"], false);
         assert_eq!(solo["status"], "missing");
         assert_eq!(solo["files"].as_array().unwrap().len(), 0);
         assert_eq!(solo["missing_files"].as_array().unwrap().len(), 1);
-        let kept_title = titles.iter().find(|t| t["title"] == "Kept Film 2024").unwrap();
+        let kept_title = titles
+            .iter()
+            .find(|t| t["title"] == "Kept Film 2024")
+            .unwrap();
         assert_eq!(kept_title["present"], true);
         assert_eq!(kept_title["missing"], false);
         assert_eq!(kept_title["status"], "present");
-        let orbit = rep["series"].as_array().unwrap().iter().find(|s| s["show"] == "Orbit").unwrap();
-        let s2 = orbit["seasons"].as_array().unwrap().iter().find(|s| s["season"] == 2).unwrap();
+        let orbit = rep["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["show"] == "Orbit")
+            .unwrap();
+        let s2 = orbit["seasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["season"] == 2)
+            .unwrap();
         assert_eq!(s2["episodes"], json!([]));
         assert_eq!(s2["missing"], json!([1]));
         assert!(kept.is_file());
 
         // Restoring the file and rescanning clears the missing marker.
         fs::write(&only, b"solo movie bytes").unwrap();
-        operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        operation(
+            &json!({"action": "scan", "root": root.display().to_string()}),
+            &config,
+        )
+        .unwrap();
         let rep2 = operation(&json!({"action": "report"}), &config).unwrap();
-        let solo2 = rep2["titles"].as_array().unwrap().iter().find(|t| t["title"] == "Solo Film 2024").unwrap();
+        let solo2 = rep2["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["title"] == "Solo Film 2024")
+            .unwrap();
         assert_eq!(solo2["present"], true);
         assert_eq!(solo2["missing"], false);
         assert_eq!(solo2["status"], "present");
@@ -3342,6 +3579,7 @@ mod tests {
             catalog_dir: catalog_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: true,
+            auto_group_franchises: false,
         };
         for bad in [
             json!("false"),

@@ -74,7 +74,14 @@ impl DestinationKind {
 
 /// The filesystem types that mark a mount as a network share.
 const NETWORK_FSTYPES: [&str; 8] = [
-    "nfs", "nfs4", "cifs", "smb2", "smb3", "smbfs", "9p", "fuse.sshfs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb2",
+    "smb3",
+    "smbfs",
+    "9p",
+    "fuse.sshfs",
 ];
 
 /// One row of a mount table: the source and the filesystem type of one
@@ -997,7 +1004,9 @@ fn state_record(view: &JobView, state: State, note: Option<&str>) -> Record {
 /// the product's established destination retry rule.
 fn transient_message(message: &str) -> bool {
     let codes: &[i32] = if cfg!(windows) {
-        &[32, 33, 53, 54, 55, 58, 59, 64, 67, 121, 1231, 1232, 1236, 1237]
+        &[
+            32, 33, 53, 54, 55, 58, 59, 64, 67, 121, 1231, 1232, 1236, 1237,
+        ]
     } else {
         &[11, 16, 100, 101, 103, 104, 107, 110, 112, 113, 116]
     };
@@ -1042,7 +1051,10 @@ impl PassFailure {
 /// from the job id.
 fn backoff_for(options: &DeliveryOptions, job: &str, attempt: u32) -> Duration {
     let doubling = 2u32.saturating_pow(attempt.saturating_sub(1));
-    let base = options.retry_base.saturating_mul(doubling).min(options.retry_cap);
+    let base = options
+        .retry_base
+        .saturating_mul(doubling)
+        .min(options.retry_cap);
     let fraction = 0.5 + hash_fraction(job, attempt) / 2.0;
     Duration::from_secs_f64(base.as_secs_f64() * fraction)
 }
@@ -1143,8 +1155,7 @@ impl Delivery {
         // and close the job without staging a copy.
         if destination.is_file() {
             let held = fs::metadata(&destination).msg()?;
-            if held.len() == size
-                && crate::library_catalog::content_digest(&destination)? == digest
+            if held.len() == size && crate::library_catalog::content_digest(&destination)? == digest
             {
                 fs::create_dir_all(&staging_dir).msg()?;
                 append_record(&journal, &planned_record(&view))?;
@@ -1289,8 +1300,7 @@ impl Delivery {
         }
         // Trim the staging file to the durable prefix. Bytes written past
         // the last durable chunk belong to a chunk that never finished.
-        set_staging_len(&view.staging, resumed_from * view.chunk_bytes)
-            .map_err(PassFailure::io)?;
+        set_staging_len(&view.staging, resumed_from * view.chunk_bytes).map_err(PassFailure::io)?;
         // The copy pass: every chunk is hashed, written and synced before
         // its digest is journaled.
         let mut durable = durable;
@@ -1413,10 +1423,8 @@ impl Delivery {
                     // refuse the job.
                     match committed_bytes(view) {
                         Ok(true) => {
-                            let _ = append_record(
-                                journal,
-                                &state_record(view, State::Committed, None),
-                            );
+                            let _ =
+                                append_record(journal, &state_record(view, State::Committed, None));
                             let _ = fs::remove_file(&view.staging);
                             return outcome(
                                 RecoveryAction::Confirmed,
@@ -1568,8 +1576,7 @@ fn readback_proof(path: &Path, size: u64, digest: &str) -> Result<(), PassFailur
             size
         )));
     }
-    let back = crate::library_catalog::content_digest(path)
-        .map_err(PassFailure::message)?;
+    let back = crate::library_catalog::content_digest(path).map_err(PassFailure::message)?;
     if back != digest {
         return Err(PassFailure::fixed(
             "The delivered bytes do not match the source.",
@@ -1601,7 +1608,9 @@ fn publish_noreplace(part: &Path, end: &Path) -> R<bool> {
             // destination holds a file, report the held state; when it
             // holds nothing, fall back to a checked move.
             Ok(false) if end.exists() => Ok(false),
-            Ok(false) => fs::rename(part, end).map(|_| true).map_err(|e| e.to_string()),
+            Ok(false) => fs::rename(part, end)
+                .map(|_| true)
+                .map_err(|e| e.to_string()),
             // The name was taken between the plan and the move; the
             // caller proves or refuses whatever is there.
             Err(e) if e.contains("(os error 17)") => Ok(false),
@@ -1666,8 +1675,8 @@ mod tests {
     /// A scratch directory unique to this process and test name, so
     /// concurrent runs never share a path.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("network-delivery-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("network-delivery-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2015,7 +2024,14 @@ mod tests {
         fs::create_dir_all(&staging_dir).unwrap();
         let staging = staging_dir.join("job-crash.part");
         let journal = staging_dir.join(JOURNAL_NAME);
-        let view = hand_view("job-crash", &source, &staging, &dest.join("rip.bin"), 300, 64);
+        let view = hand_view(
+            "job-crash",
+            &source,
+            &staging,
+            &dest.join("rip.bin"),
+            300,
+            64,
+        );
         assert_eq!(view.chunks, 5);
         append_record(&journal, &planned_record(&view)).unwrap();
         // A pass that dies at chunk two leaves the journal without a
@@ -2114,7 +2130,14 @@ mod tests {
         fs::create_dir_all(&staging_dir).unwrap();
         let staging = staging_dir.join("job-gone.part");
         let journal = staging_dir.join(JOURNAL_NAME);
-        let view = hand_view("job-gone", &source, &staging, &dest.join("rip.bin"), 300, 64);
+        let view = hand_view(
+            "job-gone",
+            &source,
+            &staging,
+            &dest.join("rip.bin"),
+            300,
+            64,
+        );
         append_record(&journal, &planned_record(&view)).unwrap();
         // One durable chunk, then the source disappears.
         let bytes = fs::read(&source).unwrap();
@@ -2132,7 +2155,11 @@ mod tests {
         let outcomes = delivery.recover_with_sink(&dest, &opener).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].action, RecoveryAction::Lost);
-        assert!(outcomes[0].note.contains("source is gone"), "{}", outcomes[0].note);
+        assert!(
+            outcomes[0].note.contains("source is gone"),
+            "{}",
+            outcomes[0].note
+        );
     }
 
     #[test]
@@ -2167,7 +2194,14 @@ mod tests {
         fs::create_dir_all(&staging_dir).unwrap();
         let staging = staging_dir.join("job-landed.part");
         let journal = staging_dir.join(JOURNAL_NAME);
-        let view = hand_view("job-landed", &source, &staging, &dest.join("rip.bin"), 200, 64);
+        let view = hand_view(
+            "job-landed",
+            &source,
+            &staging,
+            &dest.join("rip.bin"),
+            200,
+            64,
+        );
         // The copy and the verification were journaled; the move into
         // place happened but its committed record is gone.
         append_record(&journal, &planned_record(&view)).unwrap();
@@ -2177,7 +2211,11 @@ mod tests {
             let end = (start + 64).min(bytes.len());
             append_record(
                 &journal,
-                &chunk_record(&view, index, &format!("{:x}", Sha256::digest(&bytes[start..end]))),
+                &chunk_record(
+                    &view,
+                    index,
+                    &format!("{:x}", Sha256::digest(&bytes[start..end])),
+                ),
             )
             .unwrap();
         }
@@ -2222,7 +2260,10 @@ mod tests {
             DestinationKind::Local
         );
         // An empty table classifies nothing as a network share.
-        assert_eq!(classify_mounts(Path::new("/mnt/nas/a.mkv"), ""), DestinationKind::Local);
+        assert_eq!(
+            classify_mounts(Path::new("/mnt/nas/a.mkv"), ""),
+            DestinationKind::Local
+        );
         // A local mount nested inside a network share classifies as local
         // and resolves no share root, because the deepest mount wins.
         let nested = "//server/share /mnt/nas nfs4 0 0\n\
@@ -2231,7 +2272,10 @@ mod tests {
             classify_mounts(Path::new("/mnt/nas/local/a.mkv"), nested),
             DestinationKind::Local
         );
-        assert_eq!(network_root_with_mounts(Path::new("/mnt/nas/local/a.mkv"), nested), None);
+        assert_eq!(
+            network_root_with_mounts(Path::new("/mnt/nas/local/a.mkv"), nested),
+            None
+        );
         assert_eq!(
             classify_mounts(Path::new("/mnt/nas/other/a.mkv"), nested),
             DestinationKind::Network
@@ -2252,7 +2296,10 @@ mod tests {
             network_root_with_mounts(Path::new("/mnt/nas/a.mkv"), mounts),
             Some("//server/share".to_owned())
         );
-        assert_eq!(network_root_with_mounts(Path::new("/home/a.mkv"), mounts), None);
+        assert_eq!(
+            network_root_with_mounts(Path::new("/home/a.mkv"), mounts),
+            None
+        );
         // A UNC path names its share root by shape.
         assert_eq!(
             unc_root("\\\\server\\share\\a.mkv"),
@@ -2269,7 +2316,9 @@ mod tests {
         assert!(transient_message("Connection reset (os error 104)."));
         assert!(transient_message("Resource busy (os error 16)."));
         assert!(transient_message("Host is unreachable (os error 113)."));
-        assert!(!transient_message("No such file or directory (os error 2)."));
+        assert!(!transient_message(
+            "No such file or directory (os error 2)."
+        ));
         assert!(!transient_message("No space left on device (os error 28)."));
         assert!(!transient_message("Permission denied."));
     }
@@ -2351,7 +2400,11 @@ mod tests {
         let mut sink = FileSink::open(&staging).unwrap();
         let failure = verify_staged(&view, &wrong, &mut sink).unwrap_err();
         assert!(!failure.transient);
-        assert!(failure.message.contains("after repair"), "{}", failure.message);
+        assert!(
+            failure.message.contains("after repair"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]
@@ -2369,7 +2422,11 @@ mod tests {
             file.write_all(&[0xEE]).unwrap();
         }
         let failure = readback_proof(&path, 100, &digest).unwrap_err();
-        assert!(failure.message.contains("do not match"), "{}", failure.message);
+        assert!(
+            failure.message.contains("do not match"),
+            "{}",
+            failure.message
+        );
         // A wrong size fails first.
         let failure = readback_proof(&path, 99, &digest).unwrap_err();
         assert!(failure.message.contains("planned"), "{}", failure.message);

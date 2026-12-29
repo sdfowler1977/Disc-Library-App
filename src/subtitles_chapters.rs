@@ -161,7 +161,11 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8], bit_len: usize) -> Self {
-        Self { data, bit_len, pos: 0 }
+        Self {
+            data,
+            bit_len,
+            pos: 0,
+        }
     }
     fn bits_read(&self) -> usize {
         self.pos
@@ -834,8 +838,28 @@ fn parse_sup_unit(unit: &[u8], ctrl: usize, start_ms: u64) -> R<Vec<SpuSubPictur
         if w > 0 && h > 1 {
             let mut bitmap = vec![0u8; w * h];
             let mut used_color = [0u8; 256];
-            decode_rle_field(&mut bitmap, w * 2, 0, w, (h + 1) / 2, &mut used_color, unit, offset1 as usize, is_8bit)?;
-            decode_rle_field(&mut bitmap, w * 2, w, w, h / 2, &mut used_color, unit, offset2 as usize, is_8bit)?;
+            decode_rle_field(
+                &mut bitmap,
+                w * 2,
+                0,
+                w,
+                (h + 1) / 2,
+                &mut used_color,
+                unit,
+                offset1 as usize,
+                is_8bit,
+            )?;
+            decode_rle_field(
+                &mut bitmap,
+                w * 2,
+                w,
+                w,
+                h / 2,
+                &mut used_color,
+                unit,
+                offset2 as usize,
+                is_8bit,
+            )?;
             out.push(SpuSubPicture {
                 start_ms,
                 end_ms: end_ms.max(start_ms + 1),
@@ -1031,15 +1055,39 @@ impl Cea608 {
         // Pop-on writes the non-visible buffer; every other mode writes the
         // visible one directly.
         let idx = match self.mode {
-            Cea608Mode::PopOn => if self.visible_buffer == 1 { 1 } else { 0 },
-            _ => if self.visible_buffer == 1 { 0 } else { 1 },
+            Cea608Mode::PopOn => {
+                if self.visible_buffer == 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if self.visible_buffer == 1 {
+                    0
+                } else {
+                    1
+                }
+            }
         };
         &mut self.buffers[idx]
     }
     fn writing_buffer_idx(&self) -> usize {
         match self.mode {
-            Cea608Mode::PopOn => if self.visible_buffer == 1 { 1 } else { 0 },
-            _ => if self.visible_buffer == 1 { 0 } else { 1 },
+            Cea608Mode::PopOn => {
+                if self.visible_buffer == 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if self.visible_buffer == 1 {
+                    0
+                } else {
+                    1
+                }
+            }
         }
     }
     fn visible_screen(&self) -> &Cea608Screen {
@@ -1740,7 +1788,9 @@ impl Cea708 {
     /// Create an empty decoder with eight undefined windows.
     pub fn new() -> Self {
         Self {
-            windows: (0..CEA708_MAX_WINDOWS).map(|_| Cea708Window::new()).collect(),
+            windows: (0..CEA708_MAX_WINDOWS)
+                .map(|_| Cea708Window::new())
+                .collect(),
             current_window: -1,
             pen_color: 0x3F,
             prev_text: String::new(),
@@ -2015,9 +2065,8 @@ impl Cea708 {
             0x91 => {
                 // Set pen colour: foreground/background RGB.
                 if data.len() >= 4 {
-                    self.pen_color = ((data[1] as u32) << 16)
-                        | ((data[2] as u32) << 8)
-                        | data[3] as u32;
+                    self.pen_color =
+                        ((data[1] as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32;
                 }
             }
             0x92 => {
@@ -2097,7 +2146,11 @@ impl Cea708 {
             };
             // Predefined styles 3 and 6 are the centred caption styles; every
             // other style left-justifies.
-            win.justify = if win_style == 3 || win_style == 6 { 2 } else { 0 };
+            win.justify = if win_style == 3 || win_style == 6 {
+                2
+            } else {
+                0
+            };
         }
         if !redefined {
             win.clear_text();
@@ -2305,7 +2358,10 @@ pub fn cea708_decode(packets: &[(Vec<u8>, u64, u8)]) -> Vec<Cea708Cue> {
         last = *now_ms;
         out.extend(dec.feed(data, *now_ms, *service));
     }
-    out.extend(dec.flush(last.saturating_add(1), packets.last().map(|p| p.2).unwrap_or(1)));
+    out.extend(dec.flush(
+        last.saturating_add(1),
+        packets.last().map(|p| p.2).unwrap_or(1),
+    ));
     out
 }
 
@@ -2631,8 +2687,8 @@ fn normalize_label(label: &str) -> String {
         let mut changed = false;
         for word in ["part", "disc", "cd", "vol", "volume"] {
             if let Some(at) = trimmed.rfind(word) {
-                let suffix = trimmed[at + word.len()..]
-                    .trim_start_matches(['-', '_', ':', ',', ' ', '#']);
+                let suffix =
+                    trimmed[at + word.len()..].trim_start_matches(['-', '_', ':', ',', ' ', '#']);
                 if is_part_counter(suffix) {
                     out = trimmed[..at].to_string();
                     changed = true;
@@ -2783,7 +2839,10 @@ fn parse_time_field(field: &str) -> R<u64> {
     let parts: Vec<&str> = field.split([':', ',', '.']).collect();
     let nums: Vec<u64> = parts
         .iter()
-        .map(|p| p.parse::<u64>().map_err(|_| format!("bad timing field {field:?}")))
+        .map(|p| {
+            p.parse::<u64>()
+                .map_err(|_| format!("bad timing field {field:?}"))
+        })
         .collect::<R<Vec<_>>>()?;
     match nums.len() {
         4 => Ok(hms_ms(nums[0], nums[1], nums[2], nums[3].min(999))),
@@ -2811,8 +2870,7 @@ fn hex_decode(text: &str) -> R<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 2);
     for i in (0..text.len()).step_by(2) {
         out.push(
-            u8::from_str_radix(&text[i..i + 2], 16)
-                .map_err(|_| format!("bad hex byte at {i}"))?,
+            u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| format!("bad hex byte at {i}"))?,
         );
     }
     Ok(out)
@@ -2841,7 +2899,9 @@ fn render_format(a: &[String]) -> R<String> {
         .to_ascii_lowercase();
     match format.as_str() {
         "srt" | "vtt" | "tx3g" => Ok(format),
-        _ => Err(format!("unknown format {format:?}, expected srt, vtt or tx3g")),
+        _ => Err(format!(
+            "unknown format {format:?}, expected srt, vtt or tx3g"
+        )),
     }
 }
 
@@ -3020,10 +3080,16 @@ fn cli_chapters(a: &[String]) -> R<String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let entries = parse_timing_text(&text)?;
     let expected = option_value(a, "--expected")?
-        .map(|v| v.parse::<u64>().map_err(|_| format!("bad --expected value {v:?}")))
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("bad --expected value {v:?}"))
+        })
         .transpose()?;
     let tolerance = option_value(a, "--tolerance")?
-        .map(|v| v.parse::<u64>().map_err(|_| format!("bad --tolerance value {v:?}")))
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("bad --tolerance value {v:?}"))
+        })
         .transpose()?
         .unwrap_or(500);
     let issues = verify_boundaries(&entries, expected, tolerance);
@@ -3043,11 +3109,17 @@ fn cli_cc(a: &[String]) -> R<String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let dtv = has_flag(a, "--dtv");
     let channel = option_value(a, "--channel")?
-        .map(|v| v.parse::<u8>().map_err(|_| format!("bad --channel value {v:?}")))
+        .map(|v| {
+            v.parse::<u8>()
+                .map_err(|_| format!("bad --channel value {v:?}"))
+        })
         .transpose()?
         .unwrap_or(1);
     let service = option_value(a, "--service")?
-        .map(|v| v.parse::<u8>().map_err(|_| format!("bad --service value {v:?}")))
+        .map(|v| {
+            v.parse::<u8>()
+                .map_err(|_| format!("bad --service value {v:?}"))
+        })
         .transpose()?
         .unwrap_or(1);
     let mut packets608: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -3123,13 +3195,11 @@ pub fn cli(a: &[String]) -> R<String> {
         "--render" => cli_render(a),
         "--chapters" => cli_chapters(a),
         "--cc" => cli_cc(a),
-        _ => Err(
-            "usage: --subtitles <file> [--format srt|vtt|tx3g] | \
+        _ => Err("usage: --subtitles <file> [--format srt|vtt|tx3g] | \
              --render <cues.json> [--format srt|vtt|tx3g] | \
              --chapters <file> [--expected <ms>] [--tolerance <ms>] | \
              --cc <file> [--channel <n> | --dtv --service <n>]"
-                .to_string(),
-        ),
+            .to_string()),
     }
 }
 
@@ -3215,7 +3285,9 @@ mod tests {
         let mut data = Vec::new();
         // A video packet (stream 0xE0) followed by a subpicture packet without
         // a timestamp.
-        data.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0xAA, 0xBB]);
+        data.extend_from_slice(&[
+            0x00, 0x00, 0x01, 0xE0, 0x00, 0x05, 0x80, 0x00, 0x00, 0xAA, 0xBB,
+        ]);
         data.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD, 0x00, 0x04, 0x80, 0x00, 0x00, 0xCC]);
         let packets = scan_subpicture_pes(&data);
         assert_eq!(packets.len(), 1);
@@ -3328,7 +3400,8 @@ mod tests {
 
     #[test]
     fn vobsub_index_fixture() {
-        let text = "text: English\n00:01:23:456 filepos: 0000A000\n00:02:00:000 filepos: 0000B000\n";
+        let text =
+            "text: English\n00:01:23:456 filepos: 0000A000\n00:02:00:000 filepos: 0000B000\n";
         let idx = vobsub_idx_parse(text).unwrap();
         assert_eq!(idx.entries.len(), 2);
         assert_eq!(idx.entries[0].start_ms, 83_456);
@@ -3366,8 +3439,8 @@ mod tests {
         data.extend_from_slice(&[0x05, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01]);
         data.extend_from_slice(&[0x06, 0x00, 0x19, 0x00, 0x1C]);
         data.push(0x02); // stop display
-        // Two fields of four pixels of colour two: a three-pixel run
-        // (nibble 0xE) plus the fill-rest code (nibbles 0,0,0,2).
+                         // Two fields of four pixels of colour two: a three-pixel run
+                         // (nibble 0xE) plus the fill-rest code (nibbles 0,0,0,2).
         data.extend_from_slice(&[0xE0, 0x00, 0x20, 0xE0, 0x00, 0x20]);
         data
     }
@@ -3378,7 +3451,10 @@ mod tests {
         assert_eq!(pics.len(), 1);
         assert_eq!(pics[0].start_ms, 1_000);
         assert_eq!(pics[0].end_ms, 2_024);
-        assert_eq!((pics[0].x, pics[0].y, pics[0].width, pics[0].height), (0, 0, 4, 2));
+        assert_eq!(
+            (pics[0].x, pics[0].y, pics[0].width, pics[0].height),
+            (0, 0, 4, 2)
+        );
         assert_eq!(pics[0].bitmap, vec![2; 8]);
     }
 
@@ -3531,10 +3607,7 @@ mod tests {
 
     #[test]
     fn vtt_round_trip() {
-        let cues = vec![
-            cue(1_000, 4_000, "Web captions"),
-            cue(5_000, 6_000, "More"),
-        ];
+        let cues = vec![cue(1_000, 4_000, "Web captions"), cue(5_000, 6_000, "More")];
         let text = vtt_render(&cues);
         assert!(text.starts_with("WEBVTT\n\n"));
         assert!(text.contains("00:00:01.000 --> 00:00:04.000"));

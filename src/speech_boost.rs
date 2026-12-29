@@ -264,9 +264,9 @@ impl SlidingVariance {
     fn push(&mut self, value: f64) -> R<()> {
         if self.len() >= self.capacity {
             if self.front.is_empty() {
-                self.front
-                    .try_reserve(self.back.len())
-                    .map_err(|e| format!("Speech boost modulation window allocation failed: {e}"))?;
+                self.front.try_reserve(self.back.len()).map_err(|e| {
+                    format!("Speech boost modulation window allocation failed: {e}")
+                })?;
                 let mut acc = Welford::EMPTY;
                 while let Some((item, _)) = self.back.pop() {
                     acc = Welford::merge(Welford::single(item), acc);
@@ -482,8 +482,10 @@ impl SpeechBoostLimiter {
         };
         let ceiling = 10f64.powf(settings.ceiling_db / 20.0);
         let guard = ceiling * LIMITER_GUARD;
-        let attack = 1.0 - (-1.0 / (settings.limiter_attack_ms * rate / 1_000.0).max(f64::EPSILON)).exp();
-        let release = 1.0 - (-1.0 / (settings.limiter_release_ms * rate / 1_000.0).max(f64::EPSILON)).exp();
+        let attack =
+            1.0 - (-1.0 / (settings.limiter_attack_ms * rate / 1_000.0).max(f64::EPSILON)).exp();
+        let release =
+            1.0 - (-1.0 / (settings.limiter_release_ms * rate / 1_000.0).max(f64::EPSILON)).exp();
         let phases = interpolation_phases();
         let detectors = (0..channels)
             .map(|_| TruePeakDetector::new(phases.clone()))
@@ -701,7 +703,9 @@ impl ResidualTruePeakGuard {
         let mut frame_abs = 0.0f64;
         for (ch, &sample) in frame.iter().enumerate().take(self.channels) {
             if !sample.is_finite() {
-                return Err("Speech boost residual guard input contains a non-finite sample".into());
+                return Err(
+                    "Speech boost residual guard input contains a non-finite sample".into(),
+                );
             }
             let value = f64::from(sample);
             frame_abs = frame_abs.max(value.abs());
@@ -871,18 +875,13 @@ fn limiter_lookahead_samples(millis: f64, sample_rate: u32) -> R<usize> {
     Ok(raw.round() as usize)
 }
 
-fn modulation_window_frames(
-    settings: &SpeechBoostSettings,
-    sample_rate: u32,
-) -> R<(usize, usize)> {
+fn modulation_window_frames(settings: &SpeechBoostSettings, sample_rate: u32) -> R<(usize, usize)> {
     let analysis_samples = frame_samples(settings.analysis_ms, sample_rate)?;
     let modulation_samples = frame_samples(settings.modulation_window_ms, sample_rate)?;
     // Use discrete sample counts so sub-sample `analysis_ms` values cannot
     // divide `modulation_window_ms` by a vanishing denominator and explode.
-    let window = (modulation_samples
-        .saturating_add(analysis_samples / 2)
-        / analysis_samples)
-        .max(2);
+    let window =
+        (modulation_samples.saturating_add(analysis_samples / 2) / analysis_samples).max(2);
     Ok((analysis_samples, window))
 }
 
@@ -1069,8 +1068,7 @@ impl SpeechBoostChannel {
             let variance = (stats.m2 / stats.count as f64).max(0.0);
             let depth = variance.sqrt() / stats.mean.max(f64::EPSILON);
             clamp01(
-                (depth - self.modulation_floor)
-                    / (self.modulation_ceiling - self.modulation_floor),
+                (depth - self.modulation_floor) / (self.modulation_ceiling - self.modulation_floor),
             )
         } else {
             0.0
@@ -1144,9 +1142,7 @@ impl SpeechBoostStream {
     /// The total look-ahead latency of the peak limiter and residual true-peak
     /// correction stages, in frames (zero when `limit` is false).
     pub fn latency(&self) -> usize {
-        self.limiter.latency()
-            + self.residual_limiter.latency()
-            + self.residual_guard.latency()
+        self.limiter.latency() + self.residual_limiter.latency() + self.residual_guard.latency()
     }
 
     /// Push one block of interleaved samples through the derivation.
@@ -1279,11 +1275,17 @@ pub fn boost(
     let channels: Vec<usize> = (0..width).collect();
     let extracted: Vec<Vec<f32>> = channels.iter().map(|&index| track.channel(index)).collect();
     let topology = active_topology();
-    let (results, _) = parallel_map(&topology, "speech-boost", &channels, |&index| -> R<(Vec<f64>, ChannelMeasurement)> {
-        let mut channel = SpeechBoostChannel::try_new(settings, track.sample_rate, Some(frames))?;
-        let samples = channel.process_f64(&extracted[index])?;
-        Ok((samples, channel.measurement()))
-    });
+    let (results, _) = parallel_map(
+        &topology,
+        "speech-boost",
+        &channels,
+        |&index| -> R<(Vec<f64>, ChannelMeasurement)> {
+            let mut channel =
+                SpeechBoostChannel::try_new(settings, track.sample_rate, Some(frames))?;
+            let samples = channel.process_f64(&extracted[index])?;
+            Ok((samples, channel.measurement()))
+        },
+    );
 
     let total_samples = frames
         .checked_mul(width)
@@ -1587,7 +1589,8 @@ mod tests {
             ..SpeechBoostSettings::default()
         };
         let reduced = SpeechBoostSettings::default();
-        for (name, samples, expected_quieter) in [("steady", &steady, true), ("speech", &speech, false)]
+        for (name, samples, expected_quieter) in
+            [("steady", &steady, true), ("speech", &speech, false)]
         {
             let source = Soundtrack::new(rate, 1, samples.clone());
             let (left, _) = boost(&source, &plain).unwrap();
@@ -1658,7 +1661,10 @@ mod tests {
             report.true_peak_after_dbtp <= settings.ceiling_db + 1e-3,
             "default boost clipped true peak: {report:?}"
         );
-        assert!(report.limited, "expected limiter engagement on loud lifted speech: {report:?}");
+        assert!(
+            report.limited,
+            "expected limiter engagement on loud lifted speech: {report:?}"
+        );
         assert!(report.max_gain_reduction_db > 0.5, "{report:?}");
         assert!(
             boosted.samples.iter().all(|s| s.abs() <= 1.0),
@@ -1707,10 +1713,7 @@ mod tests {
         // Ultra-tiny hum frequency where nyquist / hum_frequency > 2^53 must
         // also return in O(1) time without spinning in floating-point precision.
         assert_eq!(hum_harmonics_below_nyquist(1e-13, 10, 48_000), 10);
-        assert_eq!(
-            hum_harmonics_below_nyquist(60.0, 50_000_000, 48_000),
-            399
-        );
+        assert_eq!(hum_harmonics_below_nyquist(60.0, 50_000_000, 48_000), 399);
     }
 
     #[test]
@@ -1773,7 +1776,10 @@ mod tests {
         let speech: Vec<f32> = (0..frames)
             .map(|i| {
                 let t = i as f64 / f64::from(rate);
-                let env = (2.0 * std::f64::consts::PI * 4.0 * t).sin().max(0.0).powf(1.5);
+                let env = (2.0 * std::f64::consts::PI * 4.0 * t)
+                    .sin()
+                    .max(0.0)
+                    .powf(1.5);
                 let formants = 0.45 * (2.0 * std::f64::consts::PI * 750.0 * t).sin()
                     + 0.35 * (2.0 * std::f64::consts::PI * 1_550.0 * t).sin()
                     + 0.20 * (2.0 * std::f64::consts::PI * 2_550.0 * t).sin();
@@ -1913,8 +1919,10 @@ mod tests {
         };
         let ceiling_amp = 10f64.powf(harsh_settings.ceiling_db / 20.0);
         {
-            let mut single_pass_ch0 = SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
-            let mut single_pass_ch1 = SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
+            let mut single_pass_ch0 =
+                SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
+            let mut single_pass_ch1 =
+                SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
             let left: Vec<f32> = interleaved.iter().step_by(2).copied().collect();
             let right: Vec<f32> = interleaved.iter().skip(1).step_by(2).copied().collect();
             let b0 = single_pass_ch0.process_f64(&left).unwrap();
@@ -1955,8 +1963,13 @@ mod tests {
             let mut offset = 0usize;
             let mut idx = 0usize;
             while offset < interleaved.len() {
-                let take = (chunk_sizes[idx % chunk_sizes.len()] * 2).min(interleaved.len() - offset);
-                chunked_out.extend(stream_chunked.process(&interleaved[offset..offset + take]).unwrap());
+                let take =
+                    (chunk_sizes[idx % chunk_sizes.len()] * 2).min(interleaved.len() - offset);
+                chunked_out.extend(
+                    stream_chunked
+                        .process(&interleaved[offset..offset + take])
+                        .unwrap(),
+                );
                 offset += take;
                 idx += 1;
             }
@@ -1983,7 +1996,10 @@ mod tests {
             let mut stream_whole = SpeechBoostStream::new(&settings, rate, 2).unwrap();
             let mut whole_out = stream_whole.process(&interleaved).unwrap();
             whole_out.extend(stream_whole.flush().unwrap());
-            assert_eq!(chunked_out, whole_out, "streaming output must not depend on block boundaries");
+            assert_eq!(
+                chunked_out, whole_out,
+                "streaming output must not depend on block boundaries"
+            );
         }
     }
 

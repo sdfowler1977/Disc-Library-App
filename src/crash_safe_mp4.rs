@@ -81,7 +81,9 @@ impl Track {
         language: [u8; 3],
         avc_config: &[u8],
     ) -> Track {
-        Self::picture_with_codec(*b"avc1", *b"avcC", width, height, timescale, language, avc_config)
+        Self::picture_with_codec(
+            *b"avc1", *b"avcC", width, height, timescale, language, avc_config,
+        )
     }
 
     /// A picture track carrying any ISO BMFF visual sample entry fourcc
@@ -289,11 +291,7 @@ impl Recorder {
     }
 
     /// Start a new crash-safe recording backed by an already opened file handle.
-    pub fn create_with_file(
-        path: &Path,
-        file: File,
-        tracks: &[Track],
-    ) -> Result<Self, String> {
+    pub fn create_with_file(path: &Path, file: File, tracks: &[Track]) -> Result<Self, String> {
         let states = Self::validate_tracks(tracks)?;
         Self::finish_create(path, file, states)
     }
@@ -314,7 +312,9 @@ impl Recorder {
                 shape: shape_of(
                     track,
                     index as u32 + 1,
-                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun"),
+                    !tracks[..index]
+                        .iter()
+                        .any(|prior| prior.handler == *b"soun"),
                 ),
                 decoded: 0,
                 pending: Vec::new(),
@@ -323,11 +323,7 @@ impl Recorder {
         Ok(states)
     }
 
-    fn finish_create(
-        path: &Path,
-        file: File,
-        states: Vec<TrackState>,
-    ) -> Result<Self, String> {
+    fn finish_create(path: &Path, file: File, states: Vec<TrackState>) -> Result<Self, String> {
         let mut recorder = Recorder {
             path: path.to_path_buf(),
             file,
@@ -348,7 +344,9 @@ impl Recorder {
 
     /// How many samples of one track are waiting for the next fragment.
     pub fn pending_samples(&self, track: usize) -> usize {
-        self.tracks.get(track).map_or(0, |state| state.pending.len())
+        self.tracks
+            .get(track)
+            .map_or(0, |state| state.pending.len())
     }
 
     /// How many payload bytes are waiting for the next fragment.
@@ -434,7 +432,8 @@ impl Recorder {
 
         let moof = build_moof(&self.tracks, self.sequence, &offsets);
         debug_assert_eq!(moof.len(), probe.len(), "the fragment header changed size");
-        let mut fragment = Vec::with_capacity(moof.len() + mdat_header_len as usize + payload.len());
+        let mut fragment =
+            Vec::with_capacity(moof.len() + mdat_header_len as usize + payload.len());
         fragment.extend_from_slice(&moof);
         if mdat_header_len == 16 {
             fragment.extend_from_slice(&1u32.to_be_bytes());
@@ -487,7 +486,11 @@ fn shape_of(track: &Track, track_id: u32, first_sound: bool) -> TrackShape {
         height: track.height,
         language: track.language,
         track_id,
-        flags: if track.handler == *b"soun" && !first_sound { 0x000002 } else { 0x000003 },
+        flags: if track.handler == *b"soun" && !first_sound {
+            0x000002
+        } else {
+            0x000003
+        },
         entry: track.sample_entry.clone(),
     }
 }
@@ -686,7 +689,9 @@ fn duration_ms(tables: &TrackTables, shape: &TrackShape) -> u32 {
     let media = media.saturating_sub(shape.media_start);
     let scale = u64::from(shape.timescale.max(1));
     let presented = (media.saturating_mul(1000) + scale / 2) / scale;
-    presented.saturating_add(shape.start_delay_ms).min(u64::from(u32::MAX)) as u32
+    presented
+        .saturating_add(shape.start_delay_ms)
+        .min(u64::from(u32::MAX)) as u32
 }
 
 fn build_trak(
@@ -704,13 +709,22 @@ fn build_trak(
     tkhd.extend_from_slice(&duration_ms.to_be_bytes());
     tkhd.extend_from_slice(&[0u8; 8]);
     tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&if shape.handler == *b"soun" { 1u16 } else { 0u16 }.to_be_bytes());
-    tkhd.extend_from_slice(&if shape.handler == *b"soun" {
-        0x0100u16
-    } else {
-        0u16
-    }
-    .to_be_bytes());
+    tkhd.extend_from_slice(
+        &if shape.handler == *b"soun" {
+            1u16
+        } else {
+            0u16
+        }
+        .to_be_bytes(),
+    );
+    tkhd.extend_from_slice(
+        &if shape.handler == *b"soun" {
+            0x0100u16
+        } else {
+            0u16
+        }
+        .to_be_bytes(),
+    );
     tkhd.extend_from_slice(&0u16.to_be_bytes());
     tkhd.extend_from_slice(&identity_matrix());
     tkhd.extend_from_slice(&(shape.width << 16).to_be_bytes());
@@ -768,7 +782,9 @@ fn build_trak(
     box_of(b"trak", &{
         let mut body = Vec::new();
         body.extend_from_slice(&tkhd);
-        if shape.media_start > 0 || (shape.start_delay_ms > 0 && presentation_delay(shape, tables).is_none()) {
+        if shape.media_start > 0
+            || (shape.start_delay_ms > 0 && presentation_delay(shape, tables).is_none())
+        {
             let mut edit = Vec::new();
             edit.extend_from_slice(&(1 + u32::from(shape.start_delay_ms > 0)).to_be_bytes());
             if shape.start_delay_ms > 0 {
@@ -776,7 +792,11 @@ fn build_trak(
                 edit.extend_from_slice(&(-1i64).to_be_bytes());
                 edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
             }
-            edit.extend_from_slice(&u64::from(duration_ms).saturating_sub(shape.start_delay_ms).to_be_bytes());
+            edit.extend_from_slice(
+                &u64::from(duration_ms)
+                    .saturating_sub(shape.start_delay_ms)
+                    .to_be_bytes(),
+            );
             edit.extend_from_slice(&shape.media_start.to_be_bytes());
             edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
             body.extend_from_slice(&box_of(b"edts", &full_box(b"elst", 1, 0, &edit)));
@@ -789,11 +809,23 @@ fn build_trak(
 /// The fragmented header retains the edit so recovery can rebuild the
 /// presentation timestamps once the complete sample tables are available.
 fn presentation_delay(shape: &TrackShape, tables: Option<&TrackTables>) -> Option<u32> {
-    if shape.handler != *b"vide" || shape.media_start != 0 { return None; }
-    let ticks = shape.start_delay_ms.checked_mul(u64::from(shape.timescale))?;
-    if ticks % 1000 != 0 { return None; }
+    if shape.handler != *b"vide" || shape.media_start != 0 {
+        return None;
+    }
+    let ticks = shape
+        .start_delay_ms
+        .checked_mul(u64::from(shape.timescale))?;
+    if ticks % 1000 != 0 {
+        return None;
+    }
     let delay = u32::try_from(ticks / 1000).ok()?;
-    tables?.composition.iter().copied().max().unwrap_or(0).checked_add(delay)?;
+    tables?
+        .composition
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .checked_add(delay)?;
     Some(delay)
 }
 
@@ -845,7 +877,8 @@ fn build_stbl(
             let mut at = 0;
             while at < found.composition.len() {
                 let mut end = at + 1;
-                while end < found.composition.len() && found.composition[end] == found.composition[at]
+                while end < found.composition.len()
+                    && found.composition[end] == found.composition[at]
                 {
                     end += 1;
                 }
@@ -956,12 +989,9 @@ fn build_moof(tracks: &[TrackState], sequence: u32, data_offsets: &[u64]) -> Vec
         for sample in &state.pending {
             trun.extend_from_slice(&sample.duration.to_be_bytes());
             trun.extend_from_slice(&sample.size.to_be_bytes());
-            trun.extend_from_slice(&if sample.is_key {
-                0
-            } else {
-                NOT_A_SYNC_SAMPLE
-            }
-            .to_be_bytes());
+            trun.extend_from_slice(
+                &if sample.is_key { 0 } else { NOT_A_SYNC_SAMPLE }.to_be_bytes(),
+            );
             trun.extend_from_slice(&(sample.composition_offset as i32).to_be_bytes());
         }
         let trun = full_box(b"trun", 0, 0x0000_0F01, &trun);
@@ -997,8 +1027,8 @@ fn spans_of(bytes: &[u8]) -> Vec<Span> {
     let mut at = 0usize;
     while at + 8 <= bytes.len() {
         let mut header = 8usize;
-        let mut size = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-            as usize;
+        let mut size =
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
         let fourcc = [bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]];
         if size == 1 {
             if at + 16 > bytes.len() {
@@ -1060,12 +1090,18 @@ impl<'a> Reader<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, String> {
-        let pair: [u8; 2] = self.take(2)?.try_into().map_err(|_| "the box ended early")?;
+        let pair: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| "the box ended early")?;
         Ok(u16::from_be_bytes(pair))
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        let quad: [u8; 4] = self.take(4)?.try_into().map_err(|_| "the box ended early")?;
+        let quad: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| "the box ended early")?;
         Ok(u32::from_be_bytes(quad))
     }
 
@@ -1075,8 +1111,8 @@ impl<'a> Reader<'a> {
 
     fn u64(&mut self) -> Result<u64, String> {
         let octet: [u8; 8] = self
-            .take(8)
-            ?.try_into()
+            .take(8)?
+            .try_into()
             .map_err(|_| "the box ended early")?;
         Ok(u64::from_be_bytes(octet))
     }
@@ -1197,12 +1233,16 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
 /// request about that file. A recording that already holds no fragment is
 /// reported as not recovered: `recover` leaves it exactly as it is.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    operation_with_reconciler(input, |_| false, |path| {
-        let after = inspect(path)?;
-        let verified = after.fragments == 0
-            && after.tracks.iter().any(|track| track.samples > 0);
-        Ok((verified, false))
-    })
+    operation_with_reconciler(
+        input,
+        |_| false,
+        |path| {
+            let after = inspect(path)?;
+            let verified =
+                after.fragments == 0 && after.tracks.iter().any(|track| track.samples > 0);
+            Ok((verified, false))
+        },
+    )
 }
 
 pub fn operation_with_reconciler(
@@ -1287,8 +1327,7 @@ pub fn operation_with_reconciler(
             continue;
         }
         let (summary, did_recover, verified, journal_cleared) = if fragments > 0 && had_samples {
-            let summary =
-                recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            let summary = recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
             let (verified, journal_cleared) =
                 reconcile(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
             if verified {
@@ -1345,11 +1384,7 @@ fn summarize(collected: &Collected) -> Summary {
 }
 
 /// Write the recovered file and report what it holds.
-fn remux(
-    path: &Path,
-    temporary: &Path,
-    collected: &Collected,
-) -> Result<Summary, String> {
+fn remux(path: &Path, temporary: &Path, collected: &Collected) -> Result<Summary, String> {
     let mut source = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -1367,8 +1402,7 @@ fn remux(
             ));
         }
         Ok(meta) if meta.file_type().is_file() => {
-            std::fs::remove_file(temporary)
-                .map_err(|e| format!("{}: {e}", temporary.display()))?;
+            std::fs::remove_file(temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
         }
         Ok(_) => {
             return Err(format!(
@@ -1419,7 +1453,7 @@ fn remux(
 /// Flatten an owned fragment stream into a second reserved, empty file.
 /// Neither name is reopened, replaced or removed during finalization.
 pub(crate) fn flatten_into(mut source: File, target: File) -> Result<(), String> {
-    let collected = collect_file(source.try_clone().map_err(|e|e.to_string())?)?;
+    let collected = collect_file(source.try_clone().map_err(|e| e.to_string())?)?;
     if collected.fragments == 0 || collected.dropped_bytes != 0 {
         return Err("Incomplete comparison recording".into());
     }
@@ -1528,8 +1562,10 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
         .map_err(|e| format!("the seek failed: {e}"))?;
     let mut left = length;
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(COPY_CHUNK).map_err(|_|"Cannot allocate recording transfer buffer")?;
-    buffer.resize(COPY_CHUNK,0u8);
+    buffer
+        .try_reserve_exact(COPY_CHUNK)
+        .map_err(|_| "Cannot allocate recording transfer buffer")?;
+    buffer.resize(COPY_CHUNK, 0u8);
     while left > 0 {
         let want = (left.min(COPY_CHUNK as u64)) as usize;
         let mut filled = 0usize;
@@ -1555,11 +1591,11 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
 /// Read a recording and gather the samples that survived.
 fn collect(path: &Path) -> Result<Collected, String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    collect_file(file).map_err(|e| format!("{}: {e}",path.display()))
+    collect_file(file).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn collect_file(mut file: File) -> Result<Collected, String> {
-    let file_length = file.metadata().map_err(|e|e.to_string())?.len();
+    let file_length = file.metadata().map_err(|e| e.to_string())?.len();
 
     let mut ftyp = Vec::new();
     let mut parsed: Vec<ParsedTrack> = Vec::new();
@@ -1676,10 +1712,18 @@ fn collect_file(mut file: File) -> Result<Collected, String> {
 ///
 /// A sample whose whole payload is not present before the end of the file is
 /// left out, which is what makes a torn fragment lose only its tail.
-fn attach(parsed: &[ParsedTrack], moof: FoundMoof, payload_start: u64, available: u64) -> Vec<TrackTables> {
+fn attach(
+    parsed: &[ParsedTrack],
+    moof: FoundMoof,
+    payload_start: u64,
+    available: u64,
+) -> Vec<TrackTables> {
     let mut tables: Vec<TrackTables> = parsed.iter().map(|_| TrackTables::empty()).collect();
     for found in moof.tracks {
-        let index = match parsed.iter().position(|track| track.shape.track_id == found.track_id) {
+        let index = match parsed
+            .iter()
+            .position(|track| track.shape.track_id == found.track_id)
+        {
             Some(index) => index,
             None => continue,
         };
@@ -1759,7 +1803,9 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
             match &outer.fourcc {
                 b"edts" => {
                     for edit in spans_of(outer_body) {
-                        if edit.fourcc != *b"elst" { continue; }
+                        if edit.fourcc != *b"elst" {
+                            continue;
+                        }
                         let list = &outer_body[edit.offset + edit.header..edit.offset + edit.size];
                         let mut reader = Reader::new(list);
                         let format = reader.u32()? >> 24;
@@ -1768,14 +1814,24 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                             return Err("Unsupported recording edit list".into());
                         }
                         if count == 2 {
-                            start_delay_ms = if format == 1 { reader.u64()? } else { u64::from(reader.u32()?) };
+                            start_delay_ms = if format == 1 {
+                                reader.u64()?
+                            } else {
+                                u64::from(reader.u32()?)
+                            };
                             let empty = reader.take(if format == 1 { 8 } else { 4 })?;
-                            if !empty.iter().all(|&byte| byte == 255) || reader.u32()? != 0x0001_0000 {
+                            if !empty.iter().all(|&byte| byte == 255)
+                                || reader.u32()? != 0x0001_0000
+                            {
                                 return Err("Unsupported recording start offset".into());
                             }
                         }
                         reader.take(if format == 1 { 8 } else { 4 })?;
-                        media_start = if format == 1 { reader.u64()? } else { u64::from(reader.u32()?) };
+                        media_start = if format == 1 {
+                            reader.u64()?
+                        } else {
+                            u64::from(reader.u32()?)
+                        };
                         if reader.u32()? != 0x0001_0000 || media_start > i64::MAX as u64 {
                             return Err("Unsupported recording edit time".into());
                         }
@@ -1848,22 +1904,20 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                             b"hdlr" => {
                                 let mut reader = Reader::new(&inner_body[4..]);
                                 let _ = reader.u32()?;
-                                handler = [
-                                    reader.u8()?,
-                                    reader.u8()?,
-                                    reader.u8()?,
-                                    reader.u8()?,
-                                ];
-                                name = String::from_utf8_lossy(inner_body.get(24..).unwrap_or_default())
-                                    .trim_end_matches('\0').to_owned();
+                                handler = [reader.u8()?, reader.u8()?, reader.u8()?, reader.u8()?];
+                                name = String::from_utf8_lossy(
+                                    inner_body.get(24..).unwrap_or_default(),
+                                )
+                                .trim_end_matches('\0')
+                                .to_owned();
                             }
                             b"minf" => {
                                 for leaf in spans_of(inner_body) {
                                     if leaf.fourcc != *b"stbl" {
                                         continue;
                                     }
-                                    let stbl =
-                                        &inner_body[leaf.offset + leaf.header..leaf.offset + leaf.size];
+                                    let stbl = &inner_body
+                                        [leaf.offset + leaf.header..leaf.offset + leaf.size];
                                     for found in spans_of(stbl) {
                                         let body = &stbl[found.offset + found.header
                                             ..found.offset + found.size];
@@ -1879,7 +1933,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                                 let size = reader.u32()?;
                                                 if size < 8 {
                                                     return Err(
-                                                        "a sample entry smaller than its header".into()
+                                                        "a sample entry smaller than its header"
+                                                            .into(),
                                                     );
                                                 }
                                                 let codec = [
@@ -1888,9 +1943,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                                     reader.u8()?,
                                                     reader.u8()?,
                                                 ];
-                                                let entry = reader
-                                                    .take(size as usize - 8)?
-                                                    .to_vec();
+                                                let entry =
+                                                    reader.take(size as usize - 8)?.to_vec();
                                                 if let Some(track) = shape.as_mut() {
                                                     track.codec = codec;
                                                     track.entry = entry;
@@ -1923,7 +1977,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                                     let count = reader.u32()?;
                                                     let offset = reader.i32()?;
                                                     for _ in 0..count {
-                                                        tables.composition
+                                                        tables
+                                                            .composition
                                                             .push(offset.max(0) as u32);
                                                     }
                                                 }
@@ -1940,8 +1995,7 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                             b"stco" | b"co64" => {
                                                 let mut reader = Reader::new(&body[4..]);
                                                 let entries = reader.u32()? as usize;
-                                                let mut offsets =
-                                                    Vec::with_capacity(entries);
+                                                let mut offsets = Vec::with_capacity(entries);
                                                 for _ in 0..entries {
                                                     if found.fourcc == *b"co64" {
                                                         offsets.push(reader.u64()?);
@@ -1955,8 +2009,7 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                             b"stsc" => {
                                                 let mut reader = Reader::new(&body[4..]);
                                                 let entries = reader.u32()? as usize;
-                                                let mut layout =
-                                                    Vec::with_capacity(entries);
+                                                let mut layout = Vec::with_capacity(entries);
                                                 for _ in 0..entries {
                                                     let first = reader.u32()?;
                                                     let per = reader.u32()?;
@@ -2189,7 +2242,9 @@ mod tests {
     /// A codec record that says nothing about the machine that made it.
     fn avc_config() -> Vec<u8> {
         let mut sps = vec![0x67, 0x42, 0x00, 0x0A, 0xDA, 0x0A, 0xF3, 0xC0];
-        sps.extend_from_slice(&[0x27, 0xE1, 0x00, 0x10, 0x6D, 0xC8, 0x30, 0x00, 0x00, 0x07, 0x53, 0x02]);
+        sps.extend_from_slice(&[
+            0x27, 0xE1, 0x00, 0x10, 0x6D, 0xC8, 0x30, 0x00, 0x00, 0x07, 0x53, 0x02,
+        ]);
         let pps = vec![0x68, 0xCE, 0x3C, 0x80];
         let mut body = Vec::new();
         body.push(0x01);
@@ -2235,9 +2290,8 @@ mod tests {
 
     /// Bytes that look like media and carry no metadata of their own.
     fn payload(track: usize, index: usize, size: usize) -> Vec<u8> {
-        let mut state = 0x1234_5678u32
-            ^ ((track as u32 + 1) << 24)
-            ^ (index as u32).wrapping_mul(0x9E37_79B9);
+        let mut state =
+            0x1234_5678u32 ^ ((track as u32 + 1) << 24) ^ (index as u32).wrapping_mul(0x9E37_79B9);
         let mut out = Vec::with_capacity(size);
         for _ in 0..size {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -2394,12 +2448,19 @@ mod tests {
         assert_eq!(summary.tracks[1].keyframes, 5);
 
         let bytes = std::fs::read(&path).expect("read");
-        assert_eq!(&bytes[4..8], b"ftyp", "the file does not start with a file type box");
+        assert_eq!(
+            &bytes[4..8],
+            b"ftyp",
+            "the file does not start with a file type box"
+        );
         let moov = bytes
             .windows(4)
             .position(|w| w == b"moov")
             .expect("movie header");
-        let mdat = bytes.windows(4).position(|w| w == b"mdat").expect("media data");
+        let mdat = bytes
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .expect("media data");
         assert!(moov < mdat, "the movie header is not before the media data");
         assert!(
             !bytes.windows(4).any(|w| w == b"moof"),
@@ -2425,8 +2486,7 @@ mod tests {
             for index in 0..table.sizes.len() {
                 let sample = mp4::read_sample(&mut file, table, index).expect("sample");
                 assert_eq!(
-                    sample,
-                    expected_payloads[track][index],
+                    sample, expected_payloads[track][index],
                     "track {track} sample {index} changed"
                 );
             }
@@ -2462,7 +2522,10 @@ mod tests {
                 Vec::new()
             };
             let got: Vec<usize> = summary.tracks.iter().map(|t| t.samples).collect();
-            assert_eq!(got, want, "the cut at byte {cut} recovered {got:?}, expected {want:?}");
+            assert_eq!(
+                got, want,
+                "the cut at byte {cut} recovered {got:?}, expected {want:?}"
+            );
             for (track, count) in got.iter().enumerate() {
                 assert!(
                     count >= &previous[track],
@@ -2571,8 +2634,11 @@ mod tests {
         );
 
         // A header cut in half holds no track description at all.
-        std::fs::write(&path, &std::fs::read(&path).expect("read")[..header_length as usize / 2])
-            .expect("truncate");
+        std::fs::write(
+            &path,
+            &std::fs::read(&path).expect("read")[..header_length as usize / 2],
+        )
+        .expect("truncate");
         let summary = recover(&path).expect("recovery must not fail");
         assert_eq!(summary.fragments, 0);
         assert_eq!(summary.tracks.len(), 0);
@@ -2669,7 +2735,10 @@ mod tests {
         // fragment is cut short: exactly what an interruption leaves behind.
         drop(recorder);
         let length = std::fs::metadata(&path).expect("metadata").len();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
         file.set_len(length - 16).expect("truncate");
         drop(file);
 
@@ -2783,8 +2852,8 @@ mod tests {
         let unknown = operation(&json!({"path": notes.to_string_lossy(), "bogus": 1}))
             .expect_err("unknown fields must fail");
         assert!(unknown.contains("unknown field"), "{unknown}");
-        let unknown_only = operation(&json!({"bogus": 1}))
-            .expect_err("unknown field without path must fail");
+        let unknown_only =
+            operation(&json!({"bogus": 1})).expect_err("unknown field without path must fail");
         assert!(unknown_only.contains("unknown field"), "{unknown_only}");
         assert!(operation(&json!({"path": 42})).is_err());
         assert!(operation(&json!("not-an-object")).is_err());
@@ -2817,7 +2886,11 @@ mod tests {
         recorder.finish().expect("finish");
 
         let bytes = std::fs::read(&path).expect("read");
-        let end = bytes.windows(4).position(|w| w == b"mdat").expect("media data") - 4;
+        let end = bytes
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .expect("media data")
+            - 4;
         let header = &bytes[..end + 4];
         metadata::verify_clean_metadata(header).expect("clean metadata");
         for needle in metadata::FORBIDDEN_STRINGS {
@@ -2833,14 +2906,27 @@ mod tests {
             );
         }
 
-        let at = header.windows(4).position(|w| w == b"mvhd").expect("movie header");
+        let at = header
+            .windows(4)
+            .position(|w| w == b"mvhd")
+            .expect("movie header");
         assert_eq!(
-            u32::from_be_bytes([header[at + 8], header[at + 9], header[at + 10], header[at + 11]]),
+            u32::from_be_bytes([
+                header[at + 8],
+                header[at + 9],
+                header[at + 10],
+                header[at + 11]
+            ]),
             0,
             "creation time"
         );
         assert_eq!(
-            u32::from_be_bytes([header[at + 12], header[at + 13], header[at + 14], header[at + 15]]),
+            u32::from_be_bytes([
+                header[at + 12],
+                header[at + 13],
+                header[at + 14],
+                header[at + 15]
+            ]),
             0,
             "modification time"
         );
@@ -2878,11 +2964,12 @@ mod tests {
         // be missed by code added later. The test module is allowed to start a
         // child process; the recording code above it is not.
         let source = include_str!("crash_safe_mp4.rs");
-        let split = source
-            .find("#[cfg(test)]")
-            .expect("the test module marker");
+        let split = source.find("#[cfg(test)]").expect("the test module marker");
         let product = &source[..split];
-        assert!(product.len() > source.len() / 2, "the split left too little behind");
+        assert!(
+            product.len() > source.len() / 2,
+            "the split left too little behind"
+        );
         for needle in ["Command", "std::process", "process::Command", "CommandExt"] {
             assert!(
                 !product.contains(needle),

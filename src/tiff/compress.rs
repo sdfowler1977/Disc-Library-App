@@ -498,7 +498,9 @@ fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
 /// Ties break on the symbol index, so the result is deterministic.
 fn build_huffman_limited(frequencies: &[u32], max_bits: u8) -> HuffmanTable {
     let mut lengths = vec![0u8; frequencies.len()];
-    let live: Vec<usize> = (0..frequencies.len()).filter(|&i| frequencies[i] > 0).collect();
+    let live: Vec<usize> = (0..frequencies.len())
+        .filter(|&i| frequencies[i] > 0)
+        .collect();
     match live.len() {
         0 => return HuffmanTable::empty(frequencies.len()),
         1 => {
@@ -670,10 +672,7 @@ fn write_block(
     lengths: &HuffmanTable,
     distances: &HuffmanTable,
 ) {
-    let usable = lengths
-        .lengths
-        .iter()
-        .all(|&length| length <= 15)
+    let usable = lengths.lengths.iter().all(|&length| length <= 15)
         && distances.lengths.iter().all(|&length| length <= 15);
     let dynamic_bits = if usable {
         block_cost(tokens, lengths, distances) + dynamic_header_cost(lengths, distances)

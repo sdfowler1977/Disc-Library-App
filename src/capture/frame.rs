@@ -18,7 +18,12 @@ pub struct Rect {
 
 impl Rect {
     pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Drop odd width/height bits; every encoder plane needs even extents.
@@ -106,7 +111,12 @@ impl Frame {
                 bgra.len()
             ));
         }
-        Ok(Self { width, height, pts_ms, bgra })
+        Ok(Self {
+            width,
+            height,
+            pts_ms,
+            bgra,
+        })
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
@@ -140,7 +150,8 @@ impl Frame {
         }
         let mut out = Vec::with_capacity(rect.area() as usize * 4);
         for row in 0..rect.height {
-            let start = ((rect.y + row as i32) as usize * self.width as usize + rect.x as usize) * 4;
+            let start =
+                ((rect.y + row as i32) as usize * self.width as usize + rect.x as usize) * 4;
             out.extend_from_slice(&self.bgra[start..start + rect.width as usize * 4]);
         }
         Ok(Frame {
@@ -254,8 +265,7 @@ pub fn motion_energy(cur: &Frame, prev: &Frame, threshold: u8, step: u32) -> u32
     let mut energy = 0u32;
     for y in (0..cur.height).step_by(step as usize) {
         for x in (0..cur.width).step_by(step as usize) {
-            let delta =
-                luma(cur.pixel(x, y)).abs_diff(luma(prev.pixel(x, y))) as u32;
+            let delta = luma(cur.pixel(x, y)).abs_diff(luma(prev.pixel(x, y))) as u32;
             if delta >= threshold as u32 {
                 energy += delta;
             }
@@ -346,7 +356,13 @@ pub fn detect_motion_and_crop(
     if total < min_total_motion as u64 || top >= bottom || left >= right {
         return None;
     }
-    let raw = Rect::new(left, top, (right - left + 1) as u32, (bottom - top + 1) as u32).even();
+    let raw = Rect::new(
+        left,
+        top,
+        (right - left + 1) as u32,
+        (bottom - top + 1) as u32,
+    )
+    .even();
     // Trim any inactive rows left at the extremes of the box, then keep the
     // crop inside the frame; the extremes are active by construction, so this
     // is a defensive refinement that also normalises the even extents.
@@ -357,8 +373,7 @@ pub fn detect_motion_and_crop(
         c_top += 1;
     }
     let mut c_bottom = raw.y + raw.height as i32 - 1;
-    while c_bottom > c_top
-        && rows.get(c_bottom as usize).map(|r| r.2).unwrap_or(0) < min_row_motion
+    while c_bottom > c_top && rows.get(c_bottom as usize).map(|r| r.2).unwrap_or(0) < min_row_motion
     {
         c_bottom -= 1;
     }
@@ -511,11 +526,20 @@ mod tests {
         assert_eq!(r.even(), Rect::new(10, 20, 100, 50));
         assert!(r.contains(10, 20));
         assert!(!r.contains(9, 20));
-        assert_eq!(r.intersection(&Rect::new(60, 40, 100, 100)), Some(Rect::new(60, 40, 51, 31)));
+        assert_eq!(
+            r.intersection(&Rect::new(60, 40, 100, 100)),
+            Some(Rect::new(60, 40, 51, 31))
+        );
         assert_eq!(r.intersection(&Rect::new(500, 500, 4, 4)), None);
-        assert_eq!(r.clamp_to(&Rect::new(0, 0, 50, 30)), Some(Rect::new(10, 20, 40, 10)));
+        assert_eq!(
+            r.clamp_to(&Rect::new(0, 0, 50, 30)),
+            Some(Rect::new(10, 20, 40, 10))
+        );
         assert_eq!(Rect::new(0, 0, 1920, 1080).area(), 1920 * 1080);
-        assert_eq!(Rect::new(10, 10, 100, 100).inset(5), Rect::new(15, 15, 90, 90));
+        assert_eq!(
+            Rect::new(10, 10, 100, 100).inset(5),
+            Rect::new(15, 15, 90, 90)
+        );
     }
 
     #[test]
@@ -573,7 +597,10 @@ mod tests {
         for x in 0..20 {
             dark.set_pixel(x, 50, [255, 255, 255, 255]);
         }
-        assert_eq!(content_rect(&dark, Rect::new(0, 0, 100, 100), 25, 0.25), None);
+        assert_eq!(
+            content_rect(&dark, Rect::new(0, 0, 100, 100), 25, 0.25),
+            None
+        );
     }
 
     #[test]
@@ -624,7 +651,10 @@ mod tests {
         for y in 10..20 {
             for x in 10..20 {
                 let p = frame.pixel(x, y);
-                assert!(p[0] < 250 || p[1] > 5, "red overlay survived at {x},{y}: {p:?}");
+                assert!(
+                    p[0] < 250 || p[1] > 5,
+                    "red overlay survived at {x},{y}: {p:?}"
+                );
             }
         }
         // The blend stays bounded by the gradient values around the hole.

@@ -10,9 +10,9 @@
 
 use serde_json::Value;
 
-use super::studio::effects::{CameraEffects, MicEffects};
 use super::config::{BasicSettings, EngineSettings};
 use super::frame::R;
+use super::studio::effects::{CameraEffects, MicEffects};
 
 /// The only things the assist layer is allowed to propose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,27 +125,41 @@ pub fn parse_suggestion(reply: &Value) -> R<Suggestion> {
         "none" => Ok(Suggestion::None),
         "start" => Ok(Suggestion::StartRecording),
         "stop" => Ok(Suggestion::StopRecording),
-        "motion_threshold" => Ok(Suggestion::SetMotionThreshold(
-            validated_u64(&value, "motion_threshold", 1, 64)? as u8,
-        )),
+        "motion_threshold" => {
+            Ok(Suggestion::SetMotionThreshold(
+                validated_u64(&value, "motion_threshold", 1, 64)? as u8,
+            ))
+        }
         "upscale_target" => Ok(Suggestion::SetUpscaleTarget(validated_u64(
-            &value, "upscale_target", 1, u32::MAX as u64,
+            &value,
+            "upscale_target",
+            1,
+            u32::MAX as u64,
         )? as u32)),
-        "silent_seconds" => Ok(Suggestion::SetSilentSeconds(
-            validated_u64(&value, "silent_seconds", 1, 3_600)? as u32,
-        )),
+        "silent_seconds" => {
+            Ok(Suggestion::SetSilentSeconds(
+                validated_u64(&value, "silent_seconds", 1, 3_600)? as u32,
+            ))
+        }
         "fps" => Ok(Suggestion::SetFps(
             validated_u64(&value, "fps", 1, u32::MAX as u64)? as u32,
         )),
-        "camera_exposure_percent" => Ok(Suggestion::SetCameraExposurePercent(
-            validated_u64(&value, "camera_exposure_percent", 25, 400)? as u32,
-        )),
-        "noise_gate_dbfs" => Ok(Suggestion::SetNoiseGateDbfs(validated_i64(
-            &value, "noise_gate_dbfs", -600, 0,
-        )? as i32)),
-        "mic_gain_db" => Ok(Suggestion::SetMicGainDb(validated_i64(
-            &value, "mic_gain_db", -200, 200,
-        )? as i32)),
+        "camera_exposure_percent" => Ok(Suggestion::SetCameraExposurePercent(validated_u64(
+            &value,
+            "camera_exposure_percent",
+            25,
+            400,
+        )? as u32)),
+        "noise_gate_dbfs" => {
+            Ok(Suggestion::SetNoiseGateDbfs(
+                validated_i64(&value, "noise_gate_dbfs", -600, 0)? as i32,
+            ))
+        }
+        "mic_gain_db" => {
+            Ok(Suggestion::SetMicGainDb(
+                validated_i64(&value, "mic_gain_db", -200, 200)? as i32,
+            ))
+        }
         other => Err(format!("The AI proposed an unknown suggestion: {other}")),
     }
 }
@@ -303,9 +317,14 @@ mod tests {
     #[test]
     fn parsing_accepts_bare_fenced_and_prose_replies() {
         let bare = json!({"suggestion": "motion_threshold", "value": 20});
-        assert_eq!(parse_suggestion(&bare).unwrap(), Suggestion::SetMotionThreshold(20));
+        assert_eq!(
+            parse_suggestion(&bare).unwrap(),
+            Suggestion::SetMotionThreshold(20)
+        );
 
-        let fenced = json!(format!("```json\n{{\"suggestion\":\"fps\",\"value\":24}}\n```"));
+        let fenced = json!(format!(
+            "```json\n{{\"suggestion\":\"fps\",\"value\":24}}\n```"
+        ));
         assert_eq!(parse_suggestion(&fenced).unwrap(), Suggestion::SetFps(24));
 
         let prose = json!("Here is my recommendation: {\"suggestion\": \"none\"} thanks");
@@ -313,7 +332,10 @@ mod tests {
 
         // Trailing prose after the object is tolerated.
         let trailing = json!("{\"suggestion\":\"start\"} - that is my call");
-        assert_eq!(parse_suggestion(&trailing).unwrap(), Suggestion::StartRecording);
+        assert_eq!(
+            parse_suggestion(&trailing).unwrap(),
+            Suggestion::StartRecording
+        );
     }
 
     #[test]
@@ -328,9 +350,7 @@ mod tests {
         assert!(
             parse_suggestion(&json!({"suggestion": "silent_seconds", "value": 99_999})).is_err()
         );
-        assert!(
-            parse_suggestion(&json!({"suggestion": "motion_threshold", "value": 0})).is_err()
-        );
+        assert!(parse_suggestion(&json!({"suggestion": "motion_threshold", "value": 0})).is_err());
         // Valid extremes pass.
         assert_eq!(
             parse_suggestion(&json!({"suggestion": "fps", "value": 120})).unwrap(),
@@ -406,7 +426,13 @@ mod tests {
         assert!(err.contains("local AI connection"));
         assert_eq!(settings, before);
         // The engine can retry later; the failure never poisons settings.
-        assert!(assist_once(&FixedAssist(Suggestion::SetFps(30)), &mut settings, "t", "c").is_ok());
+        assert!(assist_once(
+            &FixedAssist(Suggestion::SetFps(30)),
+            &mut settings,
+            "t",
+            "c"
+        )
+        .is_ok());
         assert_eq!(settings.basic.fps, 30);
     }
 
@@ -415,7 +441,12 @@ mod tests {
         let mut settings = EngineSettings::default();
         let assist = FixedAssist(Suggestion::SetSilentSeconds(60));
         assert_eq!(
-            assist_once(&assist, &mut settings, "Choose the silence timeout.", "silent=10"),
+            assist_once(
+                &assist,
+                &mut settings,
+                "Choose the silence timeout.",
+                "silent=10"
+            ),
             Ok(Suggestion::SetSilentSeconds(60))
         );
         assert_eq!(settings.basic.silent_seconds, 60);
@@ -425,7 +456,8 @@ mod tests {
     #[test]
     fn studio_effect_suggestions_parse_and_apply() {
         assert_eq!(
-            parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 150})).unwrap(),
+            parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 150}))
+                .unwrap(),
             Suggestion::SetCameraExposurePercent(150)
         );
         assert_eq!(
@@ -444,8 +476,14 @@ mod tests {
         assert!(parse_suggestion(&json!({"suggestion": "noise_gate_dbfs", "value": 10})).is_err());
         assert!(parse_suggestion(&json!({"suggestion": "mic_gain_db", "value": -201})).is_err());
         assert!(parse_suggestion(&json!({"suggestion": "mic_gain_db", "value": 201})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 401})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 24})).is_err());
+        assert!(
+            parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 401}))
+                .is_err()
+        );
+        assert!(
+            parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 24}))
+                .is_err()
+        );
         assert!(parse_suggestion(&json!({"suggestion": "noise_gate_dbfs"})).is_err());
 
         let mut camera = CameraEffects::default();

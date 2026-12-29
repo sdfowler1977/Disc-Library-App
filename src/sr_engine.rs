@@ -45,40 +45,64 @@ pub type R<T> = Result<T, String>;
 
 /// Run the shared planar filter on an RGB frame. The caller owns the final
 /// resampling or denoise policy; this returns the filter's measured pixels.
-pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usize) -> R<(Vec<u8>, String)> {
-    let count = width.checked_mul(height).ok_or("filter dimensions overflow")?;
-    if width == 0 || height == 0 || frame.len() != count.checked_mul(3).ok_or("filter size overflow")? {
+pub fn filter_rgb24_report(
+    frame: &[u8],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> R<(Vec<u8>, String)> {
+    let count = width
+        .checked_mul(height)
+        .ok_or("filter dimensions overflow")?;
+    if width == 0
+        || height == 0
+        || frame.len() != count.checked_mul(3).ok_or("filter size overflow")?
+    {
         return Err("filter input is not an RGB24 frame".into());
     }
     if scale == 0 {
         return Err("filter scale must be positive".into());
     }
-    let output_count = width.checked_mul(scale).and_then(|w| height.checked_mul(scale).and_then(|h| w.checked_mul(h))).ok_or("filter output overflows")?;
-    let output_bytes = output_count.checked_mul(3).ok_or("filter output overflows")?;
+    let output_count = width
+        .checked_mul(scale)
+        .and_then(|w| height.checked_mul(scale).and_then(|h| w.checked_mul(h)))
+        .ok_or("filter output overflows")?;
+    let output_bytes = output_count
+        .checked_mul(3)
+        .ok_or("filter output overflows")?;
     let mut input = vec![0.0f32; count * 3];
     for (index, pixel) in frame.chunks_exact(3).enumerate() {
         for channel in 0..3 {
             input[channel * count + index] = pixel[channel] as f32 / 255.0;
         }
     }
-    let (filtered, receipt) = crate::accelerator::process_channels(&input, width, height, scale, 3)?;
+    let (filtered, receipt) =
+        crate::accelerator::process_channels(&input, width, height, scale, 3)?;
     if filtered.len() != output_bytes || filtered.iter().any(|value| !value.is_finite()) {
         return Err("filter returned invalid pixels".into());
     }
     let mut output = vec![0u8; output_bytes];
     for index in 0..output_count {
         for channel in 0..3 {
-            output[index * 3 + channel] = (filtered[channel * output_count + index].clamp(0.0, 1.0) * 255.0).round() as u8;
+            output[index * 3 + channel] =
+                (filtered[channel * output_count + index].clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    Ok((output, receipt["backend"].as_str().unwrap_or("unknown").to_owned()))
+    Ok((
+        output,
+        receipt["backend"].as_str().unwrap_or("unknown").to_owned(),
+    ))
 }
 
 /// Try the selected accelerator for exact 2x enlargement. The bicubic result is
 /// accepted only when its receipt confirms hardware executed every plane.
 /// A CPU fallback within the accelerator layer is left to the caller's own
 /// upscale path, which retains its existing interpolation or model semantics.
-pub fn hardware_upscale_rgb24_report(frame: &[u8], width: usize, height: usize) -> R<Option<(Vec<u8>, String)>> {
+pub fn hardware_upscale_rgb24_report(
+    frame: &[u8],
+    width: usize,
+    height: usize,
+) -> R<Option<(Vec<u8>, String)>> {
     if !crate::accelerator::hardware_selected() {
         return Ok(None);
     }
@@ -108,13 +132,22 @@ pub(crate) struct NpuRawOutput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ModelBackend { Cpu, Gpu, Npu, Dsp }
+pub enum ModelBackend {
+    Cpu,
+    Gpu,
+    Npu,
+    Dsp,
+}
 impl ModelBackend {
     pub(crate) fn selected() -> Self {
-        if !crate::accelerator::hardware_selected() { return Self::Cpu; }
+        if !crate::accelerator::hardware_selected() {
+            return Self::Cpu;
+        }
         match crate::accelerator::status()["selected"].as_str() {
-            Some("gpu") => Self::Gpu, Some("npu") => Self::Npu,
-            Some("dsp") => Self::Dsp, _ => Self::Cpu,
+            Some("gpu") => Self::Gpu,
+            Some("npu") => Self::Npu,
+            Some("dsp") => Self::Dsp,
+            _ => Self::Cpu,
         }
     }
 
@@ -167,14 +200,44 @@ impl ModelBackend {
     }
 }
 
-fn model_convolution(input: &[f32], layer: &ConvLayer, width: usize, height: usize, selected: ModelBackend) -> R<Vec<f32>> {
+fn model_convolution(
+    input: &[f32],
+    layer: &ConvLayer,
+    width: usize,
+    height: usize,
+    selected: ModelBackend,
+) -> R<Vec<f32>> {
     let output = match selected {
-        ModelBackend::Npu => disc_os_ffi::compute::convolve(true, input, width, height, layer.in_c, layer.out_c, &layer.weights),
-        ModelBackend::Gpu => disc_os_ffi::compute::convolve(false, input, width, height, layer.in_c, layer.out_c, &layer.weights),
-        ModelBackend::Dsp => disc_os_ffi::signal::convolve(input, width, height, layer.in_c, layer.out_c, &layer.weights),
+        ModelBackend::Npu => disc_os_ffi::compute::convolve(
+            true,
+            input,
+            width,
+            height,
+            layer.in_c,
+            layer.out_c,
+            &layer.weights,
+        ),
+        ModelBackend::Gpu => disc_os_ffi::compute::convolve(
+            false,
+            input,
+            width,
+            height,
+            layer.in_c,
+            layer.out_c,
+            &layer.weights,
+        ),
+        ModelBackend::Dsp => disc_os_ffi::signal::convolve(
+            input,
+            width,
+            height,
+            layer.in_c,
+            layer.out_c,
+            &layer.weights,
+        ),
         _ => return Err("no selected model accelerator".into()),
     }?;
-    if output.len() != layer.out_c * width * height || output.iter().any(|value| !value.is_finite()) {
+    if output.len() != layer.out_c * width * height || output.iter().any(|value| !value.is_finite())
+    {
         return Err("model accelerator returned invalid pixels".into());
     }
     Ok(output)
@@ -224,7 +287,11 @@ impl SafeTensors {
                 .as_array()
                 .ok_or_else(|| format!("Missing shape for {name}"))?
                 .iter()
-                .map(|x| x.as_u64().ok_or_else(|| "Invalid dim".to_string()).map(|d| d as usize))
+                .map(|x| {
+                    x.as_u64()
+                        .ok_or_else(|| "Invalid dim".to_string())
+                        .map(|d| d as usize)
+                })
                 .collect::<R<Vec<_>>>()?;
             let offsets = val["data_offsets"]
                 .as_array()
@@ -473,7 +540,12 @@ impl SrModel {
         let mut indices: Vec<usize> = st
             .tensors
             .keys()
-            .filter_map(|k| k.strip_prefix("body.")?.strip_suffix(".weight")?.parse().ok())
+            .filter_map(|k| {
+                k.strip_prefix("body.")?
+                    .strip_suffix(".weight")?
+                    .parse()
+                    .ok()
+            })
             .collect();
         indices.sort_unstable();
         if indices.is_empty() {
@@ -521,14 +593,20 @@ impl SrModel {
         let last_out = layers.last().ok_or("Empty model")?.out_c;
         let out_channels = in_channels;
         if last_out % out_channels != 0 {
-            return Err(format!("Invalid output channels {last_out} for {out_channels}"));
+            return Err(format!(
+                "Invalid output channels {last_out} for {out_channels}"
+            ));
         }
         let sq = last_out / out_channels;
         let scale = (sq as f64).sqrt().round() as usize;
         if scale == 0 || scale * scale != sq {
             return Err(format!("Invalid pixel shuffle factor {sq}"));
         }
-        let channels = layers.iter().map(|l| l.out_c.max(l.in_c)).max().unwrap_or(1);
+        let channels = layers
+            .iter()
+            .map(|l| l.out_c.max(l.in_c))
+            .max()
+            .unwrap_or(1);
         let model_key = compute_model_key(scale, &layers);
         Ok(Self {
             layers,
@@ -562,13 +640,35 @@ impl SrModel {
     }
 
     /// Run tiled super-resolution on an RGB24 frame (w x h) and bicubic-resize to (ow x oh).
-    pub fn upscale_rgb24(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> R<Vec<u8>> {
+    pub fn upscale_rgb24(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        ow: usize,
+        oh: usize,
+    ) -> R<Vec<u8>> {
         self.upscale_with(rgb, w, h, ow, oh, Execution::Float)
     }
 
     /// Return the frame and whether a selected device executed model weights.
-    pub fn upscale_rgb24_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> R<(Vec<u8>, ModelReceipt)> {
-        self.upscale_with_report(rgb, w, h, ow, oh, Execution::Float, ModelBackend::selected())
+    pub fn upscale_rgb24_report(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        ow: usize,
+        oh: usize,
+    ) -> R<(Vec<u8>, ModelReceipt)> {
+        self.upscale_with_report(
+            rgb,
+            w,
+            h,
+            ow,
+            oh,
+            Execution::Float,
+            ModelBackend::selected(),
+        )
     }
 
     /// Execute ONLY the fused 34-layer NPU graph and return the raw
@@ -662,8 +762,7 @@ impl SrModel {
             let lut = disc_os_ffi::compute::f16_to_f32_lut();
             let in_ref = raw.in_chw.as_slice();
             let nhwc_ref = raw.nhwc_f16.as_slice();
-            let out_ptr =
-                crate::media_pipeline::compute::SyncPtr(scratch.shuffle_out.as_mut_ptr());
+            let out_ptr = crate::media_pipeline::compute::SyncPtr(scratch.shuffle_out.as_mut_ptr());
             let run_rows = |y0: usize, y1: usize| {
                 for y in y0..y1 {
                     let row_in = y * w;
@@ -786,7 +885,15 @@ impl SrModel {
         self.upscale_with(rgb, w, h, ow, oh, Execution::Integer)
     }
 
-    pub fn upscale_calibrated_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, execution: Execution) -> R<(Vec<u8>, ModelReceipt)> {
+    pub fn upscale_calibrated_report(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        ow: usize,
+        oh: usize,
+        execution: Execution,
+    ) -> R<(Vec<u8>, ModelReceipt)> {
         match execution {
             Execution::Float => self.upscale_rgb24_report(rgb, w, h, ow, oh),
             _ => self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::selected()),
@@ -802,7 +909,8 @@ impl SrModel {
         oh: usize,
         execution: Execution,
     ) -> R<Vec<u8>> {
-        self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::Cpu).map(|(frame, _)| frame)
+        self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::Cpu)
+            .map(|(frame, _)| frame)
     }
 
     fn upscale_with_report(
@@ -849,8 +957,8 @@ impl SrModel {
             let device_used = std::sync::atomic::AtomicUsize::new(0);
             let cpu_used = std::sync::atomic::AtomicUsize::new(0);
             let device_errors = std::sync::Mutex::new(Vec::new());
-            let npu_scope = (selected == ModelBackend::Npu)
-                .then(disc_os_ffi::compute::npu_session_scope);
+            let npu_scope =
+                (selected == ModelBackend::Npu).then(disc_os_ffi::compute::npu_session_scope);
             disc_os_ffi::compute::JOB_DEVICE.set(pinned.clone());
 
             let out_rgb = SR_SCRATCH.with_borrow_mut(|scratch| -> R<Vec<u8>> {
@@ -891,10 +999,8 @@ impl SrModel {
                     )
                     .is_ok();
                     if ok {
-                        device_used.fetch_add(
-                            self.layers.len(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        device_used
+                            .fetch_add(self.layers.len(), std::sync::atomic::Ordering::Relaxed);
                         ensure_f32_len(&mut scratch.shuffle_out, self.out_channels * sh * sw);
                         let lut = disc_os_ffi::compute::f16_to_f32_lut();
                         let s2 = s * s;
@@ -918,8 +1024,8 @@ impl SrModel {
                                             let dst_row = oc_off + (y * s + ry) * sw + x * s;
                                             let r_base = c_base + ry * s;
                                             for rx in 0..s {
-                                                let v = lut[usize::from(nhwc_ref[r_base + rx])]
-                                                    + skip;
+                                                let v =
+                                                    lut[usize::from(nhwc_ref[r_base + rx])] + skip;
                                                 // SAFETY: row bands [y0*s..y1*s) are disjoint across tasks.
                                                 unsafe {
                                                     *out_ptr.offset(dst_row + rx) = v;
@@ -954,10 +1060,8 @@ impl SrModel {
                         self.model_key,
                     ) {
                         Ok(gpu_out) => {
-                            device_used.fetch_add(
-                                self.layers.len(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            device_used
+                                .fetch_add(self.layers.len(), std::sync::atomic::Ordering::Relaxed);
                             ensure_f32_len(&mut scratch.shuffle_out, self.out_channels * sh * sw);
                             let out_c = self.out_channels;
                             let in_ref = scratch.in_chw.as_slice();
@@ -979,9 +1083,9 @@ impl SrModel {
                                                     let ox = x * s + rx;
                                                     // SAFETY: row bands [y0*s..y1*s) are disjoint across tasks.
                                                     unsafe {
-                                                        *out_ptr.offset(row_off + ox) =
-                                                            ic_plane[in_row + x]
-                                                                + in_plane[in_row + x];
+                                                        *out_ptr.offset(row_off + ox) = ic_plane
+                                                            [in_row + x]
+                                                            + in_plane[in_row + x];
                                                     }
                                                 }
                                             }
@@ -1141,7 +1245,10 @@ impl SrModel {
         let topology = SrTopology::discover();
         let patch_w = tile.saturating_add(pad.saturating_mul(2)).min(w);
         let patch_h = tile.saturating_add(pad.saturating_mul(2)).min(h);
-        let bytes_per_tile = (3 + 2 * self.channels + self.out_channels * s * s).saturating_mul(patch_w).saturating_mul(patch_h).saturating_mul(std::mem::size_of::<f32>());
+        let bytes_per_tile = (3 + 2 * self.channels + self.out_channels * s * s)
+            .saturating_mul(patch_w)
+            .saturating_mul(patch_h)
+            .saturating_mul(std::mem::size_of::<f32>());
         let max_workers = topology.workers(tiles.len(), bytes_per_tile).max(1);
 
         let device_used = std::sync::atomic::AtomicUsize::new(0);
@@ -1164,11 +1271,19 @@ impl SrModel {
                     for py in 0..th {
                         let src_row = ch * h * w + (a + py) * w + b;
                         let dst_row = ch * th * tw + py * tw;
-                        patch[dst_row..dst_row + tw]
-                            .copy_from_slice(&x[src_row..src_row + tw]);
+                        patch[dst_row..dst_row + tw].copy_from_slice(&x[src_row..src_row + tw]);
                     }
                 }
-                let out_patch = self.forward_chw(&patch, th, tw, execution, selected, &device_used, &cpu_used, &device_errors);
+                let out_patch = self.forward_chw(
+                    &patch,
+                    th,
+                    tw,
+                    execution,
+                    selected,
+                    &device_used,
+                    &cpu_used,
+                    &device_errors,
+                );
                 // Crop valid region
                 let crop_h = (c - j) * s;
                 let crop_w = (d - i) * s;
@@ -1212,7 +1327,10 @@ impl SrModel {
                     }
                     handles
                         .into_iter()
-                        .map(|h| h.join().map_err(|_| "model upscale worker panicked".to_owned()))
+                        .map(|h| {
+                            h.join()
+                                .map_err(|_| "model upscale worker panicked".to_owned())
+                        })
                         .collect::<R<Vec<_>>>()
                         .map(|parts| parts.into_iter().flatten().collect())
                 })
@@ -1269,7 +1387,9 @@ impl SrModel {
         }
         let device_dispatches = device_used.load(std::sync::atomic::Ordering::Relaxed);
         if pinned.is_some() {
-            let errors = device_errors.lock().map_err(|_| "model error receipt lock poisoned")?;
+            let errors = device_errors
+                .lock()
+                .map_err(|_| "model error receipt lock poisoned")?;
             if let Some(error) = errors.first() {
                 return Err(format!("selected model device failed convolution: {error}"));
             }
@@ -1301,12 +1421,26 @@ impl SrModel {
         ))
     }
 
-    fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution, selected: ModelBackend, device_used: &std::sync::atomic::AtomicUsize, cpu_used: &std::sync::atomic::AtomicUsize, device_errors: &std::sync::Mutex<Vec<String>>) -> Vec<f32> {
+    fn forward_chw(
+        &self,
+        input: &[f32],
+        h: usize,
+        w: usize,
+        execution: Execution,
+        selected: ModelBackend,
+        device_used: &std::sync::atomic::AtomicUsize,
+        cpu_used: &std::sync::atomic::AtomicUsize,
+        device_errors: &std::sync::Mutex<Vec<String>>,
+    ) -> Vec<f32> {
         let s = self.scale;
         let out_c = self.out_channels;
         let sh = h * s;
         let sw = w * s;
-        let last_out = self.layers.last().map(|l| l.out_c).unwrap_or(self.out_channels);
+        let last_out = self
+            .layers
+            .last()
+            .map(|l| l.out_c)
+            .unwrap_or(self.out_channels);
 
         if selected == ModelBackend::Npu && !self.layers.is_empty() && last_out == out_c * s * s {
             let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = self
@@ -1468,7 +1602,9 @@ impl SrModel {
                 match model_convolution(&cur, layer, w, h, selected) {
                     Ok(mut output) => {
                         for (channel, plane) in output.chunks_exact_mut(h * w).enumerate() {
-                            for value in plane { *value += layer.bias[channel]; }
+                            for value in plane {
+                                *value += layer.bias[channel];
+                            }
                         }
                         apply_prelu(&mut output, layer, h * w);
                         device_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1477,10 +1613,12 @@ impl SrModel {
                     Err(error) => {
                         cpu_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Ok(mut errors) = device_errors.lock() {
-                            if errors.is_empty() { errors.push(error); }
+                            if errors.is_empty() {
+                                errors.push(error);
+                            }
                         }
                         cpu()
-                    },
+                    }
                 }
             } else {
                 cpu_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1567,10 +1705,7 @@ const WINOGRAD_G: [[f32; 3]; 4] = [
     [0.0, 0.0, 1.0],
 ];
 
-const WINOGRAD_A_T: [[f32; 4]; 2] = [
-    [1.0, 1.0, 1.0, 0.0],
-    [0.0, 1.0, -1.0, -1.0],
-];
+const WINOGRAD_A_T: [[f32; 4]; 2] = [[1.0, 1.0, 1.0, 0.0], [0.0, 1.0, -1.0, -1.0]];
 
 /// The number of tiles the convolution core keeps in flight. The
 /// accumulators of one block are sixteen values per output channel per
@@ -1948,7 +2083,11 @@ fn apply_prelu(out: &mut [f32], layer: &ConvLayer, hw: usize) {
         return;
     };
     for oc in 0..layer.out_c {
-        let a = if alpha.len() == 1 { alpha[0] } else { alpha[oc] };
+        let a = if alpha.len() == 1 {
+            alpha[0]
+        } else {
+            alpha[oc]
+        };
         for value in out[oc * hw..(oc + 1) * hw].iter_mut() {
             if *value < 0.0 {
                 *value *= a;
@@ -1969,9 +2108,16 @@ fn cubic_weight(t: f32) -> f32 {
 }
 
 pub(crate) fn bicubic_tile_chw(
-    plane: &[f32], sw: usize, sh: usize, scale: usize,
-    x0: usize, y0: usize, tw: usize, th: usize,
-    dst: &mut [f32], stride: usize,
+    plane: &[f32],
+    sw: usize,
+    sh: usize,
+    scale: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    dst: &mut [f32],
+    stride: usize,
 ) {
     let dw = sw * scale;
     let dh = sh * scale;
@@ -2282,13 +2428,11 @@ impl TemporalAccumulator {
                             let now = current[index] as f32;
                             // SAFETY: row bands [y0..y1) are disjoint across workers.
                             let before = unsafe { *band_ptr.offset(index) } as f32;
-                            let level =
-                                (now + alpha * (before - now)).round().clamp(0.0, 255.0);
+                            let level = (now + alpha * (before - now)).round().clamp(0.0, 255.0);
                             let value = frame[p * 3 + ch] as f32 + (level - now);
                             unsafe {
                                 *band_ptr.offset(index) = level as u8;
-                                *out_ptr.offset(p * 3 + ch) =
-                                    value.round().clamp(0.0, 255.0) as u8;
+                                *out_ptr.offset(p * 3 + ch) = value.round().clamp(0.0, 255.0) as u8;
                             }
                         }
                     }
@@ -2331,8 +2475,8 @@ fn low_band_into(frame: &[u8], w: usize, h: usize, out: &mut Vec<u8>) {
                 if w == 1 {
                     dst_row[0] = (frame[base * 3 + ch] as u16) * 4;
                 } else {
-                    dst_row[0] = (frame[base * 3 + ch] as u16) * 3
-                        + frame[(base + 1) * 3 + ch] as u16;
+                    dst_row[0] =
+                        (frame[base * 3 + ch] as u16) * 3 + frame[(base + 1) * 3 + ch] as u16;
                     for x in 1..w - 1 {
                         dst_row[x] = frame[(base + x - 1) * 3 + ch] as u16
                             + (frame[(base + x) * 3 + ch] as u16) * 2
@@ -2349,9 +2493,8 @@ fn low_band_into(frame: &[u8], w: usize, h: usize, out: &mut Vec<u8>) {
                 let below = (r + 1).min(rows - 1) * w;
                 let out_row = ch * plane + y * w;
                 for x in 0..w {
-                    let sum = tmp[above + x] as u32
-                        + (tmp[mid + x] as u32) * 2
-                        + tmp[below + x] as u32;
+                    let sum =
+                        tmp[above + x] as u32 + (tmp[mid + x] as u32) * 2 + tmp[below + x] as u32;
                     // SAFETY: band `b` writes disjoint rows [y0..y1).
                     unsafe {
                         *out_ptr.offset(out_row + x) = ((sum + 8) >> 4) as u8;
@@ -2607,12 +2750,7 @@ impl RecurrentState {
     }
 
     /// A state from planes that already carry folded content.
-    pub fn from_planes(
-        planes: Vec<f32>,
-        width: usize,
-        height: usize,
-        frames: u64,
-    ) -> R<Self> {
+    pub fn from_planes(planes: Vec<f32>, width: usize, height: usize, frames: u64) -> R<Self> {
         if width == 0 || height == 0 {
             return Err("a recurrent state needs at least one pixel".to_string());
         }
@@ -2878,13 +3016,7 @@ impl RecurrentDispatch {
             let graph = self.recurrent_graph(width, height, enlarge)?;
             match capability_for_plan(&self.capabilities, plan.engine, plan.device_id.as_deref()) {
                 Some(capability) => {
-                    match accel_kernels::bind(
-                        plan.engine,
-                        job_id,
-                        &graph,
-                        capability,
-                        self.tile,
-                    ) {
+                    match accel_kernels::bind(plan.engine, job_id, &graph, capability, self.tile) {
                         Ok(bound) => binding = Some(bound),
                         Err(error) => refusal = Some(error.to_string()),
                     }
@@ -3250,7 +3382,10 @@ impl RecurrentSrEngine {
         let job = self.next_job;
         self.next_job += 1;
         self.enlarge_report =
-            Some(self.dispatch.run_job(job, width, height, &fused_planes, Some(factor))?);
+            Some(
+                self.dispatch
+                    .run_job(job, width, height, &fused_planes, Some(factor))?,
+            );
         let enlarge = self
             .enlarge_report
             .clone()
@@ -3352,7 +3487,9 @@ fn bicubic_enlarge(frame: &[u8], width: usize, height: usize, factor: usize) -> 
     for y in 0..out_height {
         for x in 0..out_width {
             for c in 0..3 {
-                rgb.push(quantize_u8(enlarged[c * out_height * out_width + y * out_width + x]));
+                rgb.push(quantize_u8(
+                    enlarged[c * out_height * out_width + y * out_width + x],
+                ));
             }
         }
     }
@@ -3437,7 +3574,7 @@ fn estimate_motion(
                             }
                             sad += (curr_ds[yy * cw + xx]
                                 - prev_ds[py as usize * pw + px as usize])
-                            .abs();
+                                .abs();
                             count += 1;
                         }
                     }
@@ -3593,7 +3730,9 @@ fn fold_frame(
             .max((wb - cb).abs());
         // Tighten occlusion gate in dark scenes so dim moving objects never
         // smear stale warped frames under a high absolute margin.
-        let eff_margin = margin.min(0.045 + 0.14 * curr_luma[p].max(warped_luma)).max(0.02);
+        let eff_margin = margin
+            .min(0.045 + 0.14 * curr_luma[p].max(warped_luma))
+            .max(0.02);
         let lin = (1.0 - residual / eff_margin).clamp(0.0, 1.0);
         let consistency = lin * lin;
         if residual >= eff_margin {
@@ -3744,15 +3883,7 @@ mod tests {
         let input = values(in_c * h * w, 11);
         let layer = layer(out_c, in_c, weight.clone());
         let got = conv3x3_winograd(&input, &layer, h, w);
-        let want = direct_conv3x3(
-            &input,
-            &weight,
-            &layer.bias,
-            in_c,
-            out_c,
-            h,
-            w,
-        );
+        let want = direct_conv3x3(&input, &weight, &layer.bias, in_c, out_c, h, w);
         assert_eq!(got.len(), want.len());
         let mut worst = 0.0f32;
         for (a, b) in got.iter().zip(want.iter()) {
@@ -3884,8 +4015,14 @@ mod tests {
             reserve: None,
         });
         let yolo_topo = SrTopology::discover();
-        assert_eq!(yolo_topo.memory_ceiling_bytes, memory_budget::UNBOUNDED_CEILING);
-        assert_eq!(yolo_topo.workers(64, 2 * 1024 * 1024), yolo_topo.cores.min(64));
+        assert_eq!(
+            yolo_topo.memory_ceiling_bytes,
+            memory_budget::UNBOUNDED_CEILING
+        );
+        assert_eq!(
+            yolo_topo.workers(64, 2 * 1024 * 1024),
+            yolo_topo.cores.min(64)
+        );
 
         // Switching back to Standard restores throttling.
         memory_budget::apply_shared_config(memory_budget::BudgetConfig {
@@ -4066,17 +4203,15 @@ mod tests {
         let path = dir.join("mini.safetensors");
         {
             let mut f = File::create(&path).unwrap();
-            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+                .unwrap();
             f.write_all(hdr_bytes).unwrap();
             f.write_all(&w_bytes).unwrap();
             f.write_all(&b_bytes).unwrap();
         }
         let model = SrModel::load(&path).unwrap();
         assert_eq!(model.scale, 2);
-        let rgb = vec![
-            10, 20, 30, 40, 50, 60,
-            70, 80, 90, 100, 110, 120,
-        ];
+        let rgb = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
         let up = model.upscale_rgb24(&rgb, 2, 2, 4, 4).unwrap();
         assert_eq!(up.len(), 4 * 4 * 3);
         // Top-left 2x2 block must match pixel (0,0) = (10,20,30)
@@ -4088,13 +4223,30 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unavailable_device_preserves_integer_cpu_precision() {
-        let dir = std::env::temp_dir().join(format!("model-precision-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "model-precision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
-        let weights: Vec<f32> = (0..12 * 3 * 9).map(|i| ((i % 7) as f32 - 3.0) / 40.0).collect();
-        let model = SrModel::load(&write_model(&dir, "weights.safetensors", &[(12, 3)], &weights)).unwrap();
+        let weights: Vec<f32> = (0..12 * 3 * 9)
+            .map(|i| ((i % 7) as f32 - 3.0) / 40.0)
+            .collect();
+        let model = SrModel::load(&write_model(
+            &dir,
+            "weights.safetensors",
+            &[(12, 3)],
+            &weights,
+        ))
+        .unwrap();
         let frame: Vec<u8> = (0..5 * 3 * 3).map(|i| (i * 5) as u8).collect();
         let cpu = model.upscale_rgb24_int8(&frame, 5, 3, 10, 6).unwrap();
-        let (fallback, receipt) = model.upscale_with_report(&frame, 5, 3, 10, 6, Execution::Integer, ModelBackend::Dsp).unwrap();
+        let (fallback, receipt) = model
+            .upscale_with_report(&frame, 5, 3, 10, 6, Execution::Integer, ModelBackend::Dsp)
+            .unwrap();
         assert_eq!(fallback, cpu);
         assert_eq!(receipt.backend, ModelBackend::Cpu);
         assert_eq!(receipt.device_dispatches, 0);
@@ -4128,7 +4280,10 @@ mod tests {
         assert_eq!(plan.out_channels, 3);
         assert_eq!(plan.scale, 2);
         assert_eq!(plan.layers.len(), 1);
-        assert_eq!(plan.layers[0].weight_layout, WeightLayout::SignedBytesChannels);
+        assert_eq!(
+            plan.layers[0].weight_layout,
+            WeightLayout::SignedBytesChannels
+        );
         assert_eq!(plan.layers[0].weight_scales.len(), 12);
 
         let frame: Vec<u8> = (0..12 * 10 * 3).map(|i| (i % 251) as u8).collect();
@@ -4321,10 +4476,7 @@ mod tests {
         for y in 8..16 {
             for x in 16..24 {
                 let p = (y * width + x) * 3;
-                assert_eq!(
-                    second_result.frame[p], 200,
-                    "lost the square at ({x}, {y})"
-                );
+                assert_eq!(second_result.frame[p], 200, "lost the square at ({x}, {y})");
             }
         }
         // The moved square's old position holds the background: the motion
@@ -4483,8 +4635,11 @@ mod tests {
         // No accelerator was reported: every accelerator engine is passed
         // over as not present.
         assert_eq!(report.skipped().len(), 3);
-        assert!(report.skipped().iter().all(|skip| skip.engine != Engine::Cpu
-            && skip.reason == npu_scheduler::SkipReason::NotPresent));
+        assert!(report
+            .skipped()
+            .iter()
+            .all(|skip| skip.engine != Engine::Cpu
+                && skip.reason == npu_scheduler::SkipReason::NotPresent));
         // The handoff is the carried tensor at half precision: two bytes
         // per sample.
         assert_eq!(report.handoff_bytes(), (width * height * 3 * 2) as u64);
@@ -4530,9 +4685,7 @@ mod tests {
         let selected = capability_for_plan(&capabilities, Engine::Gpu, Some("gpu/second"))
             .expect("the matching device is available");
         assert_eq!(selected.device_bytes, 8192);
-        assert!(
-            capability_for_plan(&capabilities, Engine::Gpu, Some("gpu/missing")).is_none()
-        );
+        assert!(capability_for_plan(&capabilities, Engine::Gpu, Some("gpu/missing")).is_none());
         assert!(capability_for_plan(&capabilities, Engine::Gpu, None).is_none());
     }
 
@@ -4563,9 +4716,7 @@ mod tests {
 
         // The same sequence produces the same bytes.
         let mut again = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
-        let repeated = again
-            .upscale(None, &frames, width, height, factor)
-            .unwrap();
+        let repeated = again.upscale(None, &frames, width, height, factor).unwrap();
         assert_eq!(output.frame, repeated.frame);
     }
 
@@ -4656,7 +4807,10 @@ mod tests {
                 let local = std::env::var_os("LOCALAPPDATA")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
-                local.join("Programs").join("Disc Library").join("general.safetensors")
+                local
+                    .join("Programs")
+                    .join("Disc Library")
+                    .join("general.safetensors")
             });
         let model = SrModel::load(&weights).expect("load general.safetensors");
         assert_eq!(model.layers.len(), 34);
@@ -4861,8 +5015,7 @@ mod tests {
             crate::media_pipeline::types::MemoryPolicy::Yolo,
             false,
         );
-        let mut enc_4k =
-            crate::media_pipeline::h264::RealH264Encoder::new(3840, 2160, 24, 60_000);
+        let mut enc_4k = crate::media_pipeline::h264::RealH264Encoder::new(3840, 2160, 24, 60_000);
         let enc_t0 = std::time::Instant::now();
         let (idr_4k, _) = enc_4k.encode_yuv420p(&topo, &py, &pu, &pv, 0, true);
         let idr_ms = enc_t0.elapsed().as_secs_f64() * 1000.0;
@@ -4897,8 +5050,8 @@ mod tests {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
             format!(r"{local}\Programs\Disc Library\general.safetensors")
         });
-        let model = SrModel::load(std::path::Path::new(&model_path))
-            .expect("load general.safetensors");
+        let model =
+            SrModel::load(std::path::Path::new(&model_path)).expect("load general.safetensors");
         let report = disc_os_ffi::compute::probe();
         eprintln!(
             "[GPU PROBE] devices={:?}, direct_ml={:?}, gpu={:?}",
@@ -4923,8 +5076,7 @@ mod tests {
         for c in 0..3 {
             for y in 0..h {
                 for x in 0..w {
-                    input[c * h * w + y * w + x] =
-                        ((x * 7 + y * 13 + c * 53) % 256) as f32 / 255.0;
+                    input[c * h * w + y * w + x] = ((x * 7 + y * 13 + c * 53) % 256) as f32 / 255.0;
                 }
             }
         }
@@ -4985,11 +5137,18 @@ mod tests {
             mse += (d as f64) * (d as f64);
         }
         mse /= cpu_cur.len() as f64;
-        let psnr = if mse == 0.0 { 99.0 } else { -10.0 * mse.log10() };
+        let psnr = if mse == 0.0 {
+            99.0
+        } else {
+            -10.0 * mse.log10()
+        };
         eprintln!(
             "[GPU 64x64 ({gpu_id})] cpu={cpu_ms:.1}ms, gpu_cold={gpu_cold_ms:.1}ms, gpu_warm={gpu_warm_ms:.2}ms, max_abs={max_abs:.5}, psnr={psnr:.2} dB"
         );
-        assert!(psnr >= 35.0, "Fused GPU PSNR too low: {psnr:.2} dB (max_abs={max_abs})");
+        assert!(
+            psnr >= 35.0,
+            "Fused GPU PSNR too low: {psnr:.2} dB (max_abs={max_abs})"
+        );
 
         // 2. End-to-end 720x480 -> 1440x1080 on GPU pinned via upscale_rgb24_on_device_report.
         let (dw, dh) = (720usize, 480usize);
@@ -5004,7 +5163,15 @@ mod tests {
         }
         let e0 = std::time::Instant::now();
         let (out1, rec1) = model
-            .upscale_with_report(&dvd_rgb, dw, dh, 1440, 1080, Execution::Float, ModelBackend::Gpu)
+            .upscale_with_report(
+                &dvd_rgb,
+                dw,
+                dh,
+                1440,
+                1080,
+                Execution::Float,
+                ModelBackend::Gpu,
+            )
             .expect("gpu e2e frame 1");
         let cold_ms = e0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(out1.len(), 1440 * 1080 * 3);
@@ -5071,7 +5238,10 @@ mod tests {
         let split_rgb = model
             .finish_npu_raw_f16(&raw0, ow, oh)
             .expect("split npu finish frame");
-        assert_eq!(ref_rgb, split_rgb, "split NPU path must be bit-exact with standard path");
+        assert_eq!(
+            ref_rgb, split_rgb,
+            "split NPU path must be bit-exact with standard path"
+        );
         let _ = scope.close();
 
         // Benchmark 12 overlapped frames: Thread 1 = NPU raw_f16, Thread 2 = CPU finish + BT.709 + CAS + H.264!
@@ -5092,7 +5262,9 @@ mod tests {
                 let _ = m_npu.run_npu_raw_f16(f_ref, dw, dh, None).expect("warm");
                 let wt0 = std::time::Instant::now();
                 for _ in 0..total_frames {
-                    let raw = m_npu.run_npu_raw_f16(f_ref, dw, dh, None).expect("npu iter");
+                    let raw = m_npu
+                        .run_npu_raw_f16(f_ref, dw, dh, None)
+                        .expect("npu iter");
                     tx.send(raw).expect("send raw");
                 }
                 let npu_ms = wt0.elapsed().as_secs_f64() * 1000.0;
@@ -5103,8 +5275,9 @@ mod tests {
             let mut idx = 0u64;
             while let Ok(raw) = rx.recv() {
                 let rgb = model.finish_npu_raw_f16(&raw, ow, oh).expect("finish");
-                let (mut y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p_bt709(&rgb, ow, oh)
-                    .expect("yuv");
+                let (mut y, u, v) =
+                    crate::media_pipeline::color::rgb24_to_yuv420p_bt709(&rgb, ow, oh)
+                        .expect("yuv");
                 crate::media_pipeline::cleanup::cas_luma(&mut y, ow, oh, 0.24);
                 let mut py = vec![16u8; 1920 * 1080];
                 let mut pu = vec![128u8; 960 * 540];

@@ -354,7 +354,7 @@ impl VorbisStreamEncoder {
 
         // 1. Codebooks (4 books: 0 = residue classbook, 1..=3 = coarse/medium/fine scalar VQ).
         w.write_bits(3, 8); // vorbis_codebook_count - 1 = 3 (4 codebooks)
-        // Book 0: residue classbook (4 classes, 1 dimension, uniform 2-bit codes, no VQ).
+                            // Book 0: residue classbook (4 classes, 1 dimension, uniform 2-bit codes, no VQ).
         write_uniform_codebook(&mut w, 1, NUM_CLASSES, 2, None);
         // Book 1: coarse VQ [-32.0 .. +31.0], step 1.0.
         write_uniform_codebook(
@@ -409,7 +409,7 @@ impl VorbisStreamEncoder {
         w.write_bits((PARTITION_SIZE - 1) as u32, 24); // residue_partition_size - 1 = 15
         w.write_bits((NUM_CLASSES - 1) as u32, 6); // residue_classifications - 1 = 3
         w.write_bits(0, 8); // residue_classbook = 0
-        // Cascades: class 0 = 0b000 (silent), class 1 = 0b100 (pass 2), class 2 = 0b110 (passes 1,2), class 3 = 0b111 (passes 0,1,2).
+                            // Cascades: class 0 = 0b000 (silent), class 1 = 0b100 (pass 2), class 2 = 0b110 (passes 1,2), class 3 = 0b111 (passes 0,1,2).
         let cascades: [u8; NUM_CLASSES] = [0b000, 0b100, 0b110, 0b111];
         for &c in &cascades {
             w.write_bits(u32::from(c & 0x07), 3);

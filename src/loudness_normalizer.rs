@@ -141,7 +141,8 @@ impl TwoPole {
     }
 
     fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;
@@ -229,7 +230,13 @@ fn measurement_weights(channels: usize) -> Vec<f64> {
         5 => vec![1.0, 1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
         6 => vec![1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
         7 => vec![
-            1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT, SURROUND_WEIGHT,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            SURROUND_WEIGHT,
+            SURROUND_WEIGHT,
+            SURROUND_WEIGHT,
         ],
         8 => vec![
             1.0,
@@ -448,12 +455,11 @@ impl ResourcePlan {
                 crate::memory_budget::ResourceMode::Standard => {
                     limits.parallel_encodes.min(cpu_cores).max(1)
                 }
-                crate::memory_budget::ResourceMode::Performance => {
-                    (cpu_cores.saturating_mul(3) / 4)
-                        .max(limits.parallel_encodes)
-                        .min(cpu_cores)
-                        .max(1)
-                }
+                crate::memory_budget::ResourceMode::Performance => (cpu_cores.saturating_mul(3)
+                    / 4)
+                .max(limits.parallel_encodes)
+                .min(cpu_cores)
+                .max(1),
                 crate::memory_budget::ResourceMode::Yolo => cpu_cores,
             }
         };
@@ -475,7 +481,10 @@ impl ResourcePlan {
         }
     }
 
-    fn topology(&self, workers_override: Option<usize>) -> crate::media_pipeline::compute::ComputeTopology {
+    fn topology(
+        &self,
+        workers_override: Option<usize>,
+    ) -> crate::media_pipeline::compute::ComputeTopology {
         let policy = match self.mode {
             crate::memory_budget::ResourceMode::Standard => {
                 crate::media_pipeline::types::MemoryPolicy::Standard
@@ -742,35 +751,39 @@ fn probe_flac_header(file: &mut std::fs::File) -> Option<(u64, usize)> {
 fn probe_source_memory(source: &Path, downmix_requested: bool) -> R<SourceMemoryProbe> {
     let meta = std::fs::metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
     if !meta.is_file() {
-        return Err(format!("{}: source is not a regular file", source.display()));
+        return Err(format!(
+            "{}: source is not a regular file",
+            source.display()
+        ));
     }
     let file_bytes = meta.len();
     let mut file = std::fs::File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let mut head = [0u8; 16];
-    let head_len = read_prefix(&mut file, &mut head)
-        .map_err(|e| format!("{}: {e}", source.display()))?;
+    let head_len =
+        read_prefix(&mut file, &mut head).map_err(|e| format!("{}: {e}", source.display()))?;
     let prefix = &head[..head_len];
 
-    let apply_dims = |sample_count: u64, channels: usize, read_multiplier: u64| -> SourceMemoryProbe {
-        let frames = sample_count / (channels.max(1) as u64);
-        let decoded_pcm_bytes = sample_count.saturating_mul(4);
-        let read_peak_bytes = file_bytes
-            .saturating_mul(read_multiplier)
-            .saturating_add(decoded_pcm_bytes);
-        let (eff_samples, eff_channels) = if downmix_requested && channels > 2 {
-            (frames.saturating_mul(2), 2)
-        } else {
-            (sample_count, channels)
+    let apply_dims =
+        |sample_count: u64, channels: usize, read_multiplier: u64| -> SourceMemoryProbe {
+            let frames = sample_count / (channels.max(1) as u64);
+            let decoded_pcm_bytes = sample_count.saturating_mul(4);
+            let read_peak_bytes = file_bytes
+                .saturating_mul(read_multiplier)
+                .saturating_add(decoded_pcm_bytes);
+            let (eff_samples, eff_channels) = if downmix_requested && channels > 2 {
+                (frames.saturating_mul(2), 2)
+            } else {
+                (sample_count, channels)
+            };
+            let work_peak_bytes = working_memory_bytes(eff_samples, eff_channels, 0)
+                .max(decoded_pcm_bytes.saturating_add(eff_samples.saturating_mul(4)));
+            SourceMemoryProbe {
+                read_peak_bytes,
+                work_peak_bytes,
+                sample_count: eff_samples,
+                frames,
+            }
         };
-        let work_peak_bytes = working_memory_bytes(eff_samples, eff_channels, 0)
-            .max(decoded_pcm_bytes.saturating_add(eff_samples.saturating_mul(4)));
-        SourceMemoryProbe {
-            read_peak_bytes,
-            work_peak_bytes,
-            sample_count: eff_samples,
-            frames,
-        }
-    };
 
     if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
         if let Some((samples, ch)) = probe_wav_header(&mut file, file_bytes, source)? {
@@ -1211,7 +1224,10 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
 /// mean-square power of the Stage 1 survivors, minus `relative_gate_lu` (10 LU).
 /// Stage 2 drops every block below the relative threshold, and integrated
 /// loudness is computed from the linear mean power of the Stage 2 survivors.
-fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
+fn gate_integrated_powers(
+    block_powers: &[f64],
+    settings: &MeasureSettings,
+) -> (Option<f64>, usize) {
     let abs_passing: Vec<f64> = block_powers
         .iter()
         .copied()
@@ -1315,10 +1331,7 @@ fn measure_planes(
 
     let momentary_powers = window_mean_powers(&power, momentary, hop);
     let (integrated_lufs, gated_blocks) = gate_integrated_powers(&momentary_powers, settings);
-    let max_momentary = momentary_powers
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
+    let max_momentary = momentary_powers.iter().copied().fold(0.0f64, f64::max);
     let max_momentary_lufs = if momentary_powers.is_empty() {
         None
     } else {
@@ -1326,10 +1339,7 @@ fn measure_planes(
     };
 
     let short_term_powers = window_mean_powers(&power, short_term, hop);
-    let max_short_term = short_term_powers
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
+    let max_short_term = short_term_powers.iter().copied().fold(0.0f64, f64::max);
     let max_short_term_lufs = if short_term_powers.is_empty() {
         None
     } else {
@@ -1386,7 +1396,9 @@ pub fn check_measure_settings(settings: &MeasureSettings) -> R<()> {
         return Err("the relative gate step must be a finite number at least 0".to_string());
     }
     if !settings.range_relative_gate_lu.is_finite() || settings.range_relative_gate_lu < 0.0 {
-        return Err("the loudness-range relative gate step must be a finite number at least 0".to_string());
+        return Err(
+            "the loudness-range relative gate step must be a finite number at least 0".to_string(),
+        );
     }
     if !settings.range_low_percentile.is_finite()
         || !settings.range_high_percentile.is_finite()
@@ -1549,7 +1561,8 @@ fn shape_range(
     }
 
     let depth = 1.0 - 1.0 / ratio;
-    let threshold = if settings.target_range_lu > 0.0 && ratio * settings.target_range_lu >= spread {
+    let threshold = if settings.target_range_lu > 0.0 && ratio * settings.target_range_lu >= spread
+    {
         low + (ratio * settings.target_range_lu - spread) / (ratio - 1.0)
     } else {
         low
@@ -1691,7 +1704,11 @@ fn limit_to_ceiling(
         } else {
             0.0
         },
-        trim_db: if trim < 1.0 { -20.0 * trim.log10() } else { 0.0 },
+        trim_db: if trim < 1.0 {
+            -20.0 * trim.log10()
+        } else {
+            0.0
+        },
     };
     Ok((limited, receipt))
 }
@@ -1860,7 +1877,11 @@ fn downmix(samples: &[f32], channels: usize) -> Vec<f32> {
             surround += f64::from(samples[frame * channels + channel]);
             count += 1;
         }
-        let surround = if count == 0 { 0.0 } else { surround / count as f64 };
+        let surround = if count == 0 {
+            0.0
+        } else {
+            surround / count as f64
+        };
         out.push((left + share * centre + share * surround) as f32);
         out.push((right + share * centre + share * surround) as f32);
     }
@@ -1888,8 +1909,7 @@ fn normalize_once(
     let weights = measurement_weights(channels);
     let power = frame_power(&planes, &weights);
     let peaks = peaks_of(&boosted, channels, &request.measure, topology)?;
-    let boosted_reading =
-        measure_planes(&planes, channels, sample_rate, &request.measure, peaks)?;
+    let boosted_reading = measure_planes(&planes, channels, sample_rate, &request.measure, peaks)?;
     drop(planes);
 
     let (shaped, ratio) = shape_range(
@@ -2175,7 +2195,9 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                 } else if f.fract() != 0.0 {
                     Err(format!("{key} carries {f}, which is not a whole number"))
                 } else if f >= 18_446_744_073_709_551_616.0 {
-                    Err(format!("{key} carries {f}, which exceeds whole-number range"))
+                    Err(format!(
+                        "{key} carries {f}, which exceeds whole-number range"
+                    ))
                 } else {
                     Ok(Some(f as u64))
                 }
@@ -2307,19 +2329,26 @@ fn request_of(input: &Value) -> R<Request> {
     process.limit = flag_of(input, "limit", true)?;
     if let Some(value) = number_of(input, "attack_ms")? {
         if !value.is_finite() || value < 0.0 {
-            return Err("the limiter attack must be a finite number at least 0 milliseconds".to_string());
+            return Err(
+                "the limiter attack must be a finite number at least 0 milliseconds".to_string(),
+            );
         }
         process.attack_ms = value;
     }
     if let Some(value) = number_of(input, "release_ms")? {
         if !value.is_finite() || value < 0.0 {
-            return Err("the limiter release must be a finite number at least 0 milliseconds".to_string());
+            return Err(
+                "the limiter release must be a finite number at least 0 milliseconds".to_string(),
+            );
         }
         process.release_ms = value;
     }
     if let Some(value) = number_of(input, "lookahead_ms")? {
         if !value.is_finite() || value < 0.0 {
-            return Err("the limiter look-ahead must be a finite number at least 0 milliseconds".to_string());
+            return Err(
+                "the limiter look-ahead must be a finite number at least 0 milliseconds"
+                    .to_string(),
+            );
         }
         process.lookahead_ms = value;
     }
@@ -2327,7 +2356,10 @@ fn request_of(input: &Value) -> R<Request> {
     process.shape_range = flag_of(input, "shape_range", false)?;
     if let Some(value) = number_of(input, "target_range_lu")? {
         if !value.is_finite() || value < 0.0 {
-            return Err("the loudness-range target must be a finite number at least 0 loudness units".to_string());
+            return Err(
+                "the loudness-range target must be a finite number at least 0 loudness units"
+                    .to_string(),
+            );
         }
         process.target_range_lu = value;
         if process.target_range_lu > 0.0 && !explicit_shape_range {
@@ -2353,14 +2385,17 @@ fn request_of(input: &Value) -> R<Request> {
         if value == 0 {
             return Err("the true-peak kernel half length must be at least 1".to_string());
         }
-        let half = usize::try_from(value)
-            .map_err(|_| "the true-peak kernel half length exceeds host address range".to_string())?;
+        let half = usize::try_from(value).map_err(|_| {
+            "the true-peak kernel half length exceeds host address range".to_string()
+        })?;
         process.peak_kernel_half = half;
         measure.peak_kernel_half = half;
     }
     if let Some(value) = number_of(input, "peak_kernel_window")? {
         if !value.is_finite() || value < 0.0 {
-            return Err("the true-peak kernel window must be a finite number at least 0".to_string());
+            return Err(
+                "the true-peak kernel window must be a finite number at least 0".to_string(),
+            );
         }
         process.peak_kernel_window = value;
         measure.peak_kernel_window = value;
@@ -2870,12 +2905,11 @@ fn decode_and_reserve_source<'a>(
         } else {
             (track.samples.len() as u64, track.channels)
         };
-        let exact_working_bytes = working_memory_bytes(eff_samples, eff_channels, video_bytes)
-            .max(
-                ((track.samples.len() as u64).saturating_mul(4))
-                    .saturating_add(eff_samples.saturating_mul(4))
-                    .saturating_add(video_bytes),
-            );
+        let exact_working_bytes = working_memory_bytes(eff_samples, eff_channels, video_bytes).max(
+            ((track.samples.len() as u64).saturating_mul(4))
+                .saturating_add(eff_samples.saturating_mul(4))
+                .saturating_add(video_bytes),
+        );
         plan.check_working_memory(exact_working_bytes, "loudness_normalizer:working")?;
 
         match reservation.resize("loudness_normalizer:working", exact_working_bytes) {
@@ -3008,13 +3042,8 @@ fn normalize_source(
             }
         } else {
             if working_peak_bytes > 0 {
-                plan.check_working_memory(
-                    working_peak_bytes,
-                    "loudness_normalizer:ceiling_retry",
-                )?;
-                match reservation
-                    .resize("loudness_normalizer:ceiling_retry", working_peak_bytes)
-                {
+                plan.check_working_memory(working_peak_bytes, "loudness_normalizer:ceiling_retry")?;
+                match reservation.resize("loudness_normalizer:ceiling_retry", working_peak_bytes) {
                     Ok(()) => {}
                     Err(ResizeFailure::OverCeiling(err)) => return Err(err),
                     Err(ResizeFailure::Contention) => {
@@ -3235,7 +3264,9 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
             return Err(format!("Unknown loudness_normalizer field {key:?}"));
         }
         if value.is_null() {
-            return Err(format!("The loudness_normalizer field {key:?} carries null"));
+            return Err(format!(
+                "The loudness_normalizer field {key:?} carries null"
+            ));
         }
     }
     // A saved document carries no source of its own: every request supplies
@@ -3287,7 +3318,8 @@ mod tests {
         let frames = (seconds * sample_rate as f64) as usize;
         let mut out = Vec::with_capacity(frames * channels);
         for frame in 0..frames {
-            let value = amplitude * (2.0 * PI * frequency * frame as f64 / sample_rate as f64).sin();
+            let value =
+                amplitude * (2.0 * PI * frequency * frame as f64 / sample_rate as f64).sin();
             for _ in 0..channels {
                 out.push(value as f32);
             }
@@ -3355,8 +3387,7 @@ mod tests {
         );
         // Compare directly against crate::planner::measure_soundtrack.
         let f64_samples: Vec<f64> = samples.iter().map(|&v| f64::from(v)).collect();
-        let master_ref =
-            crate::planner::measure_soundtrack(&f64_samples, 2, 48000).unwrap();
+        let master_ref = crate::planner::measure_soundtrack(&f64_samples, 2, 48000).unwrap();
         let master_lufs = master_ref.integrated.unwrap();
         assert!(
             (var_lufs - master_lufs).abs() < 0.05,
@@ -3466,8 +3497,7 @@ mod tests {
         let frames = 4800;
         let mut samples = Vec::with_capacity(frames * 2);
         for frame in 0..frames {
-            let value = 0.7f64
-                * (2.0 * PI * frequency * frame as f64 / sample_rate as f64).sin()
+            let value = 0.7f64 * (2.0 * PI * frequency * frame as f64 / sample_rate as f64).sin()
                 + 0.7 * (2.0 * PI * frequency * 2.0 * frame as f64 / sample_rate as f64).sin();
             samples.push(value as f32);
             samples.push(value as f32);
@@ -3733,9 +3763,16 @@ mod tests {
         let stray: Vec<_> = std::fs::read_dir(&dir.path)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".loudness-stage-")
+            })
             .collect();
-        assert!(stray.is_empty(), "stray staging files left behind: {stray:?}");
+        assert!(
+            stray.is_empty(),
+            "stray staging files left behind: {stray:?}"
+        );
     }
 
     #[test]
@@ -3812,7 +3849,10 @@ mod tests {
             "overwrite": true,
         }))
         .expect_err("aliased cross-index batch collision must be refused");
-        assert!(alias_err.contains("collides with batch source"), "{alias_err}");
+        assert!(
+            alias_err.contains("collides with batch source"),
+            "{alias_err}"
+        );
         assert_eq!(std::fs::read(&a_norm_wav).unwrap(), original_a_norm);
     }
 
@@ -3860,7 +3900,11 @@ mod tests {
                 "bitrate_kbps": bitrate,
             }))
             .unwrap_or_else(|e| panic!("{ext}@{bitrate} failed: {e}"));
-            assert_eq!(doc["summary"]["written"], json!(1), "{ext}@{bitrate}: {doc}");
+            assert_eq!(
+                doc["summary"]["written"],
+                json!(1),
+                "{ext}@{bitrate}: {doc}"
+            );
             assert!(out.is_file(), "{ext}@{bitrate} output must exist");
             let reported_tp = doc["files"][0]["true_peak_after_dbtp"].as_f64().unwrap();
             assert!(
@@ -3889,8 +3933,15 @@ mod tests {
         let stray: Vec<_> = std::fs::read_dir(&dir.path)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".loudness-stage-")
+            })
             .collect();
-        assert!(stray.is_empty(), "stray staging files left behind: {stray:?}");
+        assert!(
+            stray.is_empty(),
+            "stray staging files left behind: {stray:?}"
+        );
     }
 }

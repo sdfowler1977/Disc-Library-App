@@ -117,7 +117,10 @@ pub fn bench(
     }
     let start = Instant::now();
     let (result, receipt) = crate::accelerator::benchmark(&pixels, width, height, scale, request)?;
-    let elapsed_us = receipt["elapsed_us"].as_u64().map(u128::from).unwrap_or_else(|| start.elapsed().as_micros());
+    let elapsed_us = receipt["elapsed_us"]
+        .as_u64()
+        .map(u128::from)
+        .unwrap_or_else(|| start.elapsed().as_micros());
     let reference = crate::accelerator::cpu_reference(&pixels, width, height, scale, 3)?;
     if reference.len() != result.len() {
         return Err("CPU reference dimensions differ".into());
@@ -219,17 +222,23 @@ fn parsed_args(
         ("--accel-halo", "halo"),
         ("--accel-budget-ms", "budget"),
     ];
-    let frame = a.iter().any(|value| matches!(value.as_str(), "--accel-probe" | "--accel-bench"));
+    let frame = a
+        .iter()
+        .any(|value| matches!(value.as_str(), "--accel-probe" | "--accel-bench"));
     let mut i = 1;
     while i < a.len() {
-        let found = flags.iter().enumerate().chain(frame.then_some((0, &("--backend", "accelerator")))).find_map(|(n, (flag, field))| {
-            if a[i] == *flag {
-                Some((n, *flag, *field, None))
-            } else {
-                a[i].strip_prefix(&format!("{flag}="))
-                    .map(|value| (n, *flag, *field, Some(value)))
-            }
-        });
+        let found = flags
+            .iter()
+            .enumerate()
+            .chain(frame.then_some((0, &("--backend", "accelerator"))))
+            .find_map(|(n, (flag, field))| {
+                if a[i] == *flag {
+                    Some((n, *flag, *field, None))
+                } else {
+                    a[i].strip_prefix(&format!("{flag}="))
+                        .map(|value| (n, *flag, *field, Some(value)))
+                }
+            });
         if let Some((n, flag, field, attached)) = found {
             if seen[n] {
                 return Err(format!("Duplicate {flag}"));
@@ -350,27 +359,41 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
         }
         "accelerator.bench" => {
             let mut options = crate::accelerator::options();
-            let scoped = ["backend", "accelerator", "tile", "halo", "budget_ms"].iter().any(|key| args.get(*key).is_some());
+            let scoped = ["backend", "accelerator", "tile", "halo", "budget_ms"]
+                .iter()
+                .any(|key| args.get(*key).is_some());
             let requested = match (args.get("backend"), args.get("accelerator")) {
                 (Some(_), Some(_)) => return Err("Duplicate accelerator selection".into()),
-                (Some(value), None) | (None, Some(value)) => Some(value.as_str().ok_or("Invalid accelerator")?),
+                (Some(value), None) | (None, Some(value)) => {
+                    Some(value.as_str().ok_or("Invalid accelerator")?)
+                }
                 (None, None) => None,
             };
-            if let Some(value) = requested { options.accelerator = value.into(); }
-            if let Some(value) = args.get("tile") { options.tile = usize::try_from(value.as_u64().ok_or("Invalid tile")?).map_err(|_| "Invalid tile")?; }
-            if let Some(value) = args.get("halo") { options.halo = usize::try_from(value.as_u64().ok_or("Invalid halo")?).map_err(|_| "Invalid halo")?; }
-            if let Some(value) = args.get("budget_ms") { options.budget_ms = value.as_f64().ok_or("Invalid budget_ms")?; }
+            if let Some(value) = requested {
+                options.accelerator = value.into();
+            }
+            if let Some(value) = args.get("tile") {
+                options.tile = usize::try_from(value.as_u64().ok_or("Invalid tile")?)
+                    .map_err(|_| "Invalid tile")?;
+            }
+            if let Some(value) = args.get("halo") {
+                options.halo = usize::try_from(value.as_u64().ok_or("Invalid halo")?)
+                    .map_err(|_| "Invalid halo")?;
+            }
+            if let Some(value) = args.get("budget_ms") {
+                options.budget_ms = value.as_f64().ok_or("Invalid budget_ms")?;
+            }
             bench(
-            Path::new(args["input"].as_str().ok_or("Missing input")?),
-            Path::new(args["out"].as_str().ok_or("Missing out")?),
-            usize::try_from(match args.get("scale") {
-                Some(v) => v.as_u64().ok_or("Invalid scale")?,
-                None => 2,
-            })
-            .map_err(|_| "Invalid scale")?,
-            scoped.then_some(&options),
-        )
-        },
+                Path::new(args["input"].as_str().ok_or("Missing input")?),
+                Path::new(args["out"].as_str().ok_or("Missing out")?),
+                usize::try_from(match args.get("scale") {
+                    Some(v) => v.as_u64().ok_or("Invalid scale")?,
+                    None => 2,
+                })
+                .map_err(|_| "Invalid scale")?,
+                scoped.then_some(&options),
+            )
+        }
         _ => Err("Unknown accelerator method".into()),
     }
 }

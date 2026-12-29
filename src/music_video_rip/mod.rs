@@ -247,8 +247,7 @@ pub(crate) fn resource_budget_summary(
 ) -> Value {
     let limits = policy.runtime_limits();
     let ceiling = policy.system_ceiling();
-    let (configured_workers, worker_source) =
-        resolve_configured_workers(policy, requested_workers);
+    let (configured_workers, worker_source) = resolve_configured_workers(policy, requested_workers);
     json!({
         "mode": policy.mode.key(),
         "ceiling_bytes": if ceiling == UNBOUNDED_CEILING { Value::Null } else { json!(ceiling) },
@@ -694,14 +693,19 @@ fn detect_settings_from(request: &RipRequest) -> R<DetectSettings> {
 /// Refuse a detection setting that cannot be measured with.
 fn check_detect_settings(settings: &DetectSettings) -> R<()> {
     if settings.peak_tolerance > u32::from(u8::MAX) {
-        return Err("music_video_rip: peak_tolerance must be in the spectral bin range 0..=255".into());
+        return Err(
+            "music_video_rip: peak_tolerance must be in the spectral bin range 0..=255".into(),
+        );
     }
-    if settings.black_luma > 255 || settings.shot_change_level > 255
-        || settings.still_level > 255 || settings.overlay_change_level > 255
+    if settings.black_luma > 255
+        || settings.shot_change_level > 255
+        || settings.still_level > 255
+        || settings.overlay_change_level > 255
     {
         return Err("music_video_rip: luma and picture differences must be in 0..=255".into());
     }
-    if settings.peak_floor_percent > 100 || settings.spectral_change_percent > 100
+    if settings.peak_floor_percent > 100
+        || settings.spectral_change_percent > 100
         || settings.title_card_extreme_percent > 100
     {
         return Err("music_video_rip: percentages must be in 0..=100".into());
@@ -776,7 +780,10 @@ fn check_detect_settings(settings: &DetectSettings) -> R<()> {
         return Err("music_video_rip: peaks_per_frame must be at least 1".into());
     }
     if settings.level_window_ms == 0 || settings.level_hop_ms == 0 || settings.frame_hop_ms == 0 {
-        return Err("music_video_rip: level_window_ms, level_hop_ms and frame_hop_ms must be above zero".into());
+        return Err(
+            "music_video_rip: level_window_ms, level_hop_ms and frame_hop_ms must be above zero"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -843,7 +850,8 @@ fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         "evidence": ["silence", "spectrum_change", "beat", "opening_repeat", "shot_change", "title_card", "letterbox_change", "overlay_change"],
     });
     let detection = serde_json::to_value(settings).map_err(|e| e.to_string())?;
-    if let (Some(defaults), Value::Object(fields)) = (report["defaults"].as_object_mut(), detection) {
+    if let (Some(defaults), Value::Object(fields)) = (report["defaults"].as_object_mut(), detection)
+    {
         defaults.extend(fields);
     }
     Ok(report)
@@ -853,7 +861,8 @@ fn status(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let input = input_path(request)?;
     let policy = crate::memory_budget::shared_system_policy();
-    let detection = detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
+    let detection =
+        detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
     let workers = detection.workers_used.max(1);
     Ok(json!({
         "action": "detect",
@@ -915,7 +924,10 @@ fn identify_action(request: &RipRequest) -> R<Value> {
 /// Report the words of a song, and write them beside the file when asked.
 fn lyrics_action(request: &RipRequest) -> R<Value> {
     let input = input_path(request)?;
-    let source = request.lyrics_source.as_deref().unwrap_or(DEFAULT_LYRICS_SOURCE);
+    let source = request
+        .lyrics_source
+        .as_deref()
+        .unwrap_or(DEFAULT_LYRICS_SOURCE);
     let overwrite = request.overwrite.unwrap_or(DEFAULT_OVERWRITE);
     let found = lyrics::read_for(&input, source)?;
     let mut written = None;
@@ -960,17 +972,29 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         .unwrap_or_else(|| DEFAULT_NAME_TEMPLATE.to_owned());
     let write_tags = request.write_tags.unwrap_or(DEFAULT_WRITE_TAGS);
     let write_cover = write_tags && request.write_cover.unwrap_or(DEFAULT_WRITE_COVER);
-    let write_sidecar = request.write_lyrics_sidecar.unwrap_or(DEFAULT_WRITE_LYRICS_SIDECAR);
+    let write_sidecar = request
+        .write_lyrics_sidecar
+        .unwrap_or(DEFAULT_WRITE_LYRICS_SIDECAR);
     let overwrite = request.overwrite.unwrap_or(DEFAULT_OVERWRITE);
-    let lyrics_source = request.lyrics_source.as_deref().unwrap_or(DEFAULT_LYRICS_SOURCE);
+    let lyrics_source = request
+        .lyrics_source
+        .as_deref()
+        .unwrap_or(DEFAULT_LYRICS_SOURCE);
     let catalog = catalog_dir(request)?;
-    let video_bitrate = request.video_bitrate_kbps.unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS);
-    let audio_bitrate = request.audio_bitrate_kbps.unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS);
+    let video_bitrate = request
+        .video_bitrate_kbps
+        .unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS);
+    let audio_bitrate = request
+        .audio_bitrate_kbps
+        .unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS);
 
     let policy = crate::memory_budget::shared_system_policy();
-    let detection = detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
+    let detection =
+        detect::detect_with_policy_and_workers(&input, settings, &policy, request.workers)?;
     if detection.segments.is_empty() {
-        return Err("music_video_rip: no clips meet the requested duration and detection settings".into());
+        return Err(
+            "music_video_rip: no clips meet the requested duration and detection settings".into(),
+        );
     }
     let tags = identify::read_tags(&input)?;
     let identity = identify::from_tags(&input, catalog.as_deref(), &tags)?;
@@ -1075,8 +1099,13 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let reencode_topology =
         reencode::topology_for_clip_workers(&policy, workers, worker_source == "sequential");
     let run_one = |plan: &ClipPlan| -> R<Value> {
-        let _cover_lease = acquire_budget(&policy, "clip_cover",
-            cover.as_ref().map_or(0, |art| (art.data.len() as u64).saturating_mul(4)))?;
+        let _cover_lease = acquire_budget(
+            &policy,
+            "clip_cover",
+            cover
+                .as_ref()
+                .map_or(0, |art| (art.data.len() as u64).saturating_mul(4)),
+        )?;
         let mut tags = plan.track_tags.clone();
         tags.cover = cover.clone();
         let staged = StagedOutput::new(&plan.target)?;
@@ -1113,8 +1142,13 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         }
         if let Some(expected) = &cover {
             let written = identify::read_tags(&staged.path)?.cover;
-            if !outcome.cover_written || written.as_ref().map(|art| &art.data) != Some(&expected.data) {
-                return Err(format!("Cover art did not survive writing {}", plan.target.display()));
+            if !outcome.cover_written
+                || written.as_ref().map(|art| &art.data) != Some(&expected.data)
+            {
+                return Err(format!(
+                    "Cover art did not survive writing {}",
+                    plan.target.display()
+                ));
             }
         }
         staged.publish(&plan.target, overwrite)?;
@@ -1255,24 +1289,20 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
                         .sum()
                 })
                 .unwrap_or(0);
-            let any_hw = response["clips"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter().any(|c| {
-                        c["execution_receipt"]["hardware_accelerated"]
-                            .as_bool()
-                            .unwrap_or(false)
-                    })
-                });
-            let any_fallback = response["clips"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter().any(|c| {
-                        c["execution_receipt"]["fallback_used"]
-                            .as_bool()
-                            .unwrap_or(false)
-                    })
-                });
+            let any_hw = response["clips"].as_array().is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c["execution_receipt"]["hardware_accelerated"]
+                        .as_bool()
+                        .unwrap_or(false)
+                })
+            });
+            let any_fallback = response["clips"].as_array().is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    c["execution_receipt"]["fallback_used"]
+                        .as_bool()
+                        .unwrap_or(false)
+                })
+            });
             let fallback_reason = response["clips"].as_array().and_then(|arr| {
                 arr.iter().find_map(|c| {
                     c["execution_receipt"]["fallback_reason"]
@@ -1297,7 +1327,10 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 }
 
 fn output_size(path: &Path) -> R<u64> {
-    let bytes = path.metadata().map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?.len();
+    let bytes = path
+        .metadata()
+        .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?
+        .len();
     if bytes == 0 {
         return Err(format!("No media was written to {}", path.display()));
     }
@@ -1360,12 +1393,21 @@ fn container_for(request: &RipRequest, input: &Path) -> R<cut::Container> {
 }
 
 /// The cover art written into the clips.
-fn cover_for(request: &RipRequest, input: &Path, embedded: Option<CoverImage>, policy: &BudgetPolicy, lease: &mut BudgetLease) -> R<Option<CoverImage>> {
+fn cover_for(
+    request: &RipRequest,
+    input: &Path,
+    embedded: Option<CoverImage>,
+    policy: &BudgetPolicy,
+    lease: &mut BudgetLease,
+) -> R<Option<CoverImage>> {
     let path = match request.cover_path.as_deref() {
         Some(value) => PathBuf::from(value),
         None => {
-            if let Some(sidecar) = ["jpg", "jpeg", "png"].iter()
-                .map(|ext| input.with_extension(ext)).find(|p| p.is_file()) {
+            if let Some(sidecar) = ["jpg", "jpeg", "png"]
+                .iter()
+                .map(|ext| input.with_extension(ext))
+                .find(|p| p.is_file())
+            {
                 sidecar
             } else {
                 let cover = embedded.filter(|art| !art.data.is_empty());
@@ -1377,14 +1419,17 @@ fn cover_for(request: &RipRequest, input: &Path, embedded: Option<CoverImage>, p
         }
     };
     reject_parent_dir(&path)?;
-    let mut file = std::fs::File::open(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut file =
+        std::fs::File::open(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     lease.grow(policy, "source_cover", size)?;
     let size = usize::try_from(size).map_err(|_| "Cover exceeds addressable memory")?;
     let mut data = Vec::new();
-    data.try_reserve_exact(size).map_err(|e| format!("Cannot allocate cover: {e}"))?;
+    data.try_reserve_exact(size)
+        .map_err(|e| format!("Cannot allocate cover: {e}"))?;
     data.resize(size, 0);
-    file.read_exact(&mut data).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    file.read_exact(&mut data)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let mime = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -1426,7 +1471,13 @@ fn render_name(template: &str, index: usize, title: &str, artist: &str, album: &
         let close = after.find('}').ok_or_else(|| {
             format!("music_video_rip: the name template has an unclosed placeholder at byte {open}")
         })?;
-        out.push_str(&render_placeholder(&after[..close], index, title, artist, album)?);
+        out.push_str(&render_placeholder(
+            &after[..close],
+            index,
+            title,
+            artist,
+            album,
+        )?);
         rest = &after[close + 1..];
     }
     out.push_str(rest);
@@ -1484,15 +1535,18 @@ fn render_placeholder(
 fn sanitize_name(name: &str) -> String {
     let mut cleaned = String::with_capacity(name.len());
     for character in name.chars() {
-        cleaned.push(if character.is_control()
-            || matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) {
-            ' '
-        } else {
-            character
-        });
+        cleaned.push(
+            if character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+            {
+                ' '
+            } else {
+                character
+            },
+        );
     }
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -1529,7 +1583,10 @@ fn check_output_target(target: &Path, overwrite: bool) -> R<()> {
             ));
         }
         if !metadata.is_file() {
-            return Err(format!("music_video_rip: {} is not a regular file", target.display()));
+            return Err(format!(
+                "music_video_rip: {} is not a regular file",
+                target.display()
+            ));
         }
         if !overwrite {
             return Err(format!(
@@ -1542,8 +1599,9 @@ fn check_output_target(target: &Path, overwrite: bool) -> R<()> {
 }
 
 fn protect_input(input: &Path, target: &Path) -> R<()> {
-    if target.exists() && input.canonicalize().map_err(|e| e.to_string())?
-        == target.canonicalize().map_err(|e| e.to_string())?
+    if target.exists()
+        && input.canonicalize().map_err(|e| e.to_string())?
+            == target.canonicalize().map_err(|e| e.to_string())?
     {
         return Err("music_video_rip: an output cannot replace the input recording".into());
     }
@@ -1580,7 +1638,8 @@ impl StagedOutput {
             std::fs::rename(&self.path, target)
         } else {
             disc_os_ffi::fs::atomic_move_no_replace(&self.path, target)
-        }.map_err(|e| format!("Cannot publish {}: {e}", target.display()))
+        }
+        .map_err(|e| format!("Cannot publish {}: {e}", target.display()))
     }
 }
 
@@ -1594,9 +1653,13 @@ impl Drop for StagedOutput {
 fn write_protected_file(target: &Path, contents: &[u8], overwrite: bool) -> R<()> {
     check_output_target(target, overwrite)?;
     let staged = StagedOutput::new(target)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&staged.path)
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged.path)
         .map_err(|e| format!("Cannot stage {}: {e}", target.display()))?;
-    file.write_all(contents).and_then(|_| file.flush())
+    file.write_all(contents)
+        .and_then(|_| file.flush())
         .map_err(|e| format!("Cannot write {}: {e}", target.display()))?;
     drop(file);
     staged.publish(target, overwrite)
@@ -1643,8 +1706,14 @@ mod tests {
 
     #[test]
     fn a_name_template_is_rendered() {
-        let name = render_name("{index:02} - {artist} - {title}", 3, "The Song", "The Artist", "The Album")
-            .expect("the name renders");
+        let name = render_name(
+            "{index:02} - {artist} - {title}",
+            3,
+            "The Song",
+            "The Artist",
+            "The Album",
+        )
+        .expect("the name renders");
         assert_eq!(name, "03 - The Artist - The Song");
     }
 
@@ -1657,7 +1726,8 @@ mod tests {
 
     #[test]
     fn a_parent_directory_in_a_path_is_refused() {
-        let error = reject_parent_dir(Path::new("/tmp/../etc/passwd")).expect_err("the path escapes");
+        let error =
+            reject_parent_dir(Path::new("/tmp/../etc/passwd")).expect_err("the path escapes");
         assert!(error.contains(".."));
     }
 
@@ -1677,7 +1747,8 @@ mod tests {
         std::fs::write(&target, b"held").expect("the file is written");
         let error = safe_output_path(&directory, "clip.mp4", false).expect_err("the file is there");
         assert!(error.contains("already there"));
-        let allowed = safe_output_path(&directory, "clip.mp4", true).expect("writing over is allowed");
+        let allowed =
+            safe_output_path(&directory, "clip.mp4", true).expect("writing over is allowed");
         assert_eq!(allowed, target);
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -1734,7 +1805,10 @@ mod tests {
     fn the_saved_defaults_are_the_ones_the_operation_reads() {
         for field in SAVED_DEFAULT_FIELDS {
             assert!(
-                !matches!(*field, "action" | "input" | "output" | "output_dir" | "cover_path"),
+                !matches!(
+                    *field,
+                    "action" | "input" | "output" | "output_dir" | "cover_path"
+                ),
                 "{field} names one run and is not a saved default"
             );
         }

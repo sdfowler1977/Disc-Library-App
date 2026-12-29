@@ -14,12 +14,11 @@ mod studio_mixer_widgets;
 
 use studio_mixer_widgets::{
     canonical_json, forbidden_label, parse_declaration, parse_json, parse_json_declaration,
-    sha256_hex, version_number, Json, StudioAudioMixer, StudioMode, TimelineScopes,
-    TimelineState, AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_FILE, AUDIO_MIXER_WIDGET_ID,
-    FADER_DEFAULT_DB, MIXER_MONITOR_COMMAND, MIXER_RESET_COMMAND,
-    SYNC_OFFSET_DEFAULT_MS, TIMELINE_CUT_COMMAND, TIMELINE_RIPPLE_COMMAND,
-    TIMELINE_RESET_COMMAND, TIMELINE_SCOPES_SOURCE, TIMELINE_SCOPES_WIDGET_FILE,
-    TIMELINE_SCOPES_WIDGET_ID, WIDGET_CATALOG, WIDGET_CATALOG_NAME,
+    sha256_hex, version_number, Json, StudioAudioMixer, StudioMode, TimelineScopes, TimelineState,
+    AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_FILE, AUDIO_MIXER_WIDGET_ID, FADER_DEFAULT_DB,
+    MIXER_MONITOR_COMMAND, MIXER_RESET_COMMAND, SYNC_OFFSET_DEFAULT_MS, TIMELINE_CUT_COMMAND,
+    TIMELINE_RESET_COMMAND, TIMELINE_RIPPLE_COMMAND, TIMELINE_SCOPES_SOURCE,
+    TIMELINE_SCOPES_WIDGET_FILE, TIMELINE_SCOPES_WIDGET_ID, WIDGET_CATALOG, WIDGET_CATALOG_NAME,
     WIDGET_CATALOG_SCHEMA, ZOOM_DEFAULT_SCALE,
 };
 
@@ -41,9 +40,7 @@ fn sine(frequency: f64, amplitude: f64, seconds: f64, sample_rate: u32) -> Vec<f
     (0..total)
         .map(|index| {
             amplitude
-                * (2.0 * std::f64::consts::PI * frequency * index as f64
-                    / sample_rate as f64)
-                .sin()
+                * (2.0 * std::f64::consts::PI * frequency * index as f64 / sample_rate as f64).sin()
         })
         .collect()
 }
@@ -115,10 +112,7 @@ fn the_timeline_scopes_declaration_parses() {
     assert_eq!(declaration.id, TIMELINE_SCOPES_WIDGET_ID);
     assert_eq!(declaration.title, "Timeline and Scopes");
     assert!(!declaration.labels.is_empty());
-    assert_eq!(
-        declaration.state_matrix,
-        vec!["empty", "playing", "paused"]
-    );
+    assert_eq!(declaration.state_matrix, vec!["empty", "playing", "paused"]);
     assert_eq!(
         declaration.commands(),
         vec![
@@ -153,7 +147,11 @@ fn every_declaration_slot_matches_the_catalog_position_by_position() {
             assert_eq!(slot.optional, expected.optional);
             assert_eq!(
                 slot.nesting,
-                expected.nesting.iter().map(|entry| entry.to_string()).collect::<Vec<_>>(),
+                expected
+                    .nesting
+                    .iter()
+                    .map(|entry| entry.to_string())
+                    .collect::<Vec<_>>(),
                 "slot {} nests what the catalog says",
                 slot.id
             );
@@ -171,7 +169,13 @@ fn the_catalog_constants_name_the_product_contract() {
             .iter()
             .map(|slot| slot.id)
             .collect::<Vec<_>>(),
-        vec!["content", "decoration", "status", "actions", "future_extensions"]
+        vec![
+            "content",
+            "decoration",
+            "status",
+            "actions",
+            "future_extensions"
+        ]
     );
     assert_eq!(
         WIDGET_CATALOG[4].nesting,
@@ -256,7 +260,10 @@ fn the_digest_of_each_declaration_is_its_own() {
         }
         let canonical = canonical_json(&body);
         let computed = format!("sha256:{}", sha256_hex(canonical.as_bytes()));
-        assert_eq!(computed, declared, "the digest is the digest of the document");
+        assert_eq!(
+            computed, declared,
+            "the digest is the digest of the document"
+        );
     }
 }
 
@@ -279,9 +286,8 @@ fn a_declaration_without_a_digest_is_refused() {
         _ => panic!("the declaration is an object"),
     };
     root.remove("content_digest");
-    let error =
-        parse_json_declaration(&Json::Object(root), TIMELINE_SCOPES_WIDGET_ID)
-            .expect_err("a declaration without a digest is refused");
+    let error = parse_json_declaration(&Json::Object(root), TIMELINE_SCOPES_WIDGET_ID)
+        .expect_err("a declaration without a digest is refused");
     assert_eq!(error, "the declaration declares no content digest");
 }
 
@@ -326,10 +332,7 @@ fn a_label_that_is_not_neutral_is_refused() {
         Some(Json::Object(map)) => map,
         _ => panic!("the root carries semantics"),
     };
-    semantics.insert(
-        "name".to_owned(),
-        Json::Str("The Dazzle Panel".to_owned()),
-    );
+    semantics.insert("name".to_owned(), Json::Str("The Dazzle Panel".to_owned()));
     let error = parse_json_declaration(&Json::Object(tree), AUDIO_MIXER_WIDGET_ID)
         .expect_err("a not neutral label is refused");
     assert!(
@@ -497,10 +500,16 @@ fn the_mixer_state_round_trips_in_the_professional_mode() {
     mixer.set_fader_db(second, 12.25).expect("the fader takes");
     mixer.set_muted(first, true).expect("the mute takes");
     mixer.set_solo(second, true).expect("the solo takes");
-    mixer.set_sync_offset_ms(first, 12.5).expect("the offset takes");
-    mixer.set_equalizer(first, true).expect("the equalizer takes");
+    mixer
+        .set_sync_offset_ms(first, 12.5)
+        .expect("the offset takes");
+    mixer
+        .set_equalizer(first, true)
+        .expect("the equalizer takes");
     mixer.set_noise_gate(first, true).expect("the gate takes");
-    mixer.set_compressor(second, true).expect("the compressor takes");
+    mixer
+        .set_compressor(second, true)
+        .expect("the compressor takes");
     mixer.set_limiter(second, true).expect("the limiter takes");
     let reading = mixer
         .measure_loudness(&sine(1000.0, 1.0, 2.0, 48000), 48000)
@@ -519,12 +528,17 @@ fn the_mixer_state_round_trips_in_the_professional_mode() {
         canonical_json(&parse_json(&document).expect("the state parses")),
         "the state document is fixed by canonicalisation"
     );
-    let restored = StudioAudioMixer::from_state_json(&document)
-        .expect("the state document reads");
-    assert_eq!(restored, mixer, "the state round-trips in the professional mode");
+    let restored = StudioAudioMixer::from_state_json(&document).expect("the state document reads");
+    assert_eq!(
+        restored, mixer,
+        "the state round-trips in the professional mode"
+    );
     assert_eq!(restored.mode(), StudioMode::Professional);
     assert_eq!(
-        restored.track(first).expect("the track is carried").fader_db,
+        restored
+            .track(first)
+            .expect("the track is carried")
+            .fader_db,
         -3.5
     );
     assert_eq!(restored.loudness_lufs(), mixer.loudness_lufs());
@@ -541,11 +555,18 @@ fn the_mixer_state_round_trips_in_the_basic_mode() {
     // The professional values are held from the professional mode and keep
     // their values across the switch to the basic mode.
     mixer.set_mode(StudioMode::Professional);
-    mixer.set_sync_offset_ms(first, -20.0).expect("the offset takes");
-    mixer.set_equalizer(first, true).expect("the equalizer takes");
+    mixer
+        .set_sync_offset_ms(first, -20.0)
+        .expect("the offset takes");
+    mixer
+        .set_equalizer(first, true)
+        .expect("the equalizer takes");
     mixer.set_mode(StudioMode::Standard);
     assert_eq!(
-        mixer.track(first).expect("the track is carried").sync_offset_ms,
+        mixer
+            .track(first)
+            .expect("the track is carried")
+            .sync_offset_ms,
         -20.0,
         "the value survives the mode switch"
     );
@@ -556,8 +577,7 @@ fn the_mixer_state_round_trips_in_the_basic_mode() {
     );
 
     let document = mixer.to_state_json();
-    let restored = StudioAudioMixer::from_state_json(&document)
-        .expect("the state document reads");
+    let restored = StudioAudioMixer::from_state_json(&document).expect("the state document reads");
     assert_eq!(restored, mixer, "the state round-trips in the basic mode");
     assert_eq!(restored.mode(), StudioMode::Standard);
 }
@@ -584,10 +604,16 @@ fn a_professional_control_is_refused_in_the_basic_mode() {
         .set_limiter(first, true)
         .expect("the limiter is tunable in Standard Mode");
     mixer.set_mode(StudioMode::Professional);
-    mixer.set_sync_offset_ms(first, 10.0).expect("the offset takes");
-    mixer.set_equalizer(first, false).expect("the equalizer takes");
+    mixer
+        .set_sync_offset_ms(first, 10.0)
+        .expect("the offset takes");
+    mixer
+        .set_equalizer(first, false)
+        .expect("the equalizer takes");
     mixer.set_noise_gate(first, true).expect("the gate takes");
-    mixer.set_compressor(first, true).expect("the compressor takes");
+    mixer
+        .set_compressor(first, true)
+        .expect("the compressor takes");
     mixer.set_limiter(first, true).expect("the limiter takes");
 }
 
@@ -596,7 +622,9 @@ fn an_unknown_track_is_refused() {
     let mut mixer = StudioAudioMixer::new();
     mixer.add_track();
     assert_eq!(
-        mixer.set_fader_db(4, 0.0).expect_err("the track is not in the mix"),
+        mixer
+            .set_fader_db(4, 0.0)
+            .expect_err("the track is not in the mix"),
         studio_mixer_widgets::MixerError::UnknownTrack { index: 4 }
     );
     assert!(mixer.track(4).is_none());
@@ -628,7 +656,10 @@ fn a_fader_of_no_finite_level_is_refused() {
         "the refused level leaves the fader where it was"
     );
     assert_eq!(
-        mixer.track(first).expect("the track is carried").sync_offset_ms,
+        mixer
+            .track(first)
+            .expect("the track is carried")
+            .sync_offset_ms,
         SYNC_OFFSET_DEFAULT_MS,
         "the refused offset leaves the track where it was"
     );
@@ -655,11 +686,7 @@ fn the_mixer_starts_at_the_values_the_mix_starts_from() {
     assert_eq!(mixer, StudioAudioMixer::new());
     assert_eq!(mixer.mode(), StudioMode::Standard);
     assert_eq!(mixer.track_count(), 0);
-    assert_eq!(
-        mixer.track(0),
-        None,
-        "the reset empties the mix"
-    );
+    assert_eq!(mixer.track(0), None, "the reset empties the mix");
 }
 
 // ---------------------------------------------------------------------------
@@ -672,11 +699,8 @@ fn the_loudness_measurement_matches_the_published_filter() {
     // published K-weighting filter over a full-scale one kilohertz tone: the
     // engine and the mirror agree on the coefficients and the gates, so the
     // reading matches to well within a tenth of a loudness unit.
-    let reading = studio_mixer_widgets::gated_loudness_lufs(
-        &sine(1000.0, 1.0, 2.0, 48000),
-        48000,
-    )
-    .expect("the tone reads");
+    let reading = studio_mixer_widgets::gated_loudness_lufs(&sine(1000.0, 1.0, 2.0, 48000), 48000)
+        .expect("the tone reads");
     assert!(
         (reading - (-3.0036555010104022)).abs() < 0.001,
         "the reading is the published reading: {reading}"
@@ -689,16 +713,10 @@ fn the_loudness_measurement_is_deterministic_and_monotone() {
     let first = studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
     let second = studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
     assert_eq!(first, second, "the measurement is deterministic");
-    let louder = studio_mixer_widgets::gated_loudness_lufs(
-        &sine(1000.0, 2.0, 2.0, 48000),
-        48000,
-    )
-    .expect("the louder tone reads");
-    let quieter = studio_mixer_widgets::gated_loudness_lufs(
-        &sine(1000.0, 0.5, 2.0, 48000),
-        48000,
-    )
-    .expect("the quieter tone reads");
+    let louder = studio_mixer_widgets::gated_loudness_lufs(&sine(1000.0, 2.0, 2.0, 48000), 48000)
+        .expect("the louder tone reads");
+    let quieter = studio_mixer_widgets::gated_loudness_lufs(&sine(1000.0, 0.5, 2.0, 48000), 48000)
+        .expect("the quieter tone reads");
     let base = first.expect("the tone reads");
     assert!(
         (louder - base - 6.0206).abs() < 0.01,
@@ -708,22 +726,16 @@ fn the_loudness_measurement_is_deterministic_and_monotone() {
         (base - quieter - 6.0206).abs() < 0.01,
         "halving the level takes six decibels: {base} against {quieter}"
     );
-    let low = studio_mixer_widgets::gated_loudness_lufs(
-        &sine(100.0, 1.0, 2.0, 48000),
-        48000,
-    )
-    .expect("the low tone reads");
+    let low = studio_mixer_widgets::gated_loudness_lufs(&sine(100.0, 1.0, 2.0, 48000), 48000)
+        .expect("the low tone reads");
     assert!(
         low < base,
         "the weighting reads the low tone below the high one: {low} against {base}"
     );
     // A derived rate reads the same published reading: the derived
     // coefficients at forty-eight kHz are close to the published pair.
-    let derived = studio_mixer_widgets::gated_loudness_lufs(
-        &sine(1000.0, 1.0, 2.0, 48001),
-        48001,
-    )
-    .expect("the derived rate reads");
+    let derived = studio_mixer_widgets::gated_loudness_lufs(&sine(1000.0, 1.0, 2.0, 48001), 48001)
+        .expect("the derived rate reads");
     assert!(
         (derived - base).abs() < 0.01,
         "the derived rate reads the published reading: {derived} against {base}"
@@ -742,7 +754,9 @@ fn a_silent_mix_reports_no_loudness() {
         "silence reports no loudness"
     );
     assert_eq!(
-        mixer.measure_loudness(&[], 48000).expect("the measurement runs"),
+        mixer
+            .measure_loudness(&[], 48000)
+            .expect("the measurement runs"),
         None,
         "no samples report no loudness"
     );
@@ -794,8 +808,7 @@ fn the_timeline_state_round_trips_in_both_modes() {
 
     let document = timeline.to_state_json();
     assert!(!document.contains(' '), "the state document is canonical");
-    let restored = TimelineScopes::from_state_json(&document)
-        .expect("the state document reads");
+    let restored = TimelineScopes::from_state_json(&document).expect("the state document reads");
     assert_eq!(
         restored, timeline,
         "the state round-trips in the professional mode"
@@ -803,9 +816,11 @@ fn the_timeline_state_round_trips_in_both_modes() {
 
     timeline.set_mode(StudioMode::Standard);
     let document = timeline.to_state_json();
-    let restored = TimelineScopes::from_state_json(&document)
-        .expect("the state document reads");
-    assert_eq!(restored, timeline, "the state round-trips in the basic mode");
+    let restored = TimelineScopes::from_state_json(&document).expect("the state document reads");
+    assert_eq!(
+        restored, timeline,
+        "the state round-trips in the basic mode"
+    );
     assert_eq!(restored.mode(), StudioMode::Standard);
     assert_eq!(
         restored.playhead_ms(),
@@ -847,16 +862,16 @@ fn a_timeline_tool_is_refused_in_the_basic_mode() {
     for refusal in refusals {
         assert!(matches!(
             refusal,
-            studio_mixer_widgets::TimelineError::RequiresProfessionalMode {
-                ..
-            }
+            studio_mixer_widgets::TimelineError::RequiresProfessionalMode { .. }
         ));
     }
     // The waveform scope is carried in both modes.
     timeline.set_scope_waveform(true);
     assert!(timeline.scope_waveform());
     timeline.set_mode(StudioMode::Professional);
-    timeline.set_ripple_edit(true).expect("the ripple tool takes");
+    timeline
+        .set_ripple_edit(true)
+        .expect("the ripple tool takes");
     timeline.set_cut_tool(true).expect("the cut tool takes");
     timeline
         .set_scope_rgb_parade(true)
@@ -875,7 +890,9 @@ fn the_transport_moves_the_playhead_only_while_it_runs() {
     let mut timeline = TimelineScopes::new();
     assert_eq!(timeline.state(), TimelineState::Empty);
     assert_eq!(
-        timeline.advance_ms(100.0).expect_err("the transport is stopped"),
+        timeline
+            .advance_ms(100.0)
+            .expect_err("the transport is stopped"),
         studio_mixer_widgets::TimelineError::NotPlaying
     );
     timeline.play().expect("the transport runs");
@@ -899,25 +916,27 @@ fn the_transport_moves_the_playhead_only_while_it_runs() {
     timeline.stop();
     assert_eq!(timeline.state(), TimelineState::Empty);
     assert_eq!(timeline.playhead_ms(), 0.0);
-    assert!(timeline
-        .move_playhead_to(-1.0)
-        .is_err(),
+    assert!(
+        timeline.move_playhead_to(-1.0).is_err(),
         "the playhead cannot rest before the start"
     );
     assert!(timeline.move_playhead_to(f64::NAN).is_err());
     timeline.play().expect("the transport runs");
-    timeline
-        .move_playhead_to(10.0)
-        .expect("the playhead moves");
-    assert!(timeline
-        .advance_ms(-20.0)
-        .is_err(),
+    timeline.move_playhead_to(10.0).expect("the playhead moves");
+    assert!(
+        timeline.advance_ms(-20.0).is_err(),
         "the playhead cannot be moved before the start"
     );
     assert!(timeline.advance_ms(f64::NAN).is_err());
-    timeline.set_zoom_scale(0.0).expect_err("the scale must stand above zero");
-    timeline.set_zoom_scale(-2.0).expect_err("the scale must stand above zero");
-    timeline.set_zoom_scale(f64::NAN).expect_err("the scale must be finite");
+    timeline
+        .set_zoom_scale(0.0)
+        .expect_err("the scale must stand above zero");
+    timeline
+        .set_zoom_scale(-2.0)
+        .expect_err("the scale must stand above zero");
+    timeline
+        .set_zoom_scale(f64::NAN)
+        .expect_err("the scale must be finite");
     timeline.set_zoom_scale(1.0).expect("the scale takes");
     assert_eq!(timeline.zoom_scale(), 1.0);
     assert_eq!(timeline.zoom_scale(), ZOOM_DEFAULT_SCALE);
@@ -928,14 +947,20 @@ fn a_cut_lands_where_the_playhead_rests() {
     let mut timeline = TimelineScopes::new();
     timeline.set_mode(StudioMode::Professional);
     assert_eq!(
-        timeline.cut_at_playhead().expect_err("the cut tool is not in use"),
+        timeline
+            .cut_at_playhead()
+            .expect_err("the cut tool is not in use"),
         studio_mixer_widgets::TimelineError::CutToolNotInUse
     );
     timeline.set_cut_tool(true).expect("the cut tool takes");
-    timeline.move_playhead_to(1000.0).expect("the playhead moves");
+    timeline
+        .move_playhead_to(1000.0)
+        .expect("the playhead moves");
     assert_eq!(timeline.cut_at_playhead().expect("the cut lands"), 1000.0);
     assert_eq!(timeline.cuts(), &[1000.0]);
-    timeline.move_playhead_to(500.0).expect("the playhead moves");
+    timeline
+        .move_playhead_to(500.0)
+        .expect("the playhead moves");
     timeline.cut_at_playhead().expect("the cut lands");
     assert_eq!(
         timeline.cuts(),
@@ -950,25 +975,35 @@ fn the_ripple_delete_closes_the_tail() {
     timeline.set_mode(StudioMode::Professional);
     timeline.set_cut_tool(true).expect("the cut tool takes");
     for position in [100.0, 400.0, 700.0, 1000.0] {
-        timeline.move_playhead_to(position).expect("the playhead moves");
+        timeline
+            .move_playhead_to(position)
+            .expect("the playhead moves");
         timeline.cut_at_playhead().expect("the cut lands");
     }
     assert_eq!(timeline.cuts().len(), 4);
     // The ripple tool is not in use yet: the delete is refused.
     assert_eq!(
-        timeline.ripple_delete().expect_err("the ripple tool is not in use"),
+        timeline
+            .ripple_delete()
+            .expect_err("the ripple tool is not in use"),
         studio_mixer_widgets::TimelineError::RippleToolNotInUse
     );
-    timeline.set_ripple_edit(true).expect("the ripple tool takes");
+    timeline
+        .set_ripple_edit(true)
+        .expect("the ripple tool takes");
     assert!(timeline.ripple_edit(), "the ripple tool is in use");
-    timeline.move_playhead_to(500.0).expect("the playhead moves");
+    timeline
+        .move_playhead_to(500.0)
+        .expect("the playhead moves");
     let removed = timeline.ripple_delete().expect("the ripple delete runs");
     assert_eq!(removed, 2, "the edit points from the playhead onward leave");
     assert_eq!(timeline.cuts(), &[100.0, 400.0]);
     // Turning the tool off refuses the next delete.
     timeline.set_ripple_edit(false).expect("the tool takes");
     assert_eq!(
-        timeline.ripple_delete().expect_err("the ripple tool is not in use"),
+        timeline
+            .ripple_delete()
+            .expect_err("the ripple tool is not in use"),
         studio_mixer_widgets::TimelineError::RippleToolNotInUse
     );
 }

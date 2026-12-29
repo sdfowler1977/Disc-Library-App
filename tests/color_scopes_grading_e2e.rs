@@ -172,7 +172,10 @@ fn read_picture(path: &Path) -> (usize, usize, Vec<(u8, u8, u8)>) {
     );
     let width: usize = tokens[1].parse().unwrap();
     let height: usize = tokens[2].parse().unwrap();
-    assert_eq!(tokens[3], "255", "the operation wrote a picture at another peak");
+    assert_eq!(
+        tokens[3], "255",
+        "the operation wrote a picture at another peak"
+    );
     at += 1;
     let need = width * height;
     assert_eq!(
@@ -194,7 +197,8 @@ fn read_picture(path: &Path) -> (usize, usize, Vec<(u8, u8, u8)>) {
 
 /// Reads a cube table the product wrote back off the disk.
 fn read_cube(path: &Path) -> (usize, Vec<[f64; 3]>) {
-    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     let mut size = None;
     let mut samples = Vec::new();
     for line in text.lines() {
@@ -213,10 +217,17 @@ fn read_cube(path: &Path) -> (usize, Vec<[f64; 3]>) {
             .split_whitespace()
             .map(|value| value.parse::<f64>().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(values.len(), 3, "a grid sample carries three values: {trimmed}");
+        assert_eq!(
+            values.len(),
+            3,
+            "a grid sample carries three values: {trimmed}"
+        );
         samples.push([values[0], values[1], values[2]]);
     }
-    (size.expect("the table carries no three dimensional size"), samples)
+    (
+        size.expect("the table carries no three dimensional size"),
+        samples,
+    )
 }
 
 /// The sixteen bit plane one channel of the fixture carries.
@@ -301,7 +312,8 @@ fn expected_vectorscope(pixels: &[(u8, u8, u8)]) -> Value {
         sums[0] += u64::from(*red);
         sums[1] += u64::from(*green);
         sums[2] += u64::from(*blue);
-        peak = peak.max((red_difference * red_difference + blue_difference * blue_difference).sqrt());
+        peak =
+            peak.max((red_difference * red_difference + blue_difference * blue_difference).sqrt());
         if red_difference.abs() > CHROMA_EDGE || blue_difference.abs() > CHROMA_EDGE {
             outside += 1;
         }
@@ -332,7 +344,9 @@ fn graded(shadow: f64, midtone: f64, highlight: f64, pivot: f64, sample: u8) -> 
     } else {
         pivot + (1.0 - pivot) * ((base - pivot) / (1.0 - pivot)).powf(1.0 + midtone)
     };
-    let sixteen = (mid * (1.0 + highlight) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    let sixteen = (mid * (1.0 + highlight) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
     (sixteen as f64 * (255.0 / 65535.0))
         .round()
         .clamp(0.0, 255.0) as u8
@@ -353,7 +367,9 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
     assert_eq!(result["height"], json!(HEIGHT));
     assert_eq!(result["frames"], json!(1));
     assert!(
-        result["workers"].as_u64().is_some_and(|workers| workers >= 1),
+        result["workers"]
+            .as_u64()
+            .is_some_and(|workers| workers >= 1),
         "the receipt must name the workers it worked at: {result}"
     );
 
@@ -362,7 +378,11 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
     let parade = &result["scopes"]["parade"];
     for (name, samples) in [("red", &red), ("green", &green), ("blue", &blue)] {
         let channel = &parade[name];
-        assert_eq!(channel["statistics"], expected_statistics(samples), "{name}");
+        assert_eq!(
+            channel["statistics"],
+            expected_statistics(samples),
+            "{name}"
+        );
         let traces = channel["traces"].as_array().unwrap();
         assert_eq!(traces.len(), WIDTH, "{name} traces");
         for column in 0..WIDTH {
@@ -383,7 +403,11 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
     assert_eq!(traces.len(), WIDTH);
     for column in 0..WIDTH {
         let owned = vec![luma[column], luma[WIDTH + column]];
-        assert_eq!(traces[column], expected_trace(&owned, column), "column {column}");
+        assert_eq!(
+            traces[column],
+            expected_trace(&owned, column),
+            "column {column}"
+        );
     }
 
     let vectorscope = &result["scopes"]["vectorscope"];
@@ -391,7 +415,10 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
     let counts = vectorscope["counts"].as_array().unwrap();
     assert_eq!(counts.len(), 32 * 32);
     assert_eq!(
-        counts.iter().map(|held| held.as_u64().unwrap()).sum::<u64>(),
+        counts
+            .iter()
+            .map(|held| held.as_u64().unwrap())
+            .sum::<u64>(),
         (WIDTH * HEIGHT) as u64,
         "every sample of the picture must be held by a cell"
     );
@@ -399,7 +426,12 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
 
     let histogram = &result["scopes"]["histogram"];
     assert_eq!(histogram["bins"], json!(256));
-    for (name, samples) in [("red", &red), ("green", &green), ("blue", &blue), ("luma", &luma)] {
+    for (name, samples) in [
+        ("red", &red),
+        ("green", &green),
+        ("blue", &blue),
+        ("luma", &luma),
+    ] {
         let bins = histogram[name].as_array().unwrap();
         assert_eq!(bins.len(), 256, "{name}");
         assert_eq!(
@@ -426,7 +458,10 @@ fn measure_reports_the_scopes_the_picture_really_carries() {
         ],
     );
     assert_eq!(shorthand["action"], json!("measure"));
-    assert_eq!(shorthand["scopes"]["waveform"], result["scopes"]["waveform"]);
+    assert_eq!(
+        shorthand["scopes"]["waveform"],
+        result["scopes"]["waveform"]
+    );
 
     // A report file carries the same receipt the command line answered.
     let report = dir.join("receipt.json");
@@ -544,7 +579,11 @@ fn a_neutral_grade_writes_the_picture_unchanged_and_the_wheels_move_it() {
         assert_eq!(lifted[index].1, pixel.1, "green at pixel {index}");
         assert_eq!(lifted[index].2, pixel.2, "blue at pixel {index}");
     }
-    assert_eq!(lifted[4], (graded(0.25, 0.0, 0.0, 0.5, 0), 0, 0), "black is lifted");
+    assert_eq!(
+        lifted[4],
+        (graded(0.25, 0.0, 0.0, 0.5, 0), 0, 0),
+        "black is lifted"
+    );
     assert_eq!(lifted[3], (255, 255, 255), "white is left alone");
 
     // The midtone wheel turns around the mid grey: it moves a grey that sits
@@ -776,7 +815,10 @@ fn an_exported_table_bakes_the_grading_and_round_trips() {
         }),
     );
     let (_, _, round) = read_picture(&round);
-    assert_eq!(round, FIXTURE, "an identity table must leave the picture alone");
+    assert_eq!(
+        round, FIXTURE,
+        "an identity table must leave the picture alone"
+    );
 
     // A table of one sample along an edge describes no range and is refused.
     let refusal = refused(
@@ -806,7 +848,9 @@ fn saved_settings_supply_the_defaults_and_a_request_overrides_them() {
     let measured = operation(&dir, request());
     assert_eq!(measured["scopes"]["histogram"]["bins"], json!(256));
     assert!(
-        measured["workers"].as_u64().is_some_and(|workers| workers >= 1),
+        measured["workers"]
+            .as_u64()
+            .is_some_and(|workers| workers >= 1),
         "the receipt must name the workers it worked at: {measured}"
     );
 
@@ -874,8 +918,14 @@ fn saved_settings_supply_the_defaults_and_a_request_overrides_them() {
         r#"color_scopes={"lut_intensity":2.0}"#,
         r#"color_scopes={"pivot":1.5}"#,
     ] {
-        let out = process(&dir).args(["--settings-set", bad]).output().unwrap();
-        assert!(!out.status.success(), "CLI --settings-set must refuse {bad}");
+        let out = process(&dir)
+            .args(["--settings-set", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI --settings-set must refuse {bad}"
+        );
     }
     assert_eq!(
         fs::read_to_string(dir.join("studio.json")).unwrap(),
@@ -1312,7 +1362,10 @@ fn unknown_fields_and_bad_values_are_refused() {
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 
     // Relocated CWD with no design/ folder still runs CLI color_scopes cleanly.
     let isolated_cwd = scratch("color-scopes-cli-no-design");
@@ -1357,8 +1410,14 @@ fn path_traversal_bounds_and_r16_memory_budget_are_enforced_across_cli_and_rpc()
             assert!(!out.status.success(), "CLI must refuse {req}");
             assert_ne!(out.status.code(), Some(101), "CLI must not panic on {req}");
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stderr.contains(".."), "CLI refusal must cite '..': {stderr}");
-            assert!(!clean_lut.exists(), "output must not be created when report has '..'");
+            assert!(
+                stderr.contains(".."),
+                "CLI refusal must cite '..': {stderr}"
+            );
+            assert!(
+                !clean_lut.exists(),
+                "output must not be created when report has '..'"
+            );
         }
     }
     assert!(!dir.join("a/evil.cube").exists());
@@ -1393,7 +1452,10 @@ fn path_traversal_bounds_and_r16_memory_budget_are_enforced_across_cli_and_rpc()
             .args(["--settings-set", &bad_setting])
             .output()
             .unwrap();
-        assert!(!out.status.success(), "CLI --settings-set must refuse {bad_setting}");
+        assert!(
+            !out.status.success(),
+            "CLI --settings-set must refuse {bad_setting}"
+        );
     }
 
     // 3. Blocker 1 + Blocker 2 over --serve RPC: refuses traversal & huge counts without dropping
@@ -1407,7 +1469,11 @@ fn path_traversal_bounds_and_r16_memory_budget_are_enforced_across_cli_and_rpc()
             json!({"action": "measure", "source": source.to_str().unwrap(), "scopes": "parade", "report": bad_path}),
         ] {
             let reply = server.call("color_scopes", args.clone());
-            assert_eq!(reply["isError"], json!(true), "RPC must refuse {args}: {reply}");
+            assert_eq!(
+                reply["isError"],
+                json!(true),
+                "RPC must refuse {args}: {reply}"
+            );
             assert!(reply.to_string().contains(".."), "{reply}");
         }
     }
@@ -1421,15 +1487,26 @@ fn path_traversal_bounds_and_r16_memory_budget_are_enforced_across_cli_and_rpc()
         json!({"input": {"action": "measure", "source": source.to_str().unwrap(), "scopes": "histogram", "histogram_bins": u64::MAX}}),
     ] {
         let reply = server.call("color_scopes", bad_args.clone());
-        assert_eq!(reply["isError"], json!(true), "RPC must refuse {bad_args}: {reply}");
+        assert_eq!(
+            reply["isError"],
+            json!(true),
+            "RPC must refuse {bad_args}: {reply}"
+        );
     }
     for bad_val in [
         format!("{{\"histogram_bins\":{}}}", u64::MAX),
         r#"{"histogram_bins":99999}"#.to_owned(),
         r#"{"vectorscope_cells":4000}"#.to_owned(),
     ] {
-        let reply = server.call("settings_set", json!({"key": "color_scopes", "value": bad_val}));
-        assert_eq!(reply["isError"], json!(true), "RPC settings_set must refuse {bad_val}: {reply}");
+        let reply = server.call(
+            "settings_set",
+            json!({"key": "color_scopes", "value": bad_val}),
+        );
+        assert_eq!(
+            reply["isError"],
+            json!(true),
+            "RPC settings_set must refuse {bad_val}: {reply}"
+        );
     }
 
     // R16 shared memory budget enforcement over live RPC: setting a 1024-byte ceiling
@@ -1449,7 +1526,9 @@ fn path_traversal_bounds_and_r16_memory_budget_are_enforced_across_cli_and_rpc()
     );
     assert_eq!(budget_refused["isError"], json!(true), "{budget_refused}");
     assert!(
-        budget_refused.to_string().contains("memory budget allows 1024"),
+        budget_refused
+            .to_string()
+            .contains("memory budget allows 1024"),
         "expected R16 budget refusal naming 1024-byte ceiling: {budget_refused}"
     );
 
@@ -1645,7 +1724,10 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
             direct_rpc.get("error").is_some(),
             "direct JSON-RPC color_scopes must refuse {bad_name}: {direct_rpc}"
         );
-        assert!(!bad_out.exists(), "direct RPC must write zero bytes to {bad_name}");
+        assert!(
+            !bad_out.exists(),
+            "direct RPC must write zero bytes to {bad_name}"
+        );
     }
 
     for (bad_name, expected_token) in [
@@ -1689,7 +1771,10 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
             direct_rpc.get("error").is_some(),
             "direct JSON-RPC color_scopes must refuse {bad_name}: {direct_rpc}"
         );
-        assert!(!bad_out.exists(), "direct RPC must write zero bytes to {bad_name}");
+        assert!(
+            !bad_out.exists(),
+            "direct RPC must write zero bytes to {bad_name}"
+        );
     }
 
     // Scoped failure isolation: server remains healthy and accepts valid case-insensitive .Ppm and .Cube requests.
@@ -1725,12 +1810,7 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
 #[test]
 fn one_dimensional_shaper_cube_lut_preserves_primaries_and_per_channel_curves_end_to_end() {
     let dir = scratch("color-scopes-1d3d-lut");
-    let primaries: [(u8, u8, u8); 4] = [
-        (255, 0, 0),
-        (0, 255, 0),
-        (0, 0, 255),
-        (255, 255, 255),
-    ];
+    let primaries: [(u8, u8, u8); 4] = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)];
     let src = dir.join("primaries.ppm");
     let mut ppm = b"P6\n4 1\n255\n".to_vec();
     for (r, g, b) in primaries {
@@ -1802,12 +1882,7 @@ LUT_3D_SIZE 2\n\
     .to_string();
     let _ = cli(&dir, &["--color-scopes", &asym_req]);
     let (_, _, asym_got) = read_picture(&asym_out);
-    let expected: [(u8, u8, u8); 4] = [
-        (128, 0, 0),
-        (0, 255, 0),
-        (0, 0, 64),
-        (128, 255, 64),
-    ];
+    let expected: [(u8, u8, u8); 4] = [(128, 0, 0), (0, 255, 0), (0, 0, 64), (128, 255, 64)];
     for (idx, (g, e)) in asym_got.iter().zip(expected.iter()).enumerate() {
         assert!(
             g.0.abs_diff(e.0) <= 1 && g.1.abs_diff(e.1) <= 1 && g.2.abs_diff(e.2) <= 1,

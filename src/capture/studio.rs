@@ -26,19 +26,32 @@
 //!                hardware: the display grab, the audio loopback, the
 //!                recording file and the streaming connection.
 
-#[path = "studio/sources.rs"]
-pub mod sources;
-#[path = "studio/scene_sources.rs"]
-pub mod scene_sources;
 #[path = "studio/filters.rs"]
 pub mod filters;
 #[path = "studio/scene.rs"]
 pub mod scene;
+#[path = "studio/scene_sources.rs"]
+pub mod scene_sources;
+#[path = "studio/sources.rs"]
+pub mod sources;
 pub type PreparedTransition = std::sync::Arc<disc_library::scene_transitions::Transition>;
 #[path = "studio/compositor.rs"]
 pub mod compositor;
+#[cfg(windows)]
+#[path = "studio/deck.rs"]
+pub(crate) mod deck;
+#[path = "studio/effects.rs"]
+pub mod effects;
 #[path = "studio/encoder.rs"]
 pub mod encoder;
+#[path = "studio/guidance.rs"]
+pub mod guidance;
+#[path = "studio/program_camera.rs"]
+pub mod program_camera;
+#[path = "studio/recorder.rs"]
+pub mod recorder;
+#[path = "studio/sdi.rs"]
+pub mod sdi;
 #[path = "studio/stream.rs"]
 pub mod stream;
 #[path = "studio/webrtc.rs"]
@@ -47,19 +60,6 @@ pub mod webrtc;
 pub mod whep;
 #[path = "studio/whip.rs"]
 pub mod whip;
-#[path = "studio/sdi.rs"]
-pub mod sdi;
-#[path = "studio/effects.rs"]
-pub mod effects;
-#[path = "studio/recorder.rs"]
-pub mod recorder;
-#[path = "studio/program_camera.rs"]
-pub mod program_camera;
-#[path = "studio/guidance.rs"]
-pub mod guidance;
-#[cfg(windows)]
-#[path = "studio/deck.rs"]
-pub(crate) mod deck;
 
 use super::ai;
 use super::analysis::AudioChunk;
@@ -72,8 +72,10 @@ use crate::sr_engine::SrModel;
 use std::collections::HashMap;
 
 use compositor::render_scene;
-use encoder::{audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, Packetizer, PacketKind, PacketSink};
 use effects::{apply_camera_effects, apply_mic_effects, CameraEffects, MicEffects};
+use encoder::{
+    audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, PacketKind, PacketSink, Packetizer,
+};
 use scene::{SceneSet, SourceSpec};
 use sdi::{SdiSurface, Timecode};
 use sources::{ColorSource, SourceKind, SourceRegistry};
@@ -163,10 +165,14 @@ impl StudioVideoProcessing {
         use disc_library::settings_registry::Origin;
         let is_explicit = |k: &str| -> bool {
             reg.get_with_origin(k).is_ok_and(|(_, o)| {
-                matches!(o, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession)
+                matches!(
+                    o,
+                    Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
+                )
             })
         };
-        let output_size = if is_explicit("video.output_width") || is_explicit("video.output_height") {
+        let output_size = if is_explicit("video.output_width") || is_explicit("video.output_height")
+        {
             let ow = reg.get_int("video.output_width").unwrap_or(0);
             let oh = reg.get_int("video.output_height").unwrap_or(0);
             if ow >= 16 && oh >= 16 && ow % 2 == 0 && oh % 2 == 0 {
@@ -178,17 +184,35 @@ impl StudioVideoProcessing {
             None
         };
         Self {
-            deinterlace_mode: reg.get_text("vhs.deinterlace_mode").unwrap_or_else(|_| "auto".into()),
+            deinterlace_mode: reg
+                .get_text("vhs.deinterlace_mode")
+                .unwrap_or_else(|_| "auto".into()),
             tbc_enabled: reg.get_bool("vhs.tbc_enabled").unwrap_or(false),
-            tbc_line_lock: reg.get_text("vhs.tbc_line_lock").unwrap_or_else(|_| "standard".into()),
+            tbc_line_lock: reg
+                .get_text("vhs.tbc_line_lock")
+                .unwrap_or_else(|_| "standard".into()),
             dropout_concealment: reg.get_bool("vhs.dropout_concealment").unwrap_or(true),
-            chroma_shift_x: reg.get_int("vhs.chroma_shift_x").unwrap_or(0).clamp(-32, 32) as i32,
-            chroma_shift_y: reg.get_int("vhs.chroma_shift_y").unwrap_or(0).clamp(-32, 32) as i32,
-            restore_preset: reg.get_text("vhs.restore_preset").unwrap_or_else(|_| "none".into()),
-            filter_preset: reg.get_text("video.filter_preset").unwrap_or_else(|_| "none".into()),
-            overlay_lower_third: reg.get_text("video.overlay_lower_third").unwrap_or_default(),
+            chroma_shift_x: reg
+                .get_int("vhs.chroma_shift_x")
+                .unwrap_or(0)
+                .clamp(-32, 32) as i32,
+            chroma_shift_y: reg
+                .get_int("vhs.chroma_shift_y")
+                .unwrap_or(0)
+                .clamp(-32, 32) as i32,
+            restore_preset: reg
+                .get_text("vhs.restore_preset")
+                .unwrap_or_else(|_| "none".into()),
+            filter_preset: reg
+                .get_text("video.filter_preset")
+                .unwrap_or_else(|_| "none".into()),
+            overlay_lower_third: reg
+                .get_text("video.overlay_lower_third")
+                .unwrap_or_default(),
             output_size,
-            downscale_filter: reg.get_text("video.downscale_filter").unwrap_or_else(|_| "lanczos".into()),
+            downscale_filter: reg
+                .get_text("video.downscale_filter")
+                .unwrap_or_else(|_| "lanczos".into()),
         }
     }
 }
@@ -425,9 +449,10 @@ impl StudioSession {
 
     /// Latest SMPTE timecode decoded from an active registered SDI source.
     pub fn live_sdi_timecode(&self) -> Option<Timecode> {
-        self.sdi_telemetry.iter().rev().find_map(|tel| {
-            tel.lock().ok().and_then(|t| t.latest_timecode)
-        })
+        self.sdi_telemetry
+            .iter()
+            .rev()
+            .find_map(|tel| tel.lock().ok().and_then(|t| t.latest_timecode))
     }
 
     /// How many steps this session has rendered.
@@ -580,7 +605,11 @@ impl StudioSession {
             canvas = canvas.crop(rect)?;
         }
         // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
-        apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
+        apply_studio_video_filters(
+            &mut canvas,
+            &self.video_processing,
+            self.prev_processed_frame.as_ref(),
+        );
 
         // Apply live 16-bit broadcast video filter grade (`disc_library::video_filters::FilterChain`).
         apply_broadcast_filter_preset(&mut canvas, &self.video_processing.filter_preset);
@@ -614,8 +643,11 @@ impl StudioSession {
                 Some((t, w, h, _)) if t == &overlay_text && *w == canvas.width && *h == canvas.height
             );
             if need_rebuild {
-                if let Ok(surf) = render_lower_third_surface(&overlay_text, canvas.width, canvas.height) {
-                    self.cached_lower_third = Some((overlay_text, canvas.width, canvas.height, surf));
+                if let Ok(surf) =
+                    render_lower_third_surface(&overlay_text, canvas.width, canvas.height)
+                {
+                    self.cached_lower_third =
+                        Some((overlay_text, canvas.width, canvas.height, surf));
                 }
             }
             if let Some((_, _, _, ref surf)) = self.cached_lower_third {
@@ -977,9 +1009,12 @@ pub fn composite_motion_surface_bgra(
             continue;
         }
         let inv_a = 65_535 - a;
-        let b = (u32::from(src.b) + (u32::from(dst[0]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
-        let g = (u32::from(src.g) + (u32::from(dst[1]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
-        let r = (u32::from(src.r) + (u32::from(dst[2]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        let b =
+            (u32::from(src.b) + (u32::from(dst[0]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        let g =
+            (u32::from(src.g) + (u32::from(dst[1]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
+        let r =
+            (u32::from(src.r) + (u32::from(dst[2]) * 257 * inv_a + 32_767) / 65_535).min(65_535);
         dst[0] = (b / 257) as u8;
         dst[1] = (g / 257) as u8;
         dst[2] = (r / 257) as u8;
@@ -1000,7 +1035,11 @@ fn apply_studio_video_filters(
     // 1. Analog Time Base Corrector (line phase alignment + dropout spike concealment).
     if proc.tbc_enabled && proc.tbc_line_lock != "off" {
         let src = frame.bgra.clone();
-        let max_shift: isize = if proc.tbc_line_lock == "aggressive" { 6 } else { 3 };
+        let max_shift: isize = if proc.tbc_line_lock == "aggressive" {
+            6
+        } else {
+            3
+        };
         // Compute reference vertical centroid column from median row luminance center.
         let mut ref_sum = 0.0f64;
         for y in 0..h {
@@ -1042,13 +1081,20 @@ fn apply_studio_video_filters(
                     let p = (y * w + x) * 4;
                     let pu = ((y - 1) * w + x) * 4;
                     let pd = ((y + 1) * w + x) * 4;
-                    let l_cur = i32::from(cur[p]) + i32::from(cur[p + 1]) * 2 + i32::from(cur[p + 2]);
-                    let l_up = i32::from(cur[pu]) + i32::from(cur[pu + 1]) * 2 + i32::from(cur[pu + 2]);
-                    let l_dn = i32::from(cur[pd]) + i32::from(cur[pd + 1]) * 2 + i32::from(cur[pd + 2]);
+                    let l_cur =
+                        i32::from(cur[p]) + i32::from(cur[p + 1]) * 2 + i32::from(cur[p + 2]);
+                    let l_up =
+                        i32::from(cur[pu]) + i32::from(cur[pu + 1]) * 2 + i32::from(cur[pu + 2]);
+                    let l_dn =
+                        i32::from(cur[pd]) + i32::from(cur[pd + 1]) * 2 + i32::from(cur[pd + 2]);
                     // White/black RF tape dropout spike isolated to a single scanline: conceal from vertical neighbors.
-                    if (l_cur - l_up).abs() > 360 && (l_cur - l_dn).abs() > 360 && (l_up - l_dn).abs() < 120 {
+                    if (l_cur - l_up).abs() > 360
+                        && (l_cur - l_dn).abs() > 360
+                        && (l_up - l_dn).abs() < 120
+                    {
                         for c in 0..3 {
-                            frame.bgra[p + c] = ((u16::from(cur[pu + c]) + u16::from(cur[pd + c])) / 2) as u8;
+                            frame.bgra[p + c] =
+                                ((u16::from(cur[pu + c]) + u16::from(cur[pd + c])) / 2) as u8;
                         }
                     }
                 }
@@ -1068,7 +1114,8 @@ fn apply_studio_video_filters(
                     let p0 = (y0 * w + x) * 4;
                     let p1 = (y1 * w + x) * 4;
                     for c in 0..3 {
-                        frame.bgra[p + c] = ((u16::from(src[p0 + c]) + u16::from(src[p1 + c])) / 2) as u8;
+                        frame.bgra[p + c] =
+                            ((u16::from(src[p0 + c]) + u16::from(src[p1 + c])) / 2) as u8;
                     }
                 }
             }
@@ -1413,7 +1460,10 @@ mod tests {
         let packets = shared.lock().unwrap();
         assert_eq!(packets.len(), 3);
         assert_eq!(packets[0].kind, PacketKind::Config);
-        assert!(packets[0].bytes.is_empty(), "the config packet carries no picture");
+        assert!(
+            packets[0].bytes.is_empty(),
+            "the config packet carries no picture"
+        );
         assert_eq!(packets[1].kind, PacketKind::KeyFrame);
         assert_eq!(packets[1].pts_ms, 33);
         assert_eq!(packets[1].bytes.len(), 64 * 64 * 4);
@@ -1456,14 +1506,19 @@ mod tests {
         let mut settings = EngineSettings::default();
         settings.studio.camera_effects = false;
         let mut session = StudioSession::new(&settings, scenes.clone()).unwrap();
-        session
-            .registry_mut()
-            .register(
-                "camera:0",
-                Box::new(sources::MockFrameSource::new("cam", vec![cam_frame.clone()])),
-            );
+        session.registry_mut().register(
+            "camera:0",
+            Box::new(sources::MockFrameSource::new(
+                "cam",
+                vec![cam_frame.clone()],
+            )),
+        );
         let result = session.step(0, None).unwrap();
-        assert_eq!(result.canvas.pixel(0, 0), [0, 200, 0, 255], "off keeps the wall");
+        assert_eq!(
+            result.canvas.pixel(0, 0),
+            [0, 200, 0, 255],
+            "off keeps the wall"
+        );
 
         // Effects switched on with background removal: the wall is swapped
         // and the subject survives.
@@ -1475,12 +1530,10 @@ mod tests {
                 ..CameraEffects::default()
             })
             .unwrap();
-        session
-            .registry_mut()
-            .register(
-                "camera:0",
-                Box::new(sources::MockFrameSource::new("cam", vec![cam_frame])),
-            );
+        session.registry_mut().register(
+            "camera:0",
+            Box::new(sources::MockFrameSource::new("cam", vec![cam_frame])),
+        );
         let result = session.step(0, None).unwrap();
         assert_eq!(result.canvas.pixel(0, 0), effects::STUDIO_BACKDROP);
         assert_eq!(result.canvas.pixel(32, 32), [220, 30, 30, 255]);
@@ -1499,9 +1552,10 @@ mod tests {
         let mut settings = EngineSettings::default();
         settings.studio.mic_effects = true;
         let mut session = StudioSession::new(&settings, scenes.clone()).unwrap();
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([0, 0, 0, 255], 64, 64)));
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([0, 0, 0, 255], 64, 64)),
+        );
         session.set_mic_effects(MicEffects::default()).unwrap();
         let (sink, shared, _) = SharedSink::new();
         session.add_sink(Box::new(sink));
@@ -1524,9 +1578,10 @@ mod tests {
         // Off: the same chunk passes through raw.
         settings.studio.mic_effects = false;
         let mut session = StudioSession::new(&settings, scenes).unwrap();
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([0, 0, 0, 255], 64, 64)));
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([0, 0, 0, 255], 64, 64)),
+        );
         let (sink, shared, _) = SharedSink::new();
         session.add_sink(Box::new(sink));
         session.step(0, Some(&chunk)).unwrap();
@@ -1552,13 +1607,17 @@ mod tests {
         settings.studio.upscale_target = Some(240);
         let mut session = StudioSession::new(&settings, scenes).unwrap();
         assert_eq!(
-            (session.encoder_config().width, session.encoder_config().height),
+            (
+                session.encoder_config().width,
+                session.encoder_config().height
+            ),
             (240, 240),
             "the encoder follows the shared upscale plan"
         );
-        session
-            .registry_mut()
-            .register("backdrop", Box::new(backdrop_source([9, 8, 7, 255], 64, 64)));
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([9, 8, 7, 255], 64, 64)),
+        );
         let result = session.step(0, None).unwrap();
         assert_eq!((result.canvas.width, result.canvas.height), (240, 240));
         assert_eq!(result.canvas.pixel(120, 120), [9, 8, 7, 255]);
@@ -1571,12 +1630,19 @@ mod tests {
         settings.ai_enabled = false;
         let mut session = StudioSession::new(&settings, scenes).unwrap();
         // AI off: nothing is proposed and nothing changes.
-        assert_eq!(session.tune_effects("tune", "ctx").unwrap(), ai::Suggestion::None);
+        assert_eq!(
+            session.tune_effects("tune", "ctx").unwrap(),
+            ai::Suggestion::None
+        );
         assert_eq!(session.camera_effects(), &CameraEffects::default());
         assert_eq!(session.mic_effects(), &MicEffects::default());
         // An assist that proposes still reaches the effects.
         let suggestion = session
-            .tune_effects_with(&FixedAssist(ai::Suggestion::SetMicGainDb(60)), "tune", "ctx")
+            .tune_effects_with(
+                &FixedAssist(ai::Suggestion::SetMicGainDb(60)),
+                "tune",
+                "ctx",
+            )
             .unwrap();
         assert_eq!(suggestion, ai::Suggestion::SetMicGainDb(60));
         assert_eq!(session.mic_effects().gain_db_tenths, 60);
@@ -1740,11 +1806,13 @@ mod tests {
             96,
         ));
         let mut session = StudioSession::new(&settings, scenes).unwrap();
-        session
-            .registry_mut()
-            .register("bg", Box::new(backdrop_source([40, 120, 200, 255], 160, 96)));
+        session.registry_mut().register(
+            "bg",
+            Box::new(backdrop_source([40, 120, 200, 255], 160, 96)),
+        );
         session.video_processing_mut().filter_preset = "noir".into();
-        session.video_processing_mut().overlay_lower_third = "LIVE BROADCAST | Disc Library Studio".into();
+        session.video_processing_mut().overlay_lower_third =
+            "LIVE BROADCAST | Disc Library Studio".into();
 
         let step = session.step(0, None).unwrap();
         let top = step.canvas.pixel(4, 4);

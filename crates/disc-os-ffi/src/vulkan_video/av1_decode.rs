@@ -14,13 +14,12 @@ use super::{
     STD_VIDEO_AV1_FRAME_TYPE_KEY, STD_VIDEO_AV1_FRAME_TYPE_SWITCH,
     STD_VIDEO_AV1_GLOBAL_MOTION_PARAMS, STD_VIDEO_AV1_LOOP_FILTER_ADJUSTMENTS,
     STD_VIDEO_AV1_MATRIX_COEFFICIENTS_UNSPECIFIED, STD_VIDEO_AV1_MAX_CDEF_FILTER_STRENGTHS,
-    STD_VIDEO_AV1_MAX_NUM_CB_POINTS, STD_VIDEO_AV1_MAX_NUM_CR_POINTS,
-    STD_VIDEO_AV1_MAX_NUM_PLANES, STD_VIDEO_AV1_MAX_NUM_POS_CHROMA,
-    STD_VIDEO_AV1_MAX_NUM_POS_LUMA, STD_VIDEO_AV1_MAX_NUM_Y_POINTS, STD_VIDEO_AV1_MAX_SEGMENTS,
-    STD_VIDEO_AV1_MAX_TILE_COLS, STD_VIDEO_AV1_MAX_TILE_ROWS, STD_VIDEO_AV1_NUM_REF_FRAMES,
-    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_HIGH, STD_VIDEO_AV1_PROFILE_MAIN,
-    STD_VIDEO_AV1_PROFILE_PROFESSIONAL, STD_VIDEO_AV1_REFS_PER_FRAME,
-    STD_VIDEO_AV1_SEG_LVL_MAX, STD_VIDEO_AV1_SELECT_INTEGER_MV,
+    STD_VIDEO_AV1_MAX_NUM_CB_POINTS, STD_VIDEO_AV1_MAX_NUM_CR_POINTS, STD_VIDEO_AV1_MAX_NUM_PLANES,
+    STD_VIDEO_AV1_MAX_NUM_POS_CHROMA, STD_VIDEO_AV1_MAX_NUM_POS_LUMA,
+    STD_VIDEO_AV1_MAX_NUM_Y_POINTS, STD_VIDEO_AV1_MAX_SEGMENTS, STD_VIDEO_AV1_MAX_TILE_COLS,
+    STD_VIDEO_AV1_MAX_TILE_ROWS, STD_VIDEO_AV1_NUM_REF_FRAMES, STD_VIDEO_AV1_PRIMARY_REF_NONE,
+    STD_VIDEO_AV1_PROFILE_HIGH, STD_VIDEO_AV1_PROFILE_MAIN, STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+    STD_VIDEO_AV1_REFS_PER_FRAME, STD_VIDEO_AV1_SEG_LVL_MAX, STD_VIDEO_AV1_SELECT_INTEGER_MV,
     STD_VIDEO_AV1_SELECT_SCREEN_CONTENT_TOOLS, STD_VIDEO_AV1_SKIP_MODE_FRAMES,
     STD_VIDEO_AV1_TOTAL_REFS_PER_FRAME, STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_UNSPECIFIED,
     VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME,
@@ -548,16 +547,24 @@ pub fn split_av1_obus(data: &[u8]) -> Result<Vec<ObuSlice<'_>>, String> {
 /// Fallibly copy a byte slice into a new `Vec<u8>`.
 fn try_clone_slice(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    out.try_reserve_exact(bytes.len())
-        .map_err(|_| format!("Memory allocation failed for {label} ({} bytes)", bytes.len()))?;
+    out.try_reserve_exact(bytes.len()).map_err(|_| {
+        format!(
+            "Memory allocation failed for {label} ({} bytes)",
+            bytes.len()
+        )
+    })?;
     out.extend_from_slice(bytes);
     Ok(out)
 }
 
 /// Fallibly append a byte slice onto an existing `Vec<u8>`.
 fn try_extend_slice(dst: &mut Vec<u8>, src: &[u8], label: &str) -> Result<(), String> {
-    dst.try_reserve(src.len())
-        .map_err(|_| format!("Memory allocation failed while extending {label} by {} bytes", src.len()))?;
+    dst.try_reserve(src.len()).map_err(|_| {
+        format!(
+            "Memory allocation failed while extending {label} by {} bytes",
+            src.len()
+        )
+    })?;
     dst.extend_from_slice(src);
     Ok(())
 }
@@ -674,12 +681,19 @@ pub struct Av1DecodeSequence {
 
 impl Av1DecodeSequence {
     pub fn num_planes(&self) -> usize {
-        if self.mono_chrome { 1 } else { 3 }
+        if self.mono_chrome {
+            1
+        } else {
+            3
+        }
     }
 
     pub fn id_len(&self) -> usize {
-        usize::from(self.header.sequence_header.additional_frame_id_length_minus_1)
-            + usize::from(self.header.sequence_header.delta_frame_id_length_minus_2)
+        usize::from(
+            self.header
+                .sequence_header
+                .additional_frame_id_length_minus_1,
+        ) + usize::from(self.header.sequence_header.delta_frame_id_length_minus_2)
             + 3
     }
 
@@ -960,7 +974,11 @@ fn parse_av1_sequence_payload(payload: &[u8], raw_obu: &[u8]) -> Result<Av1Decod
     // color_config() — AV1 §5.5.2
     let high_bitdepth = br.read_bool()?;
     let bit_depth = if seq_profile == STD_VIDEO_AV1_PROFILE_PROFESSIONAL && high_bitdepth {
-        if br.read_bool()? { 12 } else { 10 }
+        if br.read_bool()? {
+            12
+        } else {
+            10
+        }
     } else if high_bitdepth {
         10
     } else {
@@ -991,9 +1009,7 @@ fn parse_av1_sequence_payload(payload: &[u8], raw_obu: &[u8]) -> Result<Av1Decod
         if mono_chrome {
             let cr = br.read_bool()?;
             (cr, 1u8, 1u8, 0u32, false)
-        } else if color_primaries == 1
-            && transfer_characteristics == 13
-            && matrix_coefficients == 0
+        } else if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0
         {
             let sep = br.read_bool()?;
             (true, 0u8, 0u8, 0u32, sep)
@@ -1393,7 +1409,10 @@ impl Av1DecodeParser {
 
         for obu in obus {
             match obu.obu_type {
-                OBU_TEMPORAL_DELIMITER | OBU_METADATA | OBU_PADDING | OBU_REDUNDANT_FRAME_HEADER => {
+                OBU_TEMPORAL_DELIMITER
+                | OBU_METADATA
+                | OBU_PADDING
+                | OBU_REDUNDANT_FRAME_HEADER => {
                     continue;
                 }
                 OBU_SEQUENCE_HEADER => {
@@ -1420,14 +1439,16 @@ impl Av1DecodeParser {
                 }
                 OBU_TILE_GROUP => {
                     let Some(p) = pending.as_mut() else {
-                        return Err("AV1 OBU_TILE_GROUP appeared without a preceding frame header".into());
+                        return Err(
+                            "AV1 OBU_TILE_GROUP appeared without a preceding frame header".into(),
+                        );
                     };
                     let base = p.frame.bitstream.len();
                     try_extend_slice(&mut p.frame.bitstream, obu.raw, "AV1 tile group bitstream")?;
                     let payload_base = base + obu.payload_offset_in_raw;
                     parse_tile_group_into(obu.payload, payload_base, &mut p.frame)?;
-                    let expected_tiles =
-                        usize::from(p.frame.tile_info.tile_cols) * usize::from(p.frame.tile_info.tile_rows);
+                    let expected_tiles = usize::from(p.frame.tile_info.tile_cols)
+                        * usize::from(p.frame.tile_info.tile_rows);
                     if p.frame.tile_offsets.len() >= expected_tiles {
                         let done = pending.take().unwrap();
                         let coded = self.finalize_pending_frame(done)?;
@@ -1475,7 +1496,8 @@ impl Av1DecodeParser {
     fn finalize_pending_frame(&self, pending: PendingFrame) -> Result<Av1CodedFrame, String> {
         let expected_tiles = usize::from(pending.frame.tile_info.tile_cols)
             * usize::from(pending.frame.tile_info.tile_rows);
-        if pending.frame.tile_offsets.is_empty() || pending.frame.tile_offsets.len() != expected_tiles
+        if pending.frame.tile_offsets.is_empty()
+            || pending.frame.tile_offsets.len() != expected_tiles
         {
             return Err(format!(
                 "AV1 frame tile count mismatch: parsed {} tiles, expected {expected_tiles}",
@@ -1638,12 +1660,13 @@ impl Av1DecodeParser {
                 br.read_bool()?
             };
             disable_cdf_update = br.read_bool()?;
-            allow_screen_content_tools =
-                if std_seq.seq_force_screen_content_tools == STD_VIDEO_AV1_SELECT_SCREEN_CONTENT_TOOLS {
-                    br.read(1)? as u8
-                } else {
-                    std_seq.seq_force_screen_content_tools
-                };
+            allow_screen_content_tools = if std_seq.seq_force_screen_content_tools
+                == STD_VIDEO_AV1_SELECT_SCREEN_CONTENT_TOOLS
+            {
+                br.read(1)? as u8
+            } else {
+                std_seq.seq_force_screen_content_tools
+            };
             force_integer_mv = if allow_screen_content_tools != 0 {
                 if std_seq.seq_force_integer_mv == STD_VIDEO_AV1_SELECT_INTEGER_MV {
                     br.read(1)? as u8
@@ -1751,8 +1774,7 @@ impl Av1DecodeParser {
                         *slot = br.read(3)? as u8;
                     }
                     if seq.frame_id_numbers_present() {
-                        let delta_len =
-                            usize::from(std_seq.delta_frame_id_length_minus_2) + 2;
+                        let delta_len = usize::from(std_seq.delta_frame_id_length_minus_2) + 2;
                         let id_mod = 1u32 << id_len;
                         for i in 0..STD_VIDEO_AV1_REFS_PER_FRAME {
                             let delta_minus_1 = br.read(delta_len)?;
@@ -2226,8 +2248,7 @@ fn read_frame_size(
     } else {
         (seq.width, seq.height)
     };
-    let (frame_width, coded_denom, use_superres) =
-        read_superres_params(br, seq, upscaled_width)?;
+    let (frame_width, coded_denom, use_superres) = read_superres_params(br, seq, upscaled_width)?;
     let _ = checked_av1_mi_grid(frame_width, frame_height)?;
     Ok((
         frame_width,
@@ -2716,7 +2737,8 @@ fn read_lr_params(
     subsampling_y: bool,
 ) -> Result<(StdVideoAV1LoopRestoration, bool, bool), String> {
     let mut lr = StdVideoAV1LoopRestoration {
-        frame_restoration_type: [STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE; STD_VIDEO_AV1_MAX_NUM_PLANES],
+        frame_restoration_type: [STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE;
+            STD_VIDEO_AV1_MAX_NUM_PLANES],
         loop_restoration_size: [3; STD_VIDEO_AV1_MAX_NUM_PLANES],
     };
     if skip_lr {
@@ -2740,7 +2762,11 @@ fn read_lr_params(
             br.read(1)? + 1
         } else {
             let s = br.read(1)?;
-            if s != 0 { s + br.read(1)? } else { 0 }
+            if s != 0 {
+                s + br.read(1)?
+            } else {
+                0
+            }
         };
         // Per Vulkan `av1_decode.adoc`: LoopRestorationSize[plane] = log2(size) - 5.
         // AV1 §6.10.15 size = 1 << (6 + lr_unit_shift), so log2(size) - 5 = 1 + lr_unit_shift.
@@ -2964,8 +2990,7 @@ fn read_film_grain_params(
         let mut fg = refs[ref_idx].film_grain;
         fg.grain_seed = grain_seed;
         fg.film_grain_params_ref_idx = ref_idx as u8;
-        fg.flags
-            .set(StdVideoAV1FilmGrainFlags::UPDATE_GRAIN, false);
+        fg.flags.set(StdVideoAV1FilmGrainFlags::UPDATE_GRAIN, false);
         return Ok((fg, true));
     }
     let mut fg = StdVideoAV1FilmGrain {
@@ -2982,11 +3007,7 @@ fn read_film_grain_params(
         fg.point_y_value[i] = br.read(8)? as u8;
         fg.point_y_scaling[i] = br.read(8)? as u8;
     }
-    let chroma_scaling_from_luma = if mono_chrome {
-        false
-    } else {
-        br.read_bool()?
-    };
+    let chroma_scaling_from_luma = if mono_chrome { false } else { br.read_bool()? };
     fg.flags.set(
         StdVideoAV1FilmGrainFlags::CHROMA_SCALING_FROM_LUMA,
         chroma_scaling_from_luma,
@@ -3063,8 +3084,7 @@ fn parse_tile_group_into(
     base_offset_in_bitstream: usize,
     frame: &mut Av1CodedFrame,
 ) -> Result<(), String> {
-    let num_tiles =
-        usize::from(frame.tile_info.tile_cols) * usize::from(frame.tile_info.tile_rows);
+    let num_tiles = usize::from(frame.tile_info.tile_cols) * usize::from(frame.tile_info.tile_rows);
     if num_tiles == 0 {
         return Err("AV1 frame has zero tiles".into());
     }
@@ -3082,7 +3102,9 @@ fn parse_tile_group_into(
         let s = br.read(tile_bits)? as usize;
         let e = br.read(tile_bits)? as usize;
         if s > e || e >= num_tiles {
-            return Err(format!("Invalid AV1 tile group range {s}..={e} (num_tiles={num_tiles})"));
+            return Err(format!(
+                "Invalid AV1 tile group range {s}..={e} (num_tiles={num_tiles})"
+            ));
         }
         (s, e)
     };
@@ -3115,8 +3137,8 @@ fn parse_tile_group_into(
         }
         let abs_offset = u32::try_from(base_offset_in_bitstream + pos)
             .map_err(|_| "AV1 tile offset exceeds u32".to_string())?;
-        let size_u32 = u32::try_from(tile_size)
-            .map_err(|_| "AV1 tile size exceeds u32".to_string())?;
+        let size_u32 =
+            u32::try_from(tile_size).map_err(|_| "AV1 tile size exceeds u32".to_string())?;
         frame.tile_offsets.push(abs_offset);
         frame.tile_sizes.push(size_u32);
         pos += tile_size;
@@ -3279,8 +3301,7 @@ impl<P> Av1VulkanDpbTracker<P> {
         // and not read by the current frame (guaranteed to exist when count >= 9).
         for offset in 0..count {
             let candidate = (self.next_dpb_cursor + offset) % count;
-            if !self.ref_dpb_map.contains(&Some(candidate))
-                && !used_by_current.contains(&candidate)
+            if !self.ref_dpb_map.contains(&Some(candidate)) && !used_by_current.contains(&candidate)
             {
                 self.next_dpb_cursor = (candidate + 1) % count;
                 return Ok(candidate);
@@ -3295,11 +3316,10 @@ impl<P> Av1VulkanDpbTracker<P> {
             if used_by_current.contains(&candidate) {
                 continue;
             }
-            let overwrites_surviving_ref = self
-                .ref_dpb_map
-                .iter()
-                .enumerate()
-                .any(|(r, mapped)| *mapped == Some(candidate) && (refresh_frame_flags & (1u8 << r)) == 0);
+            let overwrites_surviving_ref =
+                self.ref_dpb_map.iter().enumerate().any(|(r, mapped)| {
+                    *mapped == Some(candidate) && (refresh_frame_flags & (1u8 << r)) == 0
+                });
             if !overwrites_surviving_ref {
                 self.next_dpb_cursor = (candidate + 1) % count;
                 return Ok(candidate);
@@ -3343,10 +3363,9 @@ impl<P> Av1VulkanDpbTracker<P> {
                     reference_name_slot_indices[name_idx] = dpb_slot as i32;
                     if !unique_ref_slots.iter().any(|(s, _, _)| *s == dpb_slot) {
                         if quirk_av1_offset {
-                            rinfo.saved_order_hints =
-                                super::super::shift_av1_order_hints_for_quirk(
-                                    rinfo.saved_order_hints,
-                                );
+                            rinfo.saved_order_hints = super::super::shift_av1_order_hints_for_quirk(
+                                rinfo.saved_order_hints,
+                            );
                         }
                         unique_ref_slots.push((dpb_slot, rinfo, self.slot_extent[dpb_slot]));
                     }
@@ -3507,9 +3526,15 @@ mod tests {
         assert_eq!(size_of::<StdVideoDecodeAV1ReferenceInfoFlags>(), 4);
         assert_eq!(size_of::<StdVideoDecodeAV1ReferenceInfo>(), 16);
         assert_eq!(offset_of!(StdVideoDecodeAV1ReferenceInfo, frame_type), 4);
-        assert_eq!(offset_of!(StdVideoDecodeAV1ReferenceInfo, ref_frame_sign_bias), 5);
+        assert_eq!(
+            offset_of!(StdVideoDecodeAV1ReferenceInfo, ref_frame_sign_bias),
+            5
+        );
         assert_eq!(offset_of!(StdVideoDecodeAV1ReferenceInfo, order_hint), 6);
-        assert_eq!(offset_of!(StdVideoDecodeAV1ReferenceInfo, saved_order_hints), 7);
+        assert_eq!(
+            offset_of!(StdVideoDecodeAV1ReferenceInfo, saved_order_hints),
+            7
+        );
 
         #[cfg(target_pointer_width = "64")]
         {
@@ -3517,22 +3542,43 @@ mod tests {
             assert_eq!(align_of::<StdVideoDecodeAV1PictureInfo>(), 8);
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, frame_type), 4);
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, order_hint), 12);
-            assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, interpolation_filter), 16);
+            assert_eq!(
+                offset_of!(StdVideoDecodeAV1PictureInfo, interpolation_filter),
+                16
+            );
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, tx_mode), 20);
-            assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, skip_mode_frame), 26);
+            assert_eq!(
+                offset_of!(StdVideoDecodeAV1PictureInfo, skip_mode_frame),
+                26
+            );
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, order_hints), 32);
-            assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, expected_frame_id), 40);
+            assert_eq!(
+                offset_of!(StdVideoDecodeAV1PictureInfo, expected_frame_id),
+                40
+            );
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, p_tile_info), 72);
             assert_eq!(offset_of!(StdVideoDecodeAV1PictureInfo, p_film_grain), 128);
 
             assert_eq!(size_of::<VkVideoDecodeAV1ProfileInfoKHR>(), 24);
             assert_eq!(size_of::<VkVideoDecodeAV1CapabilitiesKHR>(), 24);
-            assert_eq!(size_of::<VkVideoDecodeAV1SessionParametersCreateInfoKHR>(), 24);
+            assert_eq!(
+                size_of::<VkVideoDecodeAV1SessionParametersCreateInfoKHR>(),
+                24
+            );
             assert_eq!(size_of::<VkVideoDecodeAV1PictureInfoKHR>(), 80);
-            assert_eq!(offset_of!(VkVideoDecodeAV1PictureInfoKHR, reference_name_slot_indices), 24);
-            assert_eq!(offset_of!(VkVideoDecodeAV1PictureInfoKHR, frame_header_offset), 52);
+            assert_eq!(
+                offset_of!(VkVideoDecodeAV1PictureInfoKHR, reference_name_slot_indices),
+                24
+            );
+            assert_eq!(
+                offset_of!(VkVideoDecodeAV1PictureInfoKHR, frame_header_offset),
+                52
+            );
             assert_eq!(offset_of!(VkVideoDecodeAV1PictureInfoKHR, tile_count), 56);
-            assert_eq!(offset_of!(VkVideoDecodeAV1PictureInfoKHR, p_tile_offsets), 64);
+            assert_eq!(
+                offset_of!(VkVideoDecodeAV1PictureInfoKHR, p_tile_offsets),
+                64
+            );
             assert_eq!(offset_of!(VkVideoDecodeAV1PictureInfoKHR, p_tile_sizes), 72);
             assert_eq!(size_of::<VkVideoDecodeAV1DpbSlotInfoKHR>(), 24);
         }
@@ -3589,7 +3635,7 @@ mod tests {
             w.write_bit(false); // is_motion_mode_switchable = 0
         }
         w.write_bit(false); // disable_frame_end_update_cdf = 0
-        // tile_info(): uniform
+                            // tile_info(): uniform
         w.write_bit(true);
         for _ in 0..tile_cols_log2 {
             w.write_bit(true);
@@ -3606,7 +3652,7 @@ mod tests {
         w.write_bit(false); // u_dc delta
         w.write_bit(false); // u_ac delta
         w.write_bit(false); // using_qmatrix = 0
-        // segmentation_params()
+                            // segmentation_params()
         w.write_bit(false);
         // delta_q_params()
         w.write_bit(false);
@@ -3669,7 +3715,9 @@ mod tests {
             &[&[0x11, 0x22, 0x33], &[0x44, 0x55, 0x66, 0x77]],
         );
         assert!(av1_sample_is_keyframe_anchor(&kf_obu, &seq));
-        let parsed0 = parser.parse_temporal_unit(&kf_obu).expect("keyframe parses");
+        let parsed0 = parser
+            .parse_temporal_unit(&kf_obu)
+            .expect("keyframe parses");
         assert_eq!(parsed0.len(), 1);
         let Av1ParsedFrame::Coded(f0) = &parsed0[0] else {
             panic!("expected coded keyframe");
@@ -3937,12 +3985,24 @@ mod tests {
             .estimated_decode_working_bytes()
             .expect("working-set estimate succeeds with checked u64 arithmetic");
         // 65536*65536 = 4 Gi pixels; 3*3 = 9 bytes/pixel + MI metadata > 36 GiB.
-        assert!(est > 32 * 1024 * 1024 * 1024, "expected >32 GiB estimate, got {est}");
+        assert!(
+            est > 32 * 1024 * 1024 * 1024,
+            "expected >32 GiB estimate, got {est}"
+        );
     }
 
     #[test]
     fn av1_vulkan_device_capacity_rejects_undersized_dpb_or_active_refs_for_cpu_fallback() {
-        for (slots, active) in [(0, 7), (1, 7), (4, 7), (8, 7), (9, 0), (9, 4), (9, 6), (8, 6)] {
+        for (slots, active) in [
+            (0, 7),
+            (1, 7),
+            (4, 7),
+            (8, 7),
+            (9, 0),
+            (9, 4),
+            (9, 6),
+            (8, 6),
+        ] {
             let err = validate_av1_decode_device_capacity("TestGPU", slots, active)
                 .expect_err("undersized Vulkan AV1 device must be rejected for CPU fallback");
             assert!(
@@ -3956,7 +4016,8 @@ mod tests {
             (AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS)
         );
         assert_eq!(
-            validate_av1_decode_device_capacity("TestGPU", 17, 8).expect("larger capacity accepted"),
+            validate_av1_decode_device_capacity("TestGPU", 17, 8)
+                .expect("larger capacity accepted"),
             (AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS)
         );
     }
@@ -3964,24 +4025,33 @@ mod tests {
     #[test]
     fn av1_vulkan_dpb_prevents_logical_refs_from_pointing_to_overwritten_slots() {
         let seq_hdr = av1_sequence_header(256, 128, 30, false);
-        let seq = parse_av1_sequence_header_for_decode(&seq_hdr.obu)
-            .expect("sequence header parses");
+        let seq =
+            parse_av1_sequence_header_for_decode(&seq_hdr.obu).expect("sequence header parses");
         let mut parser = Av1DecodeParser::new(seq);
 
         // 1. Populate all 8 logical AV1 reference slots with 8 distinct frames
         //    (KEY frame + 7 INTER frames refreshing slots 1..=7) on a compliant 9-slot DPB.
-        let mut dpb: Av1VulkanDpbTracker<u8> =
-            Av1VulkanDpbTracker::new(AV1_MIN_REQUIRED_DPB_SLOTS, AV1_MIN_REQUIRED_ACTIVE_REFS, (256, 128))
-                .expect("9-slot tracker initializes");
+        let mut dpb: Av1VulkanDpbTracker<u8> = Av1VulkanDpbTracker::new(
+            AV1_MIN_REQUIRED_DPB_SLOTS,
+            AV1_MIN_REQUIRED_ACTIVE_REFS,
+            (256, 128),
+        )
+        .expect("9-slot tracker initializes");
 
-        let mut decode_step = |obu: &[u8], tag: u8, tracker: &mut Av1VulkanDpbTracker<u8>| -> Result<Av1PreparedFrameDpb, String> {
+        let mut decode_step = |obu: &[u8],
+                               tag: u8,
+                               tracker: &mut Av1VulkanDpbTracker<u8>|
+         -> Result<Av1PreparedFrameDpb, String> {
             let parsed = parser.parse_temporal_unit(obu).expect("frame OBU parses");
             let Av1ParsedFrame::Coded(frame) = &parsed[0] else {
                 panic!("expected coded frame");
             };
             let prep = tracker.prepare_coded_frame(frame, false)?;
             assert!(
-                !prep.unique_ref_slots.iter().any(|(s, _, _)| *s == prep.setup_slot_idx),
+                !prep
+                    .unique_ref_slots
+                    .iter()
+                    .any(|(s, _, _)| *s == prep.setup_slot_idx),
                 "setup slot {} must never alias active ref slots",
                 prep.setup_slot_idx
             );
@@ -3990,19 +4060,17 @@ mod tests {
                 frame.refresh_frame_flags,
                 frame.reference_info(),
                 (frame.frame_width, frame.frame_height),
-                if frame.refresh_frame_flags != 0 { Some(tag) } else { None },
+                if frame.refresh_frame_flags != 0 {
+                    Some(tag)
+                } else {
+                    None
+                },
             );
             Ok(prep)
         };
 
-        let kf0 = build_minimal_av1_frame_obu(
-            STD_VIDEO_AV1_FRAME_TYPE_KEY,
-            true,
-            0,
-            0xFF,
-            0,
-            &[&[0x10]],
-        );
+        let kf0 =
+            build_minimal_av1_frame_obu(STD_VIDEO_AV1_FRAME_TYPE_KEY, true, 0, 0xFF, 0, &[&[0x10]]);
         let prep0 = decode_step(&kf0, 100, &mut dpb).expect("keyframe prepares");
         assert_eq!(prep0.setup_slot_idx, 0);
 
@@ -4059,8 +4127,14 @@ mod tests {
         );
         let prep_p = decode_step(&partial, 203, &mut dpb).expect("partial refresh prepares");
         assert_eq!(prep_p.setup_slot_idx, 8);
-        assert!(dpb.slot_ref_info(3).is_none(), "evicted slot 3 metadata cleared");
-        assert!(dpb.slot_cached_pic(3).is_none(), "evicted slot 3 cache cleared");
+        assert!(
+            dpb.slot_ref_info(3).is_none(),
+            "evicted slot 3 metadata cleared"
+        );
+        assert!(
+            dpb.slot_cached_pic(3).is_none(),
+            "evicted slot 3 cache cleared"
+        );
         assert_eq!(dpb.resolve_show_existing(3).unwrap().0, 8);
         assert_eq!(dpb.resolve_show_existing(3).unwrap().3, Some(203));
         for r in [0, 1, 2, 4, 5, 6, 7] {
@@ -4087,7 +4161,9 @@ mod tests {
         };
         let err_nr = constrained
             .prepare_coded_frame(&nr_frame, false)
-            .expect_err("constrained 8-slot DPB must reject non-ref frame when all 8 slots hold live refs");
+            .expect_err(
+                "constrained 8-slot DPB must reject non-ref frame when all 8 slots hold live refs",
+            );
         assert!(err_nr.contains("Insufficient free Vulkan AV1 DPB slots"));
 
         // Active-reference capacity check: frame referencing 3 unique slots on a 2-active-ref tracker.

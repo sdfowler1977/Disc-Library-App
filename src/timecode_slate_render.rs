@@ -219,10 +219,14 @@ impl Picture {
         };
         let live_samples = (rgb.capacity() as u64)
             .checked_add(alpha.as_ref().map_or(0, |plane| plane.capacity() as u64))
-            .ok_or_else(|| format!("Picture live capacity {width}x{height} overflows accounting"))?;
+            .ok_or_else(|| {
+                format!("Picture live capacity {width}x{height} overflows accounting")
+            })?;
         let live_bytes = live_samples
             .checked_mul(std::mem::size_of::<u16>() as u64)
-            .ok_or_else(|| format!("Picture live byte count {width}x{height} overflows accounting"))?;
+            .ok_or_else(|| {
+                format!("Picture live byte count {width}x{height} overflows accounting")
+            })?;
         lease.resize("timecode_slate", live_bytes, yolo)?;
         Ok(Picture {
             width,
@@ -260,8 +264,7 @@ impl Picture {
                     let behind = f64::from(self.rgb[offset + channel]);
                     let fg = f64::from(source[channel]);
                     let mixed = (fg * a_src + behind * a_dst * (1.0 - a_src)) / a_out;
-                    self.rgb[offset + channel] =
-                        mixed.round().clamp(0.0, f64::from(PEAK)) as u16;
+                    self.rgb[offset + channel] = mixed.round().clamp(0.0, f64::from(PEAK)) as u16;
                 }
                 alpha[index] = (a_out * f64::from(PEAK))
                     .round()
@@ -318,14 +321,7 @@ impl Picture {
         let t = thickness.max(1).min(width).min(height);
         self.rectangle(x, y, width, t, colour, coverage);
         if height > t {
-            self.rectangle(
-                x,
-                y + height as i64 - t as i64,
-                width,
-                t,
-                colour,
-                coverage,
-            );
+            self.rectangle(x, y + height as i64 - t as i64, width, t, colour, coverage);
         }
         let inner_h = height.saturating_sub(t.saturating_mul(2));
         if inner_h > 0 {
@@ -649,14 +645,7 @@ pub fn draw_safe_area(
             let h_bottom = h_top + t as i64;
             // Draw the horizontal bar, then upper and lower vertical stems so
             // the intersection never double-blends when coverage < 1.0.
-            picture.rectangle(
-                centre_x - arm as i64 / 2,
-                h_top,
-                arm,
-                t,
-                colour,
-                coverage,
-            );
+            picture.rectangle(centre_x - arm as i64 / 2, h_top, arm, t, colour, coverage);
             if h_top > v_top {
                 picture.rectangle(v_left, v_top, t, (h_top - v_top) as u32, colour, coverage);
             }
@@ -819,7 +808,12 @@ pub fn slate_background(name: &str) -> R<[u8; 3]> {
 
 /// The ink that goes with a slate background, so the words stay readable.
 pub fn slate_ink(background: [u8; 3]) -> [u8; 3] {
-    if background.iter().map(|value| u32::from(*value)).sum::<u32>() > 384 {
+    if background
+        .iter()
+        .map(|value| u32::from(*value))
+        .sum::<u32>()
+        > 384
+    {
         [0, 0, 0]
     } else {
         [255, 255, 255]
@@ -877,7 +871,10 @@ mod tests {
         let mut drop = Picture::try_new(400, 80, 8, false).unwrap();
         let nd_size = non_drop.timecode(0, 0, 4, "00:01:00:02", white(), 1.0);
         let df_size = drop.timecode(0, 0, 4, "00:01:00;02", white(), 1.0);
-        assert_eq!(nd_size, df_size, "semicolon occupies the same separator advance");
+        assert_eq!(
+            nd_size, df_size,
+            "semicolon occupies the same separator advance"
+        );
         assert_ne!(
             non_drop.rgb, drop.rgb,
             "drop-frame semicolon must visually differ from non-drop-frame colon"
@@ -900,7 +897,14 @@ mod tests {
         };
         let thickness = 2;
         let arm = 80 / 4; // 20
-        draw_safe_area(&mut picture, &area, GuideStyle::Corners, thickness, green(), 1.0);
+        draw_safe_area(
+            &mut picture,
+            &area,
+            GuideStyle::Corners,
+            thickness,
+            green(),
+            1.0,
+        );
 
         let right_edge = (area.left + area.width as i64 - 1) as u32; // 179
         let bottom_edge = (area.top + area.height as i64 - 1) as u32; // 89
@@ -922,20 +926,32 @@ mod tests {
         }
 
         // Right-side horizontal arms end flush at right_edge and start at right_edge + 1 - arm = 160.
-        assert_eq!(pixel_at(&picture, right_edge + 1 - arm, top_edge), [0, PEAK, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge + 1 - arm, top_edge),
+            [0, PEAK, 0]
+        );
         assert_eq!(pixel_at(&picture, right_edge - arm, top_edge), [0, 0, 0]);
-        assert_eq!(pixel_at(&picture, right_edge + 1 - arm, bottom_edge), [0, PEAK, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge + 1 - arm, bottom_edge),
+            [0, PEAK, 0]
+        );
         assert_eq!(pixel_at(&picture, right_edge - arm, bottom_edge), [0, 0, 0]);
 
         // Right-side vertical arms sit on the right edge (not shifted inward to right_edge + 1 - arm).
-        assert_eq!(pixel_at(&picture, right_edge, top_edge + arm - 1), [0, PEAK, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge, top_edge + arm - 1),
+            [0, PEAK, 0]
+        );
         assert_eq!(pixel_at(&picture, right_edge, top_edge + arm), [0, 0, 0]);
         assert_eq!(
             pixel_at(&picture, right_edge + 1 - arm, top_edge + 5),
             [0, 0, 0],
             "no vertical arm may be shifted inward from the right boundary"
         );
-        assert_eq!(pixel_at(&picture, right_edge, bottom_edge + 1 - arm), [0, PEAK, 0]);
+        assert_eq!(
+            pixel_at(&picture, right_edge, bottom_edge + 1 - arm),
+            [0, PEAK, 0]
+        );
         assert_eq!(pixel_at(&picture, right_edge, bottom_edge - arm), [0, 0, 0]);
         assert_eq!(
             pixel_at(&picture, right_edge + 1 - arm, bottom_edge - 5),
@@ -995,8 +1011,17 @@ mod tests {
         let center = pixel_at(&picture, 60, 60);
         let horiz = pixel_at(&picture, 57, 60);
         let vert = pixel_at(&picture, 60, 57);
-        assert_eq!(center, horiz, "crosshair center must not double-blend vs horizontal bar");
-        assert_eq!(center, vert, "crosshair center must not double-blend vs vertical stem");
-        assert!(center[1] > 30_000 && center[1] < 35_000, "expected ~50% blend, got {center:?}");
+        assert_eq!(
+            center, horiz,
+            "crosshair center must not double-blend vs horizontal bar"
+        );
+        assert_eq!(
+            center, vert,
+            "crosshair center must not double-blend vs vertical stem"
+        );
+        assert!(
+            center[1] > 30_000 && center[1] < 35_000,
+            "expected ~50% blend, got {center:?}"
+        );
     }
 }

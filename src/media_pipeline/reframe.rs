@@ -108,8 +108,8 @@ pub fn fit_inside(
     frame_width: usize,
     frame_height: usize,
 ) -> (usize, usize) {
-    let scale = (frame_width as f64 / source_width as f64)
-        .min(frame_height as f64 / source_height as f64);
+    let scale =
+        (frame_width as f64 / source_width as f64).min(frame_height as f64 / source_height as f64);
     let width = ((source_width as f64 * scale).round() as usize).max(2) & !1;
     let height = ((source_height as f64 * scale).round() as usize).max(2) & !1;
     (width.min(frame_width & !1), height.min(frame_height & !1))
@@ -316,7 +316,10 @@ mod tests {
         let cb = vec![128u8; 16];
         let cr = vec![128u8; 16];
         let (out_luma, out_cb, out_cr) = crop_yuv420(&luma, &cb, &cr, 8, 4, 2, 0, 4, 4).unwrap();
-        assert_eq!(out_luma, vec![2, 3, 4, 5, 10, 11, 12, 13, 18, 19, 20, 21, 26, 27, 28, 29]);
+        assert_eq!(
+            out_luma,
+            vec![2, 3, 4, 5, 10, 11, 12, 13, 18, 19, 20, 21, 26, 27, 28, 29]
+        );
         assert_eq!(out_cb, vec![128; 4]);
         assert_eq!(out_cr, vec![128; 4]);
     }

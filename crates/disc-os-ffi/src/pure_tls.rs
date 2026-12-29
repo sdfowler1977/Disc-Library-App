@@ -21,8 +21,8 @@ type R<T> = Result<T, String>;
 
 #[cfg(unix)]
 fn fill_random(out: &mut [u8]) -> R<()> {
-    let mut f = fs::File::open("/dev/urandom")
-        .map_err(|e| format!("Could not open /dev/urandom: {e}"))?;
+    let mut f =
+        fs::File::open("/dev/urandom").map_err(|e| format!("Could not open /dev/urandom: {e}"))?;
     f.read_exact(out)
         .map_err(|e| format!("Could not read entropy from /dev/urandom: {e}"))
 }
@@ -78,8 +78,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -190,26 +190,86 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 
 const SHA512_K: [u64; 80] = [
-    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
-    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
-    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
-    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
-    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
-    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
-    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
-    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
-    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
-    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
-    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
-    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
-    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
-    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
-    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    0x428a2f98d728ae22,
+    0x7137449123ef65cd,
+    0xb5c0fbcfec4d3b2f,
+    0xe9b5dba58189dbbc,
+    0x3956c25bf348b538,
+    0x59f111f1b605d019,
+    0x923f82a4af194f9b,
+    0xab1c5ed5da6d8118,
+    0xd807aa98a3030242,
+    0x12835b0145706fbe,
+    0x243185be4ee4b28c,
+    0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f,
+    0x80deb1fe3b1696b1,
+    0x9bdc06a725c71235,
+    0xc19bf174cf692694,
+    0xe49b69c19ef14ad2,
+    0xefbe4786384f25e3,
+    0x0fc19dc68b8cd5b5,
+    0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275,
+    0x4a7484aa6ea6e483,
+    0x5cb0a9dcbd41fbd4,
+    0x76f988da831153b5,
+    0x983e5152ee66dfab,
+    0xa831c66d2db43210,
+    0xb00327c898fb213f,
+    0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2,
+    0xd5a79147930aa725,
+    0x06ca6351e003826f,
+    0x142929670a0e6e70,
+    0x27b70a8546d22ffc,
+    0x2e1b21385c26c926,
+    0x4d2c6dfc5ac42aed,
+    0x53380d139d95b3df,
+    0x650a73548baf63de,
+    0x766a0abb3c77b2a8,
+    0x81c2c92e47edaee6,
+    0x92722c851482353b,
+    0xa2bfe8a14cf10364,
+    0xa81a664bbc423001,
+    0xc24b8b70d0f89791,
+    0xc76c51a30654be30,
+    0xd192e819d6ef5218,
+    0xd69906245565a910,
+    0xf40e35855771202a,
+    0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8,
+    0x1e376c085141ab53,
+    0x2748774cdf8eeb99,
+    0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63,
+    0x4ed8aa4ae3418acb,
+    0x5b9cca4f7763e373,
+    0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc,
+    0x78a5636f43172f60,
+    0x84c87814a1f0ab72,
+    0x8cc702081a6439ec,
+    0x90befffa23631e28,
+    0xa4506cebde82bde9,
+    0xbef9a3f7b2c67915,
+    0xc67178f2e372532b,
+    0xca273eceea26619c,
+    0xd186b8c721c0c207,
+    0xeada7dd6cde0eb1e,
+    0xf57d4f7fee6ed178,
+    0x06f067aa72176fba,
+    0x0a637dc5a2c898a6,
+    0x113f9804bef90dae,
+    0x1b710b35131c471b,
+    0x28db77f523047d84,
+    0x32caab7b40c72493,
+    0x3c9ebe0a15c9bebc,
+    0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6,
+    0x597f299cfc657e2a,
+    0x5fcb6fab3ad6faec,
+    0x6c44198c4a475817,
 ];
 
 #[derive(Clone)]
@@ -224,8 +284,14 @@ impl Sha512Core {
     fn new_384() -> Self {
         Self {
             state: [
-                0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
-                0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+                0xcbbb9d5dc1059ed8,
+                0x629a292a367cd507,
+                0x9159015a3070dd17,
+                0x152fecd8f70e5939,
+                0x67332667ffc00b31,
+                0x8eb44a8768581511,
+                0xdb0c2e0d64f98fa7,
+                0x47b5481dbefa4fa4,
             ],
             buf: [0u8; 128],
             buf_len: 0,
@@ -236,8 +302,14 @@ impl Sha512Core {
     fn new_512() -> Self {
         Self {
             state: [
-                0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-                0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+                0x6a09e667f3bcc908,
+                0xbb67ae8584caa73b,
+                0x3c6ef372fe94f82b,
+                0xa54ff53a5f1d36f1,
+                0x510e527fade682d1,
+                0x9b05688c2b3e6c1f,
+                0x1f83d9abfb41bd6b,
+                0x5be0cd19137e2179,
             ],
             buf: [0u8; 128],
             buf_len: 0,
@@ -434,7 +506,13 @@ fn hkdf_extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
     alg.hmac(s, ikm)
 }
 
-fn hkdf_expand_label(alg: HashAlg, secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+fn hkdf_expand_label(
+    alg: HashAlg,
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Vec<u8> {
     let full_label_len = 6 + label.len();
     let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + context.len() + 1);
     info.extend_from_slice(&(len as u16).to_be_bytes());
@@ -557,9 +635,18 @@ impl AesKey {
                 *b = AES_SBOX[*b as usize];
             }
             let t = s;
-            s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-            s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-            s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
             if r < self.rounds {
                 for c in 0..4 {
                     let i = c * 4;
@@ -686,12 +773,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     st[2] = 0x79622d32;
     st[3] = 0x6b206574;
     for i in 0..8 {
-        st[4 + i] = u32::from_le_bytes([
-            key[i * 4],
-            key[i * 4 + 1],
-            key[i * 4 + 2],
-            key[i * 4 + 3],
-        ]);
+        st[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
     }
     st[12] = counter;
     for i in 0..3 {
@@ -705,10 +788,18 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut w = st;
     #[inline]
     fn qr(w: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-        w[a] = w[a].wrapping_add(w[b]); w[d] ^= w[a]; w[d] = w[d].rotate_left(16);
-        w[c] = w[c].wrapping_add(w[d]); w[b] ^= w[c]; w[b] = w[b].rotate_left(12);
-        w[a] = w[a].wrapping_add(w[b]); w[d] ^= w[a]; w[d] = w[d].rotate_left(8);
-        w[c] = w[c].wrapping_add(w[d]); w[b] ^= w[c]; w[b] = w[b].rotate_left(7);
+        w[a] = w[a].wrapping_add(w[b]);
+        w[d] ^= w[a];
+        w[d] = w[d].rotate_left(16);
+        w[c] = w[c].wrapping_add(w[d]);
+        w[b] ^= w[c];
+        w[b] = w[b].rotate_left(12);
+        w[a] = w[a].wrapping_add(w[b]);
+        w[d] ^= w[a];
+        w[d] = w[d].rotate_left(8);
+        w[c] = w[c].wrapping_add(w[d]);
+        w[b] ^= w[c];
+        w[b] = w[b].rotate_left(7);
     }
     for _ in 0..10 {
         qr(&mut w, 0, 4, 8, 12);
@@ -740,10 +831,14 @@ fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     r_bytes[12] &= 252;
 
     let r0 = (u32::from_le_bytes([r_bytes[0], r_bytes[1], r_bytes[2], r_bytes[3]])) & 0x3ffffff;
-    let r1 = (u32::from_le_bytes([r_bytes[3], r_bytes[4], r_bytes[5], r_bytes[6]]) >> 2) & 0x3ffff03;
-    let r2 = (u32::from_le_bytes([r_bytes[6], r_bytes[7], r_bytes[8], r_bytes[9]]) >> 4) & 0x3ffc0ff;
-    let r3 = (u32::from_le_bytes([r_bytes[9], r_bytes[10], r_bytes[11], r_bytes[12]]) >> 6) & 0x3f03fff;
-    let r4 = (u32::from_le_bytes([r_bytes[12], r_bytes[13], r_bytes[14], r_bytes[15]]) >> 8) & 0x00fffff;
+    let r1 =
+        (u32::from_le_bytes([r_bytes[3], r_bytes[4], r_bytes[5], r_bytes[6]]) >> 2) & 0x3ffff03;
+    let r2 =
+        (u32::from_le_bytes([r_bytes[6], r_bytes[7], r_bytes[8], r_bytes[9]]) >> 4) & 0x3ffc0ff;
+    let r3 =
+        (u32::from_le_bytes([r_bytes[9], r_bytes[10], r_bytes[11], r_bytes[12]]) >> 6) & 0x3f03fff;
+    let r4 =
+        (u32::from_le_bytes([r_bytes[12], r_bytes[13], r_bytes[14], r_bytes[15]]) >> 8) & 0x00fffff;
 
     let s1 = r1 * 5;
     let s2 = r2 * 5;
@@ -808,21 +903,42 @@ fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
         h1 += c;
     }
 
-    let mut c = h1 >> 26; h1 &= 0x3ffffff;
-    h2 += c; c = h2 >> 26; h2 &= 0x3ffffff;
-    h3 += c; c = h3 >> 26; h3 &= 0x3ffffff;
-    h4 += c; c = h4 >> 26; h4 &= 0x3ffffff;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffff;
+    let mut c = h1 >> 26;
+    h1 &= 0x3ffffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ffffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ffffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ffffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ffffff;
     h1 += c;
 
-    let mut g0 = h0.wrapping_add(5); c = g0 >> 26; g0 &= 0x3ffffff;
-    let mut g1 = h1.wrapping_add(c); c = g1 >> 26; g1 &= 0x3ffffff;
-    let mut g2 = h2.wrapping_add(c); c = g2 >> 26; g2 &= 0x3ffffff;
-    let mut g3 = h3.wrapping_add(c); c = g3 >> 26; g3 &= 0x3ffffff;
+    let mut g0 = h0.wrapping_add(5);
+    c = g0 >> 26;
+    g0 &= 0x3ffffff;
+    let mut g1 = h1.wrapping_add(c);
+    c = g1 >> 26;
+    g1 &= 0x3ffffff;
+    let mut g2 = h2.wrapping_add(c);
+    c = g2 >> 26;
+    g2 &= 0x3ffffff;
+    let mut g3 = h3.wrapping_add(c);
+    c = g3 >> 26;
+    g3 &= 0x3ffffff;
     let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
 
     let mask = (g4 >> 31).wrapping_sub(1);
-    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; let g4m = g4 & mask;
+    g0 &= mask;
+    g1 &= mask;
+    g2 &= mask;
+    g3 &= mask;
+    let g4m = g4 & mask;
     let nmask = !mask;
     h0 = (h0 & nmask) | g0;
     h1 = (h1 & nmask) | g1;
@@ -830,10 +946,17 @@ fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     h3 = (h3 & nmask) | g3;
     h4 = (h4 & nmask) | g4m;
 
-    let f0 = ((h0 | (h1 << 26)) as u64) + u64::from(u32::from_le_bytes([key[16], key[17], key[18], key[19]]));
-    let f1 = (((h1 >> 6) | (h2 << 20)) as u64) + u64::from(u32::from_le_bytes([key[20], key[21], key[22], key[23]])) + (f0 >> 32);
-    let f2 = (((h2 >> 12) | (h3 << 14)) as u64) + u64::from(u32::from_le_bytes([key[24], key[25], key[26], key[27]])) + (f1 >> 32);
-    let f3 = (((h3 >> 18) | (h4 << 8)) as u64) + u64::from(u32::from_le_bytes([key[28], key[29], key[30], key[31]])) + (f2 >> 32);
+    let f0 = ((h0 | (h1 << 26)) as u64)
+        + u64::from(u32::from_le_bytes([key[16], key[17], key[18], key[19]]));
+    let f1 = (((h1 >> 6) | (h2 << 20)) as u64)
+        + u64::from(u32::from_le_bytes([key[20], key[21], key[22], key[23]]))
+        + (f0 >> 32);
+    let f2 = (((h2 >> 12) | (h3 << 14)) as u64)
+        + u64::from(u32::from_le_bytes([key[24], key[25], key[26], key[27]]))
+        + (f1 >> 32);
+    let f3 = (((h3 >> 18) | (h4 << 8)) as u64)
+        + u64::from(u32::from_le_bytes([key[28], key[29], key[30], key[31]]))
+        + (f2 >> 32);
 
     let mut tag = [0u8; 16];
     tag[0..4].copy_from_slice(&(f0 as u32).to_le_bytes());
@@ -1202,10 +1325,7 @@ impl BigUint {
     }
 
     fn from_hex(hex: &str) -> Self {
-        let clean: Vec<u8> = hex
-            .bytes()
-            .filter(|b| b.is_ascii_hexdigit())
-            .collect();
+        let clean: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
         let mut bytes = Vec::with_capacity(clean.len().div_ceil(2));
         let mut idx = 0usize;
         if clean.len() % 2 == 1 {
@@ -1245,8 +1365,14 @@ impl Fe25519 {
     fn from_bytes(b: &[u8; 32]) -> Self {
         let load8 = |off: usize| -> u64 {
             u64::from_le_bytes([
-                b[off], b[off + 1], b[off + 2], b[off + 3],
-                b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+                b[off],
+                b[off + 1],
+                b[off + 2],
+                b[off + 3],
+                b[off + 4],
+                b[off + 5],
+                b[off + 6],
+                b[off + 7],
             ])
         };
         let l0 = load8(0) & MASK51;
@@ -1258,12 +1384,24 @@ impl Fe25519 {
     }
 
     fn reduce_weak(mut l: [u64; 5]) -> Self {
-        let mut c = l[0] >> 51; l[0] &= MASK51; l[1] += c;
-        c = l[1] >> 51; l[1] &= MASK51; l[2] += c;
-        c = l[2] >> 51; l[2] &= MASK51; l[3] += c;
-        c = l[3] >> 51; l[3] &= MASK51; l[4] += c;
-        c = l[4] >> 51; l[4] &= MASK51; l[0] += c * 19;
-        c = l[0] >> 51; l[0] &= MASK51; l[1] += c;
+        let mut c = l[0] >> 51;
+        l[0] &= MASK51;
+        l[1] += c;
+        c = l[1] >> 51;
+        l[1] &= MASK51;
+        l[2] += c;
+        c = l[2] >> 51;
+        l[2] &= MASK51;
+        l[3] += c;
+        c = l[3] >> 51;
+        l[3] &= MASK51;
+        l[4] += c;
+        c = l[4] >> 51;
+        l[4] &= MASK51;
+        l[0] += c * 19;
+        c = l[0] >> 51;
+        l[0] &= MASK51;
+        l[1] += c;
         Self(l)
     }
 
@@ -1292,25 +1430,40 @@ impl Fe25519 {
     fn mul(self, rhs: Self) -> Self {
         let a = self.0;
         let b = rhs.0;
-        let a0 = u128::from(a[0]); let a1 = u128::from(a[1]); let a2 = u128::from(a[2]);
-        let a3 = u128::from(a[3]); let a4 = u128::from(a[4]);
-        let b0 = u128::from(b[0]); let b1 = u128::from(b[1]); let b2 = u128::from(b[2]);
-        let b3 = u128::from(b[3]); let b4 = u128::from(b[4]);
-        let b1_19 = b1 * 19; let b2_19 = b2 * 19; let b3_19 = b3 * 19; let b4_19 = b4 * 19;
+        let a0 = u128::from(a[0]);
+        let a1 = u128::from(a[1]);
+        let a2 = u128::from(a[2]);
+        let a3 = u128::from(a[3]);
+        let a4 = u128::from(a[4]);
+        let b0 = u128::from(b[0]);
+        let b1 = u128::from(b[1]);
+        let b2 = u128::from(b[2]);
+        let b3 = u128::from(b[3]);
+        let b4 = u128::from(b[4]);
+        let b1_19 = b1 * 19;
+        let b2_19 = b2 * 19;
+        let b3_19 = b3 * 19;
+        let b4_19 = b4 * 19;
 
         let mut t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-        let mut t1 = a0 * b1 + a1 * b0    + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-        let mut t2 = a0 * b2 + a1 * b1    + a2 * b0    + a3 * b4_19 + a4 * b3_19;
-        let mut t3 = a0 * b3 + a1 * b2    + a2 * b1    + a3 * b0    + a4 * b4_19;
-        let mut t4 = a0 * b4 + a1 * b3    + a2 * b2    + a3 * b1    + a4 * b0;
+        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
+        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
+        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
 
         let m = u128::from(MASK51);
-        t1 += t0 >> 51; t0 &= m;
-        t2 += t1 >> 51; t1 &= m;
-        t3 += t2 >> 51; t2 &= m;
-        t4 += t3 >> 51; t3 &= m;
-        t0 += (t4 >> 51) * 19; t4 &= m;
-        t1 += t0 >> 51; t0 &= m;
+        t1 += t0 >> 51;
+        t0 &= m;
+        t2 += t1 >> 51;
+        t1 &= m;
+        t3 += t2 >> 51;
+        t2 &= m;
+        t4 += t3 >> 51;
+        t3 &= m;
+        t0 += (t4 >> 51) * 19;
+        t4 &= m;
+        t1 += t0 >> 51;
+        t0 &= m;
         Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64])
     }
 
@@ -1337,12 +1490,24 @@ impl Fe25519 {
 
     fn to_bytes(self) -> [u8; 32] {
         let mut l = Self::reduce_weak(self.0).0;
-        let mut c = l[0] >> 51; l[0] &= MASK51; l[1] += c;
-        c = l[1] >> 51; l[1] &= MASK51; l[2] += c;
-        c = l[2] >> 51; l[2] &= MASK51; l[3] += c;
-        c = l[3] >> 51; l[3] &= MASK51; l[4] += c;
-        c = l[4] >> 51; l[4] &= MASK51; l[0] += c * 19;
-        c = l[0] >> 51; l[0] &= MASK51; l[1] += c;
+        let mut c = l[0] >> 51;
+        l[0] &= MASK51;
+        l[1] += c;
+        c = l[1] >> 51;
+        l[1] &= MASK51;
+        l[2] += c;
+        c = l[2] >> 51;
+        l[2] &= MASK51;
+        l[3] += c;
+        c = l[3] >> 51;
+        l[3] &= MASK51;
+        l[4] += c;
+        c = l[4] >> 51;
+        l[4] &= MASK51;
+        l[0] += c * 19;
+        c = l[0] >> 51;
+        l[0] &= MASK51;
+        l[1] += c;
         // Canonical subtraction if >= 2^255 - 19
         let mut q = (l[0] + 19) >> 51;
         q = (l[1] + q) >> 51;
@@ -1350,10 +1515,18 @@ impl Fe25519 {
         q = (l[3] + q) >> 51;
         q = (l[4] + q) >> 51;
         l[0] += 19 * q;
-        let mut c = l[0] >> 51; l[0] &= MASK51; l[1] += c;
-        c = l[1] >> 51; l[1] &= MASK51; l[2] += c;
-        c = l[2] >> 51; l[2] &= MASK51; l[3] += c;
-        c = l[3] >> 51; l[3] &= MASK51; l[4] += c;
+        let mut c = l[0] >> 51;
+        l[0] &= MASK51;
+        l[1] += c;
+        c = l[1] >> 51;
+        l[1] &= MASK51;
+        l[2] += c;
+        c = l[2] >> 51;
+        l[2] &= MASK51;
+        l[3] += c;
+        c = l[3] >> 51;
+        l[3] &= MASK51;
+        l[4] += c;
         l[4] &= MASK51;
 
         let mut out = [0u8; 32];
@@ -1430,8 +1603,14 @@ struct Fp256([u32; 8]); // little-endian 32-bit limbs
 
 impl Fp256 {
     const P: [u32; 8] = [
-        0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x0000_0000,
-        0x0000_0000, 0x0000_0000, 0x0000_0001, 0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0001,
+        0xffff_ffff,
     ];
     const ZERO: Self = Self([0; 8]);
     const ONE: Self = Self([1, 0, 0, 0, 0, 0, 0, 0]);
@@ -1445,7 +1624,9 @@ impl Fp256 {
     }
 
     fn to_biguint(self) -> BigUint {
-        let mut r = BigUint { limbs: self.0.to_vec() };
+        let mut r = BigUint {
+            limbs: self.0.to_vec(),
+        };
         r.trim();
         r
     }
@@ -1595,8 +1776,14 @@ impl Fp256 {
     fn inv(self) -> Self {
         // p - 2 = ffffffff00000001000000000000000000000000fffffffffffffffffffffffd
         const EXP: [u32; 8] = [
-            0xffff_fffd, 0xffff_ffff, 0xffff_ffff, 0x0000_0000,
-            0x0000_0000, 0x0000_0000, 0x0000_0001, 0xffff_ffff,
+            0xffff_fffd,
+            0xffff_ffff,
+            0xffff_ffff,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0001,
+            0xffff_ffff,
         ];
         let mut res = Self::ONE;
         let mut base = self;
@@ -1637,10 +1824,7 @@ fn p256_jac_double(p1: (Fp256, Fp256, Fp256)) -> (Fp256, Fp256, Fp256) {
     (x3, y3, z3)
 }
 
-fn p256_jac_add(
-    p1: (Fp256, Fp256, Fp256),
-    p2: (Fp256, Fp256, Fp256),
-) -> (Fp256, Fp256, Fp256) {
+fn p256_jac_add(p1: (Fp256, Fp256, Fp256), p2: (Fp256, Fp256, Fp256)) -> (Fp256, Fp256, Fp256) {
     if p1.2.is_zero() {
         return p2;
     }
@@ -1675,10 +1859,18 @@ fn p256_jac_add(
 
 fn p256_fast_scalar_mul(k: &BigUint, pt: &EcPoint) -> EcPoint {
     if pt.inf || k.is_zero() {
-        return EcPoint { x: BigUint::zero(), y: BigUint::zero(), inf: true };
+        return EcPoint {
+            x: BigUint::zero(),
+            y: BigUint::zero(),
+            inf: true,
+        };
     }
     let mut res = (Fp256::ZERO, Fp256::ONE, Fp256::ZERO);
-    let mut cur = (Fp256::from_biguint(&pt.x), Fp256::from_biguint(&pt.y), Fp256::ONE);
+    let mut cur = (
+        Fp256::from_biguint(&pt.x),
+        Fp256::from_biguint(&pt.y),
+        Fp256::ONE,
+    );
     let bits = k.bit_len();
     for i in 0..bits {
         if k.bit(i) {
@@ -1689,7 +1881,11 @@ fn p256_fast_scalar_mul(k: &BigUint, pt: &EcPoint) -> EcPoint {
         }
     }
     if res.2.is_zero() {
-        return EcPoint { x: BigUint::zero(), y: BigUint::zero(), inf: true };
+        return EcPoint {
+            x: BigUint::zero(),
+            y: BigUint::zero(),
+            inf: true,
+        };
     }
     let zi = res.2.inv();
     let zi2 = zi.sq();
@@ -1828,10 +2024,7 @@ impl EcCurve {
             .mod_sub(&BigUint::from_u32(3), p);
         let den = pt.y.mod_add(&pt.y, p);
         let lam = num.mod_mul(&den.mod_inv_prime(p), p);
-        let x3 = lam
-            .mod_mul(&lam, p)
-            .mod_sub(&pt.x, p)
-            .mod_sub(&pt.x, p);
+        let x3 = lam.mod_mul(&lam, p).mod_sub(&pt.x, p).mod_sub(&pt.x, p);
         let y3 = lam.mod_mul(&pt.x.mod_sub(&x3, p), p).mod_sub(&pt.y, p);
         EcPoint {
             x: x3,
@@ -1857,10 +2050,7 @@ impl EcCurve {
         let num = b.y.mod_sub(&a.y, p);
         let den = b.x.mod_sub(&a.x, p);
         let lam = num.mod_mul(&den.mod_inv_prime(p), p);
-        let x3 = lam
-            .mod_mul(&lam, p)
-            .mod_sub(&a.x, p)
-            .mod_sub(&b.x, p);
+        let x3 = lam.mod_mul(&lam, p).mod_sub(&a.x, p).mod_sub(&b.x, p);
         let y3 = lam.mod_mul(&a.x.mod_sub(&x3, p), p).mod_sub(&a.y, p);
         EcPoint {
             x: x3,
@@ -1887,7 +2077,10 @@ impl EcCurve {
         let eight_beta = four_beta.mod_add(&four_beta, p);
         let x3 = alpha.mod_mul(&alpha, p).mod_sub(&eight_beta, p);
         let y_plus_z = y1.mod_add(z1, p);
-        let z3 = y_plus_z.mod_mul(&y_plus_z, p).mod_sub(&gamma, p).mod_sub(&delta, p);
+        let z3 = y_plus_z
+            .mod_mul(&y_plus_z, p)
+            .mod_sub(&gamma, p)
+            .mod_sub(&delta, p);
         let gamma2 = gamma.mod_mul(&gamma, p);
         let g2 = gamma2.mod_add(&gamma2, p);
         let g4 = g2.mod_add(&g2, p);
@@ -2011,7 +2204,13 @@ impl EcCurve {
 // RSA PKCS#1 v1.5 and RSA-PSS Verification (RFC 8017)
 // ---------------------------------------------------------------------------
 
-fn verify_rsa_pkcs1_v15(n_bytes: &[u8], e_bytes: &[u8], hash_alg: HashAlg, digest: &[u8], sig: &[u8]) -> R<()> {
+fn verify_rsa_pkcs1_v15(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    hash_alg: HashAlg,
+    digest: &[u8],
+    sig: &[u8],
+) -> R<()> {
     let n = BigUint::from_be_bytes(n_bytes);
     let e = BigUint::from_be_bytes(e_bytes);
     let k = (n.bit_len() + 7) / 8;
@@ -2069,7 +2268,13 @@ fn mgf1(alg: HashAlg, seed: &[u8], out_len: usize) -> Vec<u8> {
     out
 }
 
-fn verify_rsa_pss(n_bytes: &[u8], e_bytes: &[u8], hash_alg: HashAlg, digest: &[u8], sig: &[u8]) -> R<()> {
+fn verify_rsa_pss(
+    n_bytes: &[u8],
+    e_bytes: &[u8],
+    hash_alg: HashAlg,
+    digest: &[u8],
+    sig: &[u8],
+) -> R<()> {
     let n = BigUint::from_be_bytes(n_bytes);
     let e = BigUint::from_be_bytes(e_bytes);
     let mod_bits = n.bit_len();
@@ -2182,8 +2387,16 @@ fn parse_ecdsa_sig_der(sig: &[u8]) -> R<(Vec<u8>, Vec<u8>)> {
         return Err("ECDSA signature does not hold two INTEGERs".into());
     }
     Ok((
-        r_el.content.iter().skip_while(|&&b| b == 0).copied().collect(),
-        s_el.content.iter().skip_while(|&&b| b == 0).copied().collect(),
+        r_el.content
+            .iter()
+            .skip_while(|&&b| b == 0)
+            .copied()
+            .collect(),
+        s_el.content
+            .iter()
+            .skip_while(|&&b| b == 0)
+            .copied()
+            .collect(),
     ))
 }
 
@@ -2292,8 +2505,18 @@ fn parse_spki(spki_content: &[u8]) -> R<PublicKey> {
         let (rseq, _) = read_der(key_bytes)?;
         let (n_el, rem) = read_der(rseq.content)?;
         let (e_el, _) = read_der(rem)?;
-        let n = n_el.content.iter().skip_while(|&&b| b == 0).copied().collect();
-        let e = e_el.content.iter().skip_while(|&&b| b == 0).copied().collect();
+        let n = n_el
+            .content
+            .iter()
+            .skip_while(|&&b| b == 0)
+            .copied()
+            .collect();
+        let e = e_el
+            .content
+            .iter()
+            .skip_while(|&&b| b == 0)
+            .copied()
+            .collect();
         Ok(PublicKey::Rsa { n, e })
     } else if oid_el.content == OID_EC_PUBLIC_KEY {
         let (curve_oid, _) = read_der(params)?;
@@ -2380,7 +2603,11 @@ fn parse_x509(der: &[u8]) -> R<X509Cert> {
     let (tbs, rem) = read_der(cert_seq.content)?;
     let (sig_alg_el, rem) = read_der(rem)?;
     let (sig_bits, _) = read_der(rem)?;
-    if tbs.tag != 0x30 || sig_alg_el.tag != 0x30 || sig_bits.tag != 0x03 || sig_bits.content.is_empty() {
+    if tbs.tag != 0x30
+        || sig_alg_el.tag != 0x30
+        || sig_bits.tag != 0x03
+        || sig_bits.content.is_empty()
+    {
         return Err("Malformed X.509 outer structure".into());
     }
     let sig_alg = parse_sig_alg(sig_alg_el.content)?;
@@ -2555,7 +2782,9 @@ fn verify_tls_signature(pubkey: &PublicKey, sig_scheme: u16, msg: &[u8], sig: &[
             let d = sha512(msg);
             verify_rsa_pss(n, e, HashAlg::Sha512, &d, sig)
         }
-        _ => Err(format!("Unsupported TLS signature scheme 0x{sig_scheme:04x}")),
+        _ => Err(format!(
+            "Unsupported TLS signature scheme 0x{sig_scheme:04x}"
+        )),
     }
 }
 
@@ -2646,7 +2875,9 @@ fn load_trust_roots() -> R<Vec<X509Cert>> {
                 .map_err(|e| format!("Could not read SSL_CERT_FILE {trimmed}: {e}"))?;
             let roots = parse_pem_certs(&text);
             if roots.is_empty() {
-                return Err(format!("SSL_CERT_FILE {trimmed} contained no readable X.509 certificates"));
+                return Err(format!(
+                    "SSL_CERT_FILE {trimmed} contained no readable X.509 certificates"
+                ));
             }
             return Ok(roots);
         }
@@ -2689,9 +2920,9 @@ fn load_trust_roots() -> R<Vec<X509Cert>> {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pem") || e.eq_ignore_ascii_case("crt"))
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("pem") || e.eq_ignore_ascii_case("crt")
+                    })
                 {
                     if let Ok(text) = fs::read_to_string(&p) {
                         roots.extend(parse_pem_certs(&text));
@@ -2895,12 +3126,7 @@ pub struct PureTlsStream {
 }
 
 impl PureTlsStream {
-    pub fn connect(
-        host: &str,
-        port: u16,
-        timeout: Duration,
-        low_latency: bool,
-    ) -> R<Self> {
+    pub fn connect(host: &str, port: u16, timeout: Duration, low_latency: bool) -> R<Self> {
         let never = AtomicBool::new(false);
         Self::connect_cancellable(host, port, timeout, timeout, low_latency, &never)
     }
@@ -3279,13 +3505,7 @@ impl PureTlsStream {
         }
         let p256_pub = p256.encode_uncompressed(&p256.scalar_mul(&p256_priv, &p256.generator()));
 
-        let ch_raw = build_client_hello(
-            host,
-            &client_random,
-            &session_id,
-            &x25519_pub,
-            &p256_pub,
-        );
+        let ch_raw = build_client_hello(host, &client_random, &session_id, &x25519_pub, &p256_pub);
         self.write_record(CONTENT_HANDSHAKE, &ch_raw, Some(deadline), Some(cancel))?;
 
         let mut transcript = Vec::new();
@@ -3382,12 +3602,30 @@ impl PureTlsStream {
         let zero_ikm = vec![0u8; hash_alg.len()];
         let early_secret = hkdf_extract(hash_alg, &[], &zero_ikm);
         let empty_hash = hash_alg.digest(&[]);
-        let derived_secret = hkdf_expand_label(hash_alg, &early_secret, b"derived", &empty_hash, hash_alg.len());
+        let derived_secret = hkdf_expand_label(
+            hash_alg,
+            &early_secret,
+            b"derived",
+            &empty_hash,
+            hash_alg.len(),
+        );
         let handshake_secret = hkdf_extract(hash_alg, &derived_secret, &shared);
 
         let th_sh = hash_alg.digest(transcript);
-        let c_hs_secret = hkdf_expand_label(hash_alg, &handshake_secret, b"c hs traffic", &th_sh, hash_alg.len());
-        let s_hs_secret = hkdf_expand_label(hash_alg, &handshake_secret, b"s hs traffic", &th_sh, hash_alg.len());
+        let c_hs_secret = hkdf_expand_label(
+            hash_alg,
+            &handshake_secret,
+            b"c hs traffic",
+            &th_sh,
+            hash_alg.len(),
+        );
+        let s_hs_secret = hkdf_expand_label(
+            hash_alg,
+            &handshake_secret,
+            b"s hs traffic",
+            &th_sh,
+            hash_alg.len(),
+        );
 
         self.read_key = Some(TrafficKey {
             aead,
@@ -3455,13 +3693,8 @@ impl PureTlsStream {
                         return Err("Server skipped CertificateVerify".into());
                     }
                     let th_before_fin = hash_alg.digest(transcript);
-                    let fin_key = hkdf_expand_label(
-                        hash_alg,
-                        &s_hs_secret,
-                        b"finished",
-                        &[],
-                        hash_alg.len(),
-                    );
+                    let fin_key =
+                        hkdf_expand_label(hash_alg, &s_hs_secret, b"finished", &[], hash_alg.len());
                     let expected = hash_alg.hmac(&fin_key, &th_before_fin);
                     if !ct_eq(&body, &expected) {
                         return Err("TLS 1.3 server Finished verification failed".into());
@@ -3580,7 +3813,8 @@ impl PureTlsStream {
                     let peer_pub = body[4..4 + pub_len].to_vec();
                     let sig_off = 4 + pub_len;
                     let sig_scheme = u16::from_be_bytes([body[sig_off], body[sig_off + 1]]);
-                    let sig_len = u16::from_be_bytes([body[sig_off + 2], body[sig_off + 3]]) as usize;
+                    let sig_len =
+                        u16::from_be_bytes([body[sig_off + 2], body[sig_off + 3]]) as usize;
                     if body.len() < sig_off + 4 + sig_len {
                         return Err("Truncated ServerKeyExchange signature".into());
                     }
@@ -3722,7 +3956,10 @@ impl PureTlsStream {
                 continue;
             }
             if rtype == CONTENT_ALERT {
-                return Err(format!("Peer sent TLS alert {:?} after ClientFinished", data.get(..2)));
+                return Err(format!(
+                    "Peer sent TLS alert {:?} after ClientFinished",
+                    data.get(..2)
+                ));
             }
             return Err(format!("Expected ChangeCipherSpec, got {rtype}"));
         }
@@ -4030,8 +4267,7 @@ fn parse_tls12_certificates(body: &[u8]) -> R<Vec<Vec<u8>>> {
     if body.len() < 3 {
         return Err("Truncated TLS 1.2 Certificate message".into());
     }
-    let total =
-        (usize::from(body[0]) << 16) | (usize::from(body[1]) << 8) | usize::from(body[2]);
+    let total = (usize::from(body[0]) << 16) | (usize::from(body[1]) << 8) | usize::from(body[2]);
     if body.len() < 3 + total {
         return Err("Truncated TLS 1.2 Certificate list".into());
     }
@@ -4039,8 +4275,9 @@ fn parse_tls12_certificates(body: &[u8]) -> R<Vec<Vec<u8>>> {
     let mut pos = 3usize;
     let end = 3 + total;
     while pos + 3 <= end {
-        let clen =
-            (usize::from(body[pos]) << 16) | (usize::from(body[pos + 1]) << 8) | usize::from(body[pos + 2]);
+        let clen = (usize::from(body[pos]) << 16)
+            | (usize::from(body[pos + 1]) << 8)
+            | usize::from(body[pos + 2]);
         pos += 3;
         if pos + clen > end {
             return Err("Truncated TLS 1.2 Certificate entry".into());
@@ -4154,11 +4391,7 @@ pub(crate) fn framing(head: &[u8]) -> Framing {
 }
 
 pub(crate) fn chunk_size(line: &[u8]) -> Option<usize> {
-    let hex = std::str::from_utf8(line)
-        .ok()?
-        .split(';')
-        .next()?
-        .trim();
+    let hex = std::str::from_utf8(line).ok()?.split(';').next()?.trim();
     usize::from_str_radix(hex, 16).ok()
 }
 
@@ -4382,7 +4615,8 @@ mod tests {
 
     #[test]
     fn chunked_hex_decoding_and_hostname_matching_work() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n";
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n";
         let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         assert!(chunked_complete(raw, head_end));
         assert_eq!(dechunk(raw, head_end).unwrap(), b"0123456789");

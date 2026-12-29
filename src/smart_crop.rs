@@ -11,11 +11,11 @@
 //! sets, and only that: the engine executes what it measures. With no peer
 //! configured the product frames every picture exactly as it measures, and
 //! the answer says the AI door is closed.
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::ai_providers;
 use crate::autopilot::{Advisor, AiRouter, DecisionSource, VerifiedProposal};
 use crate::disc::R;
 use crate::scene_qc::{label_of, pictures_of, Borders, CropKind, Picture};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value as V};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -716,8 +716,10 @@ impl Advisor<FramingFacts, Crop> for FramingAdvisor {
 }
 
 /// The capabilities the framing asks a peer for, in order of preference.
-const NEEDS: [ai_providers::Capability; 2] =
-    [ai_providers::Capability::Vision, ai_providers::Capability::Text];
+const NEEDS: [ai_providers::Capability; 2] = [
+    ai_providers::Capability::Vision,
+    ai_providers::Capability::Text,
+];
 
 /// The peers that can answer, the chosen one first.
 fn choose(
@@ -891,9 +893,7 @@ fn apply(
     let shrink = |extent: u32, first: u32, second: u32| -> (u32, u32) {
         let budget = (u64::from(extent) * u64::from(settings.peer_max_shrink_percent) / 100)
             .min(u64::from(extent));
-        let extra = |percent: u32| -> u64 {
-            (u64::from(extent) * u64::from(percent) / 100) & !1
-        };
+        let extra = |percent: u32| -> u64 { (u64::from(extent) * u64::from(percent) / 100) & !1 };
         let first_extra = extra(first);
         let second_extra = extra(second);
         let total = first_extra + second_extra;
@@ -926,8 +926,12 @@ fn data_url(frame: &Frame<'_>) -> String {
             (luma << 16) | (luma << 8) | luma
         })
         .collect();
-    let png =
-        crate::snapshot_png::encode(frame.width() as usize, frame.height() as usize, &pixels, &[]);
+    let png = crate::snapshot_png::encode(
+        frame.width() as usize,
+        frame.height() as usize,
+        &pixels,
+        &[],
+    );
     format!("data:image/png;base64,{}", B64.encode(&png))
 }
 
@@ -1394,7 +1398,12 @@ mod tests {
         let layout = DisplayLayout::new(&two_displays(), CoordinateSpace::Physical);
         // The picture covers the right display alone, so its pixels name
         // the points of the desktop that display stands on.
-        let picture = CaptureBounds { x: 360, y: 0, width: 360, height: 480 };
+        let picture = CaptureBounds {
+            x: 360,
+            y: 0,
+            width: 360,
+            height: 480,
+        };
         let still = vec![128u8; 360 * 480];
         let moving = moving_plane(360, 480);
         let previous = Frame::new(360, 480, &still).unwrap();
@@ -1423,7 +1432,8 @@ mod tests {
         let bounds = layout.capture_bounds(&[true, true]).unwrap();
         let still = solid(128);
         let previous = frame_of(&still);
-        let smaller = Frame::new(WIDTH, HEIGHT - 1, &still[..(WIDTH * (HEIGHT - 1)) as usize]).unwrap();
+        let smaller =
+            Frame::new(WIDTH, HEIGHT - 1, &still[..(WIDTH * (HEIGHT - 1)) as usize]).unwrap();
         assert!(display_energy(&layout, &smaller, &previous, bounds).is_err());
     }
 
@@ -1469,7 +1479,15 @@ mod tests {
         assert_eq!(crop.borders.bottom, 0);
         assert_eq!(crop.borders.left, 0);
         assert_eq!(crop.borders.right, 0);
-        assert_eq!(crop.content, CaptureBounds { x: 0, y: 0, width: WIDTH, height: HEIGHT });
+        assert_eq!(
+            crop.content,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT
+            }
+        );
     }
 
     #[test]
@@ -1482,7 +1500,15 @@ mod tests {
         assert_eq!(crop.borders.bottom, 48);
         assert_eq!(crop.borders.left, 0);
         assert_eq!(crop.borders.right, 0);
-        assert_eq!(crop.content, CaptureBounds { x: 0, y: 48, width: WIDTH, height: 384 });
+        assert_eq!(
+            crop.content,
+            CaptureBounds {
+                x: 0,
+                y: 48,
+                width: WIDTH,
+                height: 384
+            }
+        );
     }
 
     #[test]
@@ -1493,7 +1519,15 @@ mod tests {
         assert_eq!(crop.kind(), CropKind::Pillarbox);
         assert_eq!(crop.borders.left, 64);
         assert_eq!(crop.borders.right, 64);
-        assert_eq!(crop.content, CaptureBounds { x: 64, y: 0, width: 592, height: HEIGHT });
+        assert_eq!(
+            crop.content,
+            CaptureBounds {
+                x: 64,
+                y: 0,
+                width: 592,
+                height: HEIGHT
+            }
+        );
     }
 
     #[test]
@@ -1502,7 +1536,15 @@ mod tests {
         let frame = frame_of(&luma);
         let crop = detect(&frame, &Settings::default());
         assert_eq!(crop.kind(), CropKind::LetterboxAndPillarbox);
-        assert_eq!(crop.content, CaptureBounds { x: 64, y: 48, width: 592, height: 384 });
+        assert_eq!(
+            crop.content,
+            CaptureBounds {
+                x: 64,
+                y: 48,
+                width: 592,
+                height: 384
+            }
+        );
     }
 
     #[test]
@@ -1611,31 +1653,81 @@ mod tests {
 
     #[test]
     fn a_display_scales_to_even_physical_pixels() {
-        let plain = Display { x: 0, y: 0, width: 1920, height: 1080, scale_percent: 100 };
+        let plain = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
         assert_eq!(
             plain.physical(),
-            Some(CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 })
+            Some(CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
         );
-        let doubled = Display { x: 0, y: 0, width: 1920, height: 1080, scale_percent: 200 };
+        let doubled = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 200,
+        };
         assert_eq!(
             doubled.physical(),
-            Some(CaptureBounds { x: 0, y: 0, width: 3840, height: 2160 })
+            Some(CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160
+            })
         );
-        let scaled = Display { x: 0, y: 0, width: 1000, height: 1000, scale_percent: 125 };
+        let scaled = Display {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_percent: 125,
+        };
         assert_eq!(
             scaled.physical(),
-            Some(CaptureBounds { x: 0, y: 0, width: 1250, height: 1250 })
+            Some(CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1250,
+                height: 1250
+            })
         );
     }
 
     #[test]
     fn odd_edges_stay_inside_the_display() {
-        let display = Display { x: 1, y: 1, width: 100, height: 100, scale_percent: 100 };
+        let display = Display {
+            x: 1,
+            y: 1,
+            width: 100,
+            height: 100,
+            scale_percent: 100,
+        };
         assert_eq!(
             display.physical(),
-            Some(CaptureBounds { x: 2, y: 2, width: 98, height: 98 })
+            Some(CaptureBounds {
+                x: 2,
+                y: 2,
+                width: 98,
+                height: 98
+            })
         );
-        let scaled = Display { x: 1, y: 1, width: 99, height: 99, scale_percent: 125 };
+        let scaled = Display {
+            x: 1,
+            y: 1,
+            width: 99,
+            height: 99,
+            scale_percent: 125,
+        };
         let rect = scaled.physical().unwrap();
         assert_eq!(rect.x % 2, 0);
         assert_eq!(rect.y % 2, 0);
@@ -1648,37 +1740,94 @@ mod tests {
 
     #[test]
     fn a_negative_origin_survives_scaling() {
-        let left = Display { x: -1920, y: 0, width: 1920, height: 1080, scale_percent: 100 };
+        let left = Display {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
         assert_eq!(
             left.physical(),
-            Some(CaptureBounds { x: -1920, y: 0, width: 1920, height: 1080 })
+            Some(CaptureBounds {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
         );
-        let scaled = Display { x: -100, y: 0, width: 100, height: 100, scale_percent: 200 };
+        let scaled = Display {
+            x: -100,
+            y: 0,
+            width: 100,
+            height: 100,
+            scale_percent: 200,
+        };
         assert_eq!(
             scaled.physical(),
-            Some(CaptureBounds { x: -200, y: 0, width: 200, height: 200 })
+            Some(CaptureBounds {
+                x: -200,
+                y: 0,
+                width: 200,
+                height: 200
+            })
         );
-        let odd = Display { x: -101, y: 0, width: 100, height: 100, scale_percent: 100 };
+        let odd = Display {
+            x: -101,
+            y: 0,
+            width: 100,
+            height: 100,
+            scale_percent: 100,
+        };
         assert_eq!(
             odd.physical(),
-            Some(CaptureBounds { x: -100, y: 0, width: 98, height: 100 })
+            Some(CaptureBounds {
+                x: -100,
+                y: 0,
+                width: 98,
+                height: 100
+            })
         );
     }
 
     #[test]
     fn a_collapsed_display_carries_no_rectangle() {
-        let zero_scale = Display { x: 0, y: 0, width: 1920, height: 1080, scale_percent: 0 };
+        let zero_scale = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 0,
+        };
         assert_eq!(zero_scale.physical(), None);
-        let zero_width = Display { x: 0, y: 0, width: 0, height: 1080, scale_percent: 100 };
+        let zero_width = Display {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1080,
+            scale_percent: 100,
+        };
         assert_eq!(zero_width.physical(), None);
-        let zero_height = Display { x: 0, y: 0, width: 1920, height: 0, scale_percent: 100 };
+        let zero_height = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 0,
+            scale_percent: 100,
+        };
         assert_eq!(zero_height.physical(), None);
     }
 
     // The layout measurement.
 
     fn display(x: i32, y: i32, width: u32, height: u32, scale: u32) -> Display {
-        Display { x, y, width, height, scale_percent: scale }
+        Display {
+            x,
+            y,
+            width,
+            height,
+            scale_percent: scale,
+        }
     }
 
     #[test]
@@ -1688,7 +1837,15 @@ mod tests {
             display(1920, 0, 1920, 1080, 100),
         ];
         let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
-        assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3840, height: 1080 });
+        assert_eq!(
+            bounds,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 1080
+            }
+        );
     }
 
     #[test]
@@ -1698,32 +1855,74 @@ mod tests {
             display(1000, 0, 1000, 1000, 100),
             display(2000, 0, 1000, 1000, 100),
         ];
-        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, false, true]).unwrap();
+        let bounds =
+            capture_bounds(&displays, CoordinateSpace::Scaled, &[true, false, true]).unwrap();
         // The two active arms measure the same; the top left wins.
-        assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 1000, height: 1000 });
+        assert_eq!(
+            bounds,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 1000
+            }
+        );
     }
 
     #[test]
     fn an_l_shaped_layout_captures_one_arm() {
-        let displays = [display(0, 0, 1000, 1000, 100), display(1000, 1000, 1000, 1000, 100)];
+        let displays = [
+            display(0, 0, 1000, 1000, 100),
+            display(1000, 1000, 1000, 1000, 100),
+        ];
         let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
-        assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 1000, height: 1000 });
+        assert_eq!(
+            bounds,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 1000
+            }
+        );
     }
 
     #[test]
     fn overlapping_displays_still_cover_their_union() {
-        let displays = [display(0, 0, 2000, 1000, 100), display(1000, 0, 2000, 1000, 100)];
+        let displays = [
+            display(0, 0, 2000, 1000, 100),
+            display(1000, 0, 2000, 1000, 100),
+        ];
         let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
-        assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3000, height: 1000 });
+        assert_eq!(
+            bounds,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 3000,
+                height: 1000
+            }
+        );
     }
 
     #[test]
     fn a_mixed_density_gap_is_never_crossed() {
-        let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 200)];
+        let displays = [
+            display(0, 0, 1920, 1080, 100),
+            display(1920, 0, 1920, 1080, 200),
+        ];
         let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
         // The second display scales to twice its logical size, leaving a
         // gap the bounds never cross; the larger arm wins.
-        assert_eq!(bounds, CaptureBounds { x: 3840, y: 0, width: 3840, height: 2160 });
+        assert_eq!(
+            bounds,
+            CaptureBounds {
+                x: 3840,
+                y: 0,
+                width: 3840,
+                height: 2160
+            }
+        );
     }
 
     #[test]
@@ -1732,18 +1931,37 @@ mod tests {
         // out in the pixels of that display; a desktop that scales hands
         // them out in the units it draws them in. Each one is measured in
         // the space it reports.
-        let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 200)];
+        let displays = [
+            display(0, 0, 1920, 1080, 100),
+            display(1920, 0, 1920, 1080, 200),
+        ];
         let space = desktop_space();
         let bounds = capture_bounds(&displays, space, &[true, true]).unwrap();
         if crate::screen_capture::basic::display_bounds_are_physical() {
             assert_eq!(space, CoordinateSpace::Physical);
             // The displays stand side by side: the capture has no hole.
-            assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3840, height: 1080 });
+            assert_eq!(
+                bounds,
+                CaptureBounds {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 1080
+                }
+            );
         } else {
             assert_eq!(space, CoordinateSpace::Scaled);
             // The second display scales to twice its logical size, leaving a
             // gap the bounds never cross; the larger arm wins.
-            assert_eq!(bounds, CaptureBounds { x: 3840, y: 0, width: 3840, height: 2160 });
+            assert_eq!(
+                bounds,
+                CaptureBounds {
+                    x: 3840,
+                    y: 0,
+                    width: 3840,
+                    height: 2160
+                }
+            );
         }
     }
 
@@ -1756,7 +1974,10 @@ mod tests {
 
     #[test]
     fn a_mismatched_active_list_is_an_error() {
-        let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 100)];
+        let displays = [
+            display(0, 0, 1920, 1080, 100),
+            display(1920, 0, 1920, 1080, 100),
+        ];
         assert!(capture_bounds(&displays, CoordinateSpace::Scaled, &[true]).is_err());
         assert!(capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true, true]).is_err());
     }
@@ -1768,7 +1989,8 @@ mod tests {
             display(1920, 0, 1921, 1081, 125),
             display(0, 1080, 1920, 1080, 150),
         ];
-        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true, true]).unwrap();
+        let bounds =
+            capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true, true]).unwrap();
         assert_eq!(bounds.x % 2, 0);
         assert_eq!(bounds.y % 2, 0);
         assert_eq!(bounds.width % 2, 0);
@@ -1777,7 +1999,10 @@ mod tests {
 
     #[test]
     fn the_focus_selector_finds_the_display_under_a_point() {
-        let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 100)];
+        let displays = [
+            display(0, 0, 1920, 1080, 100),
+            display(1920, 0, 1920, 1080, 100),
+        ];
         assert_eq!(display_at(&displays, 100, 100), Some(0));
         assert_eq!(display_at(&displays, 1920, 500), Some(1));
         assert_eq!(display_at(&displays, 0, 0), Some(0));
@@ -1789,7 +2014,10 @@ mod tests {
 
     #[test]
     fn the_focus_selector_overlaps_resolve_to_the_first_display() {
-        let displays = [display(0, 0, 2000, 2000, 100), display(1000, 1000, 2000, 2000, 100)];
+        let displays = [
+            display(0, 0, 2000, 2000, 100),
+            display(1000, 1000, 2000, 2000, 100),
+        ];
         assert_eq!(display_at(&displays, 1500, 1500), Some(0));
         assert_eq!(display_at(&displays, 2500, 1500), Some(1));
     }
@@ -1894,7 +2122,12 @@ mod tests {
         // 384 * 10 / 100 = 38 per side; 720 * 10 / 100 = 72 per side.
         assert_eq!(
             proposal.proposal.content,
-            CaptureBounds { x: 72, y: 86, width: 576, height: 308 }
+            CaptureBounds {
+                x: 72,
+                y: 86,
+                width: 576,
+                height: 308
+            }
         );
         assert_eq!(proposal.proposal.borders, baseline.borders);
         let asked = seen.lock().unwrap();
@@ -1915,7 +2148,12 @@ mod tests {
         // 384 * 5 / 100 = 19, aligned down to 18.
         assert_eq!(
             proposal.proposal.content,
-            CaptureBounds { x: 0, y: 66, width: WIDTH, height: 366 }
+            CaptureBounds {
+                x: 0,
+                y: 66,
+                width: WIDTH,
+                height: 366
+            }
         );
     }
 
@@ -1941,7 +2179,7 @@ mod tests {
 
     #[test]
     fn an_answer_without_an_object_is_refused() {
-        for answer in ["no braces here", r#"{"top": "#, "{}" ] {
+        for answer in ["no braces here", r#"{"top": "#, "{}"] {
             let baseline = letterboxed();
             let facts = facts_for(&baseline, Settings::default());
             let (peer, _seen) = Peer::new(&chat(answer));
@@ -2099,32 +2337,48 @@ mod tests {
     #[test]
     fn the_command_line_names_a_source() {
         let answer = cli(&["disc-library".to_owned(), "--smart-crop".to_owned()]).unwrap();
-        assert_eq!(serde_json::from_str::<V>(&answer).unwrap()["error"], "Name a source");
-        assert_eq!(cli(&["disc-library".to_owned(), "--scene-qc".to_owned()]), None);
+        assert_eq!(
+            serde_json::from_str::<V>(&answer).unwrap()["error"],
+            "Name a source"
+        );
+        assert_eq!(
+            cli(&["disc-library".to_owned(), "--scene-qc".to_owned()]),
+            None
+        );
         assert_eq!(cli(&["disc-library".to_owned()]), None);
         assert_eq!(cli(&[]), None);
     }
 
     #[test]
     fn the_command_line_reads_a_missing_source() {
-        let answer =
-            cli(&["disc-library".to_owned(), "--smart-crop".to_owned(), "/no/such/source.m2v".to_owned()])
-                .unwrap();
+        let answer = cli(&[
+            "disc-library".to_owned(),
+            "--smart-crop".to_owned(),
+            "/no/such/source.m2v".to_owned(),
+        ])
+        .unwrap();
         let value = serde_json::from_str::<V>(&answer).unwrap();
         assert!(value["error"].as_str().is_some());
     }
 
     #[test]
     fn the_command_line_names_a_layout() {
-        let answer =
-            cli(&["disc-library".to_owned(), "--smart-crop".to_owned(), "--layout".to_owned()])
-                .unwrap();
-        assert_eq!(serde_json::from_str::<V>(&answer).unwrap()["error"], "Name a layout");
+        let answer = cli(&[
+            "disc-library".to_owned(),
+            "--smart-crop".to_owned(),
+            "--layout".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<V>(&answer).unwrap()["error"],
+            "Name a layout"
+        );
     }
 
     #[test]
     fn the_command_line_reports_a_layout() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-layout.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("smart-crop-{}-layout.json", std::process::id()));
         fs::write(
             &path,
             json!({
@@ -2160,7 +2414,8 @@ mod tests {
 
     #[test]
     fn the_command_line_reports_a_physical_layout_without_a_hole() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-physical.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("smart-crop-{}-physical.json", std::process::id()));
         fs::write(
             &path,
             json!({
@@ -2196,7 +2451,8 @@ mod tests {
 
     #[test]
     fn the_command_line_reports_a_broken_layout() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-broken.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("smart-crop-{}-broken.json", std::process::id()));
         fs::write(&path, "{ not json").unwrap();
         let answer = cli(&[
             "disc-library".to_owned(),
@@ -2240,21 +2496,13 @@ mod tests {
         // flag is the entry word, not a second naming of the product.
         let product = product.replace("--smart-crop", "");
         for token in [
-            "native",
-            "sota",
-            "frontier",
-            "elite",
-            "ultimate",
-            "advanced",
-            "enhanced",
-            "next-gen",
-            "smart",
-            "premium",
-            "turbo",
-            "robust",
-            "seamless",
+            "native", "sota", "frontier", "elite", "ultimate", "advanced", "enhanced", "next-gen",
+            "smart", "premium", "turbo", "robust", "seamless",
         ] {
-            assert!(!product.contains(token), "the naming token {token:?} must not appear");
+            assert!(
+                !product.contains(token),
+                "the naming token {token:?} must not appear"
+            );
         }
     }
 
@@ -2264,8 +2512,9 @@ mod tests {
         let product = source.split("#[cfg(test)]").next().unwrap();
         for word in product.split(|c: char| !c.is_ascii_alphanumeric()) {
             let low = word.to_ascii_lowercase();
-            let labeled =
-                low.len() >= 2 && low.starts_with('v') && low[1..].bytes().all(|c| c.is_ascii_digit());
+            let labeled = low.len() >= 2
+                && low.starts_with('v')
+                && low[1..].bytes().all(|c| c.is_ascii_digit());
             assert!(!labeled, "the version label {word:?} must not appear");
         }
     }

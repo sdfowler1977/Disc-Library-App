@@ -2,16 +2,11 @@
 //! backend behind the `native` facade in `linux_platform.rs`.
 //! Load desktop libraries on first use so --serve and --import work without a display.
 #![allow(non_snake_case)]
+use super::{Msg, Rect, QUIT};
 use disc_os_ffi::platform_linux as ffi;
-use disc_os_ffi::platform_linux::P;
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    ptr::null_mut,
-    sync::atomic::Ordering,
-};
-use super::{Msg, QUIT, Rect};
 use disc_os_ffi::platform_linux::H;
+use disc_os_ffi::platform_linux::P;
+use std::{cell::RefCell, collections::VecDeque, ptr::null_mut, sync::atomic::Ordering};
 fn cs(s: &str) -> std::ffi::CString {
     ffi::make_cstring(s)
 }
@@ -75,7 +70,10 @@ pub(crate) fn create(
         }
         let d = s.d;
         let sc = ffi::safe_XDefaultScreen(d);
-        let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
+        let (sw, sh) = (
+            ffi::safe_XDisplayWidth(d, sc),
+            ffi::safe_XDisplayHeight(d, sc),
+        );
         let env_scale = std::env::var("GDK_SCALE")
             .ok()
             .or_else(|| std::env::var("QT_SCALE_FACTOR").ok())
@@ -91,7 +89,11 @@ pub(crate) fn create(
             let (mw, mh) = (760.0_f32, 612.0_f32);
             let fit_scale = ((sw - 30).max(1) as f32 / mw).min((sh - 82).max(1) as f32 / mh);
             let s = display_scale.min(fit_scale).min(env_scale).clamp(0.4, 1.5);
-            ((mw * s).round().max(1.0) as i32, (mh * s).round().max(1.0) as i32, s)
+            (
+                (mw * s).round().max(1.0) as i32,
+                (mh * s).round().max(1.0) as i32,
+                s,
+            )
         } else {
             let (target_w, target_h, margin) = desired.unwrap_or_else(|| {
                 let dpi = disc_os_ffi::capture_devices::desktop_dpi_x1000()
@@ -170,13 +172,31 @@ pub(crate) fn create(
         let utf8_string = ffi::safe_XInternAtom(d, c"UTF8_STRING".as_ptr(), 0);
         if net_wm_name != 0 && utf8_string != 0 {
             let bytes = title.as_bytes();
-            ffi::safe_XChangeProperty(d, win, net_wm_name, utf8_string, 8, 0, bytes.as_ptr(), bytes.len() as i32);
+            ffi::safe_XChangeProperty(
+                d,
+                win,
+                net_wm_name,
+                utf8_string,
+                8,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+            );
         }
         let wm_class = ffi::safe_XInternAtom(d, c"WM_CLASS".as_ptr(), 0);
         let string_atom = ffi::safe_XInternAtom(d, c"STRING".as_ptr(), 0);
         if wm_class != 0 && string_atom != 0 {
             let cls = b"disc-library\0DiscLibrary\0";
-            ffi::safe_XChangeProperty(d, win, wm_class, string_atom, 8, 0, cls.as_ptr(), cls.len() as i32);
+            ffi::safe_XChangeProperty(
+                d,
+                win,
+                wm_class,
+                string_atom,
+                8,
+                0,
+                cls.as_ptr(),
+                cls.len() as i32,
+            );
         }
         ffi::safe_XSelectInput(d, win, 1 | 2 | 4 | 8 | 64 | 32768 | 131072 | 2097152);
         if menu {
@@ -210,13 +230,8 @@ pub(crate) fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
         let sc = ffi::safe_XDefaultScreen(d);
         let sw = ffi::safe_XDisplayWidth(d, sc).max(1) as u32;
         let sh = ffi::safe_XDisplayHeight(d, sc).max(1) as u32;
-        let (fw, fh) = crate::layout_scaling::fit_gui_window(
-            target_w.max(1),
-            target_h.max(1),
-            sw,
-            sh,
-            margin,
-        );
+        let (fw, fh) =
+            crate::layout_scaling::fit_gui_window(target_w.max(1), target_h.max(1), sw, sh, margin);
         ffi::safe_XResizeWindow(d, win, fw.max(1), fh.max(1));
         ffi::safe_XFlush(d);
     });
@@ -546,7 +561,10 @@ pub(super) fn key_token_to_x11_keysym(token: &str) -> Option<H> {
             return Some(b as H);
         }
     }
-    if let Some(num) = lower.strip_prefix('f').and_then(|s| s.parse::<usize>().ok()) {
+    if let Some(num) = lower
+        .strip_prefix('f')
+        .and_then(|s| s.parse::<usize>().ok())
+    {
         if (1..=24).contains(&num) {
             return Some((0xffbe + num - 1) as H);
         }
@@ -680,4 +698,3 @@ pub(crate) fn test_global_hotkey(
         })
     })
 }
-

@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -67,7 +67,10 @@ fn text<'a>(input: &'a Value, key: &str) -> R<Option<&'a str>> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
-        Some(other) => Err(format!("{key} must be a string, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a string, found {}",
+            value_kind(other)
+        )),
     }
 }
 
@@ -75,7 +78,10 @@ fn flag(input: &Value, key: &str, default: bool) -> R<bool> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(other) => Err(format!("{key} must be a boolean, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a boolean, found {}",
+            value_kind(other)
+        )),
     }
 }
 
@@ -85,7 +91,10 @@ fn number(input: &Value, key: &str, default: u64) -> R<u64> {
         Some(Value::Number(n)) => n
             .as_u64()
             .ok_or_else(|| format!("{key} must be a whole number, found {n}")),
-        Some(other) => Err(format!("{key} must be a number, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a number, found {}",
+            value_kind(other)
+        )),
     }
 }
 
@@ -96,7 +105,10 @@ fn optional_number(input: &Value, key: &str) -> R<Option<u64>> {
             .as_u64()
             .ok_or_else(|| format!("{key} must be a whole number, found {n}"))
             .map(Some),
-        Some(other) => Err(format!("{key} must be a number, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a number, found {}",
+            value_kind(other)
+        )),
     }
 }
 
@@ -106,7 +118,10 @@ fn floating(input: &Value, key: &str, default: f64) -> R<f64> {
         Some(Value::Number(n)) => n
             .as_f64()
             .ok_or_else(|| format!("{key} must be a number, found {n}")),
-        Some(other) => Err(format!("{key} must be a number, found {}", value_kind(other))),
+        Some(other) => Err(format!(
+            "{key} must be a number, found {}",
+            value_kind(other)
+        )),
     }
 }
 
@@ -340,8 +355,7 @@ impl StudioDesktopSelection {
         ));
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("serialize desktop audio selection: {e}"))?;
-        fs::write(&tmp, &json)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::write(&tmp, &json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
         fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
     }
 
@@ -489,7 +503,9 @@ pub fn resolve_chunk_frames(
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{CaptureSource, Device, SourceTargetKind, R};
-    use disc_os_ffi::audio_desktop::{self as pipewire, AudioDeviceInfo, DesktopCapture, DeviceKind};
+    use disc_os_ffi::audio_desktop::{
+        self as pipewire, AudioDeviceInfo, DesktopCapture, DeviceKind,
+    };
 
     /// List every PipeWire monitor and application output.
     pub fn enumerate() -> R<Vec<Device>> {
@@ -597,7 +613,10 @@ mod platform {
                         .as_deref()
                         .is_some_and(|a| a.eq_ignore_ascii_case(sel))
             }) {
-                return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+                return Ok(vec![found
+                    .id
+                    .parse()
+                    .map_err(|_| "bad node id".to_string())?]);
             }
             return Err(format!("no application audio source matching {sel}"));
         }
@@ -608,19 +627,27 @@ mod platform {
                     return Ok(vec![node]);
                 }
                 let devices = enumerate()?;
-                if let Some(found) = devices.iter().filter(|d| kind_matches(d, eff_kind)).find(|d| {
-                    d.id == id
-                        || d.process_id.as_deref() == Some(id)
-                        || d.name == id
-                        || d.description == id
-                        || d.application.as_deref() == Some(id)
-                        || d.name.eq_ignore_ascii_case(id)
-                        || d.description.eq_ignore_ascii_case(id)
-                        || d.application
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(id))
-                }) {
-                    return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+                if let Some(found) =
+                    devices
+                        .iter()
+                        .filter(|d| kind_matches(d, eff_kind))
+                        .find(|d| {
+                            d.id == id
+                                || d.process_id.as_deref() == Some(id)
+                                || d.name == id
+                                || d.description == id
+                                || d.application.as_deref() == Some(id)
+                                || d.name.eq_ignore_ascii_case(id)
+                                || d.description.eq_ignore_ascii_case(id)
+                                || d.application
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(id))
+                        })
+                {
+                    return Ok(vec![found
+                        .id
+                        .parse()
+                        .map_err(|_| "bad node id".to_string())?]);
                 }
                 return Err(format!("no desktop audio device matching {id}"));
             }
@@ -628,17 +655,25 @@ mod platform {
         let devices = enumerate()?;
         if let Some(name) = name_sel.filter(|s| !s.is_empty()) {
             if !name.eq_ignore_ascii_case("default") {
-                if let Some(found) = devices.iter().filter(|d| kind_matches(d, eff_kind)).find(|d| {
-                    d.name == name
-                        || d.description == name
-                        || d.application.as_deref() == Some(name)
-                        || d.name.eq_ignore_ascii_case(name)
-                        || d.description.eq_ignore_ascii_case(name)
-                        || d.application
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(name))
-                }) {
-                    return Ok(vec![found.id.parse().map_err(|_| "bad node id".to_string())?]);
+                if let Some(found) =
+                    devices
+                        .iter()
+                        .filter(|d| kind_matches(d, eff_kind))
+                        .find(|d| {
+                            d.name == name
+                                || d.description == name
+                                || d.application.as_deref() == Some(name)
+                                || d.name.eq_ignore_ascii_case(name)
+                                || d.description.eq_ignore_ascii_case(name)
+                                || d.application
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(name))
+                        })
+                {
+                    return Ok(vec![found
+                        .id
+                        .parse()
+                        .map_err(|_| "bad node id".to_string())?]);
                 }
                 return Err(format!("no desktop audio device named {name}"));
             }
@@ -649,7 +684,10 @@ mod platform {
             .or_else(|| devices.iter().find(|d| d.is_default))
             .or_else(|| devices.iter().find(|d| d.kind == "monitor"))
             .ok_or("no default desktop audio device")?;
-        Ok(vec![default.id.parse().map_err(|_| "bad node id".to_string())?])
+        Ok(vec![default
+            .id
+            .parse()
+            .map_err(|_| "bad node id".to_string())?])
     }
 
     /// Open a capture on the selected node ids.
@@ -722,9 +760,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{CaptureSource, Device, SourceTargetKind, R};
-    use disc_os_ffi::capture_win::{
-        WasapiApplicationSession, WasapiLoopback, WasapiRenderDevice,
-    };
+    use disc_os_ffi::capture_win::{WasapiApplicationSession, WasapiLoopback, WasapiRenderDevice};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     /// List every capturable Windows desktop audio source: active WASAPI render
@@ -830,9 +866,10 @@ mod platform {
             || dev.process_id.as_deref() == Some(q)
             || dev.name == q
             || dev.name.eq_ignore_ascii_case(q)
-            || dev.application.as_deref().is_some_and(|a| {
-                a.eq_ignore_ascii_case(q) || a.eq_ignore_ascii_case(q_no_exe)
-            })
+            || dev
+                .application
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(q) || a.eq_ignore_ascii_case(q_no_exe))
     }
 
     /// Resolve a Windows monitor endpoint or per-process application target.
@@ -892,7 +929,9 @@ mod platform {
                     .process_id
                     .as_deref()
                     .and_then(|p| p.parse::<u32>().ok())
-                    .ok_or_else(|| format!("application audio source {} has no process id", found.name))?;
+                    .ok_or_else(|| {
+                        format!("application audio source {} has no process id", found.name)
+                    })?;
                 return Ok(ResolvedTarget::Process {
                     pid,
                     label: found.name.clone(),
@@ -1411,8 +1450,9 @@ impl CaptureRequest {
         let raw_channels = optional_number(input, "channels")?;
         let sample_rate = match raw_rate {
             Some(0) => 0,
-            Some(r) => u32::try_from(r)
-                .map_err(|_| format!("sample_rate exceeds u32 range: {r}"))?,
+            Some(r) => {
+                u32::try_from(r).map_err(|_| format!("sample_rate exceeds u32 range: {r}"))?
+            }
             None => {
                 if native_format {
                     0
@@ -1423,8 +1463,7 @@ impl CaptureRequest {
         };
         let channels = match raw_channels {
             Some(0) => 0,
-            Some(c) => u16::try_from(c)
-                .map_err(|_| format!("channels exceeds u16 range: {c}"))?,
+            Some(c) => u16::try_from(c).map_err(|_| format!("channels exceeds u16 range: {c}"))?,
             None => {
                 if native_format {
                     0
@@ -1450,9 +1489,9 @@ impl CaptureRequest {
         };
         let write_buffer_bytes = match optional_number(input, "write_buffer_bytes")? {
             Some(0) => return Err("write_buffer_bytes must be positive".into()),
-            Some(v) => Some(
-                usize::try_from(v).map_err(|_| format!("write_buffer_bytes overflow: {v}"))?,
-            ),
+            Some(v) => {
+                Some(usize::try_from(v).map_err(|_| format!("write_buffer_bytes overflow: {v}"))?)
+            }
             None => None,
         };
         let poll_interval_ms = number(input, "poll_interval_ms", DEFAULT_POLL_INTERVAL_MS)?;
@@ -1610,8 +1649,13 @@ fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) -> R
         24 => 3,
         _ => 4,
     };
-    let bytes = samples.len().checked_mul(bps).ok_or("PCM packet size overflow")?;
-    scratch.try_reserve_exact(bytes).map_err(|e| format!("PCM packet: {e}"))?;
+    let bytes = samples
+        .len()
+        .checked_mul(bps)
+        .ok_or("PCM packet size overflow")?;
+    scratch
+        .try_reserve_exact(bytes)
+        .map_err(|e| format!("PCM packet: {e}"))?;
     match bit_depth {
         16 => {
             for &sample in samples {
@@ -1646,7 +1690,9 @@ struct WaveBuffer {
 impl WaveBuffer {
     fn new(file: File, capacity: usize) -> R<Self> {
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|e| format!("WAV write buffer: {e}"))?;
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|e| format!("WAV write buffer: {e}"))?;
         Ok(Self { file, bytes })
     }
 
@@ -1743,9 +1789,11 @@ impl StreamingWavWriter {
         if channels == 0 {
             return Err("channels must be positive".into());
         }
-        let align = channels.checked_mul(bytes_per_sample as u16)
+        let align = channels
+            .checked_mul(bytes_per_sample as u16)
             .ok_or("Channel count exceeds the WAV block alignment field")?;
-        sample_rate.checked_mul(u32::from(align))
+        sample_rate
+            .checked_mul(u32::from(align))
             .ok_or("Sample rate and channel count exceed the WAV byte rate field")?;
         if write_buffer_bytes > isize::MAX as usize {
             return Err("WAV write buffer exceeds the address space".into());
@@ -1755,13 +1803,19 @@ impl StreamingWavWriter {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
-        if path.file_name().is_none() || path.is_dir() || path.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        if path.file_name().is_none()
+            || path.is_dir()
+            || path.metadata().is_ok_and(|m| m.permissions().readonly())
+        {
             return Err(format!("{} is not a writable audio file", path.display()));
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (file, pending) = loop {
             let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let tmp = path.with_file_name(format!(".desktop-audio-{}-{nonce}.part", std::process::id()));
+            let tmp = path.with_file_name(format!(
+                ".desktop-audio-{}-{nonce}.part",
+                std::process::id()
+            ));
             match OpenOptions::new().create_new(true).write(true).open(&tmp) {
                 Ok(file) => break (file, PendingWave(tmp)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1898,7 +1952,9 @@ impl StreamingWavWriter {
             .data_bytes
             .checked_add(self.scratch.len() as u64)
             .ok_or("WAV/RF64 byte counter overflow")?;
-        if self.mode == WavFormatMode::Wav && next_bytes.saturating_add(36 + (next_bytes & 1)) > u32::MAX as u64 {
+        if self.mode == WavFormatMode::Wav
+            && next_bytes.saturating_add(36 + (next_bytes & 1)) > u32::MAX as u64
+        {
             return Err(
                 "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
                     .into(),
@@ -1918,7 +1974,9 @@ impl StreamingWavWriter {
         let step = chunk_frames.max(1).min(frames as usize);
         let len = step.checked_mul(ch).ok_or("Silence buffer size overflow")?;
         let mut zeros = Vec::new();
-        zeros.try_reserve_exact(len).map_err(|e| format!("Silence buffer: {e}"))?;
+        zeros
+            .try_reserve_exact(len)
+            .map_err(|e| format!("Silence buffer: {e}"))?;
         zeros.resize(len, 0.0f32);
         while frames > 0 {
             let take = (frames as usize).min(step);
@@ -1955,11 +2013,15 @@ impl StreamingWavWriter {
             WavFormatMode::Wav => false,
             WavFormatMode::Auto => {
                 self.data_bytes > self.rf64_threshold_bytes
-                    || self.data_bytes.saturating_add(EXTENDED_WAV_HEADER_BYTES - 8 + (self.data_bytes & 1))
+                    || self
+                        .data_bytes
+                        .saturating_add(EXTENDED_WAV_HEADER_BYTES - 8 + (self.data_bytes & 1))
                         > u32::MAX as u64
             }
         };
-        if self.mode == WavFormatMode::Wav && self.data_bytes.saturating_add(36 + (self.data_bytes & 1)) > u32::MAX as u64 {
+        if self.mode == WavFormatMode::Wav
+            && self.data_bytes.saturating_add(36 + (self.data_bytes & 1)) > u32::MAX as u64
+        {
             return Err(
                 "standard 32-bit WAV cannot exceed 4 GiB; select wav_format=\"auto\" or \"rf64\""
                     .into(),
@@ -2039,12 +2101,10 @@ pub fn parse_wav_header(bytes: &[u8]) -> R<WavHeaderSummary> {
                 if body_start + 28 > bytes.len() {
                     return Err("truncated ds64 chunk".into());
                 }
-                let data_size = u64::from_le_bytes(
-                    bytes[body_start + 8..body_start + 16].try_into().unwrap(),
-                );
-                let sample_count = u64::from_le_bytes(
-                    bytes[body_start + 16..body_start + 24].try_into().unwrap(),
-                );
+                let data_size =
+                    u64::from_le_bytes(bytes[body_start + 8..body_start + 16].try_into().unwrap());
+                let sample_count =
+                    u64::from_le_bytes(bytes[body_start + 16..body_start + 24].try_into().unwrap());
                 ds64_data_size = Some(data_size);
                 ds64_samples = Some(sample_count);
             }
@@ -2169,12 +2229,15 @@ fn capture_stream(
         .saturating_add(base_working_set_bytes)
         .saturating_add(source.queued_memory_bytes());
     let mut budget_lease = memory_budget::reserve_dispatch(&policy, initial_reserve_bytes, None)?;
-    let mut peak_memory_bytes = initial_reserve_bytes.max(
-        base_working_set_bytes.saturating_add(source.peak_memory_bytes()),
-    );
+    let mut peak_memory_bytes = initial_reserve_bytes
+        .max(base_working_set_bytes.saturating_add(source.peak_memory_bytes()));
     let mut peak_reserved_bytes = budget_lease.host_bytes();
     if let Some(p) = progress {
-        p.record_memory(initial_reserve_bytes, peak_memory_bytes, peak_reserved_bytes);
+        p.record_memory(
+            initial_reserve_bytes,
+            peak_memory_bytes,
+            peak_reserved_bytes,
+        );
     }
 
     let target_frames: Option<u64> =
@@ -2249,8 +2312,8 @@ fn capture_stream(
                 // Count each distinct heap allocation once. `source.queued_memory_bytes()`
                 // represents only separate memory still resident inside the source's
                 // internal queue (0 for WASAPI, which transfers `chunk` ownership here).
-                let chunk_bytes = (chunk.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<f32>() as u64);
+                let chunk_bytes =
+                    (chunk.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
                 let source_queued = source.queued_memory_bytes();
                 let source_peak = source.peak_memory_bytes();
 
@@ -2262,37 +2325,35 @@ fn capture_stream(
                     (passthrough, chunk_bytes)
                 } else {
                     let out = resampler.process(&chunk);
-                    let out_bytes = (out.capacity() as u64)
-                        .saturating_mul(std::mem::size_of::<f32>() as u64);
+                    let out_bytes =
+                        (out.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
                     let peak_during_resample = chunk_bytes.saturating_add(out_bytes);
                     drop(chunk);
                     (out, peak_during_resample)
                 };
-                let resampled_bytes = (resampled.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<f32>() as u64);
+                let resampled_bytes =
+                    (resampled.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
 
-                let (mut converted, converted_live_bytes) =
-                    if usize::from(src_channels) == dst_channels_usize {
-                        (resampled, resampled_bytes)
-                    } else {
-                        let out = convert_channels(
-                            &resampled,
-                            usize::from(src_channels),
-                            dst_channels_usize,
-                        );
-                        let out_bytes = (out.capacity() as u64)
-                            .saturating_mul(std::mem::size_of::<f32>() as u64);
-                        let peak_during_convert = resampled_bytes.saturating_add(out_bytes);
-                        drop(resampled);
-                        (out, peak_during_convert)
-                    };
+                let (mut converted, converted_live_bytes) = if usize::from(src_channels)
+                    == dst_channels_usize
+                {
+                    (resampled, resampled_bytes)
+                } else {
+                    let out =
+                        convert_channels(&resampled, usize::from(src_channels), dst_channels_usize);
+                    let out_bytes =
+                        (out.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+                    let peak_during_convert = resampled_bytes.saturating_add(out_bytes);
+                    drop(resampled);
+                    (out, peak_during_convert)
+                };
 
                 let pipeline_chunk_bytes = resampled_live_bytes.max(converted_live_bytes);
                 let live_memory_bytes = base_working_set_bytes
                     .saturating_add(pipeline_chunk_bytes)
                     .saturating_add(source_queued);
-                let observed_peak_bytes = live_memory_bytes
-                    .max(base_working_set_bytes.saturating_add(source_peak));
+                let observed_peak_bytes =
+                    live_memory_bytes.max(base_working_set_bytes.saturating_add(source_peak));
                 peak_memory_bytes = peak_memory_bytes.max(observed_peak_bytes);
                 if observed_peak_bytes > budget_lease.host_bytes() {
                     if let Err(err) = budget_lease.resize(&policy, observed_peak_bytes) {
@@ -2301,7 +2362,11 @@ fn capture_stream(
                     peak_reserved_bytes = peak_reserved_bytes.max(budget_lease.host_bytes());
                 }
                 if let Some(p) = progress {
-                    p.record_memory(live_memory_bytes, peak_memory_bytes, budget_lease.host_bytes());
+                    p.record_memory(
+                        live_memory_bytes,
+                        peak_memory_bytes,
+                        budget_lease.host_bytes(),
+                    );
                 }
                 let mut chunk_frames_in = (converted.len() / dst_channels_usize) as u64;
                 if chunk_frames_in == 0 {
@@ -2335,7 +2400,9 @@ fn capture_stream(
                         peak = peak.max(sample.abs());
                     }
                     // Stream in bounded sub-chunks so peak allocation stays strictly bounded.
-                    let max_samples = chunk_frames.saturating_mul(dst_channels_usize).max(dst_channels_usize);
+                    let max_samples = chunk_frames
+                        .saturating_mul(dst_channels_usize)
+                        .max(dst_channels_usize);
                     for part in slice.chunks(max_samples) {
                         writer.write_samples(part)?;
                     }
@@ -2353,7 +2420,11 @@ fn capture_stream(
                 } else {
                     let wait = duration.map_or(poll_sleep, |d| {
                         let remaining = d.saturating_sub(started.elapsed());
-                        if remaining.is_zero() { Duration::from_millis(DEFAULT_POLL_INTERVAL_MS) } else { remaining }
+                        if remaining.is_zero() {
+                            Duration::from_millis(DEFAULT_POLL_INTERVAL_MS)
+                        } else {
+                            remaining
+                        }
                     });
                     std::thread::park_timeout(poll_sleep.min(wait));
                 }
@@ -2367,7 +2438,9 @@ fn capture_stream(
         if !tail.is_empty() {
             let tail = convert_channels(&tail, usize::from(src_channels), dst_channels_usize);
             let available = tail.len() / dst_channels_usize;
-            let frames = target_frames.map_or(available, |n| available.min((n - captured_dst_frames) as usize));
+            let frames = target_frames.map_or(available, |n| {
+                available.min((n - captured_dst_frames) as usize)
+            });
             let skip = skip_frames_remaining.min(frames as u64) as usize;
             writer.write_samples(&tail[skip * dst_channels_usize..frames * dst_channels_usize])?;
         }
@@ -2698,10 +2771,13 @@ fn start_worker(
     let output = std::path::absolute(&request.output).map_err(|e| e.to_string())?;
     for (other_label, active) in lock(sessions()).iter() {
         let active = lock(active);
-        if other_label != &label && active.is_running()
+        if other_label != &label
+            && active.is_running()
             && std::path::absolute(&active.output).is_ok_and(|p| p == output)
         {
-            return Err(format!("Output is in use by desktop audio session {other_label}"));
+            return Err(format!(
+                "Output is in use by desktop audio session {other_label}"
+            ));
         }
     }
 
@@ -2815,7 +2891,9 @@ fn start_worker(
                     }
                 }
             };
-            worker_progress.current_memory_bytes.store(0, Ordering::Release);
+            worker_progress
+                .current_memory_bytes
+                .store(0, Ordering::Release);
             *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
             *lock(&worker_report) = Some(final_report);
             worker_running.store(false, Ordering::Release);
@@ -3029,14 +3107,20 @@ fn list_sessions() -> Vec<Value> {
 
 /// Resolve a Studio preference without publishing a partially saved selection.
 pub fn studio_selection(input: &Value) -> R<StudioDesktopSelection> {
-    let device = text(input, "device")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let device_name = text(input, "device_name")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let device = text(input, "device")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let device_name = text(input, "device_name")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let disabled = device
         .as_deref()
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"))
-        || device_name
-            .as_deref()
-            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off"));
+        || device_name.as_deref().is_some_and(|s| {
+            matches!(s.to_ascii_lowercase().as_str(), "disabled" | "none" | "off")
+        });
     let enabled = flag(input, "enabled", !disabled)?;
     let sync_offset_ms = floating(input, "sync_offset_ms", 0.0)?;
     if !sync_offset_ms.is_finite() {
@@ -3053,9 +3137,7 @@ pub fn studio_selection(input: &Value) -> R<StudioDesktopSelection> {
     let queue_limit_ms = optional_number(input, "queue_limit_ms")?;
     let resource_mode = match text(input, "resource_mode")? {
         None => None,
-        Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => {
-            None
-        }
+        Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("auto") => None,
         Some(raw) => Some(
             ResourceMode::parse(raw)
                 .ok_or_else(|| {
@@ -3069,13 +3151,19 @@ pub fn studio_selection(input: &Value) -> R<StudioDesktopSelection> {
     };
     let mut resolved_device = if disabled { None } else { device };
     let mut resolved_name = if disabled { None } else { device_name };
-    let mut resolved_kind = match text(input, "kind")?.map(SourceTargetKind::parse).transpose()? {
+    let mut resolved_kind = match text(input, "kind")?
+        .map(SourceTargetKind::parse)
+        .transpose()?
+    {
         Some(SourceTargetKind::Application) => Some("application".to_string()),
         Some(SourceTargetKind::Monitor) => Some("monitor".to_string()),
         _ => None,
     };
-    if enabled && resolved_kind.as_deref() == Some("application")
-        && resolved_device.as_deref().or(resolved_name.as_deref())
+    if enabled
+        && resolved_kind.as_deref() == Some("application")
+        && resolved_device
+            .as_deref()
+            .or(resolved_name.as_deref())
             .is_none_or(|s| s.eq_ignore_ascii_case("default"))
     {
         return Err("Application audio requires an application name or process identifier".into());
@@ -3084,15 +3172,17 @@ pub fn studio_selection(input: &Value) -> R<StudioDesktopSelection> {
         if let Ok(devices) = list_devices() {
             if let Some(sel) = resolved_device.as_deref().or(resolved_name.as_deref()) {
                 if !sel.eq_ignore_ascii_case("default") {
-                    if let Some(found) = devices.iter().filter(|d| {
-                        resolved_kind.as_ref().is_none_or(|kind| *kind == d.kind)
-                    }).find(|d| {
-                        d.id == sel
-                            || d.name == sel
-                            || d.description == sel
-                            || d.application.as_deref() == Some(sel)
-                            || d.name.eq_ignore_ascii_case(sel)
-                    }) {
+                    if let Some(found) = devices
+                        .iter()
+                        .filter(|d| resolved_kind.as_ref().is_none_or(|kind| *kind == d.kind))
+                        .find(|d| {
+                            d.id == sel
+                                || d.name == sel
+                                || d.description == sel
+                                || d.application.as_deref() == Some(sel)
+                                || d.name.eq_ignore_ascii_case(sel)
+                        })
+                    {
                         resolved_device = Some(found.id.clone());
                         resolved_name = Some(found.name.clone());
                         resolved_kind = Some(found.kind.clone());
@@ -3150,9 +3240,13 @@ pub fn operation(input: &Value) -> R<Value> {
                 None => SourceTargetKind::Any,
             };
             let output = match text(input, "output")? {
-                Some(value) if value.trim().is_empty() => return Err("Output path cannot be empty".into()),
+                Some(value) if value.trim().is_empty() => {
+                    return Err("Output path cannot be empty".into())
+                }
                 Some(value) => PathBuf::from(value),
-                None if label.contains(['/', '\\', ':']) => return Err("Provide an output path for this label".into()),
+                None if label.contains(['/', '\\', ':']) => {
+                    return Err("Provide an output path for this label".into())
+                }
                 None => PathBuf::from(format!("desktop-audio-{label}.wav")),
             };
             let request = CaptureRequest::from_input(input, output)?;
@@ -3230,8 +3324,19 @@ mod tests {
         write_wav(&path, &[1.25, -1.5], 48_000, 2, 32).unwrap();
         let raw = fs::read(&path).unwrap();
         assert!(raw.ends_with(&[1.25f32.to_le_bytes(), (-1.5f32).to_le_bytes()].concat()));
-        assert!(StreamingWavWriter::create(&path, 96_000, u16::MAX, 32, WavFormatMode::Auto, 128).is_err());
-        assert!(StreamingWavWriter::create(&path, 48_000, 2, 16, WavFormatMode::Auto, isize::MAX as usize).is_err());
+        assert!(
+            StreamingWavWriter::create(&path, 96_000, u16::MAX, 32, WavFormatMode::Auto, 128)
+                .is_err()
+        );
+        assert!(StreamingWavWriter::create(
+            &path,
+            48_000,
+            2,
+            16,
+            WavFormatMode::Auto,
+            isize::MAX as usize
+        )
+        .is_err());
         assert_eq!(fs::read(path).unwrap(), raw);
     }
 
@@ -3250,7 +3355,13 @@ mod tests {
         let original = fs::read(&request.output).unwrap();
         let mut source = FixtureSource::tone(0.1, 48_000, 2, 440.0, 0.2);
         source.buffer.clear();
-        assert!(capture_to_file(&source, &request, Some(Duration::from_millis(15)), &AtomicBool::new(false)).is_err());
+        assert!(capture_to_file(
+            &source,
+            &request,
+            Some(Duration::from_millis(15)),
+            &AtomicBool::new(false)
+        )
+        .is_err());
         assert_eq!(fs::read(request.output).unwrap(), original);
     }
 
@@ -3477,13 +3588,8 @@ mod tests {
         let p1 = dir.join("timed.wav");
         let req1 = CaptureRequest::simple(p1.clone(), 48_000, 2, 16, 0.0, label.clone());
         let src1 = Box::new(FixtureSource::tone(1.0, 48_000, 2, 440.0, 0.5));
-        let started = start_with_source(
-            label.clone(),
-            req1,
-            src1,
-            Some(Duration::from_millis(100)),
-        )
-        .unwrap();
+        let started =
+            start_with_source(label.clone(), req1, src1, Some(Duration::from_millis(100))).unwrap();
         assert!(started.running);
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3525,19 +3631,17 @@ mod tests {
         let p3 = dir.join("replacement.wav");
         let req3 = CaptureRequest::simple(p3.clone(), 48_000, 2, 16, 0.0, label.clone());
         let src3 = Box::new(FixtureSource::tone(1.0, 48_000, 2, 880.0, 0.4));
-        let replaced = start_with_source(
-            label.clone(),
-            req3,
-            src3,
-            Some(Duration::from_millis(100)),
-        )
-        .unwrap();
+        let replaced =
+            start_with_source(label.clone(), req3, src3, Some(Duration::from_millis(100))).unwrap();
         assert!(replaced.running);
 
         // The first worker must have been stopped and finalized its WAV header!
         let first_raw = std::fs::read(&p2).unwrap();
         let first_hdr = parse_wav_header(&first_raw).unwrap();
-        assert!(first_hdr.data_size > 0, "replaced worker must finalize its file");
+        assert!(
+            first_hdr.data_size > 0,
+            "replaced worker must finalize its file"
+        );
 
         let final_report = stop_session(&label).unwrap();
         assert!(!final_report.running);
@@ -3635,7 +3739,8 @@ mod tests {
         let source = FixtureSource::multichannel_tones(0.5, 96_000, 12, 150.0, 0.5)
             .with_chunk_frames(10_000);
         // Simulate a stale pre-open 48 kHz stereo limit being set before capture starts.
-        source.set_queue_limit_samples(Some(NATIVE_SAMPLE_RATE as usize * NATIVE_CHANNELS as usize));
+        source
+            .set_queue_limit_samples(Some(NATIVE_SAMPLE_RATE as usize * NATIVE_CHANNELS as usize));
         let mut req = CaptureRequest::simple(path.clone(), 0, 0, 32, 0.0, "native-12ch");
         req.native_format = true;
         req.resource_mode = Some(ResourceMode::Standard);
@@ -3693,7 +3798,8 @@ mod tests {
 
         let write_buffer_bytes =
             resolve_write_buffer_bytes(req.write_buffer_bytes, Some(ResourceMode::Standard)) as u64;
-        let chunk_frames = resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
+        let chunk_frames =
+            resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
         let expected_base_bytes = write_buffer_bytes
             + (u64::from(channels) * 4)
             + (chunk_frames * u64::from(channels) * 2);
@@ -3843,7 +3949,11 @@ mod tests {
             48_000,
         )
         .expect("real Windows 6ch per-process loopback should open");
-        assert_eq!(src_6ch.channels(), 6, "WASAPI per-process loopback must open 6 channels");
+        assert_eq!(
+            src_6ch.channels(),
+            6,
+            "WASAPI per-process loopback must open 6 channels"
+        );
         assert_eq!(src_6ch.queued_memory_bytes(), 0);
 
         let proc_6ch_wav = dir.join("real_process_6ch.wav");
@@ -3861,8 +3971,16 @@ mod tests {
         assert_eq!(src_6ch.queued_memory_bytes(), 0);
         assert_eq!(rep_6ch.native_channels, 6);
         assert_eq!(rep_6ch.channels, 6);
-        assert!(rep_6ch.frames >= 4_000, "too few 6ch frames: {}", rep_6ch.frames);
-        assert!(rep_6ch.peak > 0.01, "real 6ch per-process capture was silent: {}", rep_6ch.peak);
+        assert!(
+            rep_6ch.frames >= 4_000,
+            "too few 6ch frames: {}",
+            rep_6ch.frames
+        );
+        assert!(
+            rep_6ch.peak > 0.01,
+            "real 6ch per-process capture was silent: {}",
+            rep_6ch.peak
+        );
         let raw_6ch = std::fs::read(&proc_6ch_wav).unwrap();
         let hdr_6ch = parse_wav_header(&raw_6ch).unwrap();
         assert_eq!(hdr_6ch.channels, 6);
@@ -3894,7 +4012,11 @@ mod tests {
         assert_eq!(mon_src.queued_memory_bytes(), 0);
         assert_eq!(rep_mon.channels, 6);
         assert!(rep_mon.frames >= 4_000);
-        assert!(rep_mon.peak > 0.01, "real desktop monitor capture was silent: {}", rep_mon.peak);
+        assert!(
+            rep_mon.peak > 0.01,
+            "real desktop monitor capture was silent: {}",
+            rep_mon.peak
+        );
         let raw_mon = std::fs::read(&mon_wav).unwrap();
         let hdr_mon = parse_wav_header(&raw_mon).unwrap();
         assert_eq!(hdr_mon.channels, 6);

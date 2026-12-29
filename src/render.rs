@@ -21,7 +21,9 @@ use std::{
 pub struct MediaRender;
 
 fn voice_delivery(steps: &Value) -> bool {
-    steps.as_array().and_then(|list| list.last())
+    steps
+        .as_array()
+        .and_then(|list| list.last())
         .is_some_and(|step| step["operation"] == "live_voice_chain")
 }
 
@@ -222,9 +224,12 @@ impl JobHandler for MediaRender {
             let mut steps: Value = serde_json::from_str(steps).map_err(|e| e.to_string())?;
             let voice = voice_delivery(&steps);
             let video_output = if voice {
-                disc_library::audio_codecs::AudioFormat::resolve_output(&output_path, None)?.supports_video()
+                disc_library::audio_codecs::AudioFormat::resolve_output(&output_path, None)?
+                    .supports_video()
             } else {
-                !output_path.extension().is_some_and(|part| part.eq_ignore_ascii_case("wav"))
+                !output_path
+                    .extension()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("wav"))
             };
             let height = if video_output {
                 job.preset
@@ -283,8 +288,10 @@ impl JobHandler for MediaRender {
             if voice && stage_holder.is_none() {
                 // The voice encoder publishes the media and reports PCM
                 // frames. A video-only probe cannot verify every audio codec.
-                let frames = result["frames"].as_u64()
-                    .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+                let frames = result["frames"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
                     .ok_or("Voice output contains no audio frames")?;
                 let bytes = fs::metadata(&output_path).map_err(|e| e.to_string())?.len();
                 context.record_publication();
@@ -294,7 +301,11 @@ impl JobHandler for MediaRender {
                     let _ = crate::render_queue::write_atomic(&manifest_path, &text);
                 }
                 context.report_progress(1.0);
-                return Ok(JobOutcome { output: output_path, manifest: manifest_path, bytes });
+                return Ok(JobOutcome {
+                    output: output_path,
+                    manifest: manifest_path,
+                    bytes,
+                });
             }
             context.check_cancelled()?;
             if stage_holder.is_some() {
@@ -1286,9 +1297,13 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 return Err("grade does not accept render steps, height or bitrate_kbps".into());
             }
             let voice = voice_delivery(&input["steps"]);
-            let extension = output.extension().and_then(|x| x.to_str()).unwrap_or_default();
+            let extension = output
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or_default();
             let audio = if voice {
-                !disc_library::audio_codecs::AudioFormat::resolve_output(&output, None)?.supports_video()
+                !disc_library::audio_codecs::AudioFormat::resolve_output(&output, None)?
+                    .supports_video()
             } else {
                 extension.eq_ignore_ascii_case("wav")
             };
@@ -1309,7 +1324,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 if !source.is_file() {
                     return Err("grade source must be a file".into());
                 }
-            } else if input["steps"].as_array().and_then(|list| list.first())
+            } else if input["steps"]
+                .as_array()
+                .and_then(|list| list.first())
                 .is_some_and(|step| step["operation"] == "live_voice_chain")
             {
                 if crate::audio_io::read_media(&source)?.audio.is_empty() {
@@ -1320,7 +1337,13 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             } else if crate::footage::read(&source)?.frames.is_empty() {
                 return Err("source has no decodable pictures".into());
             }
-            let expected = if voice { extension } else if audio { "wav" } else { "mp4" };
+            let expected = if voice {
+                extension
+            } else if audio {
+                "wav"
+            } else {
+                "mp4"
+            };
             if grade.is_none()
                 && output
                     .extension()

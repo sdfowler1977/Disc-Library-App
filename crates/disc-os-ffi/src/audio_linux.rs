@@ -90,7 +90,9 @@ impl AudioRingBuffer {
         }
     }
 
-    pub fn channels(&self) -> usize { self.channels }
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 
     /// Append stereo-interleaved i16 samples, evicting the oldest stereo pairs
     /// if the ring exceeds its latency cap so live capture never builds lag.
@@ -129,10 +131,15 @@ impl AudioRingBuffer {
         if incoming.is_empty() {
             return;
         }
-        if self.channels == 1 { self.push_interleaved(incoming); return; }
+        if self.channels == 1 {
+            self.push_interleaved(incoming);
+            return;
+        }
         let mut stereo = Vec::with_capacity(incoming.len() * self.channels);
         for &s in incoming {
-            for _ in 0..self.channels { stereo.push(s); }
+            for _ in 0..self.channels {
+                stereo.push(s);
+            }
         }
         self.push_interleaved(&stereo);
     }
@@ -213,10 +220,7 @@ pub fn parse_proc_asound_cards(text: &str) -> Vec<String> {
     let mut cards = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if trimmed
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_digit())
+        if trimmed.chars().next().is_some_and(|ch| ch.is_ascii_digit())
             && trimmed.contains('[')
             && trimmed.contains("]:")
         {
@@ -247,11 +251,7 @@ pub fn parse_proc_asound_card_entries(text: &str) -> Vec<(u32, String, String)> 
         let Some((short_id, desc)) = rest.split_once("]:") else {
             continue;
         };
-        out.push((
-            card_idx,
-            short_id.trim().to_owned(),
-            desc.trim().to_owned(),
-        ));
+        out.push((card_idx, short_id.trim().to_owned(), desc.trim().to_owned()));
     }
     out
 }
@@ -259,10 +259,7 @@ pub fn parse_proc_asound_card_entries(text: &str) -> Vec<(u32, String, String)> 
 /// Resolve an ALSA capture device specification (`hw:Loopback,1,0`, `plughw:0,0`,
 /// `/dev/snd/pcmC0D0c`, `default`, etc.) against parsed `/proc/asound/cards`
 /// entries into concrete `/dev/snd/pcmC<card>D<dev>c` candidate paths.
-pub fn resolve_alsa_capture_dev_nodes(
-    spec: &str,
-    cards: &[(u32, String, String)],
-) -> Vec<String> {
+pub fn resolve_alsa_capture_dev_nodes(spec: &str, cards: &[(u32, String, String)]) -> Vec<String> {
     let trimmed = spec.trim();
     if trimmed.starts_with("/dev/snd/pcmC") && trimmed.ends_with('c') {
         return vec![trimmed.to_owned()];
@@ -367,8 +364,11 @@ pub(crate) mod pa_proto {
         }
 
         pub fn put_bool(&mut self, v: bool) {
-            self.buf
-                .push(if v { TAG_BOOLEAN_TRUE } else { TAG_BOOLEAN_FALSE });
+            self.buf.push(if v {
+                TAG_BOOLEAN_TRUE
+            } else {
+                TAG_BOOLEAN_FALSE
+            });
         }
 
         pub fn put_string(&mut self, s: Option<&str>) {
@@ -388,7 +388,8 @@ pub(crate) mod pa_proto {
 
         pub fn put_arbitrary(&mut self, data: &[u8]) {
             self.buf.push(TAG_ARBITRARY);
-            self.buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            self.buf
+                .extend_from_slice(&(data.len() as u32).to_be_bytes());
             self.buf.extend_from_slice(data);
         }
 
@@ -515,7 +516,7 @@ pub(crate) mod pa_proto {
         w.put_u32(tag);
         w.put_sample_spec(PA_SAMPLE_S16LE, channels, 48_000);
         let positions: &[u8] = match channels {
-            1 => &[0], // mono
+            1 => &[0],    // mono
             2 => &[1, 2], // front left, front right
             3 => &[1, 2, 3],
             4 => &[1, 2, 4, 5],
@@ -530,7 +531,7 @@ pub(crate) mod pa_proto {
         w.put_u32(u32::MAX); // maxlength
         w.put_bool(false); // corked = false
         w.put_u32(fragsize); // fragsize (~20 ms)
-        // Flags: no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
+                             // Flags: no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
         for _ in 0..7 {
             w.put_bool(false);
         }
@@ -753,7 +754,11 @@ mod linux_impl {
 
         // A 20 ms fragment contains 960 frames at 48 kHz.
         let rec_pkt = pa_proto::build_create_record_stream_packet_channels(
-            3, device, stream_label, 960 * u32::from(channels) * 2, channels,
+            3,
+            device,
+            stream_label,
+            960 * u32::from(channels) * 2,
+            channels,
         );
         stream.write_all(&rec_pkt).ok()?;
         let stream_channel = pulse_wait_reply(&mut stream, 3)??;
@@ -846,7 +851,10 @@ mod linux_impl {
     const EINTR: i32 = 4;
 
     const fn ioc(dir: std::ffi::c_ulong, ty: u8, nr: u8, size: usize) -> std::ffi::c_ulong {
-        (dir << 30) | ((size as std::ffi::c_ulong) << 16) | ((ty as std::ffi::c_ulong) << 8) | (nr as std::ffi::c_ulong)
+        (dir << 30)
+            | ((size as std::ffi::c_ulong) << 16)
+            | ((ty as std::ffi::c_ulong) << 8)
+            | (nr as std::ffi::c_ulong)
     }
 
     const SNDRV_PCM_IOCTL_HW_PARAMS: std::ffi::c_ulong =
@@ -866,7 +874,9 @@ mod linux_impl {
     fn init_alsa_hw_params(channels: u32) -> SndPcmHwParams {
         let mut p = SndPcmHwParams {
             flags: 0,
-            masks: [SndMask { bits: [0xFFFF_FFFF; 8] }; 3],
+            masks: [SndMask {
+                bits: [0xFFFF_FFFF; 8],
+            }; 3],
             mres: [SndMask { bits: [0; 8] }; 5],
             intervals: [SndInterval {
                 min: 0,
@@ -920,7 +930,11 @@ mod linux_impl {
     }
 
     fn open_alsa_kernel_device(node_path: &str, channels: u32) -> Option<File> {
-        let file = OpenOptions::new().read(true).write(true).open(node_path).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node_path)
+            .ok()?;
         let fd = file.as_raw_fd();
         let mut hw = init_alsa_hw_params(channels);
         // SAFETY: `fd` is a valid kernel `/dev/snd/pcmC*D*c` descriptor and `hw`
@@ -971,8 +985,12 @@ mod linux_impl {
                 out.push(ch);
             }
         }
-        if !out.contains(&2) { out.push(2); }
-        if !out.contains(&1) { out.push(1); }
+        if !out.contains(&2) {
+            out.push(2);
+        }
+        if !out.contains(&1) {
+            out.push(1);
+        }
         out
     }
 
@@ -1005,7 +1023,9 @@ mod linux_impl {
 
         pub fn open_microphone_channels(requested_channels: u8) -> Option<Self> {
             let order = channel_attempt_order(requested_channels);
-            if let Some(cap) = Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order) {
+            if let Some(cap) =
+                Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order)
+            {
                 return Some(cap);
             }
             Self::open_alsa(&["default", "hw:0,0"], &order)
@@ -1044,10 +1064,8 @@ mod linux_impl {
                         .to_owned(),
                 );
             }
-            let candidates: Vec<Option<&str>> = owned_candidates
-                .iter()
-                .map(|s| Some(s.as_str()))
-                .collect();
+            let candidates: Vec<Option<&str>> =
+                owned_candidates.iter().map(|s| Some(s.as_str())).collect();
             Self::open_pulse(&label, &candidates, &[2, 1]).ok_or_else(|| {
                 format!(
                     "Per-application audio isolation unavailable for {label}: refusing to substitute desktop monitor mix"
@@ -1072,57 +1090,66 @@ mod linux_impl {
             Self::open_pulse("Microphone", &[Some(name)], &order)
         }
 
-        fn open_pulse(stream_label: &str, devices: &[Option<&str>], channel_order: &[u8]) -> Option<Self> {
+        fn open_pulse(
+            stream_label: &str,
+            devices: &[Option<&str>],
+            channel_order: &[u8],
+        ) -> Option<Self> {
             for &dev_opt in devices {
                 for &ch in channel_order {
-                let Some((mut stream, channel)) =
-                    connect_pulse_record_stream(stream_label, dev_opt, ch)
-                else {
-                    continue;
-                };
-                let backend = if pipewire_daemon_active() {
-                    LinuxAudioBackend::PipeWirePulse
-                } else {
-                    LinuxAudioBackend::PulseAudio
-                };
-                let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
-                let stop = Arc::new(AtomicBool::new(false));
-                let ring_c = ring.clone();
-                let stop_c = stop.clone();
-                let worker = thread::spawn(move || {
-                    let mut pcm = Vec::with_capacity(960 * usize::from(ch));
-                    while !stop_c.load(Ordering::Relaxed) {
-                        match read_pstream_frame(&mut stream) {
-                            Ok((pkt_chan, payload)) => {
-                                if pkt_chan == channel && !payload.is_empty() {
-                                    decode_s16le_bytes(&payload, &mut pcm);
-                                    if let Ok(mut guard) = ring_c.lock() {
-                                        guard.push_interleaved(&pcm);
+                    let Some((mut stream, channel)) =
+                        connect_pulse_record_stream(stream_label, dev_opt, ch)
+                    else {
+                        continue;
+                    };
+                    let backend = if pipewire_daemon_active() {
+                        LinuxAudioBackend::PipeWirePulse
+                    } else {
+                        LinuxAudioBackend::PulseAudio
+                    };
+                    let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
+                        12_000 * usize::from(ch),
+                        usize::from(ch),
+                    )));
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let ring_c = ring.clone();
+                    let stop_c = stop.clone();
+                    let worker = thread::spawn(move || {
+                        let mut pcm = Vec::with_capacity(960 * usize::from(ch));
+                        while !stop_c.load(Ordering::Relaxed) {
+                            match read_pstream_frame(&mut stream) {
+                                Ok((pkt_chan, payload)) => {
+                                    if pkt_chan == channel && !payload.is_empty() {
+                                        decode_s16le_bytes(&payload, &mut pcm);
+                                        if let Ok(mut guard) = ring_c.lock() {
+                                            guard.push_interleaved(&pcm);
+                                        }
                                     }
                                 }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock
+                                            | ErrorKind::TimedOut
+                                            | ErrorKind::Interrupted
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                                ) =>
-                            {
-                                continue;
-                            }
-                            Err(_) => break,
                         }
-                    }
-                    let del = pa_proto::build_delete_record_stream_packet(4, channel);
-                    let _ = stream.write_all(&del);
-                });
-                return Some(Self {
-                    ring,
-                    stop,
-                    worker: Some(worker),
-                    backend,
-                    device_label: dev_opt.unwrap_or("default").to_owned(),
-                    channels: u16::from(ch),
-                });
+                        let del = pa_proto::build_delete_record_stream_packet(4, channel);
+                        let _ = stream.write_all(&del);
+                    });
+                    return Some(Self {
+                        ring,
+                        stop,
+                        worker: Some(worker),
+                        backend,
+                        device_label: dev_opt.unwrap_or("default").to_owned(),
+                        channels: u16::from(ch),
+                    });
                 }
             }
             None
@@ -1143,7 +1170,10 @@ mod linux_impl {
                         let Some(file) = open_alsa_kernel_device(&node, channels) else {
                             continue;
                         };
-                        let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
+                        let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
+                            12_000 * usize::from(ch),
+                            usize::from(ch),
+                        )));
                         let stop = Arc::new(AtomicBool::new(false));
                         let ring_c = ring.clone();
                         let stop_c = stop.clone();
@@ -1168,19 +1198,16 @@ mod linux_impl {
                                     frames: frames_per_read,
                                 };
                                 // SAFETY: `buf` holds `frames_per_read * channels` S16_LE samples.
-                                let rc = unsafe {
-                                    ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &mut xfer)
-                                };
+                                let rc =
+                                    unsafe { ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &mut xfer) };
                                 if rc == 0 && xfer.result > 0 {
-                                    let sample_count =
-                                        (xfer.result as usize) * (channels as usize);
+                                    let sample_count = (xfer.result as usize) * (channels as usize);
                                     if let Ok(mut guard) = ring_c.lock() {
                                         guard.push_interleaved(&buf[..sample_count]);
                                     }
                                 } else if rc < 0 {
-                                    let err = std::io::Error::last_os_error()
-                                        .raw_os_error()
-                                        .unwrap_or(0);
+                                    let err =
+                                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                                     if err == EAGAIN || err == EINTR {
                                         continue;
                                     }
@@ -1228,19 +1255,26 @@ mod linux_impl {
         }
 
         pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
-            let bytes = self.ring.lock().map(|mut guard| guard.drain_le_bytes()).unwrap_or_default();
+            let bytes = self
+                .ring
+                .lock()
+                .map(|mut guard| guard.drain_le_bytes())
+                .unwrap_or_default();
             (self.channels, bytes)
         }
 
         /// Drain all captured 48 kHz stereo PCM16 bytes since the last call
         /// without blocking the video capture thread.
         pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
-            let bytes = self.ring
+            let bytes = self
+                .ring
                 .lock()
                 .map(|mut guard| guard.drain_le_bytes())
                 .unwrap_or_default();
             let ch = usize::from(self.channels.max(1));
-            if ch == 2 || bytes.is_empty() { return bytes; }
+            if ch == 2 || bytes.is_empty() {
+                return bytes;
+            }
             let mut decoded = Vec::new();
             decode_s16le_bytes(&bytes, &mut decoded);
             let mut out = Vec::with_capacity((decoded.len() / ch) * 4);
@@ -1400,7 +1434,9 @@ mod tests {
         assert!(!with_pid.is_empty());
         assert!(with_pid.iter().any(|c| c == "app.4242.monitor"));
         assert!(with_pid.iter().any(|c| c == "application.process.id=4242"));
-        assert!(with_pid.iter().any(|c| c == "application.name=Music Player"));
+        assert!(with_pid
+            .iter()
+            .any(|c| c == "application.name=Music Player"));
         for candidate in &with_pid {
             assert!(
                 !candidate.contains("@DEFAULT_MONITOR@")

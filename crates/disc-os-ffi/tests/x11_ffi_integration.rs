@@ -59,7 +59,10 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
     // XCreateBitmapFromData (5 args) + XCreatePixmapCursor produces a real blank cursor with zero X11 error.
     let (cursor, had_err) =
         x11::safe_with_nonfatal_xerror(display, || x11::safe_XCreateBlankCursor(display, root));
-    assert!(!had_err, "safe_XCreateBlankCursor triggered an X11 protocol error");
+    assert!(
+        !had_err,
+        "safe_XCreateBlankCursor triggered an X11 protocol error"
+    );
     assert_ne!(cursor, 0, "safe_XCreateBlankCursor returned 0");
     x11::safe_XFreeCursor(display, cursor);
 

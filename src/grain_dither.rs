@@ -205,7 +205,9 @@ impl PrecisionPlane {
             ));
         }
         if self.samples.iter().any(|value| !value.is_finite()) {
-            return Err("grain_dither: the plane carries a sample that is not a finite number".into());
+            return Err(
+                "grain_dither: the plane carries a sample that is not a finite number".into(),
+            );
         }
         Ok(())
     }
@@ -320,7 +322,12 @@ pub fn deband<T: Depth>(plane: &Plane<T>, settings: &DebandSettings) -> R<Precis
     settings.validate()?;
     let wide = plane.widen();
     let smoothed = deband_pass(&wide, settings);
-    Ok(PrecisionPlane::new(wide.width, wide.height, smoothed, wide.max))
+    Ok(PrecisionPlane::new(
+        wide.width,
+        wide.height,
+        smoothed,
+        wide.max,
+    ))
 }
 
 /// The smoothing of the deband pass: `iterations` passes of a gated binomial
@@ -480,7 +487,9 @@ impl DitherMatrix {
         // order. The perturbation stays below the spread of the third sample
         // ring, so a sample further from every selection always outranks a
         // sample closer to one.
-        let mut field: Vec<f64> = (0..count).map(|index| 0.01 * mix_unit(index as u64)).collect();
+        let mut field: Vec<f64> = (0..count)
+            .map(|index| 0.01 * mix_unit(index as u64))
+            .collect();
         let mut selected = vec![false; count];
         let mut ranks = vec![0u16; count];
         let sigma = side as f64 / 16.0;
@@ -929,7 +938,12 @@ mod tests {
 
     /// The exact ramp tiled over every row of the picture, in raster order.
     fn tiled_ramp(exact: &[f64], height: usize) -> Vec<f64> {
-        exact.iter().copied().cycle().take(exact.len() * height).collect()
+        exact
+            .iter()
+            .copied()
+            .cycle()
+            .take(exact.len() * height)
+            .collect()
     }
 
     /// The number of distinct values a precision plane carries: the plateaus
@@ -1113,8 +1127,10 @@ mod tests {
         let plane = PrecisionPlane::new(
             4,
             4,
-            vec![-5.0, 300.0, 0.0, 255.0, -0.2, 255.4, 128.0, 128.5, 1.0, 254.0, 127.0, 129.0,
-                -100.0, 400.0, 128.2, 128.7],
+            vec![
+                -5.0, 300.0, 0.0, 255.0, -0.2, 255.4, 128.0, 128.5, 1.0, 254.0, 127.0, 129.0,
+                -100.0, 400.0, 128.2, 128.7,
+            ],
             255.0,
         );
         let out: Plane<u8> = dither(&plane, &DitherSettings::default()).unwrap();
@@ -1155,8 +1171,8 @@ mod tests {
         let mut output_step = 0.0f64;
         for y in 0..height {
             for x in 0..width - 1 {
-                let diff = (debanded.samples[y * width + x + 1] - debanded.samples[y * width + x])
-                    .abs();
+                let diff =
+                    (debanded.samples[y * width + x + 1] - debanded.samples[y * width + x]).abs();
                 output_step = output_step.max(diff);
             }
         }
@@ -1165,7 +1181,10 @@ mod tests {
             "the debanded plane still steps at {output_step}"
         );
         let distinct = distinct_count(&debanded);
-        assert!(distinct >= 50, "the debanded plane carries {distinct} distinct values");
+        assert!(
+            distinct >= 50,
+            "the debanded plane carries {distinct} distinct values"
+        );
         // The levels stand: the deband carries the whole span of the ramp,
         // the smoothing moving samples below one level and not one further.
         let mut low = f64::MAX;
@@ -1241,7 +1260,10 @@ mod tests {
         );
         // The peak signal to noise ratio stands.
         let score = psnr(&reference, &output);
-        assert!(score >= 45.0, "the dithered picture scores {score} decibels");
+        assert!(
+            score >= 45.0,
+            "the dithered picture scores {score} decibels"
+        );
     }
 
     #[test]
@@ -1262,11 +1284,17 @@ mod tests {
         // height of the banded fixture. The dashes an ordered dither leaves
         // are bounded by the dither period and the slope of the debanded
         // transition, and the eye reads the scatter as texture, not a line.
-        assert!(after <= height / 4, "the dithered picture still contours at {after}");
+        assert!(
+            after <= height / 4,
+            "the dithered picture still contours at {after}"
+        );
         // The levels stand: the dithered picture still spans the ramp and
         // stays inside the storage range.
         let low = mean_of(
-            &dithered.samples[..16].iter().map(|&value| value as f64).collect::<Vec<f64>>(),
+            &dithered.samples[..16]
+                .iter()
+                .map(|&value| value as f64)
+                .collect::<Vec<f64>>(),
         );
         let high = mean_of(
             &dithered.samples[width * height - 16..]
@@ -1308,14 +1336,20 @@ mod tests {
         let after = max_contour_run(&out.luma);
         // The same quarter-height bound the single-pass dither carries: the
         // full pipeline breaks the contours and scatters the steps.
-        assert!(after <= height / 4, "the pipeline still contours at {after}");
+        assert!(
+            after <= height / 4,
+            "the pipeline still contours at {after}"
+        );
         let exact = exact_ramp(100.0, 16.0, width);
         let reference = tiled_ramp(&exact, height);
         let output: Vec<f64> = out.luma.samples.iter().map(|&value| value as f64).collect();
         let score = psnr(&reference, &output);
         assert!(score >= 45.0, "the pipeline scores {score} decibels");
         let bias = mean_of(&output) - mean_of(&reference);
-        assert!(bias.abs() < 0.1, "the pipeline shifts the picture by {bias}");
+        assert!(
+            bias.abs() < 0.1,
+            "the pipeline shifts the picture by {bias}"
+        );
     }
 
     #[test]
@@ -1380,14 +1414,21 @@ mod tests {
         // gradient itself is signal, not banding, and the threshold sits
         // above it.
         let contour = max_contour_run_at(&out.luma, 8.0);
-        assert!(contour <= 6, "the ten-bit picture still contours at {contour}");
+        assert!(
+            contour <= 6,
+            "the ten-bit picture still contours at {contour}"
+        );
         // Every sample stays inside the ten-bit range.
         assert!(out.luma.samples.iter().all(|&value| value <= 1023));
         // The chroma carries grain at the chroma share: the flat chroma
         // picks up grain around its neutral level and keeps its mean.
         assert!(out.cb.samples.iter().any(|&value| value != 512));
         let chroma_mean = mean_of(
-            &out.cb.samples.iter().map(|&value| value as f64).collect::<Vec<f64>>(),
+            &out.cb
+                .samples
+                .iter()
+                .map(|&value| value as f64)
+                .collect::<Vec<f64>>(),
         );
         assert!(
             (chroma_mean - 512.0).abs() < 1.0,
@@ -1409,7 +1450,10 @@ mod tests {
         };
         let first = add_grain(&plane, &settings).unwrap();
         let second = add_grain(&plane, &settings).unwrap();
-        assert_eq!(first.samples, second.samples, "the same seed drew different grain");
+        assert_eq!(
+            first.samples, second.samples,
+            "the same seed drew different grain"
+        );
         let other = add_grain(
             &plane,
             &GrainSettings {
@@ -1418,7 +1462,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(first.samples != other.samples, "a different seed drew the same grain");
+        assert!(
+            first.samples != other.samples,
+            "a different seed drew the same grain"
+        );
     }
 
     #[test]
@@ -1453,7 +1500,11 @@ mod tests {
             },
         )
         .unwrap();
-        let dark_squares: Vec<f64> = dark_out.samples.iter().map(|&value| value * value).collect();
+        let dark_squares: Vec<f64> = dark_out
+            .samples
+            .iter()
+            .map(|&value| value * value)
+            .collect();
         let dark_rms = mean_of(&dark_squares).sqrt();
         assert!(
             (dark_rms - 0.5 * amplitude).abs() < 0.05,

@@ -9,8 +9,8 @@
 
 use serde_json::{json, Value};
 
-use super::filters::{ChromaKey, ColorCorrection, FitMode};
 use super::super::frame::R;
+use super::filters::{ChromaKey, ColorCorrection, FitMode};
 use super::sources::SourceKind;
 use crate::queue;
 use disc_library::chroma_key::{KeySpace, MattePreview, SpillMode};
@@ -219,7 +219,9 @@ impl SceneSet {
     pub fn from_json(value: &Value) -> R<Self> {
         let version = value.get("version").and_then(Value::as_u64).unwrap_or(1);
         if version != 1 {
-            return Err(format!("The scene file holds version {version}, expected 1"));
+            return Err(format!(
+                "The scene file holds version {version}, expected 1"
+            ));
         }
         let scenes_value = value
             .get("scenes")
@@ -285,7 +287,10 @@ impl Scene {
             width,
             height,
             layers,
-            transition_override: value.get("transition_override").filter(|v| !v.is_null()).cloned(),
+            transition_override: value
+                .get("transition_override")
+                .filter(|v| !v.is_null())
+                .cloned(),
         };
         scene.validate()?;
         Ok(scene)
@@ -350,8 +355,9 @@ impl Layer {
             .pointer("/source/kind")
             .and_then(Value::as_str)
             .ok_or(format!("The layer '{name}' names no source kind"))?;
-        let kind =
-            SourceKind::parse(kind_name).ok_or(format!("The layer '{name}' names an unknown source: {kind_name}"))?;
+        let kind = SourceKind::parse(kind_name).ok_or(format!(
+            "The layer '{name}' names an unknown source: {kind_name}"
+        ))?;
         let id = value
             .pointer("/source/id")
             .and_then(Value::as_str)
@@ -377,20 +383,23 @@ impl Layer {
             width: u64_field("width", canvas_width)?,
             height: u64_field("height", canvas_height)?,
         };
-        let visible = value.get("visible").and_then(Value::as_bool).unwrap_or(true);
+        let visible = value
+            .get("visible")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let fit = match value.get("fit").and_then(Value::as_str) {
-            Some(fit_name) => {
-                FitMode::parse(fit_name).ok_or(format!("The layer '{name}' names an unknown fit: {fit_name}"))?
-            }
+            Some(fit_name) => FitMode::parse(fit_name).ok_or(format!(
+                "The layer '{name}' names an unknown fit: {fit_name}"
+            ))?,
             None => FitMode::default(),
         };
         let chroma_key = match value.get("chroma_key") {
             Some(Value::Null) | None => None,
             Some(key_value) => {
                 let colour_array = |entry: &Value| -> R<[u8; 4]> {
-                    let array = entry
-                        .as_array()
-                        .ok_or(format!("The layer '{name}' chroma key colour needs four channels"))?;
+                    let array = entry.as_array().ok_or(format!(
+                        "The layer '{name}' chroma key colour needs four channels"
+                    ))?;
                     if array.len() != 4 {
                         return Err(format!(
                             "The layer '{name}' chroma key colour needs four channels"
@@ -508,8 +517,9 @@ impl Layer {
                             let text = text.as_str().ok_or(format!(
                                 "The layer '{name}' chroma key {field} must be text"
                             ))?;
-                            *slot = KeySpace::parse(text)
-                                .map_err(|error| format!("The layer '{name}' chroma key: {error}"))?;
+                            *slot = KeySpace::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
                         }
                         None => {}
                     }
@@ -680,13 +690,22 @@ mod tests {
             0,
             1_080,
         ));
-        assert!(scene.validate().is_err(), "zero-width layer must be refused");
+        assert!(
+            scene.validate().is_err(),
+            "zero-width layer must be refused"
+        );
         let mut set = SceneSet::default_set();
         set.active = 3;
-        assert!(set.validate().is_err(), "dangling active index must be refused");
+        assert!(
+            set.validate().is_err(),
+            "dangling active index must be refused"
+        );
         set.active = 0;
         set.scenes.push(Scene::new("Untitled", 640, 480));
-        assert!(set.validate().is_err(), "duplicate scene names must be refused");
+        assert!(
+            set.validate().is_err(),
+            "duplicate scene names must be refused"
+        );
     }
 
     #[test]
@@ -699,12 +718,15 @@ mod tests {
         // The filters survive: the camera layer keeps its key and correction.
         let camera = &restored.scenes[0].layers[0];
         assert_eq!(camera.chroma_key, Some(ChromaKey::default()));
-        assert_eq!(camera.color, Some(ColorCorrection {
-            brightness: 0.1,
-            contrast: 1.1,
-            gamma: 0.95,
-            saturation: 1.2,
-        }));
+        assert_eq!(
+            camera.color,
+            Some(ColorCorrection {
+                brightness: 0.1,
+                contrast: 1.1,
+                gamma: 0.95,
+                saturation: 1.2,
+            })
+        );
         assert!(!restored.scenes[0].layers[1].visible);
         assert_eq!(restored.scenes[0].layers[1].transform.y, -40);
         assert_eq!(restored.active, 1);

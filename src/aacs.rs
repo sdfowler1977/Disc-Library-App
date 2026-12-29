@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 pub const ALIGNED_UNIT_SIZE: usize = 6144;
 /// Official AACS §3.10.2.2 AES-128-CBC initialization vector for BDAV aligned units.
 pub const AACS_IV: [u8; 16] = [
-    0x0B, 0xA0, 0xF8, 0xDD, 0xFE, 0xA6, 0x1F, 0xB3,
-    0xD8, 0xDF, 0x9F, 0x56, 0x6A, 0x05, 0x0F, 0x78,
+    0x0B, 0xA0, 0xF8, 0xDD, 0xFE, 0xA6, 0x1F, 0xB3, 0xD8, 0xDF, 0x9F, 0x56, 0x6A, 0x05, 0x0F, 0x78,
 ];
 /// Official AACS Verify Media Key plaintext prefix (`0x0123456789ABCDEF`).
 const VERIFY_MK_MAGIC: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
@@ -278,7 +277,13 @@ pub fn aes_g3(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
 // ---------------------------------------------------------------------------
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(data.len() + 72);
     padded.extend_from_slice(data);
@@ -470,7 +475,11 @@ impl KeyDb {
             }
             // Global processing key: `| PK | 0x...`
             if line.starts_with('|') {
-                let parts: Vec<&str> = line.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+                let parts: Vec<&str> = line
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("PK") {
                     if let Some(pk) = parse_hex_exact::<16>(parts[1]) {
                         db.processing_keys.push(pk);
@@ -658,7 +667,9 @@ pub fn keydb_status(custom_path: Option<&str>) -> KeyDbStatus {
         .count();
     status.processing_keys = merged.processing_keys.len();
 
-    let mut bdplus_dirs = vec![crate::overrides::default_data_dir().join("aacs").join("bdplus")];
+    let mut bdplus_dirs = vec![crate::overrides::default_data_dir()
+        .join("aacs")
+        .join("bdplus")];
     if let Some(parent) = status.primary_path.as_deref().and_then(Path::parent) {
         let sibling = parent.join("bdplus");
         if !bdplus_dirs.iter().any(|d| d == &sibling) {
@@ -730,7 +741,11 @@ pub fn keydb_search_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
             paths.push(PathBuf::from(t));
         }
     }
-    paths.push(crate::overrides::default_data_dir().join("aacs").join("KEYDB.cfg"));
+    paths.push(
+        crate::overrides::default_data_dir()
+            .join("aacs")
+            .join("KEYDB.cfg"),
+    );
     if let Ok(appdata) = std::env::var("APPDATA") {
         paths.push(PathBuf::from(appdata).join("aacs").join("KEYDB.cfg"));
     }
@@ -740,7 +755,12 @@ pub fn keydb_search_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
         }
     }
     if let Ok(home_dir) = std::env::var("HOME") {
-        paths.push(PathBuf::from(home_dir).join(".config").join("aacs").join("KEYDB.cfg"));
+        paths.push(
+            PathBuf::from(home_dir)
+                .join(".config")
+                .join("aacs")
+                .join("KEYDB.cfg"),
+        );
     }
     paths
 }
@@ -791,11 +811,14 @@ impl BdPlusConvTable {
             patch_bytes.copy_from_slice(&bytes[pos + 6..pos + 11]);
             pos += 11;
             if offset + 5 <= ALIGNED_UNIT_SIZE {
-                patches_by_unit.entry(unit_index).or_default().push(BdPlusPatch {
-                    unit_index,
-                    offset,
-                    patch_bytes,
-                });
+                patches_by_unit
+                    .entry(unit_index)
+                    .or_default()
+                    .push(BdPlusPatch {
+                        unit_index,
+                        offset,
+                        patch_bytes,
+                    });
             }
         }
         Some(Self { patches_by_unit })
@@ -811,7 +834,9 @@ impl BdPlusConvTable {
 }
 
 fn find_bdplus_convtab(disc_id_hex: &str, custom_keydb: Option<&str>) -> Option<BdPlusConvTable> {
-    let mut dirs = vec![crate::overrides::default_data_dir().join("aacs").join("bdplus")];
+    let mut dirs = vec![crate::overrides::default_data_dir()
+        .join("aacs")
+        .join("bdplus")];
     if let Some(p) = custom_keydb.and_then(|s| Path::new(s).parent()) {
         dirs.push(p.join("bdplus"));
     }
@@ -849,11 +874,7 @@ pub struct AacsDecrypter {
 impl AacsDecrypter {
     /// Locate the Blu-ray disc root (`BDMV` / `AACS` parent) from any path inside the disc.
     pub fn find_bluray_root(path: &Path) -> Option<PathBuf> {
-        let mut cur = if path.is_file() {
-            path.parent()?
-        } else {
-            path
-        };
+        let mut cur = if path.is_file() { path.parent()? } else { path };
         for _ in 0..5 {
             if cur.join("AACS").join("Unit_Key_RO.inf").is_file() {
                 return Some(cur.to_path_buf());
@@ -870,8 +891,8 @@ impl AacsDecrypter {
 
     pub fn open_with_keydb_override(bluray_root: &Path, custom_keydb: Option<&str>) -> R<Self> {
         let uk_path = bluray_root.join("AACS").join("Unit_Key_RO.inf");
-        let uk_bytes = fs::read(&uk_path)
-            .map_err(|e| format!("Cannot read AACS/Unit_Key_RO.inf: {e}"))?;
+        let uk_bytes =
+            fs::read(&uk_path).map_err(|e| format!("Cannot read AACS/Unit_Key_RO.inf: {e}"))?;
         let uk_info = parse_unit_key_ro(&uk_bytes)?;
         let mkb_info = fs::read(bluray_root.join("AACS").join("MKB_RO.inf"))
             .map(|b| parse_mkb_ro(&b))
@@ -952,7 +973,9 @@ impl AacsDecrypter {
         }
 
         if unit_keys.is_empty() {
-            let default_db = crate::overrides::default_data_dir().join("aacs").join("KEYDB.cfg");
+            let default_db = crate::overrides::default_data_dir()
+                .join("aacs")
+                .join("KEYDB.cfg");
             let hint = if loaded_any_db {
                 format!(
                     "Blu-ray AACS disc {} (MKB v{}) was not found in KEYDB.cfg. Add its Unit Key (U) or VUK (V) to {} or set disc.aacs_keydb_path in Settings.",
@@ -1051,16 +1074,16 @@ mod tests {
     fn aes128_matches_nist_fips_197_appendix_b_and_c() {
         // FIPS-197 Appendix B
         let key: [u8; 16] = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
         ];
         let pt: [u8; 16] = [
-            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
-            0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34,
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
         ];
         let expected_ct: [u8; 16] = [
-            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
-            0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32,
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
         ];
         let aes = Aes128::new(&key);
         let ct = aes.encrypt_block(&pt);
@@ -1069,16 +1092,16 @@ mod tests {
 
         // FIPS-197 Appendix C.1
         let k2: [u8; 16] = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
         ];
         let p2: [u8; 16] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
         ];
         let c2: [u8; 16] = [
-            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-            0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
+            0xc5, 0x5a,
         ];
         let aes2 = Aes128::new(&k2);
         assert_eq!(aes2.encrypt_block(&p2), c2);
@@ -1092,7 +1115,9 @@ mod tests {
             "A9993E364706816ABA3E25717850C26C9CD0D89D"
         );
         assert_eq!(
-            hex_upper(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex_upper(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "84983E441C3BD26EBAAE4AA1F95129E5E54670F1"
         );
     }
@@ -1104,12 +1129,12 @@ mod tests {
         fs::create_dir_all(&aacs_dir).unwrap();
 
         let vuk: [u8; 16] = [
-            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-            0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x01,
         ];
         let plain_uk: [u8; 16] = [
-            0xAA, 0x55, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
-            0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0,
+            0xAA, 0x55, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0,
+            0xD0, 0xE0,
         ];
         let enc_uk = Aes128::new(&vuk).encrypt_block(&plain_uk);
 
@@ -1149,9 +1174,12 @@ mod tests {
         assert!(!AacsDecrypter::aligned_unit_has_valid_sync(&enc_unit));
 
         // Open AacsDecrypter using KEYDB.cfg VUK and decrypt back to bit-exact plaintext!
-        let mut dec = AacsDecrypter::open_with_keydb_override(&dir, Some(keydb_path.to_str().unwrap()))
-            .expect("open AacsDecrypter via VUK");
-        let was_enc = dec.decrypt_aligned_unit(0, &mut enc_unit).expect("decrypt aligned unit");
+        let mut dec =
+            AacsDecrypter::open_with_keydb_override(&dir, Some(keydb_path.to_str().unwrap()))
+                .expect("open AacsDecrypter via VUK");
+        let was_enc = dec
+            .decrypt_aligned_unit(0, &mut enc_unit)
+            .expect("decrypt aligned unit");
         assert!(was_enc);
         assert_eq!(enc_unit, plain_unit);
 
@@ -1165,7 +1193,11 @@ mod tests {
         let dst = dir.join("installed").join("KEYDB.cfg");
         let bdplus_dir = dir.join("installed").join("bdplus");
         fs::create_dir_all(&bdplus_dir).unwrap();
-        fs::write(bdplus_dir.join("ABCDEF.convtab"), b"BDP1\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        fs::write(
+            bdplus_dir.join("ABCDEF.convtab"),
+            b"BDP1\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
 
         let bad = dir.join("not_a_keydb.txt");
         fs::write(&bad, "just some plain text without keys\n").unwrap();

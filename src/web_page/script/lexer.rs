@@ -353,7 +353,12 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             ('&', _, _, _) => (TokenKind::Amp, 1),
             ('|', _, _, _) => (TokenKind::Pipe, 1),
             ('^', _, _, _) => (TokenKind::Caret, 1),
-            _ => return Err(format!("Unexpected character {:?} in script at offset {i}", ch)),
+            _ => {
+                return Err(format!(
+                    "Unexpected character {:?} in script at offset {i}",
+                    ch
+                ))
+            }
         };
         tokens.push(Token {
             kind,

@@ -163,7 +163,10 @@ impl ServeHarness {
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }));
-        assert!(reply.get("error").is_none(), "unexpected RPC protocol error: {reply}");
+        assert!(
+            reply.get("error").is_none(),
+            "unexpected RPC protocol error: {reply}"
+        );
         reply["result"].clone()
     }
 
@@ -391,9 +394,9 @@ fn build_bmp24(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
 /// Writes a genuine 4:2:0 (`2x2` subsampled) or 4:4:4 (`1x1`) Baseline DCT JFIF JPEG.
 fn build_jpeg(width: usize, height: usize, rgb: &[u8], subsample_420: bool) -> Vec<u8> {
     const ZIGZAG: [usize; 64] = [
-        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
-        27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44,
-        51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
     ];
     const DC_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
     const DC_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -546,7 +549,11 @@ fn build_jpeg(width: usize, height: usize, rgb: &[u8], subsample_420: bool) -> V
         let sx = x.min(width - 1);
         let sy = y.min(height - 1);
         let o = (sy * width + sx) * 3;
-        let (r, g, b) = (f64::from(rgb[o]), f64::from(rgb[o + 1]), f64::from(rgb[o + 2]));
+        let (r, g, b) = (
+            f64::from(rgb[o]),
+            f64::from(rgb[o + 1]),
+            f64::from(rgb[o + 2]),
+        );
         (
             0.299 * r + 0.587 * g + 0.114 * b - 128.0,
             -0.168_736 * r - 0.331_264 * g + 0.5 * b,
@@ -568,7 +575,8 @@ fn build_jpeg(width: usize, height: usize, rgb: &[u8], subsample_420: bool) -> V
                         let mut blk = [0.0f64; 64];
                         for dy in 0..8 {
                             for dx in 0..8 {
-                                blk[dy * 8 + dx] = sample_ycbcr(mx + bx_off + dx, my + by_off + dy).0;
+                                blk[dy * 8 + dx] =
+                                    sample_ycbcr(mx + bx_off + dx, my + by_off + dy).0;
                             }
                         }
                         enc_block(&blk, &mut py, &mut bw);
@@ -661,7 +669,10 @@ fn build_multi_frame_video_fixtures(
 
     let hdrl = avi_list(
         b"hdrl",
-        &avi_list(b"strl", &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat()),
+        &avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat(),
+        ),
     );
     let stride = (width * 3 + 3) & !3;
     let mut movi_frames = Vec::new();
@@ -821,8 +832,11 @@ fn mux_matroska_h264(
     info.extend(uint_elem(&[0x2A, 0xD7, 0xB1], 1_000_000)); // 1 ms scale
     info.extend(elem(&[0x4D, 0x80], b"media"));
     info.extend(elem(&[0x57, 0x41], b"media"));
-    let dur = ticks.last().map_or(samples.len() as f64 * f64::from(frame_ms),
-        |&last| f64::from(last) + f64::from(frame_ms));
+    let dur = ticks
+        .last()
+        .map_or(samples.len() as f64 * f64::from(frame_ms), |&last| {
+            f64::from(last) + f64::from(frame_ms)
+        });
     info.extend(elem(&[0x44, 0x89], &dur.to_be_bytes()));
 
     let mut video_dims = Vec::new();
@@ -833,14 +847,20 @@ fn mux_matroska_h264(
     track_entry.extend(uint_elem(&[0xD7], 1));
     track_entry.extend(uint_elem(&[0x73, 0xC5], 1));
     track_entry.extend(uint_elem(&[0x83], 1)); // video
-    track_entry.extend(uint_elem(&[0x23, 0xE3, 0x83], u64::from(frame_ms) * 1_000_000));
+    track_entry.extend(uint_elem(
+        &[0x23, 0xE3, 0x83],
+        u64::from(frame_ms) * 1_000_000,
+    ));
     track_entry.extend(elem(&[0x86], b"V_MPEG4/ISO/AVC"));
     track_entry.extend(elem(&[0x63, 0xA2], avcc));
     track_entry.extend(elem(&[0xE0], &video_dims));
 
     let mut cluster_body = uint_elem(&[0xE7], 0);
     for (idx, au) in samples.iter().enumerate() {
-        let rel_ms = ticks.get(idx).copied().unwrap_or((idx as i16) * (frame_ms as i16));
+        let rel_ms = ticks
+            .get(idx)
+            .copied()
+            .unwrap_or((idx as i16) * (frame_ms as i16));
         let mut sb = Vec::with_capacity(4 + au.len());
         sb.push(0x81); // track 1
         sb.extend_from_slice(&rel_ms.to_be_bytes());
@@ -851,7 +871,10 @@ fn mux_matroska_h264(
 
     let mut segment_body = Vec::new();
     segment_body.extend(elem(&[0x15, 0x49, 0xA9, 0x66], &info));
-    segment_body.extend(elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &track_entry)));
+    segment_body.extend(elem(
+        &[0x16, 0x54, 0xAE, 0x6B],
+        &elem(&[0xAE], &track_entry),
+    ));
     segment_body.extend(elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body));
 
     let mut mkv = elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_hdr);
@@ -922,7 +945,10 @@ fn verify_png_structure_and_read_rgb(
         }
         at = data_end + 4;
     }
-    assert!(seen_ihdr && seen_idat && seen_iend, "complete PNG chunk sequence");
+    assert!(
+        seen_ihdr && seen_idat && seen_iend,
+        "complete PNG chunk sequence"
+    );
 
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
     let id = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -949,7 +975,10 @@ fn read_p6_ppm(ppm_path: &Path, expected_w: usize, expected_h: usize) -> Vec<[u8
     );
     let payload = &bytes[header.len()..];
     assert_eq!(payload.len(), expected_w * expected_h * 3);
-    payload.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    payload
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -960,25 +989,26 @@ fn read_p6_ppm(ppm_path: &Path, expected_w: usize, expected_h: usize) -> Vec<[u8
 fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli_and_rpc() {
     let dir = ScratchDir::new("video-inputs");
     let frame_colors = [
-        [236u8, 18, 18],  // Frame 0 @ 0 ms: Red
-        [18, 236, 20],    // Frame 1 @ 40 ms: Green
-        [18, 24, 236],    // Frame 2 @ 80 ms: Blue
-        [240, 240, 240],  // Frame 3 @ 120 ms: White
+        [236u8, 18, 18], // Frame 0 @ 0 ms: Red
+        [18, 236, 20],   // Frame 1 @ 40 ms: Green
+        [18, 24, 236],   // Frame 2 @ 80 ms: Blue
+        [240, 240, 240], // Frame 3 @ 120 ms: White
     ];
     let (mp4_path, mov_path, mkv_path) =
         build_multi_frame_video_fixtures(&dir, 64, 32, &frame_colors);
 
     let server = ServeHarness::start(&dir);
 
-    for (container_path, expected_fmt) in [
-        (&mp4_path, "mp4"),
-        (&mov_path, "mov"),
-        (&mkv_path, "mkv"),
-    ] {
+    for (container_path, expected_fmt) in
+        [(&mp4_path, "mp4"), (&mov_path, "mov"), (&mkv_path, "mkv")]
+    {
         let src = container_path.to_str().unwrap();
 
         // CLI default frame (Frame 0 = Red)
-        let f0 = cli_ok(&dir, &json!({"action": "measure", "source": src, "scopes": "parade"}));
+        let f0 = cli_ok(
+            &dir,
+            &json!({"action": "measure", "source": src, "scopes": "parade"}),
+        );
         assert_eq!(f0["source_format"], json!(expected_fmt), "{expected_fmt}");
         assert_eq!(f0["width"], json!(64));
         assert_eq!(f0["height"], json!(32));
@@ -986,9 +1016,18 @@ fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli
         assert_eq!(f0["frame"], json!(0));
         assert_eq!(f0["timestamp_ms"], json!(0));
         assert!(
-            f0["scopes"]["parade"]["red"]["statistics"]["mean"].as_f64().unwrap() > 45_000.0
-                && f0["scopes"]["parade"]["green"]["statistics"]["mean"].as_f64().unwrap() < 14_000.0
-                && f0["scopes"]["parade"]["blue"]["statistics"]["mean"].as_f64().unwrap() < 14_000.0,
+            f0["scopes"]["parade"]["red"]["statistics"]["mean"]
+                .as_f64()
+                .unwrap()
+                > 45_000.0
+                && f0["scopes"]["parade"]["green"]["statistics"]["mean"]
+                    .as_f64()
+                    .unwrap()
+                    < 14_000.0
+                && f0["scopes"]["parade"]["blue"]["statistics"]["mean"]
+                    .as_f64()
+                    .unwrap()
+                    < 14_000.0,
             "{expected_fmt} frame 0 must measure Red: {f0}"
         );
 
@@ -1001,8 +1040,14 @@ fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli
         assert_eq!(f1["frame"], json!(1));
         assert_eq!(f1["timestamp_ms"], json!(40));
         assert!(
-            f1["scopes"]["parade"]["green"]["statistics"]["mean"].as_f64().unwrap() > 45_000.0
-                && f1["scopes"]["parade"]["red"]["statistics"]["mean"].as_f64().unwrap() < 14_000.0,
+            f1["scopes"]["parade"]["green"]["statistics"]["mean"]
+                .as_f64()
+                .unwrap()
+                > 45_000.0
+                && f1["scopes"]["parade"]["red"]["statistics"]["mean"]
+                    .as_f64()
+                    .unwrap()
+                    < 14_000.0,
             "{expected_fmt} frame 1 must measure Green: {f1}"
         );
 
@@ -1017,8 +1062,14 @@ fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli
         assert_eq!(f2["frame"], json!(2));
         assert_eq!(f2["timestamp_ms"], json!(80));
         assert!(
-            f2["scopes"]["parade"]["blue"]["statistics"]["mean"].as_f64().unwrap() > 45_000.0
-                && f2["scopes"]["parade"]["red"]["statistics"]["mean"].as_f64().unwrap() < 14_000.0,
+            f2["scopes"]["parade"]["blue"]["statistics"]["mean"]
+                .as_f64()
+                .unwrap()
+                > 45_000.0
+                && f2["scopes"]["parade"]["red"]["statistics"]["mean"]
+                    .as_f64()
+                    .unwrap()
+                    < 14_000.0,
             "RPC {expected_fmt} timestamp_ms=85 must measure Blue: {f2}"
         );
 
@@ -1035,7 +1086,10 @@ fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli
         assert_eq!(f3["timestamp_ms"], json!(120));
         for ch in ["red", "green", "blue"] {
             assert!(
-                f3["scopes"]["parade"][ch]["statistics"]["mean"].as_f64().unwrap() > 50_000.0,
+                f3["scopes"]["parade"][ch]["statistics"]["mean"]
+                    .as_f64()
+                    .unwrap()
+                    > 50_000.0,
                 "RPC {expected_fmt} frame 3 channel {ch} must be bright white: {f3}"
             );
         }
@@ -1053,8 +1107,14 @@ fn mp4_mov_and_mkv_video_inputs_support_frame_and_timestamp_selection_across_cli
         assert_eq!(grade_res["frame"], json!(2));
         let graded_pixels = verify_png_structure_and_read_rgb(&dir, &graded_png, 64, 32);
         // Lifted red shadow + original strong blue channel.
-        assert!(graded_pixels[0][0] >= 70, "shadow_red lift applied on {expected_fmt}");
-        assert!(graded_pixels[0][2] >= 200, "blue preserved on {expected_fmt}");
+        assert!(
+            graded_pixels[0][0] >= 70,
+            "shadow_red lift applied on {expected_fmt}"
+        );
+        assert!(
+            graded_pixels[0][2] >= 200,
+            "blue preserved on {expected_fmt}"
+        );
 
         // Out-of-range frame/timestamp and conflicting selectors fail cleanly across CLI and RPC.
         let untouched = dir.join(format!("never-{expected_fmt}.png"));
@@ -1103,7 +1163,11 @@ fn png_jpeg_bmp_and_ppm_inputs_decode_and_grade_across_cli_and_rpc() {
     fs::write(&png_rgba_path, build_rgba8_png(w, h, &chart_rgb)).unwrap();
 
     let png16_path = dir.join("precision16.png");
-    fs::write(&png16_path, build_rgb16_png(2, 1, &[[0x1234, 0x5678, 0x9ABC], [0x1234, 0x5678, 0x9ABC]])).unwrap();
+    fs::write(
+        &png16_path,
+        build_rgb16_png(2, 1, &[[0x1234, 0x5678, 0x9ABC], [0x1234, 0x5678, 0x9ABC]]),
+    )
+    .unwrap();
 
     let jpg_444_path = dir.join("chart_444.jpg");
     fs::write(&jpg_444_path, build_jpeg(w, h, &chart_rgb, false)).unwrap();
@@ -1157,9 +1221,18 @@ fn png_jpeg_bmp_and_ppm_inputs_decode_and_grade_across_cli_and_rpc() {
         &dir,
         &json!({"action": "measure", "source": png16_path.to_str().unwrap(), "scopes": "parade"}),
     );
-    assert_eq!(p16["scopes"]["parade"]["red"]["statistics"]["low"], json!(0x1234));
-    assert_eq!(p16["scopes"]["parade"]["green"]["statistics"]["low"], json!(0x5678));
-    assert_eq!(p16["scopes"]["parade"]["blue"]["statistics"]["low"], json!(0x9ABC));
+    assert_eq!(
+        p16["scopes"]["parade"]["red"]["statistics"]["low"],
+        json!(0x1234)
+    );
+    assert_eq!(
+        p16["scopes"]["parade"]["green"]["statistics"]["low"],
+        json!(0x5678)
+    );
+    assert_eq!(
+        p16["scopes"]["parade"]["blue"]["statistics"]["low"],
+        json!(0x9ABC)
+    );
 
     // Grade JPEG -> PNG and PNG -> JPEG across CLI and --serve RPC.
     let graded_from_jpeg = dir.join("from-jpeg.png");
@@ -1175,8 +1248,14 @@ fn png_jpeg_bmp_and_ppm_inputs_decode_and_grade_across_cli_and_rpc() {
     assert_eq!(g_cli["source_format"], json!("jpeg"));
     assert_eq!(g_cli["output_format"], json!("png"));
     let decoded_png = verify_png_structure_and_read_rgb(&dir, &graded_from_jpeg, w, h);
-    assert!(decoded_png[4 * w + 4][0] > 220 && decoded_png[4 * w + 4][1] < 30, "top-left red");
-    assert!(decoded_png[4 * w + 24][1] > 220 && decoded_png[4 * w + 24][0] < 30, "top-right green");
+    assert!(
+        decoded_png[4 * w + 4][0] > 220 && decoded_png[4 * w + 4][1] < 30,
+        "top-left red"
+    );
+    assert!(
+        decoded_png[4 * w + 24][1] > 220 && decoded_png[4 * w + 24][0] < 30,
+        "top-right green"
+    );
 
     let graded_to_jpg = dir.join("from-png.jpg");
     let g_rpc = server.call_ok(json!({
@@ -1189,17 +1268,28 @@ fn png_jpeg_bmp_and_ppm_inputs_decode_and_grade_across_cli_and_rpc() {
     assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && jpg_bytes.ends_with(&[0xFF, 0xD9]));
 
     // Still image rejects frame > 0 and timestamp_ms > 0, and corrupt PNG/JPEG headers fail cleanly.
-    let _ = cli_err(&dir, &json!({"action": "measure", "source": png_rgb_path.to_str().unwrap(), "frame": 1}));
-    let _ = server.call_err(json!({"action": "measure", "source": jpg_444_path.to_str().unwrap(), "timestamp_ms": 20}));
+    let _ = cli_err(
+        &dir,
+        &json!({"action": "measure", "source": png_rgb_path.to_str().unwrap(), "frame": 1}),
+    );
+    let _ = server.call_err(
+        json!({"action": "measure", "source": jpg_444_path.to_str().unwrap(), "timestamp_ms": 20}),
+    );
 
     let corrupt_png = dir.join("corrupt.png");
     fs::write(&corrupt_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDRbadcrc").unwrap();
-    let _ = cli_err(&dir, &json!({"action": "measure", "source": corrupt_png.to_str().unwrap()}));
+    let _ = cli_err(
+        &dir,
+        &json!({"action": "measure", "source": corrupt_png.to_str().unwrap()}),
+    );
     let _ = server.call_err(json!({"action": "measure", "source": corrupt_png.to_str().unwrap()}));
 
     let corrupt_jpg = dir.join("corrupt.jpg");
     fs::write(&corrupt_jpg, &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x03]).unwrap();
-    let _ = cli_err(&dir, &json!({"action": "measure", "source": corrupt_jpg.to_str().unwrap()}));
+    let _ = cli_err(
+        &dir,
+        &json!({"action": "measure", "source": corrupt_jpg.to_str().unwrap()}),
+    );
     let _ = server.call_err(json!({"action": "measure", "source": corrupt_jpg.to_str().unwrap()}));
 }
 
@@ -1264,7 +1354,10 @@ fn rendered_scope_png_and_ppm_images_are_valid_and_signal_truthful_across_cli_an
             .iter()
             .filter(|&&[r, g, b]| r > 60 || g > 60 || b > 60)
             .count();
-        assert!(ppm_active > 300, "scope mode {scope_mode} PPM must be non-blank");
+        assert!(
+            ppm_active > 300,
+            "scope mode {scope_mode} PPM must be non-blank"
+        );
     }
 
     // Signal truthfulness check (R5 anti-fake):
@@ -1315,7 +1408,15 @@ fn rendered_scope_png_and_ppm_images_are_valid_and_signal_truthful_across_cli_an
     );
 
     // Measure output extension anti-spoofing: non-.png/.ppm paths are rejected with 0 bytes written.
-    for bad_scope_out in ["scope.mp4", "scope.mov", "scope.jpg", "scope.cube", "scope.json", "scope.txt", "scope_no_ext"] {
+    for bad_scope_out in [
+        "scope.mp4",
+        "scope.mov",
+        "scope.jpg",
+        "scope.cube",
+        "scope.json",
+        "scope.txt",
+        "scope_no_ext",
+    ] {
         let bad_p = dir.join(bad_scope_out);
         let err_cli = cli_err(
             &dir,
@@ -1325,7 +1426,10 @@ fn rendered_scope_png_and_ppm_images_are_valid_and_signal_truthful_across_cli_an
                 "output": bad_p.to_str().unwrap(),
             }),
         );
-        assert!(err_cli.contains(".png") && err_cli.contains(".ppm"), "{err_cli}");
+        assert!(
+            err_cli.contains(".png") && err_cli.contains(".ppm"),
+            "{err_cli}"
+        );
         assert!(!bad_p.exists());
 
         let err_rpc = server.call_err(json!({
@@ -1333,7 +1437,10 @@ fn rendered_scope_png_and_ppm_images_are_valid_and_signal_truthful_across_cli_an
             "source": mp4_path.to_str().unwrap(),
             "output": bad_p.to_str().unwrap(),
         }));
-        assert!(err_rpc.contains(".png") && err_rpc.contains(".ppm"), "{err_rpc}");
+        assert!(
+            err_rpc.contains(".png") && err_rpc.contains(".ppm"),
+            "{err_rpc}"
+        );
         assert!(!bad_p.exists());
     }
 }
@@ -1348,7 +1455,14 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
     let png_src = dir.join("src.png");
     fs::write(
         &png_src,
-        build_filtered_rgb8_png(4, 2, &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 32, 64, 96, 180, 90, 45, 250, 250, 250]),
+        build_filtered_rgb8_png(
+            4,
+            2,
+            &[
+                255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 32, 64, 96, 180, 90, 45,
+                250, 250, 250,
+            ],
+        ),
     )
     .unwrap();
     let untouched_scope = dir.join("untouched-scope.png");
@@ -1360,17 +1474,8 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
     // 1. Wrong report extensions (.mp4, .mov, .mkv, .png, .ppm, .cube, .txt, none, dotfile)
     //    MUST fail with rc=1 on CLI and isError=true on --serve RPC with 0 bytes written.
     for bad_report_name in [
-        "r.mp4",
-        "r.mov",
-        "r.MP4",
-        "r.MOV",
-        "r.mkv",
-        "r.png",
-        "r.ppm",
-        "r.cube",
-        "r.txt",
-        "r_no_ext",
-        ".json",
+        "r.mp4", "r.mov", "r.MP4", "r.MOV", "r.mkv", "r.png", "r.ppm", "r.cube", "r.txt",
+        "r_no_ext", ".json",
     ] {
         let bad_rep = dir.join(bad_report_name);
         for payload in [
@@ -1398,7 +1503,10 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
                 stderr.contains("report") && stderr.contains(".json"),
                 "CLI refusal for {bad_report_name} must cite report and .json: {stderr}"
             );
-            assert!(!bad_rep.exists(), "CLI wrote spoofed report {bad_report_name}");
+            assert!(
+                !bad_rep.exists(),
+                "CLI wrote spoofed report {bad_report_name}"
+            );
             assert!(!untouched_scope.exists());
             assert!(!untouched_grade.exists());
             assert!(!untouched_lut.exists());
@@ -1409,7 +1517,10 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
                     rpc_err.contains("report") && rpc_err.contains(".json"),
                     "RPC refusal for {bad_report_name} must cite report and .json: {rpc_err}"
                 );
-                assert!(!bad_rep.exists(), "RPC wrote spoofed report {bad_report_name}");
+                assert!(
+                    !bad_rep.exists(),
+                    "RPC wrote spoofed report {bad_report_name}"
+                );
                 assert!(!untouched_scope.exists());
                 assert!(!untouched_grade.exists());
                 assert!(!untouched_lut.exists());
@@ -1430,7 +1541,11 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
     }
 
     // 2. Parent-directory traversal ('..') on report (.json or .mp4) is refused across CLI & RPC.
-    for trav_report in ["../../escape.json", "/tmp/sub/../../escape.json", "../../r.mp4"] {
+    for trav_report in [
+        "../../escape.json",
+        "/tmp/sub/../../escape.json",
+        "../../r.mp4",
+    ] {
         let req = json!({
             "action": "measure",
             "source": png_src.to_str().unwrap(),
@@ -1438,11 +1553,17 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
             "report": trav_report,
         });
         let stderr = cli_err(&dir, &req);
-        assert!(stderr.contains("report") && stderr.contains(".."), "{stderr}");
+        assert!(
+            stderr.contains("report") && stderr.contains(".."),
+            "{stderr}"
+        );
         assert!(!untouched_scope.exists());
 
         let rpc_err = server.call_err(req);
-        assert!(rpc_err.contains("report") && rpc_err.contains(".."), "{rpc_err}");
+        assert!(
+            rpc_err.contains("report") && rpc_err.contains(".."),
+            "{rpc_err}"
+        );
         assert!(!untouched_scope.exists());
     }
 
@@ -1481,7 +1602,10 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
         let missing_target = dir.join("dangling-target.json");
         let dangling_report = dir.join("dangling-report.json");
         std::os::unix::fs::symlink(&missing_target, &dangling_report).unwrap();
-        assert!(!dangling_report.exists(), "dangling symlink has exists() == false");
+        assert!(
+            !dangling_report.exists(),
+            "dangling symlink has exists() == false"
+        );
         assert!(fs::symlink_metadata(&dangling_report).is_ok());
 
         let req = json!({
@@ -1492,12 +1616,18 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
         });
         let cli_msg = cli_err(&dir, &req);
         assert!(cli_msg.contains("already exists"), "{cli_msg}");
-        assert!(!missing_target.exists(), "must never follow dangling symlink");
+        assert!(
+            !missing_target.exists(),
+            "must never follow dangling symlink"
+        );
         assert!(!untouched_scope.exists());
 
         let rpc_msg = server.call_err(req);
         assert!(rpc_msg.contains("already exists"), "{rpc_msg}");
-        assert!(!missing_target.exists(), "RPC must never follow dangling symlink");
+        assert!(
+            !missing_target.exists(),
+            "RPC must never follow dangling symlink"
+        );
         assert!(!untouched_scope.exists());
     }
 
@@ -1880,9 +2010,10 @@ fn reordered_main_and_main_ten_select_the_display_picture_once() {
     // Eight neutral 128-square test pictures. The luma rises by twenty
     // 8-bit steps every 40 ms. Only parameter sets and picture data are kept.
     fn bytes(hex: &str) -> Vec<u8> {
-        hex.as_bytes().chunks_exact(2).map(|pair|
-            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
-        ).collect()
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
     let dir = ScratchDir::new("presentation-order");
     for (depth, config, payload) in [
@@ -1955,15 +2086,28 @@ fn irregular_matroska_clock_and_colour_survive_selection() {
         samples.extend(sample);
     }
     let mkv = dir.join("irregular.mkv");
-    fs::write(&mkv, mux_matroska_h264(32, 32, &config, &samples, 40, &[0, 40, 400, 440])).unwrap();
-    let expected = cli_ok(&dir, &json!({"action":"measure","source":reference,"scopes":"parade"}));
+    fs::write(
+        &mkv,
+        mux_matroska_h264(32, 32, &config, &samples, 40, &[0, 40, 400, 440]),
+    )
+    .unwrap();
+    let expected = cli_ok(
+        &dir,
+        &json!({"action":"measure","source":reference,"scopes":"parade"}),
+    );
     for time in [40, 200, 399] {
-        let actual = cli_ok(&dir, &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":time}));
+        let actual = cli_ok(
+            &dir,
+            &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":time}),
+        );
         assert_eq!(actual["frame"], 1);
         assert_eq!(actual["timestamp_ms"], 40);
         assert_eq!(actual["scopes"], expected["scopes"]);
     }
-    let next = cli_ok(&dir, &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":400}));
+    let next = cli_ok(
+        &dir,
+        &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":400}),
+    );
     assert_eq!(next["frame"], 2);
     assert_eq!(next["timestamp_ms"], 400);
     assert_ne!(next["scopes"], expected["scopes"]);
@@ -1975,16 +2119,33 @@ fn queued_movie_matches_the_same_grade_on_each_display_picture() {
     let colors = [[10, 50, 30], [10, 120, 210], [12, 140, 40]];
     let (source, _, _) = build_multi_frame_video_fixtures(&dir, 64, 32, &colors);
     let movie = dir.join("graded.mov");
-    let result = bin_cmd(&dir).args(["--render-queue", &json!({
-        "action":"render","source":source,"output":movie,"workers":1,
-        "color_scopes":{"shadow_red":0.25}
-    }).to_string()]).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let result = bin_cmd(&dir)
+        .args([
+            "--render-queue",
+            &json!({
+                "action":"render","source":source,"output":movie,"workers":1,
+                "color_scopes":{"shadow_red":0.25}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     for i in 0..colors.len() {
         let reference = dir.join(format!("reference-{i}.ppm"));
         let delivered = dir.join(format!("delivered-{i}.ppm"));
-        cli_ok(&dir, &json!({"action":"grade","source":source,"frame":i,"output":reference,"shadow_red":0.25}));
-        let got = cli_ok(&dir, &json!({"action":"grade","source":movie,"frame":i,"output":delivered}));
+        cli_ok(
+            &dir,
+            &json!({"action":"grade","source":source,"frame":i,"output":reference,"shadow_red":0.25}),
+        );
+        let got = cli_ok(
+            &dir,
+            &json!({"action":"grade","source":movie,"frame":i,"output":delivered}),
+        );
         assert_eq!(got["timestamp_ms"], i * 40);
         assert_eq!(got["frames"], colors.len());
         assert_eq!(fs::read(reference).unwrap(), fs::read(delivered).unwrap());
@@ -2011,8 +2172,11 @@ fn hd_bt709_colr_and_sd_bt601_h264_mp4_decode_without_colorimetry_shift() {
 
     // 1. 1280x720 HD BT.709 limited-range H.264 MP4 with explicit SPS VUI matrix=1.
     let hd_vui = dir.join("hd_720p_bt709_vui.mp4");
-    fs::write(&hd_vui, build_ipcm_h264_mp4(1280, 720, 144, 88, 63, Some((1, false)), None))
-        .unwrap();
+    fs::write(
+        &hd_vui,
+        build_ipcm_h264_mp4(1280, 720, 144, 88, 63, Some((1, false)), None),
+    )
+    .unwrap();
     let r1 = cli_ok(
         &dir,
         &json!({"action": "measure", "source": hd_vui.to_str().unwrap(), "scopes": "parade"}),
@@ -2023,7 +2187,11 @@ fn hd_bt709_colr_and_sd_bt601_h264_mp4_decode_without_colorimetry_shift() {
 
     // 2. 1280x720 HD H.264 MP4 with NO VUI and NO colr -> HD dimension fallback selects BT.709.
     let hd_unspec = dir.join("hd_720p_unspec.mp4");
-    fs::write(&hd_unspec, build_ipcm_h264_mp4(1280, 720, 144, 88, 63, None, None)).unwrap();
+    fs::write(
+        &hd_unspec,
+        build_ipcm_h264_mp4(1280, 720, 144, 88, 63, None, None),
+    )
+    .unwrap();
     let r2 = cli_ok(
         &dir,
         &json!({"action": "measure", "source": hd_unspec.to_str().unwrap(), "scopes": "parade"}),
@@ -2045,8 +2213,11 @@ fn hd_bt709_colr_and_sd_bt601_h264_mp4_decode_without_colorimetry_shift() {
 
     // 4. 320x240 SD H.264 MP4 with explicit BT.601 VUI -> stays accurate on SD BT.601.
     let sd_601 = dir.join("sd_bt601.mp4");
-    fs::write(&sd_601, build_ipcm_h264_mp4(320, 240, 127, 96, 67, Some((6, false)), None))
-        .unwrap();
+    fs::write(
+        &sd_601,
+        build_ipcm_h264_mp4(320, 240, 127, 96, 67, Some((6, false)), None),
+    )
+    .unwrap();
     let r4 = cli_ok(
         &dir,
         &json!({"action": "measure", "source": sd_601.to_str().unwrap(), "scopes": "parade"}),
@@ -2055,7 +2226,11 @@ fn hd_bt709_colr_and_sd_bt601_h264_mp4_decode_without_colorimetry_shift() {
 
     // 5. Full-range BT.709 H.264 MP4 (video_full_range_flag = 1).
     let full_709 = dir.join("hd_full_range_bt709.mp4");
-    fs::write(&full_709, build_ipcm_h264_mp4(64, 64, 149, 82, 54, Some((1, true)), None)).unwrap();
+    fs::write(
+        &full_709,
+        build_ipcm_h264_mp4(64, 64, 149, 82, 54, Some((1, true)), None),
+    )
+    .unwrap();
     let r5 = cli_ok(
         &dir,
         &json!({"action": "measure", "source": full_709.to_str().unwrap(), "scopes": "parade"}),
@@ -2135,13 +2310,25 @@ fn transparent_rgba_grayscale_alpha_and_trns_png_pixels_premultiply_over_black()
         &dir,
         &json!({"action": "measure", "source": rgba16_path.to_str().unwrap(), "scopes": "parade"}),
     );
-    assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["low"], json!(0));
-    assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["high"], json!(32_768));
+    assert_eq!(
+        r_rgba16["scopes"]["parade"]["red"]["statistics"]["low"],
+        json!(0)
+    );
+    assert_eq!(
+        r_rgba16["scopes"]["parade"]["red"]["statistics"]["high"],
+        json!(32_768)
+    );
 
     let preserved = dir.join("preserved.png");
-    cli_ok(&dir, &json!({"action":"grade","source":rgba16_path,"alpha":"preserve","output":preserved}));
+    cli_ok(
+        &dir,
+        &json!({"action":"grade","source":rgba16_path,"alpha":"preserve","output":preserved}),
+    );
     assert_eq!(&fs::read(&preserved).unwrap()[24..26], &[16, 6]);
-    let reread = cli_ok(&dir, &json!({"action":"measure","source":preserved,"scopes":"parade"}));
+    let reread = cli_ok(
+        &dir,
+        &json!({"action":"measure","source":preserved,"scopes":"parade"}),
+    );
     assert_eq!(reread["scopes"], r_rgba16["scopes"]);
 
     // 3. Grayscale+Alpha 8-bit and 16-bit (color_type = 4): fully transparent white -> 0.
@@ -2196,8 +2383,14 @@ fn transparent_rgba_grayscale_alpha_and_trns_png_pixels_premultiply_over_black()
         &dir,
         &json!({"action": "measure", "source": idx_path.to_str().unwrap(), "scopes": "parade"}),
     );
-    assert_eq!(r_idx["scopes"]["parade"]["red"]["statistics"]["high"], json!(0));
-    assert_eq!(r_idx["scopes"]["parade"]["green"]["statistics"]["high"], json!(65_535));
+    assert_eq!(
+        r_idx["scopes"]["parade"]["red"]["statistics"]["high"],
+        json!(0)
+    );
+    assert_eq!(
+        r_idx["scopes"]["parade"]["green"]["statistics"]["high"],
+        json!(65_535)
+    );
 }
 
 #[test]

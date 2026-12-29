@@ -381,8 +381,10 @@ impl DeliveryPlan {
             ));
         }
         let factor = gop_factor(self.gop.seconds(self.frames_per_second()));
-        let video_bytes = (self.video_kbps as f64 * 125.0 * duration_seconds * factor).round() as u64;
-        let audio_bytes = (self.audio.bitrate_kbps as f64 * 125.0 * duration_seconds).round() as u64;
+        let video_bytes =
+            (self.video_kbps as f64 * 125.0 * duration_seconds * factor).round() as u64;
+        let audio_bytes =
+            (self.audio.bitrate_kbps as f64 * 125.0 * duration_seconds).round() as u64;
         let overhead_bytes = (video_bytes + audio_bytes) / OVERHEAD_DIVISOR;
         Ok(SizeEstimate {
             video_bytes,
@@ -482,19 +484,17 @@ pub fn estimate_batch(profile: PlaybackProfile, sources: &[BatchSource]) -> R<Ba
         let plan = profile
             .select(&source.profile, source.channels)
             .map_err(|e| format!("{position}: {e}"))?;
-        let duration = source.profile.duration.ok_or_else(|| {
-            format!("{position} carries no length; the estimate needs one.")
-        })?;
+        let duration = source
+            .profile
+            .duration
+            .ok_or_else(|| format!("{position} carries no length; the estimate needs one."))?;
         let estimate = plan
             .estimate(duration)
             .map_err(|e| format!("{position}: {e}"))?;
         total_bytes += estimate.total_bytes;
         items.push(BatchItem { plan, estimate });
     }
-    Ok(BatchEstimate {
-        items,
-        total_bytes,
-    })
+    Ok(BatchEstimate { items, total_bytes })
 }
 
 /// The free-space verdict for a delivery.
@@ -710,8 +710,12 @@ mod tests {
         let tall = source(1_920, 5_000);
         assert!(PlaybackProfile::ArchivalMaster.select(&tall, 2).is_err());
         // The bounds themselves are carried.
-        assert!(PlaybackProfile::Portable.select(&source(4_000, 1_000), 2).is_ok());
-        assert!(PlaybackProfile::Portable.select(&source(250, 1_000), 2).is_ok());
+        assert!(PlaybackProfile::Portable
+            .select(&source(4_000, 1_000), 2)
+            .is_ok());
+        assert!(PlaybackProfile::Portable
+            .select(&source(250, 1_000), 2)
+            .is_ok());
     }
 
     #[test]
@@ -788,14 +792,38 @@ mod tests {
         // At the heights the quality settings publish, the Archival, Home
         // Theater and Living Room columns land on the maximum, high and
         // normal picture rates of that ladder.
-        assert_eq!(video_kbps(PlaybackProfile::ArchivalMaster, 720, 24.0), 12_000);
-        assert_eq!(video_kbps(PlaybackProfile::HomeTheater4kHdr, 720, 24.0), 8_000);
-        assert_eq!(video_kbps(PlaybackProfile::LivingRoom1080p, 720, 24.0), 5_500);
-        assert_eq!(video_kbps(PlaybackProfile::ArchivalMaster, 1_080, 24.0), 20_000);
-        assert_eq!(video_kbps(PlaybackProfile::HomeTheater4kHdr, 1_080, 24.0), 14_000);
-        assert_eq!(video_kbps(PlaybackProfile::LivingRoom1080p, 1_080, 24.0), 10_000);
-        assert_eq!(video_kbps(PlaybackProfile::ArchivalMaster, 2_160, 24.0), 60_000);
-        assert_eq!(video_kbps(PlaybackProfile::HomeTheater4kHdr, 2_160, 24.0), 45_000);
+        assert_eq!(
+            video_kbps(PlaybackProfile::ArchivalMaster, 720, 24.0),
+            12_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::HomeTheater4kHdr, 720, 24.0),
+            8_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::LivingRoom1080p, 720, 24.0),
+            5_500
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::ArchivalMaster, 1_080, 24.0),
+            20_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::HomeTheater4kHdr, 1_080, 24.0),
+            14_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::LivingRoom1080p, 1_080, 24.0),
+            10_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::ArchivalMaster, 2_160, 24.0),
+            60_000
+        );
+        assert_eq!(
+            video_kbps(PlaybackProfile::HomeTheater4kHdr, 2_160, 24.0),
+            45_000
+        );
     }
 
     #[test]
@@ -846,7 +874,9 @@ mod tests {
 
     #[test]
     fn the_keyframe_count_counts_the_first_picture() {
-        let gop = GopStructure { interval_frames: 48 };
+        let gop = GopStructure {
+            interval_frames: 48,
+        };
         // A ten minute program at 24 pictures per second carries 14400
         // pictures and 300 key frames, counting the first.
         assert_eq!(gop.keyframe_count(600.0, 24.0), 300);
@@ -879,7 +909,12 @@ mod tests {
         for channels in [0, 1, 2, 3, 4, 5] {
             for profile in PlaybackProfile::ALL {
                 let layout = select_audio(profile, channels);
-                assert_eq!(layout.name, "stereo", "{} at {channels} channels", profile.id());
+                assert_eq!(
+                    layout.name,
+                    "stereo",
+                    "{} at {channels} channels",
+                    profile.id()
+                );
                 assert_eq!(layout.channels, 2);
             }
         }
@@ -890,11 +925,15 @@ mod tests {
         let rate = |p: PlaybackProfile, ch: u32| select_audio(p, ch).bitrate_kbps;
         assert!(rate(PlaybackProfile::ArchivalMaster, 6) > rate(PlaybackProfile::EightKReady, 6));
         assert!(rate(PlaybackProfile::EightKReady, 6) > rate(PlaybackProfile::HomeTheater4kHdr, 6));
-        assert!(rate(PlaybackProfile::HomeTheater4kHdr, 6) > rate(PlaybackProfile::LivingRoom1080p, 6));
+        assert!(
+            rate(PlaybackProfile::HomeTheater4kHdr, 6) > rate(PlaybackProfile::LivingRoom1080p, 6)
+        );
         assert!(rate(PlaybackProfile::LivingRoom1080p, 6) > rate(PlaybackProfile::Portable, 6));
         assert!(rate(PlaybackProfile::ArchivalMaster, 2) > rate(PlaybackProfile::EightKReady, 2));
         assert!(rate(PlaybackProfile::EightKReady, 2) > rate(PlaybackProfile::HomeTheater4kHdr, 2));
-        assert!(rate(PlaybackProfile::HomeTheater4kHdr, 2) > rate(PlaybackProfile::LivingRoom1080p, 2));
+        assert!(
+            rate(PlaybackProfile::HomeTheater4kHdr, 2) > rate(PlaybackProfile::LivingRoom1080p, 2)
+        );
         assert!(rate(PlaybackProfile::LivingRoom1080p, 2) > rate(PlaybackProfile::Portable, 2));
     }
 
@@ -944,9 +983,13 @@ mod tests {
         src.frame_rate = Some((24, 1));
         let base = PlaybackProfile::LivingRoom1080p.select(&src, 2).unwrap();
         let mut short = base.clone();
-        short.gop = GopStructure { interval_frames: 24 };
+        short.gop = GopStructure {
+            interval_frames: 24,
+        };
         let mut long = base.clone();
-        long.gop = GopStructure { interval_frames: 240 };
+        long.gop = GopStructure {
+            interval_frames: 240,
+        };
         let b = base.estimate(60.0).unwrap();
         let s = short.estimate(60.0).unwrap();
         let l = long.estimate(60.0).unwrap();
@@ -1075,7 +1118,10 @@ mod tests {
         let sources = vec![batch_source(1_920, 1_080, Some(3_600.0))];
         let batch = estimate_batch(PlaybackProfile::LivingRoom1080p, &sources).unwrap();
         let verdict = check_volume(&std::env::temp_dir(), batch.total_bytes, 64 << 20).unwrap();
-        assert!(verdict.fits, "the estimate must fit the volume: {verdict:?}");
+        assert!(
+            verdict.fits,
+            "the estimate must fit the volume: {verdict:?}"
+        );
         assert_eq!(verdict.required_bytes, batch.total_bytes + (64 << 20));
     }
 

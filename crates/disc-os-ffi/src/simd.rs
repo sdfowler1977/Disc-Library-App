@@ -147,7 +147,12 @@ unsafe fn reduce_rgb8_neon(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 16;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 
@@ -216,7 +221,12 @@ unsafe fn reduce_rgb8_sse2(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 16;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 
@@ -286,7 +296,12 @@ unsafe fn reduce_rgb8_avx2(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 32;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 

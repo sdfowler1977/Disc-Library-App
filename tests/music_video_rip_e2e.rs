@@ -22,14 +22,12 @@ use serde_json::{json, Value};
 use disc_library::audio_track_splitter::audio_codecs::{ogg, opus, PcmTrack};
 use disc_library::audio_track_splitter::mkv_audio;
 use disc_library::audio_track_splitter::mp4_audio::read_mp4_tags;
-use disc_library::audio_track_splitter::stream::{detect_format, decode_input};
+use disc_library::audio_track_splitter::stream::{decode_input, detect_format};
 use disc_library::audio_track_splitter::tags::TrackTags;
 use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::analysis;
 use disc_library::media_pipeline::compute::ComputeTopology;
-use disc_library::media_pipeline::h264::{
-    BaselineH264Decoder, H264EncoderConfig, RealH264Encoder,
-};
+use disc_library::media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
 use disc_library::media_pipeline::mkv::{
     self, MkvAttachment, MkvTrackKind, MkvTrackSpec, MkvWriter,
 };
@@ -91,11 +89,20 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn large_and_late_comments_reach_identification_and_timed_lyrics() {
-    use disc_library::audio_track_splitter::{audio_codecs::{aiff, flac, mpeg_audio}, tags};
+    use disc_library::audio_track_splitter::{
+        audio_codecs::{aiff, flac, mpeg_audio},
+        tags,
+    };
     let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let scratch = Scratch::new("tag-blocks");
-    let pcm = PcmTrack::new(RATE, 1, (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect());
-    let cues = (1..=12).map(|s| format!("[00:{s:02}.1234]")).collect::<String>();
+    let pcm = PcmTrack::new(
+        RATE,
+        1,
+        (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect(),
+    );
+    let cues = (1..=12)
+        .map(|s| format!("[00:{s:02}.1234]"))
+        .collect::<String>();
     let lyrics = format!("\u{feff}[offset:+100]\n{cues}Repeated cue");
     let padding = "p".repeat(1024 * 1024 + 1);
     let fields = vec![
@@ -104,25 +111,42 @@ fn large_and_late_comments_reach_identification_and_timed_lyrics() {
         ("LYRICS".into(), lyrics.clone()),
     ];
     let record = TrackTags {
-        artist: Some("Studio".into()), lyrics: Some(lyrics), comment: Some(padding),
+        artist: Some("Studio".into()),
+        lyrics: Some(lyrics),
+        comment: Some(padding),
         ..TrackTags::default()
     };
     // Place the ID3 chunk *after* more than a MiB of actual sound data.
     let long = PcmTrack::new(RATE, 1, pcm.samples.repeat(80));
-    let tail = tags::build_id3v2(&TrackTags { comment: None, ..record.clone() }).unwrap();
+    let tail = tags::build_id3v2(&TrackTags {
+        comment: None,
+        ..record.clone()
+    })
+    .unwrap();
     let mut aiff = aiff::encode_aiff(&long, false).unwrap();
     assert!(aiff.len() > 1024 * 1024);
     aiff.extend_from_slice(b"ID3 ");
     aiff.extend_from_slice(&(tail.len() as u32).to_be_bytes());
     aiff.extend_from_slice(&tail);
-    if tail.len() % 2 != 0 { aiff.push(0); }
+    if tail.len() % 2 != 0 {
+        aiff.push(0);
+    }
     let len = (aiff.len() - 8) as u32;
     aiff[4..8].copy_from_slice(&len.to_be_bytes());
     for (name, data) in [
         ("sound.aiff", aiff),
-        ("sound.mp3", tags::prepend_id3v2(mpeg_audio::encode_mp3(&pcm, 128).unwrap(), &record)),
-        ("sound.flac", flac::encode_flac_with_comments(&pcm, &fields).unwrap()),
-        ("sound.ogg", ogg::encode_ogg_vorbis_with_comments(&[pcm], 96, &fields).unwrap()),
+        (
+            "sound.mp3",
+            tags::prepend_id3v2(mpeg_audio::encode_mp3(&pcm, 128).unwrap(), &record),
+        ),
+        (
+            "sound.flac",
+            flac::encode_flac_with_comments(&pcm, &fields).unwrap(),
+        ),
+        (
+            "sound.ogg",
+            ogg::encode_ogg_vorbis_with_comments(&[pcm], 96, &fields).unwrap(),
+        ),
     ] {
         let path = scratch.path().join(name);
         assert!(data.len() > 1024 * 1024, "{name}");
@@ -131,10 +155,14 @@ fn large_and_late_comments_reach_identification_and_timed_lyrics() {
         assert_eq!(id["artist"], "Studio", "{name}: {id}");
         let result = music_video_rip::operation(&json!({
             "action":"lyrics","input":path,"lyrics_source":"embedded"
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(result["line_count"], 12, "{name}: {result}");
         assert_eq!(result["lines"][0]["time_ms"], 1023);
-        assert_eq!(result["lines"][11], json!({"time_ms":12023,"text":"Repeated cue"}));
+        assert_eq!(
+            result["lines"][11],
+            json!({"time_ms":12023,"text":"Repeated cue"})
+        );
     }
 }
 
@@ -149,7 +177,14 @@ fn moving_picture_boundaries_with_a_single_frame_flash() {
         assert_eq!(inputs.len(), 3, "Provide one input per shot");
         // Exercise every directed transition and place the flash on both
         // moving and stationary subjects. The labels come from the edits.
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
             eprintln!("shot order {order:?}");
             check_picture_boundaries(Some(order.map(|i| inputs[i].as_path())));
         }
@@ -161,9 +196,13 @@ fn moving_picture_boundaries_with_a_single_frame_flash() {
 fn check_picture_boundaries(sources: Option<[&Path; 3]>) {
     let scratch = Scratch::new("motion");
     let source = scratch.path().join("edits.mp4");
-    let mut writer = Mp4Writer::create(&source, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+    let mut writer =
+        Mp4Writer::create(&source, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
-        WIDTH as usize, HEIGHT as usize, FPS, 600,
+        WIDTH as usize,
+        HEIGHT as usize,
+        FPS,
+        600,
     ));
     writer.set_video_config(encoder.avcc_record());
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -185,31 +224,48 @@ fn check_picture_boundaries(sources: Option<[&Path; 3]>) {
                 reader.read_exact(&mut raw).unwrap();
                 analysis::gray_plane(&raw[..176 * 144], 176, 144, WIDTH as usize, HEIGHT as usize)
             } else {
-                (0..WIDTH * HEIGHT).map(|p| {
-                    let stripe = (p / WIDTH + (p % WIDTH + i) / 4) % 16;
-                    LUMAS[shot].saturating_add(stripe as u8)
-                }).collect()
+                (0..WIDTH * HEIGHT)
+                    .map(|p| {
+                        let stripe = (p / WIDTH + (p % WIDTH + i) / 4) % 16;
+                        LUMAS[shot].saturating_add(stripe as u8)
+                    })
+                    .collect()
             };
             if shot == 0 && i == 20 {
                 plane.fill(250);
             }
             let pts = (shot as u64 * 40 + u64::from(i)) * 100_000;
-            let (sample, _) = encoder.try_encode_yuv420p(&topology, &plane, &neutral, &neutral, pts, i == 0).unwrap();
-            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+            let (sample, _) = encoder
+                .try_encode_yuv420p(&topology, &plane, &neutral, &neutral, pts, i == 0)
+                .unwrap();
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
         }
     }
     writer.finish().unwrap();
     let report = music_video_rip::operation(&json!({
         "action": "detect", "input": source, "min_clip_ms": 500,
         "boundary_window_ms": 300
-    })).unwrap();
+    }))
+    .unwrap();
     let segments = report["segments"].as_array().unwrap();
-    let actual = segments.iter().skip(1)
-        .map(|s| s["start_ms"].as_u64().unwrap()).collect::<Vec<_>>();
+    let actual = segments
+        .iter()
+        .skip(1)
+        .map(|s| s["start_ms"].as_u64().unwrap())
+        .collect::<Vec<_>>();
     let labels = [4000_u64, 8000];
-    let hits = labels.iter().filter(|&&expected| actual.iter().any(|&t| t.abs_diff(expected) <= 100)).count();
-    eprintln!("camera inputs={}   cuts={actual:?}   matched={hits}   extra={}   missed={}",
-        sources.is_some(), actual.len() - hits, labels.len() - hits);
+    let hits = labels
+        .iter()
+        .filter(|&&expected| actual.iter().any(|&t| t.abs_diff(expected) <= 100))
+        .count();
+    eprintln!(
+        "camera inputs={}   cuts={actual:?}   matched={hits}   extra={}   missed={}",
+        sources.is_some(),
+        actual.len() - hits,
+        labels.len() - hits
+    );
     assert_eq!(hits, labels.len(), "{report}");
     assert_eq!(actual.len(), hits, "{report}");
     for pair in segments.windows(2) {
@@ -225,16 +281,32 @@ fn reencoding_drops_keyframe_preroll_and_preserves_the_audio_clock() {
     let scratch = Scratch::new("between-sync-samples");
     let output = scratch.path().join("selection.mp4");
     let outcome = music_video_rip::reencode::cut_mp4_reencoded(
-        base_capture(), &output, 700, 1800, 600, 192, &MediaTags::default(), &TrackTags::default()
-    ).unwrap();
+        base_capture(),
+        &output,
+        700,
+        1800,
+        600,
+        192,
+        &MediaTags::default(),
+        &TrackTags::default(),
+    )
+    .unwrap();
     assert_eq!(outcome.video_samples, 11);
     let tracks = mp4::read_tracks(&output).unwrap();
     let video = tracks.iter().find(|t| t.is_video()).unwrap();
     assert_eq!(video.sizes.len(), 11);
     let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
-    let duration_ms = audio.sample_durations.iter().map(|&d| u64::from(d)).sum::<u64>()
-        * 1000 / u64::from(audio.timescale);
-    assert!(duration_ms.abs_diff(1100) <= 45, "audio spans {duration_ms} ms");
+    let duration_ms = audio
+        .sample_durations
+        .iter()
+        .map(|&d| u64::from(d))
+        .sum::<u64>()
+        * 1000
+        / u64::from(audio.timescale);
+    assert!(
+        duration_ms.abs_diff(1100) <= 45,
+        "audio spans {duration_ms} ms"
+    );
     assert!((mean_mp4_luma(&output) - f64::from(LUMAS[0])).abs() < 12.0);
 }
 
@@ -248,7 +320,8 @@ fn disabled_tags_skip_artwork_and_preserve_independent_sidecars() {
         "action": "rip", "input": capture, "container": "mkv", "min_clip_ms": MIN_CLIP_MS,
         "output_dir": scratch.path().join("clips"), "write_tags": false, "write_cover": true,
         "cover_path": capture.with_file_name("cover.png")
-    })).unwrap();
+    }))
+    .unwrap();
     let clips = report["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 3);
     for clip in clips {
@@ -257,7 +330,13 @@ fn disabled_tags_skip_artwork_and_preserve_independent_sidecars() {
         assert_eq!(clip["cover"], false);
         assert!(meta.attachments.is_empty() && meta.tags.is_empty() && meta.title.is_none());
         let words = mvr_lyrics::parse(&fs::read_to_string(path.with_extension("lrc")).unwrap());
-        assert_eq!(words.lines, expected_clip_words(clip["start_ms"].as_i64().unwrap(), clip["end_ms"].as_i64().unwrap()));
+        assert_eq!(
+            words.lines,
+            expected_clip_words(
+                clip["start_ms"].as_i64().unwrap(),
+                clip["end_ms"].as_i64().unwrap()
+            )
+        );
     }
 }
 
@@ -320,8 +399,7 @@ fn sound() -> Vec<i16> {
         };
         let value = match frequency {
             Some(frequency) => {
-                let phase =
-                    2.0 * std::f64::consts::PI * frequency * index as f64 / f64::from(RATE);
+                let phase = 2.0 * std::f64::consts::PI * frequency * index as f64 / f64::from(RATE);
                 (16_000.0 * phase.sin()) as i16
             }
             None => 0,
@@ -342,9 +420,8 @@ fn sound() -> Vec<i16> {
 /// number of channels, as the standard writes them.
 fn aac_config() -> [u8; 2] {
     let object_type = 2u16;
-    let value = (object_type << 11)
-        | (AacEncoder::freq_index(RATE) << 7)
-        | ((CHANNELS as u16) << 3);
+    let value =
+        (object_type << 11) | (AacEncoder::freq_index(RATE) << 7) | ((CHANNELS as u16) << 3);
     [(value >> 8) as u8, value as u8]
 }
 
@@ -357,8 +434,8 @@ fn write_capture(path: &Path) {
         FPS,
         600,
     ));
-    let mut writer =
-        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).expect("the writer opens");
+    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+        .expect("the writer opens");
     writer.set_video_config(encoder.avcc_record());
     let track = writer.add_audio(AudioTrackSpec::aac(
         "Sound",
@@ -376,8 +453,7 @@ fn write_capture(path: &Path) {
         let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let keyframe = VIDEO_STARTS.contains(&time_ms);
-        let (sample, _) =
-            encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
         writer
             .write_video_sample(&sample.avcc_sample, sample.keyframe)
             .expect("the picture is written");
@@ -399,8 +475,7 @@ fn write_capture(path: &Path) {
 fn base_capture() -> &'static Path {
     static BASE: OnceLock<PathBuf> = OnceLock::new();
     BASE.get_or_init(|| {
-        let folder = std::env::temp_dir()
-            .join("music-video-rip-scratch");
+        let folder = std::env::temp_dir().join("music-video-rip-scratch");
         fs::create_dir_all(&folder).expect("the scratch folder is created");
         let path = folder.join(format!("base-{}.mp4", std::process::id()));
         write_capture(&path);
@@ -418,11 +493,8 @@ fn capture_for(scratch: &Scratch) -> PathBuf {
 /// The words and the cover art that go with a capture.
 fn company_for(capture: &Path) {
     fs::write(capture.with_extension("lrc"), WORDS).expect("the words are written");
-    fs::write(
-        capture.with_file_name("cover.png"),
-        picture(16, 16),
-    )
-    .expect("the cover art is written");
+    fs::write(capture.with_file_name("cover.png"), picture(16, 16))
+        .expect("the cover art is written");
 }
 
 /// Write the tags inside the capture, so the recording names itself.
@@ -519,7 +591,12 @@ const FREQS: [f64; 3] = [440.0, 660.0, 880.0];
 
 /// Estimate the dominant tone frequency of a mono or interleaved PCM buffer
 /// via zero-crossing / Goertzel energy over the expected candidate frequencies.
-fn dominant_frequency_hz(samples: &[f32], channels: usize, sample_rate: u32, candidates: &[f64]) -> f64 {
+fn dominant_frequency_hz(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    candidates: &[f64],
+) -> f64 {
     let ch = channels.max(1);
     let mono: Vec<f64> = samples
         .chunks(ch)
@@ -551,7 +628,10 @@ fn dominant_frequency_hz(samples: &[f32], channels: usize, sample_rate: u32, can
 /// Mean luma across decoded video frames of an MP4 clip.
 fn mean_mp4_luma(path: &Path) -> f64 {
     let video = analysis::decode_video(path).expect("the MP4 video decodes");
-    assert!(!video.frames.is_empty(), "the MP4 clip holds decoded frames");
+    assert!(
+        !video.frames.is_empty(),
+        "the MP4 clip holds decoded frames"
+    );
     let mut sum = 0u64;
     let mut count = 0u64;
     for frame in &video.frames {
@@ -584,7 +664,11 @@ fn decode_mkv_video_stats(path: &Path) -> (usize, f64) {
     let mut frame_count = 0usize;
     let mut sum = 0u64;
     let mut pixels = 0u64;
-    for blk in media.blocks.iter().filter(|b| b.track_number == video.track_number) {
+    for blk in media
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == video.track_number)
+    {
         let norm = mkv::normalize_video_nal_lengths(&blk.data, nal_len_size);
         let decoded = decoder
             .decode_avcc_sample(&norm)
@@ -651,9 +735,14 @@ fn write_mkv_capture(path: &Path, tags: &[(String, String)], attachments: &[MkvA
             },
         },
     ];
-    let mut writer =
-        MkvWriter::create_with_tags_and_attachments(path, "The MKV Channel", &specs, tags, attachments)
-            .expect("MKV capture writer opens");
+    let mut writer = MkvWriter::create_with_tags_and_attachments(
+        path,
+        "The MKV Channel",
+        &specs,
+        tags,
+        attachments,
+    )
+    .expect("MKV capture writer opens");
     let mut events: Vec<(u64, u64, bool, Vec<u8>)> = Vec::new();
     let frames = CAPTURE_MS * u64::from(FPS) / 1000;
     for index in 0..frames {
@@ -663,8 +752,7 @@ fn write_mkv_capture(path: &Path, tags: &[(String, String)], attachments: &[MkvA
         let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let keyframe = VIDEO_STARTS.contains(&time_ms);
-        let (sample, _) =
-            encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
         events.push((time_ms, 1, sample.keyframe, sample.avcc_sample));
     }
     let mut audio_samples_acc = 0u64;
@@ -679,7 +767,9 @@ fn write_mkv_capture(path: &Path, tags: &[(String, String)], attachments: &[MkvA
             .write_block(track_num, pts_ms, keyframe, &data)
             .expect("MKV block written");
     }
-    writer.finish(Some(CAPTURE_MS)).expect("MKV capture finished");
+    writer
+        .finish(Some(CAPTURE_MS))
+        .expect("MKV capture finished");
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +870,9 @@ fn the_clips_are_cut_out_and_carry_what_is_known() {
     }))
     .expect("the capture is ripped");
 
-    let clips = report["clips"].as_array().expect("the report lists the clips");
+    let clips = report["clips"]
+        .as_array()
+        .expect("the report lists the clips");
     assert_eq!(clips.len(), 3, "three clips are cut out: {report}");
 
     for (index, clip) in clips.iter().enumerate() {
@@ -835,7 +927,8 @@ fn the_clips_are_cut_out_and_carry_what_is_known() {
         let pcm = decode_input(fmt, &bytes, &path).expect("clip audio decodes");
         let freq = dominant_frequency_hz(&pcm.samples, pcm.channels, pcm.sample_rate, &FREQS);
         assert_eq!(
-            freq, FREQS[index],
+            freq,
+            FREQS[index],
             "clip {} dominant frequency should match video {} tone",
             index + 1,
             index + 1
@@ -849,7 +942,8 @@ fn the_clips_are_cut_out_and_carry_what_is_known() {
         let expected = expected_clip_words(start, end);
         let parsed_tag = mvr_lyrics::parse(&words);
         assert_eq!(
-            parsed_tag.lines, expected,
+            parsed_tag.lines,
+            expected,
             "clip {} embedded lyrics must contain only its own shifted lines: {words}",
             index + 1
         );
@@ -880,7 +974,10 @@ fn the_clips_are_cut_out_and_carry_what_is_known() {
         );
         assert_eq!(clip["lyrics"]["found"].as_bool(), Some(true));
         assert_eq!(clip["lyrics"]["timed"].as_bool(), Some(true));
-        assert_eq!(clip["lyrics"]["line_count"].as_u64(), Some(expected.len() as u64));
+        assert_eq!(
+            clip["lyrics"]["line_count"].as_u64(),
+            Some(expected.len() as u64)
+        );
     }
 }
 
@@ -929,7 +1026,9 @@ fn the_clips_can_be_written_as_matroska() {
     }))
     .expect("the capture is ripped to Matroska");
 
-    let clips = report["clips"].as_array().expect("the report lists the clips");
+    let clips = report["clips"]
+        .as_array()
+        .expect("the report lists the clips");
     assert_eq!(clips.len(), 3, "three MKV clips are cut out: {report}");
 
     for (index, clip) in clips.iter().enumerate() {
@@ -965,7 +1064,11 @@ fn the_clips_can_be_written_as_matroska() {
 
         // Decode video and audio directly out of the Matroska clip.
         let (frame_count, luma) = decode_mkv_video_stats(&path);
-        assert!(frame_count >= 25, "MKV clip {} has decoded frames: {frame_count}", index + 1);
+        assert!(
+            frame_count >= 25,
+            "MKV clip {} has decoded frames: {frame_count}",
+            index + 1
+        );
         assert!(
             (luma - f64::from(LUMAS[index])).abs() < 12.0,
             "MKV clip {} decoded luma {:.1} should match {}",
@@ -1040,7 +1143,10 @@ fn the_clips_can_be_written_as_matroska() {
         assert_eq!(clip["cover"].as_bool(), Some(false));
         let path = PathBuf::from(clip["path"].as_str().unwrap());
         let media = mkv::read_mkv_media(&path).expect("MKV clip parses");
-        assert!(media.attachments.is_empty(), "no cover attachment when write_cover=false");
+        assert!(
+            media.attachments.is_empty(),
+            "no cover attachment when write_cover=false"
+        );
     }
 }
 
@@ -1120,7 +1226,11 @@ fn an_mkv_source_is_detected_identified_and_ripped_end_to_end() {
         assert_eq!(clip["cover"].as_bool(), Some(true));
 
         let (frames, luma) = decode_mkv_video_stats(&path);
-        assert!(frames >= 25, "MKV->MKV clip {} has decoded frames", index + 1);
+        assert!(
+            frames >= 25,
+            "MKV->MKV clip {} has decoded frames",
+            index + 1
+        );
         assert!(
             (luma - f64::from(LUMAS[index])).abs() < 12.0,
             "MKV->MKV clip {} luma {:.1} matches {}",
@@ -1136,7 +1246,12 @@ fn an_mkv_source_is_detected_identified_and_ripped_end_to_end() {
             audio.track.sample_rate,
             &FREQS,
         );
-        assert_eq!(freq, FREQS[index], "MKV->MKV clip {} tone matches", index + 1);
+        assert_eq!(
+            freq,
+            FREQS[index],
+            "MKV->MKV clip {} tone matches",
+            index + 1
+        );
 
         let media = mkv::read_mkv_media(&path).unwrap();
         assert_eq!(media.attachments.len(), 1);
@@ -1200,7 +1315,13 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
         let mut writer =
             Mp4Writer::create(&fade_path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
         writer.set_video_config(encoder.avcc_record());
-        let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", RATE, CHANNELS, aac_config()));
+        let track = writer.add_audio(AudioTrackSpec::aac(
+            "Sound",
+            *b"eng",
+            RATE,
+            CHANNELS,
+            aac_config(),
+        ));
         let frames = total_ms * u64::from(FPS) / 1000;
         for index in 0..frames {
             let t = index * 1000 / u64::from(FPS);
@@ -1224,7 +1345,9 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
             let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
             let keyframe = t == 0 || t == 5_800;
             let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, t * 1000, keyframe);
-            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
         }
         let total_samples = (total_ms * u64::from(RATE) / 1000) as usize;
         let mut pcm = Vec::with_capacity(total_samples + 1024);
@@ -1267,7 +1390,11 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
     }))
     .expect("fade capture rips cleanly");
     let fade_clips = fade_rip["clips"].as_array().unwrap();
-    assert_eq!(fade_clips.len(), 2, "fade capture splits into 2 clips: {fade_rip}");
+    assert_eq!(
+        fade_clips.len(),
+        2,
+        "fade capture splits into 2 clips: {fade_rip}"
+    );
     let fade_lrc_1 = fs::read_to_string(
         PathBuf::from(fade_clips[0]["path"].as_str().unwrap()).with_extension("lrc"),
     )
@@ -1277,8 +1404,10 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
     )
     .unwrap();
     assert!(fade_lrc_1.contains("First fade song") && !fade_lrc_1.contains("Second fade song"));
-    assert!(fade_lrc_2.contains("Second fade song") && !fade_lrc_2.contains("First fade song"),
-        "{fade_lrc_2:?} in {fade_rip}");
+    assert!(
+        fade_lrc_2.contains("Second fade song") && !fade_lrc_2.contains("First fade song"),
+        "{fade_lrc_2:?} in {fade_rip}"
+    );
 
     // Case B: Overlapping audio (crossfade with ZERO silence) + a lyric that
     // actually continues across the clip start.
@@ -1293,11 +1422,23 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
             FPS,
             600,
         ));
-        let mut writer =
-            Mp4Writer::create(&overlap_path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
-                .unwrap();
+        let mut writer = Mp4Writer::create(
+            &overlap_path,
+            WIDTH,
+            HEIGHT,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_video_config(encoder.avcc_record());
-        let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", RATE, CHANNELS, aac_config()));
+        let track = writer.add_audio(AudioTrackSpec::aac(
+            "Sound",
+            *b"eng",
+            RATE,
+            CHANNELS,
+            aac_config(),
+        ));
         let frames = total_ms * u64::from(FPS) / 1000;
         for index in 0..frames {
             let t = index * 1000 / u64::from(FPS);
@@ -1307,7 +1448,9 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
             let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
             let keyframe = t == 0 || t == cut_ms;
             let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, t * 1000, keyframe);
-            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
         }
         let total_samples = (total_ms * u64::from(RATE) / 1000) as usize;
         let mut pcm = Vec::with_capacity(total_samples + 1024);
@@ -1351,21 +1494,34 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
     }))
     .expect("overlapping audio capture rips cleanly");
     let ov_clips = overlap_rip["clips"].as_array().unwrap();
-    assert_eq!(ov_clips.len(), 2, "overlapping capture splits into 2 clips: {overlap_rip}");
-    let ov1 = mvr_lyrics::parse(
-        &fs::read_to_string(PathBuf::from(ov_clips[0]["path"].as_str().unwrap()).with_extension("lrc"))
-            .unwrap(),
+    assert_eq!(
+        ov_clips.len(),
+        2,
+        "overlapping capture splits into 2 clips: {overlap_rip}"
     );
-    assert!(ov1.lines.iter().any(|l| l.text == "Earlier superseded line"));
+    let ov1 = mvr_lyrics::parse(
+        &fs::read_to_string(
+            PathBuf::from(ov_clips[0]["path"].as_str().unwrap()).with_extension("lrc"),
+        )
+        .unwrap(),
+    );
+    assert!(ov1
+        .lines
+        .iter()
+        .any(|l| l.text == "Earlier superseded line"));
     assert!(ov1.lines.iter().any(|l| l.text == "Continuing across cut"));
     assert!(!ov1.lines.iter().any(|l| l.text == "Second song line"));
 
     let ov2 = mvr_lyrics::parse(
-        &fs::read_to_string(PathBuf::from(ov_clips[1]["path"].as_str().unwrap()).with_extension("lrc"))
-            .unwrap(),
+        &fs::read_to_string(
+            PathBuf::from(ov_clips[1]["path"].as_str().unwrap()).with_extension("lrc"),
+        )
+        .unwrap(),
     );
     assert!(
-        !ov2.lines.iter().any(|l| l.text == "Earlier superseded line"),
+        !ov2.lines
+            .iter()
+            .any(|l| l.text == "Earlier superseded line"),
         "superseded earlier clip line must not leak into clip 2: {:?}",
         ov2.lines
     );
@@ -1376,7 +1532,9 @@ fn varied_media_fades_overlapping_audio_and_continuing_lyrics() {
         ov2.lines
     );
     assert!(
-        ov2.lines.iter().any(|l| l.text == "Second song line" && l.time_ms > 0),
+        ov2.lines
+            .iter()
+            .any(|l| l.text == "Second song line" && l.time_ms > 0),
         "clip 2 keeps its own shifted line: {:?}",
         ov2.lines
     );
@@ -1737,7 +1895,10 @@ fn write_opus_mkv_capture(
 
     // Encode real Opus audio via the product's own Opus encoder, then extract
     // OpusHead and raw 20ms Opus packets by streaming the Ogg container.
-    let pcm_f32: Vec<f32> = sound().into_iter().map(|s| f32::from(s) / 32768.0).collect();
+    let pcm_f32: Vec<f32> = sound()
+        .into_iter()
+        .map(|s| f32::from(s) / 32768.0)
+        .collect();
     let pcm_track = PcmTrack::new(RATE, usize::from(CHANNELS), pcm_f32);
     let ogg_opus = opus::encode_ogg_opus(&[pcm_track], 64, &[]).expect("Opus encodes capture");
     let ogg_tmp = scratch.path().join("capture_audio.opus");
@@ -1748,7 +1909,10 @@ fn write_opus_mkv_capture(
         Ok(())
     })
     .expect("Ogg Opus packets streamed");
-    assert!(ogg_packets.len() > 4, "Opus stream carries headers and audio packets");
+    assert!(
+        ogg_packets.len() > 4,
+        "Opus stream carries headers and audio packets"
+    );
     let opus_head = ogg_packets[0].clone();
     let opus_audio_packets = &ogg_packets[2..];
 
@@ -1828,8 +1992,7 @@ fn write_opus_mkv_capture(
         let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
         let keyframe = VIDEO_STARTS.contains(&time_ms);
-        let (sample, _) =
-            encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
         events.push((time_ms, 1, sample.keyframe, sample.avcc_sample));
     }
     for (idx, pkt) in opus_audio_packets.iter().enumerate() {
@@ -1950,9 +2113,17 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
     let clips = report["clips"].as_array().unwrap();
     assert_eq!(clips.len(), 3, "3 clips ripped: {report}");
 
-    let expected_subs = ["Clip one subtitle", "Clip two subtitle", "Clip three subtitle"];
+    let expected_subs = [
+        "Clip one subtitle",
+        "Clip two subtitle",
+        "Clip three subtitle",
+    ];
     for (index, clip) in clips.iter().enumerate() {
-        assert_eq!(clip["audio_tracks"].as_u64(), Some(1), "audio preserved: {clip}");
+        assert_eq!(
+            clip["audio_tracks"].as_u64(),
+            Some(1),
+            "audio preserved: {clip}"
+        );
         assert_eq!(
             clip["subtitle_tracks"].as_u64(),
             Some(1),
@@ -1965,11 +2136,15 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
             .filter_map(Value::as_str)
             .collect();
         assert!(
-            notes.iter().any(|n| n.contains("A_OPUS") && n.contains("AAC-LC")),
+            notes
+                .iter()
+                .any(|n| n.contains("A_OPUS") && n.contains("AAC-LC")),
             "conversion note should report Opus -> AAC-LC: {notes:?}"
         );
         assert!(
-            notes.iter().any(|n| n.contains("S_TEXT/UTF8") && n.contains("tx3g")),
+            notes
+                .iter()
+                .any(|n| n.contains("S_TEXT/UTF8") && n.contains("tx3g")),
             "conversion note should report subtitle conversion: {notes:?}"
         );
 
@@ -2015,7 +2190,8 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
         let pcm = decode_input(fmt, &bytes, &path).expect("converted MP4 audio decodes");
         let freq = dominant_frequency_hz(&pcm.samples, pcm.channels, pcm.sample_rate, &FREQS);
         assert_eq!(
-            freq, FREQS[index],
+            freq,
+            FREQS[index],
             "clip {} converted AAC audio preserves tone {} Hz",
             index + 1,
             FREQS[index]
@@ -2027,7 +2203,11 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
     for (container, input, label) in [
         ("mp4", source.as_path(), "converted"),
         ("mkv", source.as_path(), "preserved"),
-        ("mkv", Path::new(clips[0]["path"].as_str().unwrap()), "roundtrip"),
+        (
+            "mkv",
+            Path::new(clips[0]["path"].as_str().unwrap()),
+            "roundtrip",
+        ),
     ] {
         let request = json!({
             "action":"rip", "input":input, "output_dir":scratch.path().join(label),
@@ -2035,12 +2215,23 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
             "video_bitrate_kbps": 600
         });
         let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
-            .arg("--music-video-rip").arg(request.to_string())
-            .env("DISC_LIBRARY_DATA", scratch.path().join("cli-data")).output().unwrap();
-        assert!(output.status.success(), "{label}: {}", String::from_utf8_lossy(&output.stderr));
+            .arg("--music-video-rip")
+            .arg(request.to_string())
+            .env("DISC_LIBRARY_DATA", scratch.path().join("cli-data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let outputs = result["clips"].as_array().unwrap();
-        assert_eq!(outputs.len(), if label == "roundtrip" { 1 } else { 3 }, "{result}");
+        assert_eq!(
+            outputs.len(),
+            if label == "roundtrip" { 1 } else { 3 },
+            "{result}"
+        );
         for (i, clip) in outputs.iter().enumerate() {
             assert_eq!(clip["audio_tracks"], 1, "{clip}");
             assert_eq!(clip["subtitle_tracks"], 1, "{clip}");
@@ -2056,13 +2247,22 @@ fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
             } else {
                 let media = mkv::read_mkv_media(path).unwrap();
                 let sub = media.tracks.iter().find(|t| t.track_type == 17).unwrap();
-                let cue = media.blocks.iter().find(|b| b.track_number == sub.track_number).unwrap();
+                let cue = media
+                    .blocks
+                    .iter()
+                    .find(|b| b.track_number == sub.track_number)
+                    .unwrap();
                 assert_eq!(cue.data, expected_subs[i].as_bytes());
-                if label == "roundtrip" { assert!(cue.duration_ms.is_some()); }
+                if label == "roundtrip" {
+                    assert!(cue.duration_ms.is_some());
+                }
             }
             let bytes = fs::read(path).unwrap();
             let audio = decode_input(detect_format(&bytes).unwrap(), &bytes, path).unwrap();
-            assert_eq!(dominant_frequency_hz(&audio.samples, audio.channels, audio.sample_rate, &FREQS), FREQS[i]);
+            assert_eq!(
+                dominant_frequency_hz(&audio.samples, audio.channels, audio.sample_rate, &FREQS),
+                FREQS[i]
+            );
         }
     }
 
@@ -2224,7 +2424,9 @@ impl ServedMcp {
         )
         .expect("write HTTP MCP request");
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).expect("read HTTP MCP response");
+        stream
+            .read_to_end(&mut raw)
+            .expect("read HTTP MCP response");
         assert!(
             raw.starts_with(b"HTTP/1.1 200"),
             "expected HTTP 200 from served MCP: {}",
@@ -2310,7 +2512,11 @@ fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
 
     for (index, clip) in clips.iter().enumerate() {
         let path = PathBuf::from(clip["path"].as_str().expect("clip path"));
-        assert!(path.is_file(), "ripped clip exists on disk: {}", path.display());
+        assert!(
+            path.is_file(),
+            "ripped clip exists on disk: {}",
+            path.display()
+        );
         let luma = mean_mp4_luma(&path);
         assert!(
             (luma - f64::from(LUMAS[index])).abs() < 12.0,
@@ -2332,10 +2538,8 @@ fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
 
     // 3. Wrapped JSON object and JSON string envelopes also execute the real
     // engine through the served MCP endpoint.
-    let wrapped_status = server.call_tool(
-        "music_video_rip",
-        json!({"input": {"action": "status"}}),
-    );
+    let wrapped_status =
+        server.call_tool("music_video_rip", json!({"input": {"action": "status"}}));
     assert_eq!(wrapped_status["isError"], json!(false), "{wrapped_status}");
     assert_eq!(
         wrapped_status["structuredContent"]["action"].as_str(),
@@ -2348,10 +2552,8 @@ fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
         "min_clip_ms": MIN_CLIP_MS,
     })
     .to_string();
-    let wrapped_detect = server.call_tool(
-        "music_video_rip",
-        json!({"input": wrapped_detect_payload}),
-    );
+    let wrapped_detect =
+        server.call_tool("music_video_rip", json!({"input": wrapped_detect_payload}));
     assert_eq!(wrapped_detect["isError"], json!(false), "{wrapped_detect}");
     assert_eq!(
         wrapped_detect["structuredContent"]["segments"]
@@ -2517,7 +2719,13 @@ fn write_continuous_audio_two_video_capture(path: &Path) {
     let mut writer =
         Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
     writer.set_video_config(encoder.avcc_record());
-    let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", RATE, CHANNELS, aac_config()));
+    let track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"eng",
+        RATE,
+        CHANNELS,
+        aac_config(),
+    ));
     let frames = total_ms * u64::from(FPS) / 1000;
     for index in 0..frames {
         let t = index * 1000 / u64::from(FPS);
@@ -2606,7 +2814,9 @@ fn music_video_rip_lyrics_boundary_clear_overflow_and_sidecar_budget_on_real_med
     .expect("lyrics action handles overflowing timestamp cleanly");
     let parsed_lines = lyrics_rep["lines"].as_array().unwrap();
     assert!(
-        parsed_lines.iter().all(|l| l["text"].as_str() != Some("Unrepresentable overflow lyric")),
+        parsed_lines
+            .iter()
+            .all(|l| l["text"].as_str() != Some("Unrepresentable overflow lyric")),
         "overflowing timestamp must not produce a timed line: {lyrics_rep}"
     );
     assert!(
@@ -2630,7 +2840,10 @@ fn music_video_rip_lyrics_boundary_clear_overflow_and_sidecar_budget_on_real_med
     let clip2_lrc = fs::read_to_string(clip2_path.with_extension("lrc")).unwrap();
     let clip2_parsed = mvr_lyrics::parse(&clip2_lrc);
     assert!(
-        !clip2_parsed.lines.iter().any(|l| l.text == "Ended clip one lyric"),
+        !clip2_parsed
+            .lines
+            .iter()
+            .any(|l| l.text == "Ended clip one lyric"),
         "clear marker at clip 2 start must prevent carry-in into sidecar: {:?}",
         clip2_parsed.lines
     );
@@ -2733,10 +2946,7 @@ fn write_six_video_capture(path: &Path) {
     let frames = total_ms * u64::from(FPS) / 1000;
     for index in 0..frames {
         let t = index * 1000 / u64::from(FPS);
-        let clip_idx = starts
-            .iter()
-            .rposition(|&s| t >= s)
-            .unwrap_or(0);
+        let clip_idx = starts.iter().rposition(|&s| t >= s).unwrap_or(0);
         let luma = if t >= song_ends[clip_idx] {
             12u8
         } else {
@@ -2755,10 +2965,7 @@ fn write_six_video_capture(path: &Path) {
     let mut pcm = Vec::with_capacity(total_samples + 1024);
     for i in 0..total_samples {
         let t = i as u64 * 1000 / u64::from(RATE);
-        let clip_idx = starts
-            .iter()
-            .rposition(|&s| t >= s)
-            .unwrap_or(0);
+        let clip_idx = starts.iter().rposition(|&s| t >= s).unwrap_or(0);
         let sample = if t < song_ends[clip_idx] {
             let phase = 2.0 * std::f64::consts::PI * freqs[clip_idx] * i as f64 / f64::from(RATE);
             (18_000.0 * phase.sin()) as i16
@@ -2783,12 +2990,8 @@ fn write_real_320x240_capture(path: &Path) {
     let fps = 10u32;
     let total_ms = 2_000u64;
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
-        w as usize,
-        h as usize,
-        fps,
-        800,
-    ));
+    let mut encoder =
+        RealH264Encoder::with_config(H264EncoderConfig::new(w as usize, h as usize, fps, 800));
     let mut writer = Mp4Writer::create(path, w, h, fps, &MediaTags::default(), &[]).unwrap();
     writer.set_video_config(encoder.avcc_record());
     let track = writer.add_audio(AudioTrackSpec::aac(
@@ -2902,7 +3105,11 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     // and music_video_rip without being clamped to 2.
     run_cli(&["--settings-set", "compute.parallel_encodes=4"], &[]);
     let status_4 = run_cli(&["--memory-budget-status"], &[]);
-    assert_eq!(status_4["runtime"]["parallel_encodes"], json!(4), "{status_4}");
+    assert_eq!(
+        status_4["runtime"]["parallel_encodes"],
+        json!(4),
+        "{status_4}"
+    );
     let req_4 = json!({
         "action": "rip",
         "input": source,
@@ -2911,9 +3118,20 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     })
     .to_string();
     let rip_4 = run_cli(&["--music-video-rip", &req_4], &[]);
-    assert_eq!(rip_4["resource_budget"]["parallel_encodes"], json!(4), "{rip_4}");
-    assert_eq!(rip_4["resource_budget"]["configured_workers"], json!(4), "{rip_4}");
-    assert_eq!(rip_4["resource_budget"]["worker_source"], "setting", "{rip_4}");
+    assert_eq!(
+        rip_4["resource_budget"]["parallel_encodes"],
+        json!(4),
+        "{rip_4}"
+    );
+    assert_eq!(
+        rip_4["resource_budget"]["configured_workers"],
+        json!(4),
+        "{rip_4}"
+    );
+    assert_eq!(
+        rip_4["resource_budget"]["worker_source"], "setting",
+        "{rip_4}"
+    );
     assert_eq!(rip_4["resource_budget"]["workers"], json!(4), "{rip_4}");
     for clip in rip_4["clips"].as_array().unwrap() {
         let p = Path::new(clip["path"].as_str().unwrap());
@@ -2931,8 +3149,15 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     })
     .to_string();
     let det_1 = run_cli(&["--music-video-rip", &req_det1], &[]);
-    assert_eq!(det_1["resource_budget"]["configured_workers"], json!(1), "{det_1}");
-    assert_eq!(det_1["resource_budget"]["worker_source"], "setting", "{det_1}");
+    assert_eq!(
+        det_1["resource_budget"]["configured_workers"],
+        json!(1),
+        "{det_1}"
+    );
+    assert_eq!(
+        det_1["resource_budget"]["worker_source"], "setting",
+        "{det_1}"
+    );
     assert_eq!(det_1["resource_budget"]["workers"], json!(1), "{det_1}");
 
     // 4. CLI --parallel-encodes overrides saved compute.parallel_encodes=1.
@@ -2943,11 +3168,29 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
         "min_clip_ms": 2_500,
     })
     .to_string();
-    let rip_cli5 = run_cli(&["--parallel-encodes", "5", "--music-video-rip", &req_cli5], &[]);
-    assert_eq!(rip_cli5["resource_budget"]["parallel_encodes"], json!(5), "{rip_cli5}");
-    assert_eq!(rip_cli5["resource_budget"]["configured_workers"], json!(5), "{rip_cli5}");
-    assert_eq!(rip_cli5["resource_budget"]["worker_source"], "cli", "{rip_cli5}");
-    assert_eq!(rip_cli5["resource_budget"]["workers"], json!(5), "{rip_cli5}");
+    let rip_cli5 = run_cli(
+        &["--parallel-encodes", "5", "--music-video-rip", &req_cli5],
+        &[],
+    );
+    assert_eq!(
+        rip_cli5["resource_budget"]["parallel_encodes"],
+        json!(5),
+        "{rip_cli5}"
+    );
+    assert_eq!(
+        rip_cli5["resource_budget"]["configured_workers"],
+        json!(5),
+        "{rip_cli5}"
+    );
+    assert_eq!(
+        rip_cli5["resource_budget"]["worker_source"], "cli",
+        "{rip_cli5}"
+    );
+    assert_eq!(
+        rip_cli5["resource_budget"]["workers"],
+        json!(5),
+        "{rip_cli5}"
+    );
 
     // 5. Explicit per-request `workers` is honored directly without any fixed cap
     // (including counts larger than host CPU cores).
@@ -2962,8 +3205,7 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     .to_string();
     let rip_explicit = run_cli(&["--music-video-rip", &req_explicit], &[]);
     assert_eq!(
-        rip_explicit["resource_budget"]["worker_source"],
-        "request",
+        rip_explicit["resource_budget"]["worker_source"], "request",
         "{rip_explicit}"
     );
     assert_eq!(
@@ -2988,10 +3230,18 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     })
     .to_string();
     let rip_perf = run_cli(
-        &["--memory-budget-mode", "performance", "--music-video-rip", &req_perf],
+        &[
+            "--memory-budget-mode",
+            "performance",
+            "--music-video-rip",
+            &req_perf,
+        ],
         &[],
     );
-    assert_eq!(rip_perf["resource_budget"]["mode"], "performance", "{rip_perf}");
+    assert_eq!(
+        rip_perf["resource_budget"]["mode"], "performance",
+        "{rip_perf}"
+    );
     assert_eq!(
         rip_perf["resource_budget"]["configured_workers"],
         json!(host_cores),
@@ -3012,7 +3262,10 @@ fn runtime_worker_controls_and_yolo_honored_on_real_media() {
     .to_string();
     let rip_yolo = run_cli(&["--yolo", "--music-video-rip", &req_yolo], &[]);
     assert_eq!(rip_yolo["resource_budget"]["mode"], "yolo", "{rip_yolo}");
-    assert_eq!(rip_yolo["resource_budget"]["software_caps_lifted"], json!(true));
+    assert_eq!(
+        rip_yolo["resource_budget"]["software_caps_lifted"],
+        json!(true)
+    );
     assert!(rip_yolo["resource_budget"]["ceiling_bytes"].is_null());
     assert_eq!(
         rip_yolo["resource_budget"]["configured_workers"],
@@ -3073,20 +3326,43 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
     .to_string();
     let res_default = run_cli(&["--music-video-rip", &req_default], &[]);
     let receipt = &res_default["execution_receipt"];
-    assert_eq!(receipt["operation"], "music_video_rip_reencode", "{res_default}");
-    assert_eq!(receipt["accelerators_policy_enabled"], json!(true), "{res_default}");
-    assert!(receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15, "{receipt}");
-    assert!(receipt["bytes_processed"].as_u64().unwrap_or(0) > 0, "{receipt}");
+    assert_eq!(
+        receipt["operation"], "music_video_rip_reencode",
+        "{res_default}"
+    );
+    assert_eq!(
+        receipt["accelerators_policy_enabled"],
+        json!(true),
+        "{res_default}"
+    );
+    assert!(
+        receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15,
+        "{receipt}"
+    );
+    assert!(
+        receipt["bytes_processed"].as_u64().unwrap_or(0) > 0,
+        "{receipt}"
+    );
     let clip0_receipt = &res_default["clips"][0]["execution_receipt"];
-    assert_eq!(clip0_receipt["accelerators_policy_enabled"], json!(true), "{clip0_receipt}");
+    assert_eq!(
+        clip0_receipt["accelerators_policy_enabled"],
+        json!(true),
+        "{clip0_receipt}"
+    );
 
     if receipt["hardware_accelerated"].as_bool() == Some(true) {
         assert!(
-            receipt["device_id"].as_str().unwrap_or("").starts_with("gpu:"),
+            receipt["device_id"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("gpu:"),
             "{receipt}"
         );
         assert!(
-            receipt["engine"].as_str().unwrap_or("").starts_with("hw-h264-"),
+            receipt["engine"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("hw-h264-"),
             "{receipt}"
         );
         assert_eq!(receipt["fallback_used"], json!(false), "{receipt}");
@@ -3107,8 +3383,14 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
     // Confirm the produced MP4 clip is structurally valid and has video + audio.
     let out_mp4 = Path::new(res_default["clips"][0]["path"].as_str().unwrap());
     let out_tracks = mp4::read_tracks(out_mp4).expect("re-encoded MP4 parses cleanly");
-    let out_video = out_tracks.iter().find(|t| t.is_video()).expect("video track");
-    assert!(!out_video.avcc_record.is_empty(), "avcC record must be populated");
+    let out_video = out_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("video track");
+    assert!(
+        !out_video.avcc_record.is_empty(),
+        "avcC record must be populated"
+    );
     assert!(out_video.sizes.len() >= 15);
     assert!(out_tracks.iter().any(|t| t.is_audio()));
 
@@ -3134,10 +3416,18 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
         ],
     );
     let fb_receipt = &res_fb["execution_receipt"];
-    assert_eq!(fb_receipt["accelerators_policy_enabled"], json!(true), "{fb_receipt}");
+    assert_eq!(
+        fb_receipt["accelerators_policy_enabled"],
+        json!(true),
+        "{fb_receipt}"
+    );
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(fb_receipt["hardware_accelerated"], json!(false), "{fb_receipt}");
+        assert_eq!(
+            fb_receipt["hardware_accelerated"],
+            json!(false),
+            "{fb_receipt}"
+        );
         assert_eq!(fb_receipt["device_id"], "cpu:0", "{fb_receipt}");
         assert_eq!(fb_receipt["fallback_used"], json!(true), "{fb_receipt}");
         assert!(
@@ -3177,10 +3467,22 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
         &[],
     );
     let cpu_receipt = &res_cpu_mkv["execution_receipt"];
-    assert_eq!(cpu_receipt["accelerators_policy_enabled"], json!(false), "{cpu_receipt}");
-    assert_eq!(cpu_receipt["hardware_accelerated"], json!(false), "{cpu_receipt}");
+    assert_eq!(
+        cpu_receipt["accelerators_policy_enabled"],
+        json!(false),
+        "{cpu_receipt}"
+    );
+    assert_eq!(
+        cpu_receipt["hardware_accelerated"],
+        json!(false),
+        "{cpu_receipt}"
+    );
     assert_eq!(cpu_receipt["device_id"], "cpu:0", "{cpu_receipt}");
-    assert_eq!(cpu_receipt["host_device_transfers"], json!(0), "{cpu_receipt}");
+    assert_eq!(
+        cpu_receipt["host_device_transfers"],
+        json!(0),
+        "{cpu_receipt}"
+    );
     assert_eq!(cpu_receipt["fallback_used"], json!(false), "{cpu_receipt}");
     assert!(
         cpu_receipt["fallback_reason"]
@@ -3190,7 +3492,10 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
     );
     let out_mkv = Path::new(res_cpu_mkv["clips"][0]["path"].as_str().unwrap());
     let mkv_meta = mkv::read_mkv_metadata(out_mkv).expect("re-encoded MKV parses cleanly");
-    assert!(mkv_meta.tracks.iter().any(|t| t.track_type == 1 && !t.codec_private.is_empty()));
+    assert!(mkv_meta
+        .tracks
+        .iter()
+        .any(|t| t.track_type == 1 && !t.codec_private.is_empty()));
 
     // 4. Re-encode MKV -> MP4 via default R20 accelerator scheduling path and
     // verify truthful execution receipt is propagated through PictureEncoder.
@@ -3206,9 +3511,19 @@ fn reencode_uses_accelerator_scheduling_and_truthful_cpu_fallback_on_real_media(
     .to_string();
     let res_mkv_to_mp4 = run_cli(&["--music-video-rip", &req_mkv_to_mp4], &[]);
     let m2m_receipt = &res_mkv_to_mp4["execution_receipt"];
-    assert_eq!(m2m_receipt["accelerators_policy_enabled"], json!(true), "{m2m_receipt}");
-    assert!(m2m_receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15, "{m2m_receipt}");
-    assert!(m2m_receipt["bytes_processed"].as_u64().unwrap_or(0) > 0, "{m2m_receipt}");
+    assert_eq!(
+        m2m_receipt["accelerators_policy_enabled"],
+        json!(true),
+        "{m2m_receipt}"
+    );
+    assert!(
+        m2m_receipt["frames_encoded"].as_u64().unwrap_or(0) >= 15,
+        "{m2m_receipt}"
+    );
+    assert!(
+        m2m_receipt["bytes_processed"].as_u64().unwrap_or(0) > 0,
+        "{m2m_receipt}"
+    );
 }
 
 #[test]
@@ -3308,7 +3623,11 @@ fn multi_gop_parallel_detect_matches_sequential_bit_exact_and_scales_workers() {
     // via DISC_MUSIC_TEST_REAL_MP4 (never required for ordinary offline CI runs).
     if let Some(real_path) = std::env::var_os("DISC_MUSIC_TEST_REAL_MP4") {
         let real_path = PathBuf::from(real_path);
-        assert!(real_path.is_file(), "real test recording not found: {}", real_path.display());
+        assert!(
+            real_path.is_file(),
+            "real test recording not found: {}",
+            real_path.display()
+        );
         let started = std::time::Instant::now();
         let report = music_video_rip::operation(&json!({
             "action": "detect",

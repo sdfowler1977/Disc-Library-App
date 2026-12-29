@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::memory_budget::{BudgetPolicy, ResourceMode, UNBOUNDED_CEILING};
 use audio_codecs::PcmTrack;
 use stream::{
-    detect_format, decode_input, render_output, resolve_output_format, InputFormat, OutputFormat,
+    decode_input, detect_format, render_output, resolve_output_format, InputFormat, OutputFormat,
     R, READABLE_FORMATS, WRITABLE_FORMATS,
 };
 use tags::{read_input_tags, tag_form, TrackTags};
@@ -241,8 +241,8 @@ struct SplitRequest {
 /// reports what happened. Invalid input is refused with the reason and
 /// writes nothing.
 pub fn operation(input: &Value) -> R<Value> {
-    let request: SplitRequest = serde_json::from_value(input.clone())
-        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    let request: SplitRequest =
+        serde_json::from_value(input.clone()).map_err(|e| format!("audio_track_splitter: {e}"))?;
     let policy = policy_from(&request)?;
     match request.action.as_deref().unwrap_or("analyze") {
         "analyze" => analyze(&request, &policy),
@@ -257,8 +257,8 @@ pub fn operation(input: &Value) -> R<Value> {
 
 /// Validate the detector policy without loading media or running an action.
 pub fn validate_policy(input: &Value) -> R<()> {
-    let request: SplitRequest = serde_json::from_value(input.clone())
-        .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    let request: SplitRequest =
+        serde_json::from_value(input.clone()).map_err(|e| format!("audio_track_splitter: {e}"))?;
     policy_from(&request).map(|_| ())
 }
 
@@ -303,7 +303,14 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
         OutputFormat::from_option(format).map_err(|e| format!("audio_track_splitter: {e}"))?;
     }
     if let Some(template) = request.name_template.as_deref() {
-        render_name("audio_track_splitter", template, 1, "title", "artist", "album")?;
+        render_name(
+            "audio_track_splitter",
+            template,
+            1,
+            "title",
+            "artist",
+            "album",
+        )?;
     }
     Ok(())
 }
@@ -418,11 +425,7 @@ fn split_worker_count(policy: &BudgetPolicy, plan_count: usize) -> usize {
 }
 
 /// Format the active R16 resource budget summary reported by splitter actions.
-fn resource_budget_summary(
-    policy: &BudgetPolicy,
-    workers: usize,
-    batches: Option<usize>,
-) -> Value {
+fn resource_budget_summary(policy: &BudgetPolicy, workers: usize, batches: Option<usize>) -> Value {
     let limits = policy.runtime_limits();
     let ceiling = policy.system_ceiling();
     let mut obj = Map::new();
@@ -481,7 +484,9 @@ fn estimate_track_working_bytes(
         | OutputFormat::M4b
         | OutputFormat::Source => 1,
     };
-    let encoded_est = samples.saturating_mul(bytes_per_sample).saturating_add(65_536);
+    let encoded_est = samples
+        .saturating_mul(bytes_per_sample)
+        .saturating_add(65_536);
     pcm_slice.saturating_add(encoded_est)
 }
 
@@ -579,7 +584,10 @@ fn load(path: &str, read_tags: bool, policy: &BudgetPolicy) -> R<Loaded> {
                 Some(3) => Some("mp3".to_owned()),
                 _ => None,
             };
-            (codec, decode_input(InputFormat::Mp3, &bytes, Path::new(path))?)
+            (
+                codec,
+                decode_input(InputFormat::Mp3, &bytes, Path::new(path))?,
+            )
         }
         other => (None, decode_input(other, &bytes, Path::new(path))?),
     };
@@ -590,8 +598,7 @@ fn load(path: &str, read_tags: bool, policy: &BudgetPolicy) -> R<Loaded> {
     if track.frames() == 0 {
         return Err(format!("{path}: the file decoded to zero audio frames"));
     }
-    let pcm_bytes = (track.samples.len() as u64)
-        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let pcm_bytes = (track.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
     let pcm_lease = acquire_budget(policy, "pcm", pcm_bytes)?;
     Ok(Loaded {
         path: path.to_owned(),
@@ -757,10 +764,10 @@ pub fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Bounda
                 }
                 let frame = index as u64 * window_frames + window_frames / 2;
                 // A floor inside an already found gap carries no extra cut.
-                if boundaries
-                    .iter()
-                    .any(|b| b.gap.is_some_and(|(start, end)| frame >= start && frame < end))
-                {
+                if boundaries.iter().any(|b| {
+                    b.gap
+                        .is_some_and(|(start, end)| frame >= start && frame < end)
+                }) {
                     continue;
                 }
                 boundaries.push(Boundary {
@@ -788,7 +795,9 @@ pub fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Bounda
     };
     for boundary in boundaries.iter_mut() {
         if let Some((start, end)) = boundary.gap {
-            if let Some(position) = pending.iter().position(|&frame| frame > start && frame < end)
+            if let Some(position) = pending
+                .iter()
+                .position(|&frame| frame > start && frame < end)
             {
                 boundary.frame = pending.remove(position);
                 boundary.kind = BoundaryKind::Manual;
@@ -933,15 +942,18 @@ fn render_placeholder(
 pub fn sanitize_name(name: &str) -> String {
     let mut cleaned = String::with_capacity(name.len());
     for character in name.chars() {
-        cleaned.push(if character.is_control()
-            || matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) {
-            ' '
-        } else {
-            character
-        });
+        cleaned.push(
+            if character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+            {
+                ' '
+            } else {
+                character
+            },
+        );
     }
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -1139,7 +1151,12 @@ fn stage_sibling_temp(target: &Path, bytes: &[u8]) -> R<PathBuf> {
                 return Ok(candidate);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("Cannot stage temp file for {}: {err}", target.display())),
+            Err(err) => {
+                return Err(format!(
+                    "Cannot stage temp file for {}: {err}",
+                    target.display()
+                ))
+            }
         }
     }
     Err(format!(
@@ -1853,7 +1870,11 @@ mod tests {
                 pos += size;
             }
             assert!(saw_mdat, "missing mdat box");
-            assert_eq!(pos, bytes.len(), "mdat box size must cover entire payload through EOF");
+            assert_eq!(
+                pos,
+                bytes.len(),
+                "mdat box size must cover entire payload through EOF"
+            );
         }
     }
 
@@ -2037,7 +2058,8 @@ mod tests {
                 payload_s24le.push(((q >> 16) & 0xFF) as u8);
             }
         }
-        let mkv_24le = build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 2, Some(24), &[payload_s24le]);
+        let mkv_24le =
+            build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 2, Some(24), &[payload_s24le]);
         let dec_24le = mkv_audio::read_mkv_audio(&mkv_24le).expect("24-bit LE MKV PCM decoded");
         assert_eq!(dec_24le.track.bit_depth, 24);
         assert!(!dec_24le.track.float);
@@ -2051,7 +2073,10 @@ mod tests {
             .zip(&expected_s24le)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err_24le < 1e-5, "24-bit LE max sample error too high: {max_err_24le}");
+        assert!(
+            max_err_24le < 1e-5,
+            "24-bit LE max sample error too high: {max_err_24le}"
+        );
 
         // 2. 24-bit big-endian mono PCM
         let mut expected_mono = Vec::with_capacity(frames);
@@ -2077,7 +2102,8 @@ mod tests {
             payload_f64le.extend_from_slice(&s64.to_le_bytes());
         }
 
-        let mkv_24be = build_mkv_audio_test("A_PCM/INT/BIG", 48_000.0, 1, Some(24), &[payload_s24be]);
+        let mkv_24be =
+            build_mkv_audio_test("A_PCM/INT/BIG", 48_000.0, 1, Some(24), &[payload_s24be]);
         let dec_24be = mkv_audio::read_mkv_audio(&mkv_24be).expect("24-bit BE MKV PCM decoded");
         assert_eq!(dec_24be.track.bit_depth, 24);
         assert!(!dec_24be.track.float);
@@ -2089,10 +2115,14 @@ mod tests {
             .zip(&expected_mono)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err_24be < 1e-5, "24-bit BE max sample error too high: {max_err_24be}");
+        assert!(
+            max_err_24be < 1e-5,
+            "24-bit BE max sample error too high: {max_err_24be}"
+        );
 
         // 3. 32-bit little-endian integer PCM
-        let mkv_32le = build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 1, Some(32), &[payload_s32le]);
+        let mkv_32le =
+            build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 1, Some(32), &[payload_s32le]);
         let dec_32le = mkv_audio::read_mkv_audio(&mkv_32le).expect("32-bit int MKV PCM decoded");
         assert_eq!(dec_32le.track.bit_depth, 32);
         assert!(!dec_32le.track.float);
@@ -2104,10 +2134,14 @@ mod tests {
             .zip(&expected_mono)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err_32le < 1e-5, "32-bit int max sample error too high: {max_err_32le}");
+        assert!(
+            max_err_32le < 1e-5,
+            "32-bit int max sample error too high: {max_err_32le}"
+        );
 
         // 4. 32-bit IEEE float PCM
-        let mkv_f32 = build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(32), &[payload_f32le]);
+        let mkv_f32 =
+            build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(32), &[payload_f32le]);
         let dec_f32 = mkv_audio::read_mkv_audio(&mkv_f32).expect("32-bit float MKV PCM decoded");
         assert_eq!(dec_f32.track.bit_depth, 32);
         assert!(dec_f32.track.float);
@@ -2119,10 +2153,14 @@ mod tests {
             .zip(&expected_mono)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err_f32 < 1e-6, "32-bit float max sample error too high: {max_err_f32}");
+        assert!(
+            max_err_f32 < 1e-6,
+            "32-bit float max sample error too high: {max_err_f32}"
+        );
 
         // 5. 64-bit IEEE float PCM
-        let mkv_f64 = build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(64), &[payload_f64le]);
+        let mkv_f64 =
+            build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(64), &[payload_f64le]);
         let dec_f64 = mkv_audio::read_mkv_audio(&mkv_f64).expect("64-bit float MKV PCM decoded");
         assert_eq!(dec_f64.track.bit_depth, 64);
         assert!(dec_f64.track.float);
@@ -2134,7 +2172,10 @@ mod tests {
             .zip(&expected_mono)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err_f64 < 1e-6, "64-bit float max sample error too high: {max_err_f64}");
+        assert!(
+            max_err_f64 < 1e-6,
+            "64-bit float max sample error too high: {max_err_f64}"
+        );
     }
 
     #[test]
@@ -2211,12 +2252,9 @@ mod tests {
         let parsed_vorbis = tags::parse_ogg_tags(&vorbis_bytes).expect("vorbis tags parsed");
         assert_eq!(parsed_vorbis.comment.as_deref(), Some("OrigDescComment"));
 
-        let opus_bytes = audio_codecs::opus::encode_ogg_opus(
-            std::slice::from_ref(&track),
-            128,
-            &raw_fields,
-        )
-        .unwrap();
+        let opus_bytes =
+            audio_codecs::opus::encode_ogg_opus(std::slice::from_ref(&track), 128, &raw_fields)
+                .unwrap();
         let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
         assert_eq!(parsed_opus.comment.as_deref(), Some("OrigDescComment"));
     }
@@ -2303,8 +2341,9 @@ mod tests {
             ("track_sheet", json!(true)),
             ("silence_threshold_db", Value::Null),
         ] {
-            let err = validate_default_field(field, value.clone())
-                .expect_err(&format!("invalid dotted field {field}={value} must be refused"));
+            let err = validate_default_field(field, value.clone()).expect_err(&format!(
+                "invalid dotted field {field}={value} must be refused"
+            ));
             assert!(
                 err.contains("audio_track_splitter:"),
                 "error names operation for {field}={value}: {err}"
@@ -2404,12 +2443,9 @@ mod tests {
         assert_eq!(parsed_vorbis.disc_number, Some(1));
         assert_eq!(parsed_vorbis.disc_total, Some(2));
 
-        let opus_bytes = audio_codecs::opus::encode_ogg_opus(
-            std::slice::from_ref(&track),
-            128,
-            &reverse_fields,
-        )
-        .unwrap();
+        let opus_bytes =
+            audio_codecs::opus::encode_ogg_opus(std::slice::from_ref(&track), 128, &reverse_fields)
+                .unwrap();
         let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
         assert_eq!(parsed_opus.track_number, Some(3));
         assert_eq!(parsed_opus.track_total, Some(9));
@@ -2540,7 +2576,12 @@ mod tests {
                 b
             });
             let stts = iso_full_box(b"stts", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3, 232]);
-            let stsc = iso_full_box(b"stsc", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+            let stsc = iso_full_box(
+                b"stsc",
+                0,
+                0,
+                &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+            );
             let mut stsz_body = vec![0u8; 8];
             stsz_body[4..8].copy_from_slice(&1u32.to_be_bytes());
             stsz_body.extend_from_slice(&(video_payload.len() as u32).to_be_bytes());
@@ -2675,10 +2716,8 @@ mod tests {
 
     fn unit_scratch(label: &str) -> PathBuf {
         let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "ats-unit-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ats-unit-{label}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create unit scratch dir");
         dir
@@ -2695,7 +2734,10 @@ mod tests {
             ("mov-faststart", true, false, "mov"),
         ] {
             let (raw, expected_mdat) = build_video_plus_audio_iso(quicktime, moov_after_mdat);
-            assert!(mp4_audio::mp4_has_video_track(&raw), "{label} starts with vide");
+            assert!(
+                mp4_audio::mp4_has_video_track(&raw),
+                "{label} starts with vide"
+            );
             let file_path = dir.join(format!("{label}.{ext}"));
             std::fs::write(&file_path, &raw).unwrap();
 
@@ -2781,7 +2823,10 @@ mod tests {
             assert!(mp4_audio::mp4_has_video_track(&stripped));
             assert_eq!(extract_mdat_payload(&stripped), expected_mdat);
             let stripped_tags = mp4_audio::read_mp4_tags(&stripped).unwrap_or_default();
-            assert!(stripped_tags.is_empty(), "managed playback tags must be stripped");
+            assert!(
+                stripped_tags.is_empty(),
+                "managed playback tags must be stripped"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2896,8 +2941,8 @@ mod tests {
         let pcm = test_pcm(48_000, 2, 12_000, 440.0);
 
         // 1. M4A (AAC-LC): mdat bytes must be 100% identical after tagging!
-        let m4a_in = mp4_audio::write_m4a(&pcm, &TrackTags::default(), mp4_audio::M4aCodec::Aac, 0)
-            .unwrap();
+        let m4a_in =
+            mp4_audio::write_m4a(&pcm, &TrackTags::default(), mp4_audio::M4aCodec::Aac, 0).unwrap();
         let mdat_before = extract_mdat_payload(&m4a_in);
         let m4a_path = dir.join("song.m4a");
         std::fs::write(&m4a_path, &m4a_in).unwrap();
@@ -2914,7 +2959,10 @@ mod tests {
             "M4A mdat must be byte-identical after tag"
         );
         assert_eq!(
-            mp4_audio::read_mp4_tags(&m4a_after).unwrap().title.as_deref(),
+            mp4_audio::read_mp4_tags(&m4a_after)
+                .unwrap()
+                .title
+                .as_deref(),
             Some("Lossless M4A Tag")
         );
 
@@ -3174,12 +3222,15 @@ mod tests {
         let mut samples = Vec::new();
         for (idx, freq) in [220.0f64, 330.0, 440.0].into_iter().enumerate() {
             for i in 0..rate as usize {
-                let s = (std::f64::consts::TAU * freq * i as f64 / f64::from(rate)).sin() as f32
-                    * 0.5;
+                let s =
+                    (std::f64::consts::TAU * freq * i as f64 / f64::from(rate)).sin() as f32 * 0.5;
                 samples.push(s);
             }
             if idx < 2 {
-                samples.extend(std::iter::repeat_n(0.0f32, (0.8 * f64::from(rate)) as usize));
+                samples.extend(std::iter::repeat_n(
+                    0.0f32,
+                    (0.8 * f64::from(rate)) as usize,
+                ));
             }
         }
         let mut track = PcmTrack::new(rate, 1, samples);
@@ -3202,7 +3253,10 @@ mod tests {
             "output_format": "wav"
         }))
         .expect_err("over-ceiling Standard split must refuse cleanly");
-        assert!(err.contains("memory budget ceiling"), "unexpected error: {err}");
+        assert!(
+            err.contains("memory budget ceiling"),
+            "unexpected error: {err}"
+        );
         assert!(!refused_dir.exists(), "refused split must create no output");
 
         // 2. Intermediate ceiling in Standard mode fits PCM + 1 track batch at a time (batches > 1).
@@ -3318,10 +3372,7 @@ mod tests {
             "manual_splits": [{"seconds": 1.0, "bogus": 999}]
         }))
         .expect_err("unknown field in ManualPoint::Named must be rejected");
-        assert!(
-            !err.trim().is_empty(),
-            "rejection error must be non-empty"
-        );
+        assert!(!err.trim().is_empty(), "rejection error must be non-empty");
 
         // Missing required `seconds` field must also be rejected.
         operation(&json!({

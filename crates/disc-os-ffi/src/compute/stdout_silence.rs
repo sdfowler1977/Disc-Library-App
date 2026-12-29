@@ -557,7 +557,9 @@ mod tests {
     #[test]
     fn qnn_stdout_silence_policy_matches_verbose_opt_in() {
         assert!(qnn_stdout_silence_for(None));
-        for silenced in ["", "   ", "error", "warn", "info", "debug", "1", "true", "0"] {
+        for silenced in [
+            "", "   ", "error", "warn", "info", "debug", "1", "true", "0",
+        ] {
             assert!(
                 qnn_stdout_silence_for(Some(silenced)),
                 "expected stdout silencing enabled for {silenced:?}"
@@ -707,7 +709,9 @@ mod tests {
             }
         }
         assert!(
-            concurrent_out.lines().any(|l| l == "CONCURRENT_RESTORED_C_MARKER")
+            concurrent_out
+                .lines()
+                .any(|l| l == "CONCURRENT_RESTORED_C_MARKER")
                 && concurrent_out
                     .lines()
                     .any(|l| l == "CONCURRENT_RESTORED_RUST_MARKER"),

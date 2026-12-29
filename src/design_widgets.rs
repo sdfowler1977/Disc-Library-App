@@ -23,8 +23,7 @@ use std::sync::OnceLock;
 pub const VIEWPORT_SOURCE: &str =
     include_str!("../design/widgets/viewport.disc-library.preview.dzv3");
 /// The serve controls declaration, compiled into the binary.
-pub const SERVE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.serve.dzv3");
+pub const SERVE_SOURCE: &str = include_str!("../design/widgets/widget.disc-library.serve.dzv3");
 
 /// The source format every declaration this program reads carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
@@ -215,7 +214,6 @@ impl Node {
     }
 }
 
-
 /// A parsed widget declaration.
 #[derive(Clone, Debug)]
 pub struct Declaration {
@@ -298,10 +296,13 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .unwrap_or_else(|error| {
-                panic!("the preview viewport declaration is unreadable: {error}")
-            })
+        parse_runtime(
+            VIEWPORT_SOURCE,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .unwrap_or_else(|error| panic!("the preview viewport declaration is unreadable: {error}"))
     })
 }
 
@@ -332,8 +333,7 @@ pub fn parse_runtime(
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
-    let (declaration, _object) =
-        parse_structural(source, catalog, catalog_name, surface_class)?;
+    let (declaration, _object) = parse_structural(source, catalog, catalog_name, surface_class)?;
     Ok(declaration)
 }
 
@@ -353,23 +353,47 @@ fn parse_structural(
     let format = object.get("format").and_then(Value::as_str);
     check(
         format == Some(SOURCE_FORMAT),
-        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")),
+        &format!(
+            "{id} declares format {:?}, not {SOURCE_FORMAT}",
+            object.get("format")
+        ),
     )?;
-    check(object.get("declaration_kind").and_then(Value::as_str) == Some("widget"), &format!("{id} is not declared as a widget"))?;
-    check(object.get("surface_class").and_then(Value::as_str) == Some(surface_class), &format!("{id} declares surface class {:?}, not {surface_class}", object.get("surface_class")))?;
+    check(
+        object.get("declaration_kind").and_then(Value::as_str) == Some("widget"),
+        &format!("{id} is not declared as a widget"),
+    )?;
+    check(
+        object.get("surface_class").and_then(Value::as_str) == Some(surface_class),
+        &format!(
+            "{id} declares surface class {:?}, not {surface_class}",
+            object.get("surface_class")
+        ),
+    )?;
 
     let host = object
         .get("host_contract")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{id} declares no host contract"))?;
-    check(host.get("surface_identity").and_then(Value::as_str) == Some(id.as_str()), &format!("{id} and its host contract disagree on the surface identity"))?;
+    check(
+        host.get("surface_identity").and_then(Value::as_str) == Some(id.as_str()),
+        &format!("{id} and its host contract disagree on the surface identity"),
+    )?;
     let slots_contract = host
         .get("slot_catalog")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{id} declares no slot catalog"))?;
-    check(slots_contract.get("catalog").and_then(Value::as_str) == Some(catalog_name), &format!("{id} claims {:?} instead of {catalog_name}", slots_contract.get("catalog")))?;
-    check(slots_contract.get("schema_version").and_then(Value::as_i64)
-            == Some(CATALOG_SCHEMA_VERSION as i64), &format!("{id} claims a slot catalog schema that is not {CATALOG_SCHEMA_VERSION}"))?;
+    check(
+        slots_contract.get("catalog").and_then(Value::as_str) == Some(catalog_name),
+        &format!(
+            "{id} claims {:?} instead of {catalog_name}",
+            slots_contract.get("catalog")
+        ),
+    )?;
+    check(
+        slots_contract.get("schema_version").and_then(Value::as_i64)
+            == Some(CATALOG_SCHEMA_VERSION as i64),
+        &format!("{id} claims a slot catalog schema that is not {CATALOG_SCHEMA_VERSION}"),
+    )?;
 
     let slots = parse_slots(object, catalog)?;
     let mut nodes = Vec::new();
@@ -403,8 +427,7 @@ pub fn parse(
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
-    let (mut declaration, object) =
-        parse_structural(source, catalog, catalog_name, surface_class)?;
+    let (mut declaration, object) = parse_structural(source, catalog, catalog_name, surface_class)?;
     let id = &declaration.id;
     let labels = &mut declaration.labels;
     for scenario in object
@@ -428,8 +451,20 @@ pub fn parse(
         }
     }
     for label in labels.iter() {
-        check(forbidden_label(label).is_none(), &format!("{id} carries the label {:?}, which is not a neutral domain label", label))?;
-        check(version_number(label).is_none(), &format!("{id} carries the version {:?} in user-facing text", version_number(label)))?;
+        check(
+            forbidden_label(label).is_none(),
+            &format!(
+                "{id} carries the label {:?}, which is not a neutral domain label",
+                label
+            ),
+        )?;
+        check(
+            version_number(label).is_none(),
+            &format!(
+                "{id} carries the version {:?} in user-facing text",
+                version_number(label)
+            ),
+        )?;
     }
 
     check_digest(&object)?;
@@ -442,7 +477,14 @@ fn parse_slots(object: &Value, catalog: &[CatalogSlot]) -> Result<Vec<Slot>, Str
         .get("slots")
         .and_then(Value::as_array)
         .ok_or("the declaration declares no slots")?;
-    check(declared.len() == catalog.len(), &format!("the declaration declares {} slots, the catalog declares {}", declared.len(), catalog.len()))?;
+    check(
+        declared.len() == catalog.len(),
+        &format!(
+            "the declaration declares {} slots, the catalog declares {}",
+            declared.len(),
+            catalog.len()
+        ),
+    )?;
     let mut slots = Vec::with_capacity(catalog.len());
     for (index, entry) in declared.iter().enumerate() {
         let expected = catalog[index];
@@ -450,20 +492,44 @@ fn parse_slots(object: &Value, catalog: &[CatalogSlot]) -> Result<Vec<Slot>, Str
             return Err("a declared slot is not an object".to_owned());
         }
         let id = required(entry, "id")?;
-        check(id == expected.id, &format!("slot {index} is {id}, the catalog declares {}", expected.id))?;
+        check(
+            id == expected.id,
+            &format!("slot {index} is {id}, the catalog declares {}", expected.id),
+        )?;
         let kind = required(entry, "type")?;
-        check(kind == expected.kind, &format!("slot {id} is typed {kind}, not {}", expected.kind))?;
+        check(
+            kind == expected.kind,
+            &format!("slot {id} is typed {kind}, not {}", expected.kind),
+        )?;
         let order = number(entry, "order")?;
-        check(order == expected.order, &format!("slot {id} is ordered {order}, not {}", expected.order))?;
+        check(
+            order == expected.order,
+            &format!("slot {id} is ordered {order}, not {}", expected.order),
+        )?;
         let minimum = number(entry, "min_count")?;
-        check(minimum == expected.minimum, &format!("slot {id} holds at least {minimum}, the catalog says {}", expected.minimum))?;
+        check(
+            minimum == expected.minimum,
+            &format!(
+                "slot {id} holds at least {minimum}, the catalog says {}",
+                expected.minimum
+            ),
+        )?;
         let maximum = number(entry, "max_count")?;
-        check(maximum == expected.maximum, &format!("slot {id} holds at most {maximum}, the catalog says {}", expected.maximum))?;
+        check(
+            maximum == expected.maximum,
+            &format!(
+                "slot {id} holds at most {maximum}, the catalog says {}",
+                expected.maximum
+            ),
+        )?;
         let optional = entry
             .get("optional")
             .and_then(Value::as_bool)
             .ok_or_else(|| format!("slot {id} declares no optional flag"))?;
-        check(optional == expected.optional, &format!("slot {id} has the wrong optional flag"))?;
+        check(
+            optional == expected.optional,
+            &format!("slot {id} has the wrong optional flag"),
+        )?;
         let nesting = entry
             .get("allowed_nesting")
             .and_then(Value::as_array)
@@ -471,12 +537,18 @@ fn parse_slots(object: &Value, catalog: &[CatalogSlot]) -> Result<Vec<Slot>, Str
         let nesting: Vec<String> = nesting
             .iter()
             .map(|item| {
-                item.as_str().map(str::to_owned).ok_or_else(|| {
-                    format!("slot {id} declares a nesting class that is not text")
-                })
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("slot {id} declares a nesting class that is not text"))
             })
             .collect::<Result<_, String>>()?;
-        check(nesting == expected.nesting, &format!("slot {id} nests {nesting:?}, the catalog says {:?}", expected.nesting))?;
+        check(
+            nesting == expected.nesting,
+            &format!(
+                "slot {id} nests {nesting:?}, the catalog says {:?}",
+                expected.nesting
+            ),
+        )?;
         slots.push(Slot {
             id: id.to_owned(),
             kind: kind.to_owned(),
@@ -522,7 +594,10 @@ fn build(tree: &Value, nodes: &mut Vec<Node>, labels: &mut Vec<String>) -> Resul
         .unwrap_or_default();
     let semantics = node.get("semantics").and_then(Value::as_object);
     for key in ["name", "description"] {
-        if let Some(text) = semantics.and_then(|item| item.get(key)).and_then(Value::as_str) {
+        if let Some(text) = semantics
+            .and_then(|item| item.get(key))
+            .and_then(Value::as_str)
+        {
             labels.push(text.to_owned());
         }
     }
@@ -554,7 +629,10 @@ fn build(tree: &Value, nodes: &mut Vec<Node>, labels: &mut Vec<String>) -> Resul
     let children = nodes[index].children.clone();
     let mut orders: Vec<i32> = children.iter().map(|&child| nodes[child].order).collect();
     orders.sort();
-    check(orders.windows(2).all(|pair| pair[0] < pair[1]), &format!("{id} declares child orders that repeat"))?;
+    check(
+        orders.windows(2).all(|pair| pair[0] < pair[1]),
+        &format!("{id} declares child orders that repeat"),
+    )?;
     Ok(index)
 }
 
@@ -609,18 +687,42 @@ fn check_bounds(declaration: &Declaration) -> Result<(), String> {
         if index == declaration.root {
             continue;
         }
-        check(declaration.slot(&node.slot).is_some(), &format!("{} binds a node to the undeclared slot {}", declaration.id, node.slot))?;
+        check(
+            declaration.slot(&node.slot).is_some(),
+            &format!(
+                "{} binds a node to the undeclared slot {}",
+                declaration.id, node.slot
+            ),
+        )?;
     }
     for slot in &declaration.slots {
         let count = declaration.slot_children(&slot.id).len() as i32;
-        check(count >= slot.minimum, &format!("{} holds {} {} children, the catalog requires at least {}", declaration.id, count, slot.id, slot.minimum))?;
-        check(count <= slot.maximum, &format!("{} holds {} {} children, the catalog allows at most {}", declaration.id, count, slot.id, slot.maximum))?;
+        check(
+            count >= slot.minimum,
+            &format!(
+                "{} holds {} {} children, the catalog requires at least {}",
+                declaration.id, count, slot.id, slot.minimum
+            ),
+        )?;
+        check(
+            count <= slot.maximum,
+            &format!(
+                "{} holds {} {} children, the catalog allows at most {}",
+                declaration.id, count, slot.id, slot.maximum
+            ),
+        )?;
     }
     let mut seen = Vec::new();
     for node in &declaration.nodes {
-        check(!seen.contains(&node.id), &format!("{} declares the node {} twice", declaration.id, node.id))?;
+        check(
+            !seen.contains(&node.id),
+            &format!("{} declares the node {} twice", declaration.id, node.id),
+        )?;
         seen.push(node.id.clone());
-        check(!node.kind.is_empty() && !node.widget_class.is_empty(), &format!("{} declares a node without a type", declaration.id))?;
+        check(
+            !node.kind.is_empty() && !node.widget_class.is_empty(),
+            &format!("{} declares a node without a type", declaration.id),
+        )?;
     }
     Ok(())
 }
@@ -640,7 +742,10 @@ fn check_digest(object: &Value) -> Result<(), String> {
     let mut digest = Sha256::new();
     digest.update(canonical.as_bytes());
     let computed = format!("sha256:{}", hex(&digest.finalize()));
-    check(computed == declared, "the declared digest is not the digest of the document")?;
+    check(
+        computed == declared,
+        "the declared digest is not the digest of the document",
+    )?;
     Ok(())
 }
 
@@ -656,14 +761,16 @@ fn hex(bytes: &[u8]) -> String {
 /// Check that a stable identifier is the identifier form the catalog requires.
 fn check_stable_id(id: &str, stable_id: &str) -> Result<(), String> {
     let characters: Vec<char> = stable_id.chars().collect();
-    check(characters.len() == 36
-            && [8, 13, 18, 23].iter().all(|index| characters[*index] == '-')
-            && characters
+    check(
+        characters.len() == 36
+            && [8, 13, 18, 23]
                 .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }), &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"))?;
+                .all(|index| characters[*index] == '-')
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
+        &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"),
+    )?;
     Ok(())
 }
 
@@ -771,7 +878,11 @@ mod tests {
         assert_eq!(declaration.catalog, VIEWPORT_WIDGET_CATALOG);
         assert_eq!(declaration.schema_version, CATALOG_SCHEMA_VERSION);
         assert_eq!(
-            declaration.slots.iter().map(|slot| slot.id.as_str()).collect::<Vec<_>>(),
+            declaration
+                .slots
+                .iter()
+                .map(|slot| slot.id.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "scene",
                 "media",
@@ -823,9 +934,7 @@ mod tests {
                     );
                 }
                 assert!(!node.id.is_empty());
-                assert!(
-                    node.kind.starts_with("component.") || node.kind.starts_with("resource.")
-                );
+                assert!(node.kind.starts_with("component.") || node.kind.starts_with("resource."));
             }
         }
     }
@@ -835,7 +944,13 @@ mod tests {
         let declaration = viewport();
         for slot in &declaration.slots {
             let held = declaration.slot_children(&slot.id).len() as i32;
-            assert!(held >= slot.minimum, "{} holds {} {}", declaration.id, slot.id, held);
+            assert!(
+                held >= slot.minimum,
+                "{} holds {} {}",
+                declaration.id,
+                slot.id,
+                held
+            );
             assert!(held <= slot.maximum);
         }
         assert_eq!(declaration.slot_children("controls").len(), 1);
@@ -847,8 +962,13 @@ mod tests {
     #[test]
     fn a_declaration_outside_its_catalog_is_refused() {
         let broken = VIEWPORT_SOURCE.replacements("min_count\": 1", "min_count\": 2");
-        let error = parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .expect_err("a slot that holds two controls is outside the catalog");
+        let error = parse(
+            &broken,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .expect_err("a slot that holds two controls is outside the catalog");
         assert!(error.contains("holds at least"), "{error}");
 
         let unknown = parse(
@@ -864,7 +984,12 @@ mod tests {
     #[test]
     fn runtime_layout_needs_no_digest_or_acceptance_scenarios() {
         for (source, slots, catalog, class) in [
-            (VIEWPORT_SOURCE, &VIEWPORT_WIDGET[..], VIEWPORT_WIDGET_CATALOG, "viewport_widget"),
+            (
+                VIEWPORT_SOURCE,
+                &VIEWPORT_WIDGET[..],
+                VIEWPORT_WIDGET_CATALOG,
+                "viewport_widget",
+            ),
             (SERVE_SOURCE, &WIDGET[..], WIDGET_CATALOG, "widget"),
         ] {
             parse(source, slots, catalog, class).unwrap();
@@ -881,13 +1006,15 @@ mod tests {
 
     #[test]
     fn a_digest_that_does_not_match_the_document_is_refused() {
-        let broken = VIEWPORT_SOURCE.replacements(
-            "\"title\": \"Preview\"",
-            "\"title\": \"Renamed\"",
-        );
-        let error =
-            parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-                .expect_err("a renamed title leaves the digest behind");
+        let broken =
+            VIEWPORT_SOURCE.replacements("\"title\": \"Preview\"", "\"title\": \"Renamed\"");
+        let error = parse(
+            &broken,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .expect_err("a renamed title leaves the digest behind");
         assert!(error.contains("digest"), "{error}");
     }
 

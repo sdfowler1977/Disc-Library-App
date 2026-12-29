@@ -62,9 +62,7 @@ impl GameCaptureSource {
                         return Err(format!("The hook route failed: {reason}"));
                     }
                     method = CaptureMethod::Window;
-                    let fb = format!(
-                        "The hook route failed ({reason}); captured through window"
-                    );
+                    let fb = format!("The hook route failed ({reason}); captured through window");
                     note = Some(match note {
                         Some(prev) => format!("{prev}; {fb}"),
                         None => fb,

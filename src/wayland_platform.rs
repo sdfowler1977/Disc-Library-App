@@ -13,7 +13,7 @@
 //! callback; there is no hand-written `unsafe { }` block around library calls
 //! because the FFI crate isolates those.
 #![allow(non_snake_case)]
-use super::{Msg, QUIT, Rect};
+use super::{Msg, Rect, QUIT};
 use disc_os_ffi::platform_linux::H;
 use disc_os_ffi::wayland_client as wl;
 use std::{
@@ -336,10 +336,9 @@ static XDG_TOPLEVEL_LISTENER: wl::WlXdgToplevelListener = wl::WlXdgToplevelListe
     wm_capabilities: Some(on_xdg_toplevel_wm_capabilities),
 };
 
-static FRACTIONAL_SCALE_LISTENER: wl::WlFractionalScaleListener =
-    wl::WlFractionalScaleListener {
-        preferred_scale: Some(on_fractional_preferred_scale),
-    };
+static FRACTIONAL_SCALE_LISTENER: wl::WlFractionalScaleListener = wl::WlFractionalScaleListener {
+    preferred_scale: Some(on_fractional_preferred_scale),
+};
 
 unsafe extern "C" fn on_global(
     _data: wl::P,
@@ -517,11 +516,7 @@ unsafe extern "C" fn on_output_mode(
     }
 }
 
-unsafe extern "C" fn on_output_ignore_s(
-    _data: wl::P,
-    _output: wl::P,
-    _s: *const std::ffi::c_char,
-) {
+unsafe extern "C" fn on_output_ignore_s(_data: wl::P, _output: wl::P, _s: *const std::ffi::c_char) {
 }
 
 unsafe extern "C" fn on_wm_ping(_data: wl::P, wm: wl::P, serial: u32) {
@@ -530,13 +525,7 @@ unsafe extern "C" fn on_wm_ping(_data: wl::P, wm: wl::P, serial: u32) {
     wl::marshal(wm, 3, null_mut(), 1, 0, args.as_mut_ptr());
 }
 
-unsafe extern "C" fn on_keymap(
-    _data: wl::P,
-    _keyboard: wl::P,
-    format: u32,
-    fd: i32,
-    size: u32,
-) {
+unsafe extern "C" fn on_keymap(_data: wl::P, _keyboard: wl::P, format: u32, fd: i32, size: u32) {
     if format != wl::XKB_KEYMAP_FORMAT_TEXT_V1 as u32 {
         wl::close_fd(fd);
         return;
@@ -587,7 +576,12 @@ unsafe extern "C" fn on_keyboard_enter(
     });
 }
 
-unsafe extern "C" fn on_keyboard_leave(_data: wl::P, _keyboard: wl::P, _serial: u32, surface: wl::P) {
+unsafe extern "C" fn on_keyboard_leave(
+    _data: wl::P,
+    _keyboard: wl::P,
+    _serial: u32,
+    surface: wl::P,
+) {
     state(|s| {
         if let Some(w) = s.wins.iter().find(|w| w.surface == surface) {
             if s.kbd_hwnd == w.hwnd {
@@ -745,11 +739,22 @@ unsafe extern "C" fn on_pointer_button(
         } else {
             0x202
         };
-        s.pending.push_back(Msg { hwnd, id, wp: 0, lp });
+        s.pending.push_back(Msg {
+            hwnd,
+            id,
+            wp: 0,
+            lp,
+        });
     });
 }
 
-unsafe extern "C" fn on_pointer_axis(_data: wl::P, _pointer: wl::P, _time: u32, axis: u32, value: i32) {
+unsafe extern "C" fn on_pointer_axis(
+    _data: wl::P,
+    _pointer: wl::P,
+    _time: u32,
+    axis: u32,
+    value: i32,
+) {
     if axis != wl::WL_POINTER_AXIS_VERTICAL_SCROLL {
         return;
     }
@@ -821,11 +826,7 @@ unsafe extern "C" fn on_surface_leave(_: wl::P, surface: wl::P, output: wl::P) {
     membership(surface, output, false)
 }
 
-unsafe extern "C" fn on_surface_preferred_buffer_scale(
-    _data: wl::P,
-    surface: wl::P,
-    scale: i32,
-) {
+unsafe extern "C" fn on_surface_preferred_buffer_scale(_data: wl::P, surface: wl::P, scale: i32) {
     if scale <= 0 {
         return;
     }
@@ -871,7 +872,11 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
 ) {
     state(|s| {
         let ctx = scale_ctx(s);
-        let Some(win) = s.wins.iter_mut().find(|x| x.toplevel == toplevel && !x.closed) else {
+        let Some(win) = s
+            .wins
+            .iter_mut()
+            .find(|x| x.toplevel == toplevel && !x.closed)
+        else {
             return;
         };
         let (bw, bh) = win.screen(&s.outputs);
@@ -996,10 +1001,7 @@ fn set_viewport(w: &Win, bw: i32, bh: i32, sw: i32, sh: i32) {
     ];
     wl::marshal(w.viewport_obj, 1, null_mut(), 1, 0, src.as_mut_ptr());
     // wp_viewport.set_destination (opcode 2) takes two int32 values.
-    let mut dst = [
-        wl::WlArgument { i: sw },
-        wl::WlArgument { i: sh },
-    ];
+    let mut dst = [wl::WlArgument { i: sw }, wl::WlArgument { i: sh }];
     wl::marshal(w.viewport_obj, 2, null_mut(), 1, 0, dst.as_mut_ptr());
 }
 
@@ -1078,7 +1080,9 @@ fn alloc_buffers(w: &mut Win, ctx: ScaleCtx) {
     if bw == 0 || bh == 0 {
         return;
     }
-    let total = bw.checked_mul(bh).and_then(|n| n.checked_mul(8))
+    let total = bw
+        .checked_mul(bh)
+        .and_then(|n| n.checked_mul(8))
         .filter(|&n| i32::try_from(n).is_ok());
     if w.fd >= 0 && total == Some(w.alloc_total) && w.alloc_width == w.buf_w {
         return;
@@ -1161,7 +1165,10 @@ fn alloc_buffers(w: &mut Win, ctx: ScaleCtx) {
 fn release_buffers(display: wl::P, w: &mut Win) {
     if !w.pool.is_null() {
         // wl_shm_pool.destroy is opcode 1, wl_buffer.destroy is opcode 0.
-        wl::destroy_objects(display, &[(w.buffers[0], 0), (w.buffers[1], 0), (w.pool, 1)]);
+        wl::destroy_objects(
+            display,
+            &[(w.buffers[0], 0), (w.buffers[1], 0), (w.pool, 1)],
+        );
     }
     if !w.map.is_null() {
         wl::unmap_fd(w.map, w.alloc_total);
@@ -1177,13 +1184,16 @@ fn release_buffers(display: wl::P, w: &mut Win) {
 }
 
 fn destroy_win_assets(s: &mut WState, w: &mut Win) {
-    wl::destroy_objects(s.d, &[
-        (w.viewport_obj, 0),
-        (w.frac_obj, 0),
-        (w.toplevel, 0),
-        (w.xdg_surface, 0),
-        (w.surface, 0),
-    ]);
+    wl::destroy_objects(
+        s.d,
+        &[
+            (w.viewport_obj, 0),
+            (w.frac_obj, 0),
+            (w.toplevel, 0),
+            (w.xdg_surface, 0),
+            (w.surface, 0),
+        ],
+    );
     release_buffers(s.d, w);
 }
 
@@ -1196,7 +1206,11 @@ fn pack_lp(x: i32, y: i32) -> isize {
 /// Resolve the window the pointer is over and convert its surface-local
 /// coordinates to buffer pixels, returning `(hwnd, packed lp)`.
 fn pointer_msg_coords(s: &WState) -> (H, isize) {
-    if let Some(w) = s.wins.iter().find(|w| w.surface == s.pointer_surface && !w.closed) {
+    if let Some(w) = s
+        .wins
+        .iter()
+        .find(|w| w.surface == s.pointer_surface && !w.closed)
+    {
         let bw = w.buf_w.max(1) as i64;
         let bh = w.buf_h.max(1) as i64;
         let sw = w.surf_w.max(1) as i64;
@@ -1286,7 +1300,15 @@ fn release_snap_timeouts(s: &mut WState) {
 // Cursor rasterization
 // ---------------------------------------------------------------------------
 
-fn fill_rect(mask: &mut [bool; 256], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize) {
+fn fill_rect(
+    mask: &mut [bool; 256],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) {
     for row in y0.min(h)..y1.min(h) {
         for col in x0.min(w)..x1.min(w) {
             mask[row * w + col] = true;
@@ -1422,9 +1444,15 @@ fn ensure_cursor_assets(s: &mut WState) {
     let mut ba = [
         wl::WlArgument { n: 0 },
         wl::WlArgument { i: 0 },
-        wl::WlArgument { i: CURSOR_PX as i32 },
-        wl::WlArgument { i: CURSOR_PX as i32 },
-        wl::WlArgument { i: (CURSOR_PX * 4) as i32 },
+        wl::WlArgument {
+            i: CURSOR_PX as i32,
+        },
+        wl::WlArgument {
+            i: CURSOR_PX as i32,
+        },
+        wl::WlArgument {
+            i: (CURSOR_PX * 4) as i32,
+        },
         wl::WlArgument {
             u: wl::WL_SHM_FORMAT_ARGB8888,
         },
@@ -1433,9 +1461,15 @@ fn ensure_cursor_assets(s: &mut WState) {
     let mut bb = [
         wl::WlArgument { n: 0 },
         wl::WlArgument { i: slot as i32 },
-        wl::WlArgument { i: CURSOR_PX as i32 },
-        wl::WlArgument { i: CURSOR_PX as i32 },
-        wl::WlArgument { i: (CURSOR_PX * 4) as i32 },
+        wl::WlArgument {
+            i: CURSOR_PX as i32,
+        },
+        wl::WlArgument {
+            i: CURSOR_PX as i32,
+        },
+        wl::WlArgument {
+            i: (CURSOR_PX * 4) as i32,
+        },
         wl::WlArgument {
             u: wl::WL_SHM_FORMAT_ARGB8888,
         },
@@ -1446,9 +1480,16 @@ fn ensure_cursor_assets(s: &mut WState) {
     let mut sb = [wl::WlArgument { n: 0 }];
     let hand_surf = wl::marshal(s.compositor, 0, surf_iface, surf_ver, 0, sb.as_mut_ptr());
     if arrow_surf.is_null() || hand_surf.is_null() || arrow_buf.is_null() || hand_buf.is_null() {
-        wl::destroy_objects(s.d, &[
-            (arrow_surf, 0), (hand_surf, 0), (arrow_buf, 0), (hand_buf, 0), (pool, 1),
-        ]);
+        wl::destroy_objects(
+            s.d,
+            &[
+                (arrow_surf, 0),
+                (hand_surf, 0),
+                (arrow_buf, 0),
+                (hand_buf, 0),
+                (pool, 1),
+            ],
+        );
         wl::unmap_fd(map, total);
         wl::close_fd(fd);
         return;
@@ -1495,7 +1536,9 @@ fn apply_cursor(s: &mut WState) {
     }
     // wl_pointer.set_cursor (opcode 0) takes serial, surface, hot_x, hot_y.
     let mut args = [
-        wl::WlArgument { u: s.pointer_serial },
+        wl::WlArgument {
+            u: s.pointer_serial,
+        },
         wl::WlArgument { o: surf },
         wl::WlArgument { i: hx },
         wl::WlArgument { i: hy },
@@ -1531,15 +1574,11 @@ fn ensure_connected() -> Result<(), String> {
         wl::disconnect(d);
         return Err("Wayland registry synchronization failed.".into());
     }
-    let ok = state(|s| {
-        !s.compositor.is_null() && !s.shm.is_null() && !s.wm_base.is_null()
-    });
+    let ok = state(|s| !s.compositor.is_null() && !s.shm.is_null() && !s.wm_base.is_null());
     if !ok {
         state(|s| *s = WState::new());
         wl::disconnect(d);
-        return Err(
-            "The Wayland compositor lacks wl_compositor, wl_shm, or xdg_wm_base.".into()
-        );
+        return Err("The Wayland compositor lacks wl_compositor, wl_shm, or xdg_wm_base.".into());
     }
     Ok(())
 }
@@ -1692,8 +1731,7 @@ pub(crate) fn create(
         let surf_iface = wl::core_interface("surface").unwrap();
         let surf_ver = wl::proxy_version(s.compositor) as u32;
         let mut sargs = [wl::WlArgument { n: 0 }];
-        let surface =
-            wl::marshal(s.compositor, 0, surf_iface, surf_ver, 0, sargs.as_mut_ptr());
+        let surface = wl::marshal(s.compositor, 0, surf_iface, surf_ver, 0, sargs.as_mut_ptr());
         wl::add_listener(
             surface,
             &SURFACE_LISTENER as *const wl::WlSurfaceListener as *const c_void,
@@ -1701,7 +1739,14 @@ pub(crate) fn create(
         );
         let wm_ver = wl::proxy_version(s.wm_base) as u32;
         let mut gargs = [wl::WlArgument { n: 0 }, wl::WlArgument { o: surface }];
-        let xdg_surface = wl::marshal(s.wm_base, 2, wl::xdg_surface_interface(), wm_ver, 0, gargs.as_mut_ptr());
+        let xdg_surface = wl::marshal(
+            s.wm_base,
+            2,
+            wl::xdg_surface_interface(),
+            wm_ver,
+            0,
+            gargs.as_mut_ptr(),
+        );
         wl::add_listener(
             xdg_surface,
             &XDG_SURFACE_LISTENER as *const wl::WlXdgSurfaceListener as *const c_void,
@@ -1709,14 +1754,24 @@ pub(crate) fn create(
         );
         let tl_ver = wm_ver;
         let mut targs = [wl::WlArgument { n: 0 }];
-        let toplevel = wl::marshal(xdg_surface, 1, wl::xdg_toplevel_interface(), tl_ver, 0, targs.as_mut_ptr());
+        let toplevel = wl::marshal(
+            xdg_surface,
+            1,
+            wl::xdg_toplevel_interface(),
+            tl_ver,
+            0,
+            targs.as_mut_ptr(),
+        );
         wl::add_listener(
             toplevel,
             &XDG_TOPLEVEL_LISTENER as *const wl::WlXdgToplevelListener as *const c_void,
             cell_ptr(),
         );
-        let title_cs = std::ffi::CString::new(title).unwrap_or_else(|_| std::ffi::CString::new("Disc Library").unwrap());
-        let mut ttitle = [wl::WlArgument { s: title_cs.as_ptr() }];
+        let title_cs = std::ffi::CString::new(title)
+            .unwrap_or_else(|_| std::ffi::CString::new("Disc Library").unwrap());
+        let mut ttitle = [wl::WlArgument {
+            s: title_cs.as_ptr(),
+        }];
         wl::marshal(toplevel, 2, null_mut(), 1, 0, ttitle.as_mut_ptr());
         let app_cs = std::ffi::CString::new("disc-library").unwrap();
         let mut tappid = [wl::WlArgument { s: app_cs.as_ptr() }];
@@ -1727,16 +1782,10 @@ pub(crate) fn create(
         } else {
             (960.min(w) as i32, 600.min(h) as i32, 0, 0)
         };
-        let mut minargs = [
-            wl::WlArgument { i: min_w },
-            wl::WlArgument { i: min_h },
-        ];
+        let mut minargs = [wl::WlArgument { i: min_w }, wl::WlArgument { i: min_h }];
         wl::marshal(toplevel, 8, null_mut(), 1, 0, minargs.as_mut_ptr());
         if max_w > 0 {
-            let mut maxargs = [
-                wl::WlArgument { i: max_w },
-                wl::WlArgument { i: max_h },
-            ];
+            let mut maxargs = [wl::WlArgument { i: max_w }, wl::WlArgument { i: max_h }];
             wl::marshal(toplevel, 7, null_mut(), 1, 0, maxargs.as_mut_ptr());
         }
         let hwnd = s.next_hwnd;
@@ -1764,8 +1813,8 @@ pub(crate) fn create(
             if !frac.is_null() {
                 wl::add_listener(
                     frac,
-                    &FRACTIONAL_SCALE_LISTENER
-                        as *const wl::WlFractionalScaleListener as *const c_void,
+                    &FRACTIONAL_SCALE_LISTENER as *const wl::WlFractionalScaleListener
+                        as *const c_void,
                     cell_ptr(),
                 );
                 win.frac_obj = frac;
@@ -1783,7 +1832,12 @@ pub(crate) fn create(
         }
         // A sync callback can precede a compositor's deferred configure.
         loop {
-            match state(|s| s.wins.iter().find(|w| w.hwnd == hwnd && !w.closed).map(|w| w.configured)) {
+            match state(|s| {
+                s.wins
+                    .iter()
+                    .find(|w| w.hwnd == hwnd && !w.closed)
+                    .map(|w| w.configured)
+            }) {
                 Some(true) => break,
                 Some(false) if wl::dispatch(d) >= 0 => continue,
                 _ => return Err("Wayland window closed before configure."),
@@ -2010,13 +2064,16 @@ pub(crate) fn focus_window(win: H) {
     }
 }
 
-
 fn present(win: &mut Win, slot: usize) {
-    if !win.configured { return; }
+    if !win.configured {
+        return;
+    }
     win.slot_free[slot] = false;
     // wl_surface.attach (opcode 1) takes buffer, x, y.
     let mut at = [
-        wl::WlArgument { o: win.buffers[slot] },
+        wl::WlArgument {
+            o: win.buffers[slot],
+        },
         wl::WlArgument { i: 0 },
         wl::WlArgument { i: 0 },
     ];
@@ -2025,10 +2082,18 @@ fn present(win: &mut Win, slot: usize) {
     let mut dmg = [
         wl::WlArgument { i: 0 },
         wl::WlArgument { i: 0 },
-        wl::WlArgument { i: win.buf_w as i32 },
-        wl::WlArgument { i: win.buf_h as i32 },
+        wl::WlArgument {
+            i: win.buf_w as i32,
+        },
+        wl::WlArgument {
+            i: win.buf_h as i32,
+        },
     ];
-    let damage = if wl::proxy_version(win.surface) >= 4 { 9 } else { 2 };
+    let damage = if wl::proxy_version(win.surface) >= 4 {
+        9
+    } else {
+        2
+    };
     wl::marshal(win.surface, damage, null_mut(), 1, 0, dmg.as_mut_ptr());
     // wl_surface.commit (opcode 6) takes no arguments.
     wl::marshal(win.surface, 6, null_mut(), 1, 0, null_mut());
@@ -2241,10 +2306,15 @@ mod wayland_tests {
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--nocapture", "wayland_tests::compositor_window_lifecycle"])
+            .args([
+                "--ignored",
+                "--nocapture",
+                "wayland_tests::compositor_window_lifecycle",
+            ])
             .env("DISC_WINDOW_TRACE", "1")
             .env("WAYLAND_DEBUG", "client")
-            .output().unwrap();
+            .output()
+            .unwrap();
         let trace = String::from_utf8_lossy(&output.stderr);
         eprintln!("{trace}");
         assert!(output.status.success());
@@ -2264,8 +2334,10 @@ mod wayland_tests {
                 ("wl_buffer", "destroy"),
                 ("wl_shm_pool", "destroy"),
             ] {
-                assert!(lines.any(|l| l.contains(interface) && l.contains(&format!(".{request}("))),
-                    "missing {interface}.{request}");
+                assert!(
+                    lines.any(|l| l.contains(interface) && l.contains(&format!(".{request}("))),
+                    "missing {interface}.{request}"
+                );
             }
         }
     }

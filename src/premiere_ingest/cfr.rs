@@ -143,7 +143,9 @@ fn parse_decimal_rate(raw: &str, text: &str) -> R<FrameRate> {
         (false, text)
     };
     if unsigned.is_empty() {
-        return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+        return Err(format!(
+            "premiere_ingest: {raw:?} is not a valid frame rate"
+        ));
     }
     let (mantissa, exp_part) = match unsigned.split_once('e') {
         Some((m, e)) => (m, Some(e)),
@@ -158,7 +160,9 @@ fn parse_decimal_rate(raw: &str, text: &str) -> R<FrameRate> {
         || !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+        return Err(format!(
+            "premiere_ingest: {raw:?} is not a valid frame rate"
+        ));
     }
     let exp_explicit: i32 = match exp_part {
         Some(exp_str) => {
@@ -170,7 +174,9 @@ fn parse_decimal_rate(raw: &str, text: &str) -> R<FrameRate> {
                     .bytes()
                     .all(|b| b.is_ascii_digit())
             {
-                return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+                return Err(format!(
+                    "premiere_ingest: {raw:?} is not a valid frame rate"
+                ));
             }
             exp_str.parse::<i32>().map_err(|_| {
                 format!(
@@ -358,7 +364,9 @@ pub fn resolve_rate(raw: &str) -> R<FrameRate> {
         let num_str = num_raw.trim();
         let den_str = den_raw.trim();
         if num_str.is_empty() || den_str.is_empty() || den_str.contains('/') {
-            return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+            return Err(format!(
+                "premiere_ingest: {raw:?} is not a valid frame rate"
+            ));
         }
         let num_neg = num_str.starts_with('-');
         let den_neg = den_str.starts_with('-');
@@ -369,7 +377,9 @@ pub fn resolve_rate(raw: &str) -> R<FrameRate> {
             || !num_digits.bytes().all(|b| b.is_ascii_digit())
             || !den_digits.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(format!("premiere_ingest: {raw:?} is not a valid frame rate"));
+            return Err(format!(
+                "premiere_ingest: {raw:?} is not a valid frame rate"
+            ));
         }
         if num_neg || den_neg {
             return Err(format!(
@@ -564,7 +574,9 @@ pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceT
         FrameRate::new(1_000_000_000, video.default_duration_ns as u32)
     } else if total_ticks_us > 0 && frames > 0 {
         FrameRate::new(
-            (frames as u64).saturating_mul(1_000_000).min(u64::from(u32::MAX)) as u32,
+            (frames as u64)
+                .saturating_mul(1_000_000)
+                .min(u64::from(u32::MAX)) as u32,
             total_ticks_us.min(u64::from(u32::MAX)).max(1) as u32,
         )
     } else {
@@ -572,7 +584,9 @@ pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceT
     };
     let average_rate = if total_ticks_us > 0 && frames > 0 {
         FrameRate::new(
-            (frames as u64).saturating_mul(1_000_000).min(u64::from(u32::MAX)) as u32,
+            (frames as u64)
+                .saturating_mul(1_000_000)
+                .min(u64::from(u32::MAX)) as u32,
             total_ticks_us.min(u64::from(u32::MAX)).max(1) as u32,
         )
     } else {

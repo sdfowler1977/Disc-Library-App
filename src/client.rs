@@ -24,7 +24,7 @@ fn main() -> Result<(), String> {
                 serde_json::from_str(&a[4]).map_err(|e| e.to_string())?
             )?
         ),
-        "render" if a.len() == 9 || a.len()==11 => c.render(
+        "render" if a.len() == 9 || a.len() == 11 => c.render(
             Path::new(&a[3]),
             Path::new(&a[4]),
             (
@@ -33,7 +33,11 @@ fn main() -> Result<(), String> {
             ),
             &a[7],
             &a[8],
-            if a.len()==11{Some((&a[9],&a[10]))}else{None},
+            if a.len() == 11 {
+                Some((&a[9], &a[10]))
+            } else {
+                None
+            },
             |p, v, t| {
                 println!("{} {:.1}% {}", p, v * 100., t);
                 Ok(())

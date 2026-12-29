@@ -93,9 +93,13 @@ pub fn apply_camera_effects(frame: &mut Frame, fx: &CameraEffects) {
     let blue_gain = fx.white_balance[1].clamp(0.5, 2.0);
     for pixel in frame.bgra.chunks_exact_mut(4) {
         // BGRA order: blue, green, red.
-        pixel[0] = (pixel[0] as f32 * blue_gain * exposure).round().clamp(0.0, 255.0) as u8;
+        pixel[0] = (pixel[0] as f32 * blue_gain * exposure)
+            .round()
+            .clamp(0.0, 255.0) as u8;
         pixel[1] = (pixel[1] as f32 * exposure).round().clamp(0.0, 255.0) as u8;
-        pixel[2] = (pixel[2] as f32 * red_gain * exposure).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (pixel[2] as f32 * red_gain * exposure)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
     if fx.background_removal {
         remove_background(frame);
@@ -242,8 +246,8 @@ pub fn frame_brightness(frame: &Frame) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::super::ai::assist_for;
+    use super::*;
 
     struct FixedAssist(Suggestion);
     impl Assist for FixedAssist {
@@ -353,7 +357,11 @@ mod tests {
             },
         );
         assert_eq!(inverted.pixel(0, 0), STUDIO_BACKDROP, "the border goes");
-        assert_eq!(inverted.pixel(8, 8), [0, 200, 0, 255], "the inner wall stays");
+        assert_eq!(
+            inverted.pixel(8, 8),
+            [0, 200, 0, 255],
+            "the inner wall stays"
+        );
     }
 
     #[test]
@@ -384,7 +392,10 @@ mod tests {
         let mut pcm = vec![100i16, 1_000, 3_000, 10_000];
         apply_mic_effects(&mut pcm, &fx);
         assert_eq!(pcm[0], 0, "the quietest sample is gated");
-        assert!(pcm[1] > 0 && pcm[2] > 0 && pcm[3] > 0, "loud samples survive: {pcm:?}");
+        assert!(
+            pcm[1] > 0 && pcm[2] > 0 && pcm[3] > 0,
+            "loud samples survive: {pcm:?}"
+        );
         // Digital silence is always gated, even with the gate wide open.
         let open = MicEffects {
             noise_gate_dbfs: -600,
@@ -409,7 +420,10 @@ mod tests {
         let mut pcm = vec![16_384i16, 1_638];
         let before = pcm.clone();
         apply_mic_effects(&mut pcm, &fx);
-        assert!(pcm[0].abs() < before[0].abs(), "the loud sample is squashed");
+        assert!(
+            pcm[0].abs() < before[0].abs(),
+            "the loud sample is squashed"
+        );
         assert!(pcm[0].abs() > 0);
         // The quiet sample sits below the -20 dB threshold: unchanged within
         // the rounding of the dBFS level estimate.
@@ -432,7 +446,11 @@ mod tests {
         // Neutral parameters leave a loud sample essentially untouched.
         let mut pcm = vec![16_384i16];
         apply_mic_effects(&mut pcm, &MicEffects::default());
-        assert!(pcm[0].unsigned_abs().abs_diff(16_384) <= 2, "got {}", pcm[0]);
+        assert!(
+            pcm[0].unsigned_abs().abs_diff(16_384) <= 2,
+            "got {}",
+            pcm[0]
+        );
     }
 
     #[test]

@@ -20,7 +20,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use disc_library::keyframe_motion::BezierCurve;
-use disc_library::motion_graphics::{BezierSegment, Contour, FillRule, Path as MaskGraphicPath, Point as MaskGraphicPoint};
+use disc_library::motion_graphics::{
+    BezierSegment, Contour, FillRule, Path as MaskGraphicPath, Point as MaskGraphicPoint,
+};
 use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
 use serde_json::{json, Map, Value};
 
@@ -198,7 +200,7 @@ pub fn validate_request(fields: &Map<String, Value>) -> R<String> {
                 .is_some_and(|v| !v.is_null() && !is_empty_list(v));
             if !has_points && !has_regions {
                 return Err(
-                    "The track action needs points or regions to follow through the clip".into()
+                    "The track action needs points or regions to follow through the clip".into(),
                 );
             }
             if let Some(points) = fields.get("points").filter(|v| !v.is_null()) {
@@ -232,7 +234,7 @@ pub fn validate_request(fields: &Map<String, Value>) -> R<String> {
                 }
                 (Some(_), Some(_)) => {
                     return Err(
-                        "Provide masks or masks_file with the apply action, not both".into()
+                        "Provide masks or masks_file with the apply action, not both".into(),
                     )
                 }
                 _ => {}
@@ -376,7 +378,11 @@ fn estimated_precision_frame_bytes(header: &PrecisionHeader) -> R<u64> {
         let chroma_pixels = checked_mul_u64(u64::from(cw), u64::from(ch), "chroma pixels")?;
         let alpha_pixels = if header.has_alpha { pixels } else { 0 };
         let samples = checked_add_u64(
-            checked_add_u64(pixels, checked_mul_u64(chroma_pixels, 2, "chroma planes")?, "yuv planes")?,
+            checked_add_u64(
+                pixels,
+                checked_mul_u64(chroma_pixels, 2, "chroma planes")?,
+                "yuv planes",
+            )?,
             alpha_pixels,
             "yuv+alpha planes",
         )?;
@@ -395,7 +401,11 @@ fn pyramid_bytes_for(width: usize, height: usize, levels: u64) -> R<u64> {
     let max_levels = levels.max(1);
     for level in 0..max_levels {
         let pixels = checked_mul_u64(w as u64, h as u64, "pyramid plane pixels")?;
-        let bytes = checked_mul_u64(pixels, std::mem::size_of::<f32>() as u64, "pyramid plane bytes")?;
+        let bytes = checked_mul_u64(
+            pixels,
+            std::mem::size_of::<f32>() as u64,
+            "pyramid plane bytes",
+        )?;
         total = checked_add_u64(total, bytes, "pyramid total bytes")?;
         w /= 2;
         h /= 2;
@@ -489,7 +499,9 @@ fn source_of(map: &Map<String, Value>) -> R<PathBuf> {
 fn optional_path(map: &Map<String, Value>, key: &str) -> R<Option<PathBuf>> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(PathBuf::from(text.trim()))),
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            Ok(Some(PathBuf::from(text.trim())))
+        }
         Some(Value::String(_)) => Err(format!("The {key} path must not be blank")),
         Some(other) => Err(format!("The {key} path must be text, got {other}")),
     }
@@ -532,7 +544,9 @@ fn whole_of(map: &Map<String, Value>, key: &str, default: u64) -> R<u64> {
                 .or_else(|| {
                     value
                         .as_f64()
-                        .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64)
+                        .filter(|n| {
+                            n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64
+                        })
                         .map(|n| n as u64)
                 })
                 .ok_or_else(|| format!("The {key} setting must be a whole number, got {value}"))?;
@@ -549,7 +563,9 @@ fn optional_whole(map: &Map<String, Value>, key: &str) -> R<Option<u64>> {
             .or_else(|| {
                 value
                     .as_f64()
-                    .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64)
+                    .filter(|n| {
+                        n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64
+                    })
                     .map(|n| n as u64)
             })
             .map(Some)
@@ -769,9 +785,7 @@ fn point_number(object: &Map<String, Value>, key: &str, index: usize) -> R<f64> 
             let number = value
                 .as_f64()
                 .or_else(|| value.as_i64().map(|n| n as f64))
-                .ok_or_else(|| {
-                    format!("Tracked point {index} has a {key} that is not a number")
-                })?;
+                .ok_or_else(|| format!("Tracked point {index} has a {key} that is not a number"))?;
             if !number.is_finite() {
                 return Err(format!("Tracked point {index} has a non-finite {key}"));
             }
@@ -835,28 +849,25 @@ fn parse_corners(value: &Value, index: usize) -> R<Vec<[f64; 2]>> {
         .try_reserve_exact(items.len())
         .map_err(|e| format!("Could not allocate region corners: {e}"))?;
     for (corner_index, item) in items.iter().enumerate() {
-        let pair = item.as_array().filter(|pair| pair.len() == 2).ok_or_else(|| {
-            format!(
-                "Tracked region {index} corner {corner_index} must be an [x, y] pair"
-            )
-        })?;
+        let pair = item
+            .as_array()
+            .filter(|pair| pair.len() == 2)
+            .ok_or_else(|| {
+                format!("Tracked region {index} corner {corner_index} must be an [x, y] pair")
+            })?;
         let x = pair[0]
             .as_f64()
             .or_else(|| pair[0].as_i64().map(|n| n as f64))
             .filter(|n| n.is_finite())
             .ok_or_else(|| {
-                format!(
-                    "Tracked region {index} corner {corner_index} has a non-numeric x"
-                )
+                format!("Tracked region {index} corner {corner_index} has a non-numeric x")
             })?;
         let y = pair[1]
             .as_f64()
             .or_else(|| pair[1].as_i64().map(|n| n as f64))
             .filter(|n| n.is_finite())
             .ok_or_else(|| {
-                format!(
-                    "Tracked region {index} corner {corner_index} has a non-numeric y"
-                )
+                format!("Tracked region {index} corner {corner_index} has a non-numeric y")
             })?;
         corners.push([x, y]);
     }
@@ -952,7 +963,8 @@ fn luma_plane_precision(frame: &PrecisionFrame, color: ColorMetadata) -> R<Plane
             let (kr, kg, kb) = luma_weights(color);
             let scale = 255.0 / 65535.0;
             for (dst, px) in data.iter_mut().zip(pic.pixels().iter()) {
-                let y = (kr * f64::from(px.r) + kg * f64::from(px.g) + kb * f64::from(px.b)) * scale;
+                let y =
+                    (kr * f64::from(px.r) + kg * f64::from(px.g) + kb * f64::from(px.b)) * scale;
                 *dst = y as f32;
             }
             Ok(Plane {
@@ -1024,10 +1036,7 @@ fn window_texture(plane: &Plane, cx: f64, cy: f64, half: i32) -> f64 {
         for ox in -half..=half {
             let x = cx + ox as f64;
             let y = cy + oy as f64;
-            if x < 1.0
-                || y < 1.0
-                || x >= (plane.width - 2) as f64
-                || y >= (plane.height - 2) as f64
+            if x < 1.0 || y < 1.0 || x >= (plane.width - 2) as f64 || y >= (plane.height - 2) as f64
             {
                 continue;
             }
@@ -1059,8 +1068,18 @@ fn extract_template(pyramid: &[Plane], x: f64, y: f64, window: u64) -> R<PointTe
         let half = (base_half >> level).max(1).min(max_half);
         let side = (half as usize) * 2 + 1;
         let len = checked_mul_usize(side, side, "patch template pixels")?;
-        let mut pixels = alloc_filled("motion_tracking_masks:template", "template pixels", len, 0f32)?;
-        let mut valid = alloc_filled("motion_tracking_masks:template", "template validity", len, 0u8)?;
+        let mut pixels = alloc_filled(
+            "motion_tracking_masks:template",
+            "template pixels",
+            len,
+            0f32,
+        )?;
+        let mut valid = alloc_filled(
+            "motion_tracking_masks:template",
+            "template validity",
+            len,
+            0u8,
+        )?;
         for oy in -half..=half {
             for ox in -half..=half {
                 let rx = cx + ox as f64;
@@ -1258,8 +1277,16 @@ fn track_step_template(
     let coarse_dy = est_dy.round() as i32;
     let coarse_ssd = template_ssd(finest_tpl, finest_target, x, y, coarse_dx, coarse_dy);
     let local_r = base_radius.min(6).max(1);
-    let (local_dx, local_dy) =
-        best_offset_template(finest_tpl, finest_target, x, y, 0, 0, local_r, base_radius.max(1));
+    let (local_dx, local_dy) = best_offset_template(
+        finest_tpl,
+        finest_target,
+        x,
+        y,
+        0,
+        0,
+        local_r,
+        base_radius.max(1),
+    );
     let local_ssd = template_ssd(finest_tpl, finest_target, x, y, local_dx, local_dy);
     let (mut offset_x, mut offset_y) = if local_ssd < coarse_ssd {
         (f64::from(local_dx), f64::from(local_dy))
@@ -1553,13 +1580,19 @@ fn fit_similarity(base: &[[f64; 2]], observed: &[[f64; 2]]) -> (f64, (f64, f64, 
         observed_sum[1] += observed[index][1];
     }
     let base_mean = [base_sum[0] / count as f64, base_sum[1] / count as f64];
-    let observed_mean = [observed_sum[0] / count as f64, observed_sum[1] / count as f64];
+    let observed_mean = [
+        observed_sum[0] / count as f64,
+        observed_sum[1] / count as f64,
+    ];
     let mut numerator_re = 0.0f64;
     let mut numerator_im = 0.0f64;
     let mut denominator = 0.0f64;
     for index in 0..count {
         let bz = [base[index][0] - base_mean[0], base[index][1] - base_mean[1]];
-        let oz = [observed[index][0] - observed_mean[0], observed[index][1] - observed_mean[1]];
+        let oz = [
+            observed[index][0] - observed_mean[0],
+            observed[index][1] - observed_mean[1],
+        ];
         numerator_re += oz[0] * bz[0] + oz[1] * bz[1];
         numerator_im += oz[1] * bz[0] - oz[0] * bz[1];
         denominator += bz[0] * bz[0] + bz[1] * bz[1];
@@ -1605,7 +1638,10 @@ fn wrap_pi(mut angle: f64) -> f64 {
 }
 
 /// Assembles `RegionTrack`s from tracked corner point tracks.
-fn assemble_region_tracks(regions: &[WantedRegion], corner_tracks: &[PointTrack]) -> Vec<RegionTrack> {
+fn assemble_region_tracks(
+    regions: &[WantedRegion],
+    corner_tracks: &[PointTrack],
+) -> Vec<RegionTrack> {
     let mut out = Vec::with_capacity(regions.len());
     let mut cursor = 0usize;
     for region in regions {
@@ -1765,9 +1801,7 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
         None | Some(Value::Null) => format!("m{}", index + 1),
         Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_owned(),
         Some(Value::String(_)) => return Err(format!("Mask {index} has a blank id")),
-        Some(other) => {
-            return Err(format!("The id of mask {index} must be text, got {other}"))
-        }
+        Some(other) => return Err(format!("The id of mask {index} must be text, got {other}")),
     };
     let shape = match object.get("shape") {
         Some(Value::String(text)) => {
@@ -1787,9 +1821,7 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
                 SHAPES.join(", ")
             ))
         }
-        Some(other) => {
-            return Err(format!("The shape of mask {id} must be text, got {other}"))
-        }
+        Some(other) => return Err(format!("The shape of mask {id} must be text, got {other}")),
     };
     let closed = boolean_of(object, "closed", true)?;
     let mut points = Vec::new();
@@ -1855,9 +1887,7 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
             let rx = number_of(ellipse, "rx", 0.0)?;
             let ry = number_of(ellipse, "ry", 0.0)?;
             if rx <= 0.0 || ry <= 0.0 {
-                return Err(format!(
-                    "The ellipse of mask {id} must have positive radii"
-                ));
+                return Err(format!("The ellipse of mask {id} must have positive radii"));
             }
             if let Some(rot) = optional_number(ellipse, "rotation")? {
                 shape_rotation = Some(rot);
@@ -1896,21 +1926,19 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
     let opacity = optional_number(object, "opacity")?;
     if let Some(opacity) = opacity {
         if !(0.0..=1.0).contains(&opacity) {
-            return Err(format!(
-                "The opacity of mask {id} must sit between 0 and 1"
-            ));
+            return Err(format!("The opacity of mask {id} must sit between 0 and 1"));
         }
     }
     let (track_point, track_region) = match object.get("track") {
         None | Some(Value::Null) => (None, None),
-        Some(Value::String(text)) if !text.trim().is_empty() => (Some(text.trim().to_owned()), None),
-        Some(Value::String(_)) => {
-            return Err(format!("The track of mask {id} must not be blank"))
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            (Some(text.trim().to_owned()), None)
         }
+        Some(Value::String(_)) => return Err(format!("The track of mask {id} must not be blank")),
         Some(value) => {
-            let track = value.as_object().ok_or_else(|| {
-                format!("The track of mask {id} must be an object, got {value}")
-            })?;
+            let track = value
+                .as_object()
+                .ok_or_else(|| format!("The track of mask {id} must be an object, got {value}"))?;
             let point = track
                 .get("point")
                 .and_then(Value::as_str)
@@ -1939,18 +1967,18 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
     let (offset_x, offset_y) = match object.get("offset") {
         None | Some(Value::Null) => (0.0, 0.0),
         Some(value) => {
-            let offset = value.as_object().ok_or_else(|| {
-                format!("The offset of mask {id} must be an object, got {value}")
-            })?;
+            let offset = value
+                .as_object()
+                .ok_or_else(|| format!("The offset of mask {id} must be an object, got {value}"))?;
             (number_of(offset, "x", 0.0)?, number_of(offset, "y", 0.0)?)
         }
     };
     let mut keyframes = Vec::new();
     if let Some(Value::Array(items)) = object.get("keyframes") {
         for (keyframe_index, item) in items.iter().enumerate() {
-            let keyframe = item.as_object().ok_or_else(|| {
-                format!("Mask {id} keyframe {keyframe_index} must be an object")
-            })?;
+            let keyframe = item
+                .as_object()
+                .ok_or_else(|| format!("Mask {id} keyframe {keyframe_index} must be an object"))?;
             let frame = whole_of(keyframe, "frame", 0)?;
             let (offset_x, offset_y) = match keyframe.get("offset") {
                 None | Some(Value::Null) => (0.0, 0.0),
@@ -1994,11 +2022,9 @@ fn parse_mask(value: &Value, index: usize) -> R<Mask> {
                         ));
                     }
                 }
-                Some(other) => {
-                    return Err(format!(
-                        "The easing of mask {id} keyframe {keyframe_index} must be text, got {other}"
-                    ))
-                }
+                Some(other) => return Err(format!(
+                    "The easing of mask {id} keyframe {keyframe_index} must be text, got {other}"
+                )),
             };
             keyframes.push(MaskKeyframe {
                 frame,
@@ -2054,9 +2080,7 @@ fn optional_pair(object: &Map<String, Value>, key: &str) -> R<(Option<f64>, Opti
     let has_x = object.get(&x_key).is_some_and(|v| !v.is_null());
     let has_y = object.get(&y_key).is_some_and(|v| !v.is_null());
     if has_x != has_y {
-        return Err(format!(
-            "The {key} handle needs both {x_key} and {y_key}"
-        ));
+        return Err(format!("The {key} handle needs both {x_key} and {y_key}"));
     }
     if has_x {
         Ok((
@@ -2216,7 +2240,10 @@ impl Mask {
             object.insert("track".into(), json!({"region": region}));
         }
         if self.offset_x != 0.0 || self.offset_y != 0.0 {
-            object.insert("offset".into(), json!({"x": self.offset_x, "y": self.offset_y}));
+            object.insert(
+                "offset".into(),
+                json!({"x": self.offset_x, "y": self.offset_y}),
+            );
         }
         if !self.keyframes.is_empty() {
             let keyframes: Vec<Value> = self
@@ -2309,10 +2336,7 @@ struct MaskFrameState {
 
 impl MaskFrameState {
     fn effective_rotation_deg(&self) -> f64 {
-        let sim_rot = self
-            .similarity
-            .map(similarity_rotation_deg)
-            .unwrap_or(0.0);
+        let sim_rot = self.similarity.map(similarity_rotation_deg).unwrap_or(0.0);
         self.rotation_deg + sim_rot
     }
 }
@@ -2725,7 +2749,12 @@ fn mask_coverage(
     let _raster_lease = reserve_budget("motion_tracking_masks:raster", raster_bytes)?;
     let path = mask_path(mask, state);
     let coverage = path.rasterize(width as u32, height as u32, FillRule::EvenOdd);
-    let mut plane = alloc_filled("motion_tracking_masks:coverage", "mask coverage", pixels, 0.0f64)?;
+    let mut plane = alloc_filled(
+        "motion_tracking_masks:coverage",
+        "mask coverage",
+        pixels,
+        0.0f64,
+    )?;
     for y in 0..height {
         for x in 0..width {
             plane[y * width + x] = coverage.value(x as u32, y as u32);
@@ -2736,9 +2765,7 @@ fn mask_coverage(
 
     let expansion = state.expansion.abs();
     if expansion >= 0.5 {
-        let radius = expansion
-            .ceil()
-            .min(width.max(height) as f64) as usize;
+        let radius = expansion.ceil().min(width.max(height) as f64) as usize;
         morphological(&mut plane, width, height, radius, state.expansion > 0.0)?;
     }
     let feather = state.feather;
@@ -2808,7 +2835,12 @@ fn gaussian_kernel_f64(sigma: f64, radius: usize) -> R<AccountedVec<f64>> {
         .checked_mul(2)
         .and_then(|n| n.checked_add(1))
         .ok_or("Gaussian kernel length overflows")?;
-    let mut kernel = alloc_filled("motion_tracking_masks:kernel", "gaussian kernel", len, 0.0f64)?;
+    let mut kernel = alloc_filled(
+        "motion_tracking_masks:kernel",
+        "gaussian kernel",
+        len,
+        0.0f64,
+    )?;
     let mut total = 0.0f64;
     let denom = 2.0 * sigma * sigma;
     for (offset, weight) in kernel.iter_mut().enumerate() {
@@ -2887,9 +2919,24 @@ fn blur_rgb_f64(
     let kernel = gaussian_kernel_f64(sigma, radius_usize)?;
     let len = src_planes[0].len();
     let mut out = [
-        alloc_filled("motion_tracking_masks:blur_r", "blur red plane", len, 0.0f64)?,
-        alloc_filled("motion_tracking_masks:blur_g", "blur green plane", len, 0.0f64)?,
-        alloc_filled("motion_tracking_masks:blur_b", "blur blue plane", len, 0.0f64)?,
+        alloc_filled(
+            "motion_tracking_masks:blur_r",
+            "blur red plane",
+            len,
+            0.0f64,
+        )?,
+        alloc_filled(
+            "motion_tracking_masks:blur_g",
+            "blur green plane",
+            len,
+            0.0f64,
+        )?,
+        alloc_filled(
+            "motion_tracking_masks:blur_b",
+            "blur blue plane",
+            len,
+            0.0f64,
+        )?,
     ];
     for ch in 0..3 {
         out[ch].copy_from_slice(&src_planes[ch]);
@@ -3135,10 +3182,7 @@ impl Drop for StagedFile {
 fn unique_staged_path(output: &Path) -> R<PathBuf> {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary file name: {e}"))?;
-    let ext = output
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("tmp");
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
@@ -3219,9 +3263,8 @@ fn track(map: &Map<String, Value>) -> R<Value> {
         None => Vec::new(),
     };
     let settings = track_settings(map)?;
-    let header = probe_precision_header(&source).map_err(|e| {
-        format!("The source at {} could not be read: {e}", source.display())
-    })?;
+    let header = probe_precision_header(&source)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
     if header.frame_count == 0 {
         return Err(format!(
             "The source at {} carries no pictures to track",
@@ -3304,16 +3347,21 @@ fn track(map: &Map<String, Value>) -> R<Value> {
         "motion_tracking_masks:track",
     )?;
 
-    let mut reader = PrecisionVideoReader::open(&source, 2).map_err(|e| {
-        format!("The source at {} could not be read: {e}", source.display())
-    })?;
+    let mut reader = PrecisionVideoReader::open(&source, 2)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
     let color = reader.header().color;
     let bit_depth = reader.header().bit_depth;
     let frame_count = reader.header().frame_count;
     let fps = reader.header().fps;
 
-    let all_tracks =
-        track_points_streaming(&mut reader, color, anchor, &combined_points, &settings, workers)?;
+    let all_tracks = track_points_streaming(
+        &mut reader,
+        color,
+        anchor,
+        &combined_points,
+        &settings,
+        workers,
+    )?;
     let (point_tracks, corner_tracks) = all_tracks.split_at(points.len());
     let point_tracks = point_tracks.to_vec();
     let region_tracks = if regions.is_empty() {
@@ -3472,8 +3520,14 @@ fn report_from_value(value: &Value) -> R<TrackingReport> {
                             .get("frame")
                             .and_then(Value::as_u64)
                             .ok_or("A sample carries no frame")?,
-                        x: sample.get("x").and_then(Value::as_f64).ok_or("A sample carries no x")?,
-                        y: sample.get("y").and_then(Value::as_f64).ok_or("A sample carries no y")?,
+                        x: sample
+                            .get("x")
+                            .and_then(Value::as_f64)
+                            .ok_or("A sample carries no x")?,
+                        y: sample
+                            .get("y")
+                            .and_then(Value::as_f64)
+                            .ok_or("A sample carries no y")?,
                         confidence: sample
                             .get("confidence")
                             .and_then(Value::as_f64)
@@ -3719,7 +3773,12 @@ fn apply_masks_to_precision_frame(
     };
 
     let pixels = checked_mul_usize(width, height, "frame pixels")?;
-    let mut touched = alloc_filled("motion_tracking_masks:touched", "touched pixels", pixels, 0u8)?;
+    let mut touched = alloc_filled(
+        "motion_tracking_masks:touched",
+        "touched pixels",
+        pixels,
+        0u8,
+    )?;
     let (kr, kg, kb) = luma_weights(plan.color);
 
     for (mask_index, (mask, state)) in masks.iter().zip(states.iter()).enumerate() {
@@ -3754,7 +3813,11 @@ fn apply_masks_to_precision_frame(
                 stat.inside_count += alpha;
                 stat.outside_count += 1.0 - alpha;
             }
-            let before = [rgb_planes[0][index], rgb_planes[1][index], rgb_planes[2][index]];
+            let before = [
+                rgb_planes[0][index],
+                rgb_planes[1][index],
+                rgb_planes[2][index],
+            ];
             let after = match effect.kind.as_str() {
                 "blur" | "sharpen" => {
                     if let Some(copy) = blurred.as_ref() {
@@ -4085,9 +4148,8 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
     let requested_depth = output_depth_of(map)?;
     let alpha_mode = choice_of(map, "alpha", "preserve", ALPHA_MODES)?;
 
-    let header = probe_precision_header(&source).map_err(|e| {
-        format!("The source at {} could not be read: {e}", source.display())
-    })?;
+    let header = probe_precision_header(&source)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
     let width = header.width;
     let height = header.height;
     let frame_count = header.frame_count;
@@ -4153,7 +4215,11 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
         "blur kernel bytes",
     )?;
     let per_worker_bytes = checked_add_u64(
-        checked_add_u64(frame_bytes, worker_planes_bytes, "per-worker frame+mask bytes")?,
+        checked_add_u64(
+            frame_bytes,
+            worker_planes_bytes,
+            "per-worker frame+mask bytes",
+        )?,
         kernel_bytes,
         "per-worker + kernel bytes",
     )?;
@@ -4171,9 +4237,8 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
         "motion_tracking_masks:apply",
     )?;
 
-    let mut reader = PrecisionVideoReader::open(&source, 2).map_err(|e| {
-        format!("The source at {} could not be read: {e}", source.display())
-    })?;
+    let mut reader = PrecisionVideoReader::open(&source, 2)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
     let fps = reader.header().fps;
     if fps.0 == 0 || fps.1 == 0 {
         return Err("The source carries an invalid frame rate".into());
@@ -4311,7 +4376,8 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
                 OutputCodec::Yuv16 => (yuv16_fourcc(plan.chroma), Vec::new()),
                 OutputCodec::Rgba16 => (*b"b64a", Vec::new()),
             };
-            let sink = PrecisionMatroskaSink::create(&staged, &enc_opts, fourcc, &cfg, &audio_meta)?;
+            let sink =
+                PrecisionMatroskaSink::create(&staged, &enc_opts, fourcc, &cfg, &audio_meta)?;
             ActiveWriter::Mkv { sink, h264, hevc }
         }
     };
@@ -4432,14 +4498,8 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
                         let yuv = frame_to_yuv(&out_frame, &plan);
                         let (y, u, v) = yuv.to_yuv420p8();
                         let enc = h264.as_mut().expect("h264 encoder");
-                        let (sample, _) = enc.encode_yuv420p(
-                            &topology,
-                            &y,
-                            &u,
-                            &v,
-                            pts_us,
-                            frame_index == 0,
-                        );
+                        let (sample, _) =
+                            enc.encode_yuv420p(&topology, &y, &u, &v, pts_us, frame_index == 0);
                         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
                     }
                     OutputCodec::HevcIntra => {
@@ -4469,14 +4529,8 @@ fn apply(map: &Map<String, Value>) -> R<Value> {
                         let yuv = frame_to_yuv(&out_frame, &plan);
                         let (y, u, v) = yuv.to_yuv420p8();
                         let enc = h264.as_mut().expect("h264 encoder");
-                        let (sample, _) = enc.encode_yuv420p(
-                            &topology,
-                            &y,
-                            &u,
-                            &v,
-                            pts_us,
-                            frame_index == 0,
-                        );
+                        let (sample, _) =
+                            enc.encode_yuv420p(&topology, &y, &u, &v, pts_us, frame_index == 0);
                         sink.write_video_packet(TimedPacket {
                             data: &sample.avcc_sample,
                             pts_ns,
@@ -4643,7 +4697,12 @@ fn write_json(path: &Path, value: &Value) -> R<()> {
 mod tests {
     use super::*;
 
-    fn solid_rgb16(width: usize, height: usize, colour: [u16; 3], alpha: Option<u16>) -> PrecisionFrame {
+    fn solid_rgb16(
+        width: usize,
+        height: usize,
+        colour: [u16; 3],
+        alpha: Option<u16>,
+    ) -> PrecisionFrame {
         let pixels = vec![Colour::new(colour[0], colour[1], colour[2]); width * height];
         let alpha_plane = alpha.map(|a| vec![a; width * height]);
         PrecisionFrame::Rgb16(
@@ -4651,7 +4710,12 @@ mod tests {
         )
     }
 
-    fn textured_rgb16_frame(width: usize, height: usize, square_x: i32, square_y: i32) -> PrecisionFrame {
+    fn textured_rgb16_frame(
+        width: usize,
+        height: usize,
+        square_x: i32,
+        square_y: i32,
+    ) -> PrecisionFrame {
         let mut pixels = vec![Colour::default(); width * height];
         for y in 0..height {
             for x in 0..width {
@@ -4799,7 +4863,10 @@ mod tests {
             coverage[20 * 64 + 20] > 0.9,
             "the rectangle covers its middle"
         );
-        assert!(coverage[5 * 64 + 5] < 0.1, "the rectangle spares the corner");
+        assert!(
+            coverage[5 * 64 + 5] < 0.1,
+            "the rectangle spares the corner"
+        );
     }
 
     #[test]
@@ -4826,8 +4893,14 @@ mod tests {
         );
         // Original top-left corner (23, 23) is now outside the rotated diamond,
         // while the top tip (32, 20) is inside the rotated diamond.
-        assert!(cov[23 * 64 + 23] < 0.1, "axis-aligned corner should be outside diamond");
-        assert!(cov[20 * 64 + 32] > 0.9, "rotated diamond tip should be covered");
+        assert!(
+            cov[23 * 64 + 23] < 0.1,
+            "axis-aligned corner should be outside diamond"
+        );
+        assert!(
+            cov[20 * 64 + 32] > 0.9,
+            "rotated diamond tip should be covered"
+        );
 
         // 2. An elongated horizontal ellipse (rx=16, ry=4) rotated 90 degrees
         //    must become a vertical ellipse covering (32, 44) and sparing (44, 32).
@@ -4842,8 +4915,14 @@ mod tests {
             (earea - expected_area).abs() < 12.0,
             "90-degree rotated ellipse area should stay ~{expected_area:.1}, got {earea:.1}"
         );
-        assert!(ecov[44 * 64 + 32] > 0.9, "vertical tip of rotated ellipse must be covered");
-        assert!(ecov[32 * 64 + 44] < 0.1, "old horizontal tip must be uncovered after 90-deg rotation");
+        assert!(
+            ecov[44 * 64 + 32] > 0.9,
+            "vertical tip of rotated ellipse must be covered"
+        );
+        assert!(
+            ecov[32 * 64 + 44] < 0.1,
+            "old horizontal tip must be uncovered after 90-deg rotation"
+        );
     }
 
     #[test]
@@ -4856,7 +4935,10 @@ mod tests {
         state.expansion = 4.0;
         let coverage = mask_coverage(&mask, &state, 64, 48).unwrap();
         assert!(coverage[24 * 64 + 32] < 0.1, "the grown box stays clear");
-        assert!(coverage[24 * 64 + 10] > 0.9, "the outside inverts to covered");
+        assert!(
+            coverage[24 * 64 + 10] > 0.9,
+            "the outside inverts to covered"
+        );
     }
 
     #[test]
@@ -5023,15 +5105,24 @@ mod tests {
         map.insert("points".into(), json!([{"x": 1, "y": 2}]));
         assert_eq!(validate_request(&map).expect("the request"), "track");
         map.insert("window".into(), json!(1));
-        assert!(validate_request(&map).is_err(), "window < 3 must be refused at request validation");
+        assert!(
+            validate_request(&map).is_err(),
+            "window < 3 must be refused at request validation"
+        );
         map.insert("window".into(), json!(7));
         map.insert("nonsense".into(), json!(1));
         let error = validate_request(&map).expect_err("the field is unknown");
-        assert!(error.contains("nonsense"), "the error named the field: {error}");
+        assert!(
+            error.contains("nonsense"),
+            "the error named the field: {error}"
+        );
         map.remove("nonsense");
         map.remove("points");
         let error = validate_request(&map).expect_err("the track needs inputs");
-        assert!(error.contains("points"), "the error named the inputs: {error}");
+        assert!(
+            error.contains("points"),
+            "the error named the inputs: {error}"
+        );
     }
 
     #[test]

@@ -31,7 +31,11 @@ pub fn resample_pcm_i16(src: &[i16], channels: usize, src_rate: u32, dst_rate: u
             let a = f64::from(src[idx * ch + c]);
             let b = f64::from(src[next * ch + c]);
             let sample = a * (1.0 - frac) + b * frac;
-            out.push(sample.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+            out.push(
+                sample
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+            );
         }
     }
     out
@@ -110,7 +114,11 @@ impl AacEncoder {
             _ => 2,
         };
         Self {
-            sample_rate: if cfg.sample_rate == 0 { 48_000 } else { cfg.sample_rate },
+            sample_rate: if cfg.sample_rate == 0 {
+                48_000
+            } else {
+                cfg.sample_rate
+            },
             channels: ch,
             // The configured bitrate passes through: the 64 kbps floor was
             // artificial and silently rewrote every lower choice.
@@ -141,8 +149,8 @@ impl AacEncoder {
     /// Nearest standard AAC sample rate supported by ISO/IEC 14496-3 ADTS / AudioSpecificConfig.
     pub fn nearest_sample_rate(sample_rate: u32) -> u32 {
         const RATES: [u32; 12] = [
-            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
-            11_025, 8_000,
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+            8_000,
         ];
         RATES
             .into_iter()
@@ -203,12 +211,14 @@ impl AacEncoder {
 
         while offset + stride <= pcm_48k.len() {
             let chunk = &pcm_48k[offset..offset + stride];
-            let frame_budget = (nominal_frame_bits + reservoir_bits)
-                .round()
-                .max(64.0) as usize;
+            let frame_budget = (nominal_frame_bits + reservoir_bits).round().max(64.0) as usize;
             let data = if self.bitrate_kbps > 0 {
                 encode_aac_lc_frame_with_target_bits(
-                    chunk, &mut prev_pcm, ch, self.sample_rate, frame_budget,
+                    chunk,
+                    &mut prev_pcm,
+                    ch,
+                    self.sample_rate,
+                    frame_budget,
                 )
             } else {
                 encode_aac_lc_frame(
@@ -247,7 +257,12 @@ pub struct AacPcmStream {
 impl AacPcmStream {
     pub fn new(encoder: AacEncoder) -> Self {
         let previous = vec![[0.0; 1024]; usize::from(encoder.channels)];
-        Self { encoder, pending: Vec::new(), previous, frame_index: 0 }
+        Self {
+            encoder,
+            pending: Vec::new(),
+            previous,
+            frame_index: 0,
+        }
     }
 
     pub fn audio_specific_config(&self) -> [u8; 2] {
@@ -261,9 +276,11 @@ impl AacPcmStream {
     /// Preserve the overlap state and sample clock across decoded chunks.
     /// Only finish the stream once, after the final chunk of the clip.
     pub fn push_f32(&mut self, samples: &[f32]) -> Vec<EncodedAudioFrame> {
-        self.pending.extend(samples.iter().map(|&s| {
-            (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16
-        }));
+        self.pending.extend(
+            samples
+                .iter()
+                .map(|&s| (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16),
+        );
         self.push(&[])
     }
 
@@ -273,10 +290,19 @@ impl AacPcmStream {
         let complete = self.pending.len() / stride * stride;
         let mut out = Vec::with_capacity(complete / stride);
         for chunk in self.pending[..complete].chunks_exact(stride) {
-            let data = encode_aac_lc_frame(chunk, &mut self.previous,
-                usize::from(self.encoder.channels), self.encoder.sample_rate, self.encoder.bitrate_kbps);
+            let data = encode_aac_lc_frame(
+                chunk,
+                &mut self.previous,
+                usize::from(self.encoder.channels),
+                self.encoder.sample_rate,
+                self.encoder.bitrate_kbps,
+            );
             let pts_us = self.frame_index * 1024 * 1_000_000 / u64::from(self.encoder.sample_rate);
-            out.push(EncodedAudioFrame { data, pts_us, samples_per_channel: 1024 });
+            out.push(EncodedAudioFrame {
+                data,
+                pts_us,
+                samples_per_channel: 1024,
+            });
             self.frame_index += 1;
         }
         self.pending.drain(..complete);
@@ -284,7 +310,9 @@ impl AacPcmStream {
     }
 
     pub fn finish(&mut self) -> Vec<EncodedAudioFrame> {
-        if self.pending.is_empty() { return Vec::new(); }
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let stride = 1024 * usize::from(self.encoder.channels);
         self.pending.resize(stride, 0);
         self.push(&[])

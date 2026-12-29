@@ -24,11 +24,11 @@ use crate::disc_optical::ifo::{
 };
 use crate::settings_registry::SettingsRegistry;
 
+pub(crate) use playback_engine::active_player_count;
 pub use playback_engine::{
     drain_live_audio, live_frame, unload_all_players, unload_player, DecodedAudioChunk,
     DecodedFrame,
 };
-pub(crate) use playback_engine::active_player_count;
 
 use disc_io::DiscMedium;
 use playback_engine::{
@@ -225,12 +225,11 @@ pub fn operation_with_frame(
     let chapter_anchor_ms = remote
         .disc
         .chapter_start_ms(remote.session.current_title, remote.session.current_chapter);
-    let title_duration_ms = remote
-        .disc
-        .title_duration_ms(remote.session.current_title);
+    let title_duration_ms = remote.disc.title_duration_ms(remote.session.current_title);
 
     // Sync the product-owned live playback engine (real VOB/M2TS demux + decode + clock).
-    let (dvd_title, dvd_vmg_bytes, dvd_vts_bytes) = remote.disc.dvd_playback_parts(remote.session.current_title);
+    let (dvd_title, dvd_vmg_bytes, dvd_vts_bytes) =
+        remote.disc.dvd_playback_parts(remote.session.current_title);
     let bluray_playlist = remote
         .disc
         .bluray_playlist_for(remote.session.current_title);
@@ -583,8 +582,9 @@ struct SessionStore {
 
 fn read_session_store(path: &Path) -> Result<SessionStore, String> {
     let raw = match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str::<Value>(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(SessionStore {
                 sessions: Map::new(),
@@ -611,8 +611,7 @@ fn read_session_store(path: &Path) -> Result<SessionStore, String> {
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| format!("{}: missing sessions table", path.display()))?;
-        let migrated_from = (ver_num < SESSION_SCHEMA_VERSION)
-            .then(|| format!("schema_{ver_num}"));
+        let migrated_from = (ver_num < SESSION_SCHEMA_VERSION).then(|| format!("schema_{ver_num}"));
         return Ok(SessionStore {
             sessions,
             migrated_from,
@@ -642,8 +641,9 @@ struct KeymapStore {
 
 fn read_keymap_store(path: &Path) -> Result<KeymapStore, String> {
     let raw = match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<Value>(&text)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
+        Ok(text) => {
+            serde_json::from_str::<Value>(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(KeymapStore {
                 aliases: BTreeMap::new(),
@@ -673,8 +673,7 @@ fn read_keymap_store(path: &Path) -> Result<KeymapStore, String> {
             .iter()
             .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_owned())))
             .collect();
-        let migrated_from = (ver_num < KEYMAP_SCHEMA_VERSION)
-            .then(|| format!("schema_{ver_num}"));
+        let migrated_from = (ver_num < KEYMAP_SCHEMA_VERSION).then(|| format!("schema_{ver_num}"));
         return Ok(KeymapStore {
             aliases,
             migrated_from,
@@ -906,7 +905,10 @@ impl Disc {
 
     fn bluray_playlist_for(&self, title: u32) -> Option<&MoviePlaylist> {
         let bd = self.bluray.as_ref()?;
-        let slot = bd.title_order.get(title.saturating_sub(1) as usize).copied()?;
+        let slot = bd
+            .title_order
+            .get(title.saturating_sub(1) as usize)
+            .copied()?;
         bd.playlists.get(slot)
     }
 
@@ -1352,11 +1354,7 @@ impl DvdDisc {
             if !languages.is_empty() {
                 subtitles.insert(vts_number, languages);
             }
-            for title in summary
-                .titles
-                .iter()
-                .filter(|t| t.vts_number == vts_number)
-            {
+            for title in summary.titles.iter().filter(|t| t.vts_number == vts_number) {
                 let pgc_num = title.vts_title_number.max(1);
                 let cmds = extract_pgc_pre_commands(bytes, usize::from(pgc_num));
                 if !cmds.is_empty() {
@@ -1553,7 +1551,9 @@ impl Remote {
         let keymap = effective_keymap(dir);
         let existing = sessions.get(disc.source.to_string_lossy().as_ref());
         let is_fresh_session = existing.is_none();
-        let mut session = existing.map(Session::from_value).unwrap_or_else(Session::fresh);
+        let mut session = existing
+            .map(Session::from_value)
+            .unwrap_or_else(Session::fresh);
         clamp_session(&disc, &mut session);
         let mut vm = DvdVm::default();
         vm.commands_executed = session.vm_commands_executed;
@@ -1582,9 +1582,8 @@ impl Remote {
             if self.session.current_title == warning_title && self.disc.title_count() > 1 {
                 self.session.current_title = warning_title + 1;
                 self.session.current_chapter = 1;
-                self.session.position_ms = self
-                    .disc
-                    .chapter_start_ms(self.session.current_title, 1);
+                self.session.position_ms =
+                    self.disc.chapter_start_ms(self.session.current_title, 1);
                 self.session.warnings_skipped = self.session.warnings_skipped.saturating_add(1);
                 self.vm.last_command = Some(format!("SKIP_WARNING_TITLE({warning_title})"));
             }
@@ -1726,7 +1725,11 @@ impl Remote {
         // Blu-ray / title pop-up menu navigates chapter buttons while staying in title.
         if self.session.menu_domain == MenuDomain::PopupMenu && self.session.in_title {
             let count = self.disc.title_chapters(self.session.current_title).max(1) as usize;
-            let cur = self.session.highlighted_button.saturating_sub(1).min(count - 1);
+            let cur = self
+                .session
+                .highlighted_button
+                .saturating_sub(1)
+                .min(count - 1);
             let next = match dir {
                 MenuDirection::Up | MenuDirection::Left => (cur + count - 1) % count + 1,
                 MenuDirection::Down | MenuDirection::Right => (cur + 1) % count + 1,
@@ -1785,9 +1788,11 @@ impl Remote {
             + 1;
         self.change_title(next as u32);
         if let Some(pci) = self.disc.pci_menu() {
-            if let Some(btn) = pci.buttons.iter().find(|b| {
-                DvdVm::preview_target(&b.command).is_some_and(|(t, _)| t == next as u32)
-            }) {
+            if let Some(btn) = pci
+                .buttons
+                .iter()
+                .find(|b| DvdVm::preview_target(&b.command).is_some_and(|(t, _)| t == next as u32))
+            {
                 self.session.highlighted_button = usize::from(btn.number);
             }
         }
@@ -1882,10 +1887,9 @@ impl Remote {
                 Some(HdmvEffect::JumpMark(mark)) => {
                     let max_ch = self.disc.title_chapters(self.session.current_title);
                     self.session.current_chapter = mark.clamp(1, max_ch);
-                    self.session.position_ms = self.disc.chapter_start_ms(
-                        self.session.current_title,
-                        self.session.current_chapter,
-                    );
+                    self.session.position_ms = self
+                        .disc
+                        .chapter_start_ms(self.session.current_title, self.session.current_chapter);
                 }
                 Some(HdmvEffect::SetStreams {
                     audio,
@@ -2072,8 +2076,10 @@ impl Remote {
             }) {
                 self.session.highlighted_button = usize::from(btn.number);
             } else {
-                self.session.highlighted_button =
-                    self.session.highlighted_button.clamp(1, pci.buttons.len().max(1));
+                self.session.highlighted_button = self
+                    .session
+                    .highlighted_button
+                    .clamp(1, pci.buttons.len().max(1));
             }
         }
         if let Some(dvd) = self.disc.dvd.as_ref() {
@@ -2279,7 +2285,10 @@ impl Remote {
             "supported_contract_versions".into(),
             json!(SUPPORTED_CONTRACT_VERSIONS),
         );
-        report.insert("session_schema_version".into(), json!(SESSION_SCHEMA_VERSION));
+        report.insert(
+            "session_schema_version".into(),
+            json!(SESSION_SCHEMA_VERSION),
+        );
         if let Some(from) = migrated_from {
             report.insert("migrated_from".into(), json!(from));
         }

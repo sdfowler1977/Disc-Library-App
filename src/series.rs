@@ -334,8 +334,7 @@ fn cluster_in_band<'a>(set: &[&'a V], min_ms: u64, max_ms: u64) -> Vec<&'a V> {
 fn has_surround_main_audio(v: &V) -> bool {
     v["tracks"].as_array().is_some_and(|tracks| {
         tracks.iter().any(|t| {
-            matches!(t["role"].as_u64(), Some(0 | 1))
-                && t["channels"].as_u64().unwrap_or(0) >= 6
+            matches!(t["role"].as_u64(), Some(0 | 1)) && t["channels"].as_u64().unwrap_or(0) >= 6
         })
     })
 }
@@ -436,9 +435,8 @@ fn expand_tv_episodes<'a>(
         }
         let len = ms(v);
         // 2-part premiere/finale (~1.7x to 2.35x regular episode runtime, up to 110 min).
-        let is_two_part = len <= 6_600_000
-            && len * 10 >= median_ms * 17
-            && len * 100 <= median_ms * 235;
+        let is_two_part =
+            len <= 6_600_000 && len * 10 >= median_ms * 17 && len * 100 <= median_ms * 235;
         // Extended drama episode (up to 1.5x regular >=30-min episode, up to 90 min).
         let is_extended = (has_season || core.len() >= 3)
             && median_ms >= 1_800_000
@@ -588,8 +586,16 @@ fn specials(
     }
     // Match a known edition by its label, runtime and chapter counts.
     // Identifiers are metadata only. Selection and validation stay generic.
-    let sp_path = crate::overrides::resolve_specials_overrides(&crate::queue::home(), &crate::queue::Config::load().extra).value;
-    let sp_override = if sp_path.is_empty() { String::new() } else { std::fs::read_to_string(&sp_path).unwrap_or_default() };
+    let sp_path = crate::overrides::resolve_specials_overrides(
+        &crate::queue::home(),
+        &crate::queue::Config::load().extra,
+    )
+    .value;
+    let sp_override = if sp_path.is_empty() {
+        String::new()
+    } else {
+        std::fs::read_to_string(&sp_path).unwrap_or_default()
+    };
     for line in sp_override
         .lines()
         .chain(include_str!("../specials.tsv").lines())
@@ -731,9 +737,7 @@ pub fn plan(label: &str, all: &[V], unknown: Option<u64>, force: bool) -> Option
                 && (n(x, "chapter_count") >= 3
                     || (n(x, "sectors") >= ms(x) / 6 && x["angle_path"].is_null()))
         });
-    if !force
-        && season.is_none()
-        && (paired || single && !multi_movie || (!tv && movies.len() < 2))
+    if !force && season.is_none() && (paired || single && !multi_movie || (!tv && movies.len() < 2))
     {
         return None;
     }
@@ -1038,11 +1042,21 @@ mod tests {
         let short3 = make_title(5, 3, 310_000, 610_000, 148_000, 2, false, 2);
 
         // Movie + 35-min 4:3 stereo Making-Of documentary stays a single movie.
-        assert!(plan("MY_SINGLE_MOVIE", &[main.clone(), making_of], Some(0), false).is_none());
+        assert!(plan(
+            "MY_SINGLE_MOVIE",
+            &[main.clone(), making_of],
+            Some(0),
+            false
+        )
+        .is_none());
         // Movie + three 10-min equal-length extras stays a single movie (never TV).
-        assert!(
-            plan("MY_SINGLE_MOVIE", &[main, short1, short2, short3], Some(0), false).is_none()
-        );
+        assert!(plan(
+            "MY_SINGLE_MOVIE",
+            &[main, short1, short2, short3],
+            Some(0),
+            false
+        )
+        .is_none());
     }
 
     #[test]
@@ -1103,8 +1117,13 @@ mod tests {
         let ep2 = make_title(2, 1, 1_050_000, 3_060_000, 1_080_000, 7, true, 6);
         let ep3 = make_title(3, 1, 2_130_000, 2_940_000, 1_030_000, 7, true, 6);
         let extended = make_title(4, 1, 3_160_000, 4_140_000, 1_450_000, 9, true, 6);
-        let p = plan("PRESTIGE_SEASON_4_DISC_4", &[ep1, ep2, ep3, extended], Some(0), false)
-            .unwrap();
+        let p = plan(
+            "PRESTIGE_SEASON_4_DISC_4",
+            &[ep1, ep2, ep3, extended],
+            Some(0),
+            false,
+        )
+        .unwrap();
         assert_eq!(p["tv"], true);
         let enabled: Vec<u64> = p["items"]
             .as_array()

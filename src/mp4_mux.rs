@@ -80,7 +80,14 @@ fn read_be_u32(b: &[u8], o: usize) -> u32 {
 }
 fn read_be_u64(b: &[u8], o: usize) -> u64 {
     u64::from_be_bytes([
-        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
     ])
 }
 
@@ -362,9 +369,9 @@ pub struct Ac3Summary {
 }
 
 const AC3_FRAME_SIZES_48K: [usize; 38] = [
-    128, 128, 160, 160, 192, 192, 224, 224, 256, 256, 320, 320, 384, 384, 448, 448, 512, 512,
-    640, 640, 768, 768, 896, 896, 1024, 1024, 1280, 1280, 1536, 1536, 1792, 1792, 2048, 2048,
-    2304, 2304, 2560, 2560,
+    128, 128, 160, 160, 192, 192, 224, 224, 256, 256, 320, 320, 384, 384, 448, 448, 512, 512, 640,
+    640, 768, 768, 896, 896, 1024, 1024, 1280, 1280, 1536, 1536, 1792, 1792, 2048, 2048, 2304,
+    2304, 2560, 2560,
 ];
 const AC3_BITRATES: [u32; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
@@ -525,9 +532,21 @@ mod tests {
         tag_mp4_audio_tracks(
             &path,
             &[
-                AudioTrackTag { language_iso639_2: "eng".into(), is_default: true, alternate_group: 1 },
-                AudioTrackTag { language_iso639_2: "eng".into(), is_default: false, alternate_group: 1 },
-                AudioTrackTag { language_iso639_2: "spa".into(), is_default: false, alternate_group: 1 },
+                AudioTrackTag {
+                    language_iso639_2: "eng".into(),
+                    is_default: true,
+                    alternate_group: 1,
+                },
+                AudioTrackTag {
+                    language_iso639_2: "eng".into(),
+                    is_default: false,
+                    alternate_group: 1,
+                },
+                AudioTrackTag {
+                    language_iso639_2: "spa".into(),
+                    is_default: false,
+                    alternate_group: 1,
+                },
             ],
         )
         .unwrap();

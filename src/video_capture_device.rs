@@ -18,7 +18,7 @@ use crate::settings_registry::{
     Origin, SettingValue, SettingsRegistry, VIDEO_CAPTURE_CONTROLS as CAMERA_CONTROLS,
 };
 use disc_os_ffi::capture_devices::{
-    fourcc, device_capabilities, list_capture_devices, CaptureDeviceInfo, CaptureFrame,
+    device_capabilities, fourcc, list_capture_devices, CaptureDeviceInfo, CaptureFrame,
     CaptureRequest, CaptureSession, DeviceCapabilities, DeviceControl, DeviceFormat,
     DeviceFrameSize,
 };
@@ -47,11 +47,19 @@ const CONTROL_ALIASES: [(&str, &[&str]); 24] = [
     ("backlight", &["backlightcompensation", "backlight"]),
     (
         "white_balance",
-        &["whitebalanceabsolute", "whitebalance", "whitebalancetemperature"],
+        &[
+            "whitebalanceabsolute",
+            "whitebalance",
+            "whitebalancetemperature",
+        ],
     ),
     (
         "auto_white_balance",
-        &["autowhitebalance", "whitebalanceauto", "autonpresetwhitebalance"],
+        &[
+            "autowhitebalance",
+            "whitebalanceauto",
+            "autonpresetwhitebalance",
+        ],
     ),
     ("red_balance", &["redbalance"]),
     ("blue_balance", &["bluebalance"]),
@@ -200,8 +208,9 @@ fn bytes_per_pixel(code: u32) -> usize {
     match code {
         fourcc::RGB24 | fourcc::BGR24 => 3,
         fourcc::RGB32 | fourcc::BGR32 => 4,
-        fourcc::NV12 | fourcc::NV21 | fourcc::NV16 | fourcc::NV61
-        | fourcc::YU12 | fourcc::YV12 => 1,
+        fourcc::NV12 | fourcc::NV21 | fourcc::NV16 | fourcc::NV61 | fourcc::YU12 | fourcc::YV12 => {
+            1
+        }
         fourcc::MJPEG => 0,
         _ => 2,
     }
@@ -276,9 +285,19 @@ pub fn to_bgra(frame: &CaptureFrame) -> R<Vec<u8>> {
                 let line = &data[row * stride..row * stride + width * 2];
                 for pair in 0..width / 2 {
                     let (y0, cb, y1, cr) = if swapped {
-                        (line[pair * 4 + 1], line[pair * 4], line[pair * 4 + 3], line[pair * 4 + 2])
+                        (
+                            line[pair * 4 + 1],
+                            line[pair * 4],
+                            line[pair * 4 + 3],
+                            line[pair * 4 + 2],
+                        )
                     } else {
-                        (line[pair * 4], line[pair * 4 + 1], line[pair * 4 + 2], line[pair * 4 + 3])
+                        (
+                            line[pair * 4],
+                            line[pair * 4 + 1],
+                            line[pair * 4 + 2],
+                            line[pair * 4 + 3],
+                        )
                     };
                     let left = limited_range_yuv(y0, cb, cr);
                     let right = limited_range_yuv(y1, cb, cr);
@@ -382,8 +401,8 @@ pub fn to_bgra(frame: &CaptureFrame) -> R<Vec<u8>> {
         fourcc::MJPEG => return decode_mjpeg(data, width, height),
         other => {
             return Err(format!(
-                "The device delivered picture format {other:08X}, which this product does not convert."
-            ))
+            "The device delivered picture format {other:08X}, which this product does not convert."
+        ))
         }
     }
     Ok(bgra)
@@ -466,7 +485,10 @@ impl Huffman {
                 offsets[length as usize] += 1;
             }
         }
-        Ok(Self { counts, symbols: table })
+        Ok(Self {
+            counts,
+            symbols: table,
+        })
     }
 
     fn decode(&self, reader: &mut BitReader) -> R<u32> {
@@ -489,9 +511,9 @@ impl Huffman {
 
 /// The zigzag order the coded coefficients travel in.
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 /// One inverse discrete cosine transform of an eight by eight block. The
@@ -538,8 +560,7 @@ fn cosine_table() -> [[f32; 8]; 8] {
     let mut table = [[0f32; 8]; 8];
     for u in 0..8 {
         for x in 0..8 {
-            table[u][x] =
-                ((2 * x + 1) as f32 * std::f32::consts::PI * u as f32 / 16.0).cos();
+            table[u][x] = ((2 * x + 1) as f32 * std::f32::consts::PI * u as f32 / 16.0).cos();
         }
     }
     table
@@ -714,7 +735,8 @@ fn decode_mjpeg(data: &[u8], width: usize, height: usize) -> R<Vec<u8>> {
             0xDD => {
                 let length = u16::from_be_bytes([data[index], data[index + 1]]) as usize;
                 if index + 3 < data.len() {
-                    restart_interval = u16::from_be_bytes([data[index + 2], data[index + 3]]) as usize;
+                    restart_interval =
+                        u16::from_be_bytes([data[index + 2], data[index + 3]]) as usize;
                 }
                 index += length.saturating_sub(2);
             }
@@ -752,8 +774,8 @@ fn decode_mjpeg(data: &[u8], width: usize, height: usize) -> R<Vec<u8>> {
                 for component in components.iter_mut() {
                     component.width = (width * component.horizontal + maximum_horizontal - 1)
                         / maximum_horizontal;
-                    component.height = (height * component.vertical + maximum_vertical - 1)
-                        / maximum_vertical;
+                    component.height =
+                        (height * component.vertical + maximum_vertical - 1) / maximum_vertical;
                     component.plane = vec![128; component.width * component.height];
                     component.prediction = 0;
                 }
@@ -842,7 +864,8 @@ fn decode_mjpeg(data: &[u8], width: usize, height: usize) -> R<Vec<u8>> {
                                     for column in 0..8 {
                                         let value = (block[row * 8 + column] + 128.0)
                                             .clamp(0.0, 255.0)
-                                            .round() as u8;
+                                            .round()
+                                            as u8;
                                         component.plane[(y + row) * component.width + x + column] =
                                             value;
                                     }
@@ -993,7 +1016,10 @@ fn select_device(input: &Value) -> R<Option<CaptureDeviceInfo>> {
                 .cloned()
                 .map(Some)
                 .ok_or_else(|| {
-                    format!("Capture device {index} is not present among {} found.", devices.len())
+                    format!(
+                        "Capture device {index} is not present among {} found.",
+                        devices.len()
+                    )
                 });
         }
         if let Some(device) = devices.iter().find(|device| device.path == raw) {
@@ -1106,9 +1132,11 @@ fn choose_size(
     height: Option<u32>,
 ) -> R<(u32, u32, &DeviceFrameSize, bool)> {
     if let (Some(width), Some(height)) = (width, height) {
-        if let Some(found) = format.sizes.iter().find(|size| {
-            size.width == width && size.height == height && !size.stepwise
-        }) {
+        if let Some(found) = format
+            .sizes
+            .iter()
+            .find(|size| size.width == width && size.height == height && !size.stepwise)
+        {
             return Ok((width, height, found, false));
         }
         for size in format.sizes.iter().filter(|size| size.stepwise) {
@@ -1122,7 +1150,12 @@ fn choose_size(
         }
         return Err(format!(
             "The device does not deliver {width}x{height}. It delivers {}.",
-            format.sizes.iter().map(|s| format!("{}x{}", s.width, s.height)).collect::<Vec<_>>().join(", ")
+            format
+                .sizes
+                .iter()
+                .map(|s| format!("{}x{}", s.width, s.height))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let largest = format
@@ -1142,8 +1175,18 @@ fn choose_size(
         .max_by_key(|size| u64::from(size.maximum_width) * u64::from(size.maximum_height))
         .ok_or("The device reports no frame size for this format")?;
     Ok((
-        clamp_to_range(DEFAULT_WIDTH, range.minimum_width, range.maximum_width, range.step_width),
-        clamp_to_range(DEFAULT_HEIGHT, range.minimum_height, range.maximum_height, range.step_height),
+        clamp_to_range(
+            DEFAULT_WIDTH,
+            range.minimum_width,
+            range.maximum_width,
+            range.step_width,
+        ),
+        clamp_to_range(
+            DEFAULT_HEIGHT,
+            range.minimum_height,
+            range.maximum_height,
+            range.step_height,
+        ),
         range,
         true,
     ))
@@ -1193,17 +1236,26 @@ fn choose_rate(
         .rates
         .iter()
         .filter(|rate| !rate.stepwise)
-        .max_by_key(|rate| u64::from(rate.numerator) * 1_000_000 / u64::from(rate.denominator.max(1)));
+        .max_by_key(|rate| {
+            u64::from(rate.numerator) * 1_000_000 / u64::from(rate.denominator.max(1))
+        });
     if let Some(rate) = fastest {
         return Ok((rate.numerator, rate.denominator, false));
     }
     // A device that reports only a rate range is asked for a broadcast rate
     // inside it, and for the fastest rate it reports when that rate falls
     // outside the range.
-    let range = size.rates.first().expect("a size carries at least one rate");
-    if fraction_at_least((DEFAULT_RATE_NUMERATOR, DEFAULT_RATE_DENOMINATOR), range.minimum)
-        && fraction_at_least(range.maximum, (DEFAULT_RATE_NUMERATOR, DEFAULT_RATE_DENOMINATOR))
-    {
+    let range = size
+        .rates
+        .first()
+        .expect("a size carries at least one rate");
+    if fraction_at_least(
+        (DEFAULT_RATE_NUMERATOR, DEFAULT_RATE_DENOMINATOR),
+        range.minimum,
+    ) && fraction_at_least(
+        range.maximum,
+        (DEFAULT_RATE_NUMERATOR, DEFAULT_RATE_DENOMINATOR),
+    ) {
         return Ok((DEFAULT_RATE_NUMERATOR, DEFAULT_RATE_DENOMINATOR, true));
     }
     Ok((range.maximum.0, range.maximum.1, true))
@@ -1253,11 +1305,8 @@ fn selection_for(
         Some(raw) => Some(parse_rate(raw)?),
         None => None,
     };
-    let (rate_numerator, rate_denominator, rate_adjusted) = choose_rate(
-        size,
-        wanted.map(|(n, _)| n),
-        wanted.map(|(_, d)| d),
-    )?;
+    let (rate_numerator, rate_denominator, rate_adjusted) =
+        choose_rate(size, wanted.map(|(n, _)| n), wanted.map(|(_, d)| d))?;
     adjusted |= rate_adjusted;
     let input = match input {
         Some(_) if capabilities.inputs.is_empty() => None,
@@ -1268,10 +1317,7 @@ fn selection_for(
                 .find(|candidate| candidate.index == index)
                 .map(|candidate| candidate.index)
                 .ok_or_else(|| {
-                    format!(
-                        "The capture device {} has no input {index}.",
-                        device.name
-                    )
+                    format!("The capture device {} has no input {index}.", device.name)
                 })?,
         ),
         None => capabilities.inputs.first().map(|candidate| candidate.index),
@@ -1292,8 +1338,8 @@ fn selection_for(
 
 /// The selection a saved configuration or a bare request produces.
 fn configured_selection(input: &Value) -> R<Selection> {
-    let device = select_device(input)?
-        .ok_or_else(|| "No video capture device is present.".to_owned())?;
+    let device =
+        select_device(input)?.ok_or_else(|| "No video capture device is present.".to_owned())?;
     // The registry stores 0 as the "no picture chosen" sentinel for width,
     // height and input, and the settings merge folds that sentinel into the
     // request. A 0 therefore means "let the device decide", never a picture.
@@ -1376,9 +1422,12 @@ fn coerce(control: &DeviceControl, raw: &Value) -> R<i64> {
     if let Some(value) = raw.as_bool() {
         return Ok(i64::from(value));
     }
-    let text = raw
-        .as_str()
-        .ok_or_else(|| format!("The value for {} must be a number or a menu name.", control.name))?;
+    let text = raw.as_str().ok_or_else(|| {
+        format!(
+            "The value for {} must be a number or a menu name.",
+            control.name
+        )
+    })?;
     if !control.menu.is_empty() {
         let wanted = normalize(text);
         if let Ok(index) = text.trim().parse::<u32>() {
@@ -1387,9 +1436,7 @@ fn coerce(control: &DeviceControl, raw: &Value) -> R<i64> {
                 .iter()
                 .find(|entry| entry.index == index)
                 .map(|entry| entry.value)
-                .ok_or_else(|| {
-                    format!("The {} control has no menu entry {index}.", control.name)
-                });
+                .ok_or_else(|| format!("The {} control has no menu entry {index}.", control.name));
         }
         return control
             .menu
@@ -1458,9 +1505,10 @@ impl VideoCaptureFrameSource {
 impl FrameSource for VideoCaptureFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         if self.session.is_none() {
-            self.session = Some(CaptureSession::open(&self.device, &self.request).map_err(
-                |error| format!("{}: {error}", self.id),
-            )?);
+            self.session = Some(
+                CaptureSession::open(&self.device, &self.request)
+                    .map_err(|error| format!("{}: {error}", self.id))?,
+            );
         }
         let session = self.session.as_mut().expect("the session is opened above");
         let captured = match session.read_frame()? {
@@ -1719,20 +1767,18 @@ fn controls(input: &Value) -> R<Value> {
 }
 
 fn set_control(input: &Value) -> R<Value> {
-    let role = text(input, "control")?
-        .ok_or("The set_control action needs a control name.")?;
+    let role = text(input, "control")?.ok_or("The set_control action needs a control name.")?;
     let raw = input
         .get("value")
         .ok_or("The set_control action needs a value.")?;
     let (mut session, selection) = open_session(input)?;
     let capabilities = device_capabilities(&selection.device)?;
-    let control = resolve_control(&capabilities.controls, role)?
-        .ok_or_else(|| {
-            format!(
-                "The capture device {} does not expose a {role} control.",
-                selection.device.name
-            )
-        })?;
+    let control = resolve_control(&capabilities.controls, role)?.ok_or_else(|| {
+        format!(
+            "The capture device {} does not expose a {role} control.",
+            selection.device.name
+        )
+    })?;
     writable(control)?;
     let value = coerce(control, raw)?;
     session.set_control(control.id, value)?;
@@ -1758,10 +1804,8 @@ fn start(input: &Value) -> R<Value> {
         return Err("A video capture recording is already running; stop it first.".into());
     }
     let selection = configured_selection(input)?;
-    let output = PathBuf::from(
-        text(input, "output")?
-            .ok_or("The start action needs an output path.")?,
-    );
+    let output =
+        PathBuf::from(text(input, "output")?.ok_or("The start action needs an output path.")?);
     let container = RecordingContainer::parse(
         text(input, "container")?
             .unwrap_or_else(|| output.extension().and_then(|e| e.to_str()).unwrap_or("mp4")),
@@ -1827,7 +1871,12 @@ fn start(input: &Value) -> R<Value> {
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 record_loop(
-                    &mut session, sink, worker_stop, worker_status, started, duration_ms,
+                    &mut session,
+                    sink,
+                    worker_stop,
+                    worker_status,
+                    started,
+                    duration_ms,
                 )
             }));
             session.stop();
@@ -1908,9 +1957,15 @@ fn stop_recording() -> R<Value> {
     recording.stop.store(true, Ordering::Release);
     let mut finished = lock(&recording.finished);
     while finished.is_none() {
-        finished = recording.changed.wait(finished).unwrap_or_else(|p| p.into_inner());
+        finished = recording
+            .changed
+            .wait(finished)
+            .unwrap_or_else(|p| p.into_inner());
     }
-    let report = finished.as_ref().expect("the worker published a result").clone();
+    let report = finished
+        .as_ref()
+        .expect("the worker published a result")
+        .clone();
     drop(finished);
     *lock(&RECORDING) = None;
     report
@@ -1929,9 +1984,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "set_control" => set_control(input),
         "start" => start(input),
         "stop" => stop_recording(),
-        _ => Err(
-            "Choose list, configure, controls, set_control, start, stop or status.".into(),
-        ),
+        _ => Err("Choose list, configure, controls, set_control, start, stop or status.".into()),
     }
 }
 
@@ -2154,7 +2207,9 @@ mod tests {
         ];
         let focus = resolve_control(&linux, "focus").unwrap().unwrap();
         assert_eq!(focus.name, "Focus (Absolute)");
-        let white = resolve_control(&linux, "auto_white_balance").unwrap().unwrap();
+        let white = resolve_control(&linux, "auto_white_balance")
+            .unwrap()
+            .unwrap();
         assert_eq!(white.name, "Auto White Balance");
         assert!(resolve_control(&linux, "zoom").unwrap().is_none());
 
@@ -2265,7 +2320,9 @@ mod tests {
         stream.extend(std::iter::repeat_n(1u8, 64));
         // SOF0, one component, 1x1 sampling, 8x8: precision, height, width,
         // the component count, then the component triple.
-        stream.extend([0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]);
+        stream.extend([
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
         // DHT: DC table 0 with a single one-bit code for symbol 0. The
         // counts carry all sixteen code lengths, then the symbols.
         stream.extend([0xFF, 0xC4, 0x00, 0x14, 0x00]);

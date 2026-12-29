@@ -208,7 +208,11 @@ impl SectorManifest {
                 .get("sector_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            stride: object.get("stride").and_then(Value::as_u64).unwrap_or(1).max(1),
+            stride: object
+                .get("stride")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1),
             groups,
             filled,
             image_sha256: image
@@ -230,7 +234,9 @@ impl SectorManifest {
                 .and_then(|payload| payload.get("crc32"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            payload_bytes: payload.and_then(|payload| payload.get("bytes")).and_then(Value::as_u64),
+            payload_bytes: payload
+                .and_then(|payload| payload.get("bytes"))
+                .and_then(Value::as_u64),
         })
     }
 
@@ -442,10 +448,7 @@ pub fn verify_groups(
         let sha = format!("{:x}", Sha256::digest(bytes));
         let crc = format!("{:08x}", super::crc::crc32(bytes));
         let sectors = (bytes.len() / sector_size) as u64;
-        if sha != expected.sha256
-            || crc != expected.crc32
-            || sectors != expected.sectors
-        {
+        if sha != expected.sha256 || crc != expected.crc32 || sectors != expected.sectors {
             mismatched.push(*first_lba);
         }
     }
@@ -459,7 +462,8 @@ pub fn verify_groups(
     }
     let image_sha256 = format!("{:x}", image_hash.finalize());
     let image_crc32 = format!("{:08x}", image_crc.finish());
-    let image_matched = image_sha256 == manifest.image_sha256 && image_crc32 == manifest.image_crc32;
+    let image_matched =
+        image_sha256 == manifest.image_sha256 && image_crc32 == manifest.image_crc32;
     VerificationReport {
         matched: mismatched.is_empty() && image_matched,
         groups_checked: read_groups.len() as u64,

@@ -8,7 +8,7 @@
 //! MPEG-2 source built by the product's own generator - no mocks, and no
 //! program outside the package is started.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
 use std::{
@@ -505,8 +505,8 @@ fn write_test_wav(path: &Path, seconds: u32) {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
     for i in 0..total_samples {
-        let s = ((i as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 8000.0)
-            as i16;
+        let s =
+            ((i as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 8000.0) as i16;
         wav.extend_from_slice(&s.to_le_bytes());
     }
     fs::write(path, wav).unwrap();
@@ -555,10 +555,22 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
 
     let server = Serve::start(&dir);
     let initial = server.structured("studio_status", json!({}));
-    assert_eq!(initial["replay"]["mode"], json!("Standard Mode"), "{initial}");
+    assert_eq!(
+        initial["replay"]["mode"],
+        json!("Standard Mode"),
+        "{initial}"
+    );
     assert_eq!(initial["replay"]["retention_ms"], json!(5_000), "{initial}");
-    assert_eq!(initial["replay"]["retention_seconds"], json!(5), "{initial}");
-    assert_eq!(initial["replay"]["budget_bytes"], json!(8_388_608), "{initial}");
+    assert_eq!(
+        initial["replay"]["retention_seconds"],
+        json!(5),
+        "{initial}"
+    );
+    assert_eq!(
+        initial["replay"]["budget_bytes"],
+        json!(8_388_608),
+        "{initial}"
+    );
 
     // Growing retention via replay_save must preserve Basic mode and 8 MiB budget.
     let saved = server.structured(
@@ -569,16 +581,40 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     assert_eq!(saved["mode"], json!("Standard Mode"), "{saved}");
 
     let after_grow = server.structured("studio_status", json!({}));
-    assert_eq!(after_grow["replay"]["mode"], json!("Standard Mode"), "{after_grow}");
-    assert_eq!(after_grow["replay"]["budget_bytes"], json!(8_388_608), "{after_grow}");
-    assert_eq!(after_grow["replay"]["retention_ms"], json!(12_000), "{after_grow}");
+    assert_eq!(
+        after_grow["replay"]["mode"],
+        json!("Standard Mode"),
+        "{after_grow}"
+    );
+    assert_eq!(
+        after_grow["replay"]["budget_bytes"],
+        json!(8_388_608),
+        "{after_grow}"
+    );
+    assert_eq!(
+        after_grow["replay"]["retention_ms"],
+        json!(12_000),
+        "{after_grow}"
+    );
 
     // Live-adjusting budget via CLI `--settings-set` must not clobber grown retention or mode.
     cli(&dir, &["--settings-set", "replay.budget_bytes=4194304"]);
     let after_cli_budget = server.structured("studio_status", json!({}));
-    assert_eq!(after_cli_budget["replay"]["mode"], json!("Standard Mode"), "{after_cli_budget}");
-    assert_eq!(after_cli_budget["replay"]["budget_bytes"], json!(4_194_304), "{after_cli_budget}");
-    assert_eq!(after_cli_budget["replay"]["retention_ms"], json!(12_000), "{after_cli_budget}");
+    assert_eq!(
+        after_cli_budget["replay"]["mode"],
+        json!("Standard Mode"),
+        "{after_cli_budget}"
+    );
+    assert_eq!(
+        after_cli_budget["replay"]["budget_bytes"],
+        json!(4_194_304),
+        "{after_cli_budget}"
+    );
+    assert_eq!(
+        after_cli_budget["replay"]["retention_ms"],
+        json!(12_000),
+        "{after_cli_budget}"
+    );
 
     // Live-adjusting retention via RPC `settings_set` must not clobber budget or mode.
     let rpc_ret = server.structured(
@@ -587,10 +623,26 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     );
     assert_eq!(rpc_ret["value"], json!(6), "{rpc_ret}");
     let after_rpc_ret = server.structured("studio_status", json!({}));
-    assert_eq!(after_rpc_ret["replay"]["mode"], json!("Standard Mode"), "{after_rpc_ret}");
-    assert_eq!(after_rpc_ret["replay"]["retention_ms"], json!(6_000), "{after_rpc_ret}");
-    assert_eq!(after_rpc_ret["replay"]["retention_seconds"], json!(6), "{after_rpc_ret}");
-    assert_eq!(after_rpc_ret["replay"]["budget_bytes"], json!(4_194_304), "{after_rpc_ret}");
+    assert_eq!(
+        after_rpc_ret["replay"]["mode"],
+        json!("Standard Mode"),
+        "{after_rpc_ret}"
+    );
+    assert_eq!(
+        after_rpc_ret["replay"]["retention_ms"],
+        json!(6_000),
+        "{after_rpc_ret}"
+    );
+    assert_eq!(
+        after_rpc_ret["replay"]["retention_seconds"],
+        json!(6),
+        "{after_rpc_ret}"
+    );
+    assert_eq!(
+        after_rpc_ret["replay"]["budget_bytes"],
+        json!(4_194_304),
+        "{after_rpc_ret}"
+    );
 
     // Live-adjusting budget via RPC `settings_set` must not clobber retention or mode.
     let rpc_budget = server.structured(
@@ -599,9 +651,21 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     );
     assert_eq!(rpc_budget["value"], json!(16_777_216), "{rpc_budget}");
     let after_rpc_budget = server.structured("studio_status", json!({}));
-    assert_eq!(after_rpc_budget["replay"]["mode"], json!("Standard Mode"), "{after_rpc_budget}");
-    assert_eq!(after_rpc_budget["replay"]["budget_bytes"], json!(16_777_216), "{after_rpc_budget}");
-    assert_eq!(after_rpc_budget["replay"]["retention_ms"], json!(6_000), "{after_rpc_budget}");
+    assert_eq!(
+        after_rpc_budget["replay"]["mode"],
+        json!("Standard Mode"),
+        "{after_rpc_budget}"
+    );
+    assert_eq!(
+        after_rpc_budget["replay"]["budget_bytes"],
+        json!(16_777_216),
+        "{after_rpc_budget}"
+    );
+    assert_eq!(
+        after_rpc_budget["replay"]["retention_ms"],
+        json!(6_000),
+        "{after_rpc_budget}"
+    );
 
     // Switching to Professional mode and growing retention preserves the 16 MiB budget and Professional mode.
     server.structured("studio_set_mode", json!({"mode": "professional"}));
@@ -612,9 +676,21 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     assert_eq!(pro_grow["retention_grown"], json!(true), "{pro_grow}");
     assert_eq!(pro_grow["mode"], json!("Professional Mode"), "{pro_grow}");
     let after_pro = server.structured("studio_status", json!({}));
-    assert_eq!(after_pro["replay"]["mode"], json!("Professional Mode"), "{after_pro}");
-    assert_eq!(after_pro["replay"]["budget_bytes"], json!(16_777_216), "{after_pro}");
-    assert_eq!(after_pro["replay"]["retention_ms"], json!(20_000), "{after_pro}");
+    assert_eq!(
+        after_pro["replay"]["mode"],
+        json!("Professional Mode"),
+        "{after_pro}"
+    );
+    assert_eq!(
+        after_pro["replay"]["budget_bytes"],
+        json!(16_777_216),
+        "{after_pro}"
+    );
+    assert_eq!(
+        after_pro["replay"]["retention_ms"],
+        json!(20_000),
+        "{after_pro}"
+    );
 }
 
 /// P2: Saving replay clips from a long live recording trims tightly to the
@@ -624,7 +700,10 @@ fn replay_save_trims_live_capture_tightly_to_requested_window() {
     let dir = scratch("replay-p2-window");
     let server = Serve::start(&dir);
 
-    server.structured("scene_new", json!({"name": "Stage", "width": 64, "height": 64}));
+    server.structured(
+        "scene_new",
+        json!({"name": "Stage", "width": 64, "height": 64}),
+    );
     server.structured(
         "source_switch",
         json!({"kind": "color", "id": "color", "layer": "Fill"}),
@@ -639,7 +718,10 @@ fn replay_save_trims_live_capture_tightly_to_requested_window() {
         if span >= 6_500 {
             break;
         }
-        assert!(Instant::now() < deadline, "replay ring did not reach 6.5 s span: {status}");
+        assert!(
+            Instant::now() < deadline,
+            "replay ring did not reach 6.5 s span: {status}"
+        );
         std::thread::sleep(Duration::from_millis(150));
     }
     server.structured("capture_stop", json!({}));
@@ -674,7 +756,10 @@ fn replay_save_trims_live_capture_tightly_to_requested_window() {
                 &json!({"source": saved_path, "output": &decoded}).to_string(),
             ],
         );
-        assert_eq!(verified["frames"], receipt["video_packet_count"], "{verified}");
+        assert_eq!(
+            verified["frames"], receipt["video_packet_count"],
+            "{verified}"
+        );
     }
 
     // Shrinking retention live via RPC must immediately enforce the tighter window on the ring.
@@ -743,15 +828,25 @@ fn crash_safe_recover_rejects_unknown_fields_on_cli_and_rpc() {
     );
 
     let rpc_recover_only = server.call("crash_safe_recover", json!({"bogus_field": 1}));
-    assert_eq!(rpc_recover_only["isError"], json!(true), "{rpc_recover_only}");
+    assert_eq!(
+        rpc_recover_only["isError"],
+        json!(true),
+        "{rpc_recover_only}"
+    );
     let wrapped = server.call("crash_safe_recover", json!({"input": {"bogus_field": 1}}));
     assert_eq!(wrapped["isError"], true);
-    assert_eq!(rpc_recover["content"][0]["text"], wrapped["content"][0]["text"]);
+    assert_eq!(
+        rpc_recover["content"][0]["text"],
+        wrapped["content"][0]["text"]
+    );
     let empty = dir.join("empty");
     fs::create_dir_all(&empty).unwrap();
     let direct = server.structured("crash_safe_recover", json!({"path": &empty}));
     assert_eq!(direct["files"], json!([]));
-    assert_eq!(direct, server.structured("crash_safe_recover", json!({"input":{"path": &empty}})));
+    assert_eq!(
+        direct,
+        server.structured("crash_safe_recover", json!({"input":{"path": &empty}}))
+    );
 
     let rpc_replay = server.call(
         "replay_save",

@@ -490,7 +490,9 @@ impl HandshakePhase {
             1 => Ok(HandshakePhase::InductionResponse),
             2 => Ok(HandshakePhase::ConclusionRequest),
             3 => Ok(HandshakePhase::ConclusionResponse),
-            other => Err(format!("the handshake phase {other} is not one this module knows")),
+            other => Err(format!(
+                "the handshake phase {other} is not one this module knows"
+            )),
         }
     }
 
@@ -771,9 +773,7 @@ impl HandshakeMachine {
             return match message.phase {
                 HandshakePhase::InductionRequest => {
                     self.state = HandshakeState::AwaitingConclusion;
-                    HandshakeAction::Send(
-                        self.handshake_packet(HandshakePhase::InductionResponse),
-                    )
+                    HandshakeAction::Send(self.handshake_packet(HandshakePhase::InductionResponse))
                 }
                 _ => {
                     if self.conclusion_sent {
@@ -837,7 +837,8 @@ impl HandshakeMachine {
             HandshakeState::Connected | HandshakeState::Failed(_) => HandshakeAction::Wait,
             _ => {
                 if now_us >= self.deadline_us {
-                    self.state = HandshakeState::Failed("the peer did not answer the handshake".into());
+                    self.state =
+                        HandshakeState::Failed("the peer did not answer the handshake".into());
                     HandshakeAction::Failed(self.state_message())
                 } else {
                     HandshakeAction::Wait
@@ -1035,7 +1036,9 @@ impl SequenceRange {
 
     /// The number of sequence numbers the run holds.
     pub fn count(&self) -> u64 {
-        (self.last as u64).wrapping_sub(self.first as u64).wrapping_add(1)
+        (self.last as u64)
+            .wrapping_sub(self.first as u64)
+            .wrapping_add(1)
     }
 
     /// Whether the run holds a sequence number.
@@ -1672,7 +1675,9 @@ impl ReceiveBuffer {
             }
             // Do not jump over a complete frame between two overdue gaps.
             // The live consumer drains that frame before advancing again.
-            if self.packets.get(&self.base)
+            if self
+                .packets
+                .get(&self.base)
                 .and_then(|p| self.messages.get(&p.message_number))
                 .is_some_and(MessageAssembly::is_complete)
             {
@@ -1770,10 +1775,7 @@ impl ReceiveBuffer {
                 break;
             }
         }
-        let runs: Vec<SequenceRange> = dropped
-            .into_iter()
-            .map(SequenceRange::single)
-            .collect();
+        let runs: Vec<SequenceRange> = dropped.into_iter().map(SequenceRange::single).collect();
         normalize_ranges(&runs)
     }
 
@@ -1815,7 +1817,9 @@ impl FecAxis {
         match code {
             1 => Ok(FecAxis::Row),
             2 => Ok(FecAxis::Column),
-            other => Err(format!("the correction way {other} is not one this module knows")),
+            other => Err(format!(
+                "the correction way {other} is not one this module knows"
+            )),
         }
     }
 }
@@ -1960,7 +1964,11 @@ impl FecGroup {
         if payloads.len() != matrix.len() {
             return Err("the group does not hold as many packets as the matrix has places".into());
         }
-        let padded_len = payloads.iter().map(|packet| packet.len()).max().unwrap_or(0);
+        let padded_len = payloads
+            .iter()
+            .map(|packet| packet.len())
+            .max()
+            .unwrap_or(0);
         let mut padded: Vec<Vec<u8>> = Vec::with_capacity(payloads.len());
         let mut lengths: Vec<u32> = Vec::with_capacity(payloads.len());
         for packet in &payloads {
@@ -2304,14 +2312,20 @@ impl KeyMaterial {
     }
 
     fn open(&self, sequence: u32, payload: &[u8]) -> R<Vec<u8>> {
-        if payload.len() < 16 { return Err("encrypted packet has no authentication tag".into()); }
+        if payload.len() < 16 {
+            return Err("encrypted packet has no authentication tag".into());
+        }
         let (ciphertext, tag) = payload.split_at(payload.len() - 16);
         let mut input = sequence.to_be_bytes().to_vec();
         input.extend_from_slice(ciphertext);
         let expected = hmac_sha256(&self.mac_key, &input);
         let mut difference = 0u8;
-        for (a, b) in tag.iter().zip(expected.iter()) { difference |= a ^ b; }
-        if difference != 0 { return Err("encrypted packet authentication failed".into()); }
+        for (a, b) in tag.iter().zip(expected.iter()) {
+            difference |= a ^ b;
+        }
+        if difference != 0 {
+            return Err("encrypted packet authentication failed".into());
+        }
         self.decrypt(sequence, ciphertext)
     }
 }
@@ -2464,11 +2478,7 @@ impl Aes {
         let (words_in_key, rounds) = match key.len() {
             16 => (4usize, 10usize),
             32 => (8usize, 14usize),
-            _ => {
-                return Err(
-                    "the block cipher takes a key of sixteen or thirty-two bytes".into()
-                )
-            }
+            _ => return Err("the block cipher takes a key of sixteen or thirty-two bytes".into()),
         };
         let total_words = 4 * (rounds + 1);
         let mut words: Vec<[u8; 4]> = Vec::with_capacity(total_words);
@@ -2698,7 +2708,9 @@ impl FrameKind {
         match code {
             1 => Ok(FrameKind::Raw),
             2 => Ok(FrameKind::Compressed),
-            other => Err(format!("the frame kind {other} is not one this module knows")),
+            other => Err(format!(
+                "the frame kind {other} is not one this module knows"
+            )),
         }
     }
 
@@ -2750,7 +2762,9 @@ impl FrameCodec {
             3 => Ok(FrameCodec::H264),
             4 => Ok(FrameCodec::Hevc),
             5 => Ok(FrameCodec::Av1),
-            other => Err(format!("the frame codec {other} is not one this module knows")),
+            other => Err(format!(
+                "the frame codec {other} is not one this module knows"
+            )),
         }
     }
 
@@ -2943,7 +2957,9 @@ impl BeaconRole {
         match code {
             1 => Ok(BeaconRole::Source),
             2 => Ok(BeaconRole::Receiver),
-            other => Err(format!("the beacon role {other} is not one this module knows")),
+            other => Err(format!(
+                "the beacon role {other} is not one this module knows"
+            )),
         }
     }
 }
@@ -2971,7 +2987,9 @@ impl BeaconTransport {
         match code {
             1 => Ok(BeaconTransport::LanFrame),
             2 => Ok(BeaconTransport::LowLatency),
-            other => Err(format!("the beacon way {other} is not one this module knows")),
+            other => Err(format!(
+                "the beacon way {other} is not one this module knows"
+            )),
         }
     }
 }
@@ -3645,7 +3663,12 @@ impl SocketLink {
         self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
         let mut early_proof: Option<Vec<u8>> = None;
         let mut early_encrypted: Vec<Vec<u8>> = Vec::new();
-        let early_cap = self.link.config().send_window_packets.saturating_mul(2).max(64);
+        let early_cap = self
+            .link
+            .config()
+            .send_window_packets
+            .saturating_mul(2)
+            .max(64);
         let peer = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -3696,8 +3719,7 @@ impl SocketLink {
         let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
         // Derive session keys and proof key in one bounded parallel batch before
         // exchanging P so both sides finish PBKDF2 before the proof barrier.
-        let [k0, k1, k2, k3, k4, proof_key] =
-            derive_keys_bounded(&config, [0, 1, 2, 3, 4, 5])?;
+        let [k0, k1, k2, k3, k4, proof_key] = derive_keys_bounded(&config, [0, 1, 2, 3, 4, 5])?;
         let key_material = KeyMaterial::from_derived(&config, [k0, k1, k2, k3, k4])?;
         let mut own_input = Vec::from(local);
         own_input.extend_from_slice(&peer);
@@ -3730,8 +3752,7 @@ impl SocketLink {
                 if left.is_zero() {
                     return Err("passphrase proof timed out".into());
                 }
-                let Some(raw) = self.recv_one_datagram(left.min(Duration::from_millis(20)))?
-                else {
+                let Some(raw) = self.recv_one_datagram(left.min(Duration::from_millis(20)))? else {
                     continue;
                 };
                 if matches!(Packet::decode(&raw), Ok(Packet::Data(ref d)) if d.encrypted) {
@@ -3819,7 +3840,8 @@ impl SocketLink {
             false
         };
         let mtu = u16::try_from(config.mtu).map_err(|_| "MTU exceeds handshake field")?;
-        let window = u32::try_from(config.send_window_packets).map_err(|_| "window exceeds handshake field")?;
+        let window = u32::try_from(config.send_window_packets)
+            .map_err(|_| "window exceeds handshake field")?;
         let handshake = HandshakeMachine::new(
             options.role,
             options.socket_id,
@@ -3920,10 +3942,7 @@ impl SocketLink {
             .rtt_ms()
             .or(self.handshake_rtt_ms)
             .filter(|v| v.is_finite() && *v >= 0.0);
-        let jitter_ms = self
-            .link
-            .jitter_ms()
-            .filter(|v| v.is_finite() && *v >= 0.0);
+        let jitter_ms = self.link.jitter_ms().filter(|v| v.is_finite() && *v >= 0.0);
         (
             rtt_ms,
             jitter_ms,
@@ -3942,7 +3961,10 @@ impl SocketLink {
     /// Accept an incoming peer on a bound listener socket until `stop` is set,
     /// keeping the same UDP socket open and preserving any in-flight induction
     /// exchange without a premature 5-second idle timeout.
-    pub fn accept_until_stopped(&mut self, stop: &std::sync::atomic::AtomicBool) -> R<HandshakePeer> {
+    pub fn accept_until_stopped(
+        &mut self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> R<HandshakePeer> {
         let mut action = self.handshake.start(now_us());
         let mut pending = None;
         loop {
@@ -4364,7 +4386,9 @@ impl SocketLink {
             if remaining.is_zero() {
                 return Err("the send window is full".into());
             }
-            let slice = remaining.min(self.read_slice()).min(Duration::from_millis(10));
+            let slice = remaining
+                .min(self.read_slice())
+                .min(Duration::from_millis(10));
             if let Some(raw) = self.recv_one_datagram(slice)? {
                 match self.link.on_datagram(&raw, now_us()) {
                     Ok(LinkEvent::Data(whole)) => self.buffered_messages.extend(whole),
@@ -4496,15 +4520,20 @@ fn late_udp_resets_preserve_complete_messages_and_fail_incomplete_reads() {
     let mut pending = None;
     let active = ReceivePhase::Active;
     assert!(active.read_error(reset(), false, &mut pending).is_err());
-    assert_eq!(active.read_error(reset(), true, &mut pending).is_ok(), cfg!(windows));
+    assert_eq!(
+        active.read_error(reset(), true, &mut pending).is_ok(),
+        cfg!(windows)
+    );
     assert_eq!(pending.is_some(), cfg!(windows));
     if let Some(error) = pending.take() {
         assert!(active.read_error(error, false, &mut pending).is_err());
     }
     let done = ReceivePhase::FileAcknowledged;
-    assert_eq!(done.read_error(reset(), false, &mut pending).is_ok(), cfg!(windows));
+    assert_eq!(
+        done.read_error(reset(), false, &mut pending).is_ok(),
+        cfg!(windows)
+    );
     assert!(pending.is_none());
     let failed = std::io::Error::from(ErrorKind::PermissionDenied);
     assert!(done.read_error(failed, true, &mut pending).is_err());
 }
-

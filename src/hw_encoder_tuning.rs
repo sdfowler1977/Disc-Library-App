@@ -987,7 +987,11 @@ impl CodecAdjustment {
     pub fn describe(&self) -> String {
         match self {
             CodecAdjustment::Codec { asked, allowed } => {
-                format!("{} is not on the machine, {} is used", asked.label(), allowed.label())
+                format!(
+                    "{} is not on the machine, {} is used",
+                    asked.label(),
+                    allowed.label()
+                )
             }
             CodecAdjustment::BitDepth { asked, allowed } => {
                 format!("{} bit was asked for, {} bit is used", asked, allowed)
@@ -1015,9 +1019,7 @@ impl CodecAdjustment {
                 asked.label(),
                 asked_depth
             ),
-            CodecAdjustment::SoftwarePath => {
-                "no hardware encoder took the picture".to_string()
-            }
+            CodecAdjustment::SoftwarePath => "no hardware encoder took the picture".to_string(),
         }
     }
 }
@@ -1072,7 +1074,9 @@ pub fn negotiate_codec(request: &CodecProfile, support: &[CodecSupport]) -> Nego
             .iter()
             .find(|entry| entry.hardware == request.hardware)
             .or_else(|| support.first());
-        let allowed = fallback.map(|entry| entry.codec).unwrap_or(VideoCodec::H264);
+        let allowed = fallback
+            .map(|entry| entry.codec)
+            .unwrap_or(VideoCodec::H264);
         adjustments.push(CodecAdjustment::Codec {
             asked: request.codec,
             allowed,
@@ -1218,11 +1222,7 @@ impl RateControlSettings {
 
     /// Configure explicit VBR 2-pass (`quarter_res` or `full_res`) or 1-pass (`single`)
     /// from the studio `output.multipass` setting.
-    pub fn for_vbr_multipass(
-        rate: &RateProfile,
-        codec: &NegotiatedCodec,
-        multipass: &str,
-    ) -> Self {
+    pub fn for_vbr_multipass(rate: &RateProfile, codec: &NegotiatedCodec, multipass: &str) -> Self {
         let two_pass = matches!(
             multipass.trim().to_ascii_lowercase().as_str(),
             "quarter_res" | "full_res" | "two_pass" | "2pass"
@@ -1436,7 +1436,9 @@ pub fn negotiate(
     let mode = choose_mode(capabilities, &mut adjustments);
     let mut rate = RateProfile::for_step(request.step, format, mode);
 
-    let mut gop = request.gop.unwrap_or_else(|| GopProfile::for_format(format));
+    let mut gop = request
+        .gop
+        .unwrap_or_else(|| GopProfile::for_format(format));
     if gop.max_b_frames > capabilities.max_b_frames {
         adjustments.push(Adjustment::BFrames {
             asked: gop.max_b_frames,
@@ -1461,7 +1463,9 @@ pub fn negotiate(
         gop.keyframe_interval_frames = 0;
     }
 
-    let mut colour = request.colour.unwrap_or_else(|| ColorProfile::for_format(format));
+    let mut colour = request
+        .colour
+        .unwrap_or_else(|| ColorProfile::for_format(format));
     if colour.range == ColorRange::Full && !capabilities.accepts_full_range {
         adjustments.push(Adjustment::ColourRange);
         colour.range = ColorRange::Limited;
@@ -1719,10 +1723,7 @@ fn tuning_text<'a>(
     }
 }
 
-fn tuning_bool(
-    map: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> R<Option<bool>> {
+fn tuning_bool(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> R<Option<bool>> {
     match map.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
@@ -1743,8 +1744,7 @@ fn tuning_positive_u32(
             if raw == 0 {
                 return Err(format!("{key} must be at least 1"));
             }
-            let val = u32::try_from(raw)
-                .map_err(|_| format!("{key} exceeds 32-bit range"))?;
+            let val = u32::try_from(raw).map_err(|_| format!("{key} exceeds 32-bit range"))?;
             Ok(Some(val))
         }
         Some(_) => Err(format!("{key} must be a positive integer")),
@@ -1793,8 +1793,8 @@ pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<
         None => ((u64::from(height) * 16 / 9).max(1)).min(u64::from(u32::MAX)) as u32,
     };
     let frame_rate = tuning_positive_u32(map, "frame_rate")?.unwrap_or(25);
-    let software_bitrate_kbps = tuning_positive_u32(map, "bitrate_kbps")?
-        .unwrap_or_else(|| saved.bitrate_kbps.max(1));
+    let software_bitrate_kbps =
+        tuning_positive_u32(map, "bitrate_kbps")?.unwrap_or_else(|| saved.bitrate_kbps.max(1));
     let mut default_passes = 1u8;
     let rate_control = match tuning_text(map, "rate_control")? {
         None | Some("auto") => None,
@@ -1952,18 +1952,22 @@ pub fn operation(
         .plan
         .attempts
         .iter()
-        .map(|attempt| serde_json::json!({
-            "hardware": attempt.hardware,
-            "bitrate_kbps": attempt.bitrate_kbps,
-        }))
+        .map(|attempt| {
+            serde_json::json!({
+                "hardware": attempt.hardware,
+                "bitrate_kbps": attempt.bitrate_kbps,
+            })
+        })
         .collect::<Vec<_>>();
     let adjustments = profile
         .adjustments
         .iter()
-        .map(|adjustment| serde_json::json!({
-            "kind": platform_adjustment_kind(adjustment),
-            "detail": platform_adjustment_describe(adjustment),
-        }))
+        .map(|adjustment| {
+            serde_json::json!({
+                "kind": platform_adjustment_kind(adjustment),
+                "detail": platform_adjustment_describe(adjustment),
+            })
+        })
         .collect::<Vec<_>>();
     Ok(serde_json::json!({
         "operation": "hw_encoder_tuning",
@@ -2019,13 +2023,22 @@ fn platform_adjustment_kind(adjustment: &Adjustment) -> &'static str {
 fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
     match adjustment {
         Adjustment::PictureTooWide { asked, allowed } => {
-            format!("{} pixels wide was asked for, {} pixels are taken", asked, allowed)
+            format!(
+                "{} pixels wide was asked for, {} pixels are taken",
+                asked, allowed
+            )
         }
         Adjustment::PictureTooTall { asked, allowed } => {
-            format!("{} pixels tall was asked for, {} pixels are taken", asked, allowed)
+            format!(
+                "{} pixels tall was asked for, {} pixels are taken",
+                asked, allowed
+            )
         }
         Adjustment::PictureRateTooFast { asked, allowed } => {
-            format!("{} pictures a second were asked for, {} are taken", asked, allowed)
+            format!(
+                "{} pictures a second were asked for, {} are taken",
+                asked, allowed
+            )
         }
         Adjustment::RateControlMode { asked, allowed } => format!(
             "{} rate control was asked for, {} is used",
@@ -2033,10 +2046,16 @@ fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
             mode_label(*allowed)
         ),
         Adjustment::BFrames { asked, allowed } => {
-            format!("{} bi-directional pictures were asked for, {} are accepted", asked, allowed)
+            format!(
+                "{} bi-directional pictures were asked for, {} are accepted",
+                asked, allowed
+            )
         }
         Adjustment::ReferenceFrames { asked, allowed } => {
-            format!("{} reference pictures were asked for, {} are accepted", asked, allowed)
+            format!(
+                "{} reference pictures were asked for, {} are accepted",
+                asked, allowed
+            )
         }
         Adjustment::KeyframeInterval { asked } => {
             format!("the key picture interval of {} pictures was dropped", asked)
@@ -2071,7 +2090,10 @@ mod tests {
     #[test]
     fn the_host_platform_is_the_one_this_build_talks_to() {
         if cfg!(target_os = "windows") {
-            assert_eq!(EncoderPlatform::host(), EncoderPlatform::WindowsMediaFoundation);
+            assert_eq!(
+                EncoderPlatform::host(),
+                EncoderPlatform::WindowsMediaFoundation
+            );
         } else {
             assert_eq!(EncoderPlatform::host(), EncoderPlatform::LinuxVaapi);
         }
@@ -2120,8 +2142,14 @@ mod tests {
         let whole_rate = ladder.target_bitrate_kbps(RateStep::High, whole);
         let half_difference = (i64::from(half_rate) - 2 * i64::from(quarter_rate)).abs();
         let whole_difference = (i64::from(whole_rate) - 2 * i64::from(half_rate)).abs();
-        assert!(half_difference <= 1, "{quarter_rate} a second twice over is not {half_rate}");
-        assert!(whole_difference <= 1, "{half_rate} a second twice over is not {whole_rate}");
+        assert!(
+            half_difference <= 1,
+            "{quarter_rate} a second twice over is not {half_rate}"
+        );
+        assert!(
+            whole_difference <= 1,
+            "{half_rate} a second twice over is not {whole_rate}"
+        );
     }
 
     #[test]
@@ -2131,15 +2159,30 @@ mod tests {
         let one_a_second = PictureFormat::new(1920, 1080, 1);
         let spent = ladder.target_bitrate_kbps(RateStep::Standard, without_rate);
         assert!(spent > 0, "a picture with no rate still has to be encoded");
-        assert_eq!(spent, ladder.target_bitrate_kbps(RateStep::Standard, one_a_second));
+        assert_eq!(
+            spent,
+            ladder.target_bitrate_kbps(RateStep::Standard, one_a_second)
+        );
     }
 
     #[test]
     fn a_fractional_rate_is_read_the_same_way_twice() {
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 24, 1).frames_per_second, 24);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 24000, 1001).frames_per_second, 24);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 30000, 1001).frames_per_second, 30);
-        assert_eq!(PictureFormat::from_rational(1920, 1080, 0, 0).frames_per_second, 1);
+        assert_eq!(
+            PictureFormat::from_rational(1920, 1080, 24, 1).frames_per_second,
+            24
+        );
+        assert_eq!(
+            PictureFormat::from_rational(1920, 1080, 24000, 1001).frames_per_second,
+            24
+        );
+        assert_eq!(
+            PictureFormat::from_rational(1920, 1080, 30000, 1001).frames_per_second,
+            30
+        );
+        assert_eq!(
+            PictureFormat::from_rational(1920, 1080, 0, 0).frames_per_second,
+            1
+        );
     }
 
     #[test]
@@ -2169,7 +2212,10 @@ mod tests {
     fn the_controller_lowers_the_quantizer_when_the_rate_is_low() {
         let mut controller = RateController::new(10_000, 26, 10, 51);
         let quantizer = controller.update(5_000);
-        assert!(quantizer < 26, "a rate below the target needs a lower quantizer");
+        assert!(
+            quantizer < 26,
+            "a rate below the target needs a lower quantizer"
+        );
         assert_eq!(controller.quantizer(), quantizer);
     }
 
@@ -2177,7 +2223,10 @@ mod tests {
     fn the_controller_raises_the_quantizer_when_the_rate_is_high() {
         let mut controller = RateController::new(10_000, 26, 10, 51);
         let quantizer = controller.update(20_000);
-        assert!(quantizer > 26, "a rate above the target needs a higher quantizer");
+        assert!(
+            quantizer > 26,
+            "a rate above the target needs a higher quantizer"
+        );
     }
 
     #[test]
@@ -2266,21 +2315,24 @@ mod tests {
 
     #[test]
     fn the_negotiation_drops_a_picture_the_encoder_cannot_take() {
-        let capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        let capabilities =
+            HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
         let request = TuningRequest {
             format: PictureFormat::new(7680, 4320, 24),
             step: RateStep::High,
             gop: None,
             colour: None,
         };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
+        let profile = negotiate(
+            EncoderPlatform::WindowsMediaFoundation,
+            &request,
+            &capabilities,
+        );
         assert!(!profile.accepted);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::PictureTooTall {
-                asked: 4320,
-                allowed: 2160,
-            }));
+        assert!(profile.adjustments.contains(&Adjustment::PictureTooTall {
+            asked: 4320,
+            allowed: 2160,
+        }));
     }
 
     #[test]
@@ -2303,18 +2355,14 @@ mod tests {
         assert!(profile.accepted);
         assert_eq!(profile.gop.max_b_frames, 1);
         assert_eq!(profile.gop.reference_frames, 2);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::BFrames {
-                asked: 4,
-                allowed: 1
-            }));
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::ReferenceFrames {
-                asked: 5,
-                allowed: 2
-            }));
+        assert!(profile.adjustments.contains(&Adjustment::BFrames {
+            asked: 4,
+            allowed: 1
+        }));
+        assert!(profile.adjustments.contains(&Adjustment::ReferenceFrames {
+            asked: 5,
+            allowed: 2
+        }));
     }
 
     #[test]
@@ -2329,17 +2377,16 @@ mod tests {
         };
         let profile = negotiate(EncoderPlatform::LinuxVaapi, &request, &capabilities);
         assert_eq!(profile.rate.mode, RateControlMode::ConstantBitrate);
-        assert!(profile
-            .adjustments
-            .contains(&Adjustment::RateControlMode {
-                asked: RateControlMode::VariableBitrate,
-                allowed: RateControlMode::ConstantBitrate,
-            }));
+        assert!(profile.adjustments.contains(&Adjustment::RateControlMode {
+            asked: RateControlMode::VariableBitrate,
+            allowed: RateControlMode::ConstantBitrate,
+        }));
     }
 
     #[test]
     fn the_negotiation_narrows_a_colour_range_the_family_lacks() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        let mut capabilities =
+            HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
         capabilities.accepts_full_range = false;
         let request = TuningRequest {
             format: hd(),
@@ -2352,15 +2399,22 @@ mod tests {
                 picture_lines: 1080,
             }),
         };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
-        let colour = profile.colour.expect("the family carries a colour description");
+        let profile = negotiate(
+            EncoderPlatform::WindowsMediaFoundation,
+            &request,
+            &capabilities,
+        );
+        let colour = profile
+            .colour
+            .expect("the family carries a colour description");
         assert_eq!(colour.range, ColorRange::Limited);
         assert!(profile.adjustments.contains(&Adjustment::ColourRange));
     }
 
     #[test]
     fn the_negotiation_drops_a_colour_description_the_family_lacks() {
-        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        let mut capabilities =
+            HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
         capabilities.accepts_colour_description = false;
         let request = TuningRequest {
             format: hd(),
@@ -2368,7 +2422,11 @@ mod tests {
             gop: None,
             colour: None,
         };
-        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
+        let profile = negotiate(
+            EncoderPlatform::WindowsMediaFoundation,
+            &request,
+            &capabilities,
+        );
         assert!(profile.colour.is_none());
         assert!(profile.adjustments.contains(&Adjustment::ColourDescription));
     }
@@ -2592,25 +2650,23 @@ mod tests {
         assert_eq!(negotiated.bit_depth, 8);
         assert!(!negotiated.hardware);
         assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::Codec {
-                    asked: VideoCodec::Hevc,
-                    allowed: VideoCodec::H264,
-                }),
+            negotiated.adjustments.contains(&CodecAdjustment::Codec {
+                asked: VideoCodec::Hevc,
+                allowed: VideoCodec::H264,
+            }),
             "the codec that was given up is named"
         );
         assert!(
-            negotiated
-                .adjustments
-                .contains(&CodecAdjustment::BitDepth {
-                    asked: 10,
-                    allowed: 8,
-                }),
+            negotiated.adjustments.contains(&CodecAdjustment::BitDepth {
+                asked: 10,
+                allowed: 8,
+            }),
             "the depth that was given up is named"
         );
         assert!(
-            negotiated.adjustments.contains(&CodecAdjustment::SoftwarePath),
+            negotiated
+                .adjustments
+                .contains(&CodecAdjustment::SoftwarePath),
             "the software path is named"
         );
     }

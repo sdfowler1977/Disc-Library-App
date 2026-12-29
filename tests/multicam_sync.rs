@@ -8,7 +8,7 @@
 mod multicam_sync;
 
 use multicam_sync::{
-    Angle, AlignmentSource, AudioRouting, AudioSolver, CutList, EditSegment, FrameRate, Marker,
+    AlignmentSource, Angle, AudioRouting, AudioSolver, CutList, EditSegment, FrameRate, Marker,
     MarkerKind, SyncGroup, SyncSettings, Timecode, TimelineMode,
 };
 
@@ -169,7 +169,10 @@ fn the_angle_reports_what_it_carries() {
     let clap = angle.marker("clap").expect("the clap");
     assert_eq!(clap.frame, 20);
     assert_eq!(clap.kind, MarkerKind::Clap);
-    assert_eq!(angle.marker("note").expect("the note").kind, MarkerKind::Cue);
+    assert_eq!(
+        angle.marker("note").expect("the note").kind,
+        MarkerKind::Cue
+    );
     assert!(angle.marker("nothing").is_none());
     assert!(angle.in_point().is_none());
 
@@ -258,8 +261,16 @@ fn the_camera_that_skips_numbers_lines_up_with_the_one_that_does_not() {
 #[test]
 fn the_cameras_line_up_by_the_marks_the_operator_set() {
     let mut group = SyncGroup::new();
-    group.add_angle(marked("master", FrameRate::FPS_25, &[("slate", 100), ("cue", 250)]));
-    group.add_angle(marked("second", FrameRate::FPS_25, &[("slate", 40), ("cue", 190)]));
+    group.add_angle(marked(
+        "master",
+        FrameRate::FPS_25,
+        &[("slate", 100), ("cue", 250)],
+    ));
+    group.add_angle(marked(
+        "second",
+        FrameRate::FPS_25,
+        &[("slate", 40), ("cue", 190)],
+    ));
 
     let alignment = group.align_by_markers().expect("the marks line up");
     assert_eq!(alignment.source, AlignmentSource::Markers);
@@ -306,8 +317,16 @@ fn the_in_points_line_the_cameras_up() {
 #[test]
 fn the_marks_that_disagree_are_refused() {
     let mut group = SyncGroup::new();
-    group.add_angle(marked("master", FrameRate::FPS_25, &[("slate", 100), ("cue", 250)]));
-    group.add_angle(marked("second", FrameRate::FPS_25, &[("slate", 40), ("cue", 300)]));
+    group.add_angle(marked(
+        "master",
+        FrameRate::FPS_25,
+        &[("slate", 100), ("cue", 250)],
+    ));
+    group.add_angle(marked(
+        "second",
+        FrameRate::FPS_25,
+        &[("slate", 40), ("cue", 300)],
+    ));
 
     let refused = group.align_by_markers().expect_err("the marks disagree");
     assert!(
@@ -384,8 +403,16 @@ fn the_sound_measures_the_drift_between_two_clocks() {
         "the offset was {}",
         estimate.offset_samples
     );
-    assert!(estimate.windows > 1, "the fit used {} windows", estimate.windows);
-    assert!(estimate.residual < 0.5, "the fit left {} behind", estimate.residual);
+    assert!(
+        estimate.windows > 1,
+        "the fit used {} windows",
+        estimate.windows
+    );
+    assert!(
+        estimate.residual < 0.5,
+        "the fit left {} behind",
+        estimate.residual
+    );
 }
 
 #[test]
@@ -485,7 +512,8 @@ fn the_live_cut_flattens_into_one_track() {
     );
 
     // The program and the cut list are two ways of holding the same edit.
-    let rebuilt = CutList::from_segments(FrameRate::FPS_25, &segments).expect("the program rebuilds");
+    let rebuilt =
+        CutList::from_segments(FrameRate::FPS_25, &segments).expect("the program rebuilds");
     assert_eq!(rebuilt.cuts(), group.cuts().cuts());
     assert_eq!(rebuilt.end(), 400);
 }
@@ -579,7 +607,11 @@ fn the_group_holds_as_many_angles_as_it_is_given() {
     }
     assert_eq!(group.angle_count(), count);
 
-    let offsets = group.align_by_timecode().expect("the clocks line up").frame_offsets.clone();
+    let offsets = group
+        .align_by_timecode()
+        .expect("the clocks line up")
+        .frame_offsets
+        .clone();
     for index in 0..count {
         assert_eq!(offsets[index], index as i64 * 25);
         assert_eq!(

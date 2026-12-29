@@ -47,10 +47,16 @@ fn hard_shots_escalate_rate_and_filter_while_easy_shots_stay_compact() {
     // material already meets the target at the starting settings.
     let mut guard = Guard::new(target(), bounds()).expect("the guard is valid");
     let hard = guard
-        .add_shot("hard", Settings::new(8_000, 0.0).expect("the settings are valid"))
+        .add_shot(
+            "hard",
+            Settings::new(8_000, 0.0).expect("the settings are valid"),
+        )
         .expect("the shot registers");
     let easy = guard
-        .add_shot("easy", Settings::new(8_000, 0.0).expect("the settings are valid"))
+        .add_shot(
+            "easy",
+            Settings::new(8_000, 0.0).expect("the settings are valid"),
+        )
         .expect("the shot registers");
     assert_eq!(hard, 0);
     assert_eq!(easy, 1);
@@ -75,7 +81,10 @@ fn hard_shots_escalate_rate_and_filter_while_easy_shots_stay_compact() {
 
     let hard_report = &report.shots[hard];
     assert!(hard_report.meets, "the hard shot reaches the target");
-    assert!(!hard_report.capped, "the hard shot converges, it does not cap");
+    assert!(
+        !hard_report.capped,
+        "the hard shot converges, it does not cap"
+    );
     assert!(hard_report.passes >= 1, "the hard shot escalates");
     assert!(
         hard_report.passes <= 12,
@@ -110,19 +119,27 @@ fn hard_shots_escalate_rate_and_filter_while_easy_shots_stay_compact() {
 
     let lines = receipt_lines(&guard);
     assert!(
-        lines.iter().any(|line| line.contains("raises the rate from 8000 kbps")),
+        lines
+            .iter()
+            .any(|line| line.contains("raises the rate from 8000 kbps")),
         "the rate escalation is receipted"
     );
     assert!(
-        lines.iter().any(|line| line.contains("raises the deband filter")),
+        lines
+            .iter()
+            .any(|line| line.contains("raises the deband filter")),
         "the filter escalation is receipted"
     );
     assert!(
-        lines.iter().any(|line| line.contains("meets the target at")),
+        lines
+            .iter()
+            .any(|line| line.contains("meets the target at")),
         "the convergence is receipted"
     );
     assert!(
-        lines.iter().all(|line| !line.contains('\n') && !line.is_empty()),
+        lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.is_empty()),
         "every receipt is one clean line"
     );
 }
@@ -138,7 +155,10 @@ fn convergence_terminates_within_the_bounded_passes() {
     )
     .expect("the guard is valid");
     guard
-        .add_shot("hopeless", Settings::new(8_000, 0.0).expect("the settings are valid"))
+        .add_shot(
+            "hopeless",
+            Settings::new(8_000, 0.0).expect("the settings are valid"),
+        )
         .expect("the shot registers");
 
     let mut measure = |_shot: usize, _settings: &Settings| measurement(36.0, 0.88, 0.30, 0.35);
@@ -179,7 +199,10 @@ fn reclaim_keeps_a_converged_shot_compact() {
     // lowest meeting rate instead of the highest one it ever ran.
     let mut guard = Guard::new(target(), bounds()).expect("the guard is valid");
     guard
-        .add_shot("stepped", Settings::new(8_000, 0.0).expect("the settings are valid"))
+        .add_shot(
+            "stepped",
+            Settings::new(8_000, 0.0).expect("the settings are valid"),
+        )
         .expect("the shot registers");
 
     let mut measure = |_shot: usize, settings: &Settings| -> Measurement {
@@ -189,9 +212,7 @@ fn reclaim_keeps_a_converged_shot_compact() {
             measurement(35.0, 0.88, 0.10, 0.15)
         }
     };
-    let report = guard
-        .converge(&mut measure)
-        .expect("the batch converges");
+    let report = guard.converge(&mut measure).expect("the batch converges");
 
     let shot = &report.shots[0];
     assert!(shot.meets, "the shot meets the target");
@@ -284,9 +305,7 @@ fn the_worst_tail_is_the_guard_and_it_holds_in_both_directions() {
             .expect("the shot registers");
     }
     let mut meet = |_shot: usize, _settings: &Settings| measurement(45.0, 0.96, 0.05, 0.10);
-    let report = guard
-        .converge(&mut meet)
-        .expect("the batch converges");
+    let report = guard.converge(&mut meet).expect("the batch converges");
     assert!(report.tail_meets, "an all-meeting batch passes");
     assert_eq!(report.tail.len(), 2, "one percent of 150 rounds up to two");
 
@@ -301,7 +320,10 @@ fn the_worst_tail_is_the_guard_and_it_holds_in_both_directions() {
             .expect("the shot registers");
     }
     guard
-        .add_shot("hopeless", Settings::new(8_000, 0.0).expect("the settings are valid"))
+        .add_shot(
+            "hopeless",
+            Settings::new(8_000, 0.0).expect("the settings are valid"),
+        )
         .expect("the shot registers");
     let mut mixed = |shot: usize, _settings: &Settings| -> Measurement {
         if shot == 49 {
@@ -313,7 +335,10 @@ fn the_worst_tail_is_the_guard_and_it_holds_in_both_directions() {
     let report = guard
         .converge(&mut mixed)
         .expect("the bounded loop terminates");
-    assert!(!report.tail_meets, "a short shot in the tail holds the batch");
+    assert!(
+        !report.tail_meets,
+        "a short shot in the tail holds the batch"
+    );
     assert_eq!(report.tail, vec!["hopeless".to_string()]);
     assert!(report.receipt.line().contains("holds"));
 }
@@ -323,10 +348,16 @@ fn receipts_are_single_line_and_reproducible() {
     let run = || {
         let mut guard = Guard::new(target(), bounds()).expect("the guard is valid");
         guard
-            .add_shot("hard", Settings::new(8_000, 0.0).expect("the settings are valid"))
+            .add_shot(
+                "hard",
+                Settings::new(8_000, 0.0).expect("the settings are valid"),
+            )
             .expect("the shot registers");
         guard
-            .add_shot("easy", Settings::new(8_000, 0.0).expect("the settings are valid"))
+            .add_shot(
+                "easy",
+                Settings::new(8_000, 0.0).expect("the settings are valid"),
+            )
             .expect("the shot registers");
         let mut measure = |shot: usize, settings: &Settings| -> Measurement {
             let doublings = log2(settings.bitrate_kbps as f64 / 8_000.0);
@@ -373,11 +404,20 @@ fn the_inputs_are_validated() {
     assert!(Bounds::new(4_000, 64_000, 1.5, 5).is_err());
 
     let mut guard = Guard::new(target(), bounds()).expect("the guard is valid");
-    assert!(guard.add_shot("", Settings::new(8_000, 0.0).expect("valid")).is_err());
-    assert!(guard.add_shot("   ", Settings::new(8_000, 0.0).expect("valid")).is_err());
-    assert!(guard.step(0).is_err(), "a shot with no measurement cannot step");
+    assert!(guard
+        .add_shot("", Settings::new(8_000, 0.0).expect("valid"))
+        .is_err());
+    assert!(guard
+        .add_shot("   ", Settings::new(8_000, 0.0).expect("valid"))
+        .is_err());
     assert!(
-        guard.observe(9, &measurement(40.0, 0.93, 0.15, 0.20)).is_err(),
+        guard.step(0).is_err(),
+        "a shot with no measurement cannot step"
+    );
+    assert!(
+        guard
+            .observe(9, &measurement(40.0, 0.93, 0.15, 0.20))
+            .is_err(),
         "an unknown shot index is refused"
     );
     guard
@@ -391,10 +431,7 @@ fn the_inputs_are_validated() {
     assert_eq!(step.action, Action::Hold);
     assert_eq!(step.settings.bitrate_kbps, 8_000);
 
-    let verdict = evaluate(
-        &measurement(30.0, 0.80, 0.50, 0.50),
-        &target(),
-    );
+    let verdict = evaluate(&measurement(30.0, 0.80, 0.50, 0.50), &target());
     assert!(!verdict.meets);
     assert_eq!(verdict.shortfalls.len(), 4);
 }

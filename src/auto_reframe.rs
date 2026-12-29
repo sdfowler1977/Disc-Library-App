@@ -232,9 +232,7 @@ pub struct Keyframe {
 impl Keyframe {
     /// A keyframe from the plain form the surfaces carry.
     pub fn from_json(value: &Value) -> R<Self> {
-        let map = value
-            .as_object()
-            .ok_or("A manual crop must be an object")?;
+        let map = value.as_object().ok_or("A manual crop must be an object")?;
         for key in map.keys() {
             if !["time_ms", "center_x", "center_y", "width", "height"].contains(&key.as_str()) {
                 return Err(format!("A manual crop carries unknown field {key:?}").into());
@@ -444,9 +442,7 @@ impl Settings {
             settings.grid_cell_max = raw;
         }
         if settings.grid_cell_max != 0 && settings.grid_cell_max < settings.grid_cell_min {
-            return Err(
-                "The grid_cell_max must be 0 (uncapped) or at least grid_cell_min".into(),
-            );
+            return Err("The grid_cell_max must be 0 (uncapped) or at least grid_cell_min".into());
         }
         if let Some(raw) = whole_bounded(value, "skin_cb_min", 0, 255)? {
             settings.skin_cb_min = raw as u8;
@@ -830,11 +826,7 @@ struct Subject {
 /// using the runtime-configured cue weights and center composition prior.
 /// The cue weights are read as shares of the largest of them, so the score
 /// of a cell is always a number however large the weights are.
-fn cell_weights(
-    grid: &Grid,
-    previous: Option<&Grid>,
-    settings: &Settings,
-) -> R<Vec<f64>> {
+fn cell_weights(grid: &Grid, previous: Option<&Grid>, settings: &Settings) -> R<Vec<f64>> {
     let cues = settings.cue_weights()?;
     let mut weights = vec![0.0f64; grid.cells()];
     let columns = grid.width as f64;
@@ -881,10 +873,8 @@ fn cell_weights(
             let dx = (column as f64 + 0.5) / columns - 0.5;
             let dy = (row as f64 + 0.5) / rows - 0.5;
             let prior = prior_base + prior_strength * (-(dx * dx + dy * dy) * 4.0).exp();
-            weights[index] = (motion * cues.motion
-                + saliency * cues.saliency
-                + person * cues.person)
-                * prior;
+            weights[index] =
+                (motion * cues.motion + saliency * cues.saliency + person * cues.person) * prior;
         }
     }
     Ok(weights)
@@ -1233,13 +1223,7 @@ impl Engine {
         );
         self.grid = Some(grid);
         let shape = self.report.shape;
-        let crop = match manual_crop(
-            &self.settings,
-            self.time_ms(),
-            shape,
-            width,
-            height,
-        ) {
+        let crop = match manual_crop(&self.settings, self.time_ms(), shape, width, height) {
             Some(crop) => crop,
             None => plan_crop(
                 shape,
@@ -1298,8 +1282,8 @@ pub fn dimensions_match_aspect(width: u32, height: u32, aspect: Aspect) -> bool 
     let actual = f64::from(width) / f64::from(height);
     let expected_w = f64::from(height) * ratio;
     let expected_h = f64::from(width) / ratio;
-    let pixel_ok =
-        (f64::from(width) - expected_w).abs() <= 2.0 || (f64::from(height) - expected_h).abs() <= 2.0;
+    let pixel_ok = (f64::from(width) - expected_w).abs() <= 2.0
+        || (f64::from(height) - expected_h).abs() <= 2.0;
     let rel_err = (actual - ratio).abs() / ratio;
     pixel_ok && rel_err <= 0.05
 }
@@ -1322,11 +1306,8 @@ pub fn output_size(settings: &Settings, source: (u32, u32)) -> R<(u32, u32)> {
     let ratio = aspect.ratio();
     let (out_width, out_height) = match (settings.output_width, settings.output_height) {
         (0, 0) => {
-            let (width, height) = shape_box(
-                (aspect.width, aspect.height),
-                source_width,
-                source_height,
-            );
+            let (width, height) =
+                shape_box((aspect.width, aspect.height), source_width, source_height);
             (width as u32, height as u32)
         }
         (width, 0) => {
@@ -1352,11 +1333,7 @@ pub fn output_size(settings: &Settings, source: (u32, u32)) -> R<(u32, u32)> {
             ((w_raw as u32) & !1, h)
         }
         (width, height) => {
-            let (fit_w, fit_h) = shape_box(
-                (aspect.width, aspect.height),
-                width & !1,
-                height & !1,
-            );
+            let (fit_w, fit_h) = shape_box((aspect.width, aspect.height), width & !1, height & !1);
             (fit_w as u32, fit_h as u32)
         }
     };
@@ -1379,9 +1356,7 @@ pub fn output_size(settings: &Settings, source: (u32, u32)) -> R<(u32, u32)> {
 ///
 /// The names are the ones the one-click choices carry, so the panel, the
 /// command line and the served tool speak the same words.
-pub const ASPECT_CHOICES: [&str; 8] = [
-    "9:16", "1:1", "4:5", "16:9", "3:4", "4:3", "21:9", "2:3",
-];
+pub const ASPECT_CHOICES: [&str; 8] = ["9:16", "1:1", "4:5", "16:9", "3:4", "4:3", "21:9", "2:3"];
 
 /// The ways a picture can fill a shape.
 pub const FILL_CHOICES: [&str; 2] = ["crop", "blur"];
@@ -1464,9 +1439,7 @@ pub const DEFAULT_FIELDS: [&str; 29] = [
 
 /// Refuse a request that names a field the operation does not read.
 fn reject_unknown_fields(value: &Value, allowed: &[&str]) -> R<()> {
-    let map = value
-        .as_object()
-        .ok_or("The reframe takes a JSON object")?;
+    let map = value.as_object().ok_or("The reframe takes a JSON object")?;
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("auto_reframe: unknown field {key:?}").into());
@@ -1792,21 +1765,16 @@ fn reframe(options: &Options) -> R<Value> {
     // weight that cannot be used stops the reframe before it writes a file.
     let cues = settings.cue_weights()?;
     let (out_width, out_height) = output_size(&settings, source_size)?;
-    let frame_rate = if probe.fps.0 == 0 {
-        (25, 1)
-    } else {
-        probe.fps
-    };
+    let frame_rate = if probe.fps.0 == 0 { (25, 1) } else { probe.fps };
     let engine = std::rc::Rc::new(std::cell::RefCell::new(Engine::new(
         settings.clone(),
         frame_rate,
     )));
     let shape = engine.borrow().shape();
     let driven = std::rc::Rc::clone(&engine);
-    let hook: crate::media_pipeline::ReframeHook =
-        Box::new(move |luma, cb, cr, width, height| {
-            driven.borrow_mut().decide(luma, cb, cr, width, height)
-        });
+    let hook: crate::media_pipeline::ReframeHook = Box::new(move |luma, cb, cr, width, height| {
+        driven.borrow_mut().decide(luma, cb, cr, width, height)
+    });
     let mut progress = |_fraction: f32| Ok(());
 
     let stage_guard = match container {
@@ -1842,11 +1810,7 @@ fn reframe(options: &Options) -> R<Value> {
     crate::media_pipeline::transcode(&mut request)?;
 
     if container == ResolvedContainer::Mkv {
-        let staged = stage_guard
-            .as_ref()
-            .expect("MKV staging guard")
-            .0
-            .as_path();
+        let staged = stage_guard.as_ref().expect("MKV staging guard").0.as_path();
         crate::media_pipeline::mkv::remux_mp4_to_mkv(
             staged,
             output,
@@ -1858,7 +1822,8 @@ fn reframe(options: &Options) -> R<Value> {
     drop(stage_guard);
 
     let report = engine.borrow().report().clone();
-    let verified = verify_written_output(output, container, (out_width, out_height), settings.aspect)?;
+    let verified =
+        verify_written_output(output, container, (out_width, out_height), settings.aspect)?;
     let frames = if verified.frames > 0 {
         verified.frames
     } else {
@@ -1912,10 +1877,34 @@ mod tests {
 
     #[test]
     fn aspect_parses_a_ratio_and_a_preset_name() {
-        assert_eq!(Aspect::parse("9:16").unwrap(), Aspect { width: 9, height: 16 });
-        assert_eq!(Aspect::parse("9x16").unwrap(), Aspect { width: 9, height: 16 });
-        assert_eq!(Aspect::parse("Vertical").unwrap(), Aspect { width: 9, height: 16 });
-        assert_eq!(Aspect::parse("Square").unwrap(), Aspect { width: 1, height: 1 });
+        assert_eq!(
+            Aspect::parse("9:16").unwrap(),
+            Aspect {
+                width: 9,
+                height: 16
+            }
+        );
+        assert_eq!(
+            Aspect::parse("9x16").unwrap(),
+            Aspect {
+                width: 9,
+                height: 16
+            }
+        );
+        assert_eq!(
+            Aspect::parse("Vertical").unwrap(),
+            Aspect {
+                width: 9,
+                height: 16
+            }
+        );
+        assert_eq!(
+            Aspect::parse("Square").unwrap(),
+            Aspect {
+                width: 1,
+                height: 1
+            }
+        );
         assert!(Aspect::parse("").is_err());
         assert!(Aspect::parse("wide").is_err());
         assert!(Aspect::parse("0:16").is_err());
@@ -2109,7 +2098,10 @@ mod tests {
         let ReframePlan::Crop { x, .. } = second else {
             panic!("the engine must cut the picture");
         };
-        assert!(x > 160, "the subject on the right must sit on the right: {x}");
+        assert!(
+            x > 160,
+            "the subject on the right must sit on the right: {x}"
+        );
     }
 
     #[test]
@@ -2177,17 +2169,26 @@ mod tests {
     #[test]
     fn the_output_size_follows_the_shape() {
         let settings = Settings {
-            aspect: Aspect { width: 9, height: 16 },
+            aspect: Aspect {
+                width: 9,
+                height: 16,
+            },
             ..Settings::default()
         };
         assert_eq!(output_size(&settings, (1920, 1080)).unwrap(), (608, 1080));
         let settings = Settings {
-            aspect: Aspect { width: 1, height: 1 },
+            aspect: Aspect {
+                width: 1,
+                height: 1,
+            },
             ..Settings::default()
         };
         assert_eq!(output_size(&settings, (1920, 1080)).unwrap(), (1080, 1080));
         let settings = Settings {
-            aspect: Aspect { width: 16, height: 9 },
+            aspect: Aspect {
+                width: 16,
+                height: 9,
+            },
             output_width: 1920,
             output_height: 1080,
             ..Settings::default()
@@ -2195,7 +2196,10 @@ mod tests {
         assert_eq!(output_size(&settings, (1920, 1080)).unwrap(), (1920, 1080));
         // Mismatched bounding box (9:16 inside 240x240) preserves the requested 9:16 shape.
         let settings = Settings {
-            aspect: Aspect { width: 9, height: 16 },
+            aspect: Aspect {
+                width: 9,
+                height: 16,
+            },
             output_width: 240,
             output_height: 240,
             ..Settings::default()
@@ -2203,7 +2207,10 @@ mod tests {
         assert_eq!(output_size(&settings, (320, 240)).unwrap(), (134, 240));
         // Dimensions above 8K have no artificial hard cap.
         let settings = Settings {
-            aspect: Aspect { width: 16, height: 9 },
+            aspect: Aspect {
+                width: 16,
+                height: 9,
+            },
             output_width: 15360,
             output_height: 8640,
             ..Settings::default()
@@ -2214,7 +2221,10 @@ mod tests {
     #[test]
     fn the_settings_round_trip_through_their_plain_form() {
         let mut settings = Settings::default();
-        settings.aspect = Aspect { width: 4, height: 5 };
+        settings.aspect = Aspect {
+            width: 4,
+            height: 5,
+        };
         settings.fill = Fill::Blurred;
         settings.tracking_speed = 0.8;
         settings.smoothing = 0.2;
@@ -2247,7 +2257,13 @@ mod tests {
         let options = parse_options(&request, true).unwrap();
         assert_eq!(options.source, PathBuf::from("/tmp/in.mkv"));
         assert_eq!(options.output, PathBuf::from("/tmp/out.mp4"));
-        assert_eq!(options.settings.aspect, Aspect { width: 4, height: 5 });
+        assert_eq!(
+            options.settings.aspect,
+            Aspect {
+                width: 4,
+                height: 5
+            }
+        );
         assert_eq!(options.settings.fill, Fill::Blurred);
         assert_eq!(options.settings.tracking_speed, 0.7);
         assert_eq!(options.settings.output_width, 1080);
@@ -2261,7 +2277,13 @@ mod tests {
         assert!(parse_options(&json!({ "source": 7 }), true).is_err());
         // The saved defaults name no file, so they are read without one.
         let defaults = parse_options(&json!({ "aspect": "1:1" }), false).unwrap();
-        assert_eq!(defaults.settings.aspect, Aspect { width: 1, height: 1 });
+        assert_eq!(
+            defaults.settings.aspect,
+            Aspect {
+                width: 1,
+                height: 1
+            }
+        );
     }
 
     #[test]
@@ -2276,7 +2298,9 @@ mod tests {
         assert!(validate_defaults(&json!({ "smoothing": -0.1 })).is_err());
         assert!(validate_defaults(&json!({ "safe_margin": 0.6 })).is_err());
         // No hard 8K dimension cap: 9000 and 15360 are valid whole dimensions.
-        assert!(validate_defaults(&json!({ "output_width": 9000, "output_height": 16000 })).is_ok());
+        assert!(
+            validate_defaults(&json!({ "output_width": 9000, "output_height": 16000 })).is_ok()
+        );
         // Sub-minimum positive dimensions are refused.
         assert!(validate_defaults(&json!({ "output_width": 8 })).is_err());
         // Detector parameters are configurable and validated.
@@ -2381,7 +2405,9 @@ mod tests {
             ..Settings::default()
         };
         let mut engine_skin = Engine::new(skin_focused, (25, 1));
-        let ReframePlan::Crop { x: skin_x, .. } = engine_skin.decide(&y, &cb, &cr, width, height).unwrap() else {
+        let ReframePlan::Crop { x: skin_x, .. } =
+            engine_skin.decide(&y, &cb, &cr, width, height).unwrap()
+        else {
             panic!("expected crop");
         };
         let saliency_focused = Settings {
@@ -2394,7 +2420,9 @@ mod tests {
             ..Settings::default()
         };
         let mut engine_saliency = Engine::new(saliency_focused, (25, 1));
-        let ReframePlan::Crop { x: sal_x, .. } = engine_saliency.decide(&y, &cb, &cr, width, height).unwrap() else {
+        let ReframePlan::Crop { x: sal_x, .. } =
+            engine_saliency.decide(&y, &cb, &cr, width, height).unwrap()
+        else {
             panic!("expected crop");
         };
         assert!(
@@ -2420,9 +2448,11 @@ mod tests {
 
     #[test]
     fn a_saved_default_that_names_another_field_is_refused() {
-        let error = validate_defaults(&json!({ "bogus": 1 })).expect_err("an unknown field is refused");
+        let error =
+            validate_defaults(&json!({ "bogus": 1 })).expect_err("an unknown field is refused");
         assert!(error.contains("unknown field"), "{error}");
-        let error = validate_defaults(&json!({ "smoothing": "quick" })).expect_err("a wrong kind is refused");
+        let error = validate_defaults(&json!({ "smoothing": "quick" }))
+            .expect_err("a wrong kind is refused");
         assert!(error.contains("smoothing"), "{error}");
     }
 
@@ -2532,7 +2562,10 @@ mod tests {
         let shares = cell_weights(&grid, None, &settings).unwrap();
         assert!(shares.iter().all(|weight| weight.is_finite()));
         let total: f64 = shares.iter().sum();
-        assert!(total.is_finite() && total > 0.0, "the score must be a number");
+        assert!(
+            total.is_finite() && total > 0.0,
+            "the score must be a number"
+        );
         // The weights written at their own size would have carried the sum
         // past the largest number a double holds.
         let written: Vec<f64> = shares.iter().map(|weight| weight * 1e308).collect();
@@ -2544,7 +2577,8 @@ mod tests {
         assert!(subject.center.0.is_finite() && subject.center.1.is_finite());
         // The engine still answers with a cut.
         let mut engine = Engine::new(settings.clone(), (25, 1));
-        let ReframePlan::Crop { width: cut, .. } = engine.decide(&y, &cb, &cr, width, height).unwrap()
+        let ReframePlan::Crop { width: cut, .. } =
+            engine.decide(&y, &cb, &cr, width, height).unwrap()
         else {
             panic!("the engine must cut the picture");
         };

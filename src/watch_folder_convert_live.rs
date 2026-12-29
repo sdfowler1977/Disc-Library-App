@@ -222,7 +222,11 @@ fn watch_is_active_path(queue_path: &Path) -> bool {
     if !lock_path.exists() {
         return false;
     }
-    let Ok(handle) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let Ok(handle) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
         return false;
     };
     matches!(handle.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
@@ -234,13 +238,15 @@ fn watch_is_active(store: &QueueStore) -> bool {
 
 fn read_watch_state(queue_path: &Path) -> Option<Value> {
     let text = fs::read_to_string(watch_state_path(queue_path)).ok()?;
-    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(Value::is_object)
 }
 
 fn write_watch_state(queue_path: &Path, state: &Value) -> R<()> {
     let path = watch_state_path(queue_path);
-    let text = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("serialize watch state: {e}"))?;
+    let text =
+        serde_json::to_string_pretty(state).map_err(|e| format!("serialize watch state: {e}"))?;
     crate::render_queue::write_atomic(&path, &text)
 }
 
@@ -307,8 +313,8 @@ impl WatchEventLog {
     /// Read back only this bounded session's persisted scan and job events
     /// from the append-only journal, starting at `start_offset`.
     fn read_session_events(&self) -> R<(Vec<Value>, Vec<Value>)> {
-        let mut file = fs::File::open(&self.path)
-            .map_err(|e| format!("open {}: {e}", self.path.display()))?;
+        let mut file =
+            fs::File::open(&self.path).map_err(|e| format!("open {}: {e}", self.path.display()))?;
         file.seek(SeekFrom::Start(self.start_offset))
             .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
         let reader = BufReader::new(file);
@@ -629,8 +635,7 @@ fn scan_report_json(report: &WatchScanReport) -> Value {
 }
 
 fn scan_into(live: &Live) -> R<WatchScanReport> {
-    scan_into_cancellable(live, &|| false)?
-        .ok_or_else(|| "watch scan cancelled".into())
+    scan_into_cancellable(live, &|| false)?.ok_or_else(|| "watch scan cancelled".into())
 }
 
 fn scan_into_cancellable(
@@ -817,8 +822,11 @@ fn watch_with_options(
 ) -> R<Value> {
     let live = live(input)?;
     let duration_ms = input.get("duration_ms").and_then(Value::as_u64);
-    let stream_only =
-        duration_ms.is_none() || input.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let stream_only = duration_ms.is_none()
+        || input
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let poll_ms = live.poll_ms;
     let started = Instant::now();
     // Enforce exclusive per-queue watch ownership before opening logs or
@@ -889,8 +897,7 @@ fn watch_with_options(
         });
         let signature = (report.summary(), report.unreadable.clone());
         let has_action = !report.enqueued.is_empty() || !report.renamed.is_empty();
-        let scan_changed =
-            round == 1 || has_action || last_signature.as_ref() != Some(&signature);
+        let scan_changed = round == 1 || has_action || last_signature.as_ref() != Some(&signature);
         if scan_changed {
             let mut event = scan_row.clone();
             if let Value::Object(map) = &mut event {
@@ -940,10 +947,7 @@ fn watch_with_options(
             guard.enqueued += report.enqueued.len() as u64;
             guard.renamed += report.renamed.len() as u64;
             guard.last_scan = Some(scan_row);
-            if scan_changed
-                || ran_jobs > 0
-                || last_snapshot.elapsed() >= Duration::from_secs(1)
-            {
+            if scan_changed || ran_jobs > 0 || last_snapshot.elapsed() >= Duration::from_secs(1) {
                 last_snapshot = Instant::now();
                 Some(guard.snapshot_json(&event_log.session_id, &event_log.path, true))
             } else {
@@ -1662,10 +1666,8 @@ mod iso_staging_tests {
 
     #[test]
     fn indefinite_watch_streams_events_without_accumulating_in_memory() {
-        let dir = std::env::temp_dir().join(format!(
-            "watch-indefinite-stream-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("watch-indefinite-stream-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let inbox = dir.join("inbox");
         let out = dir.join("out");
@@ -1690,7 +1692,10 @@ mod iso_staging_tests {
             while !log_path.is_file() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            assert!(log_path.is_file(), "watch event log was not created while running");
+            assert!(
+                log_path.is_file(),
+                "watch event log was not created while running"
+            );
             // Wait until the live watch snapshot confirms many idle polling rounds
             // have executed (immune to slow initial checkpoint fsyncs on busy disks).
             while read_watch_state(&queue_file)
@@ -1716,7 +1721,10 @@ mod iso_staging_tests {
         );
         let rounds = summary["rounds"].as_u64().unwrap_or(0);
         let idle_rounds = summary["idle_rounds"].as_u64().unwrap_or(0);
-        assert!(rounds >= 20, "expected many poll rounds, got {rounds}: {summary}");
+        assert!(
+            rounds >= 20,
+            "expected many poll rounds, got {rounds}: {summary}"
+        );
         assert!(
             idle_rounds >= rounds.saturating_sub(2),
             "expected idle rounds tracked without logging spam: {summary}"
@@ -1728,7 +1736,11 @@ mod iso_staging_tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         // Round 1 scan + watch_stopped summary only — no unbounded idle log growth.
-        assert_eq!(lines.len(), 2, "idle rounds should not bloat event log: {lines:?}");
+        assert_eq!(
+            lines.len(),
+            2,
+            "idle rounds should not bloat event log: {lines:?}"
+        );
         assert_eq!(lines[0]["event"], json!("scan"));
         assert_eq!(lines[0]["round"], json!(1));
         assert_eq!(lines[1]["event"], json!("watch_stopped"));
@@ -1737,10 +1749,7 @@ mod iso_staging_tests {
 
     #[test]
     fn public_stop_action_interrupts_indefinite_watch_with_long_poll_interval() {
-        let dir = std::env::temp_dir().join(format!(
-            "watch-public-stop-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("watch-public-stop-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let inbox = dir.join("inbox");
         let out = dir.join("out");
@@ -1770,7 +1779,10 @@ mod iso_staging_tests {
             {
                 thread::sleep(Duration::from_millis(10));
             }
-            assert!(watch_is_active_path(&queue_file), "watch did not become active");
+            assert!(
+                watch_is_active_path(&queue_file),
+                "watch did not become active"
+            );
             let started_stop = Instant::now();
             let stop_receipt = operation(&stop_input).expect("public stop action");
             let elapsed = started_stop.elapsed();
@@ -1799,10 +1811,8 @@ mod iso_staging_tests {
 
     #[test]
     fn exclusive_watch_ownership_rejects_second_watcher_and_releases_cleanly_on_stop() {
-        let dir = std::env::temp_dir().join(format!(
-            "watch-exclusive-owner-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("watch-exclusive-owner-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let inbox = dir.join("inbox");
         let out = dir.join("out");
@@ -1830,7 +1840,10 @@ mod iso_staging_tests {
             while !watch_is_active_path(&queue_file) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            assert!(watch_is_active_path(&queue_file), "first watch did not become active");
+            assert!(
+                watch_is_active_path(&queue_file),
+                "first watch did not become active"
+            );
 
             let duplicate_err = operation(&watch_input)
                 .expect_err("second watcher on the same queue must be refused");
@@ -1859,16 +1872,17 @@ mod iso_staging_tests {
         bounded["duration_ms"] = json!(25);
         bounded["poll_ms"] = json!(10);
         let restarted = operation(&bounded).expect("new watch after stop");
-        assert!(restarted["rounds"].as_u64().unwrap_or(0) >= 1, "{restarted}");
+        assert!(
+            restarted["rounds"].as_u64().unwrap_or(0) >= 1,
+            "{restarted}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stopping_watch_cancels_in_flight_hashing_promptly() {
-        let dir = std::env::temp_dir().join(format!(
-            "watch-cancel-during-hash-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("watch-cancel-during-hash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let inbox = dir.join("inbox");
         let out = dir.join("out");
@@ -1901,7 +1915,10 @@ mod iso_staging_tests {
             }
             let started_cancel = Instant::now();
             stop.store(true, Ordering::Release);
-            let summary = handle.join().unwrap().expect("cancelled watch exits cleanly");
+            let summary = handle
+                .join()
+                .unwrap()
+                .expect("cancelled watch exits cleanly");
             (summary, started_cancel.elapsed())
         });
 

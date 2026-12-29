@@ -195,7 +195,8 @@ impl Block {
                 self.significant(px + dx, py + 1)
             }
         };
-        let horizontal = self.significant(px - 1, py) as usize + self.significant(px + 1, py) as usize;
+        let horizontal =
+            self.significant(px - 1, py) as usize + self.significant(px + 1, py) as usize;
         let vertical = self.significant(px, py - 1) as usize + south(0) as usize;
         let diagonal = self.significant(px - 1, py - 1) as usize
             + self.significant(px + 1, py - 1) as usize
@@ -624,14 +625,22 @@ pub fn encode_detailed(
                 orient,
                 plane,
                 cblksty,
-                if record_passes { Some(&mut recon) } else { None },
+                if record_passes {
+                    Some(&mut recon)
+                } else {
+                    None
+                },
             ),
             1 => encode_refinement_pass(
                 &mut block,
                 &mut encoder,
                 plane,
                 cblksty,
-                if record_passes { Some(&mut recon) } else { None },
+                if record_passes {
+                    Some(&mut recon)
+                } else {
+                    None
+                },
             ),
             _ => {
                 let d = encode_cleanup_pass(
@@ -640,7 +649,11 @@ pub fn encode_detailed(
                     orient,
                     plane,
                     cblksty,
-                    if record_passes { Some(&mut recon) } else { None },
+                    if record_passes {
+                        Some(&mut recon)
+                    } else {
+                        None
+                    },
                 );
                 if (cblksty & CBLKSTY_SEGSYM) != 0 {
                     for bit in [1u32, 0, 1, 0] {
@@ -865,7 +878,8 @@ fn encode_cleanup_pass(
                         block.cells[index].coded = false;
                         if let Some(ref mut rec) = recon {
                             let new_r = if sign == 1 { -mid_mag } else { mid_mag };
-                            dist_red += update_distortion(block.data[index], &mut rec[index], new_r);
+                            dist_red +=
+                                update_distortion(block.data[index], &mut rec[index], new_r);
                         }
                         continue;
                     }
@@ -914,7 +928,10 @@ mod tests {
         let block = decode(orient, w, h, nbps, &segments, cblksty);
         for (index, value) in data.iter().enumerate() {
             let decoded = block.data[index] / 2;
-            assert_eq!(decoded, *value, "coefficient {index} of {w}x{h} orient={orient} style={cblksty}");
+            assert_eq!(
+                decoded, *value,
+                "coefficient {index} of {w}x{h} orient={orient} style={cblksty}"
+            );
         }
     }
 
@@ -944,7 +961,13 @@ mod tests {
             *value = ((seed >> 16) & 0xfff) as i64 - 2048;
         }
         for orient in 0..4 {
-            for style in [0, CBLKSTY_RESET, CBLKSTY_VSC, CBLKSTY_SEGSYM, CBLKSTY_RESET | CBLKSTY_VSC | CBLKSTY_SEGSYM] {
+            for style in [
+                0,
+                CBLKSTY_RESET,
+                CBLKSTY_VSC,
+                CBLKSTY_SEGSYM,
+                CBLKSTY_RESET | CBLKSTY_VSC | CBLKSTY_SEGSYM,
+            ] {
                 round_trip(&data, 13, 11, orient, style);
             }
         }

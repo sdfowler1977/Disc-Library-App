@@ -186,10 +186,7 @@ impl Server {
             json!(true),
             "{name} unexpectedly succeeded for {arguments}: {res}"
         );
-        res["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .to_string()
+        res["content"][0]["text"].as_str().unwrap_or("").to_string()
     }
 }
 
@@ -307,7 +304,9 @@ fn cli_transport_rist_runs_inspect_simple_live_and_main_encrypted_file_transfer(
     let main_addr = format!("127.0.0.1:{main_port}");
     let src_file = scratch.0.join("media_clip.ts");
     let dst_file = scratch.0.join("media_clip_received.ts");
-    let raw_bytes: Vec<u8> = (0..64_000usize).map(|i| if i % 188 == 0 { 0x47 } else { (i % 251) as u8 }).collect();
+    let raw_bytes: Vec<u8> = (0..64_000usize)
+        .map(|i| if i % 188 == 0 { 0x47 } else { (i % 251) as u8 })
+        .collect();
     fs::write(&src_file, &raw_bytes).unwrap();
 
     let data_listen = data.clone();
@@ -391,7 +390,10 @@ fn streaming_outputs_publishes_real_encoded_h264_and_aac_over_encrypted_rist() {
         let mut live_packets = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            for (_id, _ts, msg) in receiver.receive_messages(Duration::from_millis(20)).unwrap() {
+            for (_id, _ts, msg) in receiver
+                .receive_messages(Duration::from_millis(20))
+                .unwrap()
+            {
                 if let Ok(pkt) = RistLivePacket::decode(&msg) {
                     live_packets.push(pkt);
                 }
@@ -426,7 +428,10 @@ fn streaming_outputs_publishes_real_encoded_h264_and_aac_over_encrypted_rist() {
         ],
     );
     assert_eq!(added["target"]["protocol"], json!("rist"));
-    assert!(!added.to_string().contains(rist_secret), "stream_key must be redacted");
+    assert!(
+        !added.to_string().contains(rist_secret),
+        "stream_key must be redacted"
+    );
 
     // Run real fan-out encoding 3 H.264 frames + 2 AAC-LC audio tracks onto the RIST wire!
     let fanout = cli_json(
@@ -447,17 +452,34 @@ fn streaming_outputs_publishes_real_encoded_h264_and_aac_over_encrypted_rist() {
     assert_eq!(fanout["targets"][0]["audio_tracks_transmitted"], json!(2));
 
     let (packets, stats) = rx_thread.join().expect("RIST receiver thread");
-    assert!(!packets.is_empty(), "RIST receiver must receive real encoded packets");
+    assert!(
+        !packets.is_empty(),
+        "RIST receiver must receive real encoded packets"
+    );
     let has_config = packets.iter().any(|p| p.kind == 0 && !p.payload.is_empty());
     let has_keyframe = packets
         .iter()
         .any(|p| p.kind == 1 && p.payload.starts_with(&[0, 0, 0, 1]));
     let has_primary_audio = packets.iter().any(|p| p.kind == 3 && !p.payload.is_empty());
-    let has_aux_audio = packets.iter().any(|p| p.kind == 0x81 && !p.payload.is_empty());
-    assert!(has_config, "RIST receiver must receive H.264 decoder config");
-    assert!(has_keyframe, "RIST receiver must receive real H.264 Annex-B keyframe");
-    assert!(has_primary_audio, "RIST receiver must receive primary AAC audio track");
-    assert!(has_aux_audio, "RIST receiver must receive auxiliary AAC audio track 1");
+    let has_aux_audio = packets
+        .iter()
+        .any(|p| p.kind == 0x81 && !p.payload.is_empty());
+    assert!(
+        has_config,
+        "RIST receiver must receive H.264 decoder config"
+    );
+    assert!(
+        has_keyframe,
+        "RIST receiver must receive real H.264 Annex-B keyframe"
+    );
+    assert!(
+        has_primary_audio,
+        "RIST receiver must receive primary AAC audio track"
+    );
+    assert!(
+        has_aux_audio,
+        "RIST receiver must receive auxiliary AAC audio track 1"
+    );
     assert_eq!(stats.auth_failures, 0);
 }
 
@@ -848,7 +870,10 @@ fn stream_ingest_rist_preserves_partial_capture_containing_media() {
     assert_eq!(summary.output_files.len(), 1);
     assert_eq!(summary.segments_captured, 4);
     assert_eq!(summary.bytes_written, expected_partial.len() as u64);
-    assert_eq!(fs::read(&summary.output_files[0]).unwrap(), expected_partial);
+    assert_eq!(
+        fs::read(&summary.output_files[0]).unwrap(),
+        expected_partial
+    );
 
     // 2. Timeout expiring while partial media is still buffered in the jitter buffer (no BYE)
     //    must flush and preserve the received media rather than discarding it.
@@ -888,10 +913,16 @@ fn stream_ingest_rist_preserves_partial_capture_containing_media() {
         .join()
         .expect("partial buffered timeout ingest thread")
         .expect("partial RIST capture buffered at timeout must be flushed and preserved");
-    assert_eq!(buffered_summary.protocol, stream_ingest::StreamProtocol::Rist);
+    assert_eq!(
+        buffered_summary.protocol,
+        stream_ingest::StreamProtocol::Rist
+    );
     assert_eq!(buffered_summary.output_files.len(), 1);
     assert_eq!(buffered_summary.segments_captured, 3);
-    assert_eq!(buffered_summary.bytes_written, expected_buffered.len() as u64);
+    assert_eq!(
+        buffered_summary.bytes_written,
+        expected_buffered.len() as u64
+    );
     assert_eq!(
         fs::read(&buffered_summary.output_files[0]).unwrap(),
         expected_buffered
@@ -992,34 +1023,109 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     // 2. Runtime-configure rist.* settings via MCP settings_set (including uncapped values).
     let default_rtcp = srv.call("settings_get", json!({"key": "rist.rtcp_interval_ms"}));
     assert_eq!(default_rtcp["value"], json!(50));
-    srv.call("settings_set", json!({"key": "rist.profile", "value": "main"}));
-    srv.call("settings_set", json!({"key": "rist.buffer_ms", "value": 350}));
-    srv.call("settings_set", json!({"key": "rist.encryption", "value": "aes128"}));
-    srv.call("settings_set", json!({"key": "rist.tunnel_mode", "value": "ipv4_udp"}));
-    srv.call("settings_set", json!({"key": "rist.tunnel_src_ip", "value": "192.0.2.10"}));
-    srv.call("settings_set", json!({"key": "rist.tunnel_dst_ip", "value": "198.51.100.20"}));
-    srv.call("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 4}));
-    srv.call("settings_set", json!({"key": "rist.keepalive_startup_interval_ms", "value": 75}));
-    srv.call("settings_set", json!({"key": "rist.peer_idle_timeout_ms", "value": 45000}));
-    srv.call("settings_set", json!({"key": "rist.reassembly_max_bytes", "value": 4194304}));
-    srv.call("settings_set", json!({"key": "rist.reassembly_timeout_ms", "value": 3000}));
-    srv.call("settings_set", json!({"key": "rist.drain_ms", "value": 3500}));
-    srv.call("settings_set", json!({"key": "rist.nack_mode", "value": "both"}));
-    srv.call("settings_set", json!({"key": "rist.bandwidth_kbps", "value": 250000}));
-    srv.call("settings_set", json!({"key": "stream.protocol", "value": "rist"}));
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.profile", "value": "main"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.buffer_ms", "value": 350}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.encryption", "value": "aes128"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.tunnel_mode", "value": "ipv4_udp"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.tunnel_src_ip", "value": "192.0.2.10"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.tunnel_dst_ip", "value": "198.51.100.20"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.keepalive_startup_burst", "value": 4}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.keepalive_startup_interval_ms", "value": 75}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.peer_idle_timeout_ms", "value": 45000}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.reassembly_max_bytes", "value": 4194304}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.reassembly_timeout_ms", "value": 3000}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.drain_ms", "value": 3500}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.nack_mode", "value": "both"}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "rist.bandwidth_kbps", "value": 250000}),
+    );
+    srv.call(
+        "settings_set",
+        json!({"key": "stream.protocol", "value": "rist"}),
+    );
 
     // Nonconformant TR-06-1 / TR-06-2 timing & startup burst values are refused in settings_set
     // and in transport_rist RPC calls, while valid boundary values are accepted.
-    let _ = srv.fails("settings_set", json!({"key": "rist.rtcp_interval_ms", "value": 101}));
-    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_ms", "value": 999}));
-    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_ms", "value": 10001}));
-    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 2}));
-    let _ = srv.fails("settings_set", json!({"key": "rist.keepalive_startup_burst", "value": 11}));
-    let _ = srv.fails("transport_rist", json!({"action": "inspect", "rtcp_interval_ms": 101}));
-    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_ms": 999}));
-    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_ms": 10001}));
-    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_startup_burst": 2}));
-    let _ = srv.fails("transport_rist", json!({"action": "inspect", "keepalive_startup_burst": 11}));
+    let _ = srv.fails(
+        "settings_set",
+        json!({"key": "rist.rtcp_interval_ms", "value": 101}),
+    );
+    let _ = srv.fails(
+        "settings_set",
+        json!({"key": "rist.keepalive_ms", "value": 999}),
+    );
+    let _ = srv.fails(
+        "settings_set",
+        json!({"key": "rist.keepalive_ms", "value": 10001}),
+    );
+    let _ = srv.fails(
+        "settings_set",
+        json!({"key": "rist.keepalive_startup_burst", "value": 2}),
+    );
+    let _ = srv.fails(
+        "settings_set",
+        json!({"key": "rist.keepalive_startup_burst", "value": 11}),
+    );
+    let _ = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "rtcp_interval_ms": 101}),
+    );
+    let _ = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "keepalive_ms": 999}),
+    );
+    let _ = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "keepalive_ms": 10001}),
+    );
+    let _ = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "keepalive_startup_burst": 2}),
+    );
+    let _ = srv.fails(
+        "transport_rist",
+        json!({"action": "inspect", "keepalive_startup_burst": 11}),
+    );
 
     let got_buf = srv.call("settings_get", json!({"key": "rist.buffer_ms"}));
     assert_eq!(got_buf["value"], json!(350));
@@ -1041,7 +1147,10 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     assert_eq!(inspected["config"]["tunnel_src_ip"], json!("192.0.2.10"));
     assert_eq!(inspected["config"]["tunnel_dst_ip"], json!("198.51.100.20"));
     assert_eq!(inspected["config"]["keepalive_startup_burst"], json!(4));
-    assert_eq!(inspected["config"]["keepalive_startup_interval_ms"], json!(75));
+    assert_eq!(
+        inspected["config"]["keepalive_startup_interval_ms"],
+        json!(75)
+    );
     assert_eq!(inspected["config"]["peer_idle_timeout_ms"], json!(45000));
     assert_eq!(inspected["config"]["reassembly_max_bytes"], json!(4194304));
     assert_eq!(inspected["config"]["reassembly_timeout_ms"], json!(3000));
@@ -1094,7 +1203,10 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         "transport_rist",
         json!({"action": "inspect", "bogus_rist_field": 1}),
     );
-    assert!(typo_err.contains("bogus_rist_field"), "unexpected typo error: {typo_err}");
+    assert!(
+        typo_err.contains("bogus_rist_field"),
+        "unexpected typo error: {typo_err}"
+    );
 
     // Truthful stats before any transport session has run: observations="none", quality_percent=null.
     let empty_stats = srv.call("transport_rist", json!({"action": "stats"}));
@@ -1137,7 +1249,11 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
     );
     probe_stop.store(true, Ordering::Relaxed);
     probe_thread.join().unwrap();
-    assert_eq!(probed["reachable"], json!(true), "MCP probe must reach live peer: {probed}");
+    assert_eq!(
+        probed["reachable"],
+        json!(true),
+        "MCP probe must reach live peer: {probed}"
+    );
     assert!(probed["rtt_ms"].as_f64().is_some());
     assert!(!probed.to_string().contains(secret));
 
@@ -1158,7 +1274,10 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         .find(|l| l["name"] == "RIST_Feed")
         .expect("RIST_Feed layer added");
     assert_eq!(rist_layer["kind"], json!("rist"));
-    assert_eq!(rist_layer["source"], json!("rist://127.0.0.1:1968?profile=main"));
+    assert_eq!(
+        rist_layer["source"],
+        json!("rist://127.0.0.1:1968?profile=main")
+    );
 
     // 6. Verify operations widget declaration includes transport_rist, rist choices, and valid canonical digest.
     let ops_src = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
@@ -1176,7 +1295,10 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         );
-        assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+        assert_eq!(
+            declared, computed,
+            "operations.dzv3 content_digest mismatch"
+        );
     }
     assert!(ops["controls"]["transport_rist"].is_object());
     assert!(ops["controls"]["transport_rist"]["fields"]
@@ -1193,10 +1315,14 @@ fn serve_mcp_exposes_transport_rist_settings_streaming_outputs_and_source_switch
         .as_array()
         .unwrap()
         .iter()
-        .any(|f| f.as_str().is_some_and(|s| s.starts_with("protocol:choice:") && s.contains("rist"))));
+        .any(|f| f
+            .as_str()
+            .is_some_and(|s| s.starts_with("protocol:choice:") && s.contains("rist"))));
     assert!(ops["controls"]["source_switch"]["fields"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|f| f.as_str().is_some_and(|s| s.starts_with("kind:choice:") && s.contains("rist"))));
+        .any(|f| f
+            .as_str()
+            .is_some_and(|s| s.starts_with("kind:choice:") && s.contains("rist"))));
 }

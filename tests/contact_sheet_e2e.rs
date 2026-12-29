@@ -103,9 +103,8 @@ fn fixture_picture(frame: usize) -> Picture {
 /// The uncompressed format keeps every sample exactly, so a test that measures
 /// a thumbnail colour measures the contact-sheet encoder and nothing else.
 fn write_source(path: &Path, chapters: &[MarkerSpan]) {
-    let mut writer =
-        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), chapters)
-            .expect("the writer starts");
+    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), chapters)
+        .expect("the writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     for frame in 0..FRAMES {
@@ -159,7 +158,11 @@ fn expected8(sample: u16) -> u8 {
 /// The eight bit colour one fixture frame reduces to on a sheet.
 fn expected_colour(frame: usize) -> [u8; 3] {
     let colour = frame_colour(frame);
-    [expected8(colour.r), expected8(colour.g), expected8(colour.b)]
+    [
+        expected8(colour.r),
+        expected8(colour.g),
+        expected8(colour.b),
+    ]
 }
 
 /// Read back a sheet the product's own PNG encoder wrote: eight bit RGB,
@@ -224,7 +227,10 @@ fn read_png(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
 /// the row count. The product's BMP decoder reads the height as unsigned and
 /// so only serves bottom-up files, which is why this reader is test-local.
 fn read_bmp(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
-    assert!(bytes.len() > 54 && &bytes[..2] == b"BM", "the file is a bitmap");
+    assert!(
+        bytes.len() > 54 && &bytes[..2] == b"BM",
+        "the file is a bitmap"
+    );
     let data_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
     let width = u32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
     let height_field = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
@@ -355,7 +361,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -367,7 +375,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -500,15 +510,7 @@ fn interval_sampling_paginates_the_sheets() {
         0,
         "the fourth thumbnail",
     );
-    assert_colour(
-        &page_one.2,
-        page_one.0,
-        4,
-        4,
-        [0, 0, 0],
-        0,
-        "the margin",
-    );
+    assert_colour(&page_one.2, page_one.0, 4, 4, [0, 0, 0], 0, "the margin");
 }
 
 #[test]
@@ -693,11 +695,29 @@ fn chapter_sampling_walks_the_chapter_list() {
     // The chapter titles are drawn: the top band of each cell carries text
     // that differs from the plain frame colour.
     assert!(
-        count_label_pixels(&sheet.2, sheet.0, x0 - THUMB_W / 2 + 4, y0 - THUMB_H / 2 + 4, THUMB_W - 8, 22, expected_colour(0), 0) > 0,
+        count_label_pixels(
+            &sheet.2,
+            sheet.0,
+            x0 - THUMB_W / 2 + 4,
+            y0 - THUMB_H / 2 + 4,
+            THUMB_W - 8,
+            22,
+            expected_colour(0),
+            0
+        ) > 0,
         "the first cell carries its chapter title"
     );
     assert!(
-        count_label_pixels(&sheet.2, sheet.0, x1 - THUMB_W / 2 + 4, y1 - THUMB_H / 2 + 4, THUMB_W - 8, 22, expected_colour(6), 0) > 0,
+        count_label_pixels(
+            &sheet.2,
+            sheet.0,
+            x1 - THUMB_W / 2 + 4,
+            y1 - THUMB_H / 2 + 4,
+            THUMB_W - 8,
+            22,
+            expected_colour(6),
+            0
+        ) > 0,
         "the second cell carries its chapter title"
     );
 }
@@ -720,7 +740,10 @@ fn every_format_writes_a_sheet_that_reads_back() {
         request["format"] = json!(format);
         let answer = export(&data, request);
 
-        assert_eq!(answer["format"], json!(if format == "jpeg" { "jpg" } else { format }));
+        assert_eq!(
+            answer["format"],
+            json!(if format == "jpeg" { "jpg" } else { format })
+        );
         // Two frames spread evenly across twelve are the first and the last.
         assert_eq!(answer["sampled_frames"], json!(2));
         assert_eq!(answer["sheets"], json!(1));
@@ -731,7 +754,11 @@ fn every_format_writes_a_sheet_that_reads_back() {
         );
 
         let sheet = readback(&sheet_path(&answer, 0), format);
-        assert_eq!((sheet.0, sheet.1), (120, 48), "the {format} sheet carries its size");
+        assert_eq!(
+            (sheet.0, sheet.1),
+            (120, 48),
+            "the {format} sheet carries its size"
+        );
         // Lossless formats keep every sample exactly; lossy JPEG stays within
         // its own noise. The cell centres are the frame colours and the margin
         // is the background in every case.
@@ -883,7 +910,10 @@ fn the_range_limits_the_frames() {
         ],
     );
     assert!(error.contains("beyond the end"), "{error}");
-    assert!(!root.join("beyond").exists(), "the refused export wrote no folder");
+    assert!(
+        !root.join("beyond").exists(),
+        "the refused export wrote no folder"
+    );
 
     let error = cli_fails(
         &data,
@@ -923,7 +953,11 @@ fn the_settings_registry_drives_the_export() {
     request["columns"] = json!(4);
     request["format"] = json!("png");
     let result = export(&data, request);
-    assert_eq!(result["rows"], json!(1), "the saved row count drives the export");
+    assert_eq!(
+        result["rows"],
+        json!(1),
+        "the saved row count drives the export"
+    );
     assert_eq!(result["sheet_height"], json!(48));
 
     // An explicit request outranks the saved setting.
@@ -934,12 +968,19 @@ fn the_settings_registry_drives_the_export() {
     request["columns"] = json!(2);
     request["format"] = json!("png");
     let result = export(&data, request);
-    assert_eq!(result["rows"], json!(2), "the request outranks the saved row count");
+    assert_eq!(
+        result["rows"],
+        json!(2),
+        "the request outranks the saved row count"
+    );
     assert_eq!(result["sheet_height"], json!(88));
 
     // A saved switch drives the export too: the timestamp is drawn without the
     // request naming it.
-    cli_ok(&data, &["--settings-set", "contact_sheet.label_timestamp=true"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "contact_sheet.label_timestamp=true"],
+    );
     let mut request = base_request(&source, &root.join("labelled"));
     request["sampling"] = json!("count");
     request["frame_count"] = json!(2);
@@ -986,7 +1027,10 @@ fn a_scoped_failure_stays_local() {
         ],
     );
     assert!(error.contains("no chapter"), "{error}");
-    assert!(!root.join("chapters").exists(), "the refused export wrote no folder");
+    assert!(
+        !root.join("chapters").exists(),
+        "the refused export wrote no folder"
+    );
 
     // An unknown action and a missing source are refused too.
     let error = cli_fails(
@@ -1003,7 +1047,10 @@ fn a_scoped_failure_stays_local() {
     assert!(error.contains("action"), "{error}");
     let error = cli_fails(
         &data,
-        &["--contact-sheet", &json!({ "output_dir": root.join("x").to_string_lossy() }).to_string()],
+        &[
+            "--contact-sheet",
+            &json!({ "output_dir": root.join("x").to_string_lossy() }).to_string(),
+        ],
     );
     assert!(error.contains("source"), "{error}");
 
@@ -1017,7 +1064,10 @@ fn a_scoped_failure_stays_local() {
     request["format"] = json!("png");
     let result = export(&data, request);
     assert_eq!(result["sampled_frames"], json!(2));
-    assert!(sheet_path(&result, 0).exists(), "the export still writes its sheet");
+    assert!(
+        sheet_path(&result, 0).exists(),
+        "the export still writes its sheet"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,7 +1083,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -1052,9 +1103,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -1065,7 +1119,11 @@ impl Server {
         }
         let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
     }
 
     fn post(&self, body: &Value) -> (u16, Value) {
@@ -1081,8 +1139,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -1100,7 +1162,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -1125,7 +1190,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 
     /// The text an MCP call answer carries.
@@ -1198,7 +1266,10 @@ fn the_served_surface_exports_reports_and_stays_available() {
         "end_ms",
         "workers",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
 
     // A served export writes its sheet and reads back.
@@ -1210,8 +1281,8 @@ fn the_served_surface_exports_reports_and_stays_available() {
     request["format"] = json!("png");
     let (text, is_error) = server.call_text("contact_sheet", request);
     assert!(!is_error, "the served export succeeds: {text}");
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["operation"], json!("contact_sheet"));
     assert_eq!(result["sampled_frames"], json!(2));
     let sheet = root.join("sheets").join(file_name(&result, 0));
@@ -1246,8 +1317,8 @@ fn the_served_surface_exports_reports_and_stays_available() {
     again["format"] = json!("png");
     let (text, is_error) = server.call_text("contact_sheet", again);
     assert!(!is_error, "the served export still succeeds: {text}");
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["sampled_frames"], json!(2));
     let tools = server.tools_list();
     assert!(
@@ -1345,8 +1416,12 @@ fn workers_setting_and_request_control_rendering_concurrency() {
     auto["format"] = json!("png");
     auto["workers"] = json!(0);
     let result_auto = export(&data, auto);
-    let auto_workers = result_auto["workers"].as_u64().expect("workers is a number");
-    let auto_threads = result_auto["threads"].as_u64().expect("threads is a number");
+    let auto_workers = result_auto["workers"]
+        .as_u64()
+        .expect("workers is a number");
+    let auto_threads = result_auto["threads"]
+        .as_u64()
+        .expect("threads is a number");
     assert!(auto_workers >= 1);
     assert!(auto_threads >= 1);
     assert!(

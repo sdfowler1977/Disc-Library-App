@@ -351,14 +351,13 @@ fn banded_luma(width: usize, height: usize, top: usize, bottom: usize, seed: u64
     }
     for y in 0..top {
         for x in 0..width {
-            out[y * width + x] =
-                (noise(seed + y as u64 * width as u64 + x as u64) * 255.0) as u8;
+            out[y * width + x] = (noise(seed + y as u64 * width as u64 + x as u64) * 255.0) as u8;
         }
     }
     for y in (height - bottom)..height {
         for x in 0..width {
-            out[y * width + x] = (noise(seed + 100_000 + y as u64 * width as u64 + x as u64)
-                * 255.0) as u8;
+            out[y * width + x] =
+                (noise(seed + 100_000 + y as u64 * width as u64 + x as u64) * 255.0) as u8;
         }
     }
     out
@@ -423,7 +422,15 @@ fn tape_capture(
         let (cb, cr) = neutral_chroma(width, height);
         frames.push((y, cb, cr));
     }
-    write_disctape_frames(&path, width, height, field_order, &frames, sound_samples, rate);
+    write_disctape_frames(
+        &path,
+        width,
+        height,
+        field_order,
+        &frames,
+        sound_samples,
+        rate,
+    );
     path
 }
 
@@ -713,7 +720,10 @@ fn delay_limit_above_64_honored_and_invalid_rejected_across_settings_cli_and_rpc
             .to_string(),
         ],
     );
-    assert_eq!(from_settings["chroma"]["delay_limit"], 80, "{from_settings}");
+    assert_eq!(
+        from_settings["chroma"]["delay_limit"], 80,
+        "{from_settings}"
+    );
     let measured = from_settings["chroma"]["delay_samples"].as_f64().unwrap();
     assert!(
         (measured - 72.0).abs() < 1.5,
@@ -906,11 +916,16 @@ fn the_restoration_tool_restores_a_tape_capture_and_exports_mp4() {
     let probed = ffprobe_json(&mp4_out);
     let streams = probed["streams"].as_array().unwrap();
     assert!(
-        streams.iter().any(|s| s["codec_type"] == "video" && s["codec_name"] == "h264"),
+        streams
+            .iter()
+            .any(|s| s["codec_type"] == "video" && s["codec_name"] == "h264"),
         "{probed}"
     );
     assert_eq!(
-        streams.iter().filter(|s| s["codec_type"] == "audio").count(),
+        streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .count(),
         1,
         "{probed}"
     );
@@ -1018,14 +1033,48 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
     // Generate a real DVD-compliant NTSC 720x480 MPEG-2 VOB with TWO audio
     // tracks: AC-3 stereo (440 Hz) and MP2 stereo (880 Hz).
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.4:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "3500k",
-        "-c:a:0", "ac3", "-ac:0", "2", "-ar:0", "48000", "-b:a:0", "192k",
-        "-c:a:1", "mp2", "-ac:1", "2", "-ar:1", "48000", "-b:a:1", "192k",
-        "-f", "vob",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.4:size=720x480:rate=30000/1001",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=0.4",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "mpeg2video",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "3500k",
+        "-c:a:0",
+        "ac3",
+        "-ac:0",
+        "2",
+        "-ar:0",
+        "48000",
+        "-b:a:0",
+        "192k",
+        "-c:a:1",
+        "mp2",
+        "-ac:1",
+        "2",
+        "-ar:1",
+        "48000",
+        "-b:a:1",
+        "192k",
+        "-f",
+        "vob",
         vob.to_str().unwrap(),
     ]);
     // Write accompanying VTS_01_0.IFO declaring English AC-3 + French MP2.
@@ -1044,13 +1093,19 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
     assert_eq!(intake["files"][0]["survey"]["video"]["width"], 720);
     assert_eq!(intake["files"][0]["survey"]["video"]["height"], 480);
     assert_eq!(
-        intake["files"][0]["survey"]["audio"].as_array().unwrap().len(),
+        intake["files"][0]["survey"]["audio"]
+            .as_array()
+            .unwrap()
+            .len(),
         2,
         "VOB intake must report both audio tracks: {intake}"
     );
     assert_eq!(intake["files"][1]["survey"]["family"], "ifo", "{intake}");
     assert_eq!(
-        intake["files"][1]["survey"]["audio"].as_array().unwrap().len(),
+        intake["files"][1]["survey"]["audio"]
+            .as_array()
+            .unwrap()
+            .len(),
         2,
         "IFO intake must report both audio tracks: {intake}"
     );
@@ -1084,9 +1139,19 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
         .iter()
         .filter(|s| s["codec_type"] == "audio")
         .collect();
-    assert_eq!(astreams.len(), 2, "all VOB audio tracks must be preserved: {probe_cal}");
-    assert!(astreams.iter().any(|a| a["codec_name"] == "ac3"), "{probe_cal}");
-    assert!(astreams.iter().any(|a| a["codec_name"] == "aac"), "{probe_cal}");
+    assert_eq!(
+        astreams.len(),
+        2,
+        "all VOB audio tracks must be preserved: {probe_cal}"
+    );
+    assert!(
+        astreams.iter().any(|a| a["codec_name"] == "ac3"),
+        "{probe_cal}"
+    );
+    assert!(
+        astreams.iter().any(|a| a["codec_name"] == "aac"),
+        "{probe_cal}"
+    );
 
     // 3. Restore via the VTS_01_0.IFO file directly into a real MP4, preserving
     // BOTH audio tracks and their IFO language metadata.
@@ -1115,7 +1180,11 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
         .iter()
         .filter(|s| s["codec_type"] == "audio")
         .collect();
-    assert_eq!(res_audio.len(), 2, "all IFO/VOB audio tracks must survive restore: {probe_res}");
+    assert_eq!(
+        res_audio.len(),
+        2,
+        "all IFO/VOB audio tracks must survive restore: {probe_res}"
+    );
 }
 
 #[test]
@@ -1128,15 +1197,50 @@ fn real_m2ts_and_mts_preserve_all_audio_tracks_through_calibration_and_restore()
     // Generate a real 192-byte BDAV M2TS file with MPEG-2 video + TWO audio
     // tracks: AC-3 stereo + AAC stereo.
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.4:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "1500k",
-        "-c:a:0", "ac3", "-ac:0", "2", "-ar:0", "48000", "-b:a:0", "192k",
-        "-c:a:1", "aac", "-ac:1", "2", "-ar:1", "48000", "-b:a:1", "128k",
-        "-mpegts_m2ts_mode", "1",
-        "-f", "mpegts",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.4:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=0.4",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "mpeg2video",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "1500k",
+        "-c:a:0",
+        "ac3",
+        "-ac:0",
+        "2",
+        "-ar:0",
+        "48000",
+        "-b:a:0",
+        "192k",
+        "-c:a:1",
+        "aac",
+        "-ac:1",
+        "2",
+        "-ar:1",
+        "48000",
+        "-b:a:1",
+        "128k",
+        "-mpegts_m2ts_mode",
+        "1",
+        "-f",
+        "mpegts",
         m2ts.to_str().unwrap(),
     ]);
     fs::copy(&m2ts, &mts).unwrap();
@@ -1153,7 +1257,10 @@ fn real_m2ts_and_mts_preserve_all_audio_tracks_through_calibration_and_restore()
     assert_eq!(intake["files"][0]["survey"]["video"]["width"], 320);
     assert_eq!(intake["files"][0]["survey"]["video"]["height"], 240);
     assert_eq!(
-        intake["files"][0]["survey"]["audio"].as_array().unwrap().len(),
+        intake["files"][0]["survey"]["audio"]
+            .as_array()
+            .unwrap()
+            .len(),
         2,
         "{intake}"
     );
@@ -1223,20 +1330,50 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
 
     // Real NTSC 720x480 4:1:1 DV25 with 48kHz stereo PCM audio.
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv411p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "dv",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.2:size=720x480:rate=30000/1001",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.2",
+        "-c:v",
+        "dvvideo",
+        "-pix_fmt",
+        "yuv411p",
+        "-c:a",
+        "pcm_s16le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "dv",
         ntsc_dv.to_str().unwrap(),
     ]);
     // Real PAL 720x576 4:2:0 DV25 with 48kHz stereo PCM audio.
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x576:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv420p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "dv",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.2:size=720x576:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=523:sample_rate=48000:duration=0.2",
+        "-c:v",
+        "dvvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "pcm_s16le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "dv",
         pal_dv.to_str().unwrap(),
     ]);
 
@@ -1252,7 +1389,10 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     assert_eq!(intake["files"][0]["survey"]["video"]["width"], 720);
     assert_eq!(intake["files"][0]["survey"]["video"]["height"], 480);
     assert_eq!(intake["files"][0]["survey"]["audio"][0]["codec"], "pcm");
-    assert_eq!(intake["files"][0]["survey"]["audio"][0]["sample_rate"], 48_000);
+    assert_eq!(
+        intake["files"][0]["survey"]["audio"][0]["sample_rate"],
+        48_000
+    );
     assert_eq!(intake["files"][1]["survey"]["family"], "dv", "{intake}");
     assert_eq!(intake["files"][1]["survey"]["video"]["width"], 720);
     assert_eq!(intake["files"][1]["survey"]["video"]["height"], 576);
@@ -1290,7 +1430,10 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     assert_eq!(v["width"], 720);
     assert_eq!(v["height"], 480);
     assert_eq!(
-        streams.iter().filter(|s| s["codec_type"] == "audio").count(),
+        streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .count(),
         1,
         "{probe_ntsc}"
     );
@@ -1316,11 +1459,17 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     assert_ffmpeg_decodes_cleanly(&res_pal);
     let probe_pal = ffprobe_json(&res_pal);
     let pstreams = probe_pal["streams"].as_array().unwrap();
-    let pv = pstreams.iter().find(|s| s["codec_type"] == "video").unwrap();
+    let pv = pstreams
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .unwrap();
     assert_eq!(pv["width"], 720);
     assert_eq!(pv["height"], 576);
     assert_eq!(
-        pstreams.iter().filter(|s| s["codec_type"] == "audio").count(),
+        pstreams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .count(),
         1,
         "{probe_pal}"
     );
@@ -1328,8 +1477,13 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     // (real 440Hz sine decoded by pure-Rust DV audio unshuffler -> AAC-LC).
     let pcm_out = dir.join("ntsc_audio.s16");
     ffmpeg_run(&[
-        "-i", cal_ntsc.to_str().unwrap(),
-        "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
+        "-i",
+        cal_ntsc.to_str().unwrap(),
+        "-vn",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
         pcm_out.to_str().unwrap(),
     ]);
     let pcm_bytes = fs::read(&pcm_out).unwrap();
@@ -1352,13 +1506,46 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
     // 1. Real H.264 MP4 with TWO audio tracks (AAC stereo + AC-3 stereo).
     let src_mp4 = dir.join("dual_audio.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.3",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-ac", "2", "-ar", "48000", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-ac", "2", "-ar", "48000", "-b:a:1", "192k",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.3:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=0.3",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a:0",
+        "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a:0",
+        "128k",
+        "-c:a:1",
+        "ac3",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a:1",
+        "192k",
         src_mp4.to_str().unwrap(),
     ]);
     let cal_mp4 = dir.join("cal_dual.mp4");
@@ -1391,11 +1578,26 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
     // 2. Real DV-in-AVI with stereo PCM audio.
     let src_avi = dir.join("capture_dv.avi");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv411p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "avi",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.2:size=720x480:rate=30000/1001",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.2",
+        "-c:v",
+        "dvvideo",
+        "-pix_fmt",
+        "yuv411p",
+        "-c:a",
+        "pcm_s16le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "avi",
         src_avi.to_str().unwrap(),
     ]);
     let res_avi_mp4 = dir.join("restored_dv_avi.mp4");
@@ -1474,7 +1676,10 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 }
 
 #[test]
@@ -1492,15 +1697,44 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
     .unwrap();
     let mp4_with_sub = dir.join("multi_audio_plus_sub.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.25:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.25",
-        "-i", srt_path.to_str().unwrap(),
-        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-map", "3:s:0",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-b:a:1", "192k",
-        "-c:s", "mov_text",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.25:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=0.25",
+        "-i",
+        srt_path.to_str().unwrap(),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map",
+        "2:a:0",
+        "-map",
+        "3:s:0",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a:0",
+        "aac",
+        "-b:a:0",
+        "128k",
+        "-c:a:1",
+        "ac3",
+        "-b:a:1",
+        "192k",
+        "-c:s",
+        "mov_text",
         mp4_with_sub.to_str().unwrap(),
     ]);
 
@@ -1656,8 +1890,14 @@ fn unsupported_output_extensions_are_refused_without_writing_bogus_files_on_cli_
     for ext in unsupported {
         let cal_pos = dir.join(format!("cal_pos.{ext}"));
         let (ok, _, stderr) = run(dir, &["--vhs-calibrate", src_s, cal_pos.to_str().unwrap()]);
-        assert!(!ok && stderr.contains("Unsupported output"), "ext={ext} stderr={stderr}");
-        assert!(!cal_pos.exists(), "CLI positional --vhs-calibrate wrote bogus .{ext}");
+        assert!(
+            !ok && stderr.contains("Unsupported output"),
+            "ext={ext} stderr={stderr}"
+        );
+        assert!(
+            !cal_pos.exists(),
+            "CLI positional --vhs-calibrate wrote bogus .{ext}"
+        );
 
         let cal_json = dir.join(format!("cal_json.{ext}"));
         let (ok, _, stderr) = run(
@@ -1667,13 +1907,25 @@ fn unsupported_output_extensions_are_refused_without_writing_bogus_files_on_cli_
                 &json!({"source": src_s, "output": cal_json.to_str().unwrap()}).to_string(),
             ],
         );
-        assert!(!ok && stderr.contains("Unsupported output"), "ext={ext} stderr={stderr}");
-        assert!(!cal_json.exists(), "CLI JSON --vhs-calibration wrote bogus .{ext}");
+        assert!(
+            !ok && stderr.contains("Unsupported output"),
+            "ext={ext} stderr={stderr}"
+        );
+        assert!(
+            !cal_json.exists(),
+            "CLI JSON --vhs-calibration wrote bogus .{ext}"
+        );
 
         let res_pos = dir.join(format!("res_pos.{ext}"));
         let (ok, _, stderr) = run(dir, &["--vhs-restore", src_s, res_pos.to_str().unwrap()]);
-        assert!(!ok && stderr.contains("Unsupported output"), "ext={ext} stderr={stderr}");
-        assert!(!res_pos.exists(), "CLI positional --vhs-restore wrote bogus .{ext}");
+        assert!(
+            !ok && stderr.contains("Unsupported output"),
+            "ext={ext} stderr={stderr}"
+        );
+        assert!(
+            !res_pos.exists(),
+            "CLI positional --vhs-restore wrote bogus .{ext}"
+        );
 
         let res_json = dir.join(format!("res_json.{ext}"));
         let (ok, _, stderr) = run(
@@ -1683,8 +1935,14 @@ fn unsupported_output_extensions_are_refused_without_writing_bogus_files_on_cli_
                 &json!({"source": src_s, "output": res_json.to_str().unwrap()}).to_string(),
             ],
         );
-        assert!(!ok && stderr.contains("Unsupported output"), "ext={ext} stderr={stderr}");
-        assert!(!res_json.exists(), "CLI JSON --vhs-restore wrote bogus .{ext}");
+        assert!(
+            !ok && stderr.contains("Unsupported output"),
+            "ext={ext} stderr={stderr}"
+        );
+        assert!(
+            !res_json.exists(),
+            "CLI JSON --vhs-restore wrote bogus .{ext}"
+        );
     }
 
     // 2. Served MCP RPC refusal with isError:true, zero files created, and scoped-failure isolation.
@@ -1706,7 +1964,10 @@ fn unsupported_output_extensions_are_refused_without_writing_bogus_files_on_cli_
                     }
                 }),
             );
-            assert_eq!(reply["isError"], true, "tool={tool} ext={ext} reply={reply}");
+            assert_eq!(
+                reply["isError"], true,
+                "tool={tool} ext={ext} reply={reply}"
+            );
             assert!(!bad_out.exists(), "MCP {tool} wrote bogus .{ext}");
         }
     }
@@ -1760,31 +2021,100 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
     // Build three real MP4 sources: AAC-only, AC-3-only, and dual AAC + AC-3.
     let mp4_aac = dir.join("src_aac.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.3:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.3",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a",
+        "128k",
         mp4_aac.to_str().unwrap(),
     ]);
 
     let mp4_ac3 = dir.join("src_ac3.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=0.3",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "ac3", "-ac", "2", "-ar", "48000", "-b:a", "192k",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.3:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=0.3",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "ac3",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a",
+        "192k",
         mp4_ac3.to_str().unwrap(),
     ]);
 
     let mp4_dual = dir.join("src_aac_ac3.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.3",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-ac", "2", "-ar", "48000", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-ac", "2", "-ar", "48000", "-b:a:1", "192k",
+        "-f",
+        "lavfi",
+        "-i",
+        "smptebars=duration=0.3:size=320x240:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=0.3",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a:0",
+        "aac",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a:0",
+        "128k",
+        "-c:a:1",
+        "ac3",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-b:a:1",
+        "192k",
         mp4_dual.to_str().unwrap(),
     ]);
 
@@ -1806,7 +2136,10 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         assert_eq!(ch, 2, "cal {tag} channels");
         assert_eq!(sr, 48_000, "cal {tag} sample_rate");
         assert!(frames >= 8_000, "cal {tag} sound_frames={frames}");
-        assert!(peak > 0.05, "cal {tag} decoded PCM must be non-silent, peak={peak}");
+        assert!(
+            peak > 0.05,
+            "cal {tag} decoded PCM must be non-silent, peak={peak}"
+        );
 
         let res_tape = dir.join(format!("res_{tag}.disctape"));
         let res = cli(
@@ -1826,7 +2159,10 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         assert_eq!(rch, 2, "res {tag} channels");
         assert_eq!(rsr, 48_000, "res {tag} sample_rate");
         assert!(rframes >= 8_000, "res {tag} sound_frames={rframes}");
-        assert!(rpeak > 0.05, "res {tag} decoded PCM must be non-silent, peak={rpeak}");
+        assert!(
+            rpeak > 0.05,
+            "res {tag} decoded PCM must be non-silent, peak={rpeak}"
+        );
     }
 
     // Round-trip one MP4-derived .disctape back to .mp4 and verify with ffprobe/ffmpeg.
@@ -1865,7 +2201,11 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         );
         assert_eq!(rep["audio_track_count"], 2, "{flag}: {rep}");
         let mov_bytes = fs::read(&mov_path).unwrap();
-        assert_eq!(&mov_bytes[4..12], b"ftypqt  ", "{out_name} must use qt   major brand");
+        assert_eq!(
+            &mov_bytes[4..12],
+            b"ftypqt  ",
+            "{out_name} must use qt   major brand"
+        );
         assert_ffmpeg_decodes_cleanly(&mov_path);
         let probed = ffprobe_json(&mov_path);
         assert_eq!(
@@ -1990,13 +2330,20 @@ fn interlaced_h264_mp4_and_mov_auto_detect_field_order_and_deinterlace() {
     ] {
         let vf = format!("{moving_50p},tinterlace=mode={tinterlace_mode}");
         ffmpeg_run(&[
-            "-f", "lavfi",
-            "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
-            "-vf", &vf,
-            "-c:v", "libx264",
-            "-flags", "+ilme+ildct",
-            "-x264-params", x264_flag,
-            "-pix_fmt", "yuv420p",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
+            "-vf",
+            &vf,
+            "-c:v",
+            "libx264",
+            "-flags",
+            "+ilme+ildct",
+            "-x264-params",
+            x264_flag,
+            "-pix_fmt",
+            "yuv420p",
             out.to_str().unwrap(),
         ]);
     }
@@ -2006,12 +2353,18 @@ fn interlaced_h264_mp4_and_mov_auto_detect_field_order_and_deinterlace() {
     let raw_combed = dir.join("combed_base.mp4");
     let vf_top = format!("{moving_50p},tinterlace=mode=interleave_top");
     ffmpeg_run(&[
-        "-f", "lavfi",
-        "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
-        "-vf", &vf_top,
-        "-c:v", "libx264",
-        "-profile:v", "baseline",
-        "-pix_fmt", "yuv420p",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
+        "-vf",
+        &vf_top,
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
         raw_combed.to_str().unwrap(),
     ]);
     let fiel_tff_mp4 = dir.join("fiel_tff.mp4");
@@ -2046,10 +2399,30 @@ fn interlaced_h264_mp4_and_mov_auto_detect_field_order_and_deinterlace() {
     for (tag, src, expected_label, forced_choice) in [
         ("tff_mp4", &tff_mp4, "top field first", "top_field_first"),
         ("tff_mov", &tff_mov, "top field first", "top_field_first"),
-        ("bff_mp4", &bff_mp4, "bottom field first", "bottom_field_first"),
-        ("bff_mov", &bff_mov, "bottom field first", "bottom_field_first"),
-        ("fiel_tff", &fiel_tff_mp4, "top field first", "top_field_first"),
-        ("fiel_bff", &fiel_bff_mp4, "bottom field first", "bottom_field_first"),
+        (
+            "bff_mp4",
+            &bff_mp4,
+            "bottom field first",
+            "bottom_field_first",
+        ),
+        (
+            "bff_mov",
+            &bff_mov,
+            "bottom field first",
+            "bottom_field_first",
+        ),
+        (
+            "fiel_tff",
+            &fiel_tff_mp4,
+            "top field first",
+            "top_field_first",
+        ),
+        (
+            "fiel_bff",
+            &fiel_bff_mp4,
+            "bottom field first",
+            "bottom_field_first",
+        ),
     ] {
         let out_default = dir.join(format!("restored_default_{tag}.disctape"));
         let rep_default = cli(
@@ -2225,7 +2598,12 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
             .unwrap_or_else(|| panic!("missing tool {name}"))
     };
 
-    for name in ["vhs_calibration", "vhs_restore", "legacy_intake", "restore_presets"] {
+    for name in [
+        "vhs_calibration",
+        "vhs_restore",
+        "legacy_intake",
+        "restore_presets",
+    ] {
         let schema = &find_tool(name)["inputSchema"];
         assert_eq!(
             schema["additionalProperties"], false,
@@ -2312,10 +2690,22 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     assert_eq!(ok_sources["structuredContent"]["sources"], 2);
 
     for (tool, args) in [
-        ("vhs_calibration", json!({"source": dv.to_str().unwrap(), "output": dir.join("o.raw").to_str().unwrap(), "bogus": 1})),
-        ("vhs_restore", json!({"source": dv.to_str().unwrap(), "output": dir.join("o.disctape").to_str().unwrap(), "bogus": 1})),
-        ("legacy_intake", json!({"source": dv.to_str().unwrap(), "bogus": 1})),
-        ("restore_presets", json!({"preset": "film-grain", "bogus": 1})),
+        (
+            "vhs_calibration",
+            json!({"source": dv.to_str().unwrap(), "output": dir.join("o.raw").to_str().unwrap(), "bogus": 1}),
+        ),
+        (
+            "vhs_restore",
+            json!({"source": dv.to_str().unwrap(), "output": dir.join("o.disctape").to_str().unwrap(), "bogus": 1}),
+        ),
+        (
+            "legacy_intake",
+            json!({"source": dv.to_str().unwrap(), "bogus": 1}),
+        ),
+        (
+            "restore_presets",
+            json!({"preset": "film-grain", "bogus": 1}),
+        ),
     ] {
         for wrapped in [
             args.clone(),
@@ -2331,7 +2721,10 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
             assert_eq!(bad["isError"], true, "tool={tool} args={wrapped}: {bad}");
         }
         let direct_env = mcp_rpc_envelope(&addr, &key, tool, args);
-        assert!(direct_env.get("error").is_some(), "direct RPC {tool}: {direct_env}");
+        assert!(
+            direct_env.get("error").is_some(),
+            "direct RPC {tool}: {direct_env}"
+        );
     }
 }
 
@@ -2439,15 +2832,81 @@ fn present_null_empty_and_blank_optionals_and_duplicate_cli_flags_are_refused() 
 
     // Duplicate CLI flags must be refused as duplicate-option errors.
     for dup_args in [
-        vec!["--vhs-calibrate", src_s, out_cal_s, "--setup", "0", "--setup", "50"],
-        vec!["--vhs-calibrate", src_s, out_cal_s, "--levels", "legal", "--levels", "full"],
-        vec!["--vhs-calibrate", src_s, out_cal_s, "--no-border", "--no-border"],
-        vec!["--vhs-calibrate", src_s, out_cal_s, "--crop-border", "--crop-border"],
-        vec!["--vhs-calibrate", src_s, out_cal_s, "--delay-limit", "2", "--delay-limit", "8"],
-        vec!["--vhs-restore", src_s, out_res_s, "--deinterlace", "bob", "--deinterlace", "none"],
-        vec!["--vhs-restore", src_s, out_res_s, "--luma", "0.2", "--luma", "0.5"],
-        vec!["--vhs-restore", src_s, out_res_s, "--field-order", "auto", "--field-order", "tff"],
-        vec!["--vhs-restore", src_s, out_res_s, "--no-chroma-align", "--no-chroma-align"],
+        vec![
+            "--vhs-calibrate",
+            src_s,
+            out_cal_s,
+            "--setup",
+            "0",
+            "--setup",
+            "50",
+        ],
+        vec![
+            "--vhs-calibrate",
+            src_s,
+            out_cal_s,
+            "--levels",
+            "legal",
+            "--levels",
+            "full",
+        ],
+        vec![
+            "--vhs-calibrate",
+            src_s,
+            out_cal_s,
+            "--no-border",
+            "--no-border",
+        ],
+        vec![
+            "--vhs-calibrate",
+            src_s,
+            out_cal_s,
+            "--crop-border",
+            "--crop-border",
+        ],
+        vec![
+            "--vhs-calibrate",
+            src_s,
+            out_cal_s,
+            "--delay-limit",
+            "2",
+            "--delay-limit",
+            "8",
+        ],
+        vec![
+            "--vhs-restore",
+            src_s,
+            out_res_s,
+            "--deinterlace",
+            "bob",
+            "--deinterlace",
+            "none",
+        ],
+        vec![
+            "--vhs-restore",
+            src_s,
+            out_res_s,
+            "--luma",
+            "0.2",
+            "--luma",
+            "0.5",
+        ],
+        vec![
+            "--vhs-restore",
+            src_s,
+            out_res_s,
+            "--field-order",
+            "auto",
+            "--field-order",
+            "tff",
+        ],
+        vec![
+            "--vhs-restore",
+            src_s,
+            out_res_s,
+            "--no-chroma-align",
+            "--no-chroma-align",
+        ],
         vec!["--presets", "--ask", "--ask"],
     ] {
         let (ok, _, stderr) = run(dir, &dup_args);
@@ -2490,7 +2949,13 @@ fn out_of_range_restore_numeric_bounds_rejected_across_cli_rpc_and_settings() {
         let never_out = dir.join(format!("never_cli_{idx}.disctape"));
         let (ok, stdout, stderr) = run(
             dir,
-            &["--vhs-restore", src_s, never_out.to_str().unwrap(), flag, bad],
+            &[
+                "--vhs-restore",
+                src_s,
+                never_out.to_str().unwrap(),
+                flag,
+                bad,
+            ],
         );
         assert!(
             !ok && !stderr.trim().is_empty(),
@@ -2693,20 +3158,56 @@ fn multitrack_vob_ac3_and_mp2_never_clobber_secondary_track_on_restore() {
 
     // Track 0 = AC-3 (440 Hz), Track 1 = MP2 (1200 Hz, decoded internally to PCM).
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=1200:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "800k",
-        "-c:a:0", "ac3", "-b:a:0", "192k", "-ac:a:0", "2",
-        "-c:a:1", "mp2", "-b:a:1", "192k", "-ac:a:1", "2",
-        "-f", "vob",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=64x48:rate=25:duration=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=1200:sample_rate=48000:duration=0.4",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "mpeg2video",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        "800k",
+        "-c:a:0",
+        "ac3",
+        "-b:a:0",
+        "192k",
+        "-ac:a:0",
+        "2",
+        "-c:a:1",
+        "mp2",
+        "-b:a:1",
+        "192k",
+        "-ac:a:1",
+        "2",
+        "-f",
+        "vob",
         mix_vob.to_str().unwrap(),
     ]);
 
     for (tag, extra) in [
-        ("passthrough", json!({"hum": "off", "clicks": false, "dc": false, "hiss": 0.0})),
-        ("cleaned", json!({"hum": "auto", "clicks": true, "dc": true, "hiss": 0.2})),
+        (
+            "passthrough",
+            json!({"hum": "off", "clicks": false, "dc": false, "hiss": 0.0}),
+        ),
+        (
+            "cleaned",
+            json!({"hum": "auto", "clicks": true, "dc": true, "hiss": 0.2}),
+        ),
     ] {
         let out_mp4 = dir.join(format!("mix_{tag}.mp4"));
         let mut payload = json!({
@@ -2761,19 +3262,51 @@ fn compressed_aac_and_ac3_tracks_are_genuinely_cleaned_and_reencoded_matching_re
 
     let aac_in = dir.join("aac_in.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
-        "-i", wav_path.to_str().unwrap(),
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=128x96:rate=25:duration=0.512",
+        "-i",
+        wav_path.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
         aac_in.to_str().unwrap(),
     ]);
 
     let ac3_in = dir.join("ac3_in.mp4");
     ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
-        "-i", wav_path.to_str().unwrap(),
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=128x96:rate=25:duration=0.512",
+        "-i",
+        wav_path.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "baseline",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "ac3",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
         ac3_in.to_str().unwrap(),
     ]);
 
@@ -2890,7 +3423,12 @@ fn hum_auto_detects_50_and_60_hz_at_48k_and_44k1_and_leaves_clean_tone_alone() {
             .collect()
     };
 
-    for (rate, hz) in [(48_000u32, 60.0), (48_000, 50.0), (44_100, 60.0), (44_100, 50.0)] {
+    for (rate, hz) in [
+        (48_000u32, 60.0),
+        (48_000, 50.0),
+        (44_100, 60.0),
+        (44_100, 50.0),
+    ] {
         let hz_u = hz as u32;
         let src = build_hum_tape(&format!("in_{rate}_{hz_u}.disctape"), rate, Some(hz));
         let dst = dir.join(format!("out_{rate}_{hz_u}.disctape"));
@@ -2974,9 +3512,15 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
     for ext in ["mp4", "mov", "disctape", "raw"] {
         let escaped_cal = format!("{}/../escaped_cal.{ext}", sub.display());
         let escaped_res = format!("{}/../escaped_res.{ext}", sub.display());
-        let (ok1, _, _) = run(dir, &["--vhs-calibrate", src_tape.to_str().unwrap(), &escaped_cal]);
+        let (ok1, _, _) = run(
+            dir,
+            &["--vhs-calibrate", src_tape.to_str().unwrap(), &escaped_cal],
+        );
         assert!(!ok1 && !dir.join(format!("escaped_cal.{ext}")).exists());
-        let (ok2, _, _) = run(dir, &["--vhs-restore", src_tape.to_str().unwrap(), &escaped_res]);
+        let (ok2, _, _) = run(
+            dir,
+            &["--vhs-restore", src_tape.to_str().unwrap(), &escaped_res],
+        );
         assert!(!ok2 && !dir.join(format!("escaped_res.{ext}")).exists());
 
         let r1 = mcp_rpc(
@@ -3013,14 +3557,22 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
 
         let (ok_cal, _, _) = run(
             dir,
-            &["--vhs-calibrate", src_tape.to_str().unwrap(), existing.to_str().unwrap()],
+            &[
+                "--vhs-calibrate",
+                src_tape.to_str().unwrap(),
+                existing.to_str().unwrap(),
+            ],
         );
         assert!(!ok_cal);
         assert_eq!(fs::read(&existing).unwrap(), sentinel);
 
         let (ok_res, _, _) = run(
             dir,
-            &["--vhs-restore", src_tape.to_str().unwrap(), existing.to_str().unwrap()],
+            &[
+                "--vhs-restore",
+                src_tape.to_str().unwrap(),
+                existing.to_str().unwrap(),
+            ],
         );
         assert!(!ok_res);
         assert_eq!(fs::read(&existing).unwrap(), sentinel);
@@ -3038,12 +3590,20 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
     // 3. `source == output` clobber refused; source remains byte-exact.
     let (ok_self_cal, _, _) = run(
         dir,
-        &["--vhs-calibrate", src_tape.to_str().unwrap(), src_tape.to_str().unwrap()],
+        &[
+            "--vhs-calibrate",
+            src_tape.to_str().unwrap(),
+            src_tape.to_str().unwrap(),
+        ],
     );
     assert!(!ok_self_cal);
     let (ok_self_res, _, _) = run(
         dir,
-        &["--vhs-restore", src_tape.to_str().unwrap(), src_tape.to_str().unwrap()],
+        &[
+            "--vhs-restore",
+            src_tape.to_str().unwrap(),
+            src_tape.to_str().unwrap(),
+        ],
     );
     assert!(!ok_self_res);
     assert_eq!(fs::read(&src_tape).unwrap(), src_bytes);
@@ -3061,7 +3621,11 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
             symlink(&victim, &sym_out).unwrap();
             let (ok_sym_cal, _, _) = run(
                 dir,
-                &["--vhs-calibrate", src_tape.to_str().unwrap(), sym_out.to_str().unwrap()],
+                &[
+                    "--vhs-calibrate",
+                    src_tape.to_str().unwrap(),
+                    sym_out.to_str().unwrap(),
+                ],
             );
             assert!(!ok_sym_cal);
             assert_eq!(fs::read(&victim).unwrap(), sentinel);
@@ -3080,7 +3644,11 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
             symlink(&missing_target, &dangling).unwrap();
             let (ok_dang, _, _) = run(
                 dir,
-                &["--vhs-restore", src_tape.to_str().unwrap(), dangling.to_str().unwrap()],
+                &[
+                    "--vhs-restore",
+                    src_tape.to_str().unwrap(),
+                    dangling.to_str().unwrap(),
+                ],
             );
             assert!(!ok_dang && !missing_target.exists());
         }
@@ -3090,7 +3658,11 @@ fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_
         fs::hard_link(&victim, &hardlink_out).unwrap();
         let (ok_hard, _, _) = run(
             dir,
-            &["--vhs-restore", src_tape.to_str().unwrap(), hardlink_out.to_str().unwrap()],
+            &[
+                "--vhs-restore",
+                src_tape.to_str().unwrap(),
+                hardlink_out.to_str().unwrap(),
+            ],
         );
         assert!(!ok_hard);
         assert_eq!(fs::read(&victim).unwrap(), sentinel);
@@ -3224,7 +3796,13 @@ fn legacy_intake_rejects_corrupt_avi_overflowing_disctape_and_magic_only_mkv_asf
         fs::write(&bad_asf, b).unwrap();
     }
 
-    for bad in [&fake_avi, &overflow_sound, &overflow_frames, &bad_mkv, &bad_asf] {
+    for bad in [
+        &fake_avi,
+        &overflow_sound,
+        &overflow_frames,
+        &bad_mkv,
+        &bad_asf,
+    ] {
         let s = bad.to_str().unwrap();
         let (ok_pos, stdout_pos, _) = run(dir, &["--legacy-intake", s]);
         assert!(
@@ -3385,11 +3963,7 @@ fn head_switch_bounds_calibration_border_levels_tbc_sine_jitter_and_live_r16_mem
     }
     let edge_std = |plane: &[u8]| -> f64 {
         let cols: Vec<f64> = (2..jh - 2)
-            .map(|y| {
-                (0..jw)
-                    .find(|&x| plane[y * jw + x] >= 125)
-                    .unwrap_or(64) as f64
-            })
+            .map(|y| (0..jw).find(|&x| plane[y * jw + x] >= 125).unwrap_or(64) as f64)
             .collect();
         let mean = cols.iter().sum::<f64>() / cols.len() as f64;
         (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
@@ -3450,7 +4024,10 @@ fn head_switch_bounds_calibration_border_levels_tbc_sine_jitter_and_live_r16_mem
                 .to_string(),
         ],
     );
-    assert!(ok_perf && perf_mp4.exists(), "performance mode failed: {err_perf}");
+    assert!(
+        ok_perf && perf_mp4.exists(),
+        "performance mode failed: {err_perf}"
+    );
 
     let yolo_mp4 = dir.join("yolo_mode.mp4");
     let (ok_yolo, _, err_yolo) = run(
@@ -3548,8 +4125,16 @@ fn cubic_sample(signal: &[f64], position: f64) -> f64 {
     let at = |index: usize| signal[index.min(n - 1)];
     let y1 = at(base);
     let y2 = at(base + 1);
-    let y0 = if base == 0 { 2.0 * y1 - y2 } else { at(base - 1) };
-    let y3 = if base + 2 >= n { 2.0 * y2 - y1 } else { at(base + 2) };
+    let y0 = if base == 0 {
+        2.0 * y1 - y2
+    } else {
+        at(base - 1)
+    };
+    let y3 = if base + 2 >= n {
+        2.0 * y2 - y1
+    } else {
+        at(base + 2)
+    };
     y1 + 0.5
         * t
         * (y2 - y0 + t * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + t * (3.0 * (y1 - y2) + y3 - y0)))
@@ -3737,7 +4322,11 @@ fn a_speed_drifted_tape_is_pitch_stabilized_by_the_wired_transport_correction() 
 
     let (rate_out, channels_out) = read_disctape_channels(&tape_out);
     assert_eq!(rate_out, 48_000, "the repair must not change the rate");
-    assert_eq!(channels_out[0].len(), count, "the repair must not change the length");
+    assert_eq!(
+        channels_out[0].len(),
+        count,
+        "the repair must not change the length"
+    );
     let after = largest_offset(&base, &channels_out[0]);
     assert!(
         after < input_before * 0.5,
@@ -3778,17 +4367,16 @@ fn the_wired_tbc_stage_reduces_measured_jitter_below_the_integer_shift_baseline(
     }
     let edge_std = |plane: &[u8]| -> f64 {
         let cols: Vec<f64> = (2..jh - 2)
-            .map(|y| {
-                (0..jw)
-                    .find(|&x| plane[y * jw + x] >= 125)
-                    .unwrap_or(64) as f64
-            })
+            .map(|y| (0..jw).find(|&x| plane[y * jw + x] >= 125).unwrap_or(64) as f64)
             .collect();
         let mean = cols.iter().sum::<f64>() / cols.len() as f64;
         (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
     };
     let before_std = edge_std(&j_y);
-    assert!(before_std > 1.5, "the tape must carry the jitter: {before_std}");
+    assert!(
+        before_std > 1.5,
+        "the tape must carry the jitter: {before_std}"
+    );
 
     let mut j_tape = Vec::new();
     j_tape.extend_from_slice(b"DISCTAPE1");
@@ -3899,7 +4487,13 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
     let mut luma = vec![0u8; w * h];
     for y in 0..h {
         for x in 0..w {
-            luma[y * w + x] = if x < 20 { 32 } else if x >= 44 { 216 } else { 128 };
+            luma[y * w + x] = if x < 20 {
+                32
+            } else if x >= 44 {
+                216
+            } else {
+                128
+            };
         }
     }
     let mut tape = Vec::new();
@@ -3931,7 +4525,9 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
             if stale {
                 map.insert(
                     "content_digest".to_owned(),
-                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+                    json!(
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    ),
                 );
             } else {
                 map.remove("content_digest");
@@ -3955,10 +4551,8 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
             disc_library::monitor_picker::validate_source_runtime(&picker_src)
                 .expect("monitor picker runtime loader must not gate on declaration digest");
 
-            let hdr_src = mutate_digest(
-                disc_library::hdr_replay_widgets::HDR_TONEMAP_SOURCE,
-                stale,
-            );
+            let hdr_src =
+                mutate_digest(disc_library::hdr_replay_widgets::HDR_TONEMAP_SOURCE, stale);
             disc_library::hdr_replay_widgets::parse_declaration_runtime(
                 &hdr_src,
                 disc_library::hdr_replay_widgets::HDR_TONEMAP_WIDGET_ID,
@@ -3980,8 +4574,9 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
             )
             .unwrap();
             if stale {
-                scale_doc["content_digest"] =
-                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+                scale_doc["content_digest"] = json!(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                );
             } else {
                 scale_doc.as_object_mut().unwrap().remove("content_digest");
             }

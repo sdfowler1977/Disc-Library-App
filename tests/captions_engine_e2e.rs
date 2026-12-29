@@ -70,7 +70,13 @@ const ASS_BLOCKS: [(&str, &str, &str); 5] = [
 fn srt_fixture() -> String {
     let mut out = String::new();
     for (index, (start, end, text)) in BLOCKS.iter().enumerate() {
-        out.push_str(&format!("{}\n{} --> {}\n{}\n\n", index + 1, start, end, text));
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            index + 1,
+            start,
+            end,
+            text
+        ));
     }
     out
 }
@@ -93,16 +99,22 @@ fn ass_fixture() -> String {
     out.push_str("PlayResY: 720\n");
     out.push_str("WrapStyle: 0\n\n");
     out.push_str("[V4+ Styles]\n");
-    out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+    out.push_str(
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
 OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, \
-Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
+Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+    );
     out.push_str("Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1\n");
     out.push_str("Style: French,Georgia,44,&H00FFFF80,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1\n\n");
     out.push_str("[Events]\n");
-    out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    out.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
     for (index, (start, end, text)) in ASS_BLOCKS.iter().enumerate() {
         let style = if index % 2 == 0 { "Default" } else { "French" };
-        out.push_str(&format!("Dialogue: 0,{start},{end},{style},,0,0,0,,{text}\n"));
+        out.push_str(&format!(
+            "Dialogue: 0,{start},{end},{style},,0,0,0,,{text}\n"
+        ));
     }
     out.push_str("Comment: 0,0:00:30.00,0:00:31.00,Default,,0,0,0,,a note the document keeps\n");
     out
@@ -124,22 +136,27 @@ fn write_caption_fixtures(dir: &Path) -> [PathBuf; 3] {
 
 fn reparse(path: &Path, format: &str) -> Vec<captions_engine::Cue> {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let cues = match format {
-        "vtt" => captions_engine::parse_vtt(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        "ass" => captions_engine::parse_ass(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-            .to_cues(),
-        "ttml" => captions_engine::parse_ttml(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        "scc" => captions_engine::parse_scc(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        "mcc" => captions_engine::parse_mcc(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        _ => captions_engine::parse_srt(&text)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-    };
-    assert!(!cues.is_empty(), "{} carries no cue:\n{text}", path.display());
+    let cues =
+        match format {
+            "vtt" => captions_engine::parse_vtt(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+            "ass" => captions_engine::parse_ass(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .to_cues(),
+            "ttml" => captions_engine::parse_ttml(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+            "scc" => captions_engine::parse_scc(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+            "mcc" => captions_engine::parse_mcc(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+            _ => captions_engine::parse_srt(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+        };
+    assert!(
+        !cues.is_empty(),
+        "{} carries no cue:\n{text}",
+        path.display()
+    );
     cues
 }
 
@@ -510,12 +527,7 @@ fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; 188] {
 /// Write a standards-compliant 188-byte MPEG-TS with PAT, PMT (`stream_type`:
 /// `0x02` MPEG-2, `0x1B` H.264, `0x24` HEVC), and video PES packets carrying
 /// either PTS-only (`0x80`) or PTS+DTS (`0xC0`).
-fn write_mpeg_ts(
-    path: &Path,
-    stream_type: u8,
-    include_dts: bool,
-    frames: &[(u64, Vec<u8>)],
-) {
+fn write_mpeg_ts(path: &Path, stream_type: u8, include_dts: bool, frames: &[(u64, Vec<u8>)]) {
     let pmt_pid = 0x0100u16;
     let video_pid = 0x0101u16;
 
@@ -687,7 +699,10 @@ impl Scratch {
             .as_millis();
         let path = std::env::temp_dir()
             .join("disc-library-captions-e2e")
-            .join(format!("captions-{name}-{}-{stamp}-{unique}", std::process::id()));
+            .join(format!(
+                "captions-{name}-{}-{stamp}-{unique}",
+                std::process::id()
+            ));
         fs::create_dir_all(&path).unwrap();
         // The tenth saved row turns MCP on, which the served tests need.
         let mut rows = [""; 11];
@@ -716,9 +731,8 @@ impl Scratch {
             "failed: {:?}\nstdout: {stdout}\nstderr: {stderr}",
             args
         );
-        serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!("non-JSON output {stdout:?}: {e}\nstderr: {stderr}")
-        })
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("non-JSON output {stdout:?}: {e}\nstderr: {stderr}"))
     }
 
     fn cli_fail(&self, args: &[&str]) -> String {
@@ -822,8 +836,14 @@ impl LiveServer {
     fn ok(&self, tool: &str, arguments: Value) -> Value {
         let result = self.rpc("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_ne!(result["isError"], json!(true), "{tool} failed: {result}");
-        let content = result.get("structuredContent").cloned().unwrap_or(Value::Null);
-        assert!(!content.is_null(), "no structuredContent for {tool}: {result}");
+        let content = result
+            .get("structuredContent")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert!(
+            !content.is_null(),
+            "no structuredContent for {tool}: {result}"
+        );
         content
     }
 
@@ -883,14 +903,28 @@ fn captions_cli_converts_every_format_and_keeps_every_language() {
             ]);
             assert_eq!(result["action"], json!("convert"), "{from} to {to}");
             assert_eq!(result["format"], json!(to), "{from} to {to}");
-            assert_eq!(result["cues"], json!(5), "the {from} to {to} conversion lost a cue");
+            assert_eq!(
+                result["cues"],
+                json!(5),
+                "the {from} to {to} conversion lost a cue"
+            );
             let cues = reparse(&output, to);
-            assert_eq!(cues.len(), 5, "the {from} to {to} conversion re-parsed wrongly");
+            assert_eq!(
+                cues.len(),
+                5,
+                "the {from} to {to} conversion re-parsed wrongly"
+            );
             let written = fs::read_to_string(&output).unwrap();
             for language in LANGUAGES {
-                assert!(written.contains(language), "the {from} to {to} conversion lost {language:?}");
+                assert!(
+                    written.contains(language),
+                    "the {from} to {to} conversion lost {language:?}"
+                );
             }
-            assert!(written.contains(LONG_LINE), "the {from} to {to} conversion lost the long line");
+            assert!(
+                written.contains(LONG_LINE),
+                "the {from} to {to} conversion lost the long line"
+            );
         }
     }
 
@@ -1218,7 +1252,10 @@ fn captions_cli_reports_and_lays_out_without_creating_overlaps() {
     ]);
     assert_eq!(result["action"], json!("layout"));
     let split_cues = reparse(&split_out, "srt");
-    assert!(split_cues.len() > 3, "expected multiple split cues: {split_cues:?}");
+    assert!(
+        split_cues.len() > 3,
+        "expected multiple split cues: {split_cues:?}"
+    );
     assert_eq!(split_cues.first().unwrap().start_ms, 1_000);
     assert_eq!(split_cues.last().unwrap().end_ms, 5_000);
     for pair in split_cues.windows(2) {
@@ -1331,9 +1368,19 @@ fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_c
     ]);
     assert_eq!(result["extra"]["cea"], json!("708"));
     let cues708 = reparse(&vtt708, "vtt");
-    assert_eq!(cues708.len(), 2, "expected SERVICE1 + SERVICE2: {cues708:?}");
-    let s1 = cues708.iter().find(|c| c.identifier.as_deref() == Some("SERVICE1")).unwrap();
-    let s2 = cues708.iter().find(|c| c.identifier.as_deref() == Some("SERVICE2")).unwrap();
+    assert_eq!(
+        cues708.len(),
+        2,
+        "expected SERVICE1 + SERVICE2: {cues708:?}"
+    );
+    let s1 = cues708
+        .iter()
+        .find(|c| c.identifier.as_deref() == Some("SERVICE1"))
+        .unwrap();
+    let s2 = cues708
+        .iter()
+        .find(|c| c.identifier.as_deref() == Some("SERVICE2"))
+        .unwrap();
     assert_eq!(s1.text, "HI");
     assert_eq!(s2.text, "HOLA");
 
@@ -1344,8 +1391,14 @@ fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_c
     ts_t0.extend(cea608_triplets(2, CEA608_CC4_FOUR));
     ts_t0.extend(dtvcc_triplets(&[(1, CEA708_SVC1_HI)], 0));
     let ts_t1 = cea608_triplets(1, &[(0x14, 0x2C)]);
-    let h264_f0 = annexb_stream(&[build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t0)), vec![0x65, 0x88]]);
-    let h264_f1 = annexb_stream(&[build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t1)), vec![0x41, 0x9A]]);
+    let h264_f0 = annexb_stream(&[
+        build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t0)),
+        vec![0x65, 0x88],
+    ]);
+    let h264_f1 = annexb_stream(&[
+        build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t1)),
+        vec![0x41, 0x9A],
+    ]);
     write_mpeg_ts(&h264_ts, 0x1B, true, &[(1_000, h264_f0), (3_000, h264_f1)]);
 
     for (channel, expected) in [("cc1", "WHAT"), ("cc4", "FOUR"), ("708", "HI")] {
@@ -1375,7 +1428,12 @@ fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_c
     let hevc_ts = scratch.path().join("broadcast-hevc.ts");
     let hevc_sei = build_sei_nal(true, &atsc_ga94_t35_payload(&ts_t0));
     let hevc_idr = vec![0x26, 0x01, 0xAF, 0x00];
-    write_mpeg_ts(&hevc_ts, 0x24, true, &[(1_000, annexb_stream(&[hevc_sei, hevc_idr]))]);
+    write_mpeg_ts(
+        &hevc_ts,
+        0x24,
+        true,
+        &[(1_000, annexb_stream(&[hevc_sei, hevc_idr]))],
+    );
     let hevc_out = scratch.path().join("hevc-ts-cc1.srt");
     scratch.cli(&[
         "--captions",
@@ -1441,7 +1499,10 @@ fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_c
 
     // 6. DirecTV T.35 (0xB5 0x00 0x2F 0x03) inside HEVC MP4 (`hvc1` + `hvcC`).
     let directv_mp4 = scratch.path().join("directv-hevc.mp4");
-    let dtv_sei = build_sei_nal(true, &directv_t35_payload(&cea608_triplets(1, CEA608_CC1_WHAT)));
+    let dtv_sei = build_sei_nal(
+        true,
+        &directv_t35_payload(&cea608_triplets(1, CEA608_CC1_WHAT)),
+    );
     write_minimal_mp4(
         &directv_mp4,
         true,
@@ -1475,7 +1536,10 @@ fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_c
     );
     let part_early = build_sei_nal(
         false,
-        &atsc_ga94_t35_payload(&cea608_triplets(1, &[(0x14, 0x20), (0x14, 0x40), (0x57, 0x48)])),
+        &atsc_ga94_t35_payload(&cea608_triplets(
+            1,
+            &[(0x14, 0x20), (0x14, 0x40), (0x57, 0x48)],
+        )),
     );
     write_minimal_mp4(
         &bframe_mp4,
@@ -1584,8 +1648,12 @@ fn captions_cli_embeds_decoded_cea_as_scc_and_mcc() {
     ]);
     let mcc708_cues = reparse(&mcc708, "mcc");
     assert_eq!(mcc708_cues.len(), 2);
-    assert!(mcc708_cues.iter().any(|c| c.identifier.as_deref() == Some("SERVICE1") && c.text == "HI"));
-    assert!(mcc708_cues.iter().any(|c| c.identifier.as_deref() == Some("SERVICE2") && c.text == "HOLA"));
+    assert!(mcc708_cues
+        .iter()
+        .any(|c| c.identifier.as_deref() == Some("SERVICE1") && c.text == "HI"));
+    assert!(mcc708_cues
+        .iter()
+        .any(|c| c.identifier.as_deref() == Some("SERVICE2") && c.text == "HOLA"));
 }
 
 /// P1-5 regression: output path safety guards refuse existing files (unless
@@ -1624,12 +1692,17 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(stderr.contains("already exists; pass overwrite to replace it"), "{stderr}");
+    assert!(
+        stderr.contains("already exists; pass overwrite to replace it"),
+        "{stderr}"
+    );
     assert_eq!(fs::read_to_string(&first).unwrap(), "stale content\n");
 
     let result = convert(&first, true);
     assert_eq!(result["cues"], json!(5));
-    assert!(fs::read_to_string(&first).unwrap().contains("00:00:01,000 --> 00:00:04,000"));
+    assert!(fs::read_to_string(&first)
+        .unwrap()
+        .contains("00:00:01,000 --> 00:00:04,000"));
 
     // Parent traversal refused.
     let traversal = scratch.path().join("..").join("captions-traversal.srt");
@@ -1643,7 +1716,10 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(stderr.contains("walks above its own directory with .."), "{stderr}");
+    assert!(
+        stderr.contains("walks above its own directory with .."),
+        "{stderr}"
+    );
 
     // Exact source==output refused.
     let stderr = scratch.cli_fail(&[
@@ -1711,8 +1787,14 @@ fn captions_cli_output_safety_guards() {
                 })
                 .to_string(),
             ]);
-            assert!(stderr.contains("symlink"), "overwrite={overwrite}: {stderr}");
-            assert!(!dangling_target.exists(), "overwrite={overwrite} touched dangling target");
+            assert!(
+                stderr.contains("symlink"),
+                "overwrite={overwrite}: {stderr}"
+            );
+            assert!(
+                !dangling_target.exists(),
+                "overwrite={overwrite} touched dangling target"
+            );
         }
 
         let victim = scratch.path().join("victim.srt");
@@ -1757,7 +1839,10 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         json!({"type":"string","enum":["report","convert","conform","shift","fix_overlaps","layout","decode_cea"]})
     );
     assert_eq!(props["source"], json!({"type":"string"}));
-    assert!(props.get("source_path").is_none(), "source_path is not part of schema");
+    assert!(
+        props.get("source_path").is_none(),
+        "source_path is not part of schema"
+    );
     assert_eq!(props["output"], json!({"type":"string"}));
     assert_eq!(
         props["format"],
@@ -1770,7 +1855,10 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         props["overlap_policy"],
         json!({"type":"string","enum":["report","trim","merge","drop"]})
     );
-    assert_eq!(props["max_chars_per_line"], json!({"type":"integer","minimum":0}));
+    assert_eq!(
+        props["max_chars_per_line"],
+        json!({"type":"integer","minimum":0})
+    );
     assert_eq!(props["max_lines"], json!({"type":"integer","minimum":0}));
     assert_eq!(
         props["cea_channel"],
@@ -1796,12 +1884,18 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         "captions",
         json!({"action":"report","source_path":srt.display().to_string()}),
     );
-    assert!(text.contains("source_path") || text.contains("Invalid"), "{text}");
+    assert!(
+        text.contains("source_path") || text.contains("Invalid"),
+        "{text}"
+    );
     let text = server.fails(
         "captions",
         json!({"input":{"action":"report","source_path":srt.display().to_string()}}),
     );
-    assert!(text.contains("source_path") || text.contains("unknown field"), "{text}");
+    assert!(
+        text.contains("source_path") || text.contains("unknown field"),
+        "{text}"
+    );
 
     // Unknown action rejected on both wire and engine.
     let text = server.fails(

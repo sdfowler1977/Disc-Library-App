@@ -134,11 +134,7 @@ impl Clip {
             return 0.0;
         }
         let mean = plane.iter().map(|&v| v as f64).sum::<f64>() / plane.len() as f64;
-        plane
-            .iter()
-            .map(|&v| (v as f64 - mean).abs())
-            .sum::<f64>()
-            / plane.len() as f64
+        plane.iter().map(|&v| (v as f64 - mean).abs()).sum::<f64>() / plane.len() as f64
     }
 }
 
@@ -359,12 +355,20 @@ const TAPE_PITCH_TREND_S: f64 = 2.0;
 const TAPE_HUM_BANDWIDTH_HZ: f64 = 4.0;
 
 pub const PICTURE_BOUNDS: [(&str, f64, f64); 6] = [
-    ("motion_threshold", MIN_MOTION_THRESHOLD, MAX_MOTION_THRESHOLD),
+    (
+        "motion_threshold",
+        MIN_MOTION_THRESHOLD,
+        MAX_MOTION_THRESHOLD,
+    ),
     ("luma_denoise", 0.0, 1.0),
     ("chroma_denoise", 0.0, 1.0),
     ("temporal_denoise", 0.0, 1.0),
     ("tracking", 0.0, 1.0),
-    ("jitter_limit", MIN_JITTER_LIMIT as f64, MAX_JITTER_LIMIT as f64),
+    (
+        "jitter_limit",
+        MIN_JITTER_LIMIT as f64,
+        MAX_JITTER_LIMIT as f64,
+    ),
 ];
 pub const SOUND_BOUNDS: [(&str, f64, f64); 5] = [
     ("hum_frequency", 0.0, MAX_HUM_FREQUENCY),
@@ -570,16 +574,40 @@ pub fn apply_tuning(settings: &mut Settings, tuning: &Tuning) -> Vec<(String, f6
         }};
     }
     if let Some(v) = tuning.motion_threshold {
-        bounded!("motion_threshold", v, 1.0, 40.0, &mut settings.picture.motion_threshold);
+        bounded!(
+            "motion_threshold",
+            v,
+            1.0,
+            40.0,
+            &mut settings.picture.motion_threshold
+        );
     }
     if let Some(v) = tuning.luma_denoise {
-        bounded!("luma_denoise", v, 0.0, 1.0, &mut settings.picture.luma_denoise);
+        bounded!(
+            "luma_denoise",
+            v,
+            0.0,
+            1.0,
+            &mut settings.picture.luma_denoise
+        );
     }
     if let Some(v) = tuning.chroma_denoise {
-        bounded!("chroma_denoise", v, 0.0, 1.0, &mut settings.picture.chroma_denoise);
+        bounded!(
+            "chroma_denoise",
+            v,
+            0.0,
+            1.0,
+            &mut settings.picture.chroma_denoise
+        );
     }
     if let Some(v) = tuning.temporal_denoise {
-        bounded!("temporal_denoise", v, 0.0, 1.0, &mut settings.picture.temporal_denoise);
+        bounded!(
+            "temporal_denoise",
+            v,
+            0.0,
+            1.0,
+            &mut settings.picture.temporal_denoise
+        );
     }
     if let Some(v) = tuning.tracking {
         bounded!("tracking", v, 0.0, 1.0, &mut settings.picture.tracking);
@@ -590,7 +618,13 @@ pub fn apply_tuning(settings: &mut Settings, tuning: &Tuning) -> Vec<(String, f6
         applied.push(("jitter_limit".to_string(), taken));
     }
     if let Some(v) = tuning.hum_frequency {
-        bounded!("hum_frequency", v, 0.0, 400.0, &mut settings.sound.hum_frequency);
+        bounded!(
+            "hum_frequency",
+            v,
+            0.0,
+            400.0,
+            &mut settings.sound.hum_frequency
+        );
     }
     if let Some(v) = tuning.hum_harmonics {
         let taken = (v.round() as usize).clamp(0, 4) as f64;
@@ -601,7 +635,13 @@ pub fn apply_tuning(settings: &mut Settings, tuning: &Tuning) -> Vec<(String, f6
         bounded!("hiss", v, 0.0, 1.0, &mut settings.sound.hiss);
     }
     if let Some(v) = tuning.click_threshold {
-        bounded!("click_threshold", v, 1.5, 12.0, &mut settings.sound.click_threshold);
+        bounded!(
+            "click_threshold",
+            v,
+            1.5,
+            12.0,
+            &mut settings.sound.click_threshold
+        );
     }
     if let Some(v) = tuning.wow_flutter {
         bounded!("wow_flutter", v, 0.0, 1.0, &mut settings.sound.wow_flutter);
@@ -667,7 +707,9 @@ fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
         return requested.min(max_rows);
     }
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
     cores.max(1).min(max_rows)
 }
 
@@ -745,10 +787,9 @@ pub fn detect_field_order(frames: &[Clip]) -> FieldOrder {
     for y in 1..h - 1 {
         for x in 1..w - 1 {
             let i = first.luma_index(x, y);
-            energy[y] += (2.0 * first.luma[i] as f64
-                - first.luma[i - 1] as f64
-                - first.luma[i + 1] as f64)
-                .abs();
+            energy[y] +=
+                (2.0 * first.luma[i] as f64 - first.luma[i - 1] as f64 - first.luma[i + 1] as f64)
+                    .abs();
         }
     }
     let mut middle = energy[h / 4..3 * h / 4].to_vec();
@@ -812,7 +853,8 @@ fn detect_temporal_field_order(frames: &[Clip]) -> FieldOrder {
                 let odd = 2 * k + 1;
                 let even = 2 * k;
                 for x in 0..w {
-                    let b_top_interp = 0.5 * (b[even * w + x] as f64 + b[(even + 2) * w + x] as f64);
+                    let b_top_interp =
+                        0.5 * (b[even * w + x] as f64 + b[(even + 2) * w + x] as f64);
                     tff_err += (a[odd * w + x] as f64 - b_top_interp).abs();
                     let b_bot_interp = 0.5 * (b[(even - 1) * w + x] as f64 + b[odd * w + x] as f64);
                     bff_err += (a[even * w + x] as f64 - b_bot_interp).abs();
@@ -849,8 +891,12 @@ fn edge_directed_spatial(src: &[u8], up: usize, down: usize, x: usize, width: us
     let d = src[down + x] as i32;
     let left = x.saturating_sub(1);
     let right = (x + 1).min(width - 1);
-    let gu = (src[up + left] as i32 - src[up + right] as i32).abs().min(7);
-    let gd = (src[down + left] as i32 - src[down + right] as i32).abs().min(7);
+    let gu = (src[up + left] as i32 - src[up + right] as i32)
+        .abs()
+        .min(7);
+    let gd = (src[down + left] as i32 - src[down + right] as i32)
+        .abs()
+        .min(7);
     let wu = (8 - gu).max(1);
     let wd = (8 - gd).max(1);
     let sum = wu + wd;
@@ -926,8 +972,7 @@ fn deinterlace_plane(
                             // line, so the second field is read into the
                             // result instead of being discarded.
                             let spatial = edge_directed_spatial(src, top, next, x, width);
-                            (((3 * spatial + src[bottom + x] as i32 + 2) / 4).clamp(0, 255))
-                                as f64
+                            (((3 * spatial + src[bottom + x] as i32 + 2) / 4).clamp(0, 255)) as f64
                         }
                     }
                     _ => {
@@ -988,12 +1033,7 @@ fn median(values: &mut [f64]) -> f64 {
 /// Rows damaged by the head switching band, one flag per picture line. The
 /// band is not always contiguous: it damages the lines of the field that ends
 /// at an edge, so only every other line can be noisy.
-fn head_switch_rows(
-    luma: &[u8],
-    width: usize,
-    height: usize,
-    setting: &HeadSwitch,
-) -> Vec<bool> {
+fn head_switch_rows(luma: &[u8], width: usize, height: usize, setting: &HeadSwitch) -> Vec<bool> {
     let mut damaged = vec![false; height];
     match setting {
         HeadSwitch::Off => {}
@@ -1027,13 +1067,7 @@ fn head_switch_rows(
 /// from the picture around it. The band sits at the very edge of the picture,
 /// so an edge row can lack a clean neighbour on one side; such a row is
 /// rebuilt by extending the nearest clean row of the side that exists.
-fn replace_head_switch(
-    luma: &[u8],
-    width: usize,
-    height: usize,
-    damaged: &[bool],
-    out: &mut [u8],
-) {
+fn replace_head_switch(luma: &[u8], width: usize, height: usize, damaged: &[bool], out: &mut [u8]) {
     out.copy_from_slice(luma);
     for y in 0..height {
         if !damaged[y] {
@@ -1650,10 +1684,7 @@ pub fn write_container(path: &Path, tape: &Container) -> R<()> {
         )
         .and_then(|n| n.checked_add(tape.samples.len().checked_mul(4)?))
         .ok_or("Capture output size overflows")?;
-    crate::tape_media::check_tape_allocation_budget(
-        total_bytes as u64,
-        "DISCTAPE1 output buffer",
-    )?;
+    crate::tape_media::check_tape_allocation_budget(total_bytes as u64, "DISCTAPE1 output buffer")?;
     let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(&CONTAINER_MAGIC);
     put_u32(&mut out, CONTAINER_VERSION);
@@ -1698,7 +1729,9 @@ fn take_u64(bytes: &[u8], at: &mut usize) -> R<u64> {
 /// Read the capture container described at the end of this file.
 pub fn read_container(path: &Path) -> R<Container> {
     crate::tape_media::validate_regular_source_path(path)?;
-    let file_len = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?.len();
+    let file_len = std::fs::symlink_metadata(path)
+        .map_err(|e| e.to_string())?
+        .len();
     crate::tape_media::check_tape_allocation_budget(file_len, "DISCTAPE1 capture read")?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() < CONTAINER_MAGIC.len() || bytes[..CONTAINER_MAGIC.len()] != CONTAINER_MAGIC {
@@ -1787,7 +1820,10 @@ pub fn read_container(path: &Path) -> R<Container> {
 /// -1 for the forward transform and +1 for the inverse.
 fn transform(re: &mut [f64], im: &mut [f64], sign: f64) {
     let n = re.len();
-    assert!(n.is_power_of_two() && n >= 2, "Transform length must be a power of two");
+    assert!(
+        n.is_power_of_two() && n >= 2,
+        "Transform length must be a power of two"
+    );
     let mut j = 0usize;
     for i in 0..n {
         if i < j {
@@ -1867,7 +1903,10 @@ fn remove_dc(channel: &mut [f32]) {
 /// Hann-windowed zero-padded power spectrum of a DC-removed segment, returning
 /// `(positive_bin_powers, window_energy_sum)` with `fft_n` points.
 fn padded_dc_free_spectrum(segment: &[f32], fft_n: usize) -> (Vec<f64>, f64) {
-    let n = fft_n.next_power_of_two().max(segment.len().next_power_of_two()).max(2);
+    let n = fft_n
+        .next_power_of_two()
+        .max(segment.len().next_power_of_two())
+        .max(2);
     let m = segment.len();
     if m == 0 {
         return (vec![0.0; n / 2], 1.0);
@@ -1900,7 +1939,9 @@ fn measure_hum(channel: &[f32], rate: u32) -> f64 {
     if channel.len() < min_samples || rate == 0 {
         return 0.0;
     }
-    let take = channel.len().min(((rate as usize) * 2).clamp(4096, 131_072));
+    let take = channel
+        .len()
+        .min(((rate as usize) * 2).clamp(4096, 131_072));
     let segment = &channel[..take];
     let fft_n = ((rate as usize) * 2)
         .next_power_of_two()
@@ -2614,20 +2655,46 @@ fn restore_pictures_with_effective_settings(
         previous_clip = Some(frame.clone());
         if settings.picture.luma_denoise > 0.0 {
             let mut plane = vec![0u8; w * h];
-            denoise_luma(&frame.luma, w, h, settings.picture.luma_denoise, bands, &mut plane);
+            denoise_luma(
+                &frame.luma,
+                w,
+                h,
+                settings.picture.luma_denoise,
+                bands,
+                &mut plane,
+            );
             frame.luma = plane;
         }
         if settings.picture.chroma_denoise > 0.0 {
             let mut cb = vec![0u8; cw * ch];
-            denoise_chroma(&frame.cb, cw, ch, settings.picture.chroma_denoise, bands, &mut cb);
+            denoise_chroma(
+                &frame.cb,
+                cw,
+                ch,
+                settings.picture.chroma_denoise,
+                bands,
+                &mut cb,
+            );
             frame.cb = cb;
             let mut cr = vec![0u8; cw * ch];
-            denoise_chroma(&frame.cr, cw, ch, settings.picture.chroma_denoise, bands, &mut cr);
+            denoise_chroma(
+                &frame.cr,
+                cw,
+                ch,
+                settings.picture.chroma_denoise,
+                bands,
+                &mut cr,
+            );
             frame.cr = cr;
         }
         if settings.picture.temporal_denoise > 0.0 {
             let mut plane = vec![0u8; w * h];
-            temporal.apply(&frame.luma, settings.picture.temporal_denoise, bands, &mut plane);
+            temporal.apply(
+                &frame.luma,
+                settings.picture.temporal_denoise,
+                bands,
+                &mut plane,
+            );
             frame.luma = plane;
         }
         if settings.picture.chroma_alignment {
@@ -2891,8 +2958,11 @@ pub fn clean_preserved_audio_tracks_for_mp4(
             )?;
             let t_after = match crate::tape_media::decode_preserved_track_to_pcm(&reencoded)? {
                 Some(written) => {
-                    let mut m =
-                        measure_sound_block(&written.samples, written.sample_rate, written.channels);
+                    let mut m = measure_sound_block(
+                        &written.samples,
+                        written.sample_rate,
+                        written.channels,
+                    );
                     m.clicks = t_cleaned.clicks;
                     m
                 }
@@ -2987,9 +3057,8 @@ pub fn write_panel_restored_output(
         crate::tape_media::OutputContainer::Mp4
         | crate::tape_media::OutputContainer::QuickTimeMov => {
             let fps = media.map_or((30000, 1001), |m| m.fps);
-            let mut tracks: Vec<crate::tape_media::PreservedAudio> = media
-                .map(|m| m.audio_tracks.clone())
-                .unwrap_or_default();
+            let mut tracks: Vec<crate::tape_media::PreservedAudio> =
+                media.map(|m| m.audio_tracks.clone()).unwrap_or_default();
             if tracks.is_empty() && channels > 0 && !samples.is_empty() {
                 tracks.push(crate::tape_media::PreservedAudio::Pcm {
                     samples: samples.to_vec(),
@@ -3175,8 +3244,10 @@ pub fn run(args: &[String]) -> R<String> {
             return Err(format!("Duplicate option {arg}"));
         }
         match arg.as_str() {
-            "--deinterlace" => settings.picture.deinterlace =
-                DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
+            "--deinterlace" => {
+                settings.picture.deinterlace =
+                    DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?
+            }
             "--motion" => {
                 settings.picture.motion_threshold = bounded_number(
                     args,
@@ -3193,7 +3264,9 @@ pub fn run(args: &[String]) -> R<String> {
             "--temporal" => {
                 settings.picture.temporal_denoise = unit_number(args, &mut index, "--temporal")?
             }
-            "--tracking" => settings.picture.tracking = unit_number(args, &mut index, "--tracking")?,
+            "--tracking" => {
+                settings.picture.tracking = unit_number(args, &mut index, "--tracking")?
+            }
             "--jitter-limit" => {
                 let raw = option(args, &mut index, "--jitter-limit")?;
                 settings.picture.jitter_limit = parse_bounded_usize_str(
@@ -3438,9 +3511,7 @@ struct ParsedRestoreOptions {
 }
 
 fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOptions> {
-    let obj = x
-        .as_object()
-        .ok_or("vhs_restore expects a JSON object")?;
+    let obj = x.as_object().ok_or("vhs_restore expects a JSON object")?;
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
@@ -3550,12 +3621,8 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("motion must not be null".into());
         }
-        settings.picture.motion_threshold = parse_json_bounded_f64(
-            value,
-            "motion",
-            MIN_MOTION_THRESHOLD,
-            MAX_MOTION_THRESHOLD,
-        )?;
+        settings.picture.motion_threshold =
+            parse_json_bounded_f64(value, "motion", MIN_MOTION_THRESHOLD, MAX_MOTION_THRESHOLD)?;
     }
     if let Some(value) = obj.get("luma") {
         if value.is_null() {
@@ -3585,12 +3652,8 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("jitter_limit must not be null".into());
         }
-        settings.picture.jitter_limit = parse_json_bounded_usize(
-            value,
-            "jitter_limit",
-            MIN_JITTER_LIMIT,
-            MAX_JITTER_LIMIT,
-        )?;
+        settings.picture.jitter_limit =
+            parse_json_bounded_usize(value, "jitter_limit", MIN_JITTER_LIMIT, MAX_JITTER_LIMIT)?;
     }
     if let Some(value) = obj.get("head_switch") {
         if value.is_null() {
@@ -3643,9 +3706,9 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
             }
             other => {
                 settings.sound.hum = true;
-                let freq: f64 = other.parse().map_err(|_| {
-                    format!("hum needs auto, off or a frequency, got {other}")
-                })?;
+                let freq: f64 = other
+                    .parse()
+                    .map_err(|_| format!("hum needs auto, off or a frequency, got {other}"))?;
                 if !freq.is_finite() || !(0.0..=MAX_HUM_FREQUENCY).contains(&freq) {
                     return Err(format!(
                         "hum needs auto, off or a frequency in 0..={MAX_HUM_FREQUENCY}, got {other}"
@@ -3678,9 +3741,7 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("clicks must not be null".into());
         }
-        settings.sound.clicks = value
-            .as_bool()
-            .ok_or("clicks must be true or false")?;
+        settings.sound.clicks = value.as_bool().ok_or("clicks must be true or false")?;
     }
     if let Some(value) = obj.get("click_threshold") {
         if value.is_null() {
@@ -3697,9 +3758,7 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("dc must not be null".into());
         }
-        settings.sound.dc_removal = value
-            .as_bool()
-            .ok_or("dc must be true or false")?;
+        settings.sound.dc_removal = value.as_bool().ok_or("dc must be true or false")?;
     }
     if let Some(value) = obj.get("workers") {
         if value.is_null() {
@@ -3755,38 +3814,42 @@ pub fn operation(x: &Value) -> R<Value> {
         &parsed.settings,
         advisor.as_ref().map(|a| a as &dyn TuningAdvisor),
     )?;
-    let metrics = |m: &Metrics| json!({
-        "combing": m.combing,
-        "luma_noise": m.luma_noise,
-        "chroma_noise": m.chroma_noise,
-        "jitter": m.jitter,
-        "tracking_error": m.tracking_error,
-        "head_switch_lines": m.head_switch_lines,
-        "hum_level": m.hum_level,
-        "hiss_level": m.hiss_level,
-        "clicks": m.clicks,
-        "peak": m.peak,
-    });
-    let engine_metrics = |m: &crate::vhs_tbc::Metrics| json!({
-        "jitter": m.jitter,
-        "jitter_peak": m.jitter_peak,
-        "chroma_delay": m.chroma_delay,
-        "head_switch_frames": m.head_switch_frames,
-        "head_switch_lines": m.head_switch_lines,
-        "dropouts": m.dropouts,
-        "dropout_samples": m.dropout_samples,
-        "luma_noise": m.luma_noise,
-        "chroma_noise": m.chroma_noise,
-        "subline_jitter": m.subline_jitter,
-        "subline_peak": m.subline_peak,
-        "chroma_misalignment": m.chroma_misalignment,
-        "subline_confidence": m.subline_confidence,
-        "refinement_strips": m.refinement_strips,
-        "dot_crawl": m.dot_crawl,
-        "combed_pixels": m.combed_pixels,
-        "comb_backed_off": m.comb_backed_off,
-        "crosstalk_removed": m.crosstalk_removed,
-    });
+    let metrics = |m: &Metrics| {
+        json!({
+            "combing": m.combing,
+            "luma_noise": m.luma_noise,
+            "chroma_noise": m.chroma_noise,
+            "jitter": m.jitter,
+            "tracking_error": m.tracking_error,
+            "head_switch_lines": m.head_switch_lines,
+            "hum_level": m.hum_level,
+            "hiss_level": m.hiss_level,
+            "clicks": m.clicks,
+            "peak": m.peak,
+        })
+    };
+    let engine_metrics = |m: &crate::vhs_tbc::Metrics| {
+        json!({
+            "jitter": m.jitter,
+            "jitter_peak": m.jitter_peak,
+            "chroma_delay": m.chroma_delay,
+            "head_switch_frames": m.head_switch_frames,
+            "head_switch_lines": m.head_switch_lines,
+            "dropouts": m.dropouts,
+            "dropout_samples": m.dropout_samples,
+            "luma_noise": m.luma_noise,
+            "chroma_noise": m.chroma_noise,
+            "subline_jitter": m.subline_jitter,
+            "subline_peak": m.subline_peak,
+            "chroma_misalignment": m.chroma_misalignment,
+            "subline_confidence": m.subline_confidence,
+            "refinement_strips": m.refinement_strips,
+            "dot_crawl": m.dot_crawl,
+            "combed_pixels": m.combed_pixels,
+            "comb_backed_off": m.comb_backed_off,
+            "crosstalk_removed": m.crosstalk_removed,
+        })
+    };
     Ok(json!({
         "source": source,
         "output": output,
@@ -4082,12 +4145,7 @@ mod tests {
         let interlaced = flat_clip(
             w,
             h,
-            interlace(
-                &picture(w, h, 0),
-                &picture(w, h, 1),
-                w,
-                0,
-            ),
+            interlace(&picture(w, h, 0), &picture(w, h, 1), w, 0),
             FieldOrder::TopFieldFirst,
         );
         let quiet = combing_measure(&progressive.luma, w, h);
@@ -4335,9 +4393,7 @@ mod tests {
         let mut temporal = TemporalDenoise::new(w, h);
         // Eight pictures of one scene, each with its own grain. Nothing moves
         // but the noise, which is exactly what the stage is for.
-        let frames: Vec<Vec<u8>> = (0..8)
-            .map(|i| still(w, h, 100 + i as u64 * 977))
-            .collect();
+        let frames: Vec<Vec<u8>> = (0..8).map(|i| still(w, h, 100 + i as u64 * 977)).collect();
         let mut quiet = vec![0u8; w * h];
         temporal.apply(&frames[0], 1.0, 1, &mut quiet);
         assert_eq!(quiet, frames[0], "The first picture is kept as recorded");
@@ -4421,7 +4477,8 @@ mod tests {
         conceal_dropouts(&mut plane, w, h, &dropouts, None);
         for x in 10..50 {
             assert_eq!(
-                plane[10 * w + x], 20,
+                plane[10 * w + x],
+                20,
                 "the dark region at {x} must be kept as recorded"
             );
         }
@@ -4535,7 +4592,9 @@ mod tests {
             if y < 3 || y + 3 >= h {
                 return false;
             }
-            truth[y - 2] == truth[y - 1] && truth[y - 1] == truth[y + 1] && truth[y + 1] == truth[y + 2]
+            truth[y - 2] == truth[y - 1]
+                && truth[y - 1] == truth[y + 1]
+                && truth[y + 1] == truth[y + 2]
         };
         let error = (0..h)
             .filter(|y| settled(*y))
@@ -4574,10 +4633,15 @@ mod tests {
         }
         let lines = HeadSwitch::Lines(4);
         assert_eq!(
-            head_switch_rows(&clip.luma, w, h, &lines).iter().filter(|&&f| f).count(),
+            head_switch_rows(&clip.luma, w, h, &lines)
+                .iter()
+                .filter(|&&f| f)
+                .count(),
             8
         );
-        assert!(head_switch_rows(&clip.luma, w, h, &HeadSwitch::Off).iter().all(|&f| !f));
+        assert!(head_switch_rows(&clip.luma, w, h, &HeadSwitch::Off)
+            .iter()
+            .all(|&f| !f));
     }
 
     #[test]
@@ -4611,7 +4675,15 @@ mod tests {
         let build = || {
             let mut frames = Vec::new();
             for frame in 0..3 {
-                frames.push(capture(w, h, frame, FieldOrder::BottomFieldFirst, 5, 23, 10.0));
+                frames.push(capture(
+                    w,
+                    h,
+                    frame,
+                    FieldOrder::BottomFieldFirst,
+                    5,
+                    23,
+                    10.0,
+                ));
             }
             frames
         };
@@ -4655,7 +4727,9 @@ mod tests {
         assert_eq!(settings.sound.hiss, 0.5);
         assert_eq!(settings.picture.deinterlace, DeinterlaceMode::Bob);
         assert_eq!(applied.len(), 5);
-        assert!(applied.iter().any(|(name, value)| name == "jitter_limit" && *value == 32.0));
+        assert!(applied
+            .iter()
+            .any(|(name, value)| name == "jitter_limit" && *value == 32.0));
     }
 
     #[test]
@@ -4667,8 +4741,12 @@ mod tests {
             }
         }
         let mut clip = capture(64, 48, 0, FieldOrder::TopFieldFirst, 4, 3, 10.0);
-        let report = restore(std::slice::from_mut(&mut clip), &single_worker(), Some(&Silent))
-            .expect("A pass must run with an advisor that proposes nothing");
+        let report = restore(
+            std::slice::from_mut(&mut clip),
+            &single_worker(),
+            Some(&Silent),
+        )
+        .expect("A pass must run with an advisor that proposes nothing");
         assert!(!report.advised);
         assert!(report.applied.is_empty());
     }
@@ -4743,7 +4821,10 @@ mod tests {
             let power = spectrum(&block[1024..2048]);
             let bin = rate as f64 / 1024.0;
             let target = (440.0 / bin).round() as usize;
-            let band = power[target - 3..target + 4].iter().cloned().fold(0f64, f64::max);
+            let band = power[target - 3..target + 4]
+                .iter()
+                .cloned()
+                .fold(0f64, f64::max);
             let total = power.iter().cloned().fold(0f64, f64::max);
             band / total
         };
@@ -4779,7 +4860,10 @@ mod tests {
         }
         remove_dc(&mut offset);
         let mean = offset.iter().sum::<f32>() / offset.len() as f32;
-        assert!(mean.abs() < 1e-4, "The standing offset must be gone, got {mean}");
+        assert!(
+            mean.abs() < 1e-4,
+            "The standing offset must be gone, got {mean}"
+        );
     }
 
     #[test]
@@ -4789,7 +4873,14 @@ mod tests {
         let frames = 4096;
         // Alternate channels carry 50 hertz and 60 hertz hum so a correction
         // cannot be borrowed from a neighbour.
-        let plane = |channel: usize| sound(frames, rate, 50.0 + 10.0 * (channel % 2) as f64, 41 + channel as u64);
+        let plane = |channel: usize| {
+            sound(
+                frames,
+                rate,
+                50.0 + 10.0 * (channel % 2) as f64,
+                41 + channel as u64,
+            )
+        };
         let planes: Vec<Vec<f32>> = (0..channels).map(plane).collect();
         let mut block = vec![0f32; frames * channels];
         for (channel, source) in planes.iter().enumerate() {
@@ -4879,8 +4970,15 @@ mod tests {
         let mut tape = Container::new(64, 48, FieldOrder::TopFieldFirst);
         tape.frames.clear();
         for frame in 0..2 {
-            tape.frames
-                .push(capture(64, 48, frame, FieldOrder::TopFieldFirst, 5, 61, 10.0));
+            tape.frames.push(capture(
+                64,
+                48,
+                frame,
+                FieldOrder::TopFieldFirst,
+                5,
+                61,
+                10.0,
+            ));
         }
         tape.channels = 2;
         tape.sample_rate = 8000;
@@ -4932,8 +5030,15 @@ mod tests {
         let mut tape = Container::new(64, 48, FieldOrder::TopFieldFirst);
         tape.frames.clear();
         for frame in 0..2 {
-            tape.frames
-                .push(capture(64, 48, frame, FieldOrder::TopFieldFirst, 5, 61, 10.0));
+            tape.frames.push(capture(
+                64,
+                48,
+                frame,
+                FieldOrder::TopFieldFirst,
+                5,
+                61,
+                10.0,
+            ));
         }
         tape.channels = 2;
         tape.sample_rate = 8000;
@@ -4955,8 +5060,14 @@ mod tests {
         assert_eq!(report["advisor"]["advised"], false);
         assert!(report["before"]["luma_noise"].as_f64().unwrap() > 0.0);
         assert!(report["before"]["combing"].as_f64().unwrap() > 0.0);
-        assert!(report["after"]["combing"].as_f64().unwrap() < report["before"]["combing"].as_f64().unwrap());
-        assert!(report["after"]["luma_noise"].as_f64().unwrap() < report["before"]["luma_noise"].as_f64().unwrap());
+        assert!(
+            report["after"]["combing"].as_f64().unwrap()
+                < report["before"]["combing"].as_f64().unwrap()
+        );
+        assert!(
+            report["after"]["luma_noise"].as_f64().unwrap()
+                < report["before"]["luma_noise"].as_f64().unwrap()
+        );
         assert!(report["before"]["hum_level"].as_f64().unwrap() < 0.0);
         let restored = read_container(&output).unwrap();
         assert_eq!(restored.frames.len(), 2);
@@ -4992,8 +5103,10 @@ mod tests {
         .expect("The operation must restore the capture");
         assert_eq!(report["field_order"], "top field first");
         assert_eq!(report["deinterlace"], "bob");
-        assert!(report["after"]["hum_level"].as_f64().unwrap()
-            >= report["before"]["hum_level"].as_f64().unwrap() - 0.5);
+        assert!(
+            report["after"]["hum_level"].as_f64().unwrap()
+                >= report["before"]["hum_level"].as_f64().unwrap() - 0.5
+        );
         std::fs::remove_file(&input).ok();
         std::fs::remove_file(&output).ok();
 
@@ -5017,7 +5130,10 @@ mod tests {
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 0})).is_err());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 33})).is_err());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 99_999_999})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": "18446744073709551616"})).is_err());
+        assert!(
+            validate_defaults(&serde_json::json!({"jitter_limit": "18446744073709551616"}))
+                .is_err()
+        );
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 12.0})).is_err());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 1})).is_ok());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 32})).is_ok());
@@ -5043,7 +5159,10 @@ mod tests {
         assert!(validate_defaults(&serde_json::json!({"hiss": 2.0})).is_err());
         // All four operations.dzv3 field_order choices must parse cleanly.
         assert_eq!(FieldOrder::parse("auto").unwrap(), FieldOrder::Unknown);
-        assert_eq!(FieldOrder::parse("frames").unwrap(), FieldOrder::Progressive);
+        assert_eq!(
+            FieldOrder::parse("frames").unwrap(),
+            FieldOrder::Progressive
+        );
         assert_eq!(
             FieldOrder::parse("top_field_first").unwrap(),
             FieldOrder::TopFieldFirst
@@ -5151,7 +5270,10 @@ mod tests {
         assert_eq!(chroma_at, 11);
         clip.luma[luma_at] = 200;
         clip.cb[chroma_at] = 90;
-        assert_eq!(clip.luma[19], 200, "The luma index must name its own sample");
+        assert_eq!(
+            clip.luma[19], 200,
+            "The luma index must name its own sample"
+        );
         assert_eq!(clip.cb[11], 90, "The chroma index must name its own sample");
         assert_eq!(clip.luma[clip.luma_index(0, 0)], 7);
         assert_eq!(clip.cb[clip.chroma_index(0, 0)], 128);

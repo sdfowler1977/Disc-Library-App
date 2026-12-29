@@ -94,7 +94,9 @@ pub struct MuxRequest<'a> {
 /// meet. Between two anchors the time runs evenly, which is the way the
 /// disc was recorded.
 fn picture_times(timing: &[(u64, u64)], count: usize) -> Vec<u64> {
-    (0..=count as u64).map(|index| picture_time(timing, index)).collect()
+    (0..=count as u64)
+        .map(|index| picture_time(timing, index))
+        .collect()
 }
 
 /// The time one picture of a title ends at, in microseconds.
@@ -131,9 +133,8 @@ fn picture_durations(timing: &[(u64, u64)], count: usize, timescale: u32) -> R<V
     // Round the time at each picture boundary, then take the difference. A
     // per-frame floor would lose most of a tick on every picture and make a
     // feature end seconds before the disc clock says it does.
-    let boundary = |time: u64| -> u128 {
-        (u128::from(time) * u128::from(timescale) + 500_000) / 1_000_000
-    };
+    let boundary =
+        |time: u64| -> u128 { (u128::from(time) * u128::from(timescale) + 500_000) / 1_000_000 };
     let mut previous = boundary(times[0]);
     for &time in &times[1..] {
         let tick = boundary(time).max(previous + 1);
@@ -225,8 +226,8 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         .map_err(|e| format!("Cannot read the encoded file: {e}"))?;
     for index in 0..video.sizes.len() {
         let sample = mp4::read_sample(&mut file, video, index)?;
-        let keyframe = video.sync_samples.is_empty()
-            || video.sync_samples.contains(&((index + 1) as u32));
+        let keyframe =
+            video.sync_samples.is_empty() || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
     }
     // Preserve exact per-frame durations from mixed-cadence encodes (e.g.
@@ -234,7 +235,10 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
     // supplied, or when the encoded file already carries exact 120 kHz
     // per-GOP durations agreeing with the requested timing clock.
     let source_has_vfr = video.sample_durations.len() == video.sizes.len()
-        && video.sample_durations.iter().any(|&d| d != video.sample_delta);
+        && video
+            .sample_durations
+            .iter()
+            .any(|&d| d != video.sample_delta);
     let preserve_exact_120k = source_has_vfr
         && video.timescale == 120_000
         && request.timing.last().is_some_and(|&(_, end_us)| {
@@ -266,8 +270,8 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
 
     let mut placed = 0usize;
     for track in &request.audio {
-        let data = std::fs::read(track.path)
-            .map_err(|e| format!("Cannot read the sound track: {e}"))?;
+        let data =
+            std::fs::read(track.path).map_err(|e| format!("Cannot read the sound track: {e}"))?;
         let split = ac3::split_syncframes(&data);
         if split.frames.is_empty() {
             return Err("The sound track holds no AC-3 frames".into());
@@ -399,7 +403,8 @@ pub fn concat_with_tracks(
     let out_nominal_delta = if all_uniform_same {
         video.sample_delta
     } else if video.timescale > 0 && video.sample_delta > 0 {
-        ((u64::from(video.sample_delta) * u64::from(out_timescale) + u64::from(video.timescale) / 2)
+        ((u64::from(video.sample_delta) * u64::from(out_timescale)
+            + u64::from(video.timescale) / 2)
             / u64::from(video.timescale))
         .max(1) as u32
     } else {
@@ -451,8 +456,8 @@ pub fn concat_with_tracks(
             return Err("The parts do not share a picture size".into());
         }
         let part_sound = part_tracks.iter().find(|t| t.is_audio());
-        let mut file = std::fs::File::open(part)
-            .map_err(|e| format!("Cannot read the part: {e}"))?;
+        let mut file =
+            std::fs::File::open(part).map_err(|e| format!("Cannot read the part: {e}"))?;
         let part_scale = u64::from(part_video.timescale.max(1));
         let mut src_ticks_acc = 0u64;
         let mut dst_ticks_acc = 0u64;
@@ -563,7 +568,13 @@ mod tests {
         let mut writer =
             Mp4Writer::create(&source, 64, 32, 25, &MediaTags::default(), &[]).expect("writer");
         writer.set_video_config(encoder.avcc_record());
-        let audio = writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
+        let audio = writer.add_audio(AudioTrackSpec::aac(
+            "Stereo",
+            *b"eng",
+            48_000,
+            2,
+            [0x11, 0x90],
+        ));
         for index in 0..4u64 {
             let luma = vec![64u8; 64 * 32];
             let chroma = vec![128u8; 64 * 32 / 4];
@@ -636,7 +647,14 @@ mod tests {
                 crate::media_pipeline::source::AUDIO_AAC
             }
         );
-        assert_eq!(probed.size, tracks.iter().find(|t| t.is_video()).map(|t| (t.width, t.height)).unwrap());
+        assert_eq!(
+            probed.size,
+            tracks
+                .iter()
+                .find(|t| t.is_video())
+                .map(|t| (t.width, t.height))
+                .unwrap()
+        );
         assert_eq!(tracks[2].sizes.len(), 3);
         // The AC-3 frames arrive in the file exactly as they left the disc.
         let mut file = std::fs::File::open(&output).expect("open");
@@ -747,7 +765,10 @@ mod tests {
         let total: u128 = durations.iter().map(|&d| u128::from(d)).sum();
         let expected = (u128::from(end) * 24_000 + 500_000) / 1_000_000;
         assert_eq!(total, expected, "durations must sum to the disc clock");
-        assert!(durations.iter().all(|&d| (900..=1100).contains(&d)), "{durations:?}");
+        assert!(
+            durations.iter().all(|&d| (900..=1100).contains(&d)),
+            "{durations:?}"
+        );
     }
 
     #[test]

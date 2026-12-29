@@ -49,7 +49,10 @@ pub struct FrameRate {
 impl FrameRate {
     /// The rate of `numerator` pictures per `denominator` seconds.
     pub const fn new(numerator: u32, denominator: u32) -> Self {
-        Self { numerator, denominator }
+        Self {
+            numerator,
+            denominator,
+        }
     }
 
     /// The rate as a pictures-per-second count.
@@ -87,7 +90,10 @@ impl FrameRate {
                 "The frame rate {text:?} carries a zero part; a rate needs a positive numerator and denominator."
             ));
         }
-        Ok(Self { numerator, denominator })
+        Ok(Self {
+            numerator,
+            denominator,
+        })
     }
 }
 
@@ -95,7 +101,8 @@ impl FrameRate {
 /// 48000 over 2002 equals 24000 over 1001.
 impl PartialEq for FrameRate {
     fn eq(&self, other: &Self) -> bool {
-        (self.numerator as u64) * (other.denominator as u64) == (other.numerator as u64) * (self.denominator as u64)
+        (self.numerator as u64) * (other.denominator as u64)
+            == (other.numerator as u64) * (self.denominator as u64)
     }
 }
 
@@ -336,7 +343,10 @@ impl DeliveryPreset {
             ));
         }
         if self.video.bitrate_bps == 0 {
-            return Err(format!("The video rate of the preset {} carries no bits.", self.id));
+            return Err(format!(
+                "The video rate of the preset {} carries no bits.",
+                self.id
+            ));
         }
         if !self.video.gop_seconds.is_finite() || self.video.gop_seconds <= 0.0 {
             return Err(format!(
@@ -345,10 +355,16 @@ impl DeliveryPreset {
             ));
         }
         if self.audio.codec.trim().is_empty() {
-            return Err(format!("The preset {} carries no soundtrack codec.", self.id));
+            return Err(format!(
+                "The preset {} carries no soundtrack codec.",
+                self.id
+            ));
         }
         if self.audio.channels == 0 {
-            return Err(format!("The soundtrack of the preset {} carries no channels.", self.id));
+            return Err(format!(
+                "The soundtrack of the preset {} carries no channels.",
+                self.id
+            ));
         }
         if self.audio.sample_rate_hz == 0 {
             return Err(format!(
@@ -375,7 +391,9 @@ impl DeliveryPreset {
             "label" => self.label = parse_text(value, "name")?,
             "container" => self.container = parse_text(value, "container")?,
             "target" => self.target = DeliveryTarget::from_id(value).ok_or_else(|| {
-                format!("The override names the target {value:?} which the product does not publish.")
+                format!(
+                    "The override names the target {value:?} which the product does not publish."
+                )
             })?,
             "video.width" => self.video.width = parse_count(value, "picture width")?,
             "video.height" => self.video.height = parse_count(value, "picture height")?,
@@ -619,8 +637,7 @@ pub fn compatibility(preset: &DeliveryPreset, estimate: &DeliveryEstimate) -> Co
     let spec = preset.target.spec();
     let target = preset.target.label();
     let mut checks: Vec<CompatibilityCheck> = Vec::new();
-    let combined_bps =
-        (preset.video.bitrate_bps as u128) + (preset.audio.bitrate_bps as u128);
+    let combined_bps = (preset.video.bitrate_bps as u128) + (preset.audio.bitrate_bps as u128);
     check_limit(
         &mut checks,
         "video bitrate",
@@ -659,14 +676,16 @@ pub fn compatibility(preset: &DeliveryPreset, estimate: &DeliveryEstimate) -> Co
             compatible: true,
             detail: format!("the {target} target publishes no frame rate limit"),
         }),
-        Some(rates) if rates.contains(&preset.video.frame_rate) => checks.push(CompatibilityCheck {
-            field: "frame rate",
-            compatible: true,
-            detail: format!(
-                "the frame rate {} is among the rates the {target} target carries",
-                preset.video.frame_rate.to_text()
-            ),
-        }),
+        Some(rates) if rates.contains(&preset.video.frame_rate) => {
+            checks.push(CompatibilityCheck {
+                field: "frame rate",
+                compatible: true,
+                detail: format!(
+                    "the frame rate {} is among the rates the {target} target carries",
+                    preset.video.frame_rate.to_text()
+                ),
+            })
+        }
         Some(rates) => {
             let list: Vec<String> = rates.iter().map(|rate| rate.to_text()).collect();
             checks.push(CompatibilityCheck {
@@ -796,7 +815,10 @@ impl PresetCatalog {
 
     /// The identifier of every preset the catalog carries, in catalog order.
     pub fn ids(&self) -> Vec<&str> {
-        self.presets.iter().map(|preset| preset.id.as_str()).collect()
+        self.presets
+            .iter()
+            .map(|preset| preset.id.as_str())
+            .collect()
     }
 
     /// Add a preset or replace the one that carries the same identifier.
@@ -883,9 +905,11 @@ impl PresetCatalog {
             .ok_or("the delivery preset file carries no presets array")?;
         let mut staged: Vec<DeliveryPreset> = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
-            staged.push(DeliveryPreset::from_json(entry).map_err(|e| {
-                format!("preset {} of the delivery preset file: {e}", index + 1)
-            })?);
+            staged.push(
+                DeliveryPreset::from_json(entry).map_err(|e| {
+                    format!("preset {} of the delivery preset file: {e}", index + 1)
+                })?,
+            );
         }
         for preset in staged {
             self.upsert(preset)?;

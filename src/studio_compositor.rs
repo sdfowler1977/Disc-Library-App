@@ -288,7 +288,12 @@ impl Frame {
         let mut frame = Frame::new(width, height, format);
         match format {
             PixelFormat::Rgba8 => {
-                let pixel = [colour.to_rgb8()[0], colour.to_rgb8()[1], colour.to_rgb8()[2], 255];
+                let pixel = [
+                    colour.to_rgb8()[0],
+                    colour.to_rgb8()[1],
+                    colour.to_rgb8()[2],
+                    255,
+                ];
                 for chunk in frame.data.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&pixel);
                 }
@@ -449,8 +454,8 @@ impl Frame {
                         let cx = (x / 2).min(chroma_w.saturating_sub(1));
                         let luma_value = self.data[y * self.width as usize + x] as f32 / 255.0;
                         let u = self.data[luma + cy * chroma_w + cx] as f32 / 255.0;
-                        let v =
-                            self.data[luma + chroma_w * chroma_h + cy * chroma_w + cx] as f32 / 255.0;
+                        let v = self.data[luma + chroma_w * chroma_h + cy * chroma_w + cx] as f32
+                            / 255.0;
                         let pixel = yuv_to_rgba(luma_value, u, v);
                         let at = (y * self.width as usize + x) * 4;
                         out[at..at + 4].copy_from_slice(&pixel);
@@ -609,9 +614,12 @@ impl Lut3d {
                 "DOMAIN_MIN" | "DOMAIN_MAX" => {
                     let mut range = [0.0f32; 3];
                     for slot in range.iter_mut() {
-                        *slot = words.next().and_then(|word| word.parse::<f32>().ok()).ok_or_else(
-                            || format!("cube line {}: the range needs three numbers", number + 1),
-                        )?;
+                        *slot = words
+                            .next()
+                            .and_then(|word| word.parse::<f32>().ok())
+                            .ok_or_else(|| {
+                                format!("cube line {}: the range needs three numbers", number + 1)
+                            })?;
                     }
                     if keyword == "DOMAIN_MIN" {
                         domain_min = range;
@@ -625,9 +633,12 @@ impl Lut3d {
                     let mut entry = [0.0f32; 3];
                     let mut numbers = std::iter::once(keyword).chain(words);
                     for slot in entry.iter_mut() {
-                        *slot = numbers.next().and_then(|word| word.parse::<f32>().ok()).ok_or_else(
-                            || format!("cube line {}: an entry needs three numbers", number + 1),
-                        )?;
+                        *slot = numbers
+                            .next()
+                            .and_then(|word| word.parse::<f32>().ok())
+                            .ok_or_else(|| {
+                                format!("cube line {}: an entry needs three numbers", number + 1)
+                            })?;
                     }
                     entries.push(entry);
                 }
@@ -870,7 +881,8 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
                 *gamma,
                 *hue_degrees,
             );
-            let updated = Frame::from_rgba_bytes(frame.width, frame.height, frame.format, &corrected)?;
+            let updated =
+                Frame::from_rgba_bytes(frame.width, frame.height, frame.format, &corrected)?;
             *frame = updated;
             Ok(())
         }
@@ -891,10 +903,7 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
             }
             let padded = pad_pixels(&cropped, width, height, pad.as_ref(), *fill);
             let (final_width, final_height) = match pad {
-                Some(pad) => (
-                    width + pad.left + pad.right,
-                    height + pad.top + pad.bottom,
-                ),
+                Some(pad) => (width + pad.left + pad.right, height + pad.top + pad.bottom),
                 None => (width, height),
             };
             let updated = Frame::from_rgba_bytes(final_width, final_height, frame.format, &padded)?;
@@ -904,7 +913,8 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
         Filter::Sharpen { amount } => {
             let pixels = frame.to_rgba();
             let sharpened = sharpen_pixels(&pixels, frame.width, frame.height, *amount);
-            let updated = Frame::from_rgba_bytes(frame.width, frame.height, frame.format, &sharpened)?;
+            let updated =
+                Frame::from_rgba_bytes(frame.width, frame.height, frame.format, &sharpened)?;
             *frame = updated;
             Ok(())
         }
@@ -1240,13 +1250,7 @@ pub fn resize_pixels(
 
 /// The colour at a position of a picture, taken from the four pixels around
 /// it and weighted by their alpha.
-fn sample_bilinear(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    x: f32,
-    y: f32,
-) -> [u8; 4] {
+fn sample_bilinear(pixels: &[u8], width: usize, height: usize, x: f32, y: f32) -> [u8; 4] {
     let x = x.clamp(0.0, (width - 1) as f32);
     let y = y.clamp(0.0, (height - 1) as f32);
     let left = x.floor() as usize;
@@ -1874,10 +1878,10 @@ fn rotate_pixels(pixels: &[u8], width: u32, height: u32, degrees: f32) -> R<Vec<
 
 /// Draws a source over the canvas, at the place its transform puts it.
 fn composite(canvas: &mut Frame, layer: &Frame, source: &Source) {
-    let (offset_x, offset_y) = source.transform.bounds.offset(
-        (canvas.width, canvas.height),
-        (layer.width, layer.height),
-    );
+    let (offset_x, offset_y) = source
+        .transform
+        .bounds
+        .offset((canvas.width, canvas.height), (layer.width, layer.height));
     let offset_x = offset_x + source.transform.position.x.round() as i32;
     let offset_y = offset_y + source.transform.position.y.round() as i32;
     let pixels = layer.to_rgba();
@@ -2186,7 +2190,8 @@ impl TransitionEngine {
         let to = match (to.width == from.width, to.height == from.height) {
             (true, true) => to,
             _ => {
-                let resized = resize_pixels(&to.to_rgba(), to.width, to.height, from.width, from.height)?;
+                let resized =
+                    resize_pixels(&to.to_rgba(), to.width, to.height, from.width, from.height)?;
                 Frame::from_rgba_bytes(from.width, from.height, PixelFormat::Rgba8, &resized)?
             }
         };
@@ -2232,7 +2237,9 @@ impl TransitionEngine {
         let t = self.eased(now_ms);
         match self.transition.kind {
             TransitionKind::Cut => self.to.clone(),
-            TransitionKind::Fade => mix_frames(&self.from, &self.to, t).unwrap_or_else(|_| self.from.clone()),
+            TransitionKind::Fade => {
+                mix_frames(&self.from, &self.to, t).unwrap_or_else(|_| self.from.clone())
+            }
             TransitionKind::Swipe => self.render_swipe(t),
             TransitionKind::Slide => self.render_slide(t),
             TransitionKind::LumaWipe => self.render_luma_wipe(t),
@@ -2358,8 +2365,7 @@ impl TransitionEngine {
                         } else {
                             height as f32
                         };
-                        let distance =
-                            self.transition.direction.axis_distance(x, y, width, height);
+                        let distance = self.transition.direction.axis_distance(x, y, width, height);
                         if span > 1.0 {
                             distance / (span - 1.0)
                         } else {
@@ -2408,8 +2414,8 @@ impl TransitionEngine {
         if stinger.frames.is_empty() {
             return scene;
         }
-        let index = ((t * stinger.frames.len() as f32).floor() as usize)
-            .min(stinger.frames.len() - 1);
+        let index =
+            ((t * stinger.frames.len() as f32).floor() as usize).min(stinger.frames.len() - 1);
         let clip = &stinger.frames[index];
         let mut canvas = scene;
         let clip_pixels = clip.to_rgba();
@@ -2432,8 +2438,7 @@ impl TransitionEngine {
                     clip_pixels[clip_at + 2],
                     clip_pixels[clip_at + 3],
                 ];
-                let canvas_at =
-                    (canvas_y as usize * canvas.width as usize + canvas_x as usize) * 4;
+                let canvas_at = (canvas_y as usize * canvas.width as usize + canvas_x as usize) * 4;
                 let below = [
                     canvas.data[canvas_at],
                     canvas.data[canvas_at + 1],
@@ -2459,7 +2464,8 @@ fn shift_frame(frame: &Frame, offset_x: i32, offset_y: i32) -> Frame {
         for x in 0..width {
             let source_x = x as i32 + offset_x;
             let source_y = y as i32 + offset_y;
-            if source_x < 0 || source_y < 0 || source_x >= width as i32 || source_y >= height as i32 {
+            if source_x < 0 || source_y < 0 || source_x >= width as i32 || source_y >= height as i32
+            {
                 continue;
             }
             let source_at = (source_y as usize * width + source_x as usize) * 4;
@@ -2479,7 +2485,13 @@ pub fn mix_frames(below: &Frame, above: &Frame, t: f32) -> R<Frame> {
     let above_pixels = if above.width == below.width && above.height == below.height {
         above.to_rgba()
     } else {
-        resize_pixels(&above.to_rgba(), above.width, above.height, below.width, below.height)?
+        resize_pixels(
+            &above.to_rgba(),
+            above.width,
+            above.height,
+            below.width,
+            below.height,
+        )?
     };
     let mut out = vec![0u8; below_pixels.len()];
     for at in 0..out.len() {
@@ -2594,10 +2606,7 @@ pub enum AudioEffect {
     },
     /// Holds the sound under a ceiling. The release is how fast the hold lets
     /// go.
-    Limiter {
-        ceiling_db: f32,
-        release_ms: f32,
-    },
+    Limiter { ceiling_db: f32, release_ms: f32 },
     /// Turns the quiet sound down, so that it falls away from the rest. The
     /// ratio is the fold the quiet sound is turned down by, the attack is how
     /// fast the turn takes hold and the release is how fast it lets go.
@@ -2609,11 +2618,7 @@ pub enum AudioEffect {
     },
     /// Three bands of sound: one shelf below, one band in the middle and one
     /// shelf above.
-    Equalizer {
-        low: Band,
-        mid: Band,
-        high: Band,
-    },
+    Equalizer { low: Band, mid: Band, high: Band },
     /// Hushes the track while another track is loud. The key is the track the
     /// hush follows, the depth is the most the hush can take away.
     Sidechain {
@@ -2983,7 +2988,11 @@ fn resample_clip(clip: &AudioClip, sample_rate: u32) -> Vec<f32> {
         let base = position.floor() as usize;
         let blend = position - base as f32;
         for channel in 0..channels {
-            let first = clip.samples.get(base * channels + channel).copied().unwrap_or(0.0);
+            let first = clip
+                .samples
+                .get(base * channels + channel)
+                .copied()
+                .unwrap_or(0.0);
             let second = clip
                 .samples
                 .get((base + 1) * channels + channel)
@@ -3022,7 +3031,10 @@ fn delay_signal(signal: &[f32], channels: usize, delay: f32) -> Vec<f32> {
         let base = source.floor() as usize;
         let fraction = source - base as f32;
         for channel in 0..channels {
-            let first = signal.get(base * channels + channel).copied().unwrap_or(0.0);
+            let first = signal
+                .get(base * channels + channel)
+                .copied()
+                .unwrap_or(0.0);
             let second = signal
                 .get((base + 1) * channels + channel)
                 .copied()
@@ -3299,12 +3311,7 @@ fn effect_states(track: &AudioTrack, sample_rate: u32) -> Vec<EffectState> {
 }
 
 /// The gain a compressor holds a sound down by, in decibels.
-fn compressor_reduction(
-    level_db: f32,
-    threshold_db: f32,
-    ratio: f32,
-    knee_db: f32,
-) -> f32 {
+fn compressor_reduction(level_db: f32, threshold_db: f32, ratio: f32, knee_db: f32) -> f32 {
     let ratio = ratio.max(1.0);
     let slope = 1.0 / ratio - 1.0;
     let over = level_db - threshold_db;
@@ -3362,10 +3369,7 @@ fn process_track(
         for (state, effect) in states.iter_mut().zip(track.effects.iter()) {
             match (state, effect) {
                 (
-                    EffectState::Gate {
-                        envelope,
-                        gain_db,
-                    },
+                    EffectState::Gate { envelope, gain_db },
                     AudioEffect::NoiseGate {
                         threshold_db,
                         range_db,
@@ -3385,10 +3389,7 @@ fn process_track(
                     reduction = reduction.min(*gain_db);
                 }
                 (
-                    EffectState::Compressor {
-                        envelope,
-                        gain_db,
-                    },
+                    EffectState::Compressor { envelope, gain_db },
                     AudioEffect::Compressor {
                         threshold_db,
                         ratio,
@@ -3411,14 +3412,8 @@ fn process_track(
                     reduction = reduction.min(*gain_db);
                 }
                 (
-                    EffectState::Limiter {
-                        envelope,
-                        gain_db,
-                    },
-                    AudioEffect::Limiter {
-                        ceiling_db,
-                        ..
-                    },
+                    EffectState::Limiter { envelope, gain_db },
+                    AudioEffect::Limiter { ceiling_db, .. },
                 ) => {
                     let level = frame_peak(&out, frame, channels);
                     let tracked = envelope.process(level);
@@ -3431,10 +3426,7 @@ fn process_track(
                     reduction = reduction.min(*gain_db);
                 }
                 (
-                    EffectState::Expander {
-                        envelope,
-                        gain_db,
-                    },
+                    EffectState::Expander { envelope, gain_db },
                     AudioEffect::Expander {
                         threshold_db,
                         ratio,
@@ -3443,20 +3435,14 @@ fn process_track(
                 ) => {
                     let level = frame_peak(&out, frame, channels);
                     let tracked = envelope.process(level);
-                    let target = expander_reduction(
-                        amplitude_to_db(tracked),
-                        *threshold_db,
-                        *ratio,
-                    );
+                    let target =
+                        expander_reduction(amplitude_to_db(tracked), *threshold_db, *ratio);
                     *gain_db = move_gain(*gain_db, target, envelope);
                     let gain = db_to_gain(*gain_db);
                     scale_frame(&mut out, frame, channels, gain);
                     reduction = reduction.min(*gain_db);
                 }
-                (
-                    EffectState::Equalizer { filters, states },
-                    AudioEffect::Equalizer { .. },
-                ) => {
+                (EffectState::Equalizer { filters, states }, AudioEffect::Equalizer { .. }) => {
                     for channel in 0..channels {
                         let slot = channel.min(1);
                         let value = out[frame * channels + channel];
@@ -3647,7 +3633,9 @@ impl SceneCollection {
         }
         let name = json_string(&value, "name")?;
         let scenes_value = json_field(&value, "scenes")?;
-        let scenes_array = scenes_value.as_array().ok_or("the scenes of the show are not a list")?;
+        let scenes_array = scenes_value
+            .as_array()
+            .ok_or("the scenes of the show are not a list")?;
         let mut scenes = Vec::with_capacity(scenes_array.len());
         for (index, scene_value) in scenes_array.iter().enumerate() {
             scenes.push(scene_from_json(scene_value, index)?);
@@ -3701,11 +3689,9 @@ impl SceneCollection {
                 "audio.sample_rate" => mixer.sample_rate = parse_setting_u32(value, key)?,
                 "audio.output_gain_db" => mixer.output_gain_db = parse_setting_f32(value, key)?,
                 "audio.monitor_gain_db" => mixer.monitor_gain_db = parse_setting_f32(value, key)?,
-                other => {
-                    return Err(format!(
-                        "the profile {name} carries the setting {other}, which the show does not know"
-                    ))
-                }
+                other => return Err(format!(
+                    "the profile {name} carries the setting {other}, which the show does not know"
+                )),
             }
         }
         Ok(())
@@ -3951,11 +3937,7 @@ fn scene_from_json(value: &serde_json::Value, index: usize) -> R<Scene> {
     for source_value in sources_array {
         sources.push(source_from_json(source_value)?);
     }
-    Ok(Scene {
-        id,
-        name,
-        sources,
-    })
+    Ok(Scene { id, name, sources })
 }
 
 /// The source a JSON document holds.
@@ -3963,8 +3945,9 @@ fn source_from_json(value: &serde_json::Value) -> R<Source> {
     let id = json_string(value, "id")?;
     let name = json_string(value, "name")?;
     let kind_name = json_string(value, "kind")?;
-    let kind = SourceKind::parse(&kind_name)
-        .ok_or_else(|| format!("the source {id} names the kind {kind_name}, which is not a kind"))?;
+    let kind = SourceKind::parse(&kind_name).ok_or_else(|| {
+        format!("the source {id} names the kind {kind_name}, which is not a kind")
+    })?;
     let content_value = json_field(value, "content")?;
     let content_kind = json_string(content_value, "kind")?;
     let content = match content_kind.as_str() {
@@ -4154,10 +4137,7 @@ fn profile_from_json(value: &serde_json::Value, index: usize) -> R<Profile> {
 }
 
 /// A field of a JSON document.
-fn json_field<'a>(
-    value: &'a serde_json::Value,
-    key: &str,
-) -> R<&'a serde_json::Value> {
+fn json_field<'a>(value: &'a serde_json::Value, key: &str) -> R<&'a serde_json::Value> {
     value
         .get(key)
         .ok_or_else(|| format!("the document holds no field named {key}"))

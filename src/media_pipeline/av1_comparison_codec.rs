@@ -768,9 +768,7 @@ pub fn write_ivf(
 ) -> R<Vec<u8>> {
     let w16 = u16::try_from(width).map_err(|_| "IVF width exceeds u16")?;
     let h16 = u16::try_from(height).map_err(|_| "IVF height exceeds u16")?;
-    let mut out = Vec::with_capacity(
-        32 + frames.iter().map(|f| 12 + f.len()).sum::<usize>(),
-    );
+    let mut out = Vec::with_capacity(32 + frames.iter().map(|f| 12 + f.len()).sum::<usize>());
     out.extend_from_slice(b"DKIF");
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&32u16.to_le_bytes());
@@ -1054,7 +1052,8 @@ pub fn av1_working_bytes(seq: &Av1SequenceHeader) -> u64 {
     let w = (seq.max_frame_width.next_multiple_of(8)) as u64;
     let h = (seq.max_frame_height.next_multiple_of(8)) as u64;
     let luma = w.saturating_mul(h);
-    let chroma_div = (1u64 << u64::from(seq.subsampling_x)) * (1u64 << u64::from(seq.subsampling_y));
+    let chroma_div =
+        (1u64 << u64::from(seq.subsampling_x)) * (1u64 << u64::from(seq.subsampling_y));
     let chroma = if seq.monochrome {
         0
     } else {
@@ -1327,44 +1326,55 @@ impl EcEncoder {
 // ---------------------------------------------------------------------------
 
 const DC_QLOOKUP_8: [i16; 256] = [
-    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 26,
-    27, 28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46,
-    47, 48, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60, 61, 62, 62, 63, 64, 65,
-    66, 66, 67, 68, 69, 70, 70, 71, 72, 73, 74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83,
-    84, 85, 85, 87, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110, 111, 113,
-    114, 116, 117, 118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138, 140, 142, 144, 146, 148,
-    150, 152, 154, 156, 158, 161, 164, 166, 169, 172, 174, 177, 180, 182, 185, 187, 190, 192, 195,
-    199, 202, 205, 208, 211, 214, 217, 220, 223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257,
-    261, 265, 269, 272, 276, 280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335,
-    340, 344, 349, 354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429, 435,
-    441, 447, 454, 461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549, 559, 569, 579, 590,
-    602, 614, 626, 640, 654, 668, 684, 700, 717, 736, 755, 775, 796, 819, 843, 869, 896, 925, 955,
-    988, 1022, 1058, 1098, 1139, 1184, 1232, 1282, 1336,
+    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 26, 27,
+    28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47, 48,
+    48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60, 61, 62, 62, 63, 64, 65, 66, 66, 67,
+    68, 69, 70, 70, 71, 72, 73, 74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85, 87,
+    88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110, 111, 113, 114, 116, 117,
+    118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154,
+    156, 158, 161, 164, 166, 169, 172, 174, 177, 180, 182, 185, 187, 190, 192, 195, 199, 202, 205,
+    208, 211, 214, 217, 220, 223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257, 261, 265, 269,
+    272, 276, 280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335, 340, 344, 349,
+    354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429, 435, 441, 447, 454,
+    461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549, 559, 569, 579, 590, 602, 614, 626,
+    640, 654, 668, 684, 700, 717, 736, 755, 775, 796, 819, 843, 869, 896, 925, 955, 988, 1022,
+    1058, 1098, 1139, 1184, 1232, 1282, 1336,
 ];
 
 const AC_QLOOKUP_8: [i16; 256] = [
     4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
-    54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
-    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
-    100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134,
-    136, 138, 140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173, 176, 179, 182,
-    185, 188, 191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227, 231, 235, 239, 243, 247, 251,
-    255, 260, 265, 270, 275, 280, 285, 290, 295, 300, 305, 311, 317, 323, 329, 335, 341, 347, 353,
-    359, 366, 373, 380, 387, 394, 401, 408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501,
-    510, 520, 530, 540, 550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715,
-    729, 743, 757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988, 1007,
-    1026, 1046, 1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343,
-    1369, 1396, 1423, 1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793,
-    1828,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134, 136, 138,
+    140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173, 176, 179, 182, 185, 188,
+    191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227, 231, 235, 239, 243, 247, 251, 255, 260,
+    265, 270, 275, 280, 285, 290, 295, 300, 305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 366,
+    373, 380, 387, 394, 401, 408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501, 510, 520,
+    530, 540, 550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715, 729, 743,
+    757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988, 1007, 1026, 1046,
+    1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343, 1369, 1396, 1423,
+    1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
 ];
 
 fn dc_quant(qindex: i32, delta_q: i32, bit_depth: u8) -> i32 {
     let idx = (qindex + delta_q).clamp(0, 255) as usize;
     let base = i32::from(DC_QLOOKUP_8[idx]);
     match bit_depth {
-        10 => if idx == 0 { 4 } else { base * 4 },
-        12 => if idx == 0 { 4 } else { base * 16 },
+        10 => {
+            if idx == 0 {
+                4
+            } else {
+                base * 4
+            }
+        }
+        12 => {
+            if idx == 0 {
+                4
+            } else {
+                base * 16
+            }
+        }
         _ => base,
     }
 }
@@ -1373,8 +1383,20 @@ fn ac_quant(qindex: i32, delta_q: i32, bit_depth: u8) -> i32 {
     let idx = (qindex + delta_q).clamp(0, 255) as usize;
     let base = i32::from(AC_QLOOKUP_8[idx]);
     match bit_depth {
-        10 => if idx == 0 { 4 } else { base * 4 },
-        12 => if idx == 0 { 4 } else { base * 16 },
+        10 => {
+            if idx == 0 {
+                4
+            } else {
+                base * 4
+            }
+        }
+        12 => {
+            if idx == 0 {
+                4
+            } else {
+                base * 16
+            }
+        }
         _ => base,
     }
 }
@@ -1648,12 +1670,12 @@ fn parse_frame_header(payload: &[u8], seq: &Av1SequenceHeader) -> R<FrameHeader>
         } else {
             r.bool_flag()?
         };
-        error_resilient_mode = if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame)
-        {
-            true
-        } else {
-            r.bool_flag()?
-        };
+        error_resilient_mode =
+            if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame) {
+                true
+            } else {
+                r.bool_flag()?
+            };
         disable_cdf_update = r.bool_flag()?;
         allow_screen_content_tools = if seq.seq_force_screen_content_tools == 2 {
             r.bool_flag()?
@@ -1785,12 +1807,11 @@ fn parse_frame_header(payload: &[u8], seq: &Av1SequenceHeader) -> R<FrameHeader>
         }
     }
 
-    let disable_frame_end_update_cdf =
-        if seq.reduced_still_picture_header || disable_cdf_update {
-            true
-        } else {
-            r.bool_flag()?
-        };
+    let disable_frame_end_update_cdf = if seq.reduced_still_picture_header || disable_cdf_update {
+        true
+    } else {
+        r.bool_flag()?
+    };
 
     let mi_cols = 2 * width.div_ceil(8);
     let mi_rows = 2 * height.div_ceil(8);
@@ -2392,7 +2413,13 @@ fn forward_dct_2d(res: &[i32], w: usize, h: usize) -> Vec<i32> {
     out
 }
 
-fn inverse_tx_2d(dequant: &[i32], w: usize, h: usize, tx_type: u8, coded_lossless: bool) -> Vec<i32> {
+fn inverse_tx_2d(
+    dequant: &[i32],
+    w: usize,
+    h: usize,
+    tx_type: u8,
+    coded_lossless: bool,
+) -> Vec<i32> {
     if coded_lossless && w == 4 && h == 4 {
         let mut arr = [0i32; 16];
         arr.copy_from_slice(&dequant[..16]);
@@ -2484,9 +2511,9 @@ fn diagonal_scan(w: usize, h: usize) -> Vec<(usize, usize)> {
 
 const SM_WEIGHTS: [u16; 64] = [
     // Weight lookup table indexed by block length (AV1 Spec 7.11.2.5)
-    255, 149, 85, 64, 255, 197, 146, 105, 73, 50, 37, 32, 255, 225, 196, 170, 145, 123, 102, 84,
-    68, 54, 43, 33, 26, 20, 17, 16, 255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111,
-    101, 92, 83, 74, 66, 59, 52, 45, 39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8, 8, 8, 8, 8,
+    255, 149, 85, 64, 255, 197, 146, 105, 73, 50, 37, 32, 255, 225, 196, 170, 145, 123, 102, 84, 68,
+    54, 43, 33, 26, 20, 17, 16, 255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111, 101,
+    92, 83, 74, 66, 59, 52, 45, 39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8, 8, 8, 8, 8,
 ];
 
 fn sm_weight(len: usize, pos: usize) -> i32 {
@@ -3011,7 +3038,8 @@ impl<'a> TileDecodeState<'a> {
             d + (2u32 << (class - 1))
         };
         let fr = if !self.hdr.force_integer_mv {
-            self.ec.read_symbol(&mut self.cdfs.mv_fr[comp][usize::from(class == 0)]) as u32
+            self.ec
+                .read_symbol(&mut self.cdfs.mv_fr[comp][usize::from(class == 0)]) as u32
         } else {
             0
         };
@@ -3060,7 +3088,8 @@ impl<'a> TileDecodeState<'a> {
 
         let sx = usize::from(self.seq.subsampling_x);
         let sy = usize::from(self.seq.subsampling_y);
-        let has_chroma = !self.seq.monochrome && ((((c + mi_w) & sx) == 0) && (((r + mi_h) & sy) == 0));
+        let has_chroma =
+            !self.seq.monochrome && ((((c + mi_w) & sx) == 0) && (((r + mi_h) & sy) == 0));
 
         let mut y_mode = DC_PRED;
         let mut uv_mode = DC_PRED;
@@ -3082,22 +3111,27 @@ impl<'a> TileDecodeState<'a> {
             };
             y_mode = if frame_is_intra {
                 self.ec
-                    .read_symbol(&mut self.cdfs.kf_y_mode[above_mode][left_mode]) as u8
+                    .read_symbol(&mut self.cdfs.kf_y_mode[above_mode][left_mode])
+                    as u8
             } else {
                 self.ec
                     .read_symbol(&mut self.cdfs.y_mode[bsize.size_group()]) as u8
             };
             if (V_PRED..=D67_PRED).contains(&y_mode) && bw >= 8 && bh >= 8 {
-                let _delta = self.ec.read_symbol(&mut self.cdfs.angle_delta[(y_mode - V_PRED) as usize]);
+                let _delta = self
+                    .ec
+                    .read_symbol(&mut self.cdfs.angle_delta[(y_mode - V_PRED) as usize]);
             }
             if has_chroma {
                 let cfl_allowed = bw <= 32 && bh <= 32;
                 uv_mode = if cfl_allowed {
                     self.ec
-                        .read_symbol(&mut self.cdfs.uv_mode_cfl[y_mode.min(12) as usize]) as u8
+                        .read_symbol(&mut self.cdfs.uv_mode_cfl[y_mode.min(12) as usize])
+                        as u8
                 } else {
                     self.ec
-                        .read_symbol(&mut self.cdfs.uv_mode_no_cfl[y_mode.min(12) as usize]) as u8
+                        .read_symbol(&mut self.cdfs.uv_mode_no_cfl[y_mode.min(12) as usize])
+                        as u8
                 };
                 if uv_mode == UV_CFL_PRED {
                     let sign_idx = self.ec.read_symbol(&mut self.cdfs.cfl_sign);
@@ -3111,7 +3145,10 @@ impl<'a> TileDecodeState<'a> {
                         let a = self.ec.read_symbol(&mut self.cdfs.cfl_alpha[1]) as i32 + 1;
                         cfl_alpha_v = if sign_v == 1 { -a } else { a };
                     }
-                } else if (V_PRED..=D67_PRED).contains(&uv_mode) && (bw >> sx) >= 8 && (bh >> sy) >= 8 {
+                } else if (V_PRED..=D67_PRED).contains(&uv_mode)
+                    && (bw >> sx) >= 8
+                    && (bh >> sy) >= 8
+                {
                     let _delta = self
                         .ec
                         .read_symbol(&mut self.cdfs.angle_delta[(uv_mode - V_PRED) as usize]);
@@ -3235,7 +3272,8 @@ impl<'a> TileDecodeState<'a> {
                     );
                     for y in 0..tx_h {
                         for x in 0..tx_w {
-                            self.y_plane[(py + y) * self.y_stride + px + x] = pred_buf[y * tx_w + x];
+                            self.y_plane[(py + y) * self.y_stride + px + x] =
+                                pred_buf[y * tx_w + x];
                         }
                     }
                 }
@@ -3245,8 +3283,8 @@ impl<'a> TileDecodeState<'a> {
                         for y in 0..tx_h {
                             for x in 0..tx_w {
                                 let dst = &mut self.y_plane[(py + y) * self.y_stride + px + x];
-                                *dst = (i32::from(*dst) + res[y * tx_w + x]).clamp(0, max_val)
-                                    as u16;
+                                *dst =
+                                    (i32::from(*dst) + res[y * tx_w + x]).clamp(0, max_val) as u16;
                             }
                         }
                     }
@@ -3356,7 +3394,8 @@ impl<'a> TileDecodeState<'a> {
                                         for x in 0..ctw {
                                             let ly = ((py + y) << sy).min(self.hdr.mi_rows * 4 - 1);
                                             let lx = ((px + x) << sx).min(self.y_stride - 1);
-                                            let v = i32::from(self.y_plane[ly * self.y_stride + lx]);
+                                            let v =
+                                                i32::from(self.y_plane[ly * self.y_stride + lx]);
                                             luma_sub[y * ctw + x] = v;
                                             sum += i64::from(v);
                                         }
@@ -3364,8 +3403,8 @@ impl<'a> TileDecodeState<'a> {
                                     let avg = (sum / (ctw * cth) as i64) as i32;
                                     for i in 0..(ctw * cth) {
                                         let delta = ((luma_sub[i] - avg) * alpha + 4) >> 3;
-                                        cpred[i] = (i32::from(cpred[i]) + delta).clamp(0, max_val)
-                                            as u16;
+                                        cpred[i] =
+                                            (i32::from(cpred[i]) + delta).clamp(0, max_val) as u16;
                                     }
                                 }
                             }
@@ -3404,8 +3443,7 @@ impl<'a> TileDecodeState<'a> {
                                         if px + x >= self.c_w {
                                             break;
                                         }
-                                        let dst =
-                                            &mut dst_plane[(py + y) * self.c_stride + px + x];
+                                        let dst = &mut dst_plane[(py + y) * self.c_stride + px + x];
                                         *dst = (i32::from(*dst) + res[y * ctw + x])
                                             .clamp(0, max_val)
                                             as u16;
@@ -3436,9 +3474,9 @@ impl<'a> TileDecodeState<'a> {
             DCT_DCT
         } else {
             let set_idx = usize::from(txs_ctx > 0);
-            self.ec.read_symbol(
-                &mut self.cdfs.tx_type_intra[set_idx][intra_mode.min(12) as usize],
-            ) as u8
+            self.ec
+                .read_symbol(&mut self.cdfs.tx_type_intra[set_idx][intra_mode.min(12) as usize])
+                as u8
         };
 
         let area_class = tx_size.eob_area_class();
@@ -3587,9 +3625,7 @@ struct PendingAv1Frame {
 
 impl PendingAv1Frame {
     fn resident_bytes(&self) -> u64 {
-        let planes = ((self.y_plane.capacity()
-            + self.u_plane.capacity()
-            + self.v_plane.capacity())
+        let planes = ((self.y_plane.capacity() + self.u_plane.capacity() + self.v_plane.capacity())
             * 2) as u64;
         let cdf_count = 1 + usize::from(self.saved_cdfs.is_some());
         planes.saturating_add((cdf_count * std::mem::size_of::<TileCdfs>()) as u64)
@@ -3746,7 +3782,10 @@ impl Av1Decoder {
             match obu.obu_type {
                 OBU_SEQUENCE_HEADER => {
                     let seq = parse_sequence_header_payload(obu.payload)?;
-                    admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
+                    admit(
+                        self.resident_bytes()
+                            .saturating_add(av1_working_bytes(&seq)),
+                    )?;
                     self.seq = Some(seq);
                 }
                 OBU_TEMPORAL_DELIMITER => {
@@ -3757,7 +3796,9 @@ impl Av1Decoder {
                     let seq = self
                         .seq
                         .as_ref()
-                        .ok_or_else(|| "AV1 frame header arrived before sequence header".to_string())?
+                        .ok_or_else(|| {
+                            "AV1 frame header arrived before sequence header".to_string()
+                        })?
                         .clone();
                     self.pending_frame = None;
                     let hdr = parse_frame_header(obu.payload, &seq)?;
@@ -3765,9 +3806,14 @@ impl Av1Decoder {
                         let slot = hdr.frame_to_show_map_idx;
                         let ref_pic = self.refs[slot]
                             .as_ref()
-                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?
+                            .ok_or_else(|| {
+                                "AV1 show_existing_frame references an empty slot".to_string()
+                            })?
                             .clone();
-                        admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
+                        admit(
+                            self.resident_bytes()
+                                .saturating_add(av1_working_bytes(&seq)),
+                        )?;
                         emit(crop_ref_for_display(&ref_pic))?;
                         self.pending_header = None;
                     } else {
@@ -3781,14 +3827,19 @@ impl Av1Decoder {
                         .ok_or_else(|| "AV1 tile group arrived before sequence header".to_string())?
                         .clone();
                     let mut pf = if let Some(in_progress) = self.pending_frame.take() {
-                        admit(self.resident_bytes().saturating_add(in_progress.resident_bytes()))?;
+                        admit(
+                            self.resident_bytes()
+                                .saturating_add(in_progress.resident_bytes()),
+                        )?;
                         in_progress
                     } else {
-                        let hdr = self
-                            .pending_header
-                            .take()
-                            .ok_or_else(|| "AV1 tile group arrived without a frame header".to_string())?;
-                        admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
+                        let hdr = self.pending_header.take().ok_or_else(|| {
+                            "AV1 tile group arrived without a frame header".to_string()
+                        })?;
+                        admit(
+                            self.resident_bytes()
+                                .saturating_add(av1_working_bytes(&seq)),
+                        )?;
                         self.start_pending_frame(seq, hdr)?
                     };
                     let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
@@ -3817,16 +3868,26 @@ impl Av1Decoder {
                         let slot = hdr.frame_to_show_map_idx;
                         let ref_pic = self.refs[slot]
                             .as_ref()
-                            .ok_or_else(|| "AV1 show_existing_frame references an empty slot".to_string())?
+                            .ok_or_else(|| {
+                                "AV1 show_existing_frame references an empty slot".to_string()
+                            })?
                             .clone();
-                        admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
+                        admit(
+                            self.resident_bytes()
+                                .saturating_add(av1_working_bytes(&seq)),
+                        )?;
                         emit(crop_ref_for_display(&ref_pic))?;
                     } else {
-                        admit(self.resident_bytes().saturating_add(av1_working_bytes(&seq)))?;
-                        let tile_data = obu
-                            .payload
-                            .get(hdr.header_bytes_consumed..)
-                            .ok_or_else(|| "AV1 frame OBU truncated before tile data".to_string())?;
+                        admit(
+                            self.resident_bytes()
+                                .saturating_add(av1_working_bytes(&seq)),
+                        )?;
+                        let tile_data =
+                            obu.payload
+                                .get(hdr.header_bytes_consumed..)
+                                .ok_or_else(|| {
+                                    "AV1 frame OBU truncated before tile data".to_string()
+                                })?;
                         let mut pf = self.start_pending_frame(seq, hdr)?;
                         let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
                         self.decode_tile_group_into(&mut pf, tile_data)?;
@@ -3850,11 +3911,7 @@ impl Av1Decoder {
         Ok(())
     }
 
-    fn start_pending_frame(
-        &self,
-        seq: Av1SequenceHeader,
-        hdr: FrameHeader,
-    ) -> R<PendingAv1Frame> {
+    fn start_pending_frame(&self, seq: Av1SequenceHeader, hdr: FrameHeader) -> R<PendingAv1Frame> {
         let num_tiles = hdr.tile_cols.saturating_mul(hdr.tile_rows);
         if num_tiles == 0 {
             return Err("AV1 frame declares zero tiles".into());
@@ -3915,11 +3972,7 @@ impl Av1Decoder {
         })
     }
 
-    fn decode_tile_group_into(
-        &self,
-        pf: &mut PendingAv1Frame,
-        tile_data: &[u8],
-    ) -> R<()> {
+    fn decode_tile_group_into(&self, pf: &mut PendingAv1Frame, tile_data: &[u8]) -> R<()> {
         let num_tiles = pf.hdr.tile_cols.saturating_mul(pf.hdr.tile_rows);
         let mut r = BitReader::new(tile_data);
         let (tg_start, tg_end) = if num_tiles > 1 {
@@ -4173,7 +4226,7 @@ pub fn encode_sequence_header_obu(cfg: &Av1EncodeConfig) -> R<(Vec<u8>, Av1Seque
     w.bit(false); // enable_superres
     w.bit(false); // enable_cdef
     w.bit(false); // enable_restoration
-    // color_config()
+                  // color_config()
     w.bit(cfg.bit_depth >= 10); // high_bitdepth
     if profile == 2 && cfg.bit_depth >= 10 {
         w.bit(cfg.bit_depth == 12); // twelve_bit
@@ -4372,8 +4425,8 @@ fn encode_partition(
     };
     if bsize == BlockSize::B4x4 {
         encode_intra_block(
-            ec, cdfs, cfg, mi_rows, mi_cols, r, c, bsize, y_src, u_src, v_src, y_rec, u_rec,
-            v_rec, y_stride, c_stride, c_w, c_h,
+            ec, cdfs, cfg, mi_rows, mi_cols, r, c, bsize, y_src, u_src, v_src, y_rec, u_rec, v_rec,
+            y_stride, c_stride, c_w, c_h,
         );
         return;
     }
@@ -4394,8 +4447,8 @@ fn encode_partition(
             ec.encode_symbol(PARTITION_NONE, &mut cdfs.partition_10[ctx]);
         }
         encode_intra_block(
-            ec, cdfs, cfg, mi_rows, mi_cols, r, c, bsize, y_src, u_src, v_src, y_rec, u_rec,
-            v_rec, y_stride, c_stride, c_w, c_h,
+            ec, cdfs, cfg, mi_rows, mi_cols, r, c, bsize, y_src, u_src, v_src, y_rec, u_rec, v_rec,
+            y_stride, c_stride, c_w, c_h,
         );
         return;
     }
@@ -4418,12 +4471,44 @@ fn encode_partition(
         y_stride, c_stride, c_w, c_h,
     );
     encode_partition(
-        ec, cdfs, cfg, mi_rows, mi_cols, r, c + half_w, sub, y_src, u_src, v_src, y_rec, u_rec,
-        v_rec, y_stride, c_stride, c_w, c_h,
+        ec,
+        cdfs,
+        cfg,
+        mi_rows,
+        mi_cols,
+        r,
+        c + half_w,
+        sub,
+        y_src,
+        u_src,
+        v_src,
+        y_rec,
+        u_rec,
+        v_rec,
+        y_stride,
+        c_stride,
+        c_w,
+        c_h,
     );
     encode_partition(
-        ec, cdfs, cfg, mi_rows, mi_cols, r + half_h, c, sub, y_src, u_src, v_src, y_rec, u_rec,
-        v_rec, y_stride, c_stride, c_w, c_h,
+        ec,
+        cdfs,
+        cfg,
+        mi_rows,
+        mi_cols,
+        r + half_h,
+        c,
+        sub,
+        y_src,
+        u_src,
+        v_src,
+        y_rec,
+        u_rec,
+        v_rec,
+        y_stride,
+        c_stride,
+        c_w,
+        c_h,
     );
     encode_partition(
         ec,
@@ -4477,7 +4562,10 @@ fn encode_intra_block(
 
     // Encode skip = false, y_mode = DC_PRED, uv_mode = DC_PRED
     ec.encode_symbol(0, &mut cdfs.skip[0]);
-    ec.encode_symbol(DC_PRED as usize, &mut cdfs.kf_y_mode[DC_PRED as usize][DC_PRED as usize]);
+    ec.encode_symbol(
+        DC_PRED as usize,
+        &mut cdfs.kf_y_mode[DC_PRED as usize][DC_PRED as usize],
+    );
     if has_chroma {
         let cfl_allowed = bw <= 32 && bh <= 32;
         if cfl_allowed {
@@ -4523,8 +4611,8 @@ fn encode_intra_block(
             );
             for y in 0..th {
                 for x in 0..tw {
-                    res[y * tw + x] =
-                        i32::from(y_src[(py + y) * y_stride + px + x]) - i32::from(pred[y * tw + x]);
+                    res[y * tw + x] = i32::from(y_src[(py + y) * y_stride + px + x])
+                        - i32::from(pred[y * tw + x]);
                 }
             }
             let coeffs = if coded_lossless {
@@ -4693,9 +4781,9 @@ pub fn encode_keyframe_obu(
     hdr.bit(false); // disable_cdf_update
     hdr.bit(false); // allow_screen_content_tools
     hdr.bit(false); // frame_size_override_flag
-    // render_size()
+                    // render_size()
     hdr.bit(false); // render_and_frame_size_different
-    // disable_frame_end_update_cdf
+                    // disable_frame_end_update_cdf
     hdr.bit(true);
     // tile_info(): 1x1 uniform tile
     let sb_cols = mi_cols.div_ceil(16);
@@ -4726,9 +4814,9 @@ pub fn encode_keyframe_obu(
         hdr.bit(false); // DeltaQUAc
     }
     hdr.bit(false); // using_qmatrix
-    // segmentation_params()
+                    // segmentation_params()
     hdr.bit(false); // segmentation_enabled
-    // delta_q_params()
+                    // delta_q_params()
     if cfg.base_q_idx > 0 {
         hdr.bit(false); // delta_q_present
     }
@@ -4829,7 +4917,9 @@ mod tests {
     fn daala_ec_round_trips_symbols_bools_and_golomb() {
         let mut enc = EcEncoder::new(false);
         let mut ecdf = uniform_cdf::<14>();
-        let syms = [0usize, 12, 5, 3, 12, 0, 7, 1, 9, 11, 4, 2, 8, 6, 10, 0, 0, 12];
+        let syms = [
+            0usize, 12, 5, 3, 12, 0, 7, 1, 9, 11, 4, 2, 8, 6, 10, 0, 0, 12,
+        ];
         for &s in &syms {
             enc.encode_symbol(s, &mut ecdf);
         }
@@ -4859,10 +4949,10 @@ mod tests {
     #[test]
     fn av1_lossless_round_trips_8bit_10bit_and_12bit_exact_with_color_metadata() {
         for (bit_depth, matrix, primaries, transfer, sx, sy) in [
-            (8u8, 6u8, 6u8, 6u8, true, true),      // 8-bit 4:2:0 BT.601
-            (10u8, 1u8, 1u8, 1u8, true, true),     // 10-bit 4:2:0 BT.709
-            (10u8, 9u8, 9u8, 16u8, false, false),  // 10-bit 4:4:4 BT.2020 PQ
-            (12u8, 9u8, 9u8, 14u8, true, true),    // 12-bit 4:2:0 BT.2020
+            (8u8, 6u8, 6u8, 6u8, true, true),     // 8-bit 4:2:0 BT.601
+            (10u8, 1u8, 1u8, 1u8, true, true),    // 10-bit 4:2:0 BT.709
+            (10u8, 9u8, 9u8, 16u8, false, false), // 10-bit 4:4:4 BT.2020 PQ
+            (12u8, 9u8, 9u8, 14u8, true, true),   // 12-bit 4:2:0 BT.2020
         ] {
             let w = 24usize;
             let h = 16usize;
@@ -4870,13 +4960,21 @@ mod tests {
             let cw = w.div_ceil(1 << usize::from(sx));
             let ch = h.div_ceil(1 << usize::from(sy));
             let y: Vec<u16> = (0..w * h)
-                .map(|i| ((((i * 37 + 13) % (w * h)) as u32 * u32::from(max_v)) / (w * h) as u32) as u16)
+                .map(|i| {
+                    ((((i * 37 + 13) % (w * h)) as u32 * u32::from(max_v)) / (w * h) as u32) as u16
+                })
                 .collect();
             let u: Vec<u16> = (0..cw * ch)
-                .map(|i| ((((i * 19 + 5) % (cw * ch)) as u32 * u32::from(max_v)) / (cw * ch) as u32) as u16)
+                .map(|i| {
+                    ((((i * 19 + 5) % (cw * ch)) as u32 * u32::from(max_v)) / (cw * ch) as u32)
+                        as u16
+                })
                 .collect();
             let v: Vec<u16> = (0..cw * ch)
-                .map(|i| ((((i * 29 + 11) % (cw * ch)) as u32 * u32::from(max_v)) / (cw * ch) as u32) as u16)
+                .map(|i| {
+                    ((((i * 29 + 11) % (cw * ch)) as u32 * u32::from(max_v)) / (cw * ch) as u32)
+                        as u16
+                })
                 .collect();
 
             let cfg = Av1EncodeConfig {
@@ -4893,8 +4991,8 @@ mod tests {
                 base_q_idx: 0,
                 frame_rate: Some((30000, 1001)),
             };
-            let (av1c, samples) = encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())])
-                .expect("AV1 encode");
+            let (av1c, samples) =
+                encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())]).expect("AV1 encode");
 
             // Also confirm crate::hevc_av1 parses our av1C & sequence header cleanly!
             let parsed_av1c = crate::hevc_av1::parse_av1c(&av1c).expect("hevc_av1 parse_av1c");
@@ -4903,10 +5001,14 @@ mod tests {
             let mut dec = Av1Decoder::new();
             dec.load_av1c(&av1c).expect("load av1c");
             let mut decoded = Vec::new();
-            dec.decode_temporal_unit(&samples[0], |_| Ok(()), |f| {
-                decoded.push(f);
-                Ok(())
-            })
+            dec.decode_temporal_unit(
+                &samples[0],
+                |_| Ok(()),
+                |f| {
+                    decoded.push(f);
+                    Ok(())
+                },
+            )
             .expect("AV1 decode");
             assert_eq!(decoded.len(), 1);
             let f = &decoded[0];
@@ -4924,9 +5026,7 @@ mod tests {
     fn av1_lossy_dct_and_ivf_mux_round_trip() {
         let w = 32usize;
         let h = 32usize;
-        let y: Vec<u16> = (0..w * h)
-            .map(|i| 40 + ((i % w) as u16) * 5)
-            .collect();
+        let y: Vec<u16> = (0..w * h).map(|i| 40 + ((i % w) as u16) * 5).collect();
         let u = vec![128u16; (w / 2) * (h / 2)];
         let v = vec![160u16; (w / 2) * (h / 2)];
         let mut cfg = Av1EncodeConfig::lossless(w, h, 8);
@@ -4934,14 +5034,27 @@ mod tests {
         let (_av1c, samples) = encode_av1_stream(&cfg, &[(y.clone(), u, v)]).unwrap();
         let ivf = write_ivf(w, h, 24, 1, &samples).unwrap();
         let hdr = parse_ivf_header(&ivf).unwrap();
-        assert_eq!((hdr.width, hdr.height, hdr.timebase_den, hdr.timebase_num, hdr.frame_count), (w, h, 24, 1, 1));
+        assert_eq!(
+            (
+                hdr.width,
+                hdr.height,
+                hdr.timebase_den,
+                hdr.timebase_num,
+                hdr.frame_count
+            ),
+            (w, h, 24, 1, 1)
+        );
         let frame_len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
         let mut dec = Av1Decoder::new();
         let mut frames = Vec::new();
-        dec.decode_temporal_unit(&ivf[44..44 + frame_len], |_| Ok(()), |f| {
-            frames.push(f);
-            Ok(())
-        })
+        dec.decode_temporal_unit(
+            &ivf[44..44 + frame_len],
+            |_| Ok(()),
+            |f| {
+                frames.push(f);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(frames.len(), 1);
         let max_err = frames[0]
@@ -5112,7 +5225,14 @@ mod tests {
                     }
                     let coeffs = forward_wht4x4(&res);
                     let rec_res = encode_tx_block_coeffs(
-                        ec, cdfs, 0, TxSize::Tx4x4, &coeffs, q_dc, q_ac, true,
+                        ec,
+                        cdfs,
+                        0,
+                        TxSize::Tx4x4,
+                        &coeffs,
+                        q_dc,
+                        q_ac,
+                        true,
                     );
                     for y in 0..4 {
                         for x in 0..4 {
@@ -5164,13 +5284,21 @@ mod tests {
                             }
                             let coeffs = forward_wht4x4(&cres);
                             let rec_res = encode_tx_block_coeffs(
-                                ec, cdfs, plane_idx, TxSize::Tx4x4, &coeffs, q_dc, q_ac, true,
+                                ec,
+                                cdfs,
+                                plane_idx,
+                                TxSize::Tx4x4,
+                                &coeffs,
+                                q_dc,
+                                q_ac,
+                                true,
                             );
                             for y in 0..4 {
                                 for x in 0..4 {
                                     rec_plane[(py + y) * c_stride + px + x] =
                                         (i32::from(cpred[y * 4 + x]) + rec_res[y * 4 + x])
-                                            .clamp(0, max_val) as u16;
+                                            .clamp(0, max_val)
+                                            as u16;
                                 }
                             }
                         }
@@ -5200,20 +5328,92 @@ mod tests {
         }
         let sub = bsize.subsize(PARTITION_SPLIT).unwrap_or(BlockSize::B4x4);
         encode_partition_in_tile(
-            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r, c, sub,
-            y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+            ec,
+            cdfs,
+            cfg,
+            mi_rows,
+            mi_cols,
+            tile_mi_row_start,
+            tile_mi_col_start,
+            r,
+            c,
+            sub,
+            y_src,
+            u_src,
+            v_src,
+            y_rec,
+            u_rec,
+            v_rec,
+            y_stride,
+            c_stride,
+            c_w,
+            c_h,
         );
         encode_partition_in_tile(
-            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r, c + half_w,
-            sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+            ec,
+            cdfs,
+            cfg,
+            mi_rows,
+            mi_cols,
+            tile_mi_row_start,
+            tile_mi_col_start,
+            r,
+            c + half_w,
+            sub,
+            y_src,
+            u_src,
+            v_src,
+            y_rec,
+            u_rec,
+            v_rec,
+            y_stride,
+            c_stride,
+            c_w,
+            c_h,
         );
         encode_partition_in_tile(
-            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r + half_h, c,
-            sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+            ec,
+            cdfs,
+            cfg,
+            mi_rows,
+            mi_cols,
+            tile_mi_row_start,
+            tile_mi_col_start,
+            r + half_h,
+            c,
+            sub,
+            y_src,
+            u_src,
+            v_src,
+            y_rec,
+            u_rec,
+            v_rec,
+            y_stride,
+            c_stride,
+            c_w,
+            c_h,
         );
         encode_partition_in_tile(
-            ec, cdfs, cfg, mi_rows, mi_cols, tile_mi_row_start, tile_mi_col_start, r + half_h,
-            c + half_w, sub, y_src, u_src, v_src, y_rec, u_rec, v_rec, y_stride, c_stride, c_w, c_h,
+            ec,
+            cdfs,
+            cfg,
+            mi_rows,
+            mi_cols,
+            tile_mi_row_start,
+            tile_mi_col_start,
+            r + half_h,
+            c + half_w,
+            sub,
+            y_src,
+            u_src,
+            v_src,
+            y_rec,
+            u_rec,
+            v_rec,
+            y_stride,
+            c_stride,
+            c_w,
+            c_h,
         );
     }
 
@@ -5242,40 +5442,54 @@ mod tests {
         let u_b: Vec<u16> = (0..cw * ch).map(|i| (40 + (i * 29) % 170) as u16).collect();
         let v_b: Vec<u16> = (0..cw * ch).map(|i| (50 + (i * 31) % 160) as u16).collect();
 
-        let build_intra_only = |y: &[u16], u: &[u16], v: &[u16], refresh_flags: u8| -> (Vec<u8>, Box<TileCdfs>) {
-            let mut hdr = BitWriter::new();
-            hdr.bit(false); // show_existing_frame
-            hdr.u(2, u32::from(INTRA_ONLY_FRAME));
-            hdr.bit(false); // show_frame
-            hdr.bit(false); // showable_frame
-            hdr.bit(false); // error_resilient_mode
-            hdr.bit(false); // disable_cdf_update
-            hdr.bit(false); // allow_screen_content_tools
-            hdr.bit(false); // frame_size_override
-            hdr.u(8, u32::from(refresh_flags));
-            hdr.bit(false); // render_and_frame_size_different
-            hdr.bit(false); // disable_frame_end_update_cdf = false -> save CDFs!
-            // tile_info (1x1)
-            hdr.bit(true);
-            // quantization_params (lossless)
-            hdr.u(8, 0);
-            hdr.bit(false);
-            hdr.bit(false);
-            hdr.bit(false);
-            hdr.bit(false);
-            // segmentation_params
-            hdr.bit(false);
-            // reduced_tx_set
-            hdr.bit(true);
-            hdr.byte_align();
+        let build_intra_only =
+            |y: &[u16], u: &[u16], v: &[u16], refresh_flags: u8| -> (Vec<u8>, Box<TileCdfs>) {
+                let mut hdr = BitWriter::new();
+                hdr.bit(false); // show_existing_frame
+                hdr.u(2, u32::from(INTRA_ONLY_FRAME));
+                hdr.bit(false); // show_frame
+                hdr.bit(false); // showable_frame
+                hdr.bit(false); // error_resilient_mode
+                hdr.bit(false); // disable_cdf_update
+                hdr.bit(false); // allow_screen_content_tools
+                hdr.bit(false); // frame_size_override
+                hdr.u(8, u32::from(refresh_flags));
+                hdr.bit(false); // render_and_frame_size_different
+                hdr.bit(false); // disable_frame_end_update_cdf = false -> save CDFs!
+                                // tile_info (1x1)
+                hdr.bit(true);
+                // quantization_params (lossless)
+                hdr.u(8, 0);
+                hdr.bit(false);
+                hdr.bit(false);
+                hdr.bit(false);
+                hdr.bit(false);
+                // segmentation_params
+                hdr.bit(false);
+                // reduced_tx_set
+                hdr.bit(true);
+                hdr.byte_align();
 
-            let (tile_bytes, cdfs) = encode_tile_region_lossless(
-                &cfg, 4, 4, 0, 4, 0, 4, y, u, v, 16, 8, 8, &TileCdfs::new_default_boxed(),
-            );
-            let mut payload = hdr.into_bytes();
-            payload.extend_from_slice(&tile_bytes);
-            (wrap_obu(OBU_FRAME, &payload), cdfs)
-        };
+                let (tile_bytes, cdfs) = encode_tile_region_lossless(
+                    &cfg,
+                    4,
+                    4,
+                    0,
+                    4,
+                    0,
+                    4,
+                    y,
+                    u,
+                    v,
+                    16,
+                    8,
+                    8,
+                    &TileCdfs::new_default_boxed(),
+                );
+                let mut payload = hdr.into_bytes();
+                payload.extend_from_slice(&tile_bytes);
+                (wrap_obu(OBU_FRAME, &payload), cdfs)
+            };
 
         let (obu_a, cdfs_slot0) = build_intra_only(&y_a, &u_a, &v_a, 1 << 0);
         let (obu_b, cdfs_slot3) = build_intra_only(&y_b, &u_b, &v_b, 1 << 3);
@@ -5287,31 +5501,33 @@ mod tests {
         // Build Frame C: INTER_FRAME with primary_ref_frame = 0, ref_frame_idx = [3, 0, 0, 0, 0, 0, 0].
         // Encode a 16x16 intra-coded block (is_inter = 0) inside the INTER_FRAME using slot 3's CDFs
         // so that decoding uses the adapted txb_skip / eob / coeff CDFs from slot 3.
-        let y_c: Vec<u16> = (0..w * h).map(|i| (20 + (i * 53 + 7) % 210) as u16).collect();
+        let y_c: Vec<u16> = (0..w * h)
+            .map(|i| (20 + (i * 53 + 7) % 210) as u16)
+            .collect();
         let u_c: Vec<u16> = (0..cw * ch).map(|i| (60 + (i * 17) % 140) as u16).collect();
         let v_c: Vec<u16> = (0..cw * ch).map(|i| (70 + (i * 23) % 130) as u16).collect();
 
         let mut hdr_c = BitWriter::new();
         hdr_c.bit(false); // show_existing_frame
         hdr_c.u(2, u32::from(INTER_FRAME));
-        hdr_c.bit(true);  // show_frame
+        hdr_c.bit(true); // show_frame
         hdr_c.bit(false); // error_resilient_mode
         hdr_c.bit(false); // disable_cdf_update
         hdr_c.bit(false); // allow_screen_content_tools
         hdr_c.bit(false); // frame_size_override
-        hdr_c.u(3, 0);    // primary_ref_frame = 0 -> MUST map through ref_frame_idx[0] == 3!
+        hdr_c.u(3, 0); // primary_ref_frame = 0 -> MUST map through ref_frame_idx[0] == 3!
         hdr_c.u(8, 1 << 4); // refresh slot 4
-        // ref_frame_idx[0..7] = [3, 0, 0, 0, 0, 0, 0]
+                            // ref_frame_idx[0..7] = [3, 0, 0, 0, 0, 0, 0]
         hdr_c.u(3, 3);
         for _ in 1..7 {
             hdr_c.u(3, 0);
         }
         hdr_c.bit(false); // render_and_frame_size_different
         hdr_c.bit(false); // allow_high_precision_mv
-        hdr_c.bit(true);  // is_filter_switchable
+        hdr_c.bit(true); // is_filter_switchable
         hdr_c.bit(false); // is_motion_mode_switchable
         hdr_c.bit(false); // disable_frame_end_update_cdf
-        // tile_info (1x1)
+                          // tile_info (1x1)
         hdr_c.bit(true);
         // quantization_params (lossless)
         hdr_c.u(8, 0);
@@ -5355,7 +5571,19 @@ mod tests {
             for tx in (0..16).step_by(4) {
                 let mut pred = [0u16; 16];
                 predict_intra_block(
-                    &y_rec_c, 16, 16, 16, tx, ty, 4, 4, DC_PRED, 8, ty > 0, tx > 0, &mut pred,
+                    &y_rec_c,
+                    16,
+                    16,
+                    16,
+                    tx,
+                    ty,
+                    4,
+                    4,
+                    DC_PRED,
+                    8,
+                    ty > 0,
+                    tx > 0,
+                    &mut pred,
                 );
                 let mut res = [0i32; 16];
                 for py in 0..4 {
@@ -5366,12 +5594,20 @@ mod tests {
                 }
                 let coeff = forward_wht4x4(&res);
                 let rec_res = encode_tx_block_coeffs(
-                    &mut ec_c, &mut cdfs_c, 0, TxSize::Tx4x4, &coeff, q_dc_c, q_ac_c, true,
+                    &mut ec_c,
+                    &mut cdfs_c,
+                    0,
+                    TxSize::Tx4x4,
+                    &coeff,
+                    q_dc_c,
+                    q_ac_c,
+                    true,
                 );
                 for py in 0..4 {
                     for px in 0..4 {
                         y_rec_c[(ty + py) * 16 + tx + px] =
-                            (i32::from(pred[py * 4 + px]) + rec_res[py * 4 + px]).clamp(0, 255) as u16;
+                            (i32::from(pred[py * 4 + px]) + rec_res[py * 4 + px]).clamp(0, 255)
+                                as u16;
                     }
                 }
             }
@@ -5384,7 +5620,19 @@ mod tests {
                 for tx in (0..8).step_by(4) {
                     let mut pred = [0u16; 16];
                     predict_intra_block(
-                        rec, 8, 8, 8, tx, ty, 4, 4, DC_PRED, 8, ty > 0, tx > 0, &mut pred,
+                        rec,
+                        8,
+                        8,
+                        8,
+                        tx,
+                        ty,
+                        4,
+                        4,
+                        DC_PRED,
+                        8,
+                        ty > 0,
+                        tx > 0,
+                        &mut pred,
                     );
                     let mut res = [0i32; 16];
                     for py in 0..4 {
@@ -5428,13 +5676,20 @@ mod tests {
 
         let mut dec = Av1Decoder::new();
         let mut out = Vec::new();
-        dec.decode_temporal_unit(&stream, |_| Ok(()), |f| {
-            out.push(f);
-            Ok(())
-        })
+        dec.decode_temporal_unit(
+            &stream,
+            |_| Ok(()),
+            |f| {
+                out.push(f);
+                Ok(())
+            },
+        )
         .expect("decode inter frame via ref_frame_idx[primary_ref_frame]");
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].y, y_c, "luma must decode bit-exact using slot 3 CDFs");
+        assert_eq!(
+            out[0].y, y_c,
+            "luma must decode bit-exact using slot 3 CDFs"
+        );
         assert_eq!(out[0].u, u_c, "Cb must decode bit-exact using slot 3 CDFs");
         assert_eq!(out[0].v, v_c, "Cr must decode bit-exact using slot 3 CDFs");
     }
@@ -5473,19 +5728,19 @@ mod tests {
         let mut hdr = BitWriter::new();
         hdr.bit(false); // show_existing_frame
         hdr.u(2, u32::from(KEY_FRAME));
-        hdr.bit(true);  // show_frame
+        hdr.bit(true); // show_frame
         hdr.bit(false); // disable_cdf_update
         hdr.bit(false); // allow_screen_content_tools
         hdr.bit(false); // frame_size_override
         hdr.bit(false); // render_and_frame_size_different
         hdr.bit(false); // disable_frame_end_update_cdf
-        // tile_info(): sb_cols=2, sb_rows=2 -> max_log2_tc=1, max_log2_tr=1
-        hdr.bit(true);  // uniform_tile_spacing_flag
-        hdr.bit(true);  // increment_tile_cols_log2 -> 1 (2 cols)
-        hdr.bit(true);  // increment_tile_rows_log2 -> 1 (2 rows)
-        hdr.u(2, 2);    // context_update_tile_id = 2 (in TG2!)
-        hdr.u(2, 1);    // tile_size_bytes_minus_1 = 1 -> 2 bytes per tile size
-        // quantization_params (lossless)
+                        // tile_info(): sb_cols=2, sb_rows=2 -> max_log2_tc=1, max_log2_tr=1
+        hdr.bit(true); // uniform_tile_spacing_flag
+        hdr.bit(true); // increment_tile_cols_log2 -> 1 (2 cols)
+        hdr.bit(true); // increment_tile_rows_log2 -> 1 (2 rows)
+        hdr.u(2, 2); // context_update_tile_id = 2 (in TG2!)
+        hdr.u(2, 1); // tile_size_bytes_minus_1 = 1 -> 2 bytes per tile size
+                     // quantization_params (lossless)
         hdr.u(8, 0);
         hdr.bit(false);
         hdr.bit(false);
@@ -5550,10 +5805,14 @@ mod tests {
 
         let mut dec = Av1Decoder::new();
         let mut emitted = Vec::new();
-        dec.decode_temporal_unit(&tu, |_| Ok(()), |f| {
-            emitted.push(f);
-            Ok(())
-        })
+        dec.decode_temporal_unit(
+            &tu,
+            |_| Ok(()),
+            |f| {
+                emitted.push(f);
+                Ok(())
+            },
+        )
         .expect("multi-tile-group AV1 frame must decode cleanly");
         assert_eq!(emitted.len(), 1, "exactly one completed frame emitted");
         assert_eq!(emitted[0].y, y, "all 4 tiles of luma decoded bit-exact");
@@ -5588,7 +5847,8 @@ mod tests {
         let y: Vec<u16> = (0..w * h).map(|i| ((i * 17) % 1024) as u16).collect();
         let u: Vec<u16> = (0..cw * ch).map(|i| ((i * 13) % 1024) as u16).collect();
         let v: Vec<u16> = (0..cw * ch).map(|i| ((i * 19) % 1024) as u16).collect();
-        let (av1c, samples) = encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())]).unwrap();
+        let (av1c, samples) =
+            encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())]).unwrap();
 
         let mut dec = Av1Decoder::new();
         dec.load_av1c(&av1c).unwrap();
@@ -5632,7 +5892,8 @@ mod tests {
         }
         let resident_after = dec.resident_bytes();
         assert!(
-            resident_after < one_frame_bytes * 2 + std::mem::size_of::<TileCdfs>() as u64 + 128 * 1024,
+            resident_after
+                < one_frame_bytes * 2 + std::mem::size_of::<TileCdfs>() as u64 + 128 * 1024,
             "resident_bytes ({resident_after}) must count shared buffers once, not 8x ({})",
             one_frame_bytes * 8
         );

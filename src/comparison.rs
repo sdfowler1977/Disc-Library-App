@@ -266,7 +266,9 @@ fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
     let multipass = choice_of(x, "multipass", "single", &MULTIPASS_CHOICES)?;
     let video_bitrate_kbps = match optional_u32_of(x, "video_bitrate_kbps")? {
         None => VIDEO_BITRATE_KBPS,
-        Some(0) => return Err("The ab_compare video_bitrate_kbps must be greater than zero".into()),
+        Some(0) => {
+            return Err("The ab_compare video_bitrate_kbps must be greater than zero".into())
+        }
         Some(v) => v,
     };
     let max_bitrate_kbps = match optional_u32_of(x, "max_bitrate_kbps")? {
@@ -283,7 +285,11 @@ fn video_export_settings_of(x: &Value) -> R<VideoExportSettings> {
     let qp_crf = match optional_u32_of(x, "qp_crf")? {
         None => 18u8,
         Some(v) if v <= 51 => v as u8,
-        Some(v) => return Err(format!("The ab_compare qp_crf {v} must sit between 0 and 51")),
+        Some(v) => {
+            return Err(format!(
+                "The ab_compare qp_crf {v} must sit between 0 and 51"
+            ))
+        }
     };
     let cfr = optional_bool_of(x, "cfr")?;
     let output_fps = x
@@ -432,7 +438,9 @@ impl BudgetGuard {
             ceiling_bytes: self.ceiling_bytes,
             reserved_bytes: self.reserved_bytes,
             disk_ceiling_bytes: self.disk_ceiling_bytes,
-            reserved_disk_bytes: self.reserved_disk_bytes.saturating_add(additional_disk_bytes),
+            reserved_disk_bytes: self
+                .reserved_disk_bytes
+                .saturating_add(additional_disk_bytes),
         })
     }
 
@@ -573,7 +581,11 @@ fn still_encode_bytes_for(
     match format {
         OutputFormat::Png => {
             let bytes_per_pixel = if high_depth {
-                if include_alpha { 8 } else { 6 }
+                if include_alpha {
+                    8
+                } else {
+                    6
+                }
             } else {
                 3
             };
@@ -790,7 +802,8 @@ fn encode_png_with_budget(
     if rgb.len() != expected_rgb {
         return Err("PNG output RGB buffer length mismatch".into());
     }
-    let total_len = still_encode_bytes_for(&OutputFormat::Png, width, height, false, false)? as usize;
+    let total_len =
+        still_encode_bytes_for(&OutputFormat::Png, width, height, false, false)? as usize;
     let row_rgb_len = width * 3;
     let raw_len = height * (row_rgb_len + 1);
     let num_blocks = if raw_len == 0 {
@@ -913,7 +926,8 @@ fn encode_bmp_with_budget(
 ) -> R<Vec<u8>> {
     let w32 = i32::try_from(width).map_err(|_| "BMP output width overflows i32".to_string())?;
     let h32 = i32::try_from(height).map_err(|_| "BMP output height overflows i32".to_string())?;
-    let total_size = still_encode_bytes_for(&OutputFormat::Bmp, width, height, false, false)? as usize;
+    let total_size =
+        still_encode_bytes_for(&OutputFormat::Bmp, width, height, false, false)? as usize;
     let image_size = total_size - 54;
     let stride = if height == 0 { 0 } else { image_size / height };
     let mut out = budget.alloc_zeroed(total_size, "BMP output encode")?;
@@ -2299,10 +2313,7 @@ mod tests {
             cluster_body.extend_from_slice(&ebml_el(&[0xA3], &sb));
         }
         let cluster = ebml_el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
-        let segment = ebml_el(
-            &[0x18, 0x53, 0x80, 0x67],
-            &[info, tracks, cluster].concat(),
-        );
+        let segment = ebml_el(&[0x18, 0x53, 0x80, 0x67], &[info, tracks, cluster].concat());
         [ebml_hdr, segment].concat()
     }
 
@@ -2339,19 +2350,27 @@ mod tests {
         assert_eq!(resp["timing_mismatch"], false);
         assert_eq!(resp["dimension_alignment"]["matched"], false);
         assert_eq!(resp["dimension_alignment"]["reference"], "first");
-        assert_eq!(resp["dimension_alignment"]["reference_dimensions"], json!([24, 16]));
-        assert_eq!(resp["dimension_alignment"]["first_dimensions"], json!([24, 16]));
-        assert_eq!(resp["dimension_alignment"]["second_dimensions"], json!([36, 24]));
+        assert_eq!(
+            resp["dimension_alignment"]["reference_dimensions"],
+            json!([24, 16])
+        );
+        assert_eq!(
+            resp["dimension_alignment"]["first_dimensions"],
+            json!([24, 16])
+        );
+        assert_eq!(
+            resp["dimension_alignment"]["second_dimensions"],
+            json!([36, 24])
+        );
         assert_eq!(resp["dimension_alignment"]["resampled_input"], "second");
         assert_eq!(resp["dimension_alignment"]["resampler"], "lanczos3");
         assert_eq!(resp["metrics"]["dimensions_matched"], false);
         assert_eq!(resp["metrics"]["resampled_input"], "second");
 
         // Sidecar metrics.json must carry the exact same dimension mismatch disclosure.
-        let sidecar: Value = serde_json::from_slice(
-            &std::fs::read(resp["metrics_path"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        let sidecar: Value =
+            serde_json::from_slice(&std::fs::read(resp["metrics_path"].as_str().unwrap()).unwrap())
+                .unwrap();
         assert_eq!(sidecar["mismatch"], true);
         assert_eq!(sidecar["dimension_mismatch"], true);
         assert_eq!(sidecar["timing_mismatch"], false);
@@ -2377,7 +2396,10 @@ mod tests {
         }))
         .expect("reversed reference succeeds");
         assert_eq!(resp_rev["dimension_mismatch"], true);
-        assert_eq!(resp_rev["dimension_alignment"]["reference_dimensions"], json!([36, 24]));
+        assert_eq!(
+            resp_rev["dimension_alignment"]["reference_dimensions"],
+            json!([36, 24])
+        );
         assert_eq!(resp_rev["dimension_alignment"]["resampled_input"], "first");
 
         // Matching dimensions report clean matched alignment.
@@ -2423,9 +2445,11 @@ mod tests {
                 base_q_idx: 0,
                 frame_rate: Some((25, 1)),
             };
-            let (av1c, samples) =
-                crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())])
-                    .unwrap();
+            let (av1c, samples) = crate::media_pipeline::av1_comparison_codec::encode_av1_stream(
+                &cfg,
+                &[(y.clone(), u.clone(), v.clone())],
+            )
+            .unwrap();
             let mut dec = VideoDecoder::av1(&av1c, VideoColorSpec::default(), &budget).unwrap();
             let mut rgb = None;
             dec.push(&samples[0], &budget, |pic, _| {
@@ -2500,10 +2524,16 @@ mod tests {
         let px_b = vec![[33020u16, 33020, 33020, u16::MAX]; 16 * 16];
         let path_a = dir.path.join("a16.png");
         let path_b = dir.path.join("b16.png");
-        std::fs::write(&path_a, encode_png16_with_budget(16, 16, &px_a, false, &budget).unwrap())
-            .unwrap();
-        std::fs::write(&path_b, encode_png16_with_budget(16, 16, &px_b, false, &budget).unwrap())
-            .unwrap();
+        std::fs::write(
+            &path_a,
+            encode_png16_with_budget(16, 16, &px_a, false, &budget).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &path_b,
+            encode_png16_with_budget(16, 16, &px_b, false, &budget).unwrap(),
+        )
+        .unwrap();
 
         let out_sbs = dir.path.join("sbs16.png");
         let resp = operation(&json!({
@@ -2520,12 +2550,24 @@ mod tests {
 
         // Read back the output PNG and confirm its IHDR is genuinely 16-bit AND exact u16 samples survived!
         let out_bytes = std::fs::read(&out_sbs).unwrap();
-        assert_eq!(out_bytes[24], 16, "output PNG IHDR bit_depth must be 16 (no 8-bit cap)");
+        assert_eq!(
+            out_bytes[24], 16,
+            "output PNG IHDR bit_depth must be 16 (no 8-bit cap)"
+        );
         let readback = decode_png(&out_bytes).expect("16-bit output PNG decodes");
         assert_eq!(readback.bit_depth, 16);
-        let exact = readback.precise.as_ref().expect("16-bit readback has precise plane");
-        assert_eq!(exact[0][0], 32770, "left half preserved exact u16 sample 32770");
-        assert_eq!(exact[16][0], 33020, "right half preserved exact u16 sample 33020");
+        let exact = readback
+            .precise
+            .as_ref()
+            .expect("16-bit readback has precise plane");
+        assert_eq!(
+            exact[0][0], 32770,
+            "left half preserved exact u16 sample 32770"
+        );
+        assert_eq!(
+            exact[16][0], 33020,
+            "right half preserved exact u16 sample 33020"
+        );
 
         let out_diff = dir.path.join("diff16.png");
         operation(&json!({
@@ -2563,9 +2605,11 @@ mod tests {
         let frame_a = (vec![2048u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
         let frame_b = (vec![2056u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
         let (av1c_a, samples_a) =
-            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_a]).unwrap();
+            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_a])
+                .unwrap();
         let (av1c_b, samples_b) =
-            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_b]).unwrap();
+            crate::media_pipeline::av1_comparison_codec::encode_av1_stream(&cfg, &[frame_b])
+                .unwrap();
 
         let ivf_a = dir.path.join("a12.ivf");
         let ivf_b = dir.path.join("b12.ivf");
@@ -2576,18 +2620,26 @@ mod tests {
 
         std::fs::write(
             &ivf_a,
-            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_a).unwrap(),
+            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_a)
+                .unwrap(),
         )
         .unwrap();
         std::fs::write(
             &ivf_b,
-            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_b).unwrap(),
+            crate::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &samples_b)
+                .unwrap(),
         )
         .unwrap();
         std::fs::write(&obu_a, &samples_a[0]).unwrap();
         std::fs::write(
             &mp4_a,
-            build_av1_mp4(w as u16, h as u16, &av1c_a, &samples_a, Some((9, 14, 9, false))),
+            build_av1_mp4(
+                w as u16,
+                h as u16,
+                &av1c_a,
+                &samples_a,
+                Some((9, 14, 9, false)),
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -2666,9 +2718,9 @@ mod tests {
         // 1. Pre-decode memory budget check refuses BEFORE decoding when RAM ceiling is below work_bytes.
         let tight_ram = BudgetGuard::with_ceiling(ResourceMode::Standard, work_bytes - 1);
         let mut dec = VideoDecoder::prores(VideoColorSpec::default());
-        let err = dec
-            .push(&packet, &tight_ram, |_, _| Ok(()))
-            .expect_err("ProRes decode must be refused before allocation when RAM ceiling is too small");
+        let err = dec.push(&packet, &tight_ram, |_, _| Ok(())).expect_err(
+            "ProRes decode must be refused before allocation when RAM ceiling is too small",
+        );
         assert!(
             err.contains("ProRes frame decode") && err.contains("memory budget ceiling"),
             "{err}"
@@ -2695,7 +2747,10 @@ mod tests {
             .push_timed_picture_precise(&decoded_rgb, &decoded_rgba16, 40_000_000, &disk_budget)
             .expect_err("second ProRes frame must exceed disk staging budget ceiling");
         assert!(err.contains("disk staging budget ceiling"), "{err}");
-        assert_eq!(spool.meta.frames, 1, "refused frame must not increment frame count");
+        assert_eq!(
+            spool.meta.frames, 1,
+            "refused frame must not increment frame count"
+        );
         assert_eq!(spool.staged_bytes(), one_record);
 
         // 3. Staging chunk scratch buffer is RAM-budget-checked too (no unchecked Vec::with_capacity).
@@ -2709,7 +2764,12 @@ mod tests {
         // 4. YOLO mode lifts both RAM and disk staging caps cleanly.
         let yolo = BudgetGuard::with_ceiling(ResourceMode::Yolo, 128).with_disk_ceiling(128);
         dec.push(&packet, &yolo, |pic, b| {
-            spool.push_timed_picture_precise(&pic.rgb24, pic.rgba16.as_ref().unwrap(), 40_000_000, b)
+            spool.push_timed_picture_precise(
+                &pic.rgb24,
+                pic.rgba16.as_ref().unwrap(),
+                40_000_000,
+                b,
+            )
         })
         .expect("YOLO mode lifts ProRes memory and disk staging caps");
         assert_eq!(spool.meta.frames, 2);
@@ -2880,12 +2940,24 @@ mod tests {
         let mov_b = dir.path.join("b_ap4h.mov");
         std::fs::write(
             &mov_a,
-            build_prores_mov(*b"ap4h", w as u16, h as u16, &[sample_a], Some((1, 1, 1, false))),
+            build_prores_mov(
+                *b"ap4h",
+                w as u16,
+                h as u16,
+                &[sample_a],
+                Some((1, 1, 1, false)),
+            ),
         )
         .unwrap();
         std::fs::write(
             &mov_b,
-            build_prores_mov(*b"ap4h", w as u16, h as u16, &[sample_b], Some((1, 1, 1, false))),
+            build_prores_mov(
+                *b"ap4h",
+                w as u16,
+                h as u16,
+                &[sample_b],
+                Some((1, 1, 1, false)),
+            ),
         )
         .unwrap();
 
@@ -2902,7 +2974,10 @@ mod tests {
         assert_eq!(resp["second"]["bit_depth"], 12, "{resp}");
         assert_eq!(resp["output_bit_depth"], 16, "{resp}");
         assert_eq!(resp["metrics"]["alpha_included"], true, "{resp}");
-        assert_eq!(resp["metrics"]["identical_frames"], 0, "alpha difference must be detected: {resp}");
+        assert_eq!(
+            resp["metrics"]["identical_frames"], 0,
+            "alpha difference must be detected: {resp}"
+        );
         assert_eq!(
             resp["metrics"]["max_delta_u16"],
             u64::from(u16::MAX - 0x4000),
@@ -2946,12 +3021,24 @@ mod tests {
         let mov_xq_b = dir.path.join("b_ap4x.mov");
         std::fs::write(
             &mov_xq_a,
-            build_prores_mov(*b"ap4x", w as u16, h as u16, &[xq_a], Some((1, 1, 1, false))),
+            build_prores_mov(
+                *b"ap4x",
+                w as u16,
+                h as u16,
+                &[xq_a],
+                Some((1, 1, 1, false)),
+            ),
         )
         .unwrap();
         std::fs::write(
             &mov_xq_b,
-            build_prores_mov(*b"ap4x", w as u16, h as u16, &[xq_b], Some((1, 1, 1, false))),
+            build_prores_mov(
+                *b"ap4x",
+                w as u16,
+                h as u16,
+                &[xq_b],
+                Some((1, 1, 1, false)),
+            ),
         )
         .unwrap();
         let resp_xq = operation(&json!({
@@ -2971,7 +3058,9 @@ mod tests {
 
     #[test]
     fn av1_matrix_transforms_bt2020_cl_smpte2085_chromaticity_ictcp_and_reject_reserved() {
-        use crate::media_pipeline::av1_comparison_codec::{encode_av1_stream, write_ivf, Av1EncodeConfig};
+        use crate::media_pipeline::av1_comparison_codec::{
+            encode_av1_stream, write_ivf, Av1EncodeConfig,
+        };
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("av1-matrices");
         let (w, h) = (16usize, 16usize);
@@ -2982,7 +3071,15 @@ mod tests {
         let y10 = vec![500u16; w * h];
         let u10 = vec![820u16; w * h];
         let v10 = vec![300u16; w * h];
-        let make_av1_ivf = |name: &str, matrix: u8, primaries: u8, transfer: u8, full_range: bool, y: &[u16], u: &[u16], v: &[u16]| -> PathBuf {
+        let make_av1_ivf = |name: &str,
+                            matrix: u8,
+                            primaries: u8,
+                            transfer: u8,
+                            full_range: bool,
+                            y: &[u16],
+                            u: &[u16],
+                            v: &[u16]|
+         -> PathBuf {
             let cfg = Av1EncodeConfig {
                 width: w,
                 height: h,
@@ -3025,7 +3122,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            sidecar["frames"][0]["channels"]["green"]["mean_delta"].as_f64().unwrap() > 5.0,
+            sidecar["frames"][0]["channels"]["green"]["mean_delta"]
+                .as_f64()
+                .unwrap()
+                > 5.0,
             "BT.2020 CL linear-light green must differ materially from NCL: {sidecar}"
         );
 
@@ -3058,7 +3158,8 @@ mod tests {
             - 0.2627 * h273_transfer_decode(expected_r, 14)
             - 0.0593 * h273_transfer_decode(expected_b, 14))
             / (1.0 - 0.2627 - 0.0593);
-        let expected_g16 = (h273_transfer_encode(expected_g_lin, 14).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let expected_g16 =
+            (h273_transfer_encode(expected_g_lin, 14).clamp(0.0, 1.0) * 65535.0).round() as u16;
         assert!(
             cl_pic.rgba16.as_ref().unwrap()[0][1].abs_diff(expected_g16) <= 1,
             "BT.2020 CL green {} must match analytic {expected_g16}",
@@ -3092,42 +3193,113 @@ mod tests {
         assert_eq!(resp_2085["first"]["color_matrix"], "smpte2085");
         assert_eq!(resp_2085["metrics"]["identical_frames"], 1);
         let pic_2085 = yuv_u16_to_decoded_picture(
-            w, h, &vec![y_2085; w * h], &vec![u_2085; w * h], &vec![v_2085; w * h],
-            10, false, false, false,
-            ResolvedVideoColor { primaries: Some(10), transfer: Some(16), matrix: 11, full_range: true },
+            w,
+            h,
+            &vec![y_2085; w * h],
+            &vec![u_2085; w * h],
+            &vec![v_2085; w * h],
+            10,
+            false,
+            false,
+            false,
+            ResolvedVideoColor {
+                primaries: Some(10),
+                transfer: Some(16),
+                matrix: 11,
+                full_range: true,
+            },
             &budget,
-        ).unwrap();
+        )
+        .unwrap();
         let px_2085 = pic_2085.rgba16.unwrap()[0];
-        assert!(px_2085[0].abs_diff((r_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 R={}", px_2085[0]);
-        assert!(px_2085[1].abs_diff((g_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 G={}", px_2085[1]);
-        assert!(px_2085[2].abs_diff((b_t * 65535.0).round() as u16) <= 150, "SMPTE 2085 B={}", px_2085[2]);
+        assert!(
+            px_2085[0].abs_diff((r_t * 65535.0).round() as u16) <= 150,
+            "SMPTE 2085 R={}",
+            px_2085[0]
+        );
+        assert!(
+            px_2085[1].abs_diff((g_t * 65535.0).round() as u16) <= 150,
+            "SMPTE 2085 G={}",
+            px_2085[1]
+        );
+        assert!(
+            px_2085[2].abs_diff((b_t * 65535.0).round() as u16) <= 150,
+            "SMPTE 2085 B={}",
+            px_2085[2]
+        );
 
         // 3. Chromaticity-derived NCL (matrix=12) and CL (matrix=13) with BT.2020 primaries (9)
         //    must agree closely with BT.2020 NCL (9) and BT.2020 CL (10) respectively!
         let c_ncl = yuv_u16_to_decoded_picture(
-            w, h, &y10, &u10, &v10, 10, false, false, false,
-            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 12, full_range: false },
+            w,
+            h,
+            &y10,
+            &u10,
+            &v10,
+            10,
+            false,
+            false,
+            false,
+            ResolvedVideoColor {
+                primaries: Some(9),
+                transfer: Some(14),
+                matrix: 12,
+                full_range: false,
+            },
             &budget,
-        ).unwrap();
+        )
+        .unwrap();
         let b_ncl = yuv_u16_to_decoded_picture(
-            w, h, &y10, &u10, &v10, 10, false, false, false,
-            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 9, full_range: false },
+            w,
+            h,
+            &y10,
+            &u10,
+            &v10,
+            10,
+            false,
+            false,
+            false,
+            ResolvedVideoColor {
+                primaries: Some(9),
+                transfer: Some(14),
+                matrix: 9,
+                full_range: false,
+            },
             &budget,
-        ).unwrap();
+        )
+        .unwrap();
         for ch in 0..3 {
             assert!(
-                c_ncl.rgba16.as_ref().unwrap()[0][ch].abs_diff(b_ncl.rgba16.as_ref().unwrap()[0][ch]) <= 4,
+                c_ncl.rgba16.as_ref().unwrap()[0][ch]
+                    .abs_diff(b_ncl.rgba16.as_ref().unwrap()[0][ch])
+                    <= 4,
                 "chromaticity_ncl(BT.2020) must match bt2020_ncl on ch {ch}"
             );
         }
         let c_cl = yuv_u16_to_decoded_picture(
-            w, h, &y10, &u10, &v10, 10, false, false, false,
-            ResolvedVideoColor { primaries: Some(9), transfer: Some(14), matrix: 13, full_range: false },
+            w,
+            h,
+            &y10,
+            &u10,
+            &v10,
+            10,
+            false,
+            false,
+            false,
+            ResolvedVideoColor {
+                primaries: Some(9),
+                transfer: Some(14),
+                matrix: 13,
+                full_range: false,
+            },
             &budget,
-        ).unwrap();
+        )
+        .unwrap();
         for ch in 0..3 {
             assert!(
-                c_cl.rgba16.as_ref().unwrap()[0][ch].abs_diff(cl_pic.rgba16.as_ref().unwrap()[0][ch]) <= 16,
+                c_cl.rgba16.as_ref().unwrap()[0][ch]
+                    .abs_diff(cl_pic.rgba16.as_ref().unwrap()[0][ch])
+                    <= 16,
                 "chromaticity_cl(BT.2020) must match bt2020_cl on ch {ch}"
             );
         }
@@ -3180,15 +3352,40 @@ mod tests {
             assert_eq!(resp_ic["first"]["color_matrix"], "ictcp");
             assert_eq!(resp_ic["metrics"]["identical_frames"], 1);
             let pic_ic = yuv_u16_to_decoded_picture(
-                w, h, &vec![yi; w * h], &vec![uct; w * h], &vec![vcp; w * h],
-                10, false, false, false,
-                ResolvedVideoColor { primaries: Some(9), transfer: Some(transfer), matrix: 14, full_range: true },
+                w,
+                h,
+                &vec![yi; w * h],
+                &vec![uct; w * h],
+                &vec![vcp; w * h],
+                10,
+                false,
+                false,
+                false,
+                ResolvedVideoColor {
+                    primaries: Some(9),
+                    transfer: Some(transfer),
+                    matrix: 14,
+                    full_range: true,
+                },
                 &budget,
-            ).unwrap();
+            )
+            .unwrap();
             let px = pic_ic.rgba16.unwrap()[0];
-            assert!(px[0].abs_diff((r_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) R={}", px[0]);
-            assert!(px[1].abs_diff((g_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) G={}", px[1]);
-            assert!(px[2].abs_diff((b_nl * 65535.0).round() as u16) <= 250, "ICtCp(t={transfer}) B={}", px[2]);
+            assert!(
+                px[0].abs_diff((r_nl * 65535.0).round() as u16) <= 250,
+                "ICtCp(t={transfer}) R={}",
+                px[0]
+            );
+            assert!(
+                px[1].abs_diff((g_nl * 65535.0).round() as u16) <= 250,
+                "ICtCp(t={transfer}) G={}",
+                px[1]
+            );
+            assert!(
+                px[2].abs_diff((b_nl * 65535.0).round() as u16) <= 250,
+                "ICtCp(t={transfer}) B={}",
+                px[2]
+            );
         }
 
         // 5. Reserved / unsupported matrix code (e.g. 3) must be explicitly rejected, NEVER silently BT.601!
@@ -3198,7 +3395,9 @@ mod tests {
             "second": ivf_ncl,
             "output": dir.path.join("reserved_out.png"),
         }))
-        .expect_err("reserved matrix_coefficients=3 must be rejected instead of falling back to BT.601");
+        .expect_err(
+            "reserved matrix_coefficients=3 must be rejected instead of falling back to BT.601",
+        );
         assert!(
             err.contains("Unsupported ITU-T H.273 matrix_coefficients 3"),
             "unexpected error for reserved matrix: {err}"
@@ -3213,18 +3412,39 @@ mod tests {
         assert_eq!(parse_output_fps(&json!("auto")).unwrap(), None);
         assert_eq!(parse_output_fps(&json!("SOURCE")).unwrap(), None);
 
-        assert_eq!(parse_output_fps(&json!("30000/1001")).unwrap(), Some((30_000, 1001)));
-        assert_eq!(parse_output_fps(&json!("24000 / 1001")).unwrap(), Some((24_000, 1001)));
+        assert_eq!(
+            parse_output_fps(&json!("30000/1001")).unwrap(),
+            Some((30_000, 1001))
+        );
+        assert_eq!(
+            parse_output_fps(&json!("24000 / 1001")).unwrap(),
+            Some((24_000, 1001))
+        );
         assert_eq!(parse_output_fps(&json!("60/2")).unwrap(), Some((30, 1)));
         assert_eq!(parse_output_fps(&json!("1/2")).unwrap(), Some((1, 2)));
         assert_eq!(parse_output_fps(&json!("60")).unwrap(), Some((60, 1)));
-        assert_eq!(parse_output_fps(&json!("29.97")).unwrap(), Some((30_000, 1001)));
-        assert_eq!(parse_output_fps(&json!("23.976")).unwrap(), Some((24_000, 1001)));
-        assert_eq!(parse_output_fps(&json!("59.94")).unwrap(), Some((60_000, 1001)));
+        assert_eq!(
+            parse_output_fps(&json!("29.97")).unwrap(),
+            Some((30_000, 1001))
+        );
+        assert_eq!(
+            parse_output_fps(&json!("23.976")).unwrap(),
+            Some((24_000, 1001))
+        );
+        assert_eq!(
+            parse_output_fps(&json!("59.94")).unwrap(),
+            Some((60_000, 1001))
+        );
         assert_eq!(parse_output_fps(&json!("12.5")).unwrap(), Some((25, 2)));
         assert_eq!(parse_output_fps(&json!(48)).unwrap(), Some((48, 1)));
-        assert_eq!(parse_output_fps(&json!(29.97)).unwrap(), Some((30_000, 1001)));
-        assert_eq!(parse_output_fps(&json!([30_000, 1001])).unwrap(), Some((30_000, 1001)));
+        assert_eq!(
+            parse_output_fps(&json!(29.97)).unwrap(),
+            Some((30_000, 1001))
+        );
+        assert_eq!(
+            parse_output_fps(&json!([30_000, 1001])).unwrap(),
+            Some((30_000, 1001))
+        );
         assert_eq!(parse_output_fps(&json!([120, 2])).unwrap(), Some((60, 1)));
 
         for bad in [
@@ -3270,8 +3490,16 @@ mod tests {
             rgb_b[i * 3 + 1] = 80;
             rgb_b[i * 3 + 2] = 160;
         }
-        std::fs::write(&still_a, encode_png_with_budget(32, 32, &rgb_a, &budget).unwrap()).unwrap();
-        std::fs::write(&still_b, encode_png_with_budget(32, 32, &rgb_b, &budget).unwrap()).unwrap();
+        std::fs::write(
+            &still_a,
+            encode_png_with_budget(32, 32, &rgb_a, &budget).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &still_b,
+            encode_png_with_budget(32, 32, &rgb_b, &budget).unwrap(),
+        )
+        .unwrap();
 
         // 1. Default still -> video keeps 25/1 fps.
         let still_def = dir.path.join("still_default.mp4");

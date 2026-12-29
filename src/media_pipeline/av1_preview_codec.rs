@@ -541,18 +541,10 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, String
             enable_ref_frame_mvs = br.read_bit()? != 0;
         }
         let choose_sct = br.read_bit()? != 0;
-        seq_force_screen_content_tools = if choose_sct {
-            2
-        } else {
-            br.read_bit()? as u8
-        };
+        seq_force_screen_content_tools = if choose_sct { 2 } else { br.read_bit()? as u8 };
         if seq_force_screen_content_tools > 0 {
             let choose_imv = br.read_bit()? != 0;
-            seq_force_integer_mv = if choose_imv {
-                2
-            } else {
-                br.read_bit()? as u8
-            };
+            seq_force_integer_mv = if choose_imv { 2 } else { br.read_bit()? as u8 };
         }
         if enable_order_hint {
             order_hint_bits = br.read_bits(3)? as usize + 1;
@@ -566,7 +558,11 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, String
     // color_config()
     let high_bitdepth = br.read_bit()? != 0;
     let bit_depth = if seq_profile == 2 && high_bitdepth {
-        if br.read_bit()? != 0 { 12 } else { 10 }
+        if br.read_bit()? != 0 {
+            12
+        } else {
+            10
+        }
     } else if high_bitdepth {
         10
     } else {
@@ -1084,11 +1080,7 @@ pub fn parse_frame_header_with_state(
         1u8 // TX_MODE_LARGEST
     };
     // frame_reference_mode()
-    let reference_select = if is_intra {
-        false
-    } else {
-        br.read_bit()? != 0
-    };
+    let reference_select = if is_intra { false } else { br.read_bit()? != 0 };
     // skip_mode_params(), allow_warped_motion, reduced_tx_set, global_motion_params()
     if !is_intra && seq.enable_warped_motion {
         let _ = br.read_bit()?;
@@ -1138,7 +1130,9 @@ pub fn parse_frame_header_with_state(
                 film_grain.update_grain = true;
                 let num_y_points = br.read_bits(4)? as usize;
                 if num_y_points > 14 {
-                    return Err(format!("Invalid AV1 film grain num_y_points {num_y_points}"));
+                    return Err(format!(
+                        "Invalid AV1 film grain num_y_points {num_y_points}"
+                    ));
                 }
                 film_grain.num_y_points = num_y_points;
                 for i in 0..num_y_points {
@@ -1159,7 +1153,9 @@ pub fn parse_frame_header_with_state(
                 } else {
                     let num_cb_points = br.read_bits(4)? as usize;
                     if num_cb_points > 10 {
-                        return Err(format!("Invalid AV1 film grain num_cb_points {num_cb_points}"));
+                        return Err(format!(
+                            "Invalid AV1 film grain num_cb_points {num_cb_points}"
+                        ));
                     }
                     film_grain.num_cb_points = num_cb_points;
                     for i in 0..num_cb_points {
@@ -1168,7 +1164,9 @@ pub fn parse_frame_header_with_state(
                     }
                     let num_cr_points = br.read_bits(4)? as usize;
                     if num_cr_points > 10 {
-                        return Err(format!("Invalid AV1 film grain num_cr_points {num_cr_points}"));
+                        return Err(format!(
+                            "Invalid AV1 film grain num_cr_points {num_cr_points}"
+                        ));
                     }
                     film_grain.num_cr_points = num_cr_points;
                     for i in 0..num_cr_points {
@@ -1518,15 +1516,15 @@ struct Av1CdfContext {
     seg_id_predicted: [[u16; 3]; 3],
     skip: [[u16; 3]; 3],
     is_inter: [[u16; 3]; 4],
-    y_mode: [[u16; 14]; 4],    // 13 intra modes + count
-    uv_mode: [[u16; 14]; 13],  // 13 chroma modes + count
+    y_mode: [[u16; 14]; 4],   // 13 intra modes + count
+    uv_mode: [[u16; 14]; 13], // 13 chroma modes + count
     ref_frame: [u16; 3],
-    inter_mode: [u16; 5],      // ZERO, NEAREST, NEAR, NEW + count
+    inter_mode: [u16; 5], // ZERO, NEAREST, NEAR, NEW + count
     txb_skip: [[u16; 3]; 4],
-    eob_pt: [[u16; 6]; 4],         // 5 eob buckets (1, 2, 3..4, 5..8, 9..16) + count
+    eob_pt: [[u16; 6]; 4], // 5 eob buckets (1, 2, 3..4, 5..8, 9..16) + count
     coeff_base_eob: [[u16; 4]; 4], // 1, 2, >=3 + count (dedicated EOB CDF)
-    coeff_base: [[u16; 5]; 4],     // 0, 1, 2, >=3 + count
-    coeff_br: [[u16; 5]; 4],       // +0, +1, +2, >=+3 + count
+    coeff_base: [[u16; 5]; 4], // 0, 1, 2, >=3 + count
+    coeff_br: [[u16; 5]; 4], // +0, +1, +2, >=+3 + count
     dc_sign: [u16; 3],
 }
 
@@ -1737,8 +1735,8 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
         for cell in row.iter_mut() {
             let g = if fg.num_y_points > 0 {
                 let idx = usize::from(fg_random(&mut rng_y, 11));
-                (i64::from(gaussian_sample_11bit(idx)) >> scale_shift)
-                    .clamp(grain_min, grain_max) as i16
+                (i64::from(gaussian_sample_11bit(idx)) >> scale_shift).clamp(grain_min, grain_max)
+                    as i16
             } else {
                 0
             };
@@ -1920,20 +1918,27 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
                         }
                         let mut g = i64::from(y_grain[oy + dy][ox + dx]);
                         if fg.overlap_flag && dx < 2 && bc > 0 {
-                            let prev_g = i64::from(y_grain[blk_oy[br][bc - 1] + dy][blk_ox[br][bc - 1] + 32 + dx]);
+                            let prev_g = i64::from(
+                                y_grain[blk_oy[br][bc - 1] + dy][blk_ox[br][bc - 1] + 32 + dx],
+                            );
                             let w_prev = OVERLAP_W[dx];
                             let w_cur = 32 - w_prev;
-                            g = round2_i64(prev_g * w_prev + g * w_cur, 5).clamp(grain_min, grain_max);
+                            g = round2_i64(prev_g * w_prev + g * w_cur, 5)
+                                .clamp(grain_min, grain_max);
                         }
                         if fg.overlap_flag && dy < 2 && br > 0 {
-                            let above_g = i64::from(y_grain[blk_oy[br - 1][bc] + 32 + dy][blk_ox[br - 1][bc] + dx]);
+                            let above_g = i64::from(
+                                y_grain[blk_oy[br - 1][bc] + 32 + dy][blk_ox[br - 1][bc] + dx],
+                            );
                             let w_prev = OVERLAP_W[dy];
                             let w_cur = 32 - w_prev;
-                            g = round2_i64(above_g * w_prev + g * w_cur, 5).clamp(grain_min, grain_max);
+                            g = round2_i64(above_g * w_prev + g * w_cur, 5)
+                                .clamp(grain_min, grain_max);
                         }
                         let orig = i32::from(frame.y[y * w + x]);
                         let lut_idx = ((orig >> bd_shift) as usize).min(255);
-                        let noise = round2_i64(i64::from(scaling_y[lut_idx]) * g, scaling_shift) as i32;
+                        let noise =
+                            round2_i64(i64::from(scaling_y[lut_idx]) * g, scaling_shift) as i32;
                         out.y[y * w + x] = (orig + noise).clamp(min_y, max_y) as u16;
                     }
                 }
@@ -1964,7 +1969,10 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
                         let ly = (cy << sub_y).min(h.saturating_sub(1));
                         let lx = (cx << sub_x).min(w.saturating_sub(1));
                         let avg_luma = if sub_x != 0 && lx + 1 < w {
-                            (i32::from(frame.y[ly * w + lx]) + i32::from(frame.y[ly * w + lx + 1]) + 1) >> 1
+                            (i32::from(frame.y[ly * w + lx])
+                                + i32::from(frame.y[ly * w + lx + 1])
+                                + 1)
+                                >> 1
                         } else {
                             i32::from(frame.y[ly * w + lx])
                         };
@@ -1982,7 +1990,8 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
                                 merged.clamp(0, 255) as usize
                             };
                             let g = i64::from(cb_grain[coy + dy][cox + dx]);
-                            let noise = round2_i64(i64::from(scaling_cb[sc_idx]) * g, scaling_shift) as i32;
+                            let noise =
+                                round2_i64(i64::from(scaling_cb[sc_idx]) * g, scaling_shift) as i32;
                             out.u[cidx] = (orig_cb + noise).clamp(min_c, max_c) as u16;
                         }
                         if apply_cr {
@@ -1997,7 +2006,8 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
                                 merged.clamp(0, 255) as usize
                             };
                             let g = i64::from(cr_grain[coy + dy][cox + dx]);
-                            let noise = round2_i64(i64::from(scaling_cr[sc_idx]) * g, scaling_shift) as i32;
+                            let noise =
+                                round2_i64(i64::from(scaling_cr[sc_idx]) * g, scaling_shift) as i32;
                             out.v[cidx] = (orig_cr + noise).clamp(min_c, max_c) as u16;
                         }
                     }
@@ -2010,41 +2020,35 @@ pub fn apply_av1_film_grain(frame: &Av1Frame, fg: &Av1FilmGrainParams) -> Av1Fra
 }
 
 const AV1_DC_Q_8: [i32; 256] = [
-    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19,
-    20, 21, 22, 23, 24, 25, 26, 26, 27, 28, 29, 30, 31, 32, 32, 33,
-    34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47,
-    48, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60,
-    61, 62, 62, 63, 64, 65, 66, 66, 67, 68, 69, 70, 70, 71, 72, 73,
-    74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85,
-    87, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110,
-    111, 113, 114, 116, 117, 118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138,
-    140, 142, 144, 146, 148, 150, 152, 154, 156, 158, 161, 164, 166, 169, 172, 174,
-    177, 180, 182, 185, 187, 190, 192, 195, 199, 202, 205, 208, 211, 214, 217, 220,
-    223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257, 261, 265, 269, 272, 276,
-    280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335, 340, 344,
-    349, 354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429,
-    435, 441, 447, 454, 461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549,
-    559, 569, 579, 590, 602, 614, 626, 640, 654, 668, 684, 700, 717, 736, 755, 775,
-    796, 819, 843, 869, 896, 925, 955, 988, 1022, 1058, 1098, 1139, 1184, 1232, 1282, 1336,
+    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 26, 27,
+    28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47, 48,
+    48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60, 61, 62, 62, 63, 64, 65, 66, 66, 67,
+    68, 69, 70, 70, 71, 72, 73, 74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85, 87,
+    88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110, 111, 113, 114, 116, 117,
+    118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154,
+    156, 158, 161, 164, 166, 169, 172, 174, 177, 180, 182, 185, 187, 190, 192, 195, 199, 202, 205,
+    208, 211, 214, 217, 220, 223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257, 261, 265, 269,
+    272, 276, 280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335, 340, 344, 349,
+    354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429, 435, 441, 447, 454,
+    461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549, 559, 569, 579, 590, 602, 614, 626,
+    640, 654, 668, 684, 700, 717, 736, 755, 775, 796, 819, 843, 869, 896, 925, 955, 988, 1022,
+    1058, 1098, 1139, 1184, 1232, 1282, 1336,
 ];
 
 const AV1_AC_Q_8: [i32; 256] = [
-    4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
-    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
-    71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
-    87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
-    104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134,
-    136, 138, 140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173,
-    176, 179, 182, 185, 188, 191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227,
-    231, 235, 239, 243, 247, 251, 255, 260, 265, 270, 275, 280, 285, 290, 295, 300,
-    305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 366, 373, 380, 387, 394, 401,
-    408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501, 510, 520, 530, 540,
-    550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715, 729,
-    743, 757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988,
-    1007, 1026, 1046, 1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343,
-    1369, 1396, 1423, 1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
+    4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134, 136, 138,
+    140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173, 176, 179, 182, 185, 188,
+    191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227, 231, 235, 239, 243, 247, 251, 255, 260,
+    265, 270, 275, 280, 285, 290, 295, 300, 305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 366,
+    373, 380, 387, 394, 401, 408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501, 510, 520,
+    530, 540, 550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715, 729, 743,
+    757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988, 1007, 1026, 1046,
+    1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343, 1369, 1396, 1423,
+    1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
 ];
 
 fn av1_dc_q(q_idx: i32, bit_depth: u8) -> i32 {
@@ -2065,9 +2069,7 @@ fn av1_ac_q(q_idx: i32, bit_depth: u8) -> i32 {
     }
 }
 
-const SCAN_4X4: [usize; 16] = [
-    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
-];
+const SCAN_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// All 13 AV1 intra prediction modes:
 /// 0=DC, 1=V, 2=H, 3=D45, 4=D135, 5=D113, 6=D157, 7=D203, 8=D67,
@@ -2098,7 +2100,11 @@ fn predict_av1_intra(
     if have_left {
         for j in 0..(h + 2) {
             let idx = (y0 + j) * stride + (x0 - 1);
-            left[j] = if idx < plane.len() { plane[idx] } else { left[j.saturating_sub(1)] };
+            left[j] = if idx < plane.len() {
+                plane[idx]
+            } else {
+                left[j.saturating_sub(1)]
+            };
         }
     }
     let above_left = if have_above && have_left {
@@ -2144,11 +2150,19 @@ fn predict_av1_intra(
                 }
                 5 => {
                     let s = r / 2;
-                    if c >= s { i32::from(above[c - s]) } else { i32::from(left[r.saturating_sub(c * 2)]) }
+                    if c >= s {
+                        i32::from(above[c - s])
+                    } else {
+                        i32::from(left[r.saturating_sub(c * 2)])
+                    }
                 }
                 6 => {
                     let s = c / 2;
-                    if r >= s { i32::from(left[r - s]) } else { i32::from(above[c.saturating_sub(r * 2)]) }
+                    if r >= s {
+                        i32::from(left[r - s])
+                    } else {
+                        i32::from(above[c.saturating_sub(r * 2)])
+                    }
                 }
                 7 => i32::from(left[(r + c / 2).min(h - 1)]),
                 8 => i32::from(above[(c + r / 2).min(w + h - 1)]),
@@ -2353,7 +2367,11 @@ fn av1_idct4x4_add(
                 if cv == 0 {
                     continue;
                 }
-                let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                let alpha = if k == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
                 sum += alpha * (cv as f64) * (PI * (2 * r + 1) as f64 * (k as f64) / 8.0).cos();
             }
             tmp[r * 4 + c] = sum * (0.5f64).sqrt();
@@ -2367,7 +2385,11 @@ fn av1_idct4x4_add(
                 if v == 0.0 {
                     continue;
                 }
-                let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                let alpha = if k == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
                 sum += alpha * v * (PI * (2 * c + 1) as f64 * (k as f64) / 8.0).cos();
             }
             let delta = (sum * (0.5f64).sqrt() * 0.25).round() as i32;
@@ -2387,7 +2409,11 @@ fn av1_fdct4x4(res: &[i32; 16]) -> [i32; 16] {
             for c in 0..4 {
                 sum += (res[r * 4 + c] as f64) * (PI * (2 * c + 1) as f64 * (k as f64) / 8.0).cos();
             }
-            let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            let alpha = if k == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
             tmp[r * 4 + k] = sum * alpha * (0.5f64).sqrt();
         }
     }
@@ -2398,7 +2424,11 @@ fn av1_fdct4x4(res: &[i32; 16]) -> [i32; 16] {
             for r in 0..4 {
                 sum += tmp[r * 4 + c] * (PI * (2 * r + 1) as f64 * (k as f64) / 8.0).cos();
             }
-            let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            let alpha = if k == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
             out[k * 4 + c] = (sum * alpha * (0.5f64).sqrt() * 4.0).round() as i32;
         }
     }
@@ -2697,8 +2727,16 @@ impl Av1Decoder {
 
         let w = fh.width;
         let h = fh.height;
-        let cw = if seq.subsampling_x != 0 { w.div_ceil(2) } else { w };
-        let ch = if seq.subsampling_y != 0 { h.div_ceil(2) } else { h };
+        let cw = if seq.subsampling_x != 0 {
+            w.div_ceil(2)
+        } else {
+            w
+        };
+        let ch = if seq.subsampling_y != 0 {
+            h.div_ceil(2)
+        } else {
+            h
+        };
         let mid = 1u16 << (seq.bit_depth - 1);
         let mut y_plane = vec![mid; w * h];
         let mut u_plane = vec![mid; cw * ch];
@@ -2874,9 +2912,17 @@ impl Av1Decoder {
         let part = if has_rows && has_cols {
             dec.read_symbol(&mut cdfs.partition[p_ctx], 4)
         } else if !has_rows && has_cols {
-            if dec.read_bool() { 3 } else { 1 }
+            if dec.read_bool() {
+                3
+            } else {
+                1
+            }
         } else if has_rows && !has_cols {
-            if dec.read_bool() { 3 } else { 2 }
+            if dec.read_bool() {
+                3
+            } else {
+                2
+            }
         } else {
             3
         };
@@ -3047,33 +3093,31 @@ impl Av1Decoder {
             .and_then(|m| m.get(mi_r * mi_cols + mi_c).copied())
             .unwrap_or(0);
 
-        let read_seg_id = |dec: &mut Av1SymbolDecoder<'_>,
-                           cdfs: &mut Av1CdfContext,
-                           seg_map: &[u8]|
-         -> usize {
-            if !fh.segmentation.enabled {
-                return 0;
-            }
-            if !fh.segmentation.update_map {
-                return usize::from(prev_seg);
-            }
-            let (pred, ctx) = predict_segment_id(seg_map, mi_cols, mi_r, mi_c);
-            if fh.segmentation.last_active_seg_id == 0 {
-                return 0;
-            }
-            if fh.segmentation.temporal_update {
-                let predicted = dec.read_symbol(&mut cdfs.seg_id_predicted[ctx], 2) != 0;
-                if predicted {
-                    return usize::from(pred);
+        let read_seg_id =
+            |dec: &mut Av1SymbolDecoder<'_>, cdfs: &mut Av1CdfContext, seg_map: &[u8]| -> usize {
+                if !fh.segmentation.enabled {
+                    return 0;
                 }
-            }
-            let coded = dec.read_symbol(&mut cdfs.segment_id[ctx], MAX_SEGMENTS) as u8;
-            usize::from(neg_deinterleave(
-                coded,
-                pred,
-                fh.segmentation.last_active_seg_id + 1,
-            ))
-        };
+                if !fh.segmentation.update_map {
+                    return usize::from(prev_seg);
+                }
+                let (pred, ctx) = predict_segment_id(seg_map, mi_cols, mi_r, mi_c);
+                if fh.segmentation.last_active_seg_id == 0 {
+                    return 0;
+                }
+                if fh.segmentation.temporal_update {
+                    let predicted = dec.read_symbol(&mut cdfs.seg_id_predicted[ctx], 2) != 0;
+                    if predicted {
+                        return usize::from(pred);
+                    }
+                }
+                let coded = dec.read_symbol(&mut cdfs.segment_id[ctx], MAX_SEGMENTS) as u8;
+                usize::from(neg_deinterleave(
+                    coded,
+                    pred,
+                    fh.segmentation.last_active_seg_id + 1,
+                ))
+            };
 
         let mut seg_id = if fh.segmentation.enabled && fh.segmentation.seg_id_pre_skip {
             read_seg_id(dec, cdfs, seg_map)
@@ -3112,11 +3156,12 @@ impl Av1Decoder {
             }
         }
 
-        let seg_ref_override = if !fh.is_intra() && fh.segmentation.has_feature(seg_id, SEG_LVL_REF_FRAME) {
-            Some(fh.segmentation.feature_value(seg_id, SEG_LVL_REF_FRAME))
-        } else {
-            None
-        };
+        let seg_ref_override =
+            if !fh.is_intra() && fh.segmentation.has_feature(seg_id, SEG_LVL_REF_FRAME) {
+                Some(fh.segmentation.feature_value(seg_id, SEG_LVL_REF_FRAME))
+            } else {
+                None
+            };
         let is_inter = if fh.is_intra() {
             false
         } else if let Some(ref_val) = seg_ref_override {
@@ -3208,19 +3253,52 @@ impl Av1Decoder {
             if let Some(ref rf) = self.refs[slot] {
                 let (rcw, rch) = rf.uv_dims();
                 predict_av1_inter_plane(
-                    y_plane, fh.width, fh.height, x0, y0, bw, bh, &rf.y, rf.width, rf.height,
-                    mv.0, mv.1, seq.bit_depth,
+                    y_plane,
+                    fh.width,
+                    fh.height,
+                    x0,
+                    y0,
+                    bw,
+                    bh,
+                    &rf.y,
+                    rf.width,
+                    rf.height,
+                    mv.0,
+                    mv.1,
+                    seq.bit_depth,
                 );
                 if !seq.mono_chrome {
                     let cmv_r = mv.0 >> seq.subsampling_y;
                     let cmv_c = mv.1 >> seq.subsampling_x;
                     predict_av1_inter_plane(
-                        u_plane, cw, ch, uv_x0, uv_y0, uv_bw, uv_bh, &rf.u, rcw, rch, cmv_r,
-                        cmv_c, seq.bit_depth,
+                        u_plane,
+                        cw,
+                        ch,
+                        uv_x0,
+                        uv_y0,
+                        uv_bw,
+                        uv_bh,
+                        &rf.u,
+                        rcw,
+                        rch,
+                        cmv_r,
+                        cmv_c,
+                        seq.bit_depth,
                     );
                     predict_av1_inter_plane(
-                        v_plane, cw, ch, uv_x0, uv_y0, uv_bw, uv_bh, &rf.v, rcw, rch, cmv_r,
-                        cmv_c, seq.bit_depth,
+                        v_plane,
+                        cw,
+                        ch,
+                        uv_x0,
+                        uv_y0,
+                        uv_bw,
+                        uv_bh,
+                        &rf.v,
+                        rcw,
+                        rch,
+                        cmv_r,
+                        cmv_c,
+                        seq.bit_depth,
                     );
                 }
             }
@@ -3348,10 +3426,10 @@ pub fn build_av1_sequence_header_obu_with_film_grain(
     bw.write_bit(false); // enable_superres = 0
     bw.write_bit(false); // enable_cdef = 0
     bw.write_bit(false); // enable_restoration = 0
-    // color_config: 8-bit, 4:2:0, BT.709 limited
+                         // color_config: 8-bit, 4:2:0, BT.709 limited
     bw.write_bit(false); // high_bitdepth = 0
     bw.write_bit(false); // mono_chrome = 0
-    bw.write_bit(true);  // color_description_present_flag = 1
+    bw.write_bit(true); // color_description_present_flag = 1
     bw.write_bits(1, 8); // BT.709 primaries
     bw.write_bits(1, 8); // BT.709 transfer
     bw.write_bits(1, 8); // BT.709 matrix
@@ -3464,7 +3542,7 @@ pub fn encode_av1_frame_packet_with_tools(
         fh.write_bit(false); // render_and_frame_size_different = 0
     }
     fh.write_bit(true); // disable_frame_end_update_cdf = 1
-    // tile_info: uniform single tile
+                        // tile_info: uniform single tile
     fh.write_bit(true); // uniform_tile_spacing_flag = 1
     let sb_cols = width.div_ceil(64).max(1);
     let sb_rows = height.div_ceil(64).max(1);
@@ -3493,9 +3571,15 @@ pub fn encode_av1_frame_packet_with_tools(
                     let limit = SEGMENTATION_FEATURE_MAX[feat];
                     if bits > 0 {
                         if SEGMENTATION_FEATURE_SIGNED[feat] {
-                            fh.write_su(seg.feature_data[seg_id][feat].clamp(-limit, limit), bits + 1);
+                            fh.write_su(
+                                seg.feature_data[seg_id][feat].clamp(-limit, limit),
+                                bits + 1,
+                            );
                         } else {
-                            fh.write_bits(seg.feature_data[seg_id][feat].clamp(0, limit) as u32, bits);
+                            fh.write_bits(
+                                seg.feature_data[seg_id][feat].clamp(0, limit) as u32,
+                                bits,
+                            );
                         }
                     }
                 }
@@ -3799,14 +3883,15 @@ pub fn encode_av1_frame_packet_with_tools(
             0
         };
 
-        let write_seg = |enc: &mut Av1SymbolEncoder, cdfs: &mut Av1CdfContext, enc_seg_map: &[u8]| {
-            if !seg.enabled || seg.last_active_seg_id == 0 {
-                return;
-            }
-            let (pred, ctx) = predict_segment_id(enc_seg_map, mi_cols, mi_r, mi_c);
-            let diff = encode_seg_diff(seg_id as u8, pred, seg.last_active_seg_id + 1);
-            enc.write_symbol(&mut cdfs.segment_id[ctx], MAX_SEGMENTS, usize::from(diff));
-        };
+        let write_seg =
+            |enc: &mut Av1SymbolEncoder, cdfs: &mut Av1CdfContext, enc_seg_map: &[u8]| {
+                if !seg.enabled || seg.last_active_seg_id == 0 {
+                    return;
+                }
+                let (pred, ctx) = predict_segment_id(enc_seg_map, mi_cols, mi_r, mi_c);
+                let diff = encode_seg_diff(seg_id as u8, pred, seg.last_active_seg_id + 1);
+                enc.write_symbol(&mut cdfs.segment_id[ctx], MAX_SEGMENTS, usize::from(diff));
+            };
 
         if seg.enabled && seg.seg_id_pre_skip {
             write_seg(enc, cdfs, enc_seg_map);
@@ -3878,8 +3963,26 @@ pub fn encode_av1_frame_packet_with_tools(
             enc.write_symbol(&mut cdfs.y_mode[0], 13, 0); // DC_PRED
             enc.write_symbol(&mut cdfs.uv_mode[0], 13, 0); // DC_PRED
             predict_av1_intra(recon_y, w, x0, y0, bw.min(w - x0), bh.min(h - y0), 0, 8);
-            predict_av1_intra(recon_u, cw, uv_x0, uv_y0, uv_bw.min(cw - uv_x0), uv_bh.min(ch - uv_y0), 0, 8);
-            predict_av1_intra(recon_v, cw, uv_x0, uv_y0, uv_bw.min(cw - uv_x0), uv_bh.min(ch - uv_y0), 0, 8);
+            predict_av1_intra(
+                recon_u,
+                cw,
+                uv_x0,
+                uv_y0,
+                uv_bw.min(cw - uv_x0),
+                uv_bh.min(ch - uv_y0),
+                0,
+                8,
+            );
+            predict_av1_intra(
+                recon_v,
+                cw,
+                uv_x0,
+                uv_y0,
+                uv_bw.min(cw - uv_x0),
+                uv_bh.min(ch - uv_y0),
+                0,
+                8,
+            );
         }
 
         if skip {
@@ -3909,7 +4012,11 @@ pub fn encode_av1_frame_packet_with_tools(
                         i32::from(src[yy * stride + xx]) - i32::from(recon[yy * stride + xx]);
                 }
             }
-            let tr = if lossless { av1_fwht4x4(&res) } else { av1_fdct4x4(&res) };
+            let tr = if lossless {
+                av1_fwht4x4(&res)
+            } else {
+                av1_fdct4x4(&res)
+            };
             let mut qc = [0i32; 16];
             let mut deq = [0i32; 16];
             for k in 0..16 {
@@ -4010,7 +4117,10 @@ mod tests {
             got.push(dec.read_symbol(&mut dec_cdf, 5));
         }
         assert_eq!(got, syms);
-        assert_eq!(enc_cdf, dec_cdf, "adaptive CDF states must match bit-for-bit");
+        assert_eq!(
+            enc_cdf, dec_cdf,
+            "adaptive CDF states must match bit-for-bit"
+        );
     }
 
     #[test]
@@ -4039,7 +4149,10 @@ mod tests {
             .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
             .max()
             .unwrap();
-        assert!(max_err_0 <= 12, "AV1 keyframe luma max error too high: {max_err_0}");
+        assert!(
+            max_err_0 <= 12,
+            "AV1 keyframe luma max error too high: {max_err_0}"
+        );
 
         // 2. Real AV1 inter P-frame predicting from slot 0
         let y1: Vec<u8> = y0.iter().map(|&p| p.saturating_add(16).min(235)).collect();
@@ -4054,14 +4167,21 @@ mod tests {
             .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
             .max()
             .unwrap();
-        assert!(max_err_1 <= 12, "AV1 inter P-frame luma max error too high: {max_err_1}");
+        assert!(
+            max_err_1 <= 12,
+            "AV1 inter P-frame luma max error too high: {max_err_1}"
+        );
 
         // 3. Bit-accurate lossless AV1 keyframe (base_q_idx = 0, WHT)
         let ll_pkt = encode_av1_frame_packet(w, h, &y0, &u0, &v0, 0, None, true).unwrap();
         let mut dec2 = Av1Decoder::new();
         let f_ll = dec2.decode_packet(&ll_pkt).unwrap();
         for i in 0..(w * h) {
-            assert_eq!(f_ll.y[i], u16::from(y0[i]), "lossless AV1 pixel {i} mismatch");
+            assert_eq!(
+                f_ll.y[i],
+                u16::from(y0[i]),
+                "lossless AV1 pixel {i} mismatch"
+            );
         }
     }
 
@@ -4110,10 +4230,8 @@ mod tests {
             segmentation: Some((seg, seg_map)),
             film_grain: None,
         };
-        let pkt0 = encode_av1_frame_packet_with_tools(
-            w, h, &y0, &u0, &v0, 32, None, true, &tools,
-        )
-        .unwrap();
+        let pkt0 = encode_av1_frame_packet_with_tools(w, h, &y0, &u0, &v0, 32, None, true, &tools)
+            .unwrap();
         let mut dec = Av1Decoder::new();
         let f0 = dec.decode_packet(&pkt0).unwrap();
         // Left half (segment 0 -> q=0 lossless WHT) must be bit-exact!
@@ -4234,10 +4352,8 @@ mod tests {
             segmentation: None,
             film_grain: Some(fg.clone()),
         };
-        let pkt = encode_av1_frame_packet_with_tools(
-            w, h, &y0, &u0, &v0, 0, None, true, &tools,
-        )
-        .unwrap();
+        let pkt =
+            encode_av1_frame_packet_with_tools(w, h, &y0, &u0, &v0, 0, None, true, &tools).unwrap();
 
         let mut dec_a = Av1Decoder::new();
         let f_a = dec_a.decode_packet(&pkt).unwrap();

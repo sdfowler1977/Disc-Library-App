@@ -8,9 +8,7 @@
 pub mod encoder;
 pub mod tables;
 
-pub use encoder::{
-    encode, JpegColorRange, JpegEncoderConfig, JpegMode, JpegSubsampling,
-};
+pub use encoder::{encode, JpegColorRange, JpegEncoderConfig, JpegMode, JpegSubsampling};
 
 /// Read a JPEG picture back into sixteen bit RGBA samples.
 ///

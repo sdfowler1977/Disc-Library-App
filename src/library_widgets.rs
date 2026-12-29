@@ -117,7 +117,14 @@ fn classes_for(node_type: &str) -> &'static [&'static str] {
 }
 
 /// The accessibility roles a widget declaration may use.
-const ROLES: [&str; 6] = ["group", "button", "status", "radiogroup", "textbox", "switch"];
+const ROLES: [&str; 6] = [
+    "group",
+    "button",
+    "status",
+    "radiogroup",
+    "textbox",
+    "switch",
+];
 
 /// The `properties.control` values a widget declaration may use.
 const CONTROLS: [&str; 6] = [
@@ -299,7 +306,10 @@ impl fmt::Display for BindingError {
             Self::Digest {
                 declared,
                 recomputed,
-            } => write!(f, "content digest: declared {declared}, recomputed {recomputed}"),
+            } => write!(
+                f,
+                "content digest: declared {declared}, recomputed {recomputed}"
+            ),
             Self::UserText { field, violation } => {
                 write!(f, "user text {field:?}: {violation}")
             }
@@ -433,9 +443,7 @@ pub fn validate_format_and_identity(document: &Value, widget_id: &str) -> Result
     if schema != SLOT_CATALOG_SCHEMA_VERSION {
         return Err(BindingError::Field {
             field: "schema_version".to_owned(),
-            message: format!(
-                "expected {SLOT_CATALOG_SCHEMA_VERSION}, found {schema}"
-            ),
+            message: format!("expected {SLOT_CATALOG_SCHEMA_VERSION}, found {schema}"),
         });
     }
     let host = document
@@ -467,9 +475,10 @@ pub fn validate_format_and_identity(document: &Value, widget_id: &str) -> Result
         });
     }
     let declared_slots = sorted_str_array(catalog.get("slots"));
-    let catalog_slots = sorted_str_array(Some(&json!(
-        WIDGET_SLOT_CATALOG.iter().map(|s| s.id).collect::<Vec<_>>()
-    )));
+    let catalog_slots = sorted_str_array(Some(&json!(WIDGET_SLOT_CATALOG
+        .iter()
+        .map(|s| s.id)
+        .collect::<Vec<_>>())));
     if declared_slots != catalog_slots {
         return Err(BindingError::Slot {
             slot: SLOT_CATALOG_ID.to_owned(),
@@ -527,13 +536,13 @@ pub fn validate_slots(document: &Value) -> Result<(), BindingError> {
             ("min_count", want.min_count as u64),
             ("max_count", want.max_count as u64),
         ] {
-            let found = got
-                .get(key)
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| BindingError::Slot {
-                    slot: want.id.to_owned(),
-                    message: format!("{key} missing or not a number"),
-                })?;
+            let found =
+                got.get(key)
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| BindingError::Slot {
+                        slot: want.id.to_owned(),
+                        message: format!("{key} missing or not a number"),
+                    })?;
             if found != expected {
                 return Err(BindingError::Slot {
                     slot: want.id.to_owned(),
@@ -554,13 +563,13 @@ pub fn validate_slots(document: &Value) -> Result<(), BindingError> {
                 message: format!("optional is {optional}, expected {}", want.optional),
             });
         }
-        let order = got
-            .get("order")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| BindingError::Slot {
-                slot: want.id.to_owned(),
-                message: "order missing or not a number".to_owned(),
-            })?;
+        let order =
+            got.get("order")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| BindingError::Slot {
+                    slot: want.id.to_owned(),
+                    message: "order missing or not a number".to_owned(),
+                })?;
         if order as usize != want.order {
             return Err(BindingError::Slot {
                 slot: want.id.to_owned(),
@@ -672,13 +681,13 @@ pub fn validate_node_structure(tree: &Value) -> Result<(), BindingError> {
                 message: format!("not a stable identity: {stable:?}"),
             });
         }
-        let node_type = node
-            .get("type")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| BindingError::Field {
-                field: format!("{id}.type"),
-                message: "missing".to_owned(),
-            })?;
+        let node_type =
+            node.get("type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BindingError::Field {
+                    field: format!("{id}.type"),
+                    message: "missing".to_owned(),
+                })?;
         if !NODE_TYPES.contains(&node_type) {
             return Err(BindingError::Field {
                 field: format!("{id}.type"),
@@ -695,9 +704,7 @@ pub fn validate_node_structure(tree: &Value) -> Result<(), BindingError> {
         if !classes_for(node_type).contains(&widget_class) {
             return Err(BindingError::Field {
                 field: format!("{id}.widget_class"),
-                message: format!(
-                    "{widget_class:?} is not a class {node_type:?} draws as",
-                ),
+                message: format!("{widget_class:?} is not a class {node_type:?} draws as",),
             });
         }
         if let Some(role) = node
@@ -764,9 +771,7 @@ pub fn validate_node_structure(tree: &Value) -> Result<(), BindingError> {
                     if order <= before {
                         return Err(BindingError::Field {
                             field: "children.layout.order".to_owned(),
-                            message: format!(
-                                "child order {order} does not follow {before}"
-                            ),
+                            message: format!("child order {order} does not follow {before}"),
                         });
                     }
                 }
@@ -788,13 +793,13 @@ pub fn validate_node_structure(tree: &Value) -> Result<(), BindingError> {
 pub fn validate_slot_assignment(tree: &Value) -> Result<(), BindingError> {
     fn slot_of(node: &Value) -> Result<&'static str, BindingError> {
         let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-        let slot = node
-            .get("slot")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| BindingError::Field {
-                field: format!("{id}.slot"),
-                message: "missing".to_owned(),
-            })?;
+        let slot =
+            node.get("slot")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BindingError::Field {
+                    field: format!("{id}.slot"),
+                    message: "missing".to_owned(),
+                })?;
         Ok(match slot {
             "root" => "root",
             "content" => "content",
@@ -838,9 +843,7 @@ pub fn validate_slot_assignment(tree: &Value) -> Result<(), BindingError> {
             let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("?");
             return Err(BindingError::Slot {
                 slot: "actions".to_owned(),
-                message: format!(
-                    "node {id:?} is not an action node, so it carries no command"
-                ),
+                message: format!("node {id:?} is not an action node, so it carries no command"),
             });
         }
         if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
@@ -870,7 +873,10 @@ pub fn validate_slot_assignment(tree: &Value) -> Result<(), BindingError> {
         if found < want.min_count {
             return Err(BindingError::Slot {
                 slot: want.id.to_owned(),
-                message: format!("holds {found} nodes, the catalog requires {}", want.min_count),
+                message: format!(
+                    "holds {found} nodes, the catalog requires {}",
+                    want.min_count
+                ),
             });
         }
     }
@@ -995,11 +1001,21 @@ pub fn validate_no_web_projection(document: &Value) -> Result<(), BindingError> 
         for (field, value) in [
             ("type", node.get("type")),
             ("widget_class", node.get("widget_class")),
-            ("properties.control", node.get("properties").and_then(|p| p.get("control"))),
+            (
+                "properties.control",
+                node.get("properties").and_then(|p| p.get("control")),
+            ),
         ] {
             if let Some(text) = value.and_then(|v| v.as_str()) {
                 let lower = text.to_lowercase();
-                for token in ["html", "web_view", "webview", "javascript", "iframe", "script"] {
+                for token in [
+                    "html",
+                    "web_view",
+                    "webview",
+                    "javascript",
+                    "iframe",
+                    "script",
+                ] {
                     if lower.contains(token) {
                         return Err(BindingError::WebProjection {
                             message: format!(
@@ -1672,8 +1688,8 @@ fn stream_json(stream: &NavStream) -> Value {
 mod tests {
     use super::*;
     use crate::dvd_nav::{NavAngle, NavCell};
-    use crate::library_catalog::{DuplicateGroup, ScanOptions};
     use crate::layout_scaling::{NavKey, NavOutcome};
+    use crate::library_catalog::{DuplicateGroup, ScanOptions};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1861,15 +1877,14 @@ mod tests {
                 catalog.get("schema_version").and_then(|v| v.as_u64()),
                 Some(SLOT_CATALOG_SCHEMA_VERSION)
             );
-            assert_eq!(
-                sorted_str_array(catalog.get("slots")),
-                {
-                    let mut ids: Vec<String> =
-                        WIDGET_SLOT_CATALOG.iter().map(|slot| slot.id.to_owned()).collect();
-                    ids.sort();
-                    ids
-                }
-            );
+            assert_eq!(sorted_str_array(catalog.get("slots")), {
+                let mut ids: Vec<String> = WIDGET_SLOT_CATALOG
+                    .iter()
+                    .map(|slot| slot.id.to_owned())
+                    .collect();
+                ids.sort();
+                ids
+            });
             assert_eq!(validate_slots(&document), Ok(()));
         }
     }
@@ -1912,7 +1927,10 @@ mod tests {
             let mut dropped_slot = document.clone();
             dropped_slot["slots"].as_array_mut().unwrap().pop();
             let refused = validate_declaration(&dropped_slot, widget, actions);
-            assert!(matches!(refused, Err(BindingError::Slot { .. })), "{refused:?}");
+            assert!(
+                matches!(refused, Err(BindingError::Slot { .. })),
+                "{refused:?}"
+            );
 
             let mut widened = document.clone();
             widened["slots"][2]["max_count"] = Value::from(4);
@@ -1931,10 +1949,7 @@ mod tests {
             assert_eq!(validate_node_structure(&tree), Ok(()));
 
             let mut repeated = tree.clone();
-            let first = repeated["children"][0]["id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let first = repeated["children"][0]["id"].as_str().unwrap().to_owned();
             repeated["children"][1]["id"] = Value::from(first);
             assert!(validate_node_structure(&repeated).is_err());
 
@@ -1997,14 +2012,12 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|node| {
-                    node.get("type").and_then(|v| v.as_str())
-                        == Some(STATE_SURFACE_NODE_TYPE)
+                    node.get("type").and_then(|v| v.as_str()) == Some(STATE_SURFACE_NODE_TYPE)
                 })
                 .unwrap()
                 .clone();
             second["id"] = Value::from("a.second.status.surface");
-            second["stable_id"] =
-                Value::from("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+            second["stable_id"] = Value::from("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
             two_status_surfaces["children"]
                 .as_array_mut()
                 .unwrap()
@@ -2018,8 +2031,7 @@ mod tests {
                 .iter()
                 .position(|node| node.get("slot").and_then(|v| v.as_str()) == Some("actions"))
                 .unwrap();
-            non_action_in_actions["children"][actions_index]["type"] =
-                Value::from(ROOT_NODE_TYPE);
+            non_action_in_actions["children"][actions_index]["type"] = Value::from(ROOT_NODE_TYPE);
             non_action_in_actions["children"][actions_index]["widget_class"] = Value::from("group");
             assert!(validate_slot_assignment(&non_action_in_actions).is_err());
 
@@ -2056,9 +2068,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
-                .find(|node| {
-                    node.get("slot").and_then(|v| v.as_str()) == Some("actions")
-                })
+                .find(|node| node.get("slot").and_then(|v| v.as_str()) == Some("actions"))
                 .unwrap()["properties"]["command"] = Value::from("play_it");
             assert!(validate_actions(&renamed, actions).is_err());
 
@@ -2182,7 +2192,10 @@ mod tests {
         let mut navigator = focus_order(&grid());
         assert_eq!(navigator.count(), grid_ids.len());
         assert_eq!(navigator.focused(), Some(0));
-        assert!(matches!(navigator.press(NavKey::Tab), NavOutcome::Focused(1)));
+        assert!(matches!(
+            navigator.press(NavKey::Tab),
+            NavOutcome::Focused(1)
+        ));
         assert!(matches!(
             navigator.press(NavKey::End),
             NavOutcome::Focused(index) if index == last
@@ -2204,10 +2217,7 @@ mod tests {
     #[test]
     fn format_pills_and_status_badges_bind_to_the_declaration() {
         let document = grid();
-        let (values, titles) = options(
-            &document,
-            &format!("{LIBRARY_GRID_WIDGET}.content.format"),
-        );
+        let (values, titles) = options(&document, &format!("{LIBRARY_GRID_WIDGET}.content.format"));
         let pills: Vec<String> = MediaFormat::ALL
             .iter()
             .map(|format| format.pill().to_owned())
@@ -2219,10 +2229,8 @@ mod tests {
         assert_eq!(titles, pills);
         assert_eq!(values, filters);
 
-        let (status_values, status_titles) = options(
-            &document,
-            &format!("{LIBRARY_GRID_WIDGET}.content.status"),
-        );
+        let (status_values, status_titles) =
+            options(&document, &format!("{LIBRARY_GRID_WIDGET}.content.status"));
         let badges: Vec<String> = LibraryStatus::ALL
             .iter()
             .map(|status| status.badge().to_owned())
@@ -2701,7 +2709,10 @@ mod tests {
         assert_eq!(card.subtitles.len(), 1);
         assert_eq!(card.subtitles[0].language, "eng");
         assert_eq!(card.metadata, MetadataVerdict::Clean);
-        assert_eq!(card.save.as_ref().unwrap().destination, "/drive/Apollo 13.mp4");
+        assert_eq!(
+            card.save.as_ref().unwrap().destination,
+            "/drive/Apollo 13.mp4"
+        );
         assert_eq!(card.state, DetailState::Proved);
     }
 
@@ -2747,8 +2758,14 @@ mod tests {
         let card_json = disc_detail_card_json(&card);
         assert_eq!(card_json["title"], Value::from("Apollo 13"));
         assert_eq!(card_json["chapters"], json!([0, 1000]));
-        assert_eq!(card_json["audio_streams"][0]["language"], Value::from("eng"));
-        assert_eq!(card_json["subtitle_streams"][0]["channels"], Value::from(0u8));
+        assert_eq!(
+            card_json["audio_streams"][0]["language"],
+            Value::from("eng")
+        );
+        assert_eq!(
+            card_json["subtitle_streams"][0]["channels"],
+            Value::from(0u8)
+        );
         assert_eq!(card_json["clean_metadata"], Value::from("clean"));
         assert_eq!(
             card_json["save"]["destination"],

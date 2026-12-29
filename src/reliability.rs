@@ -139,7 +139,9 @@ fn issue(note: &str, stage: &str) -> &'static str {
     if n.contains("protected") || n.contains("encrypted") {
         return "Needs playable file";
     }
-    if n.contains("damaged dvd") || n.contains("sector") || n.contains("incomplete dvd")
+    if n.contains("damaged dvd")
+        || n.contains("sector")
+        || n.contains("incomplete dvd")
         || n.contains("incomplete optical read")
         || n.contains("read failed")
     {
@@ -262,11 +264,11 @@ pub fn selection(j: &Job, x: &V, reused: bool) {
         } else {
             "direct"
         });
-        v["indexed"]=json!(x["batch"]==true && x["auto_feature"]==true && !reused);
-        v["mapped_feature"]=json!(x["mapped_feature"]==true);
-        v["first_play"]=json!(x["first_play"]==true);
-        v["prior_feature"] = json!(x["prior_feature"]==true && !reused);
-        v["auto_feature"] = json!(x["auto_feature"]==true && !reused);
+        v["indexed"] = json!(x["batch"] == true && x["auto_feature"] == true && !reused);
+        v["mapped_feature"] = json!(x["mapped_feature"] == true);
+        v["first_play"] = json!(x["first_play"] == true);
+        v["prior_feature"] = json!(x["prior_feature"] == true && !reused);
+        v["auto_feature"] = json!(x["auto_feature"] == true && !reused);
         v["manual"] = json!(x["manual_menu"] == true && !reused);
         v["reused"] = json!(reused);
         v["cell_commands"] = json!(x["commands"].is_array());
@@ -387,7 +389,10 @@ impl Disc {
             } else {
                 "Saved on request"
             }
-        } else if matches!(self.latest.as_str(), "Attention" | "Needs selection" | "Needs file" | "Review") {
+        } else if matches!(
+            self.latest.as_str(),
+            "Attention" | "Needs selection" | "Needs file" | "Review"
+        ) {
             "Needs review"
         } else if self.latest == "Bonus disc" {
             "Bonus disc"
@@ -471,7 +476,15 @@ fn history(discs: &mut Discs, known: &BTreeMap<String, u64>, attempts: &mut Vec<
                 if let Ok(row) = serde_json::from_str::<V>(line) {
                     let t = row["time"].as_u64().unwrap_or(0) * 1000;
                     if t >= stage_time
-                        && !matches!(cols[5], "Bonus disc" | "Saved" | "Stopped" | "Attention" | "Needs selection" | "Needs file")
+                        && !matches!(
+                            cols[5],
+                            "Bonus disc"
+                                | "Saved"
+                                | "Stopped"
+                                | "Attention"
+                                | "Needs selection"
+                                | "Needs file"
+                        )
                     {
                         phase = row["phase"].as_str().unwrap_or(cols[5]).to_owned();
                         stage_time = t;
@@ -721,11 +734,24 @@ fn apply(discs: &mut Discs, rows: &[V]) {
             }
             "selection" => {
                 d.manual |= row["manual"] == true;
-                if row["mapped_feature"]==true {d.notes.insert("Program order checked against DVD cell addresses".into());}
-                if row["first_play"]==true {d.notes.insert("Feature started from DVD first play".into());}
-                if row["prior_feature"]==true {d.notes.insert("Reconfirmed a previous verified selection".into());}
-                if row["indexed"]==true {d.notes.insert("Selected from the verified DVD map before opening a menu".into());}
-                else if row["auto_feature"]==true {d.notes.insert("Feature confirmed from the title map and opening playback".into());}
+                if row["mapped_feature"] == true {
+                    d.notes
+                        .insert("Program order checked against DVD cell addresses".into());
+                }
+                if row["first_play"] == true {
+                    d.notes.insert("Feature started from DVD first play".into());
+                }
+                if row["prior_feature"] == true {
+                    d.notes
+                        .insert("Reconfirmed a previous verified selection".into());
+                }
+                if row["indexed"] == true {
+                    d.notes
+                        .insert("Selected from the verified DVD map before opening a menu".into());
+                } else if row["auto_feature"] == true {
+                    d.notes
+                        .insert("Feature confirmed from the title map and opening playback".into());
+                }
                 if row["alternate_button"] == true {
                     d.retried = true;
                     d.issues.insert("Menu or title".into());
@@ -737,10 +763,17 @@ fn apply(discs: &mut Discs, rows: &[V]) {
                     d.routes.insert(r.into());
                 }
             }
-            "program_selection" => {d.notes.insert("Selected a program from the disc plan".into());}
+            "program_selection" => {
+                d.notes
+                    .insert("Selected a program from the disc plan".into());
+            }
             "menu_retry" | "destination_retry" => {
-                d.retried=true;
-                d.notes.insert(if event=="menu_retry"{"Reopened DVD for automatic Play".into()}else{"Retried movie folder transfer".into()});
+                d.retried = true;
+                d.notes.insert(if event == "menu_retry" {
+                    "Reopened DVD for automatic Play".into()
+                } else {
+                    "Retried movie folder transfer".into()
+                });
             }
             "manual_menu" => {
                 d.manual = true;
@@ -755,9 +788,9 @@ fn apply(discs: &mut Discs, rows: &[V]) {
             "menu_return_confirmed" => {
                 d.notes.insert("Menu return after the last chapter".into());
             }
-            "decode_salvage" | "donor_repair" | "sector_scan" | "sectors_complete" | "sectors_missing" | "partial_preview" |
-            "read_retry" | "reuse_selection" | "timing_retry" | "software_retry"
-            | "input_retry" | "boundary_retry" => {
+            "decode_salvage" | "donor_repair" | "sector_scan" | "sectors_complete"
+            | "sectors_missing" | "partial_preview" | "read_retry" | "reuse_selection"
+            | "timing_retry" | "software_retry" | "input_retry" | "boundary_retry" => {
                 d.retried = true;
                 d.notes.insert(event.replace('_', " "));
             }
@@ -819,7 +852,16 @@ fn collect() -> R<(Discs, Vec<V>, V)> {
         if queue::abandoned_job(id) {
             let terminal = matches!(
                 last["phase"].as_str(),
-                Some("Bonus disc" | "Saved" | "Attention" | "Needs selection" | "Stopped" | "Duplicate" | "Needs file" | "Review")
+                Some(
+                    "Bonus disc"
+                        | "Saved"
+                        | "Attention"
+                        | "Needs selection"
+                        | "Stopped"
+                        | "Duplicate"
+                        | "Needs file"
+                        | "Review"
+                )
             );
             let mut end = json!({"event":"end","job":id,"key":last["key"],"attempt":last["attempt"],"time_ms":last["time_ms"],"phase":"Interrupted","inferred":true});
             if terminal {
@@ -853,7 +895,8 @@ fn collect() -> R<(Discs, Vec<V>, V)> {
 pub fn summary() -> R<V> {
     Ok(collect()?.2)
 }
-#[allow(dead_code)] fn esc(s: &str) -> String {
+#[allow(dead_code)]
+fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -872,7 +915,8 @@ fn csv(s: &str) -> String {
         };
     format!("\"{guard}{}\"", s.replace('"', "\"\""))
 }
-#[allow(dead_code)] fn active_panel(rows: &[V]) -> String {
+#[allow(dead_code)]
+fn active_panel(rows: &[V]) -> String {
     let mut jobs = BTreeMap::new();
     let mut active = String::new();
     for row in rows {
@@ -899,7 +943,14 @@ fn csv(s: &str) -> String {
         let mut stage = row["phase"].as_str().unwrap_or("Scanning");
         if matches!(
             stage,
-            "Attention" | "Needs selection" | "Review" | "Stopped" | "Saved" | "Duplicate" | "Needs file" | "Bonus disc"
+            "Attention"
+                | "Needs selection"
+                | "Review"
+                | "Stopped"
+                | "Saved"
+                | "Duplicate"
+                | "Needs file"
+                | "Bonus disc"
         ) {
             continue;
         }
@@ -981,7 +1032,10 @@ fn report_text(discs: &Discs, stats: &V, rows: &[V]) -> String {
     );
     out += &format!(
         "With issues: {} | Saved after problem: {} | Eligible auto: {} | Legacy: {}\n\n",
-        stats["with_issues"], stats["saved_with_issues"], stats["eligible_auto"], stats["historical"]
+        stats["with_issues"],
+        stats["saved_with_issues"],
+        stats["eligible_auto"],
+        stats["historical"]
     );
     out += "Issues:\n";
     let mut counts: Vec<_> = stats["issues"].as_object().unwrap().iter().collect();
@@ -997,8 +1051,16 @@ fn report_text(discs: &Discs, stats: &V, rows: &[V]) -> String {
     let mut records: Vec<_> = discs.iter().collect();
     records.sort_by_key(|(_, d)| std::cmp::Reverse(d.stamp));
     for (key, d) in records {
-        let title = if d.name.is_empty() { key.as_str() } else { d.name.as_str() };
-        let issue = if d.issues.is_empty() { "-".into() } else { join(&d.issues) };
+        let title = if d.name.is_empty() {
+            key.as_str()
+        } else {
+            d.name.as_str()
+        };
+        let issue = if d.issues.is_empty() {
+            "-".into()
+        } else {
+            join(&d.issues)
+        };
         out += &format!(
             "  * {title} [{kind}] | {outcome} | reads: {reads} | issues: {issue}\n",
             kind = d.kind,
@@ -1153,21 +1215,26 @@ mod tests {
     #[test]
     fn supplements_are_neither_failed_nor_saved_movies() {
         let mut discs = Discs::new();
-        let rows = [json!({"key":"b","event":"detected"}),
+        let rows = [
+            json!({"key":"b","event":"detected"}),
             json!({"key":"b","event":"start","trigger":"auto","job":"1"}),
-            json!({"key":"b","event":"end","phase":"Bonus disc","time_ms":2})];
-        apply(&mut discs,&rows);
-        let stats=totals(&discs,&rows,0);
-        assert_eq!(stats["outcomes"]["Bonus disc"],1);
-        assert_eq!(stats["eligible_auto"],0);
-        assert_eq!(stats["saved"],0);
-        let j=Job{phase:"Bonus disc".into(),..Default::default()};
+            json!({"key":"b","event":"end","phase":"Bonus disc","time_ms":2}),
+        ];
+        apply(&mut discs, &rows);
+        let stats = totals(&discs, &rows, 0);
+        assert_eq!(stats["outcomes"]["Bonus disc"], 1);
+        assert_eq!(stats["eligible_auto"], 0);
+        assert_eq!(stats["saved"], 0);
+        let j = Job {
+            phase: "Bonus disc".into(),
+            ..Default::default()
+        };
         assert!(!j.active() && !j.needs_review(&[]));
     }
     #[test]
     fn fresh_program_plan_is_a_first_pass() {
-        let mut discs=Discs::new();
-        let rows=[
+        let mut discs = Discs::new();
+        let rows = [
             json!({"key":"a","job":"1","event":"start","trigger":"auto"}),
             json!({"key":"a","job":"1","event":"program_selection"}),
             json!({"key":"a","job":"1","event":"selection","title":3}),
@@ -1175,8 +1242,8 @@ mod tests {
             json!({"key":"a","job":"1","event":"selection","title":4}),
             json!({"key":"a","job":"1","event":"end","phase":"Saved"}),
         ];
-        apply(&mut discs,&rows);
-        assert_eq!(totals(&discs,&rows,0)["first_pass"],1);
+        apply(&mut discs, &rows);
+        assert_eq!(totals(&discs, &rows, 0)["first_pass"], 1);
     }
     #[test]
     fn disabled_auto_and_already_saved_are_not_missed_starts() {
@@ -1291,7 +1358,10 @@ mod tests {
 #[test]
 fn audio_repair_not_misclassified_as_drive_or_mount() {
     assert_eq!(
-        issue("Audio repair target no longer matches the saved receipt.", "Attention"),
+        issue(
+            "Audio repair target no longer matches the saved receipt.",
+            "Attention"
+        ),
         "Audio repair"
     );
 }

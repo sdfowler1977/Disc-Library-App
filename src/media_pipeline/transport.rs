@@ -136,8 +136,8 @@ pub struct TsDemuxer {
 impl TsDemuxer {
     /// Open a transport stream file and detect its 188-byte or 192-byte layout.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut file =
-            File::open(path).map_err(|e| format!("Cannot open transport stream {}: {e}", path.display()))?;
+        let mut file = File::open(path)
+            .map_err(|e| format!("Cannot open transport stream {}: {e}", path.display()))?;
         let mut head = [0u8; 192 * 3];
         let mut filled = 0usize;
         while filled < head.len() {
@@ -145,7 +145,12 @@ impl TsDemuxer {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("Cannot read transport stream {}: {e}", path.display())),
+                Err(e) => {
+                    return Err(format!(
+                        "Cannot read transport stream {}: {e}",
+                        path.display()
+                    ))
+                }
             }
         }
         let (pkt_size, pkt_prefix) = packet_layout(&head[..filled])
@@ -252,9 +257,8 @@ impl TsDemuxer {
                         for entry in table[8..table.len() - 4].chunks_exact(4) {
                             let program = u16::from_be_bytes([entry[0], entry[1]]);
                             if program != 0 {
-                                self.pmt_pid = Some(
-                                    (u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]),
-                                );
+                                self.pmt_pid =
+                                    Some((u16::from(entry[2] & 0x1f) << 8) | u16::from(entry[3]));
                                 break;
                             }
                         }
@@ -267,8 +271,7 @@ impl TsDemuxer {
                     if table[0] != 2 || table.len() < 16 || table[5] & 1 == 0 {
                         continue;
                     }
-                    let info_len =
-                        (usize::from(table[10] & 15) << 8) | usize::from(table[11]);
+                    let info_len = (usize::from(table[10] & 15) << 8) | usize::from(table[11]);
                     let mut pos = 12 + info_len;
                     while pos + 5 <= table.len() - 4 {
                         let kind = table[pos];
@@ -362,8 +365,10 @@ impl TsDemuxer {
                 if state.header_buf.len() < hdr_len {
                     continue;
                 }
-                let pes_len =
-                    usize::from(u16::from_be_bytes([state.header_buf[4], state.header_buf[5]]));
+                let pes_len = usize::from(u16::from_be_bytes([
+                    state.header_buf[4],
+                    state.header_buf[5],
+                ]));
                 let remaining = if pes_len == 0 {
                     None
                 } else {
@@ -490,7 +495,9 @@ pub fn table_packet(
     let mut result = Vec::new();
     if start {
         let pointer = usize::from(*payload.first().ok_or("Missing program table pointer")?);
-        let body = payload.get(1 + pointer..).ok_or("Invalid program table pointer")?;
+        let body = payload
+            .get(1 + pointer..)
+            .ok_or("Invalid program table pointer")?;
         // A new section may share its packet with the end of the previous one.
         if !buffer.is_empty() {
             sections(buffer, &payload[1..1 + pointer], &mut result)?;
@@ -824,7 +831,10 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
         }
     }
     if !prefix_only {
-        if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty() && track.codec != Codec::Pgs) {
+        if let Some(missing) = tracks
+            .values()
+            .find(|track| track.bytes.is_empty() && track.codec != Codec::Pgs)
+        {
             return Err(format!("No payload for transport stream {}", missing.pid));
         }
     }
@@ -860,12 +870,17 @@ mod tests {
         let first = [0, 0xb0, 9, 0, 1, 0xc1, 0, 0, 0, 0, 0, 0];
         let mut head = vec![0];
         head.extend_from_slice(&first[..9]);
-        assert!(table_packet(0, true, &head, &mut buffers).unwrap().is_empty());
+        assert!(table_packet(0, true, &head, &mut buffers)
+            .unwrap()
+            .is_empty());
         let mut next = vec![3];
         next.extend_from_slice(&first[9..]);
         next.extend_from_slice(&first);
         next.push(0xff);
-        assert_eq!(table_packet(0, true, &next, &mut buffers).unwrap(), [first, first]);
+        assert_eq!(
+            table_packet(0, true, &next, &mut buffers).unwrap(),
+            [first, first]
+        );
         assert!(table_packet(0, true, &[2, 0], &mut buffers).is_err());
     }
 
@@ -926,8 +941,8 @@ mod tests {
     fn streaming_ts_demuxer_preserves_pes_pts_dts_and_filters_pid() {
         let pat = [0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
         let pmt = [
-            0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f,
-            0xe1, 2, 0xf0, 0, 0, 0, 0, 0,
+            0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1,
+            2, 0xf0, 0, 0, 0, 0, 0,
         ];
         let encode_ts = |prefix: u8, v: u64| -> [u8; 5] {
             [

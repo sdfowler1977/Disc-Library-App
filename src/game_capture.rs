@@ -437,9 +437,7 @@ pub fn unavailable(found: &[GameTarget], preferences: &Preferences) -> Option<St
 /// window, which is the game on every desktop that runs one fullscreen.
 pub fn resolve(found: &[GameTarget], preferences: &Preferences) -> R<GameTarget> {
     if found.is_empty() {
-        return Err(
-            "No game or application window is present on this desktop".to_owned(),
-        );
+        return Err("No game or application window is present on this desktop".to_owned());
     }
     let wanted = preferences.target.trim();
     if wanted.is_empty() {
@@ -844,7 +842,9 @@ pub fn capture(preferences: &Preferences, x: &Value) -> R<Value> {
 /// Resize a captured frame to the picture size a request names, through the
 /// shared bicubic path the rest of the product rescales with.
 fn resize(frame: &Frame, width: u32, height: u32) -> R<Frame> {
-    use crate::screen_capture::upscale::{bgra_to_rgb24, chw_to_rgb24, rgb24_to_bgra, rgb24_to_chw};
+    use crate::screen_capture::upscale::{
+        bgra_to_rgb24, chw_to_rgb24, rgb24_to_bgra, rgb24_to_chw,
+    };
     let width = width as usize;
     let height = height as usize;
     let rgb = bgra_to_rgb24(frame);
@@ -927,8 +927,7 @@ mod tests {
             .unwrap();
         reg.set_user(FOLLOW_SETTING, SettingValue::Bool(false))
             .unwrap();
-        reg.set_user(POLL_SETTING, SettingValue::Int(75))
-            .unwrap();
+        reg.set_user(POLL_SETTING, SettingValue::Int(75)).unwrap();
 
         // Bare studio layer specs must preserve every saved registry override.
         for bare in ["game_capture", "game_capture:any_fullscreen", "auto", ""] {
@@ -984,7 +983,13 @@ mod tests {
             &available,
             |_, _| Err("DXGI access denied".to_owned()),
             |_| Ok(()),
-            |r| Ok((r.width, r.height, vec![0x77; (r.width * r.height * 4) as usize])),
+            |r| {
+                Ok((
+                    r.width,
+                    r.height,
+                    vec![0x77; (r.width * r.height * 4) as usize],
+                ))
+            },
         )
         .expect("fallback succeeds via window grab");
         assert_eq!((frame.width, frame.height), (64, 48));
@@ -1020,12 +1025,19 @@ mod tests {
             |_| Ok(()),
             |r| {
                 window_called = true;
-                Ok((r.width, r.height, vec![0; (r.width * r.height * 4) as usize]))
+                Ok((
+                    r.width,
+                    r.height,
+                    vec![0; (r.width * r.height * 4) as usize],
+                ))
             },
         )
         .err()
         .expect("fallback=false must fail when graphics fails");
-        assert!(!window_called, "window grab must not run when fallback is off");
+        assert!(
+            !window_called,
+            "window grab must not run when fallback is off"
+        );
         assert!(err.contains("DXGI access denied"), "{err}");
     }
 
@@ -1047,12 +1059,21 @@ mod tests {
             &available,
             |_, _| unreachable!(),
             |_| Err("observer refused".to_owned()),
-            |r| Ok((r.width, r.height, vec![0x33; (r.width * r.height * 4) as usize])),
+            |r| {
+                Ok((
+                    r.width,
+                    r.height,
+                    vec![0x33; (r.width * r.height * 4) as usize],
+                ))
+            },
         )
         .expect("hook failure with fallback=true falls back to window");
         assert_eq!(used, CaptureMethod::Window);
         let note = note.expect("hook fallback must carry a note");
-        assert!(note.contains("observer refused") && note.contains("window"), "{note}");
+        assert!(
+            note.contains("observer refused") && note.contains("window"),
+            "{note}"
+        );
 
         let prefs_no_fb = Preferences {
             method: CaptureMethod::Hook,
@@ -1131,10 +1152,8 @@ mod tests {
 
     #[test]
     fn oversized_and_invalid_dimensions_are_rejected_without_wrapping() {
-        let dir = std::env::temp_dir().join(format!(
-            "game-capture-dim-bounds-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("game-capture-dim-bounds-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("should-not-exist.png");
         let _ = std::fs::remove_file(&out);
@@ -1196,8 +1215,9 @@ mod tests {
                 }),
             ),
         ] {
-            let err = capture(&prefs, &request)
-                .expect_err(&format!("{label} must fail instead of wrapping or clamping"));
+            let err = capture(&prefs, &request).expect_err(&format!(
+                "{label} must fail instead of wrapping or clamping"
+            ));
             assert!(
                 err.contains("width") || err.contains("height"),
                 "{label} error must identify the invalid dimension: {err}"

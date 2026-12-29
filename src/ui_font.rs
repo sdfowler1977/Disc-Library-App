@@ -284,16 +284,48 @@ mod tests {
     #[test]
     fn renders_visible_antialiased_pixels_and_respects_alignment_and_truncation() {
         let mut buf = vec![0x0010_1820u32; 240 * 48];
-        draw_text(&mut buf, 240, 48, 8, 8, 224, 32, "Autopilot · Plan → Run", 14, true, 0x00ff_ffff, 0);
+        draw_text(
+            &mut buf,
+            240,
+            48,
+            8,
+            8,
+            224,
+            32,
+            "Autopilot · Plan → Run",
+            14,
+            true,
+            0x00ff_ffff,
+            0,
+        );
         let lit = buf.iter().filter(|&&p| p != 0x0010_1820).count();
-        assert!(lit > 100, "expected crisp rasterized text pixels, got {lit}");
+        assert!(
+            lit > 100,
+            "expected crisp rasterized text pixels, got {lit}"
+        );
 
         let clipped = fit_text("Very long media title that must truncate", 60, 14, false);
-        assert!(clipped.ends_with('…'), "expected ellipsis truncation: {clipped:?}");
+        assert!(
+            clipped.ends_with('…'),
+            "expected ellipsis truncation: {clipped:?}"
+        );
         assert!(measure_width(&clipped, 14, false) <= 60);
 
         let mut right_buf = vec![0u32; 200 * 32];
-        draw_text(&mut right_buf, 200, 32, 0, 0, 200, 32, "OK", 14, false, 0x00ff_ffff, 2);
+        draw_text(
+            &mut right_buf,
+            200,
+            32,
+            0,
+            0,
+            200,
+            32,
+            "OK",
+            14,
+            false,
+            0x00ff_ffff,
+            2,
+        );
         let buf_ref = &right_buf;
         let left_half: usize = (0..32)
             .flat_map(|y| (0..100).map(move |x| buf_ref[y * 200 + x]))

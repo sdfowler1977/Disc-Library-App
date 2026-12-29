@@ -165,14 +165,14 @@ pub fn parse_channel_position(name: &str) -> Option<u32> {
 pub fn default_channel_positions(channels: u16) -> Vec<u32> {
     match channels {
         0 => Vec::new(),
-        1 => vec![2],                               // MONO
-        2 => vec![3, 4],                            // FL, FR
-        3 => vec![3, 4, 5],                         // FL, FR, FC
-        4 => vec![3, 4, 12, 13],                    // FL, FR, RL, RR
-        5 => vec![3, 4, 5, 12, 13],                 // FL, FR, FC, RL, RR
-        6 => vec![3, 4, 5, 6, 12, 13],              // FL, FR, FC, LFE, RL, RR
-        7 => vec![3, 4, 5, 6, 11, 7, 8],            // FL, FR, FC, LFE, RC, SL, SR
-        8 => vec![3, 4, 5, 6, 12, 13, 7, 8],        // FL, FR, FC, LFE, RL, RR, SL, SR
+        1 => vec![2],                        // MONO
+        2 => vec![3, 4],                     // FL, FR
+        3 => vec![3, 4, 5],                  // FL, FR, FC
+        4 => vec![3, 4, 12, 13],             // FL, FR, RL, RR
+        5 => vec![3, 4, 5, 12, 13],          // FL, FR, FC, RL, RR
+        6 => vec![3, 4, 5, 6, 12, 13],       // FL, FR, FC, LFE, RL, RR
+        7 => vec![3, 4, 5, 6, 11, 7, 8],     // FL, FR, FC, LFE, RC, SL, SR
+        8 => vec![3, 4, 5, 6, 12, 13, 7, 8], // FL, FR, FC, LFE, RL, RR, SL, SR
         n => (0..u32::from(n.min(MAX_AUDIO_CHANNELS)))
             .map(|i| SPA_AUDIO_CHANNEL_AUX0 + i)
             .collect(),
@@ -1520,9 +1520,7 @@ mod live {
             return;
         }
         let ctx = &*data.cast::<NodeScanCtx>();
-        let mut guard = (&*ctx.registry)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = (&*ctx.registry).lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.snapshot.as_mut() else {
             return;
         };
@@ -1559,9 +1557,7 @@ mod live {
         let Some((_, rate, channels, positions)) = parse_audio_format_pod_parts(bytes) else {
             return;
         };
-        let mut guard = (&*ctx.registry)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = (&*ctx.registry).lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.snapshot.as_mut() else {
             return;
         };
@@ -1573,7 +1569,9 @@ mod live {
         }
         if let Some(ch) = channels.and_then(|c| u16::try_from(c).ok()) {
             if (1..=MAX_AUDIO_CHANNELS).contains(&ch)
-                && (entry.channels == 0 || id == SPA_PARAM_FORMAT || positions.len() == usize::from(ch))
+                && (entry.channels == 0
+                    || id == SPA_PARAM_FORMAT
+                    || positions.len() == usize::from(ch))
             {
                 entry.channels = ch;
                 if positions.len() == usize::from(ch) {
@@ -1757,7 +1755,9 @@ mod live {
                 .unwrap_or(node.rate_hint);
             let channels = fmt.map(|f| f.channels).unwrap_or(0);
             let channel_map = match fmt {
-                Some(f) if !f.positions.is_empty() && f.positions.len() == usize::from(channels) => {
+                Some(f)
+                    if !f.positions.is_empty() && f.positions.len() == usize::from(channels) =>
+                {
                     f.positions
                         .iter()
                         .copied()
@@ -2238,9 +2238,13 @@ mod live {
             }
         }
 
-        let rate = requested
-            .sample_rate
-            .unwrap_or_else(|| if source_rate > 0 { source_rate } else { DEFAULT_RATE });
+        let rate = requested.sample_rate.unwrap_or_else(|| {
+            if source_rate > 0 {
+                source_rate
+            } else {
+                DEFAULT_RATE
+            }
+        });
         let (channels, positions) = if let Some(positions) = parsed_map {
             (positions.len() as u16, positions)
         } else if let Some(ch) = requested.channels {
@@ -2353,7 +2357,8 @@ mod live {
                     return Err(format!("PipeWire playback node {id} is unavailable"));
                 }
             }
-            let (sample_rate, channels, positions) = resolve_capture_format(&ids, &state, requested)?;
+            let (sample_rate, channels, positions) =
+                resolve_capture_format(&ids, &state, requested)?;
             if sample_limit.is_some_and(|size| size < usize::from(channels)) {
                 return Err(
                     "application audio queue budget cannot hold a single audio frame".into(),
@@ -2645,7 +2650,10 @@ mod live {
             let positions = vec![3, 4, 5, 6, 7, 8]; // 5.1: FL, FR, FC, LFE, SL, SR
             let pod = build_audio_enum_format_pod(SPA_AUDIO_FORMAT_F32_LE, 96_000, 6, &positions);
             let parsed = parse_audio_format_pod(&pod).unwrap();
-            assert_eq!(parsed, (SPA_AUDIO_FORMAT_F32_LE, 96_000, 6, positions.clone()));
+            assert_eq!(
+                parsed,
+                (SPA_AUDIO_FORMAT_F32_LE, 96_000, 6, positions.clone())
+            );
 
             let mut mix = Mix::new(2, 96_000, 6, positions, Some(24)).unwrap();
             mix.started = true;

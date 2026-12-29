@@ -1,26 +1,26 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
-pub use disc_library::audio_ducking;
 pub use disc_library::audials_autotag;
+pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
-pub use disc_library::music_video_rip;
 pub use disc_library::memory_budget;
-pub use disc_library::spectral_editor_defaults;
-pub use disc_library::radio_podcast;
+pub use disc_library::music_video_rip;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
+pub use disc_library::radio_podcast;
 pub use disc_library::render_delay_filter;
+pub use disc_library::spectral_editor_defaults;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
-#[path = "../src/projector_limits.rs"]
-mod projector_limits;
 #[path = "../src/disc_filesystem.rs"]
 mod disc_filesystem;
+#[path = "../src/projector_limits.rs"]
+mod projector_limits;
 
 use serde_json::{json, Value};
 use settings_registry::{
@@ -91,7 +91,10 @@ fn render_delay_settings_respect_standard_budget_and_yolo_uncapped() {
     // 16 MiB Standard ceiling: fits ~1 frame at 1920x1080 BGRA (~8.3 MiB),
     // not 30 frames (1000 ms at 30 fps ~= 249 MiB).
     registry
-        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(16 * 1024 * 1024))
+        .set_user(
+            "memory_budget.ceiling_bytes",
+            SettingValue::Int(16 * 1024 * 1024),
+        )
         .unwrap();
     let refused = registry
         .set_user("render_delay.delay_ms", SettingValue::Int(1_000))
@@ -169,9 +172,7 @@ fn the_layers_are_walked_from_the_highest_to_the_lowest() {
     );
 
     // A user override sits above the recommendation.
-    registry
-        .set_user(LAYER_KEY, SettingValue::Int(50))
-        .unwrap();
+    registry.set_user(LAYER_KEY, SettingValue::Int(50)).unwrap();
     assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 50);
     assert_eq!(
         registry.get_with_origin(LAYER_KEY).unwrap().1,
@@ -334,7 +335,10 @@ fn the_built_in_defaults_are_the_starting_values() {
     // from. They are not locked: a layer above them moves them.
     assert_eq!(registry.get_int("cap.basic.fps").unwrap(), 30);
     assert_eq!(registry.get_bool("cap.basic.auto_start").unwrap(), true);
-    assert_eq!(registry.get_bool("hotkeys.suppress_from_source").unwrap(), true);
+    assert_eq!(
+        registry.get_bool("hotkeys.suppress_from_source").unwrap(),
+        true
+    );
     assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 8000);
     assert_eq!(registry.get_int("cap.pro.audio_kbps").unwrap(), 192);
     assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 1080);
@@ -347,7 +351,10 @@ fn the_built_in_defaults_are_the_starting_values() {
     assert_eq!(registry.get_bool("disc.eject_after").unwrap(), false);
     assert_eq!(registry.get_bool("upscale.denoise").unwrap(), false);
     assert_eq!(registry.get_bool("upscale.sharpen").unwrap(), true);
-    assert_eq!(registry.get_text("upscale.interpolation").unwrap(), "lanczos");
+    assert_eq!(
+        registry.get_text("upscale.interpolation").unwrap(),
+        "lanczos"
+    );
     assert_eq!(registry.get_text("restore.rate").unwrap(), "normal");
     assert_eq!(registry.get_text("restore.texture").unwrap(), "off");
     assert_eq!(registry.get_int("replay.retention_ms").unwrap(), 30000);
@@ -542,17 +549,21 @@ fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
         .iter()
         .filter(|f| f.key == "test.invented_ceiling")
         .collect();
-    assert_eq!(ceiling.len(), 1, "the ceiling must be reported: {findings:?}");
+    assert_eq!(
+        ceiling.len(),
+        1,
+        "the ceiling must be reported: {findings:?}"
+    );
     assert!(ceiling[0].reason.contains("invented"));
 }
 
 #[test]
 fn a_proposal_is_never_the_value_the_program_runs_with() {
     let mut registry = SettingsRegistry::new();
-    registry.set_user(ASSISTANT_KEY, SettingValue::Bool(true)).unwrap();
     registry
-        .set_user(LAYER_KEY, SettingValue::Int(40))
+        .set_user(ASSISTANT_KEY, SettingValue::Bool(true))
         .unwrap();
+    registry.set_user(LAYER_KEY, SettingValue::Int(40)).unwrap();
 
     // A proposal is staged, and the value the program runs with does not
     // move.
@@ -597,7 +608,9 @@ fn a_proposal_is_never_the_value_the_program_runs_with() {
 
     // The other proposal is untouched: accepting one proposal accepts that
     // one only.
-    assert!(registry.staged_proposals().contains_key("cap.basic.black_level"));
+    assert!(registry
+        .staged_proposals()
+        .contains_key("cap.basic.black_level"));
 }
 
 #[test]
@@ -707,7 +720,9 @@ fn the_document_survives_a_save_and_a_load() {
     registry
         .set_profile("enc.sequential", SettingValue::Bool(true))
         .unwrap();
-    registry.set_user(ASSISTANT_KEY, SettingValue::Bool(true)).unwrap();
+    registry
+        .set_user(ASSISTANT_KEY, SettingValue::Bool(true))
+        .unwrap();
     registry
         .stage_ai_proposal("cap.pro.output_height", SettingValue::Int(2160))
         .unwrap();
@@ -763,7 +778,10 @@ fn the_command_line_describes_gets_and_sets() {
         other => panic!("the command line must describe the settings: {other:?}"),
     }
 
-    let got = cli_dispatch(&["--settings-get".to_owned(), LAYER_KEY.to_owned()], &mut registry);
+    let got = cli_dispatch(
+        &["--settings-get".to_owned(), LAYER_KEY.to_owned()],
+        &mut registry,
+    );
     match got {
         CliOutcome::Got(view) => {
             assert_eq!(view.key, LAYER_KEY);
@@ -773,10 +791,7 @@ fn the_command_line_describes_gets_and_sets() {
     }
 
     let set = cli_dispatch(
-        &[
-            "--settings-set".to_owned(),
-            format!("{LAYER_KEY}=42"),
-        ],
+        &["--settings-set".to_owned(), format!("{LAYER_KEY}=42")],
         &mut registry,
     );
     match set {
@@ -798,7 +813,10 @@ fn the_command_line_describes_gets_and_sets() {
     );
     match refused {
         CliOutcome::Failed(reason) => {
-            assert!(reason.contains("port"), "the refusal must say why: {reason}")
+            assert!(
+                reason.contains("port"),
+                "the refusal must say why: {reason}"
+            )
         }
         other => panic!("the command line must refuse the value: {other:?}"),
     }
@@ -824,7 +842,10 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
     assert_eq!(registry.get_bool("enc.sequential").unwrap(), true);
     assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 18);
     assert_eq!(
-        registry.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        registry
+            .get_with_origin("cap.basic.motion_threshold")
+            .unwrap()
+            .1,
         Origin::Profile
     );
 
@@ -835,7 +856,10 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
     assert!(registry.load_profile(&unknown).is_err());
     assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 18);
     assert_eq!(
-        registry.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        registry
+            .get_with_origin("cap.basic.motion_threshold")
+            .unwrap()
+            .1,
         Origin::Profile
     );
 
@@ -852,7 +876,10 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
     assert_eq!(loaded.get_bool("cap.basic.auto_crop").unwrap(), false);
     assert_eq!(loaded.get_int("cap.basic.motion_threshold").unwrap(), 18);
     assert_eq!(
-        loaded.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        loaded
+            .get_with_origin("cap.basic.motion_threshold")
+            .unwrap()
+            .1,
         Origin::Profile
     );
 
@@ -930,7 +957,9 @@ fn radio_and_podcast_formats_and_fragment_limits_round_trip_via_settings_rpc() {
     for key in ["radio.output_format", "podcast.output_format"] {
         for name in radio_podcast::AUDIO_OUTPUT_FORMATS {
             audio_track_splitter::stream::OutputFormat::from_option(name).unwrap();
-            registry.set_user(key, SettingValue::Text(name.into())).unwrap();
+            registry
+                .set_user(key, SettingValue::Text(name.into()))
+                .unwrap();
         }
     }
     for (key, value, invalid) in [
@@ -983,10 +1012,18 @@ fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
         "cuda:2",
         "cuda:16",
     ] {
-        assert!(is_valid_compute_device_id(valid), "expected valid syntax: {valid}");
+        assert!(
+            is_valid_compute_device_id(valid),
+            "expected valid syntax: {valid}"
+        );
     }
-    for invalid in ["", "bogus", "gpu", "npu", "npu:", "gpu:", "cuda:", "cuda:abc", "cuda:-1", "opencl:0"] {
-        assert!(!is_valid_compute_device_id(invalid), "expected invalid syntax: {invalid}");
+    for invalid in [
+        "", "bogus", "gpu", "npu", "npu:", "gpu:", "cuda:", "cuda:abc", "cuda:-1", "opencl:0",
+    ] {
+        assert!(
+            !is_valid_compute_device_id(invalid),
+            "expected invalid syntax: {invalid}"
+        );
     }
 
     // Dynamic inventory with NPU, non-CUDA GPUs (DirectML + Vulkan), uncapped CUDA (>1),
@@ -1207,14 +1244,20 @@ fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
 fn clear_layer_removes_precedence_override_and_cli_rejects_extra_args() {
     let mut registry = SettingsRegistry::new();
     registry
-        .set_profile("capture.source", SettingValue::Text("monitor:HDMI-0".into()))
+        .set_profile(
+            "capture.source",
+            SettingValue::Text("monitor:HDMI-0".into()),
+        )
         .unwrap();
     registry
         .set_user("capture.source", SettingValue::Text("monitor:DP-1".into()))
         .unwrap();
     assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:DP-1");
     registry.clear_layer(Origin::UserOverride, "capture.source");
-    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:HDMI-0");
+    assert_eq!(
+        registry.get_text("capture.source").unwrap(),
+        "monitor:HDMI-0"
+    );
     registry.clear_layer(Origin::Profile, "capture.source");
     assert_eq!(registry.get_text("capture.source").unwrap(), "auto");
 
@@ -1249,18 +1292,27 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
 
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("bloat/tmp")
-        .join(format!("settings-registry-yolo-test-{}", std::process::id()));
+        .join(format!(
+            "settings-registry-yolo-test-{}",
+            std::process::id()
+        ));
     let path = folder.join("studio.json");
     registry.save_file(&path).unwrap();
     let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();
-    assert_eq!(disk_reloaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert_eq!(
+        disk_reloaded.get_text("memory_budget.mode").unwrap(),
+        "yolo"
+    );
     let _ = std::fs::remove_dir_all(&folder);
 
     // Reject unknown modes via set_user, from_json, and rpc_dispatch.
     for bad_mode in ["turbo", "warp", "max", "", "YOLO"] {
         assert!(
             registry
-                .set_user("memory_budget.mode", SettingValue::Text(bad_mode.to_owned()))
+                .set_user(
+                    "memory_budget.mode",
+                    SettingValue::Text(bad_mode.to_owned())
+                )
                 .is_err(),
             "unknown mode {bad_mode:?} must be refused"
         );
@@ -1327,7 +1379,11 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
         r#"{"method": "settings.describe", "extra": 1}"#,
     ] {
         let resp: Value = serde_json::from_str(&rpc_dispatch(&mut rpc_reg, bad_rpc)).unwrap();
-        assert_eq!(resp["ok"], json!(false), "must refuse invalid RPC: {bad_rpc}");
+        assert_eq!(
+            resp["ok"],
+            json!(false),
+            "must refuse invalid RPC: {bad_rpc}"
+        );
     }
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
@@ -1364,11 +1420,21 @@ fn music_video_rip_settings_match_effective_defaults() {
     let mut fields = std::collections::BTreeSet::new();
     for descriptor in built_in_descriptors().iter() {
         if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
-            assert_eq!(descriptor.default.to_json(), status["defaults"][field], "{field}");
+            assert_eq!(
+                descriptor.default.to_json(),
+                status["defaults"][field],
+                "{field}"
+            );
             fields.insert(field);
         }
     }
-    assert_eq!(fields, music_video_rip::SAVED_DEFAULT_FIELDS.iter().copied().collect());
+    assert_eq!(
+        fields,
+        music_video_rip::SAVED_DEFAULT_FIELDS
+            .iter()
+            .copied()
+            .collect()
+    );
 
     let mut registry = SettingsRegistry::new();
     registry.set_mode(Mode::Professional);
@@ -1379,7 +1445,10 @@ fn music_video_rip_settings_match_effective_defaults() {
         ("title_card_extreme_percent", 101),
     ] {
         let key = format!("music_video_rip.{name}");
-        assert!(registry.set_user(&key, SettingValue::Int(number)).is_err(), "{name}");
+        assert!(
+            registry.set_user(&key, SettingValue::Int(number)).is_err(),
+            "{name}"
+        );
     }
     for duration in [0, i64::from(u32::MAX) + 1] {
         registry
@@ -1388,7 +1457,10 @@ fn music_video_rip_settings_match_effective_defaults() {
                 SettingValue::Int(i128::from(duration)),
             )
             .unwrap();
-        assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
+        assert_eq!(
+            registry.get_int("music_video_rip.max_clip_ms").unwrap(),
+            duration
+        );
     }
 }
 
@@ -1492,7 +1564,9 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
         )
         .unwrap();
     assert_eq!(
-        registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(),
+        registry
+            .get_float("audio_track_splitter.silence_threshold_db")
+            .unwrap(),
         -120.0
     );
     assert!(
@@ -1530,14 +1604,37 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
             SettingValue::Text("{index:03} - {title}".to_owned()),
         )
         .unwrap();
-    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    assert!(
+        registry.audit().is_empty(),
+        "valid dotted values must audit cleanly"
+    );
     let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
-    assert_eq!(reloaded.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
-    assert_eq!(reloaded.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
-    assert_eq!(reloaded.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
-    assert_eq!(reloaded.get_text("audio_track_splitter.output_format").unwrap(), "flac");
     assert_eq!(
-        reloaded.get_text("audio_track_splitter.name_template").unwrap(),
+        reloaded
+            .get_float("audio_track_splitter.silence_threshold_db")
+            .unwrap(),
+        -48.5
+    );
+    assert_eq!(
+        reloaded
+            .get_float("audio_track_splitter.min_silence_seconds")
+            .unwrap(),
+        0.5
+    );
+    assert_eq!(
+        reloaded.get_int("audio_track_splitter.padding_ms").unwrap(),
+        250
+    );
+    assert_eq!(
+        reloaded
+            .get_text("audio_track_splitter.output_format")
+            .unwrap(),
+        "flac"
+    );
+    assert_eq!(
+        reloaded
+            .get_text("audio_track_splitter.name_template")
+            .unwrap(),
         "{index:03} - {title}"
     );
 
@@ -1623,7 +1720,10 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
         );
         let cli_args = vec!["--settings-set".to_owned(), format!("{key}={cli_text}")];
         assert!(
-            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            matches!(
+                cli_dispatch(&cli_args, &mut registry),
+                CliOutcome::Failed(_)
+            ),
             "cli_dispatch must refuse {key}={cli_text}"
         );
         let rpc_req = json!({"method": "settings.set", "key": key, "value": raw_json}).to_string();
@@ -1636,12 +1736,32 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
     }
 
     // Previously saved valid values remained completely intact after all rejected writes.
-    assert_eq!(registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
-    assert_eq!(registry.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
-    assert_eq!(registry.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
-    assert_eq!(registry.get_text("audio_track_splitter.output_format").unwrap(), "flac");
     assert_eq!(
-        registry.get_text("audio_track_splitter.name_template").unwrap(),
+        registry
+            .get_float("audio_track_splitter.silence_threshold_db")
+            .unwrap(),
+        -48.5
+    );
+    assert_eq!(
+        registry
+            .get_float("audio_track_splitter.min_silence_seconds")
+            .unwrap(),
+        0.5
+    );
+    assert_eq!(
+        registry.get_int("audio_track_splitter.padding_ms").unwrap(),
+        250
+    );
+    assert_eq!(
+        registry
+            .get_text("audio_track_splitter.output_format")
+            .unwrap(),
+        "flac"
+    );
+    assert_eq!(
+        registry
+            .get_text("audio_track_splitter.name_template")
+            .unwrap(),
         "{index:03} - {title}"
     );
 }
@@ -1674,7 +1794,10 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
 
     // Unrelated writes and repairing default_preset back to a built-in both succeed.
     loaded
-        .set_user("memory_budget.mode", SettingValue::Text("performance".into()))
+        .set_user(
+            "memory_budget.mode",
+            SettingValue::Text("performance".into()),
+        )
         .expect("unrelated setting write must succeed");
     assert_eq!(
         loaded.get_text("memory_budget.mode").unwrap(),
@@ -1820,9 +1943,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
             );
             // Verify the key is genuinely tunable in this mode by writing back its own default.
             let default_val = reg.get(key).unwrap().clone();
-            reg.set_user(key, default_val).unwrap_or_else(|e| {
-                panic!("setting {key} must be tunable in {mode:?} mode: {e}")
-            });
+            reg.set_user(key, default_val)
+                .unwrap_or_else(|e| panic!("setting {key} must be tunable in {mode:?} mode: {e}"));
         }
         assert!(
             reg.audit().is_empty(),
@@ -1888,7 +2010,15 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         );
     }
 
-    for bad_langs in ["123", "english", "7:eng", "2:zz", "1:eng,1:fra", "1:eng,fra", "eng,"] {
+    for bad_langs in [
+        "123",
+        "english",
+        "7:eng",
+        "2:zz",
+        "1:eng,1:fra",
+        "1:eng,fra",
+        "eng,",
+    ] {
         assert!(
             registry
                 .set_user(
@@ -1917,7 +2047,10 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         )
         .unwrap();
     registry
-        .set_user("stream.whip_audio_tracks", SettingValue::Text("1, 2, 4".into()))
+        .set_user(
+            "stream.whip_audio_tracks",
+            SettingValue::Text("1, 2, 4".into()),
+        )
         .unwrap();
     registry
         .set_user(
@@ -1945,31 +2078,57 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
     // Registry audit passes cleanly with zero findings on premiere_ingest.*.
     let findings = reg.audit();
     assert!(
-        findings.iter().all(|f| !f.key.starts_with("premiere_ingest.")),
+        findings
+            .iter()
+            .all(|f| !f.key.starts_with("premiere_ingest.")),
         "unexpected audit findings for premiere_ingest settings: {findings:?}"
     );
 
     // target_bitrate and max_bitrate require 1..=u32::MAX.
-    for key in ["premiere_ingest.target_bitrate", "premiere_ingest.max_bitrate"] {
-        assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
-        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
+    for key in [
+        "premiere_ingest.target_bitrate",
+        "premiere_ingest.max_bitrate",
+    ] {
         assert!(
-            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX) + 1)).is_err(),
+            reg.set_user(key, SettingValue::Int(0)).is_err(),
+            "{key} must refuse 0"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(-1)).is_err(),
+            "{key} must refuse -1"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX) + 1))
+                .is_err(),
             "{key} must refuse u32::MAX + 1"
         );
-        assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
         assert!(
-            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX))).is_ok(),
+            reg.set_user(key, SettingValue::Int(1)).is_ok(),
+            "{key} must accept 1"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX)))
+                .is_ok(),
             "{key} must accept u32::MAX"
         );
     }
 
     // crf requires 0..=51.
-    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(-1)).is_err());
-    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(52)).is_err());
-    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(255)).is_err());
-    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(0)).is_ok());
-    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(51)).is_ok());
+    assert!(reg
+        .set_user("premiere_ingest.crf", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("premiere_ingest.crf", SettingValue::Int(52))
+        .is_err());
+    assert!(reg
+        .set_user("premiere_ingest.crf", SettingValue::Int(255))
+        .is_err());
+    assert!(reg
+        .set_user("premiere_ingest.crf", SettingValue::Int(0))
+        .is_ok());
+    assert!(reg
+        .set_user("premiere_ingest.crf", SettingValue::Int(51))
+        .is_ok());
 
     // frame_rate accepts named preset choices and arbitrary valid positive
     // finite rational/decimal rates, rejecting only invalid rates.
@@ -2013,24 +2172,32 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
     }
 
     // workers accepts 0 (auto) and any positive u32 (runtime configurable, uncapped).
-    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(-1)).is_err());
-    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(0)).is_ok());
-    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(16)).is_ok());
-    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(64)).is_ok());
+    assert!(reg
+        .set_user("premiere_ingest.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("premiere_ingest.workers", SettingValue::Int(0))
+        .is_ok());
+    assert!(reg
+        .set_user("premiere_ingest.workers", SettingValue::Int(16))
+        .is_ok());
+    assert!(reg
+        .set_user("premiere_ingest.workers", SettingValue::Int(64))
+        .is_ok());
 
     // mkv_metadata_limit_bytes defaults to 64 MiB, accepts 0 (uncapped) and any
     // non-negative byte count without an artificial ceiling, and refuses negatives.
     assert_eq!(
-        reg.get_int("premiere_ingest.mkv_metadata_limit_bytes").unwrap(),
+        reg.get_int("premiere_ingest.mkv_metadata_limit_bytes")
+            .unwrap(),
         crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64
     );
-    assert!(
-        reg.set_user(
+    assert!(reg
+        .set_user(
             "premiere_ingest.mkv_metadata_limit_bytes",
             SettingValue::Int(-1)
         )
-        .is_err()
-    );
+        .is_err());
     for valid_bytes in [0i64, 1024, 128 * 1024 * 1024, i64::MAX] {
         assert!(
             reg.set_user(
@@ -2099,11 +2266,9 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
 
     // The number digits stay inside the one-to-twelve padding range and the
     // exposure stays at zero or above.
-    assert!(
-        registry
-            .set_user("radiance_hdr_export.number_digits", SettingValue::Int(8))
-            .is_ok()
-    );
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(8))
+        .is_ok());
     assert!(registry
         .set_user("radiance_hdr_export.number_digits", SettingValue::Int(0))
         .is_err());
@@ -2198,13 +2363,31 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
     registry
         .set_user("radiance_hdr_export.overwrite", SettingValue::Bool(true))
         .unwrap();
-    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    assert!(
+        registry.audit().is_empty(),
+        "valid dotted values must audit cleanly"
+    );
     let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
-    assert_eq!(reloaded.get_text("radiance_hdr_export.compression").unwrap(), "none");
-    assert_eq!(reloaded.get_text("radiance_hdr_export.row_order").unwrap(), "bottom_up");
-    assert_eq!(reloaded.get_text("radiance_hdr_export.name_prefix").unwrap(), "radiance");
     assert_eq!(
-        reloaded.get_int("radiance_hdr_export.number_start").unwrap(),
+        reloaded
+            .get_text("radiance_hdr_export.compression")
+            .unwrap(),
+        "none"
+    );
+    assert_eq!(
+        reloaded.get_text("radiance_hdr_export.row_order").unwrap(),
+        "bottom_up"
+    );
+    assert_eq!(
+        reloaded
+            .get_text("radiance_hdr_export.name_prefix")
+            .unwrap(),
+        "radiance"
+    );
+    assert_eq!(
+        reloaded
+            .get_int("radiance_hdr_export.number_start")
+            .unwrap(),
         above_u32_max
     );
     assert_eq!(
@@ -2216,7 +2399,10 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
 #[test]
 fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() {
     let mut reg = SettingsRegistry::new();
-    assert_eq!(reg.get_text("cineon_sequence_export.text_file").unwrap(), "");
+    assert_eq!(
+        reg.get_text("cineon_sequence_export.text_file").unwrap(),
+        ""
+    );
     assert_eq!(reg.get_text("cineon_sequence_export.sources").unwrap(), "");
 
     reg.set_user(
@@ -2271,7 +2457,8 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     assert_eq!(reg.get_float("tiff_sequence.resolution_y").unwrap(), 0.0);
     assert_eq!(reg.get_text("tiff_sequence.channel_bits").unwrap(), "");
     assert_eq!(
-        reg.get_text("tiff_sequence.channel_sample_formats").unwrap(),
+        reg.get_text("tiff_sequence.channel_sample_formats")
+            .unwrap(),
         ""
     );
 
@@ -2295,8 +2482,11 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
         );
     }
     for good_bits in [1, 8, 16, 32, 64] {
-        reg.set_user("tiff_sequence.bits_per_sample", SettingValue::Int(good_bits))
-            .unwrap_or_else(|e| panic!("bits_per_sample={good_bits} must succeed: {e}"));
+        reg.set_user(
+            "tiff_sequence.bits_per_sample",
+            SettingValue::Int(good_bits),
+        )
+        .unwrap_or_else(|e| panic!("bits_per_sample={good_bits} must succeed: {e}"));
     }
 
     // Resolution settings validate domain accurately.
@@ -2305,10 +2495,9 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
             .unwrap();
     }
     for bad_unit in [0, 4, -1] {
-        assert!(
-            reg.set_user("tiff_sequence.resolution_unit", SettingValue::Int(bad_unit))
-                .is_err()
-        );
+        assert!(reg
+            .set_user("tiff_sequence.resolution_unit", SettingValue::Int(bad_unit))
+            .is_err());
     }
     reg.set_user("tiff_sequence.resolution_x", SettingValue::Float(300.0))
         .unwrap();
@@ -2334,7 +2523,10 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     .unwrap();
     for bad_cb in ["0,8,8", "65", "8,,8", "abc"] {
         assert!(reg
-            .set_user("tiff_sequence.channel_bits", SettingValue::Text(bad_cb.into()))
+            .set_user(
+                "tiff_sequence.channel_bits",
+                SettingValue::Text(bad_cb.into())
+            )
             .is_err());
     }
     for bad_sf in ["bogus", "unsigned,,float"] {

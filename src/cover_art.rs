@@ -248,12 +248,8 @@ pub fn parse_flac_picture_block(body: &[u8]) -> Result<(String, Vec<u8>), String
         if *pos + 4 > body.len() {
             return Err("The FLAC picture block is truncated".into());
         }
-        let value = u32::from_be_bytes([
-            body[*pos],
-            body[*pos + 1],
-            body[*pos + 2],
-            body[*pos + 3],
-        ]);
+        let value =
+            u32::from_be_bytes([body[*pos], body[*pos + 1], body[*pos + 2], body[*pos + 3]]);
         *pos += 4;
         Ok(value)
     };

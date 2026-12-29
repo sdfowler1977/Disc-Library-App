@@ -139,15 +139,30 @@ fn a_constant_speed_integrates_exactly() {
     assert_eq!(layout.output_duration(), 3.0);
     assert_eq!(layout.position_of_source(1.5), Some(3.0));
     assert_eq!(layout.position_of_source(0.75), Some(1.5));
-    assert_eq!(layout.source_at(0.0).expect("the curve plays").source_time, 0.0);
-    assert_eq!(layout.source_at(3.0).expect("the curve plays").source_time, 1.5);
-    assert_eq!(layout.source_at(1.5).expect("the curve plays").source_time, 0.75);
+    assert_eq!(
+        layout.source_at(0.0).expect("the curve plays").source_time,
+        0.0
+    );
+    assert_eq!(
+        layout.source_at(3.0).expect("the curve plays").source_time,
+        1.5
+    );
+    assert_eq!(
+        layout.source_at(1.5).expect("the curve plays").source_time,
+        0.75
+    );
 
     let slower = SpeedRamp::constant(1.5, 0.5).expect("the curve fits");
     let layout = slower.layout();
     assert_eq!(layout.output_duration(), 0.75);
     assert_eq!(layout.position_of_source(1.5), Some(0.75));
-    assert_eq!(layout.source_at(0.375).expect("the curve plays").source_time, 0.75);
+    assert_eq!(
+        layout
+            .source_at(0.375)
+            .expect("the curve plays")
+            .source_time,
+        0.75
+    );
 }
 
 #[test]
@@ -209,8 +224,14 @@ fn a_curve_of_several_parts_adds_up() {
     assert_eq!(layout.output_duration(), 3.5);
     assert_eq!(layout.position_of_source(1.0), Some(1.0));
     assert_eq!(layout.position_of_source(2.0), Some(3.5));
-    assert_eq!(layout.source_at(1.25).expect("the curve plays").source_time, 1.0);
-    assert_eq!(layout.source_at(2.75).expect("the curve plays").source_time, 1.625);
+    assert_eq!(
+        layout.source_at(1.25).expect("the curve plays").source_time,
+        1.0
+    );
+    assert_eq!(
+        layout.source_at(2.75).expect("the curve plays").source_time,
+        1.625
+    );
 }
 
 #[test]
@@ -353,10 +374,19 @@ fn a_blend_lies_between_the_two_pictures() {
     assert!(corner.g > 200 && corner.g < 32768);
     let edge = blend(&first, &second, 0.0).expect("the pictures agree");
     assert_eq!(edge.pixel(1, 1).expect("the place is on the picture").r, 0);
-    assert_eq!(edge.pixel(0, 0).expect("the place is on the picture").r, 100);
+    assert_eq!(
+        edge.pixel(0, 0).expect("the place is on the picture").r,
+        100
+    );
     let edge = blend(&first, &second, 1.0).expect("the pictures agree");
-    assert_eq!(edge.pixel(1, 1).expect("the place is on the picture").r, 65535);
-    assert_eq!(edge.pixel(0, 0).expect("the place is on the picture").r, 65535);
+    assert_eq!(
+        edge.pixel(1, 1).expect("the place is on the picture").r,
+        65535
+    );
+    assert_eq!(
+        edge.pixel(0, 0).expect("the place is on the picture").r,
+        65535
+    );
 }
 
 #[test]
@@ -365,15 +395,26 @@ fn the_motion_estimate_finds_the_translation() {
     let second = sprite_picture(MOVED_X);
     let settings = MotionSettings::for_picture(WIDTH, HEIGHT);
     let flow = estimate_motion(&first, &second, settings).expect("the pictures agree");
-    let (dx, dy) = flow.at(SPRITE_X + 12, 20).expect("the place is on the picture");
+    let (dx, dy) = flow
+        .at(SPRITE_X + 12, 20)
+        .expect("the place is on the picture");
     assert!(
         (dx - 4.0).abs() < 0.25,
         "the sprite travels four pixels across, the estimate says {dx}"
     );
-    assert!(dy.abs() < 0.25, "the sprite does not travel up, the estimate says {dy}");
+    assert!(
+        dy.abs() < 0.25,
+        "the sprite does not travel up, the estimate says {dy}"
+    );
     let (dx, dy) = flow.at(2, 2).expect("the place is on the picture");
-    assert!(dx.abs() < 0.5, "the background does not travel, the estimate says {dx}");
-    assert!(dy.abs() < 0.5, "the background does not travel, the estimate says {dy}");
+    assert!(
+        dx.abs() < 0.5,
+        "the background does not travel, the estimate says {dx}"
+    );
+    assert!(
+        dy.abs() < 0.5,
+        "the background does not travel, the estimate says {dy}"
+    );
 }
 
 #[test]
@@ -549,14 +590,8 @@ fn the_whole_output_is_rendered_from_the_source() {
     let source = vec![first, second];
     let ramp = SpeedRamp::constant(2.0 / RATE, 2.0).expect("the curve fits");
     let layout = ramp.layout();
-    let rendered = time_remap::render_frames(
-        &source,
-        &layout,
-        RATE,
-        RATE,
-        Interpolation::Motion,
-    )
-    .expect("the pictures agree");
+    let rendered = time_remap::render_frames(&source, &layout, RATE, RATE, Interpolation::Motion)
+        .expect("the pictures agree");
     assert_eq!(rendered.len(), 4);
     for picture in &rendered {
         assert_eq!(picture.width(), WIDTH);
@@ -564,7 +599,9 @@ fn the_whole_output_is_rendered_from_the_source() {
     }
     // The first output frame is the first picture of the source.
     assert_eq!(
-        rendered[0].pixel(2, 2).expect("the place is on the picture"),
+        rendered[0]
+            .pixel(2, 2)
+            .expect("the place is on the picture"),
         source[0].pixel(2, 2).expect("the place is on the picture")
     );
 }
@@ -664,8 +701,30 @@ fn high_bit_depth_yuv_422_and_444_preserve_sub8bit_precision_and_hdr_metadata() 
     let cb2_12 = vec![1541u16; (w * h) as usize];
     let cr2_12 = vec![2565u16; (w * h) as usize];
     let hlg = ColorMetadata::bt2020_hlg();
-    let p1 = YuvPicture::new(w, h, 12, ChromaSubsampling::Yuv444, hlg, y1_12, cb1_12, cr1_12, None).unwrap();
-    let p2 = YuvPicture::new(w, h, 12, ChromaSubsampling::Yuv444, hlg, y2_12, cb2_12, cr2_12, None).unwrap();
+    let p1 = YuvPicture::new(
+        w,
+        h,
+        12,
+        ChromaSubsampling::Yuv444,
+        hlg,
+        y1_12,
+        cb1_12,
+        cr1_12,
+        None,
+    )
+    .unwrap();
+    let p2 = YuvPicture::new(
+        w,
+        h,
+        12,
+        ChromaSubsampling::Yuv444,
+        hlg,
+        y2_12,
+        cb2_12,
+        cr2_12,
+        None,
+    )
+    .unwrap();
     let ramp = SpeedRamp::constant(2.0 / 24.0, 2.0).unwrap().layout();
     let samples = sample_frames(&ramp, 2, 24.0, 24.0).unwrap();
     let rendered = render_yuv_samples_with_smoother(
@@ -702,7 +761,10 @@ fn curve_aware_phase_and_wsola_preserve_pitch_across_ramps_reverse_and_hold() {
         profile: SpeedProfile::Ramp {
             from: 1.0,
             to: 2.0,
-            shape: RampShape::Bezier { first: 1.0, second: 2.0 },
+            shape: RampShape::Bezier {
+                first: 1.0,
+                second: 2.0,
+            },
         },
     })
     .unwrap();
@@ -751,8 +813,8 @@ fn curve_aware_phase_and_wsola_preserve_pitch_across_ramps_reverse_and_hold() {
         .unwrap();
     let combo_layout = combo.layout();
     let combo_len = (combo_layout.output_duration() * sr).ceil() as usize;
-    let out = stretch_audio_layout(&tone, sr, &combo_layout, combo_len, AudioStretchMode::Phase)
-        .unwrap();
+    let out =
+        stretch_audio_layout(&tone, sr, &combo_layout, combo_len, AudioStretchMode::Phase).unwrap();
     assert_eq!(out.len(), combo_len);
     let play_samples = (0.25 * 1.5 * sr).round() as usize;
     let at_orig = strength_at(&out[..play_samples], freq, sr);
@@ -765,5 +827,8 @@ fn curve_aware_phase_and_wsola_preserve_pitch_across_ramps_reverse_and_hold() {
         .iter()
         .map(|s| s.abs())
         .fold(0.0f64, f64::max);
-    assert!(hold_peak < 1e-9, "hold region must be clean silence (got {hold_peak})");
+    assert!(
+        hold_peak < 1e-9,
+        "hold region must be clean silence (got {hold_peak})"
+    );
 }

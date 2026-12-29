@@ -21,8 +21,9 @@ const DISTANCE_CODES: usize = 40;
 /// The symbols the code-length alphabet carries.
 const CODE_LENGTH_CODES: usize = 19;
 /// The order the code-length symbols are written in.
-const CODE_LENGTH_ORDER: [usize; CODE_LENGTH_CODES] =
-    [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const CODE_LENGTH_ORDER: [usize; CODE_LENGTH_CODES] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
 /// The longest code a channel alphabet may carry.
 const MAX_CODE_LENGTH: u32 = 15;
 /// The longest code the code-length alphabet may carry.
@@ -162,7 +163,10 @@ fn huffman_lengths(frequencies: &[u64], max_length: u32) -> Vec<u8> {
     let mut weights = frequencies.to_vec();
     loop {
         let lengths = tree_lengths(&weights);
-        if lengths.iter().all(|&length| u32::from(length) <= max_length) {
+        if lengths
+            .iter()
+            .all(|&length| u32::from(length) <= max_length)
+        {
             return lengths;
         }
         for weight in weights.iter_mut() {
@@ -524,11 +528,7 @@ fn length_code(length: usize) -> (u16, u32, u32) {
         let offset = (2 + (code & 1) as u32) << extra_bits;
         let span = 1u32 << extra_bits;
         if length as u32 >= offset + 1 && length as u32 <= offset + span {
-            return (
-                code as u16,
-                length as u32 - offset - 1,
-                extra_bits as u32,
-            );
+            return (code as u16, length as u32 - offset - 1, extra_bits as u32);
         }
     }
     unreachable!("every copy length has a length code")
@@ -626,7 +626,11 @@ fn encode_stream(
 
     let green_size = LITERAL_CODES
         + LENGTH_CODES
-        + if cache_bits > 0 { 1usize << cache_bits } else { 0 };
+        + if cache_bits > 0 {
+            1usize << cache_bits
+        } else {
+            0
+        };
     let mut green = vec![0u64; green_size];
     let mut red = vec![0u64; LITERAL_CODES];
     let mut blue = vec![0u64; LITERAL_CODES];
@@ -645,7 +649,10 @@ fn encode_stream(
                 let slot = cache_slot(pixel, cache_bits);
                 green[LITERAL_CODES + LENGTH_CODES + slot] += 1;
             }
-            Step::Copy { length, distance: reach } => {
+            Step::Copy {
+                length,
+                distance: reach,
+            } => {
                 let (code, _, _) = length_code(usize::from(length));
                 green[LITERAL_CODES + usize::from(code)] += 1;
                 let (_, symbol, _, _) = distance_plane(reach as usize, width);
@@ -678,7 +685,10 @@ fn encode_stream(
 
     // At most 60 bits per literal, 58 per copy, or 15 per cache hit.
     // Reserve before emitting pixels so allocation failure stays scoped.
-    writer.bytes.try_reserve_exact(steps.len() * 8 + 1).map_err(|e| e.to_string())?;
+    writer
+        .bytes
+        .try_reserve_exact(steps.len() * 8 + 1)
+        .map_err(|e| e.to_string())?;
     for step in &steps {
         match *step {
             Step::Literal(pixel) => {
@@ -696,7 +706,10 @@ fn encode_stream(
                 let symbol = LITERAL_CODES + LENGTH_CODES + slot;
                 green_code.write_symbol(&mut writer, symbol);
             }
-            Step::Copy { length, distance: reach } => {
+            Step::Copy {
+                length,
+                distance: reach,
+            } => {
                 let (code, extra, extra_bits) = length_code(usize::from(length));
                 let symbol = LITERAL_CODES + usize::from(code);
                 green_code.write_symbol(&mut writer, symbol);
@@ -737,7 +750,9 @@ pub(super) fn encode(
     }
     let mut opaque = Vec::new();
     let pixels = if !alpha && pixels.chunks_exact(4).any(|p| p[0] != 255) {
-        opaque.try_reserve_exact(pixels.len()).map_err(|e| e.to_string())?;
+        opaque
+            .try_reserve_exact(pixels.len())
+            .map_err(|e| e.to_string())?;
         opaque.extend_from_slice(pixels);
         for p in opaque.chunks_exact_mut(4) {
             p[0] = 255;
@@ -779,7 +794,11 @@ mod tests {
         let width = u32::from_le_bytes([bytes[1], bytes[2], 0, 0]) & 0x3fff;
         assert_eq!(width as usize + 1, 4, "the width travels in fourteen bits");
         let height = (u32::from_le_bytes([bytes[2], bytes[3], bytes[4], 0]) >> 6) & 0x3fff;
-        assert_eq!(height as usize + 1, 4, "the height travels in fourteen bits");
+        assert_eq!(
+            height as usize + 1,
+            4,
+            "the height travels in fourteen bits"
+        );
         assert_eq!(bytes[4] & 0x10, 0, "an opaque picture names no alpha");
         bytes[4] |= 0x10;
         let decoded = disc_library::preview_stills::decode_vp8l_chunk(&bytes, 0).unwrap();
@@ -828,7 +847,13 @@ mod tests {
         }
         pixels.extend_from_within(..64);
         let steps = plan(&pixels, distance + 16, 0).unwrap();
-        assert!(matches!(steps.last(), Some(Step::Copy { length: 16, distance: 70_000 })));
+        assert!(matches!(
+            steps.last(),
+            Some(Step::Copy {
+                length: 16,
+                distance: 70_000
+            })
+        ));
         let (plane, symbol, extra, bits) = distance_plane(WINDOW, 32);
         assert_eq!(plane, 1 << 20);
         assert_eq!(symbol, 39);

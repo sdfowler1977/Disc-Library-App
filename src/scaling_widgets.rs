@@ -27,16 +27,14 @@
 //! rendering, no unsafe.
 
 use crate::layout_scaling::{
-    fits, fit_window, focus_ring, overflow, shrink_to_fit, DisplayScale, FocusItem,
-    FocusNavigator, GuiLayoutTarget, LayoutMetrics, LayoutScaling, NavKey, NavOutcome, Region,
-    ResolutionClass, TypeScale, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE, MAX_DISPLAY_DPI,
-    MAX_DISPLAY_SCALE, MAX_LAYOUT_MARGIN, MAX_LAYOUT_SCALE, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
-    MIN_DISPLAY_SCALE, MIN_FITTED_HEIGHT, MIN_FITTED_WIDTH, MIN_LAYOUT_MARGIN, MIN_LAYOUT_SCALE,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    fit_window, fits, focus_ring, overflow, shrink_to_fit, DisplayScale, FocusItem, FocusNavigator,
+    GuiLayoutTarget, LayoutMetrics, LayoutScaling, NavKey, NavOutcome, Region, ResolutionClass,
+    TypeScale, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE, MAX_DISPLAY_DPI, MAX_DISPLAY_SCALE,
+    MAX_LAYOUT_MARGIN, MAX_LAYOUT_SCALE, MAX_WINDOW_DIM, MIN_DISPLAY_DPI, MIN_DISPLAY_SCALE,
+    MIN_FITTED_HEIGHT, MIN_FITTED_WIDTH, MIN_LAYOUT_MARGIN, MIN_LAYOUT_SCALE, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
 };
-use crate::memory_budget::{
-    BudgetBinding, ResidencyLedger, ResourceMode, UNBOUNDED_CEILING,
-};
+use crate::memory_budget::{BudgetBinding, ResidencyLedger, ResourceMode, UNBOUNDED_CEILING};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -50,16 +48,14 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 
 /// The memory-budget widget identity and its declaration path.
 pub const MEMORY_BUDGET_WIDGET_ID: &str = "widget.disc-library.memory-budget";
-pub const MEMORY_BUDGET_WIDGET_PATH: &str =
-    "design/widgets/widget.disc-library.memory-budget.dzv3";
+pub const MEMORY_BUDGET_WIDGET_PATH: &str = "design/widgets/widget.disc-library.memory-budget.dzv3";
 /// Compile-time embedded memory-budget widget declaration so relocated binaries
 /// work without an on-disk `design/` tree.
 pub const MEMORY_BUDGET_WIDGET_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.memory-budget.dzv3");
 /// The display-scale widget identity and its declaration path.
 pub const DISPLAY_SCALE_WIDGET_ID: &str = "widget.disc-library.display-scale";
-pub const DISPLAY_SCALE_WIDGET_PATH: &str =
-    "design/widgets/widget.disc-library.display-scale.dzv3";
+pub const DISPLAY_SCALE_WIDGET_PATH: &str = "design/widgets/widget.disc-library.display-scale.dzv3";
 /// Compile-time embedded display-scale widget declaration so relocated binaries
 /// work without an on-disk `design/` tree.
 pub const DISPLAY_SCALE_WIDGET_SOURCE: &str =
@@ -75,8 +71,7 @@ pub const MEMORY_BUDGET_ACTIONS: [&str; 3] =
     ["select_memory_mode", "load_module", "release_module"];
 /// The actions the display-scale widget declares. Each one binds to a layout
 /// operation: [`restore_default_scale`] and the `fit_window_to_screen` action.
-pub const DISPLAY_SCALE_ACTIONS: [&str; 2] =
-    ["restore_default_scale", "fit_to_screen"];
+pub const DISPLAY_SCALE_ACTIONS: [&str; 2] = ["restore_default_scale", "fit_to_screen"];
 
 /// The summary line the display-scale widget declares. Rendering it with a
 /// [`DisplayScaleView`] reproduces the profile's own summary string.
@@ -160,7 +155,10 @@ pub enum ContractError {
     /// A slot declaration disagrees with the slot catalog.
     Slot { slot: String, message: String },
     /// The stored content digest disagrees with the recomputed one.
-    Digest { declared: String, recomputed: String },
+    Digest {
+        declared: String,
+        recomputed: String,
+    },
     /// User-facing text breaks an R15 or R22 rule.
     UserText { field: String, violation: String },
 }
@@ -179,7 +177,10 @@ impl fmt::Display for ContractError {
             ContractError::Digest {
                 declared,
                 recomputed,
-            } => write!(f, "content digest: declared {declared}, recomputed {recomputed}"),
+            } => write!(
+                f,
+                "content digest: declared {declared}, recomputed {recomputed}"
+            ),
             ContractError::UserText { field, violation } => {
                 write!(f, "user text {field:?}: {violation}")
             }
@@ -368,8 +369,11 @@ pub fn validate_slots(document: &Value) -> Result<(), ContractError> {
             });
         }
         let declared_nesting = sorted_str_array(entry.get("allowed_nesting"));
-        let mut catalog_nesting: Vec<String> =
-            catalog.allowed_nesting.iter().map(|s| s.to_string()).collect();
+        let mut catalog_nesting: Vec<String> = catalog
+            .allowed_nesting
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         catalog_nesting.sort();
         if declared_nesting != catalog_nesting {
             return Err(ContractError::Slot {
@@ -561,10 +565,12 @@ fn collect_action_nodes(node: &Value, out: &mut Vec<(String, bool, bool)>) {
 /// Check that every declared action is instantiated as a button node in the
 /// actions slot, and that the actions slot holds nothing else.
 fn validate_action_nodes(document: &Value, actions: &[&str]) -> Result<(), ContractError> {
-    let tree = document.get("object_tree").ok_or_else(|| ContractError::Field {
-        field: "object_tree".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let tree = document
+        .get("object_tree")
+        .ok_or_else(|| ContractError::Field {
+            field: "object_tree".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     let mut found: Vec<(String, bool, bool)> = Vec::new();
     collect_action_nodes(tree, &mut found);
     let mut found_ids: Vec<String> = found.iter().map(|(id, _, _)| id.clone()).collect();
@@ -574,7 +580,9 @@ fn validate_action_nodes(document: &Value, actions: &[&str]) -> Result<(), Contr
     if found_ids != expected {
         return Err(ContractError::Field {
             field: "actions".to_owned(),
-            message: format!("action nodes {found_ids:?} disagree with the declared actions {expected:?}"),
+            message: format!(
+                "action nodes {found_ids:?} disagree with the declared actions {expected:?}"
+            ),
         });
     }
     for (id, in_actions_slot, is_button) in &found {
@@ -637,12 +645,14 @@ fn validate_widget_inner(
     expect_str(document, "surface_class", "widget")?;
     expect_str(document, "id", id)?;
     for key in ["title", "description"] {
-        let text = document.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
-            ContractError::Field {
-                field: key.to_owned(),
-                message: "missing or not a string".to_owned(),
-            }
-        })?;
+        let text =
+            document
+                .get(key)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ContractError::Field {
+                    field: key.to_owned(),
+                    message: "missing or not a string".to_owned(),
+                })?;
         if text.trim().is_empty() {
             return Err(ContractError::Field {
                 field: key.to_owned(),
@@ -658,8 +668,7 @@ fn validate_widget_inner(
             message: "missing".to_owned(),
         })?;
     expect_str(catalog, "catalog", SLOT_CATALOG_ID)?;
-    if catalog.get("schema_version").and_then(|v| v.as_u64()) != Some(SLOT_CATALOG_SCHEMA_VERSION)
-    {
+    if catalog.get("schema_version").and_then(|v| v.as_u64()) != Some(SLOT_CATALOG_SCHEMA_VERSION) {
         return Err(ContractError::Field {
             field: "host_contract.slot_catalog.schema_version".to_owned(),
             message: format!(
@@ -670,7 +679,11 @@ fn validate_widget_inner(
         });
     }
     expect_str(catalog, "ownership", "widget_owned")?;
-    if catalog.get("stable_identity_required").and_then(|v| v.as_bool()) != Some(true) {
+    if catalog
+        .get("stable_identity_required")
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
         return Err(ContractError::Field {
             field: "host_contract.slot_catalog.stable_identity_required".to_owned(),
             message: "the catalog requires stable identities".to_owned(),
@@ -726,12 +739,13 @@ fn validate_widget_inner(
         });
     }
     for key in ["state_matrix", "acceptance_scenarios"] {
-        let list = document.get(key).and_then(|v| v.as_array()).ok_or_else(|| {
-            ContractError::Field {
+        let list = document
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ContractError::Field {
                 field: key.to_owned(),
                 message: "missing or not an array".to_owned(),
-            }
-        })?;
+            })?;
         if list.is_empty() {
             return Err(ContractError::Field {
                 field: key.to_owned(),
@@ -739,17 +753,18 @@ fn validate_widget_inner(
             });
         }
     }
-    let host = document.get("host_contract").ok_or_else(|| ContractError::Field {
-        field: "host_contract".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let host = document
+        .get("host_contract")
+        .ok_or_else(|| ContractError::Field {
+            field: "host_contract".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     expect_str(host, "surface_identity", id)?;
-    let host_slots = sorted_str_array(
-        host.get("slot_catalog")
-            .and_then(|c| c.get("slots")),
-    );
-    let mut catalog_ids: Vec<String> =
-        WIDGET_SLOT_CATALOG.iter().map(|s| s.id.to_owned()).collect();
+    let host_slots = sorted_str_array(host.get("slot_catalog").and_then(|c| c.get("slots")));
+    let mut catalog_ids: Vec<String> = WIDGET_SLOT_CATALOG
+        .iter()
+        .map(|s| s.id.to_owned())
+        .collect();
     catalog_ids.sort();
     if host_slots != catalog_ids {
         return Err(ContractError::Field {
@@ -757,15 +772,20 @@ fn validate_widget_inner(
             message: format!("expected {catalog_ids:?}, found {host_slots:?}"),
         });
     }
-    let tree = document.get("object_tree").ok_or_else(|| ContractError::Field {
-        field: "object_tree".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let tree = document
+        .get("object_tree")
+        .ok_or_else(|| ContractError::Field {
+            field: "object_tree".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     expect_str(tree, "id", id)?;
     expect_str(tree, "type", ROOT_NODE_TYPE)?;
     expect_str(tree, "widget_class", "widget")?;
     expect_str(tree, "slot", "root")?;
-    check_stable_id(document.get("stable_id").and_then(|v| v.as_str()), "the declaration")?;
+    check_stable_id(
+        document.get("stable_id").and_then(|v| v.as_str()),
+        "the declaration",
+    )?;
     validate_node_structure(tree)?;
     scan_user_text(document)?;
     validate_target_range(document)?;
@@ -792,7 +812,9 @@ fn check_stable_id(stable_id: Option<&str>, owner: &str) -> Result<(), ContractE
     if !well_formed {
         return Err(ContractError::Field {
             field: "stable_id".to_owned(),
-            message: format!("{owner} carries the stable identity {stable_id:?}, which is not an identifier"),
+            message: format!(
+                "{owner} carries the stable identity {stable_id:?}, which is not an identifier"
+            ),
         });
     }
     Ok(())
@@ -804,10 +826,7 @@ fn check_stable_id(stable_id: Option<&str>, owner: &str) -> Result<(), ContractE
 /// order of each family is total.
 fn validate_node_structure(tree: &Value) -> Result<(), ContractError> {
     let mut ids: Vec<String> = Vec::new();
-    fn walk(
-        node: &Value,
-        ids: &mut Vec<String>,
-    ) -> Result<(), ContractError> {
+    fn walk(node: &Value, ids: &mut Vec<String>) -> Result<(), ContractError> {
         if !node.is_object() {
             return Err(ContractError::Field {
                 field: "object_tree".to_owned(),
@@ -830,13 +849,13 @@ fn validate_node_structure(tree: &Value) -> Result<(), ContractError> {
         ids.push(id.to_owned());
         check_stable_id(node.get("stable_id").and_then(|v| v.as_str()), id)?;
         for key in ["slot", "type", "widget_class"] {
-            let text = node
-                .get(key)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ContractError::Field {
-                    field: format!("object_tree.{id}.{key}"),
-                    message: "missing or not a string".to_owned(),
-                })?;
+            let text =
+                node.get(key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ContractError::Field {
+                        field: format!("object_tree.{id}.{key}"),
+                        message: "missing or not a string".to_owned(),
+                    })?;
             if text.is_empty() {
                 return Err(ContractError::Field {
                     field: format!("object_tree.{id}.{key}"),
@@ -912,17 +931,17 @@ pub fn validate_memory_budget_host_contract(document: &Value) -> Result<(), Cont
             });
         }
     }
-    if budget.get("unified_backing_counted_once").and_then(|v| v.as_bool()) != Some(true) {
+    if budget
+        .get("unified_backing_counted_once")
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
         return Err(ContractError::Field {
             field: "host_contract.memory_budget.unified_backing_counted_once".to_owned(),
             message: "must be true".to_owned(),
         });
     }
-    expect_str(
-        budget,
-        "operating_system_display_reserve",
-        "preserved",
-    )?;
+    expect_str(budget, "operating_system_display_reserve", "preserved")?;
     expect_str(budget, "spill_eviction", "reported")?;
     let default_mode = ResourceMode::default().label().to_ascii_lowercase();
     let selector = find_node_by_control(document, "segmented_selector").ok_or_else(|| {
@@ -1070,8 +1089,7 @@ pub fn validate_display_scale_host_contract(document: &Value) -> Result<(), Cont
         != Some(true)
     {
         return Err(ContractError::Field {
-            field:
-                "host_contract.layout_scaling.same_logical_window_reads_same_on_every_monitor"
+            field: "host_contract.layout_scaling.same_logical_window_reads_same_on_every_monitor"
                 .to_owned(),
             message: "must be true".to_owned(),
         });
@@ -1284,9 +1302,7 @@ pub fn capture_memory_budget(ledger: &ResidencyLedger) -> MemoryBudgetView {
 
 fn apply_report(view: &mut MemoryBudgetView, evicted: Vec<String>) {
     view.evicted = evicted;
-    if !view.evicted.is_empty()
-        && matches!(view.state, BudgetState::Empty | BudgetState::Ready)
-    {
+    if !view.evicted.is_empty() && matches!(view.state, BudgetState::Empty | BudgetState::Ready) {
         view.state = BudgetState::Evicted;
     }
 }
@@ -1371,11 +1387,7 @@ pub fn load_module(
     };
     let mut view = capture_memory_budget(ledger);
     apply_report(&mut view, evicted);
-    LoadAttempt {
-        ok,
-        view,
-        failure,
-    }
+    LoadAttempt { ok, view, failure }
 }
 
 /// The widget's `release_module` action: release a resident module and
@@ -1470,10 +1482,7 @@ pub fn display_scale_from_report(
             field: "display".to_owned(),
             message: format!(
                 "the profile layout scale {:.4} disagrees with the {:.4} its {}x{} size implies",
-                scaling.scale,
-                implied,
-                scaling.physical_width,
-                scaling.physical_height
+                scaling.scale, implied, scaling.physical_width, scaling.physical_height
             ),
         });
     }
@@ -1607,12 +1616,7 @@ fn pixels_in_range(
 }
 
 /// Read one required whole-pixel count within `min..=max` from a display entry.
-fn required_pixels_in_range(
-    input: &Value,
-    field: &str,
-    min: u32,
-    max: u32,
-) -> Result<u32, String> {
+fn required_pixels_in_range(input: &Value, field: &str, min: u32, max: u32) -> Result<u32, String> {
     let value = input
         .get(field)
         .ok_or_else(|| format!("display entry requires {field}"))?;
@@ -1620,9 +1624,7 @@ fn required_pixels_in_range(
         .as_u64()
         .filter(|n| *n >= u64::from(min) && *n <= u64::from(max))
         .map(|n| n as u32)
-        .ok_or_else(|| {
-            format!("{field} must be a whole number of pixels between {min} and {max}")
-        })
+        .ok_or_else(|| format!("{field} must be a whole number of pixels between {min} and {max}"))
 }
 
 /// Read one optional DPI value strictly: rejects `null`, non-numbers,
@@ -1656,9 +1658,9 @@ fn pinned_scale(input: &Value) -> Result<Option<(f32, bool)>, String> {
     let Some(requested) = input.get("scale_preference") else {
         return Ok(None);
     };
-    let text = requested
-        .as_str()
-        .ok_or_else(|| "scale_preference must be \"auto\" or a number between 0.5 and 8.0".to_owned())?;
+    let text = requested.as_str().ok_or_else(|| {
+        "scale_preference must be \"auto\" or a number between 0.5 and 8.0".to_owned()
+    })?;
     if text.is_empty() || text.trim() != text {
         return Err("scale_preference must not be empty or blank".to_owned());
     }
@@ -1694,12 +1696,9 @@ pub fn validate_layout_scaling_input(input: &Value, allow_action: bool) -> Resul
         }
     }
     if let Some(raw_action) = map.get("action") {
-        let name = raw_action.as_str().ok_or_else(|| {
-            format!(
-                "action must be one of {}",
-                LAYOUT_ACTIONS.join(", ")
-            )
-        })?;
+        let name = raw_action
+            .as_str()
+            .ok_or_else(|| format!("action must be one of {}", LAYOUT_ACTIONS.join(", ")))?;
         if name.is_empty() || name.trim() != name || !LAYOUT_ACTIONS.contains(&name) {
             return Err(format!(
                 "Unknown layout action {name:?}; expected one of {}",
@@ -1918,7 +1917,12 @@ fn display_report(
                 .clamp(1.0, u32::MAX as f64) as u32;
             (pw, ph, pin_scale, false)
         } else {
-            (profile.physical_width, profile.physical_height, profile.scale, false)
+            (
+                profile.physical_width,
+                profile.physical_height,
+                profile.scale,
+                false,
+            )
         };
 
     let effective_res = ResolutionClass::classify(effective_w, effective_h);
@@ -1961,10 +1965,7 @@ fn display_report(
     obj.insert(
         "clamped".into(),
         json!(
-            view.clamped
-                || (implied - profile.scale).abs() > 1e-6
-                || pin_clamped
-                || screen_clamped
+            view.clamped || (implied - profile.scale).abs() > 1e-6 || pin_clamped || screen_clamped
         ),
     );
     obj.insert("defaulted".into(), json!(view.defaulted));
@@ -2096,10 +2097,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
 /// Execute `layout_scaling` against optional live desktop monitor geometry so
 /// `profile` and `fit_window_to_screen` report the exact window size, effective
 /// layout scale, and physical metrics the live GUI renders on each monitor.
-pub fn operation_with_monitors(
-    input: &Value,
-    monitors: &[LiveMonitor],
-) -> Result<Value, String> {
+pub fn operation_with_monitors(input: &Value, monitors: &[LiveMonitor]) -> Result<Value, String> {
     validate_layout_scaling_input(input, true)?;
     let action = match input.get("action").and_then(Value::as_str) {
         None => LAYOUT_ACTIONS[0],
@@ -2178,7 +2176,11 @@ pub fn operation_with_monitors(
                         .round()
                         .clamp(1.0, i32::MAX as f64) as u32,
                 ),
-                None => (profile.scale, profile.physical_width, profile.physical_height),
+                None => (
+                    profile.scale,
+                    profile.physical_width,
+                    profile.physical_height,
+                ),
             };
             let effective_metrics = LayoutMetrics::at(effective_scale);
             // The persisted margin is authored in logical pixels, so the fit
@@ -2214,7 +2216,13 @@ pub fn operation_with_monitors(
                     screen.0, screen.1
                 ));
             }
-            let fitted = fit_window(effective_w, effective_h, screen.0, screen.1, physical_margin);
+            let fitted = fit_window(
+                effective_w,
+                effective_h,
+                screen.0,
+                screen.1,
+                physical_margin,
+            );
             if fitted.0 < MIN_FITTED_WIDTH || fitted.1 < MIN_FITTED_HEIGHT {
                 return Err(format!(
                     "fitted window ({}x{} px) is smaller than the minimum usable surface ({MIN_FITTED_WIDTH}x{MIN_FITTED_HEIGHT} px) inside {}x{}",
@@ -2309,27 +2317,26 @@ pub fn operation_with_monitors(
             })
         }
         _ => {
-            let explicit_screen = if input.get("screen_width").is_some()
-                || input.get("screen_height").is_some()
-            {
-                let sw = pixels_in_range(
-                    input,
-                    "screen_width",
-                    DESIGN_WIDTH as u32,
-                    MIN_WINDOW_WIDTH,
-                    MAX_WINDOW_DIM,
-                )?;
-                let sh = pixels_in_range(
-                    input,
-                    "screen_height",
-                    DESIGN_HEIGHT as u32,
-                    MIN_WINDOW_HEIGHT,
-                    MAX_WINDOW_DIM,
-                )?;
-                Some((sw, sh, margin))
-            } else {
-                None
-            };
+            let explicit_screen =
+                if input.get("screen_width").is_some() || input.get("screen_height").is_some() {
+                    let sw = pixels_in_range(
+                        input,
+                        "screen_width",
+                        DESIGN_WIDTH as u32,
+                        MIN_WINDOW_WIDTH,
+                        MAX_WINDOW_DIM,
+                    )?;
+                    let sh = pixels_in_range(
+                        input,
+                        "screen_height",
+                        DESIGN_HEIGHT as u32,
+                        MIN_WINDOW_HEIGHT,
+                        MAX_WINDOW_DIM,
+                    )?;
+                    Some((sw, sh, margin))
+                } else {
+                    None
+                };
             let displays = if input.get("displays").is_none() && !monitors.is_empty() {
                 let width = pixels_in_range(
                     input,
@@ -2347,8 +2354,11 @@ pub fn operation_with_monitors(
                 )?;
                 let mut out = Vec::with_capacity(monitors.len());
                 for (index, mon) in monitors.iter().copied().enumerate() {
-                    let bounds =
-                        explicit_screen.unwrap_or((mon.physical_width, mon.physical_height, margin));
+                    let bounds = explicit_screen.unwrap_or((
+                        mon.physical_width,
+                        mon.physical_height,
+                        margin,
+                    ));
                     out.push(display_report(
                         index,
                         width,
@@ -2405,11 +2415,9 @@ pub fn operation_with_monitors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout_scaling::{
-        LayoutScaling, NavKey, NavOutcome, Region, MIN_LAYOUT_SCALE,
-    };
+    use crate::layout_scaling::{LayoutScaling, NavKey, NavOutcome, Region, MIN_LAYOUT_SCALE};
     use crate::memory_budget::{
-        measure, BudgetPolicy, MemoryCapacity, ResourceMode, ResidencyLedger,
+        measure, BudgetPolicy, MemoryCapacity, ResidencyLedger, ResourceMode,
     };
 
     const GIB: u64 = 1 << 30;
@@ -2481,7 +2489,16 @@ mod tests {
     #[test]
     fn slot_catalog_table_pins_the_rule_cardinalities() {
         let by_id: Vec<&str> = WIDGET_SLOT_CATALOG.iter().map(|s| s.id).collect();
-        assert_eq!(by_id, ["content", "decoration", "status", "actions", "future_extensions"]);
+        assert_eq!(
+            by_id,
+            [
+                "content",
+                "decoration",
+                "status",
+                "actions",
+                "future_extensions"
+            ]
+        );
         let find = |id: &str| WIDGET_SLOT_CATALOG.iter().find(|s| s.id == id).unwrap();
         assert_eq!(find("content").max_count, 64);
         assert_eq!(find("decoration").max_count, 32);
@@ -2504,8 +2521,14 @@ mod tests {
         assert_eq!(find("status").allowed_nesting, ["widget"]);
         assert_eq!(find("actions").slot_type, "widget_actions");
         assert_eq!(find("actions").allowed_nesting, ["widget"]);
-        assert_eq!(find("future_extensions").slot_type, "future_extension_family");
-        assert_eq!(find("future_extensions").allowed_nesting, ["widget", "resource"]);
+        assert_eq!(
+            find("future_extensions").slot_type,
+            "future_extension_family"
+        );
+        assert_eq!(
+            find("future_extensions").allowed_nesting,
+            ["widget", "resource"]
+        );
     }
 
     #[test]
@@ -2674,7 +2697,10 @@ mod tests {
         assert!(matches!(error, ContractError::Field { .. }), "{error}");
         // Dropping an action node is refused too.
         let mut dropped = memory.clone();
-        assert!(remove_action_node(&mut dropped["object_tree"], "release_module"));
+        assert!(remove_action_node(
+            &mut dropped["object_tree"],
+            "release_module"
+        ));
         dropped["content_digest"] = Value::from(canonical_digest(&dropped));
         let error = validate_widget(
             &dropped,
@@ -2712,9 +2738,10 @@ mod tests {
     /// Remove the one action node whose command is `command`.
     fn remove_action_node(node: &mut Value, command: &str) -> bool {
         if let Some(children) = node.get_mut("children").and_then(|c| c.as_array_mut()) {
-            if let Some(index) = children.iter().position(|child| {
-                child["properties"]["command"].as_str() == Some(command)
-            }) {
+            if let Some(index) = children
+                .iter()
+                .position(|child| child["properties"]["command"].as_str() == Some(command))
+            {
                 children.remove(index);
                 return true;
             }
@@ -2846,8 +2873,7 @@ mod tests {
         // A command on a node outside the actions slot is refused: the found
         // set no longer matches the declared actions.
         let mut extra = memory_widget();
-        extra["object_tree"]["children"][0]["properties"]["command"] =
-            Value::from("extra_command");
+        extra["object_tree"]["children"][0]["properties"]["command"] = Value::from("extra_command");
         extra["content_digest"] = Value::from(canonical_digest(&extra));
         let error = validate_widget(
             &extra,
@@ -2910,14 +2936,16 @@ mod tests {
             .unwrap()
             .contains(&Value::from(DISPLAY_SCALE_DATA_CONTRACT)));
         // The bound nodes carry the same contract identity.
-        let memory_contract = find_node_by_control(&memory, "bounded_collection")
-            .map(|node| {
-                node["properties"]["data_contract"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            });
-        assert_eq!(memory_contract.as_deref(), Some(MEMORY_BUDGET_DATA_CONTRACT));
+        let memory_contract = find_node_by_control(&memory, "bounded_collection").map(|node| {
+            node["properties"]["data_contract"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        assert_eq!(
+            memory_contract.as_deref(),
+            Some(MEMORY_BUDGET_DATA_CONTRACT)
+        );
     }
 
     #[test]
@@ -2925,8 +2953,14 @@ mod tests {
         for document in [memory_widget(), display_widget()] {
             validate_target_range(&document).expect("the range pins the clamp");
             let dpi = &document["target_contract"]["dpi_percent"];
-            assert_eq!(dpi["min"].as_i64(), Some((MIN_DISPLAY_SCALE * 100.0) as i64));
-            assert_eq!(dpi["max"].as_i64(), Some((MAX_DISPLAY_SCALE * 100.0) as i64));
+            assert_eq!(
+                dpi["min"].as_i64(),
+                Some((MIN_DISPLAY_SCALE * 100.0) as i64)
+            );
+            assert_eq!(
+                dpi["max"].as_i64(),
+                Some((MAX_DISPLAY_SCALE * 100.0) as i64)
+            );
         }
         let mut wrong = display_widget();
         wrong["target_contract"]["dpi_percent"]["max"] = Value::from(300);
@@ -2948,10 +2982,7 @@ mod tests {
         );
         assert_eq!(budget["spill_eviction"].as_str(), Some("reported"));
         // The Rust default mode is the declared default selection.
-        assert_eq!(
-            ResourceMode::default(),
-            ResourceMode::Standard
-        );
+        assert_eq!(ResourceMode::default(), ResourceMode::Standard);
         assert_eq!(
             ResourceMode::parse(ResourceMode::default().label()).unwrap(),
             ResourceMode::Standard
@@ -2977,7 +3008,10 @@ mod tests {
             }
             false
         }
-        assert!(set_default_selected(&mut drifted["object_tree"], "performance"));
+        assert!(set_default_selected(
+            &mut drifted["object_tree"],
+            "performance"
+        ));
         let error = validate_memory_budget_host_contract(&drifted)
             .expect_err("a performance default is refused");
         assert!(matches!(error, ContractError::Field { .. }), "{error}");
@@ -3043,7 +3077,10 @@ mod tests {
             NavOutcome::Focused(1)
         ));
         for _ in 0..5 {
-            assert!(matches!(navigator.press(NavKey::Tab), NavOutcome::Focused(_)));
+            assert!(matches!(
+                navigator.press(NavKey::Tab),
+                NavOutcome::Focused(_)
+            ));
         }
         // Six presses have landed on the last control; one more wraps to the first.
         assert!(matches!(navigator.focused(), Some(6)));
@@ -3067,7 +3104,10 @@ mod tests {
             navigator.press(NavKey::Enter),
             NavOutcome::Activated(6)
         ));
-        assert!(matches!(navigator.press(NavKey::Escape), NavOutcome::Dismissed));
+        assert!(matches!(
+            navigator.press(NavKey::Escape),
+            NavOutcome::Dismissed
+        ));
         // Disabling the focused control moves focus to a live control.
         navigator.set_enabled(6, false);
         assert_ne!(navigator.focused(), Some(6));
@@ -3100,12 +3140,26 @@ mod tests {
         let selector = find_node_by_control(&document, "segmented_selector").unwrap();
         assert_eq!(
             selector["properties"]["default_selected"].as_str(),
-            Some(ResourceMode::default().label().to_ascii_lowercase().as_str())
+            Some(
+                ResourceMode::default()
+                    .label()
+                    .to_ascii_lowercase()
+                    .as_str()
+            )
         );
         // The mode action parses exactly the declared option names.
-        assert_eq!(ResourceMode::parse("standard"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse("Performance"), Some(ResourceMode::Performance));
-        assert_eq!(ResourceMode::parse(" performance "), Some(ResourceMode::Performance));
+        assert_eq!(
+            ResourceMode::parse("standard"),
+            Some(ResourceMode::Standard)
+        );
+        assert_eq!(
+            ResourceMode::parse("Performance"),
+            Some(ResourceMode::Performance)
+        );
+        assert_eq!(
+            ResourceMode::parse(" performance "),
+            Some(ResourceMode::Performance)
+        );
         assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse("turbo"), None);
@@ -3205,7 +3259,9 @@ mod tests {
         // A module larger than the whole system budget fails.
         let attempt = load_module(&mut ledger, "huge", 20 * GIB, 0);
         assert!(!attempt.ok);
-        let failure = attempt.failure.expect("the failure report names the binding");
+        let failure = attempt
+            .failure
+            .expect("the failure report names the binding");
         assert_eq!(failure.name, "huge");
         assert_eq!(failure.binding, BudgetBinding::System);
         assert_eq!(failure.binding_label, "System");
@@ -3354,7 +3410,13 @@ mod tests {
         assert!(!view.over_budget);
         let view = select_memory_mode(&mut ledger, ResourceMode::Standard);
         assert!(!view.over_budget);
-        let _ = ledger.set_capacity(MemoryCapacity::new(8 * GIB, 4 * GIB, 2 * GIB, 1 * GIB, false));
+        let _ = ledger.set_capacity(MemoryCapacity::new(
+            8 * GIB,
+            4 * GIB,
+            2 * GIB,
+            1 * GIB,
+            false,
+        ));
         let view = capture_memory_budget(&ledger);
         assert!(!view.over_budget);
         assert_eq!(view.state, BudgetState::Ready);
@@ -3440,8 +3502,15 @@ mod tests {
         assert!(view.metrics.min_target >= 16);
         // The type ladder keeps its floors and its strict order.
         let tiers = view.type_tiers;
-        assert!(tiers[0] >= 18 && tiers[1] >= 14 && tiers[2] >= 11 && tiers[3] >= 10 && tiers[4] >= 9);
-        assert!(tiers[0] > tiers[1] && tiers[1] > tiers[2] && tiers[2] > tiers[3] && tiers[3] > tiers[4]);
+        assert!(
+            tiers[0] >= 18 && tiers[1] >= 14 && tiers[2] >= 11 && tiers[3] >= 10 && tiers[4] >= 9
+        );
+        assert!(
+            tiers[0] > tiers[1]
+                && tiers[1] > tiers[2]
+                && tiers[2] > tiers[3]
+                && tiers[3] > tiers[4]
+        );
     }
 
     #[test]
@@ -3449,7 +3518,10 @@ mod tests {
         for scale in [0.5f32, 0.75, 1.0, 1.5, 2.0, 2.88, 4.0, 5.76, 8.0] {
             let tiers = crate::layout_scaling::TypeScale::at(scale).tiers();
             assert!(
-                tiers[0] > tiers[1] && tiers[1] > tiers[2] && tiers[2] > tiers[3] && tiers[3] > tiers[4],
+                tiers[0] > tiers[1]
+                    && tiers[1] > tiers[2]
+                    && tiers[2] > tiers[3]
+                    && tiers[3] > tiers[4],
                 "at {scale}: {tiers:?}"
             );
         }
@@ -3497,11 +3569,13 @@ mod tests {
 
     #[test]
     fn overflow_reports_per_axis_pixels_and_shrink_is_bounded() {
-        let region = Region { x: 0, y: 0, width: 1000, height: 600 };
-        assert_eq!(
-            container_fit(800.0, 400.0, region),
-            FitState::Fits
-        );
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 600,
+        };
+        assert_eq!(container_fit(800.0, 400.0, region), FitState::Fits);
         assert_eq!(
             container_fit(1200.0, 750.0, region),
             FitState::Overflow { x: 200.0, y: 150.0 }
@@ -3512,7 +3586,12 @@ mod tests {
         // Content that fits reports a bounded shrink of one.
         assert_eq!(container_shrink(800.0, 400.0, region), 1.0);
         // No usable extent shrinks to zero rather than dividing by zero.
-        let empty = Region { x: 0, y: 0, width: 0, height: 0 };
+        let empty = Region {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
         assert_eq!(container_shrink(800.0, 400.0, empty), 0.0);
         assert_eq!(
             container_fit(800.0, 400.0, empty),
@@ -3525,14 +3604,24 @@ mod tests {
         let small = capture_display_scale(&LayoutScaling::from_client(1200, 750));
         let large = capture_display_scale(&LayoutScaling::from_client(7680, 4320));
         assert!(large.metrics.focus_ring >= small.metrics.focus_ring);
-        let region = Region { x: 10, y: 10, width: 100, height: 40 };
+        let region = Region {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 40,
+        };
         let small_ring = crate::layout_scaling::focus_ring(region, &small.metrics);
         let large_ring = crate::layout_scaling::focus_ring(region, &large.metrics);
         assert!(large_ring.width >= small_ring.width);
         assert!(large_ring.height >= small_ring.height);
         assert_eq!(
             small_ring,
-            Region { x: 10 - small.metrics.focus_ring, y: 10 - small.metrics.focus_ring, width: 100 + 2 * small.metrics.focus_ring, height: 40 + 2 * small.metrics.focus_ring }
+            Region {
+                x: 10 - small.metrics.focus_ring,
+                y: 10 - small.metrics.focus_ring,
+                width: 100 + 2 * small.metrics.focus_ring,
+                height: 40 + 2 * small.metrics.focus_ring
+            }
         );
     }
 
@@ -3595,7 +3684,10 @@ mod tests {
         assert_eq!(d["type_scale"]["body"], 28);
         assert_eq!(d["type_scale"]["page_title"], 48);
         assert!(d["summary"].as_str().unwrap().contains("2.00"), "{d}");
-        assert!(d["declared_summary"].as_str().unwrap().contains("2.00"), "{d}");
+        assert!(
+            d["declared_summary"].as_str().unwrap().contains("2.00"),
+            "{d}"
+        );
 
         let fit = operation(&json!({
             "action": "fit_window_to_screen",

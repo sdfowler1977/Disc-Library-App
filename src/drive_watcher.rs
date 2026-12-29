@@ -118,11 +118,7 @@ pub struct IngestPolicy {
 impl IngestPolicy {
     /// Builds the policy. The destination must be an absolute path, and
     /// the attempt budget must hold at least one attempt.
-    pub fn new(
-        destination: impl Into<PathBuf>,
-        auto_ingest: bool,
-        max_attempts: u32,
-    ) -> R<Self> {
+    pub fn new(destination: impl Into<PathBuf>, auto_ingest: bool, max_attempts: u32) -> R<Self> {
         let destination = destination.into();
         if destination.as_os_str().is_empty() {
             return Err("Choose a destination folder for auto-ingest".into());
@@ -250,11 +246,7 @@ impl WatcherEvent {
     /// The one line the product reports for this event.
     pub fn summary(&self) -> String {
         match self {
-            Self::DiscInserted {
-                drive,
-                facts,
-                job,
-            } => {
+            Self::DiscInserted { drive, facts, job } => {
                 let mut line = format!("Disc inserted in {drive}");
                 if !facts.label.is_empty() {
                     line.push_str(&format!(" · {}", facts.label));
@@ -475,7 +467,9 @@ impl IngestQueue {
         if self.paused {
             return None;
         }
-        self.jobs.values().find(|job| job.state == IngestState::Queued)
+        self.jobs
+            .values()
+            .find(|job| job.state == IngestState::Queued)
     }
 
     /// The number of the next job, or None when nothing is queued.
@@ -635,7 +629,11 @@ impl WatchState {
             }
         }
         let sequence = record.get("sequence").and_then(Record::as_u64).unwrap_or(0);
-        if record.get("paused").and_then(Record::as_bool).unwrap_or(false) {
+        if record
+            .get("paused")
+            .and_then(Record::as_bool)
+            .unwrap_or(false)
+        {
             queue.pause();
         }
         Ok(Self {
@@ -882,7 +880,12 @@ impl DriveWatcher {
     /// missing checkpoint restores a fresh watcher. A corrupt checkpoint
     /// is moved aside and reported, so one bad write never blocks the
     /// watch.
-    pub fn restore(path: &Path, watch: WatchPolicy, tray: TrayPolicy, ingest: IngestPolicy) -> R<Self> {
+    pub fn restore(
+        path: &Path,
+        watch: WatchPolicy,
+        tray: TrayPolicy,
+        ingest: IngestPolicy,
+    ) -> R<Self> {
         let data = match fs::read_to_string(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1088,14 +1091,13 @@ fn write_atomic(path: &Path, data: &str) -> R<()> {
     }
     let tmp = temporary_path(path);
     let result = (|| -> R<()> {
-        let mut file = File::create_new(&tmp)
-            .map_err(|e| format!("Cannot create {}: {e}", tmp.display()))?;
+        let mut file =
+            File::create_new(&tmp).map_err(|e| format!("Cannot create {}: {e}", tmp.display()))?;
         file.write_all(data.as_bytes())
             .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         file.sync_all()
             .map_err(|e| format!("Cannot flush {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("Cannot checkpoint {}: {e}", path.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Cannot checkpoint {}: {e}", path.display()))?;
         sync_directory(path.parent().unwrap_or(Path::new(".")));
         Ok(())
     })();
@@ -1141,8 +1143,7 @@ fn quarantine_file(path: &Path) -> R<PathBuf> {
         std::process::id(),
         TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::rename(path, &moved)
-        .map_err(|e| format!("Cannot quarantine {}: {e}", path.display()))?;
+    fs::rename(path, &moved).map_err(|e| format!("Cannot quarantine {}: {e}", path.display()))?;
     sync_directory(path.parent().unwrap_or(Path::new(".")));
     Ok(moved)
 }
@@ -1369,8 +1370,12 @@ mod tests {
             disc("drive-b", "/mnt/two", "DISC_TWO", Some("id-two")),
         ]);
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], WatcherEvent::DiscInserted { drive, .. } if drive == "drive-a"));
-        assert!(matches!(&events[1], WatcherEvent::DiscInserted { drive, .. } if drive == "drive-b"));
+        assert!(
+            matches!(&events[0], WatcherEvent::DiscInserted { drive, .. } if drive == "drive-a")
+        );
+        assert!(
+            matches!(&events[1], WatcherEvent::DiscInserted { drive, .. } if drive == "drive-b")
+        );
         // Both drives observed again with the same discs: no event.
         let events = w.observe(&[
             disc("drive-a", "/mnt/one", "DISC_ONE", Some("id-one")),
@@ -1438,7 +1443,10 @@ mod tests {
         w.observe(&[observed("drive-a", None)]);
         let events = w.observe(&[disc("drive-a", "/mnt/two", "DISC_TWO", Some("id-two"))]);
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], WatcherEvent::DiscInserted { job: Some(_), .. }));
+        assert!(matches!(
+            events[0],
+            WatcherEvent::DiscInserted { job: Some(_), .. }
+        ));
         assert_eq!(w.queue().len(), 2);
     }
 
@@ -1464,7 +1472,10 @@ mod tests {
         w.observe(&[observed("drive-a", None)]);
         let events = w.observe(&[disc("drive-a", "/mnt/two", "", None)]);
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], WatcherEvent::DiscInserted { job: Some(_), .. }));
+        assert!(matches!(
+            events[0],
+            WatcherEvent::DiscInserted { job: Some(_), .. }
+        ));
     }
 
     #[test]
@@ -1773,8 +1784,7 @@ mod tests {
         );
         // The restored ledger suppresses the disc again.
         let mut reloaded = restored;
-        let events =
-            reloaded.observe(&[disc("drive-a", "/mnt/one", "DISC_ONE", Some("id-one"))]);
+        let events = reloaded.observe(&[disc("drive-a", "/mnt/one", "DISC_ONE", Some("id-one"))]);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], WatcherEvent::DiscSuppressed { .. }));
         let _ = fs::remove_dir_all(&dir);

@@ -273,7 +273,10 @@ impl SdiInputFormat {
                     (n, 1) => n.to_string(),
                     (n, d) => format!("{:.2}", f64::from(n) / f64::from(d.max(1))),
                 };
-                format!("{width}x{height}@{rate}{}", if interlaced { "i" } else { "p" })
+                format!(
+                    "{width}x{height}@{rate}{}",
+                    if interlaced { "i" } else { "p" }
+                )
             }
         }
     }
@@ -324,10 +327,9 @@ impl SdiInputFormat {
     pub fn frame_rate_ratio(&self) -> Option<(u32, u32)> {
         match *self {
             Self::Auto => None,
-            Self::Hd1080p2398
-            | Self::Uhd2160p2398
-            | Self::Dci4k2160p2398
-            | Self::Uhd4320p2398 => Some((24_000, 1_001)),
+            Self::Hd1080p2398 | Self::Uhd2160p2398 | Self::Dci4k2160p2398 | Self::Uhd4320p2398 => {
+                Some((24_000, 1_001))
+            }
             Self::Hd1080p24
             | Self::Uhd2160p24
             | Self::Dci4k2160p24
@@ -370,8 +372,9 @@ impl SdiInputFormat {
     }
 
     pub fn nominal_fps(&self) -> Option<u32> {
-        self.frame_rate_ratio()
-            .map(|(num, den)| ((u64::from(num) + u64::from(den) / 2) / u64::from(den.max(1))) as u32)
+        self.frame_rate_ratio().map(|(num, den)| {
+            ((u64::from(num) + u64::from(den) / 2) / u64::from(den.max(1))) as u32
+        })
     }
 
     pub fn is_drop_frame_family(&self) -> bool {
@@ -551,8 +554,8 @@ impl Default for SdiAudioChannelSelection {
 
 impl SdiAudioChannelSelection {
     pub const PRESET_KEYS: &'static [&'static str] = &[
-        "off", "1+2", "3+4", "5+6", "7+8", "9+10", "11+12", "13+14", "15+16", "1-6", "1-8",
-        "1-16", "all",
+        "off", "1+2", "3+4", "5+6", "7+8", "9+10", "11+12", "13+14", "15+16", "1-6", "1-8", "1-16",
+        "all",
     ];
 
     pub fn parse(raw: &str) -> R<Self> {
@@ -612,7 +615,9 @@ impl SdiAudioChannelSelection {
             }
         }
         if out.is_empty() {
-            return Err(format!("SDI audio channel selection '{trimmed}' names no channels"));
+            return Err(format!(
+                "SDI audio channel selection '{trimmed}' names no channels"
+            ));
         }
         Ok(Self::Channels(out))
     }
@@ -624,15 +629,10 @@ impl SdiAudioChannelSelection {
             Self::Channels(chs) => {
                 if chs.len() == 2 && chs[1] == chs[0] + 1 && chs[0] % 2 == 1 {
                     format!("{}+{}", chs[0], chs[1])
-                } else if chs.len() > 2
-                    && chs.windows(2).all(|w| w[1] == w[0] + 1)
-                {
+                } else if chs.len() > 2 && chs.windows(2).all(|w| w[1] == w[0] + 1) {
                     format!("{}-{}", chs[0], chs[chs.len() - 1])
                 } else {
-                    chs.iter()
-                        .map(u16::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    chs.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
                 }
             }
         }
@@ -738,8 +738,12 @@ mod tests {
             SdiInputFormat::parse("1080p59.94").unwrap().dimensions(),
             Some((1_920, 1_080))
         );
-        assert!(SdiInputFormat::parse("1080p29.97").unwrap().is_drop_frame_family());
-        assert!(!SdiInputFormat::parse("1080p25").unwrap().is_drop_frame_family());
+        assert!(SdiInputFormat::parse("1080p29.97")
+            .unwrap()
+            .is_drop_frame_family());
+        assert!(!SdiInputFormat::parse("1080p25")
+            .unwrap()
+            .is_drop_frame_family());
         assert!(SdiInputFormat::parse("1080i59.94").unwrap().is_interlaced());
         let custom = SdiInputFormat::parse("4096x2160@120p").unwrap();
         assert_eq!(custom.dimensions(), Some((4_096, 2_160)));
@@ -781,10 +785,7 @@ mod tests {
             SdiAudioChannelSelection::parse("1+2").unwrap(),
             SdiAudioChannelSelection::Channels(vec![1, 2])
         );
-        assert_eq!(
-            SdiAudioChannelSelection::parse("3+4").unwrap().key(),
-            "3+4"
-        );
+        assert_eq!(SdiAudioChannelSelection::parse("3+4").unwrap().key(), "3+4");
         assert_eq!(
             SdiAudioChannelSelection::parse("1-8").unwrap(),
             SdiAudioChannelSelection::Channels(vec![1, 2, 3, 4, 5, 6, 7, 8])
@@ -794,8 +795,14 @@ mod tests {
             SdiAudioChannelSelection::parse("1,3,5,7").unwrap(),
             SdiAudioChannelSelection::Channels(vec![1, 3, 5, 7])
         );
-        assert_eq!(SdiAudioChannelSelection::parse("off").unwrap(), SdiAudioChannelSelection::Off);
-        assert_eq!(SdiAudioChannelSelection::parse("all").unwrap(), SdiAudioChannelSelection::All);
+        assert_eq!(
+            SdiAudioChannelSelection::parse("off").unwrap(),
+            SdiAudioChannelSelection::Off
+        );
+        assert_eq!(
+            SdiAudioChannelSelection::parse("all").unwrap(),
+            SdiAudioChannelSelection::All
+        );
         assert!(SdiAudioChannelSelection::parse("0+1").is_err());
         assert!(SdiAudioChannelSelection::parse("8-4").is_err());
     }

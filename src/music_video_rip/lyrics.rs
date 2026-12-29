@@ -160,7 +160,9 @@ impl Lyrics {
         // Any timestamped entry at the clip start — whether a new lyric or an
         // empty clear marker — terminates the preceding lyric and prevents
         // carry-in into the new clip.
-        let has_event_at_start = sorted.get(first).is_some_and(|line| line.time_ms == start_ms);
+        let has_event_at_start = sorted
+            .get(first)
+            .is_some_and(|line| line.time_ms == start_ms);
 
         if !has_event_at_start {
             if let Some(prev) = sorted[..first].last() {
@@ -245,7 +247,11 @@ pub fn parse(text: &str) -> Lyrics {
 /// LRC positive offsets advance display. Apply them once on the recording
 /// clock, before clipping, and omit the offset when writing rebased cues.
 fn normalize_times(lyrics: &mut Lyrics) {
-    if let Some(offset) = lyrics.metadata.get("offset").and_then(|s| s.parse::<i64>().ok()) {
+    if let Some(offset) = lyrics
+        .metadata
+        .get("offset")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
         for line in &mut lyrics.lines {
             line.time_ms = line.time_ms.saturating_sub(offset).max(0);
         }
@@ -362,7 +368,9 @@ pub fn parse_metadata(text: &str) -> BTreeMap<String, String> {
         }
         let Some(end) = line.find(']') else { continue };
         let tag = &line[1..end];
-        let Some((key, value)) = tag.split_once(':') else { continue };
+        let Some((key, value)) = tag.split_once(':') else {
+            continue;
+        };
         let key = key.trim().to_ascii_lowercase();
         if key.is_empty()
             || key.contains(char::is_whitespace)
@@ -391,7 +399,11 @@ pub fn format_lrc(lyrics: &Lyrics) -> String {
     let mut lines = lyrics.lines.clone();
     lines.sort_by_key(|line| line.time_ms);
     for line in lines {
-        out.push_str(&format!("[{}]{}\n", format_timestamp(line.time_ms), line.text));
+        out.push_str(&format!(
+            "[{}]{}\n",
+            format_timestamp(line.time_ms),
+            line.text
+        ));
     }
     for line in &lyrics.plain {
         out.push_str(line);
@@ -428,11 +440,7 @@ pub fn read_for(path: &Path, source: &str) -> R<Found> {
 }
 
 /// Read the words of a song under an explicit R16 [`BudgetPolicy`].
-pub(crate) fn read_for_with_policy(
-    path: &Path,
-    source: &str,
-    policy: &BudgetPolicy,
-) -> R<Found> {
+pub(crate) fn read_for_with_policy(path: &Path, source: &str, policy: &BudgetPolicy) -> R<Found> {
     if matches!(source, "embedded" | "auto") {
         let tags = super::identify::read_tags(path)?;
         return from_tags(path, source, policy, tags.lyrics.as_deref());
@@ -513,10 +521,10 @@ fn read_lines(
     let mut lyrics_bytes: u64 = 0;
 
     let ingest_line = |raw_bytes: &[u8],
-                           line_buf_bytes: u64,
-                           lease: &mut super::BudgetLease,
-                           lyrics: &mut Lyrics,
-                           lyrics_bytes: &mut u64|
+                       line_buf_bytes: u64,
+                       lease: &mut super::BudgetLease,
+                       lyrics: &mut Lyrics,
+                       lyrics_bytes: &mut u64|
      -> R<()> {
         let raw = std::str::from_utf8(raw_bytes)
             .map_err(|e| format!("music_video_rip: invalid UTF-8 in {source} lyrics: {e}"))?;
@@ -550,10 +558,9 @@ fn read_lines(
                     .saturating_add(line_buf_bytes)
                     .saturating_add(next_lyrics);
                 lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
-                lyrics
-                    .plain
-                    .try_reserve(1)
-                    .map_err(|_| "music_video_rip: unable to allocate sidecar lyrics line".to_owned())?;
+                lyrics.plain.try_reserve(1).map_err(|_| {
+                    "music_video_rip: unable to allocate sidecar lyrics line".to_owned()
+                })?;
                 lyrics.plain.push(rest);
                 *lyrics_bytes = next_lyrics;
             }
@@ -584,11 +591,19 @@ fn read_lines(
     };
 
     loop {
-        let chunk = reader.fill_buf().map_err(|e| format!("Cannot read {source} lyrics: {e}"))?;
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| format!("Cannot read {source} lyrics: {e}"))?;
         let newline = chunk.iter().position(|&b| b == b'\n');
         let count = newline.unwrap_or(chunk.len());
         if line_bytes.is_empty() && newline.is_some() {
-            ingest_line(&chunk[..count], line_bytes.capacity() as u64, lease, &mut lyrics, &mut lyrics_bytes)?;
+            ingest_line(
+                &chunk[..count],
+                line_bytes.capacity() as u64,
+                lease,
+                &mut lyrics,
+                &mut lyrics_bytes,
+            )?;
         } else {
             if count > 0 {
                 let next_len = line_bytes.len().saturating_add(count);
@@ -601,12 +616,19 @@ fn read_lines(
                     .saturating_add(next_cap as u64)
                     .saturating_add(lyrics_bytes);
                 lease.ensure(policy, source, needed, SIDECAR_BUDGET_STEP_BYTES)?;
-                line_bytes.try_reserve(count)
+                line_bytes
+                    .try_reserve(count)
                     .map_err(|_| "music_video_rip: unable to allocate lyrics buffer".to_owned())?;
                 line_bytes.extend_from_slice(&chunk[..count]);
             }
             if (newline.is_some() || chunk.is_empty()) && !line_bytes.is_empty() {
-                ingest_line(&line_bytes, line_bytes.capacity() as u64, lease, &mut lyrics, &mut lyrics_bytes)?;
+                ingest_line(
+                    &line_bytes,
+                    line_bytes.capacity() as u64,
+                    lease,
+                    &mut lyrics,
+                    &mut lyrics_bytes,
+                )?;
                 line_bytes.clear();
             }
         }
@@ -617,10 +639,7 @@ fn read_lines(
     }
 
     normalize_times(&mut lyrics);
-    Ok(Found {
-        lyrics,
-        source,
-    })
+    Ok(Found { lyrics, source })
 }
 
 /// Find the sidecar lyrics file that belongs to a media file.
@@ -801,7 +820,12 @@ mod tests {
              [00:07.00]New clip line\n",
         );
         let clip = lyrics.for_clip(5_000, 10_000);
-        assert_eq!(clip.lines.len(), 1, "clear marker at boundary must prevent carry-in: {:?}", clip.lines);
+        assert_eq!(
+            clip.lines.len(),
+            1,
+            "clear marker at boundary must prevent carry-in: {:?}",
+            clip.lines
+        );
         assert_eq!(clip.lines[0].time_ms, 2_000);
         assert_eq!(clip.lines[0].text, "New clip line");
 
@@ -855,10 +879,7 @@ mod tests {
         }
         let _restore = Restore(saved);
 
-        let dir = std::env::temp_dir().join(format!(
-            "dl_mvr_lyrics_budget_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("dl_mvr_lyrics_budget_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let media = dir.join("song.mp4");
@@ -886,7 +907,10 @@ mod tests {
         });
         let err = read_for(&media, "sidecar")
             .expect_err("large sidecar must be refused under 16 KiB Standard ceiling");
-        assert!(err.contains("memory budget ceiling"), "unexpected error: {err}");
+        assert!(
+            err.contains("memory budget ceiling"),
+            "unexpected error: {err}"
+        );
         assert!(
             !memory_budget::shared_status()
                 .modules

@@ -942,8 +942,14 @@ fn ai_refined_plan_requires_user_acceptance_before_filing_and_executes_verified_
     assert_eq!(staged["plan"]["tier"], "archival");
     assert_eq!(staged["plan"]["output_format"], "mov");
     assert!(!staged["changes"].as_array().unwrap().is_empty());
-    assert!(scratch.filed().is_empty(), "AI proposal must not create library folder before acceptance");
-    assert!(!scratch.journal().exists(), "AI proposal must not write journal before acceptance");
+    assert!(
+        scratch.filed().is_empty(),
+        "AI proposal must not create library folder before acceptance"
+    );
+    assert!(
+        !scratch.journal().exists(),
+        "AI proposal must not write journal before acceptance"
+    );
 
     // R13: attempting `execute` while an unaccepted AI proposal is pending must be refused.
     let blocked = scratch.refused(&[
@@ -973,13 +979,19 @@ fn ai_refined_plan_requires_user_acceptance_before_filing_and_executes_verified_
     assert!(exec["bytes"].as_u64().unwrap() > 100);
     assert_eq!(exec["sha256"].as_str().unwrap().len(), 64);
     let out_path = PathBuf::from(exec["output_path"].as_str().unwrap());
-    assert!(out_path.is_file(), "verified output artifact must exist on disk");
+    assert!(
+        out_path.is_file(),
+        "verified output artifact must exist on disk"
+    );
 
     // R14: Undo preserves produced media files and non-empty destination folder.
     let undone = scratch.autopilot(json!({"action": "undo"}));
     assert_eq!(undone["undone"], "Evening Reel");
     assert!(undone["removed"].is_null());
-    assert!(out_path.is_file(), "undo must preserve produced media artifact");
+    assert!(
+        out_path.is_file(),
+        "undo must preserve produced media artifact"
+    );
 }
 
 #[test]
@@ -999,7 +1011,10 @@ fn ai_peer_semantically_incompatible_suggestion_is_rejected_for_measured_source(
     assert_eq!(answer["source"], "deterministic");
     assert_eq!(answer["plan"]["output_format"], "mp4");
     let fb = answer["fallback"].as_str().unwrap_or("");
-    assert!(fb.contains("audio-only"), "expected semantic rejection reason, got {fb:?}");
+    assert!(
+        fb.contains("audio-only"),
+        "expected semantic rejection reason, got {fb:?}"
+    );
 }
 
 fn stereo_recording(wav: &Path) {
@@ -1021,7 +1036,8 @@ fn stereo_recording(wav: &Path) {
     raw.extend_from_slice(b"data");
     raw.extend_from_slice(&data_bytes.to_le_bytes());
     for i in 0..samples {
-        let s = (((i as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU).sin() * 10_000.0) as i16;
+        let s = (((i as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU).sin() * 10_000.0)
+            as i16;
         raw.extend_from_slice(&s.to_le_bytes());
         raw.extend_from_slice(&s.to_le_bytes());
     }
@@ -1062,7 +1078,10 @@ fn audio_source_propose_accept_execute_produces_verified_flac() {
     assert_eq!(exec["verified_audio"]["sample_rate"], 48_000);
     let flac_path = PathBuf::from(exec["output_path"].as_str().unwrap());
     let head = fs::read(&flac_path).unwrap();
-    assert!(head.starts_with(b"fLaC"), "output must be a genuine FLAC bitstream");
+    assert!(
+        head.starts_with(b"fLaC"),
+        "output must be a genuine FLAC bitstream"
+    );
 
     let status = scratch.autopilot(json!({"action": "status"}));
     assert_eq!(status["executed_artifacts"].as_array().unwrap().len(), 1);
@@ -1099,7 +1118,11 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
     assert_eq!(accepted["recipe_history"]["recorded"], false);
     // R2: consumed staged proposal was relocated to review folder, not deleted.
     assert!(
-        scratch.path("review").join("autopilot").join("accepted-proposals").is_dir(),
+        scratch
+            .path("review")
+            .join("autopilot")
+            .join("accepted-proposals")
+            .is_dir(),
         "consumed proposal must be relocated to review folder under R2"
     );
 
@@ -1121,7 +1144,10 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
     let psnr = e["quality_metrics"]["psnr_db"]
         .as_f64()
         .expect("real luma PSNR must be measured on decoded output");
-    assert!(psnr.is_finite() && psnr > 15.0, "expected real finite PSNR, got {psnr}");
+    assert!(
+        psnr.is_finite() && psnr > 15.0,
+        "expected real finite PSNR, got {psnr}"
+    );
     let delta = e["measured_quality_delta"].as_f64().unwrap();
     assert!(delta.is_finite());
     assert_eq!(exec_2pass["recipe_history"]["recorded"], true);
@@ -1154,9 +1180,21 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
 
     // 4. CRF, CQP, and CBR rate-control modes execute truthfully.
     for (label, extra, expected_rc) in [
-        ("crf.mp4", json!({"rate_control": "crf", "crf": 20.0, "encoder": "software"}), "crf"),
-        ("cqp.mp4", json!({"rate_control": "cqp", "cqp": 18, "encoder": "software"}), "cqp"),
-        ("cbr.mp4", json!({"rate_control": "cbr", "target_bitrate_kbps": 2400, "encoder": "software"}), "cbr"),
+        (
+            "crf.mp4",
+            json!({"rate_control": "crf", "crf": 20.0, "encoder": "software"}),
+            "crf",
+        ),
+        (
+            "cqp.mp4",
+            json!({"rate_control": "cqp", "cqp": 18, "encoder": "software"}),
+            "cqp",
+        ),
+        (
+            "cbr.mp4",
+            json!({"rate_control": "cbr", "target_bitrate_kbps": 2400, "encoder": "software"}),
+            "cbr",
+        ),
     ] {
         let out = scratch.path(label);
         let mut req = json!({
@@ -1171,7 +1209,10 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
         }
         let res = scratch.autopilot(req);
         assert_eq!(res["execution"]["verified"], true, "{label}: {res}");
-        assert_eq!(res["execution"]["export"]["rate_control"], expected_rc, "{label}: {res}");
+        assert_eq!(
+            res["execution"]["export"]["rate_control"], expected_rc,
+            "{label}: {res}"
+        );
         assert!(out.is_file());
     }
 
@@ -1189,8 +1230,14 @@ fn premiere_export_controls_measured_quality_and_r2_review_relocation_work_end_t
             .as_str()
             .expect("document_relocated_to"),
     );
-    assert!(relocated_folder.is_dir(), "empty folder must be preserved in review folder");
-    assert!(relocated_doc.is_file(), "decision document must be preserved in review folder");
+    assert!(
+        relocated_folder.is_dir(),
+        "empty folder must be preserved in review folder"
+    );
+    assert!(
+        relocated_doc.is_file(),
+        "decision document must be preserved in review folder"
+    );
 }
 
 #[test]
@@ -1295,7 +1342,10 @@ fn long_names_and_same_basename_sources_preserve_identities_and_never_overwrite(
 
     assert_ne!(audio_one["subject"], audio_two["subject"]);
     assert_ne!(audio_one["destination"], audio_two["destination"]);
-    assert_ne!(audio_one["decision_document"], audio_two["decision_document"]);
+    assert_ne!(
+        audio_one["decision_document"],
+        audio_two["decision_document"]
+    );
     assert_ne!(
         audio_one["execution"]["output_path"],
         audio_two["execution"]["output_path"]
@@ -1582,10 +1632,13 @@ fn served_export_preserves_existing_outputs_and_reports_unwritable_learning_stat
     let output = scratch.path("Cut.mov");
     let rpc = Rpc::start(&scratch);
     // No reports, test manifests, prior receipts, or recipe database are required.
-    let proposal = rpc.tool("autopilot", json!({
-        "action":"propose", "source":source, "target":"keep", "peer_access":false,
-        "encoder":"software", "rate_control":"crf", "crf":17.4, "frame_rate":"30000/1001"
-    }));
+    let proposal = rpc.tool(
+        "autopilot",
+        json!({
+            "action":"propose", "source":source, "target":"keep", "peer_access":false,
+            "encoder":"software", "rate_control":"crf", "crf":17.4, "frame_rate":"30000/1001"
+        }),
+    );
     let accept = json!({
         "action":"accept", "proposal_id":proposal["proposal_id"], "execute":true, "output":output
     });
@@ -1593,9 +1646,14 @@ fn served_export_preserves_existing_outputs_and_reports_unwritable_learning_stat
     let failed = rpc.reply("mcp", "autopilot", accept.clone());
     assert!(failed.get("error").is_some(), "{failed}");
     assert_eq!(fs::read(&output).unwrap(), b"existing user media");
-    assert_eq!(rpc.tool("autopilot", json!({"action":"status"}))["filed"], 0);
+    assert_eq!(
+        rpc.tool("autopilot", json!({"action":"status"}))["filed"],
+        0
+    );
     assert!(rpc.listed().contains(&"memory_budget".to_owned()));
-    assert!(rpc.tool("memory_budget", json!({"action":"status"})).is_object());
+    assert!(rpc
+        .tool("memory_budget", json!({"action":"status"}))
+        .is_object());
 
     fs::rename(&output, scratch.path("Original.mov")).unwrap();
     fs::create_dir_all(scratch.path("autopilot/recipe-history.json")).unwrap();
@@ -1613,16 +1671,23 @@ fn served_export_preserves_existing_outputs_and_reports_unwritable_learning_stat
     let bytes = fs::read(&output).unwrap();
     assert_eq!(execution["sha256"], hex(&Sha256::digest(&bytes)));
     assert_eq!(&bytes[4..8], b"ftyp");
-    let saved: Value = serde_json::from_slice(
-        &fs::read(accepted["decision_document"].as_str().unwrap()).unwrap()
-    ).unwrap();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(accepted["decision_document"].as_str().unwrap()).unwrap())
+            .unwrap();
     assert_eq!(saved["execution"], *execution);
-    let repeated = rpc.reply("mcp", "autopilot", json!({
-        "action":"execute", "subject":"Archive", "output":output
-    }));
+    let repeated = rpc.reply(
+        "mcp",
+        "autopilot",
+        json!({
+            "action":"execute", "subject":"Archive", "output":output
+        }),
+    );
     assert!(repeated.get("error").is_some(), "{repeated}");
     assert_eq!(fs::read(output).unwrap(), bytes);
-    assert_eq!(rpc.tool("autopilot", json!({"action":"status"}))["filed"], 1);
+    assert_eq!(
+        rpc.tool("autopilot", json!({"action":"status"}))["filed"],
+        1
+    );
 }
 
 #[test]
@@ -1639,17 +1704,28 @@ fn acceptance_needs_one_live_source_and_one_unambiguous_proposal() {
     let second = scratch.autopilot(json!({
         "action":"propose", "source":other, "peer_access":false, "target":"keep"
     }));
-    assert!(scratch.refused(&["--autopilot","accept"]).contains("proposal_id"));
+    assert!(scratch
+        .refused(&["--autopilot", "accept"])
+        .contains("proposal_id"));
     fs::rename(&source, scratch.path("Moved.m2v")).unwrap();
-    let failure = scratch.refused(&["--autopilot","accept",
-        &json!({"proposal_id":first["proposal_id"]}).to_string()]);
+    let failure = scratch.refused(&[
+        "--autopilot",
+        "accept",
+        &json!({"proposal_id":first["proposal_id"]}).to_string(),
+    ]);
     assert!(failure.contains("source file"), "{failure}");
     assert!(!scratch.journal().exists());
     let accepted = scratch.autopilot(json!({
         "action":"accept", "proposal_id":second["proposal_id"]
     }));
     assert_eq!(accepted["subject"], "Short");
-    assert_eq!(scratch.autopilot(json!({"action":"status"}))["pending_proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        scratch.autopilot(json!({"action":"status"}))["pending_proposals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1663,11 +1739,22 @@ fn audio_exports_are_readable_sources_and_do_not_replace_the_learning_store() {
     }));
     assert_eq!(proposal["file"], json!(source));
     let mut command = scratch.command();
-    let output = command.current_dir(scratch.path("autopilot")).args([
-        "--autopilot", "accept", &json!({"proposal_id":proposal["proposal_id"],
-            "execute":true, "output":scratch.path("Sound.ac3")}).to_string()
-    ]).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = command
+        .current_dir(scratch.path("autopilot"))
+        .args([
+            "--autopilot",
+            "accept",
+            &json!({"proposal_id":proposal["proposal_id"],
+            "execute":true, "output":scratch.path("Sound.ac3")})
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let accepted: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(accepted["execution"]["verified_audio"]["codec"], "ac3");
     assert_eq!(accepted["execution"]["verified_audio"]["channels"], 2);
@@ -1676,7 +1763,10 @@ fn audio_exports_are_readable_sources_and_do_not_replace_the_learning_store() {
     assert_eq!(checked.crc_errors, 0);
     assert!(checked.frames > 1);
     assert_eq!(checked.sample_rate, 48_000);
-    assert_ne!(accepted["decision_document"], json!(scratch.path("autopilot/recipe-history.json")));
+    assert_ne!(
+        accepted["decision_document"],
+        json!(scratch.path("autopilot/recipe-history.json"))
+    );
     assert!(scratch.path("autopilot/recipe-history.json").is_file());
     let converted = scratch.autopilot(json!({
         "action":"execute", "source":scratch.path("Sound.ac3"), "output":scratch.path("Track.m4a")
@@ -1700,15 +1790,21 @@ fn failed_export_rolls_back_and_the_same_proposal_can_be_retried() {
     let scratch = Scratch::new("retry");
     let source = scratch.clip("Cut.m2v");
     let rpc = Rpc::start(&scratch);
-    let first = rpc.tool("autopilot", json!({
-        "action":"plan","source":source,"peer_access":false,"target":"keep","encoder":"software"
-    }));
+    let first = rpc.tool(
+        "autopilot",
+        json!({
+            "action":"plan","source":source,"peer_access":false,"target":"keep","encoder":"software"
+        }),
+    );
     let decision = Path::new(first["decision_document"].as_str().unwrap());
     let original = fs::read(decision).unwrap();
-    let proposal = rpc.tool("autopilot", json!({
-        "action":"propose","source":source,"peer_access":false,"target":"keep",
-        "encoder":"software","video_codec":"h264_intra","output_format":"mkv"
-    }));
+    let proposal = rpc.tool(
+        "autopilot",
+        json!({
+            "action":"propose","source":source,"peer_access":false,"target":"keep",
+            "encoder":"software","video_codec":"h264_intra","output_format":"mkv"
+        }),
+    );
     let blocked = scratch.path("exports");
     fs::write(&blocked, b"preserve this file").unwrap();
     let request = json!({"action":"accept","proposal_id":proposal["proposal_id"],
@@ -1719,9 +1815,14 @@ fn failed_export_rolls_back_and_the_same_proposal_can_be_retried() {
     assert_eq!(fs::read(decision).unwrap(), original);
     let status = rpc.tool("autopilot", json!({"action":"status"}));
     assert_eq!(status["filed"], 1);
-    assert_eq!(status["pending_proposals"][0]["proposal_id"], proposal["proposal_id"]);
+    assert_eq!(
+        status["pending_proposals"][0]["proposal_id"],
+        proposal["proposal_id"]
+    );
     assert_eq!(status["executed_artifacts"], json!([]));
-    assert!(rpc.tool("memory_budget", json!({"action":"status"})).is_object());
+    assert!(rpc
+        .tool("memory_budget", json!({"action":"status"}))
+        .is_object());
     fs::rename(&blocked, scratch.path("Original")).unwrap();
     let accepted = rpc.tool("autopilot", request);
     assert_eq!(accepted["execution"]["verified_container"], "matroska");
@@ -1731,10 +1832,13 @@ fn failed_export_rolls_back_and_the_same_proposal_can_be_retried() {
     assert_eq!(video["constant_frame_rate"], true);
     assert_eq!(video["all_intra"], true);
     assert!(blocked.join("Cut.mkv").is_file());
-    let edited = rpc.tool("autopilot", json!({
-        "action":"execute","subject":"Cut","output":blocked.join("Edited.mov"),
-        "rate_control":"crf","crf":18.3
-    }));
+    let edited = rpc.tool(
+        "autopilot",
+        json!({
+            "action":"execute","subject":"Cut","output":blocked.join("Edited.mov"),
+            "rate_control":"crf","crf":18.3
+        }),
+    );
     assert_eq!(edited["plan_in_force"], edited["plan"]);
     assert_eq!(edited["delivery"]["output_format"], "mov");
     let status = rpc.tool("autopilot", json!({"action":"status"}));

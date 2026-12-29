@@ -140,7 +140,11 @@ impl Mp4VideoStreamState {
             .values()
             .map(|(_, l)| l.reserved_bytes())
             .sum();
-        let hevc_bytes: u64 = self.ready_hevc.iter().map(|(_, l)| l.reserved_bytes()).sum();
+        let hevc_bytes: u64 = self
+            .ready_hevc
+            .iter()
+            .map(|(_, l)| l.reserved_bytes())
+            .sum();
         let cached_bytes = self
             .cached_frame
             .as_ref()
@@ -216,7 +220,11 @@ struct Mp4AudioStreamState {
 
 impl Mp4AudioStreamState {
     fn reserved_bytes(&self) -> u64 {
-        let cursor_bytes: u64 = self.cursors.iter().map(Mp4AudioTrackCursor::reserved_bytes).sum();
+        let cursor_bytes: u64 = self
+            .cursors
+            .iter()
+            .map(Mp4AudioTrackCursor::reserved_bytes)
+            .sum();
         let slice_bytes = self
             .cached_slice
             .as_ref()
@@ -426,9 +434,7 @@ fn resample_f32_to_48k_stereo_i16(
         }
         return;
     }
-    let dst_frames = ((src_frames as f64 * 48_000.0) / src_rate)
-        .round()
-        .max(1.0) as usize;
+    let dst_frames = ((src_frames as f64 * 48_000.0) / src_rate).round().max(1.0) as usize;
     out.reserve(dst_frames * 2);
     let sample_at = |frame: usize, chan: usize| -> f32 {
         let f = frame.min(src_frames - 1);
@@ -468,10 +474,9 @@ fn decode_pcm_sample_to_f32(codec: &str, raw: &[u8], out: &mut Vec<f32>) {
         "in24" => {
             out.reserve(raw.len() / 3);
             for c in raw.chunks_exact(3) {
-                let v = ((i32::from(c[0]) << 24)
-                    | (i32::from(c[1]) << 16)
-                    | (i32::from(c[2]) << 8))
-                    >> 8;
+                let v =
+                    ((i32::from(c[0]) << 24) | (i32::from(c[1]) << 16) | (i32::from(c[2]) << 8))
+                        >> 8;
                 out.push((f64::from(v) / 8_388_608.0) as f32);
             }
         }
@@ -610,9 +615,8 @@ impl Mp4StreamingSource {
         for idx in sound_indices {
             let track = &tracks[idx];
             let codec = if track.codec == "mp4a" {
-                let (rate, channels) = crate::media_pipeline::aac_lc::validate_aac_lc_config(
-                    track.aac_config(),
-                )?;
+                let (rate, channels) =
+                    crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
                 let ch = usize::from(channels);
                 let dec = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(ch, rate)?;
                 Mp4AudioCodec::Aac {
@@ -668,8 +672,7 @@ impl Mp4StreamingSource {
                 let pcm_48k = soundtrack_to_48k_stereo_i16(&soundtrack);
                 drop(soundtrack);
                 let pcm_bytes = (pcm_48k.capacity() * std::mem::size_of::<i16>()) as u64;
-                let lease =
-                    BudgetLease::reserve("streaming_media:audio_pcm", pcm_bytes, yolo)?;
+                let lease = BudgetLease::reserve("streaming_media:audio_pcm", pcm_bytes, yolo)?;
                 Mp4AudioCodec::BufferedBudgeted {
                     pcm_48k_stereo: pcm_48k,
                     cursor: 0,
@@ -752,21 +755,17 @@ impl Mp4StreamingSource {
                         self.yolo,
                     )?;
                     let decoded = avc.decode_avcc_sample(&st.sample_buf)?;
-                    let yuv_bytes = (decoded.y.capacity()
-                        + decoded.u.capacity()
-                        + decoded.v.capacity()) as u64;
-                    let lease = BudgetLease::reserve(
-                        "streaming_media:avc_reorder",
-                        yuv_bytes,
-                        self.yolo,
-                    )?;
-                    st.pending_avc.insert(st.next_decode_sample, (decoded, lease));
+                    let yuv_bytes =
+                        (decoded.y.capacity() + decoded.u.capacity() + decoded.v.capacity()) as u64;
+                    let lease =
+                        BudgetLease::reserve("streaming_media:avc_reorder", yuv_bytes, self.yolo)?;
+                    st.pending_avc
+                        .insert(st.next_decode_sample, (decoded, lease));
                     st.next_decode_sample += 1;
                 }
-                let (decoded, _lease) = st
-                    .pending_avc
-                    .remove(&target_sample)
-                    .ok_or_else(|| "streaming media source is missing a decoded H.264 frame".to_string())?;
+                let (decoded, _lease) = st.pending_avc.remove(&target_sample).ok_or_else(|| {
+                    "streaming media source is missing a decoded H.264 frame".to_string()
+                })?;
                 yuv420_planes_to_i420(
                     &decoded.y,
                     &decoded.u,
@@ -812,10 +811,9 @@ impl Mp4StreamingSource {
                         st.ready_hevc.push_back((i420, lease));
                     }
                 }
-                let (i420, _lease) = st
-                    .ready_hevc
-                    .pop_front()
-                    .ok_or_else(|| "streaming media source is missing a decoded HEVC frame".to_string())?;
+                let (i420, _lease) = st.ready_hevc.pop_front().ok_or_else(|| {
+                    "streaming media source is missing a decoded HEVC frame".to_string()
+                })?;
                 i420
             }
             Mp4VideoDecoder::ProRes => {
@@ -887,11 +885,7 @@ impl Mp4StreamingSource {
             )?;
             st.cached_frame = Some((sequence, produced, lease));
         }
-        let src = &st
-            .cached_frame
-            .as_ref()
-            .expect("current frame populated")
-            .1;
+        let src = &st.cached_frame.as_ref().expect("current frame populated").1;
         let pixels = if self.width == width && self.height == height {
             src.clone()
         } else {
@@ -903,7 +897,13 @@ impl Mp4StreamingSource {
                 height as usize,
             )
         };
-        Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels))
+        Ok(Frame::new(
+            sequence,
+            width,
+            height,
+            PixelFormat::I420,
+            pixels,
+        ))
     }
 
     fn reset_audio_cursors(&self, st: &mut Mp4AudioStreamState) {
@@ -926,9 +926,9 @@ impl Mp4StreamingSource {
                     }
                 }
                 Mp4AudioCodec::Alac { decoder, .. } => {
-                    if let Ok(fresh) = disc_library::audio_codecs::alac::AlacStreamDecoder::new(
-                        &track.alac_cookie,
-                    ) {
+                    if let Ok(fresh) =
+                        disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)
+                    {
                         *decoder = fresh;
                     }
                 }
@@ -994,11 +994,9 @@ impl Mp4StreamingSource {
                         }
                     }
                     Mp4AudioCodec::Alac { decoder, .. } => {
-                        if let Ok(fresh) =
-                            disc_library::audio_codecs::alac::AlacStreamDecoder::new(
-                                &track.alac_cookie,
-                            )
-                        {
+                        if let Ok(fresh) = disc_library::audio_codecs::alac::AlacStreamDecoder::new(
+                            &track.alac_cookie,
+                        ) {
                             *decoder = fresh;
                         }
                     }
@@ -1043,11 +1041,7 @@ impl Mp4StreamingSource {
                     sample_rate,
                 } => {
                     if decoder
-                        .decode_packet_with_limit(
-                            &cursor.sample_buf,
-                            &mut cursor.scratch_f32,
-                            None,
-                        )
+                        .decode_packet_with_limit(&cursor.sample_buf, &mut cursor.scratch_f32, None)
                         .is_err()
                     {
                         continue;
@@ -1079,11 +1073,10 @@ impl Mp4StreamingSource {
         }
         let pending_bytes =
             (cursor.pending_48k_stereo.capacity() * std::mem::size_of::<i16>()) as u64;
-        let _ = cursor.pending_lease.resize(
-            "streaming_media:audio_pending_pcm",
-            pending_bytes,
-            yolo,
-        );
+        let _ =
+            cursor
+                .pending_lease
+                .resize("streaming_media:audio_pending_pcm", pending_bytes, yolo);
         out
     }
 
@@ -1100,9 +1093,10 @@ impl Mp4StreamingSource {
         if track_idx >= st.cursors.len() {
             return None;
         }
-        let cache_hit = st.cached_slice.as_ref().is_some_and(|c| {
-            c.sequence == sequence && c.samples_per_frame == samples_per_frame
-        });
+        let cache_hit = st
+            .cached_slice
+            .as_ref()
+            .is_some_and(|c| c.sequence == sequence && c.samples_per_frame == samples_per_frame);
         if !cache_hit {
             let prev_seq = st.cached_slice.as_ref().map(|c| c.sequence);
             if sequence == 0 || prev_seq.is_some_and(|prev| sequence < prev) {
@@ -1190,11 +1184,20 @@ impl Mp4StreamingSource {
 impl BudgetedClipSource {
     fn load(path: &Path, yolo: bool) -> R<Self> {
         let file_len = std::fs::metadata(path)
-            .map_err(|e| format!("could not stat streaming media source '{}': {e}", path.display()))?
+            .map_err(|e| {
+                format!(
+                    "could not stat streaming media source '{}': {e}",
+                    path.display()
+                )
+            })?
             .len();
         let _preflight = BudgetLease::reserve("streaming_media:clip_file", file_len, yolo)?;
-        let clip = crate::footage::read(path)
-            .map_err(|e| format!("could not decode streaming media source '{}': {e}", path.display()))?;
+        let clip = crate::footage::read(path).map_err(|e| {
+            format!(
+                "could not decode streaming media source '{}': {e}",
+                path.display()
+            )
+        })?;
         drop(_preflight);
         if clip.frames.is_empty() {
             return Err(format!(
@@ -1849,7 +1852,9 @@ impl SharedVideoEncoder {
 
         let active_codec = st.encoder.codec();
         let fps = st.fps;
-        let encoded_frames = match st.encoder.encode_i420(topo, y, u, v, fps, pts_ms, need_keyframe)
+        let encoded_frames = match st
+            .encoder
+            .encode_i420(topo, y, u, v, fps, pts_ms, need_keyframe)
         {
             Ok(frames) => frames,
             Err(hw_err) => {
@@ -2046,18 +2051,18 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                         if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
                             let i420 =
                                 bgra_to_i420(&bgra_frame.bgra, bgra_frame.width, bgra_frame.height);
-                            let pixels =
-                                if bgra_frame.width == width && bgra_frame.height == height {
-                                    i420
-                                } else {
-                                    rescale_i420_bytes(
-                                        &i420,
-                                        bgra_frame.width as usize,
-                                        bgra_frame.height as usize,
-                                        width as usize,
-                                        height as usize,
-                                    )
-                                };
+                            let pixels = if bgra_frame.width == width && bgra_frame.height == height
+                            {
+                                i420
+                            } else {
+                                rescale_i420_bytes(
+                                    &i420,
+                                    bgra_frame.width as usize,
+                                    bgra_frame.height as usize,
+                                    width as usize,
+                                    height as usize,
+                                )
+                            };
                             return Ok((
                                 Frame::new(sequence, width, height, PixelFormat::I420, pixels),
                                 "live_studio_program".to_string(),
@@ -2147,7 +2152,10 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             }
         };
         let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
-            config, now_ms(), frame_pixels, &bgra_bytes,
+            config,
+            now_ms(),
+            frame_pixels,
+            &bgra_bytes,
         )?;
         Ok(VcamPublishReport {
             accepted: receipt.accepted,
@@ -2192,8 +2200,11 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         // every hotkey dispatch produces an observable, durable state change.
         let (summary, details) = match dispatch.action {
             HotkeyAction::ToggleRecord => {
-                state.hotkey_state.recording_active = live_result.as_ref()
-                    .map_or(!state.hotkey_state.recording_active, |(_, v)| v["running"] == true);
+                state.hotkey_state.recording_active = live_result
+                    .as_ref()
+                    .map_or(!state.hotkey_state.recording_active, |(_, v)| {
+                        v["running"] == true
+                    });
                 let active = state.hotkey_state.recording_active;
                 (
                     if active {
@@ -2209,8 +2220,11 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleStream => {
-                state.hotkey_state.streaming_active = live_result.as_ref()
-                    .map_or(!state.hotkey_state.streaming_active, |(_, v)| v["running"] == true);
+                state.hotkey_state.streaming_active = live_result
+                    .as_ref()
+                    .map_or(!state.hotkey_state.streaming_active, |(_, v)| {
+                        v["running"] == true
+                    });
                 let active = state.hotkey_state.streaming_active;
                 (
                     if active {
@@ -2272,8 +2286,11 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleSource => {
-                state.hotkey_state.source_muted = live_result.as_ref()
-                    .map_or(!state.hotkey_state.source_muted, |(_, v)| v["muted"] == true);
+                state.hotkey_state.source_muted = live_result
+                    .as_ref()
+                    .map_or(!state.hotkey_state.source_muted, |(_, v)| {
+                        v["muted"] == true
+                    });
                 let muted = state.hotkey_state.source_muted;
                 (
                     if muted {
@@ -2631,17 +2648,15 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) =
-                    if sw.config.max_bitrate_kbps.is_some()
-                        || matches!(
-                            sw.config.rate_control,
-                            crate::media_pipeline::h264::RateControlMode::Cbr
-                        )
-                    {
-                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
-                    } else {
-                        sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
-                    };
+                let (compressed, _receipt) = if sw.config.max_bitrate_kbps.is_some()
+                    || matches!(
+                        sw.config.rate_control,
+                        crate::media_pipeline::h264::RateControlMode::Cbr
+                    ) {
+                    sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
+                } else {
+                    sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
+                };
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -2667,9 +2682,9 @@ impl SendLiveEncoder {
                         reply: reply_tx,
                     })
                     .map_err(|_| "hardware live encoder channel closed".to_string())?;
-                reply_rx
-                    .recv()
-                    .map_err(|_| "hardware live encoder worker terminated during encode".to_string())?
+                reply_rx.recv().map_err(|_| {
+                    "hardware live encoder worker terminated during encode".to_string()
+                })?
             }
         }
     }
@@ -2886,8 +2901,10 @@ fn encoder_preference_from_settings() -> EncoderPreference {
 fn picture_memory(width: u32, height: u32) -> R<disc_library::memory_budget::BudgetLease> {
     // Working BGRA picture and conversion/output buffers. Reserve only for
     // live work, never for the configured maximum number of queued frames.
-    let bytes = u64::from(width).checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(8)).ok_or("Picture size overflow")?;
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(8))
+        .ok_or("Picture size overflow")?;
     disc_library::memory_budget::BudgetLease::reserve("studio.stream_picture", bytes, false)
 }
 
@@ -2993,7 +3010,8 @@ impl ProductDestinationSink {
         } else {
             target.keyframe_interval_seconds.max(1)
         };
-        let gop = fps.checked_mul(keyframe_interval_seconds)
+        let gop = fps
+            .checked_mul(keyframe_interval_seconds)
             .ok_or("The keyframe interval exceeds the encoder frame counter")?;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
@@ -3186,11 +3204,10 @@ impl ProductDestinationSink {
         // endpoint, ensure it emits the decoder configuration record first even
         // if another consumer already received it on an earlier frame.
         if !self.config_sent {
-            if let Some(cfg) = shared_config_record.clone().or_else(|| {
-                frames
-                    .iter()
-                    .find_map(|f| f.config_record.clone())
-            }) {
+            if let Some(cfg) = shared_config_record
+                .clone()
+                .or_else(|| frames.iter().find_map(|f| f.config_record.clone()))
+            {
                 self.cached_config_record = Some(cfg.clone());
                 let cfg_pkt = Packet {
                     kind: PacketKind::Config,
@@ -3467,7 +3484,8 @@ impl FrameSink for ProductDestinationSink {
         let before_wire = self.transport.wire_bytes_total();
         let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
         self.last_pts_ms = pts_ms;
-        let need_key = frame.sequence == 0 || self.frames_submitted == 0 || self.force_next_keyframe;
+        let need_key =
+            frame.sequence == 0 || self.frames_submitted == 0 || self.force_next_keyframe;
         self.force_next_keyframe = false;
 
         let (encoded_frames, shared_cfg) = self.encoder.encode_or_reuse(
@@ -3524,11 +3542,7 @@ impl FrameSink for ProductDestinationSink {
                                     bytes: aac_frame.data,
                                 })?;
                             } else {
-                                sink.send_aux_audio(
-                                    track_idx as u8,
-                                    aac_pts_ms,
-                                    aac_frame.data,
-                                )?;
+                                sink.send_aux_audio(track_idx as u8, aac_pts_ms, aac_frame.data)?;
                             }
                         }
                     }
@@ -3551,11 +3565,7 @@ impl FrameSink for ProductDestinationSink {
                                     bytes: aac_frame.data,
                                 })?;
                             } else {
-                                sink.send_aux_audio(
-                                    track_idx as u8,
-                                    aac_pts_ms,
-                                    aac_frame.data,
-                                )?;
+                                sink.send_aux_audio(track_idx as u8, aac_pts_ms, aac_frame.data)?;
                             }
                         }
                     }
@@ -3682,7 +3692,8 @@ impl Drop for ProductDestinationSink {
                 let _ = self.emit_encoded_video_frames(trailing, shared_cfg, self.last_pts_ms);
             }
         }
-        self.encoder_pool.detach_on_drop(&self.share_key, &self.encoder);
+        self.encoder_pool
+            .detach_on_drop(&self.share_key, &self.encoder);
         self.transport.finish();
     }
 }
@@ -3928,8 +3939,17 @@ fn rescale_i420_bytes(
     let u = &src[y_len..y_len + uv_len];
     let v = &src[y_len + uv_len..y_len + 2 * uv_len];
     let topo = active_compute_topology();
-    let (ry, ru, rv) =
-        rescale_yuv420p(&topo, Resampler::Bicubic, y, u, v, src_w, src_h, dst_w, dst_h);
+    let (ry, ru, rv) = rescale_yuv420p(
+        &topo,
+        Resampler::Bicubic,
+        y,
+        u,
+        v,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+    );
     let mut out = Vec::with_capacity(ry.len() + ru.len() + rv.len());
     out.extend_from_slice(&ry);
     out.extend_from_slice(&ru);
@@ -4085,25 +4105,42 @@ mod tests {
 
     #[test]
     fn build_endpoint_preserves_rtmps_scheme_and_explicit_whip_tls_semantics() {
-        let rtmps = sample_target("r1", StreamProtocol::Rtmps, "rtmps://127.0.0.1:1935/app", "sk1");
+        let rtmps = sample_target(
+            "r1",
+            StreamProtocol::Rtmps,
+            "rtmps://127.0.0.1:1935/app",
+            "sk1",
+        );
         let ep_rtmps = build_endpoint(&rtmps, 2500).unwrap();
         assert_eq!(ep_rtmps.scheme(), "rtmps");
         assert_eq!(ep_rtmps.rtmp_parts(), Some(("app", "sk1")));
 
-        let whip_plain =
-            sample_target("w1", StreamProtocol::Whip, "whip://127.0.0.1:8080/ingest", "tok1");
+        let whip_plain = sample_target(
+            "w1",
+            StreamProtocol::Whip,
+            "whip://127.0.0.1:8080/ingest",
+            "tok1",
+        );
         let ep_plain = build_endpoint(&whip_plain, 2500).unwrap();
         assert_eq!(ep_plain.scheme(), "whip");
         assert_eq!(ep_plain.port(), 8080);
 
-        let whip_tls_loopback =
-            sample_target("w2", StreamProtocol::Whip, "whips://127.0.0.1:8443/ingest", "tok2");
+        let whip_tls_loopback = sample_target(
+            "w2",
+            StreamProtocol::Whip,
+            "whips://127.0.0.1:8443/ingest",
+            "tok2",
+        );
         let ep_tls = build_endpoint(&whip_tls_loopback, 2500).unwrap();
         assert_eq!(ep_tls.scheme(), "whips");
         assert_eq!(ep_tls.port(), 8443);
 
-        let whip_https =
-            sample_target("w3", StreamProtocol::Whip, "https://ingest.example/whip", "tok3");
+        let whip_https = sample_target(
+            "w3",
+            StreamProtocol::Whip,
+            "https://ingest.example/whip",
+            "tok3",
+        );
         let ep_https = build_endpoint(&whip_https, 2500).unwrap();
         assert_eq!(ep_https.scheme(), "whips");
         assert_eq!(ep_https.port(), 443);
@@ -4188,7 +4225,10 @@ mod tests {
             control: control.clone(),
             replay: replay.clone(),
         };
-        assert_eq!(probe_audio_source_kind(Some(&feed), None), "digital_silence");
+        assert_eq!(
+            probe_audio_source_kind(Some(&feed), None),
+            "digital_silence"
+        );
 
         // Populate replay buffer with real multi-track PCM (Track 0 & Track 1).
         let mut t0_bytes = Vec::new();
@@ -4216,9 +4256,15 @@ mod tests {
             })
             .unwrap();
         }
-        assert_eq!(probe_audio_source_kind(Some(&feed), None), "studio_replay_buffer");
+        assert_eq!(
+            probe_audio_source_kind(Some(&feed), None),
+            "studio_replay_buffer"
+        );
         replay.lock().unwrap().recording_labels = vec!["Program Mix".into(), "Private".into()];
-        assert_eq!(probe_audio_source_kind(Some(&feed), None), "digital_silence");
+        assert_eq!(
+            probe_audio_source_kind(Some(&feed), None),
+            "digital_silence"
+        );
 
         // Populate live studio mixer control: takes priority over replay buffer.
         {
@@ -4230,7 +4276,10 @@ mod tests {
                 tracks: vec![vec![1234i16; 3200], vec![-5678i16; 3200]],
             });
         }
-        assert_eq!(probe_audio_source_kind(Some(&feed), None), "live_studio_mixer");
+        assert_eq!(
+            probe_audio_source_kind(Some(&feed), None),
+            "live_studio_mixer"
+        );
     }
 
     #[test]
@@ -4443,8 +4492,12 @@ mod tests {
             });
         let feed = LiveStudioAudioFeed { control, replay };
 
-        let mut target =
-            sample_target("live", StreamProtocol::Rtmp, &format!("rtmp://127.0.0.1:{port}/live"), "k");
+        let mut target = sample_target(
+            "live",
+            StreamProtocol::Rtmp,
+            &format!("rtmp://127.0.0.1:{port}/live"),
+            "k",
+        );
         target.width = 64;
         target.height = 48;
         target.audio_tracks = 10;
@@ -4477,15 +4530,23 @@ mod tests {
             .collect();
         let t1_frames: Vec<&[u8]> = audio_tags
             .iter()
-            .filter(|p| p.len() >= 7 && p[0] == 0x95 && p[1] == 0x01 && &p[2..6] == b"mp4a" && p[6] == 1)
+            .filter(|p| {
+                p.len() >= 7 && p[0] == 0x95 && p[1] == 0x01 && &p[2..6] == b"mp4a" && p[6] == 1
+            })
             .map(Vec::as_slice)
             .collect();
         assert!(!t0_frames.is_empty(), "Track 0 AAC-LC frames missing");
-        assert!(!t1_frames.is_empty(), "Track 1 Enhanced RTMP v2 AAC-LC frames missing");
+        assert!(
+            !t1_frames.is_empty(),
+            "Track 1 Enhanced RTMP v2 AAC-LC frames missing"
+        );
         for id in 2..=9 {
-            assert!(audio_tags.iter().any(|p| p.len() > 7 &&
-                p.starts_with(&[0x95, 1, b'm', b'p', b'4', b'a', id])),
-                "Track {id} AAC-LC frames missing");
+            assert!(
+                audio_tags
+                    .iter()
+                    .any(|p| p.len() > 7 && p.starts_with(&[0x95, 1, b'm', b'p', b'4', b'a', id])),
+                "Track {id} AAC-LC frames missing"
+            );
         }
         // Track 0 (1000 Hz) and Track 1 (250 Hz) carry distinct real studio audio bitstreams!
         assert_ne!(
@@ -4502,10 +4563,8 @@ mod tests {
         };
         let _lock = crate::overrides::test_env_lock();
         let prev_cfg = shared_config();
-        let dir = std::env::temp_dir().join(format!(
-            "dl-streaming-media-budget-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dl-streaming-media-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mp4_path = dir.join("long_clip.mp4");
@@ -4580,7 +4639,9 @@ mod tests {
         );
         let yolo_source = StreamingMediaSource::open(&mp4_path.to_string_lossy(), true)
             .expect("YOLO mode lifts the software memory ceiling");
-        assert!(yolo_source.frame_i420(0, width as u32, height as u32).is_ok());
+        assert!(yolo_source
+            .frame_i420(0, width as u32, height as u32)
+            .is_ok());
         drop(yolo_source);
 
         apply_shared_config(prev_cfg);

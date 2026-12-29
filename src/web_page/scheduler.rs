@@ -213,7 +213,10 @@ impl SharedWebPageScheduler {
                 } else {
                     match limit {
                         None => max_helpers,
-                        Some(max) => max.max(1).saturating_sub(inner.active_jobs).min(max_helpers),
+                        Some(max) => max
+                            .max(1)
+                            .saturating_sub(inner.active_jobs)
+                            .min(max_helpers),
                     }
                 }
             } else {

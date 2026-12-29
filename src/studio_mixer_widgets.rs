@@ -39,8 +39,7 @@ use std::collections::BTreeMap;
 // ---------------------------------------------------------------------------
 
 /// The file the audio mixer declaration is read from.
-pub const AUDIO_MIXER_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.audio-mixer.dzv3";
+pub const AUDIO_MIXER_WIDGET_FILE: &str = "design/widgets/widget.disc-library.audio-mixer.dzv3";
 
 /// The file the timeline and scopes declaration is read from.
 pub const TIMELINE_SCOPES_WIDGET_FILE: &str =
@@ -175,11 +174,7 @@ impl JsonParser {
         for wanted in word.chars() {
             match self.next() {
                 Some(character) if character == wanted => {}
-                found => {
-                    return Err(format!(
-                        "the document expected {word:?}, found {found:?}"
-                    ))
-                }
+                found => return Err(format!("the document expected {word:?}, found {found:?}")),
             }
         }
         Ok(match word {
@@ -197,9 +192,7 @@ impl JsonParser {
             Some('t') => self.literal("true"),
             Some('f') => self.literal("false"),
             Some('n') => self.literal("null"),
-            Some(character) if character == '-' || character.is_ascii_digit() => {
-                self.number()
-            }
+            Some(character) if character == '-' || character.is_ascii_digit() => self.number(),
             Some(character) => Err(format!(
                 "the document carries the unexpected character {character:?}"
             )),
@@ -280,57 +273,48 @@ impl JsonParser {
         loop {
             match self.next() {
                 Some('"') => return Ok(out),
-                Some('\\') => {
-                    match self.next() {
-                        Some('"') => out.push('"'),
-                        Some('\\') => out.push('\\'),
-                        Some('/') => out.push('/'),
-                        Some('b') => out.push('\u{8}'),
-                        Some('f') => out.push('\u{c}'),
-                        Some('n') => out.push('\n'),
-                        Some('r') => out.push('\r'),
-                        Some('t') => out.push('\t'),
-                        Some('u') => {
-                            let high = self.hex_four()?;
-                            if (0xD800..0xDC00).contains(&high) {
-                                if self.next() != Some('\\')
-                                    || self.next() != Some('u')
-                                {
-                                    return Err(
-                                        "a high surrogate is not followed by a low surrogate"
-                                            .to_owned()
-                                    );
-                                }
-                                let low = self.hex_four()?;
-                                if !(0xDC00..0xE000).contains(&low) {
-                                    return Err(
-                                        "a high surrogate is not followed by a low surrogate"
-                                            .to_owned()
-                                    );
-                                }
-                                let combined = 0x10000
-                                    + ((high - 0xD800) as u32) * 0x400
-                                    + (low - 0xDC00) as u32;
-                                out.push(
-                                    char::from_u32(combined)
-                                        .ok_or("the escape does not name a character")?,
-                                );
-                            } else if (0xDC00..0xE000).contains(&high) {
-                                return Err("a low surrogate stands alone".to_owned());
-                            } else {
-                                out.push(
-                                    char::from_u32(high as u32)
-                                        .ok_or("the escape does not name a character")?,
-                                );
+                Some('\\') => match self.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let high = self.hex_four()?;
+                        if (0xD800..0xDC00).contains(&high) {
+                            if self.next() != Some('\\') || self.next() != Some('u') {
+                                return Err("a high surrogate is not followed by a low surrogate"
+                                    .to_owned());
                             }
-                        }
-                        found => {
-                            return Err(format!(
-                                "the string carries the unexpected escape {found:?}"
-                            ))
+                            let low = self.hex_four()?;
+                            if !(0xDC00..0xE000).contains(&low) {
+                                return Err("a high surrogate is not followed by a low surrogate"
+                                    .to_owned());
+                            }
+                            let combined =
+                                0x10000 + ((high - 0xD800) as u32) * 0x400 + (low - 0xDC00) as u32;
+                            out.push(
+                                char::from_u32(combined)
+                                    .ok_or("the escape does not name a character")?,
+                            );
+                        } else if (0xDC00..0xE000).contains(&high) {
+                            return Err("a low surrogate stands alone".to_owned());
+                        } else {
+                            out.push(
+                                char::from_u32(high as u32)
+                                    .ok_or("the escape does not name a character")?,
+                            );
                         }
                     }
-                }
+                    found => {
+                        return Err(format!(
+                            "the string carries the unexpected escape {found:?}"
+                        ))
+                    }
+                },
                 None => return Err("a string is not closed".to_owned()),
                 Some(character) => out.push(character),
             }
@@ -485,21 +469,20 @@ fn write_float(value: f64, out: &mut String) {
 /// The SHA-256 digest of a sequence of bytes, in lower case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const ROUND_CONSTANTS: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-        0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let mut data = bytes.to_vec();
@@ -524,9 +507,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
             let lower = schedule[index - 15];
             let s0 = lower.rotate_right(7) ^ lower.rotate_right(18) ^ (lower >> 3);
             let upper = schedule[index - 2];
-            let s1 = upper.rotate_right(17)
-                ^ upper.rotate_right(19)
-                ^ (upper >> 10);
+            let s1 = upper.rotate_right(17) ^ upper.rotate_right(19) ^ (upper >> 10);
             schedule[index] = schedule[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(schedule[index - 7])
@@ -546,9 +527,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
             let s0 = working[0].rotate_right(2)
                 ^ working[0].rotate_right(13)
                 ^ working[0].rotate_right(22);
-            let majority = (working[0] & working[1])
-                ^ (working[0] & working[2])
-                ^ (working[1] & working[2]);
+            let majority =
+                (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
             let t2 = s0.wrapping_add(majority);
             working[7] = working[6];
             working[6] = working[5];
@@ -728,10 +708,7 @@ impl Declaration {
 
     /// Every child bound to one of the declaration's slots, in order.
     pub fn slot_children(&self, slot: &str) -> Vec<&Node> {
-        self.nodes
-            .iter()
-            .filter(|node| node.slot == slot)
-            .collect()
+        self.nodes.iter().filter(|node| node.slot == slot).collect()
     }
 
     /// The node a declared identifier names.
@@ -773,10 +750,7 @@ pub fn parse_declaration_runtime(source: &str, expected_id: &str) -> Result<Decl
 }
 
 /// Check one parsed declaration against the catalog it claims.
-pub fn parse_json_declaration(
-    document: &Json,
-    expected_id: &str,
-) -> Result<Declaration, String> {
+pub fn parse_json_declaration(document: &Json, expected_id: &str) -> Result<Declaration, String> {
     parse_json_declaration_inner(document, expected_id, true)
 }
 
@@ -796,7 +770,10 @@ fn parse_json_declaration_inner(
     )?;
     check(
         json_str(object, "format") == Some(SOURCE_FORMAT),
-        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", get(object, "format")),
+        &format!(
+            "{id} declares format {:?}, not {SOURCE_FORMAT}",
+            get(object, "format")
+        ),
     )?;
     check(
         json_str(object, "declaration_kind") == Some("widget"),
@@ -810,14 +787,14 @@ fn parse_json_declaration_inner(
         ),
     )?;
 
-    let host = get(object, "host_contract")
-        .ok_or_else(|| format!("{id} declares no host contract"))?;
+    let host =
+        get(object, "host_contract").ok_or_else(|| format!("{id} declares no host contract"))?;
     check(
         json_str(host, "surface_identity") == Some(id.as_str()),
         &format!("{id} and its host contract disagree on the surface identity"),
     )?;
-    let slot_catalog = get(host, "slot_catalog")
-        .ok_or_else(|| format!("{id} declares no slot catalog"))?;
+    let slot_catalog =
+        get(host, "slot_catalog").ok_or_else(|| format!("{id} declares no slot catalog"))?;
     check(
         json_str(slot_catalog, "catalog") == Some(WIDGET_CATALOG_NAME),
         &format!(
@@ -827,16 +804,13 @@ fn parse_json_declaration_inner(
     )?;
     check(
         json_i64(slot_catalog, "schema_version") == Some(WIDGET_CATALOG_SCHEMA),
-        &format!(
-            "{id} claims a slot catalog schema that is not {WIDGET_CATALOG_SCHEMA}"
-        ),
+        &format!("{id} claims a slot catalog schema that is not {WIDGET_CATALOG_SCHEMA}"),
     )?;
 
     let slots = parse_slots(object)?;
     let mut nodes = Vec::new();
     let mut labels = Vec::new();
-    let tree = get(object, "object_tree")
-        .ok_or_else(|| format!("{id} declares no object tree"))?;
+    let tree = get(object, "object_tree").ok_or_else(|| format!("{id} declares no object tree"))?;
     let root = build_node(tree, &mut nodes, &mut labels)?;
 
     let empty: Vec<Json> = Vec::new();
@@ -870,14 +844,15 @@ fn parse_json_declaration_inner(
                 .collect()
         })
         .unwrap_or_default();
-    check(!state_matrix.is_empty(), &format!("{id} declares no state matrix"))?;
+    check(
+        !state_matrix.is_empty(),
+        &format!("{id} declares no state matrix"),
+    )?;
 
     for label in &labels {
         check(
             forbidden_label(label).is_none(),
-            &format!(
-                "{id} carries the label {label:?}, which is not a neutral domain label"
-            ),
+            &format!("{id} carries the label {label:?}, which is not a neutral domain label"),
         )?;
         check(
             version_number(label).is_none(),
@@ -935,10 +910,7 @@ fn parse_slots(object: &Json) -> Result<Vec<Slot>, String> {
         let order = required_i64(entry, "order")?;
         check(
             order == expected.order,
-            &format!(
-                "slot {id} is ordered {order}, not {}",
-                expected.order
-            ),
+            &format!("slot {id} is ordered {order}, not {}", expected.order),
         )?;
         let minimum = required_i64(entry, "min_count")?;
         check(
@@ -969,11 +941,9 @@ fn parse_slots(object: &Json) -> Result<Vec<Slot>, String> {
             .iter()
             .map(|item| match item {
                 Json::Str(text) => Ok(text.clone()),
-                _ => {
-                    Err(format!(
-                        "slot {id} declares a nesting class that is not text"
-                    ))
-                }
+                _ => Err(format!(
+                    "slot {id} declares a nesting class that is not text"
+                )),
             })
             .collect::<Result<_, String>>()?;
         check(
@@ -1011,8 +981,7 @@ fn build_node(
     let slot = required_text(tree, "slot")?;
     let kind = required_text(tree, "type")?;
     let widget_class = required_text(tree, "widget_class")?;
-    let layout = get(tree, "layout")
-        .ok_or_else(|| format!("{id} declares no layout"))?;
+    let layout = get(tree, "layout").ok_or_else(|| format!("{id} declares no layout"))?;
     if !matches!(layout, Json::Object(_)) {
         return Err(format!("{id} declares a layout that is not an object"));
     }
@@ -1144,15 +1113,10 @@ fn check_stable_id(id: &str, stable_id: &str) -> Result<(), String> {
             && [8, 13, 18, 23]
                 .iter()
                 .all(|index| characters[*index] == '-')
-            && characters
-                .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }),
-        &format!(
-            "{id} carries the stable identifier {stable_id}, which is not an identifier"
-        ),
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
+        &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"),
     )?;
     Ok(())
 }
@@ -1390,13 +1354,7 @@ const PUBLISHED_SHELF: [f64; 5] = [
     -1.69065929318241,
     0.73248077421585,
 ];
-const PUBLISHED_RUMBLE: [f64; 5] = [
-    1.0,
-    -2.0,
-    1.0,
-    -1.99004745483398,
-    0.99007225036621,
-];
+const PUBLISHED_RUMBLE: [f64; 5] = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621];
 
 /// The coefficients of the high shelf at one sample rate: the published analog
 /// shelf, bilinear-transformed with the corner prewarped onto the digital
@@ -1551,9 +1509,7 @@ pub fn gated_loudness_lufs(samples: &[f64], sample_rate: u32) -> Option<f64> {
     if gated_squares.is_empty() {
         return None;
     }
-    let gated = loudness_of(
-        gated_squares.iter().sum::<f64>() / gated_squares.len() as f64,
-    );
+    let gated = loudness_of(gated_squares.iter().sum::<f64>() / gated_squares.len() as f64);
     let final_squares: Vec<f64> = gated_squares
         .iter()
         .zip(gated_loudness.iter())
@@ -1602,11 +1558,7 @@ impl MixerState {
 
     /// Every state, in the order the state matrix names them.
     pub fn all() -> [MixerState; 3] {
-        [
-            MixerState::Idle,
-            MixerState::Mixing,
-            MixerState::Monitored,
-        ]
+        [MixerState::Idle, MixerState::Mixing, MixerState::Monitored]
     }
 }
 
@@ -1729,10 +1681,7 @@ impl StudioAudioMixer {
 
     /// The mode a professional control requires, and the refusal the basic
     /// mode carries when it does not hold.
-    fn require_professional(
-        mode: StudioMode,
-        control: &'static str,
-    ) -> Result<(), MixerError> {
+    fn require_professional(mode: StudioMode, control: &'static str) -> Result<(), MixerError> {
         match mode {
             StudioMode::Professional | StudioMode::Standard => {
                 let _ = control;
@@ -1743,11 +1692,7 @@ impl StudioAudioMixer {
 
     /// Set the level a track carries. It must be a finite number of
     /// decibels.
-    pub fn set_fader_db(
-        &mut self,
-        index: usize,
-        decibels: f64,
-    ) -> Result<(), MixerError> {
+    pub fn set_fader_db(&mut self, index: usize, decibels: f64) -> Result<(), MixerError> {
         let track = self.track_mut(index)?;
         if !decibels.is_finite() {
             return Err(MixerError::FaderNotFinite { held: decibels });
@@ -1786,11 +1731,7 @@ impl StudioAudioMixer {
 
     /// Put the equalizer in or out of a track's path. The control is shown in
     /// the professional mode only.
-    pub fn set_equalizer(
-        &mut self,
-        index: usize,
-        enabled: bool,
-    ) -> Result<(), MixerError> {
+    pub fn set_equalizer(&mut self, index: usize, enabled: bool) -> Result<(), MixerError> {
         Self::require_professional(self.mode, "equalizer")?;
         self.track_mut(index)?.equalizer = enabled;
         Ok(())
@@ -1806,11 +1747,7 @@ impl StudioAudioMixer {
 
     /// Put the compressor in or out of a track's path. The control is shown
     /// in the professional mode only.
-    pub fn set_compressor(
-        &mut self,
-        index: usize,
-        enabled: bool,
-    ) -> Result<(), MixerError> {
+    pub fn set_compressor(&mut self, index: usize, enabled: bool) -> Result<(), MixerError> {
         Self::require_professional(self.mode, "compressor")?;
         self.track_mut(index)?.compressor = enabled;
         Ok(())
@@ -1893,7 +1830,11 @@ impl StudioAudioMixer {
             put(&mut entry, "muted", Json::Bool(track.muted));
             put(&mut entry, "noise_gate", Json::Bool(track.noise_gate));
             put(&mut entry, "solo", Json::Bool(track.solo));
-            put(&mut entry, "sync_offset_ms", Json::Float(track.sync_offset_ms));
+            put(
+                &mut entry,
+                "sync_offset_ms",
+                Json::Float(track.sync_offset_ms),
+            );
             tracks.push(Json::Object(entry));
         }
         put(&mut root, "tracks", Json::Array(tracks));
@@ -1908,8 +1849,7 @@ impl StudioAudioMixer {
             Json::Object(_) => &document,
             _ => return Err("the state document is not an object".to_owned()),
         };
-        let mode_text = json_str(root, "mode")
-            .ok_or("the state document declares no mode")?;
+        let mode_text = json_str(root, "mode").ok_or("the state document declares no mode")?;
         let mode = StudioMode::from_id(mode_text)
             .ok_or_else(|| format!("the state document declares the unknown mode {mode_text:?}"))?;
         let monitoring = json_bool(root, "monitoring")
@@ -1926,8 +1866,8 @@ impl StudioAudioMixer {
         let loudness = match get(root, "loudness_lufs") {
             Some(Json::Null) => None,
             Some(Json::Float(_)) | Some(Json::Int(_)) => {
-                let number = json_f64(root, "loudness_lufs")
-                    .ok_or("the loudness is not a number")?;
+                let number =
+                    json_f64(root, "loudness_lufs").ok_or("the loudness is not a number")?;
                 if !number.is_finite() {
                     return Err("the loudness is not a finite number".to_owned());
                 }
@@ -2093,10 +2033,7 @@ impl TimelineScopes {
 
     /// The mode a professional control requires, and the refusal the basic
     /// mode carries when it does not hold.
-    fn require_professional(
-        mode: StudioMode,
-        control: &'static str,
-    ) -> Result<(), TimelineError> {
+    fn require_professional(mode: StudioMode, control: &'static str) -> Result<(), TimelineError> {
         match mode {
             StudioMode::Professional => Ok(()),
             StudioMode::Standard => Err(TimelineError::RequiresProfessionalMode { control }),
@@ -2194,10 +2131,7 @@ impl TimelineScopes {
 
     /// Set the RGB parade scope. The control is shown in the professional
     /// mode only.
-    pub fn set_scope_rgb_parade(
-        &mut self,
-        enabled: bool,
-    ) -> Result<(), TimelineError> {
+    pub fn set_scope_rgb_parade(&mut self, enabled: bool) -> Result<(), TimelineError> {
         Self::require_professional(self.mode, "RGB parade")?;
         self.scope_rgb_parade = enabled;
         Ok(())
@@ -2312,11 +2246,27 @@ impl TimelineScopes {
         put(&mut root, "mode", Json::Str(self.mode.id().to_owned()));
         put(&mut root, "playhead_ms", Json::Float(self.playhead_ms));
         put(&mut root, "ripple_edit", Json::Bool(self.ripple_edit));
-        put(&mut root, "scope_histogram", Json::Bool(self.scope_histogram));
-        put(&mut root, "scope_rgb_parade", Json::Bool(self.scope_rgb_parade));
-        put(&mut root, "scope_vectorscope", Json::Bool(self.scope_vectorscope));
+        put(
+            &mut root,
+            "scope_histogram",
+            Json::Bool(self.scope_histogram),
+        );
+        put(
+            &mut root,
+            "scope_rgb_parade",
+            Json::Bool(self.scope_rgb_parade),
+        );
+        put(
+            &mut root,
+            "scope_vectorscope",
+            Json::Bool(self.scope_vectorscope),
+        );
         put(&mut root, "scope_waveform", Json::Bool(self.scope_waveform));
-        put(&mut root, "state", Json::Str(self.transport.id().to_owned()));
+        put(
+            &mut root,
+            "state",
+            Json::Str(self.transport.id().to_owned()),
+        );
         put(&mut root, "zoom_scale", Json::Float(self.zoom_scale));
         canonical_json(&Json::Object(root))
     }
@@ -2329,28 +2279,29 @@ impl TimelineScopes {
             Json::Object(_) => &document,
             _ => return Err("the state document is not an object".to_owned()),
         };
-        let mode_text = json_str(root, "mode")
-            .ok_or("the state document declares no mode")?;
+        let mode_text = json_str(root, "mode").ok_or("the state document declares no mode")?;
         let mode = StudioMode::from_id(mode_text)
             .ok_or_else(|| format!("the state document declares the unknown mode {mode_text:?}"))?;
-        let state_text = json_str(root, "state")
-            .ok_or("the state document declares no state")?;
-        let transport = TimelineState::from_id(state_text)
-            .ok_or_else(|| format!("the state document declares the unknown state {state_text:?}"))?;
+        let state_text = json_str(root, "state").ok_or("the state document declares no state")?;
+        let transport = TimelineState::from_id(state_text).ok_or_else(|| {
+            format!("the state document declares the unknown state {state_text:?}")
+        })?;
         let playhead = json_f64(root, "playhead_ms")
             .ok_or("the state document declares no playhead position")?;
         if !playhead.is_finite() || playhead < 0.0 {
-            return Err("the playhead position is not a finite number at or after the start".to_owned());
+            return Err(
+                "the playhead position is not a finite number at or after the start".to_owned(),
+            );
         }
-        let zoom = json_f64(root, "zoom_scale")
-            .ok_or("the state document declares no zoom scale")?;
+        let zoom =
+            json_f64(root, "zoom_scale").ok_or("the state document declares no zoom scale")?;
         if !zoom.is_finite() || zoom <= 0.0 {
             return Err("the zoom scale is not a finite number standing above zero".to_owned());
         }
         let ripple_edit = json_bool(root, "ripple_edit")
             .ok_or("the state document declares no ripple tool flag")?;
-        let cut_tool = json_bool(root, "cut_tool")
-            .ok_or("the state document declares no cut tool flag")?;
+        let cut_tool =
+            json_bool(root, "cut_tool").ok_or("the state document declares no cut tool flag")?;
         let scope_waveform = json_bool(root, "scope_waveform")
             .ok_or("the state document declares no waveform scope flag")?;
         let scope_rgb_parade = json_bool(root, "scope_rgb_parade")

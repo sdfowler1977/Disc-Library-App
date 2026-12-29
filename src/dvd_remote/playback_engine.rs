@@ -75,8 +75,7 @@ impl PlaybackBudget {
                 let read = if ceiling == UNBOUNDED_CEILING {
                     4 * 1024 * 1024
                 } else {
-                    (ceiling / 512)
-                        .clamp(2 * 1024 * 1024, 16 * 1024 * 1024) as usize
+                    (ceiling / 512).clamp(2 * 1024 * 1024, 16 * 1024 * 1024) as usize
                 };
                 Self {
                     mode: ResourceMode::Standard,
@@ -97,8 +96,7 @@ impl PlaybackBudget {
                 let read = if ceiling == UNBOUNDED_CEILING {
                     32 * 1024 * 1024
                 } else {
-                    (ceiling / 128)
-                        .clamp(8 * 1024 * 1024, 64 * 1024 * 1024) as usize
+                    (ceiling / 128).clamp(8 * 1024 * 1024, 64 * 1024 * 1024) as usize
                 };
                 Self {
                     mode: ResourceMode::Performance,
@@ -308,9 +306,15 @@ impl PlaybackSnapshot {
         m.insert("fps_num".into(), json!(self.fps_num));
         m.insert("fps_den".into(), json!(self.fps_den));
         m.insert("frames_decoded".into(), json!(self.frames_decoded));
-        m.insert("total_frames_decoded".into(), json!(self.total_frames_decoded));
+        m.insert(
+            "total_frames_decoded".into(),
+            json!(self.total_frames_decoded),
+        );
         m.insert("frames_presented".into(), json!(self.frames_presented));
-        m.insert("current_frame_index".into(), json!(self.current_frame_index));
+        m.insert(
+            "current_frame_index".into(),
+            json!(self.current_frame_index),
+        );
         m.insert("window_index".into(), json!(self.window_index));
         m.insert("window_start_frame".into(), json!(self.window_start_frame));
         m.insert(
@@ -338,29 +342,59 @@ impl PlaybackSnapshot {
         m.insert("audio_codec".into(), json!(self.audio_codec));
         m.insert("audio_substream".into(), json!(self.audio_substream));
         m.insert("audio_decoded".into(), json!(self.audio_decoded));
-        m.insert("audio_decode_status".into(), json!(self.audio_decode_status));
-        m.insert("audio_samples_decoded".into(), json!(self.audio_samples_decoded));
+        m.insert(
+            "audio_decode_status".into(),
+            json!(self.audio_decode_status),
+        );
+        m.insert(
+            "audio_samples_decoded".into(),
+            json!(self.audio_samples_decoded),
+        );
         m.insert("audio_sample_rate".into(), json!(self.audio_sample_rate));
         m.insert("audio_channels".into(), json!(self.audio_channels));
         m.insert("audio_bit_depth".into(), json!(self.audio_bit_depth));
         m.insert("audio_peak_dbfs".into(), json!(self.audio_peak_dbfs));
-        m.insert("audio_bitstream_frames".into(), json!(self.audio_bitstream_frames));
-        m.insert("audio_stream_sample_rate".into(), json!(self.audio_stream_sample_rate));
-        m.insert("audio_stream_channels".into(), json!(self.audio_stream_channels));
-        m.insert("audio_stream_bit_depth".into(), json!(self.audio_stream_bit_depth));
+        m.insert(
+            "audio_bitstream_frames".into(),
+            json!(self.audio_bitstream_frames),
+        );
+        m.insert(
+            "audio_stream_sample_rate".into(),
+            json!(self.audio_stream_sample_rate),
+        );
+        m.insert(
+            "audio_stream_channels".into(),
+            json!(self.audio_stream_channels),
+        );
+        m.insert(
+            "audio_stream_bit_depth".into(),
+            json!(self.audio_stream_bit_depth),
+        );
         m.insert("audio_note".into(), json!(self.audio_note));
         m.insert("subtitle_active".into(), json!(self.subtitle_active));
-        m.insert("subtitle_cues_decoded".into(), json!(self.subtitle_cues_decoded));
+        m.insert(
+            "subtitle_cues_decoded".into(),
+            json!(self.subtitle_cues_decoded),
+        );
         m.insert("active_cell".into(), json!(self.active_cell));
         m.insert("active_clip".into(), json!(self.active_clip));
-        m.insert("active_sector_start".into(), json!(self.active_sector_start));
+        m.insert(
+            "active_sector_start".into(),
+            json!(self.active_sector_start),
+        );
         m.insert("active_sector_end".into(), json!(self.active_sector_end));
         m.insert("menu_kind".into(), json!(self.menu_kind));
         m.insert("menu_buttons".into(), json!(self.menu_buttons));
         m.insert("highlighted_button".into(), json!(self.highlighted_button));
-        m.insert("vm_commands_executed".into(), json!(self.vm_commands_executed));
+        m.insert(
+            "vm_commands_executed".into(),
+            json!(self.vm_commands_executed),
+        );
         m.insert("last_vm_command".into(), json!(self.last_vm_command));
-        m.insert("gprm".into(), json!(self.gprm.iter().copied().collect::<Vec<_>>()));
+        m.insert(
+            "gprm".into(),
+            json!(self.gprm.iter().copied().collect::<Vec<_>>()),
+        );
         m.insert("warnings_skipped".into(), json!(self.warnings_skipped));
         m.insert("live_position_ms".into(), json!(self.live_position_ms));
         m.insert("clock_running".into(), json!(self.clock_running));
@@ -371,7 +405,13 @@ impl PlaybackSnapshot {
     fn paused_state(&mut self, frozen_ms: u64, menu_domain: MenuDomain) {
         self.live_position_ms = frozen_ms;
         self.clock_running = false;
-        self.state = compute_state(self.media_backed, true, true, menu_domain, self.end_of_stream);
+        self.state = compute_state(
+            self.media_backed,
+            true,
+            true,
+            menu_domain,
+            self.end_of_stream,
+        );
     }
 }
 
@@ -697,8 +737,14 @@ impl BlurayTitleStream {
             } else {
                 // Prepend PAT/PMT packets from clip start so each progressive M2TS
                 // window demuxes cleanly on its own.
-                let mut header = self.medium.read_range(&clip.stream_rel, 0, (192 * 8).min(clip.stream_len as usize))?;
-                let tail = self.medium.read_range(&clip.stream_rel, start_byte, read_len)?;
+                let mut header = self.medium.read_range(
+                    &clip.stream_rel,
+                    0,
+                    (192 * 8).min(clip.stream_len as usize),
+                )?;
+                let tail = self
+                    .medium
+                    .read_range(&clip.stream_rel, start_byte, read_len)?;
                 header.extend_from_slice(&tail);
                 header
             };
@@ -754,11 +800,7 @@ impl BlurayTitleStream {
                             crate::hevc_root::hevc::dec::decode_annexb_yuv420p(&vt.bytes)?;
                         for yuv in yuvs {
                             let rgb = color::yuv420p_to_rgb24(
-                                &yuv.y,
-                                &yuv.u,
-                                &yuv.v,
-                                yuv.width,
-                                yuv.height,
+                                &yuv.y, &yuv.u, &yuv.v, yuv.width, yuv.height,
                             )?;
                             let mut rgba = Vec::with_capacity(yuv.width * yuv.height * 4);
                             for px in rgb.chunks_exact(3) {
@@ -845,8 +887,9 @@ impl BlurayTitleStream {
                     let sets = assembler.finish();
                     self.subtitle_cues_decoded =
                         self.subtitle_cues_decoded.saturating_add(sets.len());
-                    if let Some(overlay) =
-                        sets.first().and_then(|s| decode_pgs_display_set(&s.raw_segments))
+                    if let Some(overlay) = sets
+                        .first()
+                        .and_then(|s| decode_pgs_display_set(&s.raw_segments))
                     {
                         for frame in &mut decoded_chunk_frames {
                             blend_pgs_overlay(frame, &overlay);
@@ -1000,11 +1043,9 @@ impl LivePlayer {
     fn measured_resident_bytes(&self) -> u64 {
         let frame_bytes: usize = self.frames.iter().map(|f| f.rgba.len()).sum();
         let pending_bytes: usize = match &self.stream_source {
-            MediaStreamSource::BlurayTitle(st) => st
-                .pending_frames
-                .iter()
-                .map(|(f, _)| f.rgba.len())
-                .sum(),
+            MediaStreamSource::BlurayTitle(st) => {
+                st.pending_frames.iter().map(|(f, _)| f.rgba.len()).sum()
+            }
             MediaStreamSource::DvdTitle(st) => st
                 .pending_pics
                 .iter()
@@ -1049,7 +1090,9 @@ impl LivePlayer {
             return false;
         }
         let budget = PlaybackBudget::active();
-        let next_start = self.window_start_frame.saturating_add(self.frames.len() as u64);
+        let next_start = self
+            .window_start_frame
+            .saturating_add(self.frames.len() as u64);
         let window_audio: Option<AudioDecodeResult>;
         let (decoded, origins) = match &mut self.stream_source {
             MediaStreamSource::DvdTitle(st) => {
@@ -1099,13 +1142,17 @@ impl LivePlayer {
         }
 
         if let Some(audio) = window_audio {
-            let pts_ms = decoded.first().map_or(self.snapshot.live_position_ms, |f| f.pts_ms);
+            let pts_ms = decoded
+                .first()
+                .map_or(self.snapshot.live_position_ms, |f| f.pts_ms);
             self.enqueue_audio(&audio, pts_ms);
         }
 
         self.window_start_frame = next_start;
         self.window_index = self.window_index.saturating_add(1);
-        self.total_frames_decoded = self.total_frames_decoded.saturating_add(decoded.len() as u64);
+        self.total_frames_decoded = self
+            .total_frames_decoded
+            .saturating_add(decoded.len() as u64);
         self.frames = decoded;
         self.frame_origins = origins;
         self.current_frame_idx = 0;
@@ -1142,7 +1189,10 @@ impl LivePlayer {
 
                 // Progressively decode forward windows until `target_frame` sits
                 // in the current window or genuine end-of-stream is reached.
-                while target_frame >= self.window_start_frame.saturating_add(self.frames.len() as u64)
+                while target_frame
+                    >= self
+                        .window_start_frame
+                        .saturating_add(self.frames.len() as u64)
                     && !self.eos
                 {
                     if !self.advance_window() {
@@ -1158,7 +1208,9 @@ impl LivePlayer {
                     self.anchor_ms.saturating_add(elapsed_ms)
                 };
 
-                let window_end = self.window_start_frame.saturating_add(self.frames.len() as u64);
+                let window_end = self
+                    .window_start_frame
+                    .saturating_add(self.frames.len() as u64);
                 if target_frame < window_end && !self.frames.is_empty() {
                     let local_idx = (target_frame - self.window_start_frame) as usize;
                     self.current_frame_idx = local_idx;
@@ -1166,8 +1218,7 @@ impl LivePlayer {
                     self.snapshot.end_of_stream = false;
                     self.snapshot.live_position_ms = clamped_pos;
                     self.snapshot.clock_running = true;
-                    self.snapshot.state =
-                        compute_state(true, true, false, self.menu_domain, false);
+                    self.snapshot.state = compute_state(true, true, false, self.menu_domain, false);
                     self.snapshot.current_frame_index = target_frame as usize;
                     self.snapshot.frames_presented = self.frames_presented;
                     self.snapshot.frame_digest = Some(self.frames[local_idx].digest.clone());
@@ -1218,14 +1269,19 @@ impl LivePlayer {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn seek_to_frame(&mut self, target_frame: u64) -> Option<&DecodedFrame> {
-        while target_frame >= self.window_start_frame.saturating_add(self.frames.len() as u64)
+        while target_frame
+            >= self
+                .window_start_frame
+                .saturating_add(self.frames.len() as u64)
             && !self.eos
         {
             if !self.advance_window() {
                 break;
             }
         }
-        let window_end = self.window_start_frame.saturating_add(self.frames.len() as u64);
+        let window_end = self
+            .window_start_frame
+            .saturating_add(self.frames.len() as u64);
         if target_frame < window_end {
             let local_idx = (target_frame - self.window_start_frame) as usize;
             self.current_frame_idx = local_idx;
@@ -1497,7 +1553,8 @@ pub(crate) fn sync_live_playback(
                     guard.total_frames_decoded = 1;
                     resident = guard.measured_resident_bytes();
                 }
-                if let Err(still_over) = register_residency_and_evict(&guard.module_name, resident) {
+                if let Err(still_over) = register_residency_and_evict(&guard.module_name, resident)
+                {
                     guard.frames.clear();
                     guard.frame_origins.clear();
                     guard.stream_source = MediaStreamSource::None;
@@ -1533,8 +1590,16 @@ pub(crate) fn sync_live_playback(
             video_codec: decoded.video_codec,
             width: first_frame.map_or(0, |f| f.width),
             height: first_frame.map_or(0, |f| f.height),
-            fps_num: if decoded.media_backed { decoded.fps.0 } else { 0 },
-            fps_den: if decoded.media_backed { decoded.fps.1 } else { 0 },
+            fps_num: if decoded.media_backed {
+                decoded.fps.0
+            } else {
+                0
+            },
+            fps_den: if decoded.media_backed {
+                decoded.fps.1
+            } else {
+                0
+            },
             frames_decoded: guard.frames.len(),
             total_frames_decoded: guard.total_frames_decoded,
             frames_presented: guard.frames_presented,
@@ -1743,10 +1808,12 @@ fn decode_dvd_menu(
         ]
     };
 
-    let Some((vob_rel, is_vmg, vob_len)) = candidate_vobs
-        .into_iter()
-        .find_map(|(rel, vmg)| req.medium.file_len(&rel).filter(|&n| n >= 2048).map(|n| (rel, vmg, n)))
-    else {
+    let Some((vob_rel, is_vmg, vob_len)) = candidate_vobs.into_iter().find_map(|(rel, vmg)| {
+        req.medium
+            .file_len(&rel)
+            .filter(|&n| n >= 2048)
+            .map(|n| (rel, vmg, n))
+    }) else {
         return Ok(DecodedSegment::metadata_only(
             "no menu VOB stream present; operating on disc metadata only",
         ));
@@ -1755,7 +1822,10 @@ fn decode_dvd_menu(
     let read_len = budget.read_chunk_len(vob_len, 2048).max(2048);
     let vob_bytes = req.medium.read_range(&vob_rel, 0, read_len)?;
     if vob_bytes.len() < 2048 {
-        return Err(format!("{vob_rel} is truncated ({} bytes)", vob_bytes.len()));
+        return Err(format!(
+            "{vob_rel} is truncated ({} bytes)",
+            vob_bytes.len()
+        ));
     }
 
     let pci_menu = PciMenu::parse(&vob_bytes);
@@ -1948,9 +2018,7 @@ fn decode_dvd_title(
     let fps = stream.fps;
     let audio = stream.last_audio.clone();
     let subtitle_cues_decoded = stream.subtitle_cues_decoded;
-    let active_cell = first_origin
-        .map(|o| o.cell)
-        .or(Some(stream.active_cell));
+    let active_cell = first_origin.map(|o| o.cell).or(Some(stream.active_cell));
     let active_sector_start = first_origin
         .map(|o| o.sector_start)
         .or(Some(stream.active_sector_start));
@@ -2062,8 +2130,12 @@ fn read_vob_span(
         }
         let avail = (*file_len - skip).min(remaining as u64) as usize;
         let chunk = medium.read_range(rel, skip, avail)?;
-        out.try_reserve(chunk.len())
-            .map_err(|_| format!("allocation failure extending VOB buffer by {} bytes", chunk.len()))?;
+        out.try_reserve(chunk.len()).map_err(|_| {
+            format!(
+                "allocation failure extending VOB buffer by {} bytes",
+                chunk.len()
+            )
+        })?;
         out.extend_from_slice(&chunk);
         remaining = remaining.saturating_sub(chunk.len());
         skip = 0;
@@ -2403,7 +2475,11 @@ fn decode_dvd_audio(
                     AudioDecodeResult {
                         codec: Some("ac3"),
                         decoded: samples > 0,
-                        status: if samples > 0 { "decoded" } else { "decode_failed" },
+                        status: if samples > 0 {
+                            "decoded"
+                        } else {
+                            "decode_failed"
+                        },
                         samples_decoded: samples,
                         sample_rate: if samples > 0 { pcm.sample_rate } else { 0 },
                         channels: if samples > 0 { pcm.channels } else { 0 },
@@ -2476,7 +2552,11 @@ fn decode_dvd_audio(
                     AudioDecodeResult {
                         codec: Some("mp2"),
                         decoded: frames > 0,
-                        status: if frames > 0 { "decoded" } else { "decode_failed" },
+                        status: if frames > 0 {
+                            "decoded"
+                        } else {
+                            "decode_failed"
+                        },
                         samples_decoded: frames,
                         sample_rate: if frames > 0 { pcm.sample_rate } else { 0 },
                         channels: if frames > 0 { pcm.channels } else { 0 },
@@ -2938,7 +3018,11 @@ fn decode_bluray_eac3(bytes: &[u8]) -> AudioDecodeResult {
                     bit_depth: 16,
                     peak_dbfs: Some(peak_to_dbfs(peak as f32 / 32768.0)),
                     bitstream_frames: eac3_frames,
-                    stream_sample_rate: if eac3_rate > 0 { eac3_rate } else { pcm.sample_rate },
+                    stream_sample_rate: if eac3_rate > 0 {
+                        eac3_rate
+                    } else {
+                        pcm.sample_rate
+                    },
                     stream_channels: if eac3_ch > 0 { eac3_ch } else { pcm.channels },
                     stream_bit_depth: 16,
                     note: None,
@@ -2993,7 +3077,11 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                 AudioDecodeResult {
                     codec: Some("ac3"),
                     decoded: samples > 0,
-                    status: if samples > 0 { "decoded" } else { "decode_failed" },
+                    status: if samples > 0 {
+                        "decoded"
+                    } else {
+                        "decode_failed"
+                    },
                     samples_decoded: samples,
                     sample_rate: if samples > 0 { pcm.sample_rate } else { 0 },
                     channels: if samples > 0 { pcm.channels } else { 0 },
@@ -3038,7 +3126,11 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                 AudioDecodeResult {
                     codec: Some("mp2"),
                     decoded: frames > 0,
-                    status: if frames > 0 { "decoded" } else { "decode_failed" },
+                    status: if frames > 0 {
+                        "decoded"
+                    } else {
+                        "decode_failed"
+                    },
                     samples_decoded: frames,
                     sample_rate: if frames > 0 { pcm.sample_rate } else { 0 },
                     channels: if frames > 0 { pcm.channels } else { 0 },
@@ -3119,8 +3211,7 @@ fn extract_menu_clut(ifo_opt: Option<&[u8]>, is_vmg: bool) -> Option<Clut> {
     if nr_lus == 0 {
         return None;
     }
-    let lu =
-        table + u32::from_be_bytes(ifo.get(table + 12..table + 16)?.try_into().ok()?) as usize;
+    let lu = table + u32::from_be_bytes(ifo.get(table + 12..table + 16)?.try_into().ok()?) as usize;
     let nr_srp = u16::from_be_bytes(ifo.get(lu..lu + 2)?.try_into().ok()?);
     if nr_srp == 0 {
         return None;
@@ -3259,7 +3350,9 @@ fn decode_bluray_state(
     budget: &PlaybackBudget,
 ) -> Result<DecodedSegment, String> {
     let Some(playlist) = req.bluray_playlist else {
-        return Ok(DecodedSegment::metadata_only("no Blu-ray playlist selected"));
+        return Ok(DecodedSegment::metadata_only(
+            "no Blu-ray playlist selected",
+        ));
     };
     if playlist.play_items.is_empty() {
         return Ok(DecodedSegment::metadata_only(
@@ -3408,9 +3501,7 @@ fn decode_bluray_state(
     let audio = stream.last_audio.clone();
     let audio_substream = stream.audio_substream.clone();
     let subtitle_cues_decoded = stream.subtitle_cues_decoded;
-    let active_cell = first_origin
-        .map(|o| o.cell)
-        .or(Some(stream.active_cell));
+    let active_cell = first_origin.map(|o| o.cell).or(Some(stream.active_cell));
     let active_clip = first_origin
         .and_then(|o| o.clip.clone())
         .or_else(|| Some(stream.active_clip.clone()));
@@ -3574,8 +3665,7 @@ fn draw_popup_menu_strip(frame: &mut DecodedFrame, buttons: usize, highlighted: 
             } else {
                 (16, 28, 42, 170)
             };
-            frame.rgba[idx] =
-                ((r * a + u16::from(frame.rgba[idx]) * (255 - a) + 127) / 255) as u8;
+            frame.rgba[idx] = ((r * a + u16::from(frame.rgba[idx]) * (255 - a) + 127) / 255) as u8;
             frame.rgba[idx + 1] =
                 ((g * a + u16::from(frame.rgba[idx + 1]) * (255 - a) + 127) / 255) as u8;
             frame.rgba[idx + 2] =
@@ -3872,7 +3962,10 @@ mod tests {
         assert_eq!(res.codec, Some("dts"));
         assert!(!res.decoded, "DTS must never claim decoded PCM");
         assert_eq!(res.status, "bitstream_only");
-        assert_eq!(res.samples_decoded, 0, "DTS must not fabricate audio_es.len()/4");
+        assert_eq!(
+            res.samples_decoded, 0,
+            "DTS must not fabricate audio_es.len()/4"
+        );
         assert_eq!(res.sample_rate, 0);
         assert_eq!(res.channels, 0);
         assert_eq!(res.peak_dbfs, None);
@@ -3890,7 +3983,11 @@ mod tests {
         eac3[4] = (0 << 6) | (3 << 4) | (7 << 1) | 1; // 48kHz, 5.1
         eac3[5] = 16 << 3; // bsid = 16 (E-AC3)
         let eac3_res = decode_bluray_eac3(&eac3);
-        assert_eq!(eac3_res.codec, Some("eac3"), "pure E-AC3 must not be mislabeled ac3");
+        assert_eq!(
+            eac3_res.codec,
+            Some("eac3"),
+            "pure E-AC3 must not be mislabeled ac3"
+        );
         assert!(!eac3_res.decoded);
         assert_eq!(eac3_res.status, "bitstream_only");
         assert_eq!(eac3_res.samples_decoded, 0);

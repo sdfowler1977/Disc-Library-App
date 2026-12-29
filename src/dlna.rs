@@ -40,8 +40,7 @@ pub use crate::settings_registry::{
     DLNA_DEFAULT_READ_TIMEOUT_MS as DEFAULT_READ_TIMEOUT_MS,
     DLNA_DEFAULT_REQUEST_BUFFER_BYTES as DEFAULT_REQUEST_BUFFER_BYTES,
     DLNA_DEFAULT_REQUEST_CHUNK_BYTES as DEFAULT_REQUEST_CHUNK_BYTES,
-    DLNA_DEFAULT_SERVER_NAME as DEFAULT_SERVER_NAME,
-    DLNA_DEFAULT_SSDP_PORT as DEFAULT_SSDP_PORT,
+    DLNA_DEFAULT_SERVER_NAME as DEFAULT_SERVER_NAME, DLNA_DEFAULT_SSDP_PORT as DEFAULT_SSDP_PORT,
     DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS as DEFAULT_SSDP_READ_TIMEOUT_MS,
     DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as DEFAULT_TRANSCODE_BITRATE_KBPS,
     DLNA_DEFAULT_WRITE_TIMEOUT_MS as DEFAULT_WRITE_TIMEOUT_MS,
@@ -328,10 +327,13 @@ pub fn effective_max_connections(
     policy: &crate::memory_budget::BudgetPolicy,
     cores: usize,
 ) -> Option<usize> {
-    let measured =
-        measured_connection_budget(policy, cores, connection_working_set_bytes(config))?;
+    let measured = measured_connection_budget(policy, cores, connection_working_set_bytes(config))?;
     let configured = usize::try_from(config.max_connections).unwrap_or(usize::MAX);
-    Some(if configured == 0 { measured } else { configured.min(measured) })
+    Some(if configured == 0 {
+        measured
+    } else {
+        configured.min(measured)
+    })
 }
 
 /// The resource budget a running server reports: the active mode, effective
@@ -540,7 +542,10 @@ fn mime_for_path(path: &Path) -> String {
 
 /// Whether the file is a media file the library exposes.
 fn is_media_file(path: &Path) -> bool {
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     MEDIA_EXTENSIONS
         .iter()
         .any(|(ext, _)| *ext == extension.to_ascii_lowercase().as_str())
@@ -588,12 +593,18 @@ pub fn scan_library(root: &Path) -> R<Library> {
         root.to_path_buf()
     };
     if !root_path.is_dir() {
-        return Err(format!("The library root is not a folder: {}", root_path.display()));
+        return Err(format!(
+            "The library root is not a folder: {}",
+            root_path.display()
+        ));
     }
     let canonical_root = std::fs::canonicalize(&root_path)
         .map_err(|_| format!("The library root is not a folder: {}", root_path.display()))?;
     if !canonical_root.is_dir() {
-        return Err(format!("The library root is not a folder: {}", root_path.display()));
+        return Err(format!(
+            "The library root is not a folder: {}",
+            root_path.display()
+        ));
     }
     let mut library = Library {
         objects: BTreeMap::new(),
@@ -791,7 +802,11 @@ fn soap_find(text: &str, local_name: &str) -> Option<String> {
         }
         let mut cursor = index + 1;
         // Skip an optional namespace prefix.
-        while cursor < bytes.len() && bytes[cursor] != b'>' && bytes[cursor] != b' ' && bytes[cursor] != b'/' {
+        while cursor < bytes.len()
+            && bytes[cursor] != b'>'
+            && bytes[cursor] != b' '
+            && bytes[cursor] != b'/'
+        {
             cursor += 1;
         }
         let mut prefix_end = cursor;
@@ -803,9 +818,7 @@ fn soap_find(text: &str, local_name: &str) -> Option<String> {
         if &bytes[local_start..(local_start + name.len()).min(bytes.len())] == name {
             let after = local_start + name.len();
             // The match must be followed by a tag boundary, not a longer name.
-            if after < bytes.len()
-                && bytes[after].is_ascii_alphanumeric()
-            {
+            if after < bytes.len() && bytes[after].is_ascii_alphanumeric() {
                 index += 1;
                 continue;
             }
@@ -856,7 +869,11 @@ fn soap_action(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut index = 0usize;
     while index + 3 < bytes.len() {
-        if bytes[index] == b'<' && bytes[index + 1] != b'/' && bytes[index + 1] != b'?' && bytes[index + 1] != b'!' {
+        if bytes[index] == b'<'
+            && bytes[index + 1] != b'/'
+            && bytes[index + 1] != b'?'
+            && bytes[index + 1] != b'!'
+        {
             let mut cursor = index + 1;
             while cursor < bytes.len() && bytes[cursor] != b'>' && bytes[cursor] != b' ' {
                 cursor += 1;
@@ -1615,8 +1632,12 @@ fn matches_filter(object: &LibraryObject, filter: &str) -> bool {
             _ => "",
         };
         let matched = match operator {
-            "contains" | "=" | "exists" => haystack.to_ascii_lowercase().contains(&value.to_ascii_lowercase()),
-            "doesNotContain" | "!=" => !haystack.to_ascii_lowercase().contains(&value.to_ascii_lowercase()),
+            "contains" | "=" | "exists" => haystack
+                .to_ascii_lowercase()
+                .contains(&value.to_ascii_lowercase()),
+            "doesNotContain" | "!=" => !haystack
+                .to_ascii_lowercase()
+                .contains(&value.to_ascii_lowercase()),
             _ => false,
         };
         if !matched {
@@ -1942,7 +1963,12 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 /// Write an HTTP response to a stream.
-fn write_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    headers: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     write!(stream, "HTTP/1.1 {status}\r\n{headers}\r\n")?;
     stream.write_all(body)?;
     stream.flush()
@@ -2221,7 +2247,9 @@ fn http_post(url: &str, soap_action: &str, envelope: &str) -> R<String> {
     writer.flush().map_err(|e| e.to_string())?;
     let mut reader = std::io::BufReader::new(stream);
     let mut response = String::new();
-    reader.read_to_string(&mut response).map_err(|e| e.to_string())?;
+    reader
+        .read_to_string(&mut response)
+        .map_err(|e| e.to_string())?;
     Ok(response)
 }
 
@@ -2308,7 +2336,10 @@ pub fn discover_renderers(timeout: Duration) -> R<Vec<RendererInfo>> {
 fn discover_renderers_to(timeout: Duration, multicast_target: &str) -> R<Vec<RendererInfo>> {
     let config = DlnaConfig::load().unwrap_or_default();
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("SSDP bind failed: {e}"))?;
-    let poll_timeout = config.ssdp_read_timeout.min(timeout).max(Duration::from_millis(1));
+    let poll_timeout = config
+        .ssdp_read_timeout
+        .min(timeout)
+        .max(Duration::from_millis(1));
     socket
         .set_read_timeout(Some(poll_timeout))
         .map_err(|e| format!("SSDP read timeout setup failed: {e}"))?;
@@ -2444,8 +2475,7 @@ fn http_get_full_with_timeouts(
         TcpStream::connect_timeout(&addr, connect_timeout)
             .map_err(|e| format!("Cannot reach {url}: {e}"))?
     } else {
-        TcpStream::connect((host.as_str(), port))
-            .map_err(|e| format!("Cannot reach {url}: {e}"))?
+        TcpStream::connect((host.as_str(), port)).map_err(|e| format!("Cannot reach {url}: {e}"))?
     };
     let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(write_timeout);
@@ -2458,15 +2488,16 @@ fn http_get_full_with_timeouts(
     writer.flush().map_err(|e| e.to_string())?;
     let mut reader = std::io::BufReader::new(stream);
     let mut response = String::new();
-    reader.read_to_string(&mut response).map_err(|e| e.to_string())?;
+    reader
+        .read_to_string(&mut response)
+        .map_err(|e| e.to_string())?;
     Ok(response)
 }
 
 /// Parse a renderer device description into a RendererInfo.
 fn parse_renderer_description(description: &str, location: &str) -> Option<RendererInfo> {
     let udn = soap_find(description, "UDN")?;
-    let friendly_name = soap_find(description, "friendlyName")
-        .unwrap_or_else(|| "Renderer".into());
+    let friendly_name = soap_find(description, "friendlyName").unwrap_or_else(|| "Renderer".into());
     let manufacturer = soap_find(description, "manufacturer").unwrap_or_default();
     let model_name = soap_find(description, "modelName").unwrap_or_default();
     let (base_host, base_port, _) = parse_url(location).ok()?;
@@ -2477,7 +2508,11 @@ fn parse_renderer_description(description: &str, location: &str) -> Option<Rende
         .unwrap_or_else(|| av_transport_control.clone());
     let sink_protocols = find_all_text(description, "Sink")
         .into_iter()
-        .flat_map(|sink| sink.split(',').map(|s| s.trim().to_owned()).collect::<Vec<_>>())
+        .flat_map(|sink| {
+            sink.split(',')
+                .map(|s| s.trim().to_owned())
+                .collect::<Vec<_>>()
+        })
         .collect();
     Some(RendererInfo {
         udn,
@@ -2513,11 +2548,13 @@ fn find_control_url(description: &str, service_type: &str, base: &str) -> Option
             if control.is_empty() {
                 return None;
             }
-            return Some(if control.starts_with("http://") || control.starts_with("https://") {
-                control.to_owned()
-            } else {
-                format!("{base}{control}")
-            });
+            return Some(
+                if control.starts_with("http://") || control.starts_with("https://") {
+                    control.to_owned()
+                } else {
+                    format!("{base}{control}")
+                },
+            );
         }
         cursor = value_start;
     }
@@ -2685,9 +2722,7 @@ impl SsdpState {
 
 /// Snapshot the shared SSDP state without panicking on lock poisoning.
 fn snapshot_ssdp(ssdp: &Mutex<SsdpState>) -> SsdpState {
-    ssdp.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    ssdp.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Bind and configure the SSDP UDP socket synchronously. Neither
@@ -3212,10 +3247,11 @@ pub fn stop_server() -> R<Value> {
     let port = DlnaConfig::load()
         .map(|config| config.http_port)
         .unwrap_or(DEFAULT_HTTP_PORT);
-    match http_get_full(&format!("http://127.0.0.1:{port}/stop"), Duration::from_secs(2)) {
-        Ok(response) if response.starts_with("HTTP/1.1 200") => {
-            Ok(json!({"status": "stopped"}))
-        }
+    match http_get_full(
+        &format!("http://127.0.0.1:{port}/stop"),
+        Duration::from_secs(2),
+    ) {
+        Ok(response) if response.starts_with("HTTP/1.1 200") => Ok(json!({"status": "stopped"})),
         Ok(_) => Ok(json!({"status": "not_running"})),
         Err(_) => Ok(json!({"status": "not_running"})),
     }
@@ -3286,8 +3322,10 @@ pub fn server_status() -> Value {
             }
         }
     }
-    match http_get_full(&format!("http://127.0.0.1:{port}/description.xml"), Duration::from_secs(1))
-    {
+    match http_get_full(
+        &format!("http://127.0.0.1:{port}/description.xml"),
+        Duration::from_secs(1),
+    ) {
         Ok(response) if response.starts_with("HTTP/1.1 200") => json!({
             "status": "running_elsewhere",
             "http_status": "running",
@@ -3564,12 +3602,13 @@ fn serve_connection_stream(
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(read) => {
-                let beyond_working_set = (buffer.len() + read)
-                    .saturating_sub(config.header_working_set_bytes)
-                    as u64;
+                let beyond_working_set =
+                    (buffer.len() + read).saturating_sub(config.header_working_set_bytes) as u64;
                 let charged = header_lease.bytes();
                 if beyond_working_set > charged
-                    && header_lease.expand(beyond_working_set - charged, 0).is_err()
+                    && header_lease
+                        .expand(beyond_working_set - charged, 0)
+                        .is_err()
                 {
                     refuse_connection(
                         stream,
@@ -3620,18 +3659,19 @@ fn serve_connection_stream(
         return;
     }
     let mut header_slots = Vec::new();
-    let (status, method, path, parsed_headers) = match parse_http_request(&buffer, &mut header_slots) {
-        Ok(parsed) => parsed,
-        Err(()) => {
-            let _ = write_response(
-                &mut stream,
-                "400 Bad Request",
-                "Content-Length: 0\r\nConnection: close\r\n",
-                b"",
-            );
-            return;
-        }
-    };
+    let (status, method, path, parsed_headers) =
+        match parse_http_request(&buffer, &mut header_slots) {
+            Ok(parsed) => parsed,
+            Err(()) => {
+                let _ = write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            }
+        };
     let header = |name: &str| -> String {
         parsed_headers
             .iter()
@@ -3876,12 +3916,7 @@ fn event_subscriptions() -> &'static Mutex<BTreeMap<String, String>> {
 /// Answer a UPnP eventing request: a subscription carries an empty SID and
 /// a callback, an unsubscribe carries the SID and an empty callback, and a
 /// GET reports the current state.
-fn serve_event(
-    stream: &mut TcpStream,
-    method: &str,
-    path: &str,
-    header: &dyn Fn(&str) -> String,
-) {
+fn serve_event(stream: &mut TcpStream, method: &str, path: &str, header: &dyn Fn(&str) -> String) {
     let sid = header("sid");
     let callback = header("callback");
     if method == "POST" && sid.is_empty() {
@@ -4015,7 +4050,8 @@ fn serve_content(
     // A converted item is served from its deterministic cache entry when one
     // exists, so a send from any process reaches the same converted bytes.
     let (path, is_cached_transcode) = if config.transcode_enabled {
-        let cached = transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, config)));
+        let cached =
+            transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, config)));
         if cached.is_file() {
             (cached, true)
         } else {
@@ -4229,7 +4265,11 @@ fn transcode_key(source: &Path, config: &DlnaConfig) -> String {
     let modified = metadata
         .as_ref()
         .and_then(|m| m.modified().ok())
-        .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
+        .map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        })
         .unwrap_or(0);
     let size = metadata.map(|m| m.len()).unwrap_or(0);
     let mut hasher = Sha256::new();
@@ -4318,10 +4358,7 @@ pub fn transcode_for_renderer(source: &Path, config: &DlnaConfig) -> R<PathBuf> 
 
 /// Run one DLNA action.
 pub fn operation(x: &Value) -> R<Value> {
-    let action = x
-        .get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("status");
+    let action = x.get("action").and_then(|v| v.as_str()).unwrap_or("status");
     match action {
         "status" => Ok(server_status()),
         "start" => {
@@ -4453,7 +4490,8 @@ fn send_item(x: &Value) -> R<Value> {
         converted = true;
         cached
     } else if config.transcode_enabled {
-        let cached = transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, &config)));
+        let cached =
+            transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, &config)));
         if cached.is_file() {
             cached
         } else {
@@ -4600,26 +4638,10 @@ fn control_playback(x: &Value) -> R<Value> {
             "Play",
             &[("InstanceID", "0".into()), ("Speed", "1".into())],
         )?,
-        "pause" => av_transport_action(
-            &renderer,
-            "Pause",
-            &[("InstanceID", "0".into())],
-        )?,
-        "stop" => av_transport_action(
-            &renderer,
-            "Stop",
-            &[("InstanceID", "0".into())],
-        )?,
-        "next" => av_transport_action(
-            &renderer,
-            "Next",
-            &[("InstanceID", "0".into())],
-        )?,
-        "previous" => av_transport_action(
-            &renderer,
-            "Previous",
-            &[("InstanceID", "0".into())],
-        )?,
+        "pause" => av_transport_action(&renderer, "Pause", &[("InstanceID", "0".into())])?,
+        "stop" => av_transport_action(&renderer, "Stop", &[("InstanceID", "0".into())])?,
+        "next" => av_transport_action(&renderer, "Next", &[("InstanceID", "0".into())])?,
+        "previous" => av_transport_action(&renderer, "Previous", &[("InstanceID", "0".into())])?,
         "seek" => {
             let position = x
                 .get("position")
@@ -4654,16 +4676,12 @@ fn control_playback(x: &Value) -> R<Value> {
                 ],
             )?
         }
-        "transport_info" => av_transport_action(
-            &renderer,
-            "GetTransportInfo",
-            &[("InstanceID", "0".into())],
-        )?,
-        "position_info" => av_transport_action(
-            &renderer,
-            "GetPositionInfo",
-            &[("InstanceID", "0".into())],
-        )?,
+        "transport_info" => {
+            av_transport_action(&renderer, "GetTransportInfo", &[("InstanceID", "0".into())])?
+        }
+        "position_info" => {
+            av_transport_action(&renderer, "GetPositionInfo", &[("InstanceID", "0".into())])?
+        }
         other => return Err(format!("Unknown playback command: {other}")),
     };
     Ok(json!({
@@ -4800,7 +4818,10 @@ mod tests {
 
     #[test]
     fn xml_escape_covers_the_reserved_characters() {
-        assert_eq!(xml_escape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+        assert_eq!(
+            xml_escape("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
     }
 
     #[test]
@@ -4823,7 +4844,10 @@ mod tests {
             "<InstanceID>0</InstanceID><CurrentURI>http://x</CurrentURI>",
         );
         let arguments = soap_arguments(&text);
-        assert_eq!(arguments.get("InstanceID").and_then(|v| v.as_str()), Some("0"));
+        assert_eq!(
+            arguments.get("InstanceID").and_then(|v| v.as_str()),
+            Some("0")
+        );
         assert_eq!(
             arguments.get("CurrentURI").and_then(|v| v.as_str()),
             Some("http://x")
@@ -5013,8 +5037,12 @@ mod tests {
             Some("http://10.0.0.1:8090/ctl/AVTransport")
         );
         assert_eq!(
-            find_control_url(&description, "urn:schemas-upnp-org:service:Nothing:1", "http://x")
-                .as_deref(),
+            find_control_url(
+                &description,
+                "urn:schemas-upnp-org:service:Nothing:1",
+                "http://x"
+            )
+            .as_deref(),
             None
         );
     }
@@ -5023,12 +5051,17 @@ mod tests {
     fn library_subtree_walks_every_depth() {
         let mut library = Library::default();
         library.root = "0".into();
-        library.children.insert("0".into(), vec!["1".into(), "3".into()]);
+        library
+            .children
+            .insert("0".into(), vec!["1".into(), "3".into()]);
         library.children.insert("1".into(), vec!["2".into()]);
         // The walk appends each container's children in order, so the id of
         // a deep child follows its parent's whole sibling list.
         assert_eq!(library_subtree(&library, "0", false), vec!["1", "3", "2"]);
-        assert_eq!(library_subtree(&library, "0", true), vec!["0", "1", "3", "2"]);
+        assert_eq!(
+            library_subtree(&library, "0", true),
+            vec!["0", "1", "3", "2"]
+        );
         assert_eq!(library_subtree(&library, "1", true), vec!["1", "2"]);
         assert_eq!(library_subtree(&library, "9", true), vec!["9"]);
     }
@@ -5104,8 +5137,9 @@ mod tests {
              </serviceList>\
              </device></root>"
         );
-        let renderer = parse_renderer_description(&description, "http://192.168.1.10:8090/desc.xml")
-            .expect("renderer");
+        let renderer =
+            parse_renderer_description(&description, "http://192.168.1.10:8090/desc.xml")
+                .expect("renderer");
         assert_eq!(renderer.udn, "uuid:renderer-1");
         assert_eq!(renderer.friendly_name, "Test TV");
         assert_eq!(
@@ -5202,7 +5236,8 @@ mod tests {
         {
             let _ = std::os::windows::fs::symlink_file(&secret, root.join("escape_file.mp4"));
             let _ = std::os::windows::fs::symlink_dir(&outside, root.join("escape_dir"));
-            let _ = std::os::windows::fs::symlink_dir(&root, root.join("movies").join("loop_to_root"));
+            let _ =
+                std::os::windows::fs::symlink_dir(&root, root.join("movies").join("loop_to_root"));
         }
 
         let library = scan_library(&root).unwrap();
@@ -5214,9 +5249,18 @@ mod tests {
         assert!(titles.iter().any(|title| title == "inside"), "{titles:?}");
         assert!(titles.iter().any(|title| title == "movies"), "{titles:?}");
         assert!(!titles.iter().any(|title| title == "secret"), "{titles:?}");
-        assert!(!titles.iter().any(|title| title == "escape file"), "{titles:?}");
-        assert!(!titles.iter().any(|title| title == "escape dir"), "{titles:?}");
-        assert!(!titles.iter().any(|title| title == "loop to root"), "{titles:?}");
+        assert!(
+            !titles.iter().any(|title| title == "escape file"),
+            "{titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title == "escape dir"),
+            "{titles:?}"
+        );
+        assert!(
+            !titles.iter().any(|title| title == "loop to root"),
+            "{titles:?}"
+        );
         let canonical_root = std::fs::canonicalize(&root).unwrap();
         for object in library.objects.values() {
             assert!(
@@ -5251,7 +5295,10 @@ mod tests {
         assert!(is_valid_udn(&udn), "{udn}");
         let config = DlnaConfig::default();
         let desc = device_description(&config, "http://127.0.0.1:8200", &udn);
-        assert!(!desc.contains("::ms"), "description must not emit ::ms: {desc}");
+        assert!(
+            !desc.contains("::ms"),
+            "description must not emit ::ms: {desc}"
+        );
         let udns = find_all_text(&desc, "UDN");
         assert_eq!(udns, vec![udn.clone()], "{desc}");
 
@@ -5292,7 +5339,10 @@ mod tests {
             ("ContentDirectory", content_directory_scpd()),
             ("ConnectionManager", connection_manager_scpd()),
         ] {
-            assert!(doc.contains("<argumentList>"), "{name} missing argumentList");
+            assert!(
+                doc.contains("<argumentList>"),
+                "{name} missing argumentList"
+            );
             let mut cursor = 0usize;
             let mut count = 0usize;
             while let Some(open) = doc[cursor..].find("<argument>") {
@@ -5302,15 +5352,17 @@ mod tests {
                     .map(|p| start + p + "</argument>".len())
                     .expect("closing </argument>");
                 let block = &doc[start..end];
-                let dir = soap_find(block, "direction").unwrap_or_else(|| {
-                    panic!("{name} argument missing <direction>: {block}")
-                });
+                let dir = soap_find(block, "direction")
+                    .unwrap_or_else(|| panic!("{name} argument missing <direction>: {block}"));
                 assert!(
                     dir == "in" || dir == "out",
                     "{name} invalid direction {dir:?} in {block}"
                 );
                 assert!(soap_find(block, "name").is_some(), "{block}");
-                assert!(soap_find(block, "relatedStateVariable").is_some(), "{block}");
+                assert!(
+                    soap_find(block, "relatedStateVariable").is_some(),
+                    "{block}"
+                );
                 count += 1;
                 cursor = end;
             }
@@ -5355,12 +5407,17 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         server_thread.join().expect("serve_content must not panic");
-        assert!(reply.starts_with("HTTP/1.1 416 Range Not Satisfiable"), "{reply}");
+        assert!(
+            reply.starts_with("HTTP/1.1 416 Range Not Satisfiable"),
+            "{reply}"
+        );
         assert!(reply.contains("Content-Range: bytes */64"), "{reply}");
     }
 
     /// A measured 32 GiB host with the default reservation.
-    fn measured_policy(mode: crate::memory_budget::ResourceMode) -> crate::memory_budget::BudgetPolicy {
+    fn measured_policy(
+        mode: crate::memory_budget::ResourceMode,
+    ) -> crate::memory_budget::BudgetPolicy {
         crate::memory_budget::BudgetPolicy::new(
             mode,
             crate::memory_budget::MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
@@ -5382,7 +5439,10 @@ mod tests {
         );
         // Runtime-configurable within the measured ceiling:
         config.max_request_body_bytes = 256;
-        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(256));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &standard),
+            Some(256)
+        );
         config.max_request_body_bytes = 512 * 1024 * 1024;
         assert_eq!(
             effective_max_request_body_bytes(&config, &performance),
@@ -5391,14 +5451,20 @@ mod tests {
         // A configured value beyond the measured mode ceiling is held to it:
         // 50% of measured RAM in Standard, RAM less the reserve in Performance.
         config.max_request_body_bytes = 64 << 30;
-        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(16 << 30));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &standard),
+            Some(16 << 30)
+        );
         assert_eq!(
             effective_max_request_body_bytes(&config, &performance),
             Some((32 << 30) - DEFAULT_RESERVE_BYTES)
         );
         // Zero is never uncapped outside YOLO: it follows the measured ceiling.
         config.max_request_body_bytes = 0;
-        assert_eq!(effective_max_request_body_bytes(&config, &standard), Some(16 << 30));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &standard),
+            Some(16 << 30)
+        );
         assert_eq!(
             effective_max_request_body_bytes(&config, &performance),
             Some((32 << 30) - DEFAULT_RESERVE_BYTES)
@@ -5410,7 +5476,10 @@ mod tests {
             DEFAULT_RESERVE_BYTES,
             Ceiling::Bytes(3 << 20),
         );
-        assert_eq!(effective_max_request_body_bytes(&config, &tight), Some(3 << 20));
+        assert_eq!(
+            effective_max_request_body_bytes(&config, &tight),
+            Some(3 << 20)
+        );
         // A host that cannot report memory keeps the registry default for zero.
         let unmeasured = BudgetPolicy::new(ResourceMode::Standard, MemoryCapacity::unmeasured());
         assert_eq!(
@@ -5469,7 +5538,10 @@ mod tests {
         assert_eq!(effective_max_connections(&config, &standard, 8), Some(3));
         config.max_connections = 1_000;
         assert_eq!(effective_max_connections(&config, &standard, 8), Some(8));
-        assert_eq!(effective_max_connections(&config, &performance, 8), Some(1_000));
+        assert_eq!(
+            effective_max_connections(&config, &performance, 8),
+            Some(1_000)
+        );
         assert_eq!(effective_max_connections(&config, &yolo, 8), None);
         config.max_connections = 0;
         assert_eq!(effective_max_connections(&config, &yolo, 8), None);
@@ -5537,8 +5609,14 @@ mod tests {
         };
         let get_description = |port: u16| -> String {
             let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            write!(client, "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                client,
+                "GET /description.xml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
             let mut reply = String::new();
             let _ = client.read_to_string(&mut reply);
             reply
@@ -5551,9 +5629,20 @@ mod tests {
             crate::memory_budget::ResourceMode::Standard,
         ));
         let started = start_server(Some(config_for(2))).expect("server starts");
-        assert_eq!(started["resource_mode"].as_str(), Some("standard"), "{started}");
-        assert_eq!(started["max_connections"].as_u64(), Some(slots as u64), "{started}");
-        assert!(started["max_request_body_bytes"].as_u64().is_some(), "{started}");
+        assert_eq!(
+            started["resource_mode"].as_str(),
+            Some("standard"),
+            "{started}"
+        );
+        assert_eq!(
+            started["max_connections"].as_u64(),
+            Some(slots as u64),
+            "{started}"
+        );
+        assert!(
+            started["max_request_body_bytes"].as_u64().is_some(),
+            "{started}"
+        );
         let port = started["http_port"].as_u64().unwrap() as u16;
         let held: Vec<TcpStream> = (0..slots)
             .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
@@ -5562,14 +5651,21 @@ mod tests {
             s["active_connections"].as_u64() == Some(slots as u64)
         });
         let mut refused = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        refused.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        refused
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut refusal = String::new();
         let _ = refused.read_to_string(&mut refusal);
-        assert!(refusal.starts_with("HTTP/1.1 503 Service Unavailable"), "{refusal}");
+        assert!(
+            refusal.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{refusal}"
+        );
         assert!(refusal.contains("Retry-After: 1"), "{refusal}");
         assert!(refusal.contains("connection budget exhausted"), "{refusal}");
         // The refusal is scoped: the server is still running and serving.
-        let status = wait_for("refusal is counted", &|s: &Value| s["refused_connections"].as_u64() >= Some(1));
+        let status = wait_for("refusal is counted", &|s: &Value| {
+            s["refused_connections"].as_u64() >= Some(1)
+        });
         assert_eq!(status["status"].as_str(), Some("running"), "{status}");
         drop(held);
         wait_for("held connections release their slots", &|s: &Value| {
@@ -5591,9 +5687,10 @@ mod tests {
         let held: Vec<TcpStream> = (0..4)
             .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
             .collect();
-        wait_for("four idle connections are admitted in YOLO", &|s: &Value| {
-            s["active_connections"].as_u64() == Some(4)
-        });
+        wait_for(
+            "four idle connections are admitted in YOLO",
+            &|s: &Value| s["active_connections"].as_u64() == Some(4),
+        );
         let reply = get_description(port);
         assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
         assert_eq!(server_status()["refused_connections"].as_u64(), Some(0));
@@ -5616,10 +5713,11 @@ mod tests {
         );
         // Zero no longer disables the cap outside YOLO.
         config.max_request_body_bytes = 0;
-        assert!(
-            effective_max_request_body_bytes(&config, &measured_policy(ResourceMode::Standard))
-                .is_some()
-        );
+        assert!(effective_max_request_body_bytes(
+            &config,
+            &measured_policy(ResourceMode::Standard)
+        )
+        .is_some());
     }
 
     #[test]
@@ -5652,15 +5750,8 @@ mod tests {
         // Uncapped YOLO accepts a body larger than a small configured cap:
         let payload = vec![b'x'; 2048];
         let mut cursor = payload.as_slice();
-        let ok = read_request_body(
-            &mut cursor,
-            b"",
-            payload.len() as u64,
-            None,
-            128,
-            None,
-        )
-        .unwrap();
+        let ok =
+            read_request_body(&mut cursor, b"", payload.len() as u64, None, 128, None).unwrap();
         assert_eq!(ok.len(), 2048);
     }
 
@@ -5720,7 +5811,10 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         h1.join().unwrap();
-        assert!(reply.starts_with("HTTP/1.1 413 Payload Too Large"), "{reply}");
+        assert!(
+            reply.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{reply}"
+        );
 
         // In YOLO mode, a valid SOAP body larger than max_request_body_bytes (128) succeeds.
         crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
@@ -5773,8 +5867,12 @@ mod tests {
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/xml\r\n\r\n{}",
             soap_fault(714, "Illegal MIME-type")
         );
-        let err = check_soap_response("SetAVTransportURI", &fault_500).expect_err("must reject 500 fault");
-        assert!(err.contains("500") && err.contains("714") && err.contains("Illegal MIME-type"), "{err}");
+        let err = check_soap_response("SetAVTransportURI", &fault_500)
+            .expect_err("must reject 500 fault");
+        assert!(
+            err.contains("500") && err.contains("714") && err.contains("Illegal MIME-type"),
+            "{err}"
+        );
 
         let plain_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail";
         assert!(check_soap_response("Play", plain_500).is_err());
@@ -5819,11 +5917,17 @@ mod tests {
         let url = "http://127.0.0.1:8200/content/1";
         let meta = didl_item_metadata(&served, url, "My Tone", true);
         assert!(meta.contains("<dc:title>My Tone</dc:title>"), "{meta}");
-        assert!(meta.contains("protocolInfo=\"http-get:*:video/mp4:"), "{meta}");
+        assert!(
+            meta.contains("protocolInfo=\"http-get:*:video/mp4:"),
+            "{meta}"
+        );
         assert!(meta.contains("DLNA.ORG_CI=1"), "{meta}");
         assert!(meta.contains("size=\"1234\""), "{meta}");
         assert!(meta.contains(&format!(">{url}</res>")), "{meta}");
-        assert!(!meta.contains("/>"), "res must carry URL, not be self-closing: {meta}");
+        assert!(
+            !meta.contains("/>"),
+            "res must carry URL, not be self-closing: {meta}"
+        );
     }
 
     #[test]
@@ -5845,10 +5949,16 @@ mod tests {
             "http://127.0.0.1:8200",
         )
         .expect("BrowseMetadata root");
-        assert!(meta.contains("<NumberReturned>1</NumberReturned>"), "{meta}");
+        assert!(
+            meta.contains("<NumberReturned>1</NumberReturned>"),
+            "{meta}"
+        );
         assert!(meta.contains("<TotalMatches>1</TotalMatches>"), "{meta}");
         assert!(meta.contains("<container id=\"0\""), "{meta}");
-        assert!(!meta.contains("<item id="), "BrowseMetadata for root must not return children: {meta}");
+        assert!(
+            !meta.contains("<item id="),
+            "BrowseMetadata for root must not return children: {meta}"
+        );
         assert!(!meta.contains(">clip<"), "{meta}");
 
         let mut children_args = Map::new();
@@ -5865,7 +5975,10 @@ mod tests {
             "http://127.0.0.1:8200",
         )
         .expect("BrowseDirectChildren root");
-        assert!(children.contains("<NumberReturned>2</NumberReturned>"), "{children}");
+        assert!(
+            children.contains("<NumberReturned>2</NumberReturned>"),
+            "{children}"
+        );
         assert!(children.contains("clip"), "{children}");
         assert!(children.contains("movies"), "{children}");
     }
@@ -5874,16 +5987,37 @@ mod tests {
     fn dlna_budget_settings_are_registered_for_cli_and_ui() {
         let settings = crate::settings_registry::dlna_settings();
         for (key, default) in [
-            ("dlna.max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
+            (
+                "dlna.max_request_body_bytes",
+                DEFAULT_MAX_REQUEST_BODY_BYTES as i64,
+            ),
             ("dlna.max_connections", DEFAULT_MAX_CONNECTIONS as i64),
-            ("dlna.connection_stack_bytes", DEFAULT_CONNECTION_STACK_BYTES as i64),
-            ("dlna.connection_io_buffer_bytes", DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64),
-            ("dlna.header_working_set_bytes", DEFAULT_HEADER_WORKING_SET_BYTES as i64),
+            (
+                "dlna.connection_stack_bytes",
+                DEFAULT_CONNECTION_STACK_BYTES as i64,
+            ),
+            (
+                "dlna.connection_io_buffer_bytes",
+                DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64,
+            ),
+            (
+                "dlna.header_working_set_bytes",
+                DEFAULT_HEADER_WORKING_SET_BYTES as i64,
+            ),
             ("dlna.read_timeout_ms", DEFAULT_READ_TIMEOUT_MS as i64),
             ("dlna.write_timeout_ms", DEFAULT_WRITE_TIMEOUT_MS as i64),
-            ("dlna.ssdp_read_timeout_ms", DEFAULT_SSDP_READ_TIMEOUT_MS as i64),
-            ("dlna.request_buffer_bytes", DEFAULT_REQUEST_BUFFER_BYTES as i64),
-            ("dlna.request_chunk_bytes", DEFAULT_REQUEST_CHUNK_BYTES as i64),
+            (
+                "dlna.ssdp_read_timeout_ms",
+                DEFAULT_SSDP_READ_TIMEOUT_MS as i64,
+            ),
+            (
+                "dlna.request_buffer_bytes",
+                DEFAULT_REQUEST_BUFFER_BYTES as i64,
+            ),
+            (
+                "dlna.request_chunk_bytes",
+                DEFAULT_REQUEST_CHUNK_BYTES as i64,
+            ),
         ] {
             let descriptor = settings
                 .iter()
@@ -5904,7 +6038,10 @@ mod tests {
                 descriptor.rule
             );
             // The UI Settings tab lists the broadcast/output category.
-            assert_eq!(crate::settings_registry::setting_category(key), "broadcast_output");
+            assert_eq!(
+                crate::settings_registry::setting_category(key),
+                "broadcast_output"
+            );
         }
     }
 
@@ -5972,11 +6109,23 @@ mod tests {
         let started = start_server(Some(config.clone())).expect("HTTP server still starts");
         assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
         assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
-        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+        assert_eq!(
+            started["http_status"].as_str(),
+            Some("running"),
+            "{started}"
+        );
         assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
         assert_eq!(started["ssdp_bound"].as_bool(), Some(false), "{started}");
-        assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
-        assert_eq!(started["ssdp_port"].as_u64(), Some(occupied_port as u64), "{started}");
+        assert_eq!(
+            started["discovery_available"].as_bool(),
+            Some(false),
+            "{started}"
+        );
+        assert_eq!(
+            started["ssdp_port"].as_u64(),
+            Some(occupied_port as u64),
+            "{started}"
+        );
         let err_msg = started["ssdp_error"].as_str().expect("ssdp_error message");
         assert!(
             err_msg.contains(&occupied_port.to_string()),
@@ -6054,11 +6203,23 @@ mod tests {
         .expect("healthy start");
         assert_eq!(healthy["status"].as_str(), Some("running"), "{healthy}");
         assert_eq!(healthy["degraded"].as_bool(), Some(false), "{healthy}");
-        assert_eq!(healthy["ssdp_status"].as_str(), Some("running"), "{healthy}");
+        assert_eq!(
+            healthy["ssdp_status"].as_str(),
+            Some("running"),
+            "{healthy}"
+        );
         assert_eq!(healthy["ssdp_bound"].as_bool(), Some(true), "{healthy}");
-        assert_eq!(healthy["discovery_available"].as_bool(), Some(true), "{healthy}");
+        assert_eq!(
+            healthy["discovery_available"].as_bool(),
+            Some(true),
+            "{healthy}"
+        );
         assert!(healthy["ssdp_error"].is_null(), "{healthy}");
-        assert_eq!(healthy["warnings"].as_array().map(Vec::len), Some(0), "{healthy}");
+        assert_eq!(
+            healthy["warnings"].as_array().map(Vec::len),
+            Some(0),
+            "{healthy}"
+        );
         stop_server().expect("stop healthy");
     }
 
@@ -6115,12 +6276,7 @@ mod tests {
                 "ConnectionManager SCPD missing {action}: {cm}"
             );
         }
-        for numeric_var in [
-            "ConnectionID",
-            "PeerConnectionID",
-            "AVTransportID",
-            "RcsID",
-        ] {
+        for numeric_var in ["ConnectionID", "PeerConnectionID", "AVTransportID", "RcsID"] {
             assert!(
                 cm.contains(&format!(
                     "<stateVariable><name>{numeric_var}</name><dataType>i4</dataType></stateVariable>"
@@ -6154,7 +6310,10 @@ mod tests {
             "http://127.0.0.1:8200",
         )
         .expect("GetSortCapabilities");
-        assert!(sort_caps.contains("<SortCaps>dc:title,upnp:class</SortCaps>"), "{sort_caps}");
+        assert!(
+            sort_caps.contains("<SortCaps>dc:title,upnp:class</SortCaps>"),
+            "{sort_caps}"
+        );
 
         let feature_list = content_directory_action(
             "GetFeatureList",
@@ -6166,7 +6325,8 @@ mod tests {
         .expect("GetFeatureList");
         let features_xml = soap_find(&feature_list, "FeatureList").expect("FeatureList element");
         assert!(
-            features_xml.contains("<Features") && features_xml.contains("urn:schemas-upnp-org:av:avs"),
+            features_xml.contains("<Features")
+                && features_xml.contains("urn:schemas-upnp-org:av:avs"),
             "FeatureList must contain valid UPnP AV Features XML: {features_xml}"
         );
 
@@ -6189,10 +6349,19 @@ mod tests {
             "http://127.0.0.1:8200",
         )
         .expect("sorted paged browse");
-        assert!(page.contains("<NumberReturned>1</NumberReturned>"), "{page}");
+        assert!(
+            page.contains("<NumberReturned>1</NumberReturned>"),
+            "{page}"
+        );
         assert!(page.contains("<TotalMatches>3</TotalMatches>"), "{page}");
-        assert!(page.contains(">beta<"), "second item in descending order is beta: {page}");
-        assert!(!page.contains(">alpha<") && !page.contains(">gamma<"), "{page}");
+        assert!(
+            page.contains(">beta<"),
+            "second item in descending order is beta: {page}"
+        );
+        assert!(
+            !page.contains(">alpha<") && !page.contains(">gamma<"),
+            "{page}"
+        );
     }
 
     #[test]
@@ -6280,8 +6449,8 @@ mod tests {
 
         // Completing connection 1 removes it from enumeration and invalidates lookups.
         connection_manager_action("ConnectionComplete", &info1_args, &cm).expect("complete 1");
-        let remaining_ids =
-            connection_manager_action("GetCurrentConnectionIDs", &empty, &cm).expect("after complete");
+        let remaining_ids = connection_manager_action("GetCurrentConnectionIDs", &empty, &cm)
+            .expect("after complete");
         assert_eq!(
             soap_find(&remaining_ids, "ConnectionIDs").as_deref(),
             Some("2"),
@@ -6339,11 +6508,25 @@ mod tests {
             .expect("HTTP starts even when multicast join fails");
         assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
         assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
-        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+        assert_eq!(
+            started["http_status"].as_str(),
+            Some("running"),
+            "{started}"
+        );
         assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
-        assert_eq!(started["ssdp_multicast_joined"].as_bool(), Some(false), "{started}");
-        assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
-        let err = started["ssdp_error"].as_str().expect("multicast join error");
+        assert_eq!(
+            started["ssdp_multicast_joined"].as_bool(),
+            Some(false),
+            "{started}"
+        );
+        assert_eq!(
+            started["discovery_available"].as_bool(),
+            Some(false),
+            "{started}"
+        );
+        let err = started["ssdp_error"]
+            .as_str()
+            .expect("multicast join error");
         assert!(err.contains("multicast"), "{err}");
 
         // HTTP serving keeps working cleanly.
@@ -6354,7 +6537,10 @@ mod tests {
         )
         .expect("HTTP content still served");
         assert!(content.starts_with("HTTP/1.1 200 OK"), "{content}");
-        assert!(content.ends_with("real-media-bytes-during-multicast-failure"), "{content}");
+        assert!(
+            content.ends_with("real-media-bytes-during-multicast-failure"),
+            "{content}"
+        );
         stop_server().expect("stop after multicast failure");
 
         // 2) Bind and multicast join succeed, but set_read_timeout(0) fails.
@@ -6366,8 +6552,16 @@ mod tests {
         };
         let started_timeout = start_server_with_ssdp(Some(config), Some(bad_timeout))
             .expect("HTTP starts even when read timeout setup fails");
-        assert_eq!(started_timeout["status"].as_str(), Some("degraded"), "{started_timeout}");
-        assert_eq!(started_timeout["ssdp_status"].as_str(), Some("failed"), "{started_timeout}");
+        assert_eq!(
+            started_timeout["status"].as_str(),
+            Some("degraded"),
+            "{started_timeout}"
+        );
+        assert_eq!(
+            started_timeout["ssdp_status"].as_str(),
+            Some("failed"),
+            "{started_timeout}"
+        );
         assert_eq!(
             started_timeout["discovery_available"].as_bool(),
             Some(false),
@@ -6423,9 +6617,21 @@ mod tests {
             .expect("HTTP starts even when SSDP alive send fails");
         assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
         assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
-        assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
-        assert_eq!(started["ssdp_status"].as_str(), Some("degraded"), "{started}");
-        assert_eq!(started["ssdp_multicast_joined"].as_bool(), Some(true), "{started}");
+        assert_eq!(
+            started["http_status"].as_str(),
+            Some("running"),
+            "{started}"
+        );
+        assert_eq!(
+            started["ssdp_status"].as_str(),
+            Some("degraded"),
+            "{started}"
+        );
+        assert_eq!(
+            started["ssdp_multicast_joined"].as_bool(),
+            Some(true),
+            "{started}"
+        );
         assert!(
             started["ssdp_send_failures"].as_u64().unwrap_or(0) >= 5,
             "every failed alive send must be counted: {started}"
@@ -6440,7 +6646,11 @@ mod tests {
         let status = server_status();
         assert_eq!(status["status"].as_str(), Some("degraded"), "{status}");
         assert_eq!(status["ssdp_status"].as_str(), Some("degraded"), "{status}");
-        assert_eq!(status["ssdp_last_send_error"].as_str(), Some(send_err), "{status}");
+        assert_eq!(
+            status["ssdp_last_send_error"].as_str(),
+            Some(send_err),
+            "{status}"
+        );
 
         let http_port = started["http_port"].as_u64().unwrap() as u16;
         let content = http_get_full(
@@ -6455,7 +6665,10 @@ mod tests {
         // Renderer discovery also surfaces send failures rather than returning Ok([]).
         let discover_err = discover_renderers_to(Duration::from_millis(100), "[::1]:1900")
             .expect_err("discover_renderers must surface SSDP send failures");
-        assert!(discover_err.contains("SSDP M-SEARCH send failed"), "{discover_err}");
+        assert!(
+            discover_err.contains("SSDP M-SEARCH send failed"),
+            "{discover_err}"
+        );
     }
 
     #[test]
@@ -6498,14 +6711,23 @@ mod tests {
         ));
         let started = start_server(Some(custom.clone())).expect("start with custom resources");
         assert_eq!(started["connection_stack_bytes"].as_u64(), Some(3 << 20));
-        assert_eq!(started["connection_io_buffer_bytes"].as_u64(), Some(128 * 1024));
-        assert_eq!(started["header_working_set_bytes"].as_u64(), Some(16 * 1024));
+        assert_eq!(
+            started["connection_io_buffer_bytes"].as_u64(),
+            Some(128 * 1024)
+        );
+        assert_eq!(
+            started["header_working_set_bytes"].as_u64(),
+            Some(16 * 1024)
+        );
         assert_eq!(started["read_timeout_ms"].as_u64(), Some(12_345));
         assert_eq!(started["write_timeout_ms"].as_u64(), Some(23_456));
         assert_eq!(started["ssdp_read_timeout_ms"].as_u64(), Some(200));
         assert_eq!(started["request_buffer_bytes"].as_u64(), Some(16 * 1024));
         assert_eq!(started["request_chunk_bytes"].as_u64(), Some(1024));
-        assert_eq!(started["connection_working_set_bytes"].as_u64(), Some(expected_ws));
+        assert_eq!(
+            started["connection_working_set_bytes"].as_u64(),
+            Some(expected_ws)
+        );
 
         // Requests with more than 64 headers succeed (no fixed 64-header ceiling).
         let http_port = started["http_port"].as_u64().unwrap() as u16;

@@ -234,7 +234,9 @@ impl AudioProgram {
             .get_mut(index)
             .map(|channel| channel.as_mut_slice())
             .ok_or_else(|| {
-                format!("audio_restoration: the programme carries {count} channels, asked for {index}")
+                format!(
+                    "audio_restoration: the programme carries {count} channels, asked for {index}"
+                )
             })
     }
 
@@ -255,7 +257,11 @@ impl AudioProgram {
 
     /// The number of samples the shortest channel carries.
     pub fn length(&self) -> usize {
-        self.channels.iter().map(|channel| channel.len()).min().unwrap_or(0)
+        self.channels
+            .iter()
+            .map(|channel| channel.len())
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -655,27 +661,36 @@ impl RestorationRack {
 /// Check the settings before a rack runs them.
 fn validate(settings: &RestorationSettings) -> R<()> {
     if settings.de_click.window == 0 {
-        return Err("audio_restoration: the median window must hold at least one sample".to_string());
+        return Err(
+            "audio_restoration: the median window must hold at least one sample".to_string(),
+        );
     }
     if settings.de_click.threshold <= 0.0 {
         return Err("audio_restoration: the impulse threshold must be above zero".to_string());
     }
     if settings.de_click.max_run == 0 {
-        return Err("audio_restoration: a run of impulses must hold at least one sample".to_string());
+        return Err(
+            "audio_restoration: a run of impulses must hold at least one sample".to_string(),
+        );
     }
     if settings.de_click.click_run > settings.de_click.max_run {
         return Err(
-            "audio_restoration: a click cannot be longer than the longest run of impulses".to_string(),
+            "audio_restoration: a click cannot be longer than the longest run of impulses"
+                .to_string(),
         );
     }
     if settings.de_click.ar_order == 0 {
-        return Err("audio_restoration: the linear predictor must hold at least one order".to_string());
+        return Err(
+            "audio_restoration: the linear predictor must hold at least one order".to_string(),
+        );
     }
     if settings.de_hum.base_hz <= 0.0 {
         return Err("audio_restoration: the mains frequency must be above zero".to_string());
     }
     if settings.de_hum.harmonics == 0 {
-        return Err("audio_restoration: the notch bank must hold at least one harmonic".to_string());
+        return Err(
+            "audio_restoration: the notch bank must hold at least one harmonic".to_string(),
+        );
     }
     if settings.de_hum.bandwidth_hz <= 0.0 && settings.de_hum.quality <= 0.0 {
         return Err("audio_restoration: the notches need a width or a quality".to_string());
@@ -687,7 +702,9 @@ fn validate(settings: &RestorationSettings) -> R<()> {
         return Err("audio_restoration: a frame must overlap at least once".to_string());
     }
     if settings.denoise.floor < 0.0 || settings.denoise.floor > 1.0 {
-        return Err("audio_restoration: the spectral floor must lie between zero and one".to_string());
+        return Err(
+            "audio_restoration: the spectral floor must lie between zero and one".to_string(),
+        );
     }
     if settings.denoise.oversubtraction < 0.0 {
         return Err("audio_restoration: the over-subtraction must not be negative".to_string());
@@ -698,12 +715,17 @@ fn validate(settings: &RestorationSettings) -> R<()> {
     match settings.denoise.learning {
         NoiseLearning::QuietestFrames { share } => {
             if share <= 0.0 || share > 1.0 {
-                return Err("audio_restoration: the share of quiet frames must lie between zero and one".to_string());
+                return Err(
+                    "audio_restoration: the share of quiet frames must lie between zero and one"
+                        .to_string(),
+                );
             }
         }
         NoiseLearning::LeadingSamples { count } => {
             if count == 0 {
-                return Err("audio_restoration: the noise profile needs at least one sample".to_string());
+                return Err(
+                    "audio_restoration: the noise profile needs at least one sample".to_string(),
+                );
             }
         }
     }
@@ -970,7 +992,8 @@ impl Biquad {
 
     /// The output of the section for one input sample.
     pub(crate) fn process(&mut self, sample: f64) -> f64 {
-        let output = self.b0 * sample + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
+        let output = self.b0 * sample + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = sample;
@@ -1104,7 +1127,9 @@ fn learn_noise_profile(samples: &[f64], settings: &DenoiseSettings) -> NoiseProf
     }
 
     let chosen: Vec<usize> = match settings.learning {
-        NoiseLearning::LeadingSamples { count: samples_count } => {
+        NoiseLearning::LeadingSamples {
+            count: samples_count,
+        } => {
             let mut chosen: Vec<usize> = (0..count)
                 .filter(|index| index * hop < samples_count)
                 .collect();
@@ -1283,10 +1308,7 @@ struct ImpulseRepairResult {
 /// longest run the settings allow is one damaged stretch and is rebuilt; a
 /// longer run is programme content and is left alone.
 fn repair_impulses(samples: &mut [f64], settings: &DeClickSettings) -> ImpulseRepairResult {
-    let mut result = ImpulseRepairResult {
-        clicks: 0,
-        pops: 0,
-    };
+    let mut result = ImpulseRepairResult { clicks: 0, pops: 0 };
     let length = samples.len();
     if length < 3 {
         return result;
@@ -1499,7 +1521,8 @@ fn fit_predictor(samples: &[f64], order: usize) -> Option<Vec<f64>> {
     if order == 0 || length < 4 * order + 8 {
         return None;
     }
-    let mut coefficients = correlation_predictor(samples, order, &(0..length).collect::<Vec<usize>>());
+    let mut coefficients =
+        correlation_predictor(samples, order, &(0..length).collect::<Vec<usize>>());
     for _ in 0..3 {
         let Some(current) = coefficients.clone() else {
             break;
@@ -1523,11 +1546,7 @@ fn fit_predictor(samples: &[f64], order: usize) -> Option<Vec<f64>> {
 
 /// The predictor coefficients of the given samples, from their
 /// autocorrelation.
-fn correlation_predictor(
-    samples: &[f64],
-    order: usize,
-    keep: &[usize],
-) -> Option<Vec<f64>> {
+fn correlation_predictor(samples: &[f64], order: usize, keep: &[usize]) -> Option<Vec<f64>> {
     if keep.len() < order + 2 {
         return None;
     }
@@ -1795,7 +1814,11 @@ impl SibilanceControl {
 /// The control is built for the whole track, so the rack keeps the behaviour
 /// it has always had while the live chain drives the same control across the
 /// pieces of a capture.
-fn control_sibilance(samples: &mut [f64], settings: &DeEsserSettings, rate: f64) -> SibilanceOutcome {
+fn control_sibilance(
+    samples: &mut [f64],
+    settings: &DeEsserSettings,
+    rate: f64,
+) -> SibilanceOutcome {
     let Some(mut control) = SibilanceControl::new(settings, rate) else {
         return SibilanceOutcome {
             frames: 0,
@@ -1825,11 +1848,7 @@ fn measure_level(programme: &AudioProgram, settings: &LevelerSettings, rate: f64
                     count += samples.len();
                 }
             }
-            let mean_square = if count == 0 {
-                0.0
-            } else {
-                sum / count as f64
-            };
+            let mean_square = if count == 0 { 0.0 } else { sum / count as f64 };
             LevelReading {
                 level_db: 10.0 * mean_square.max(1e-20).log10(),
             }
@@ -1865,7 +1884,11 @@ fn measure_loudness(programme: &AudioProgram, rate: f64) -> f64 {
     if weighted.is_empty() {
         return ABSOLUTE_GATE;
     }
-    let length = weighted.iter().map(|channel| channel.len()).min().unwrap_or(0);
+    let length = weighted
+        .iter()
+        .map(|channel| channel.len())
+        .min()
+        .unwrap_or(0);
     let block = ((rate * BLOCK_TENTHS as f64) / 10.0).round() as usize;
     if block == 0 || length < block {
         return ABSOLUTE_GATE;

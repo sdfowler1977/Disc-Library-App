@@ -429,18 +429,25 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
     let header = reader.header().clone();
     if header.frame_count == 0 {
-        return Err(format!("{OPERATION_NAME}: needs at least one picture in the source"));
+        return Err(format!(
+            "{OPERATION_NAME}: needs at least one picture in the source"
+        ));
     }
     if header.width == 0 || header.height == 0 {
-        return Err(format!("{OPERATION_NAME}: needs a source with a picture size"));
+        return Err(format!(
+            "{OPERATION_NAME}: needs a source with a picture size"
+        ));
     }
     let effective_mode = if options.yolo {
         disc_library::memory_budget::ResourceMode::Yolo
     } else {
         options.resource_mode
     };
-    let read_cache_frames =
-        resolve_read_cache_frames(options.read_cache_frames, effective_mode, header.frame_count);
+    let read_cache_frames = resolve_read_cache_frames(
+        options.read_cache_frames,
+        effective_mode,
+        header.frame_count,
+    );
     let mut reader = reader.with_cache_capacity(read_cache_frames);
     let applied_cache_frames = reader.cache_capacity();
 
@@ -755,8 +762,9 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
 
     let compression_level = match request.get("compression_level") {
         Some(value) => {
-            let level = field_u64(value)
-                .ok_or_else(|| format!("{OPERATION_NAME}: compression_level must be a whole number"))?;
+            let level = field_u64(value).ok_or_else(|| {
+                format!("{OPERATION_NAME}: compression_level must be a whole number")
+            })?;
             if level > 9 {
                 return Err(format!(
                     "{OPERATION_NAME}: compression_level {level} is past 9"
@@ -798,17 +806,14 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
     };
 
     let workers = match request.get("workers") {
-        Some(value) => {
-            field_u64(value)
-                .ok_or_else(|| format!("{OPERATION_NAME}: workers must be a whole number"))?
-        }
+        Some(value) => field_u64(value)
+            .ok_or_else(|| format!("{OPERATION_NAME}: workers must be a whole number"))?,
         None => 0,
     };
 
     let read_cache_frames = match request.get("read_cache_frames") {
-        Some(value) => field_u64(value).ok_or_else(|| {
-            format!("{OPERATION_NAME}: read_cache_frames must be a whole number")
-        })?,
+        Some(value) => field_u64(value)
+            .ok_or_else(|| format!("{OPERATION_NAME}: read_cache_frames must be a whole number"))?,
         None => 0,
     };
 
@@ -904,7 +909,9 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
         let level = field_u64(value)
             .ok_or_else(|| format!("{OPERATION_NAME}: compression_level must be a whole number"))?;
         if level > 9 {
-            return Err(format!("{OPERATION_NAME}: compression_level {level} is past 9"));
+            return Err(format!(
+                "{OPERATION_NAME}: compression_level {level} is past 9"
+            ));
         }
     }
     if let Some(value) = values.get("row_filter") {
@@ -955,11 +962,17 @@ mod tests {
         assert_eq!(Rate::parse("24").unwrap(), Rate { num: 24, den: 1 });
         assert_eq!(
             Rate::parse("24000/1001").unwrap(),
-            Rate { num: 24000, den: 1001 }
+            Rate {
+                num: 24000,
+                den: 1001
+            }
         );
         assert_eq!(
             Rate::parse("23.976").unwrap(),
-            Rate { num: 2997, den: 125 }
+            Rate {
+                num: 2997,
+                den: 125
+            }
         );
         assert_eq!(Rate::parse(" 30 ").unwrap(), Rate { num: 30, den: 1 });
         assert!(Rate::parse("abc").is_err());
@@ -968,7 +981,11 @@ mod tests {
         assert!(Rate::parse("24/0").is_err());
         assert!(Rate::parse("").is_err());
         assert_eq!(
-            Rate { num: 24000, den: 1001 }.label(),
+            Rate {
+                num: 24000,
+                den: 1001
+            }
+            .label(),
             "24000/1001"
         );
         assert_eq!(Rate { num: 24, den: 1 }.label(), "24");
@@ -986,10 +1003,7 @@ mod tests {
             render_name("t_{time}.png", 0, 48, rate).unwrap(),
             "t_00_00_02_000.png"
         );
-        assert_eq!(
-            render_name("seq_{index}", 1, 1, rate).unwrap(),
-            "seq_1.png"
-        );
+        assert_eq!(render_name("seq_{index}", 1, 1, rate).unwrap(), "seq_1.png");
         assert!(render_name("{nope}.png", 0, 0, rate).is_err());
         assert!(render_name("frame_{index}.png", 0, 0, rate)
             .unwrap()
@@ -1009,10 +1023,7 @@ mod tests {
         let picture = Picture::with_alpha(
             2,
             1,
-            vec![
-                Colour::new(65_535, 0, 0),
-                Colour::new(0, 65_535, 0),
-            ],
+            vec![Colour::new(65_535, 0, 0), Colour::new(0, 65_535, 0)],
             Some(vec![32_768, 65_535]),
         )
         .unwrap();
@@ -1020,8 +1031,8 @@ mod tests {
         assert_eq!(
             rgba,
             vec![
-                0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF,
-                0x00, 0x00, 0xFF, 0xFF,
+                0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+                0xFF, 0xFF,
             ]
         );
         let rgb = png_samples(&picture, ColourType::Rgb, 8);
@@ -1101,7 +1112,9 @@ mod tests {
             r#"{"source":"/tmp/a.mov","output":"/tmp/out","frame_rate":18446744073709551615.1}"#,
         )
         .unwrap();
-        let err = options_from_request(&request).err().expect("overflowing JSON rate must fail");
+        let err = options_from_request(&request)
+            .err()
+            .expect("overflowing JSON rate must fail");
         assert!(err.contains("frame_rate"), "unexpected error: {err}");
     }
 

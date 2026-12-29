@@ -74,9 +74,7 @@ struct RawRecord {
 ///
 /// The primary descriptor is returned first and the supplementary descriptor
 /// is returned second when the disc carries one.
-pub fn read_volumes(
-    reader: &mut ImageReader,
-) -> Result<(IsoVolume, Option<IsoVolume>), String> {
+pub fn read_volumes(reader: &mut ImageReader) -> Result<(IsoVolume, Option<IsoVolume>), String> {
     let mut primary: Option<IsoVolume> = None;
     let mut supplementary: Option<IsoVolume> = None;
     for index in 0..MAX_DESCRIPTORS {
@@ -362,7 +360,10 @@ mod tests {
     fn a_version_suffix_is_dropped() {
         assert_eq!(strip_version(b"NOTES.TXT;1"), "NOTES.TXT");
         assert_eq!(strip_version(b"NOTES.TXT"), "NOTES.TXT");
-        assert_eq!(strip_version_str("Long Note Name.txt;1"), "Long Note Name.txt");
+        assert_eq!(
+            strip_version_str("Long Note Name.txt;1"),
+            "Long Note Name.txt"
+        );
     }
 
     #[test]

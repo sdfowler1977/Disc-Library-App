@@ -91,7 +91,13 @@ impl MezzanineCodec {
     /// How many bits per colour sample the codec keeps.
     pub fn bit_depth(self) -> usize {
         match self {
-            Self::ProRes(profile) => if profile.is_444() { 12 } else { 10 },
+            Self::ProRes(profile) => {
+                if profile.is_444() {
+                    12
+                } else {
+                    10
+                }
+            }
             Self::Dnxhr(profile) => profile.bit_depth(),
             Self::H264 => 8,
         }
@@ -477,7 +483,9 @@ pub fn resolve_preset(raw: Option<&str>) -> R<Option<&'static Preset>> {
 ///
 /// The named preset fills the fields the request leaves unset, so a request
 /// may name a preset and still override single fields.
-pub fn resolve_codec_and_rate(request: &super::IngestRequest) -> R<(MezzanineCodec, Option<RateControl>)> {
+pub fn resolve_codec_and_rate(
+    request: &super::IngestRequest,
+) -> R<(MezzanineCodec, Option<RateControl>)> {
     resolve_codec_and_rate_with(request, MezzanineCodec::ProRes(ProResProfile::Standard))
 }
 

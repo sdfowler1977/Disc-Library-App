@@ -368,7 +368,9 @@ pub fn dispatch_headroom(pin: &str) -> Option<u64> {
     let guard = LAST_ACCELERATORS.lock().unwrap_or_else(|e| e.into_inner());
     let (at, devices) = guard.as_ref()?;
     if at.elapsed() <= PRESSURE_MAX_AGE {
-        return devices.iter().find(|device| device.dispatch_id_matches(pin))
+        return devices
+            .iter()
+            .find(|device| device.dispatch_id_matches(pin))
             .and_then(|device| device.headroom_bytes);
     }
     drop(guard);
@@ -629,7 +631,10 @@ fn sysfs_gpu_facts(path: &str) -> (u32, u32, Option<u64>, Option<u64>) {
                 .ok()
                 .and_then(|s| {
                     let s = s.trim();
-                    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                    let hex = s
+                        .strip_prefix("0x")
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s);
                     u32::from_str_radix(hex, 16).ok()
                 })
                 .unwrap_or(0)
@@ -706,9 +711,7 @@ fn gpus() -> Vec<Device> {
             path: format!("/dev/dri/{node}"),
         });
     }
-    out.sort_by(|a, b| {
-        natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path))
-    });
+    out.sort_by(|a, b| natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path)));
     out
 }
 
@@ -736,9 +739,7 @@ fn npus() -> Vec<Device> {
             path: format!("/sys/class/accel/{node}"),
         });
     }
-    out.sort_by(|a, b| {
-        natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path))
-    });
+    out.sort_by(|a, b| natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path)));
     out
 }
 
@@ -1008,11 +1009,23 @@ mod dxcore {
     /// The adapter factory's vtable.
     #[repr(C)]
     struct AdapterFactoryVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
-        create_adapter_list: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *const Guid, *mut *mut c_void) -> i32,
-        get_adapter_by_luid: unsafe extern "system" fn(*mut c_void, *const Luid, *const Guid, *mut *mut c_void) -> i32,
+        create_adapter_list: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const Guid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+        get_adapter_by_luid: unsafe extern "system" fn(
+            *mut c_void,
+            *const Luid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
         is_notification_type_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
         register_event_notification: unsafe extern "system" fn(
             *mut c_void,
@@ -1042,10 +1055,12 @@ mod dxcore {
     /// The adapter list's vtable.
     #[repr(C)]
     struct AdapterListVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
-        get_adapter: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
+        get_adapter:
+            unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
         get_adapter_count: unsafe extern "system" fn(*mut c_void) -> u32,
         is_stale: unsafe extern "system" fn(*mut c_void) -> bool,
         get_factory: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
@@ -1056,7 +1071,8 @@ mod dxcore {
     /// The adapter's vtable.
     #[repr(C)]
     struct AdapterVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         is_valid: unsafe extern "system" fn(*mut c_void) -> bool,
@@ -1065,9 +1081,23 @@ mod dxcore {
         get_property: unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void) -> i32,
         get_property_size: unsafe extern "system" fn(*mut c_void, u32, *mut usize) -> i32,
         is_query_state_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
-        query_state: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *mut c_void) -> i32,
+        query_state: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            usize,
+            *const c_void,
+            usize,
+            *mut c_void,
+        ) -> i32,
         is_set_state_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
-        set_state: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *const c_void) -> i32,
+        set_state: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            usize,
+            *const c_void,
+            usize,
+            *const c_void,
+        ) -> i32,
         get_factory: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
     }
 
@@ -1075,7 +1105,14 @@ mod dxcore {
     #[repr(C)]
     struct Adapter1Vtbl {
         base: AdapterVtbl,
-        get_property_with_input: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *mut c_void) -> i32,
+        get_property_with_input: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            usize,
+            *const c_void,
+            usize,
+            *mut c_void,
+        ) -> i32,
     }
 
     /// The adapter property values the report reads.
@@ -1230,8 +1267,7 @@ mod dxcore {
         match read_property::<Luid>(adapter, PROPERTY_INSTANCE_LUID) {
             Some(luid) => format!(
                 "luid:0x{:08x},0x{:08x}",
-                luid.low_part,
-                luid.high_part as u32
+                luid.low_part, luid.high_part as u32
             ),
             None => String::new(),
         }
@@ -1327,7 +1363,10 @@ mod dxcore {
         }
         // The description is a NUL-terminated UTF-8 string in the caller's
         // buffer.
-        let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
         if let Ok(text) = std::str::from_utf8(&buffer[..end]) {
             if !text.is_empty() {
                 return Some(text.to_string());

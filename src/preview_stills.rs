@@ -30,8 +30,7 @@ use crate::jpeg::tables::{
     AC_CHROMA_BITS as STD_AC_CHROMA_BITS, AC_CHROMA_VALUES as STD_AC_CHROMA_VALS,
     AC_LUMA_BITS as STD_AC_LUMA_BITS, AC_LUMA_VALUES as STD_AC_LUMA_VALS,
     DC_CHROMA_BITS as STD_DC_CHROMA_BITS, DC_CHROMA_VALUES as STD_DC_CHROMA_VALS,
-    DC_LUMA_BITS as STD_DC_LUMA_BITS, DC_LUMA_VALUES as STD_DC_LUMA_VALS,
-    ZIGZAG as JPEG_ZIGZAG,
+    DC_LUMA_BITS as STD_DC_LUMA_BITS, DC_LUMA_VALUES as STD_DC_LUMA_VALS, ZIGZAG as JPEG_ZIGZAG,
 };
 
 #[derive(Clone)]
@@ -322,7 +321,8 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                             return Err("Truncated 16-bit JPEG DQT".into());
                         }
                         for i in 0..64 {
-                            qt[JPEG_ZIGZAG[i]] = u16::from_be_bytes([seg[p + i * 2], seg[p + i * 2 + 1]]);
+                            qt[JPEG_ZIGZAG[i]] =
+                                u16::from_be_bytes([seg[p + i * 2], seg[p + i * 2 + 1]]);
                         }
                         p += 128;
                     } else {
@@ -446,13 +446,19 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                     dc_huff[0] = Some(JpegHuff::from_counts(&STD_DC_LUMA_BITS, &STD_DC_LUMA_VALS)?);
                 }
                 if dc_huff[1].is_none() {
-                    dc_huff[1] = Some(JpegHuff::from_counts(&STD_DC_CHROMA_BITS, &STD_DC_CHROMA_VALS)?);
+                    dc_huff[1] = Some(JpegHuff::from_counts(
+                        &STD_DC_CHROMA_BITS,
+                        &STD_DC_CHROMA_VALS,
+                    )?);
                 }
                 if ac_huff[0].is_none() {
                     ac_huff[0] = Some(JpegHuff::from_counts(&STD_AC_LUMA_BITS, &STD_AC_LUMA_VALS)?);
                 }
                 if ac_huff[1].is_none() {
-                    ac_huff[1] = Some(JpegHuff::from_counts(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS)?);
+                    ac_huff[1] = Some(JpegHuff::from_counts(
+                        &STD_AC_CHROMA_BITS,
+                        &STD_AC_CHROMA_VALS,
+                    )?);
                 }
 
                 if comps.is_empty() || seg.is_empty() {
@@ -488,7 +494,9 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 if !progressive {
                     for my in 0..mcu_h {
                         for mx in 0..mcu_w {
-                            if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
+                            if restart_interval > 0
+                                && mcu_done > 0
+                                && mcu_done % restart_interval == 0
                             {
                                 br.reset_restart()?;
                                 for c in &mut comps {
@@ -544,7 +552,9 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                     // Progressive DC scan (first or refinement)
                     for my in 0..mcu_h {
                         for mx in 0..mcu_w {
-                            if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
+                            if restart_interval > 0
+                                && mcu_done > 0
+                                && mcu_done % restart_interval == 0
                             {
                                 br.reset_restart()?;
                                 for c in &mut comps {
@@ -583,12 +593,18 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                         .get(ta)
                         .and_then(|t| t.as_ref())
                         .ok_or("Missing JPEG AC Huffman table")?;
-                    let comp_w = width.div_ceil((max_h * 8) / comps[ci].h_samp).min(comps[ci].blocks_w);
-                    let comp_h = height.div_ceil((max_v * 8) / comps[ci].v_samp).min(comps[ci].blocks_h);
+                    let comp_w = width
+                        .div_ceil((max_h * 8) / comps[ci].h_samp)
+                        .min(comps[ci].blocks_w);
+                    let comp_h = height
+                        .div_ceil((max_v * 8) / comps[ci].v_samp)
+                        .min(comps[ci].blocks_h);
                     let bw = comps[ci].blocks_w;
                     for by in 0..comp_h {
                         for bx in 0..comp_w {
-                            if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
+                            if restart_interval > 0
+                                && mcu_done > 0
+                                && mcu_done % restart_interval == 0
                             {
                                 br.reset_restart()?;
                                 eob_run = 0;
@@ -645,7 +661,8 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                                         if s != 0 {
                                             new_val = if br.read_bit()? != 0 { p1 } else { m1 };
                                         } else if r != 15 {
-                                            eob_run = (1usize << r) + br.read_bits(r as u8)? as usize;
+                                            eob_run =
+                                                (1usize << r) + br.read_bits(r as u8)? as usize;
                                             while k <= se && k < 64 {
                                                 let idx = JPEG_ZIGZAG[k];
                                                 if blk[idx] != 0 && br.read_bit()? != 0 {
@@ -709,7 +726,8 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         planes.push((pw, ph, plane));
     }
     // Release DCT coefficient blocks before reserving final RGBA16 output.
-    let comp_meta: Vec<(u8, usize, usize)> = comps.iter().map(|c| (c.id, c.h_samp, c.v_samp)).collect();
+    let comp_meta: Vec<(u8, usize, usize)> =
+        comps.iter().map(|c| (c.id, c.h_samp, c.v_samp)).collect();
     drop(comps);
     drop(comp_block_leases);
 
@@ -785,7 +803,12 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "jpeg".to_owned(),
-        codec: if progressive { "jpeg_progressive" } else { "jpeg" }.to_owned(),
+        codec: if progressive {
+            "jpeg_progressive"
+        } else {
+            "jpeg"
+        }
+        .to_owned(),
         bit_depth: 8,
         channels: 3,
         has_alpha: false,
@@ -965,7 +988,11 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             _ => return Ok(Vec::new()),
         };
         let total = cnt * elem_sz;
-        let base = if total <= 4 { val_off } else { r32(val_off)? as usize };
+        let base = if total <= 4 {
+            val_off
+        } else {
+            r32(val_off)? as usize
+        };
         let mut vals = Vec::with_capacity(cnt);
         for i in 0..cnt {
             let p = base + i * elem_sz;
@@ -1103,7 +1130,11 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                                 u16::from_be_bytes([row[prv_i], row[prv_i + 1]])
                             };
                             let sum = cur.wrapping_add(prv);
-                            let sb = if le { sum.to_le_bytes() } else { sum.to_be_bytes() };
+                            let sb = if le {
+                                sum.to_le_bytes()
+                            } else {
+                                sum.to_be_bytes()
+                            };
                             row[cur_i] = sb[0];
                             row[cur_i + 1] = sb[1];
                         }
@@ -1285,9 +1316,7 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     if width == 0 || height == 0 || !matches!(channels, 3 | 4) {
         return Err("Invalid QOI header dimensions or channel count".into());
     }
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("QOI dimensions overflow")?;
+    let pixels = width.checked_mul(height).ok_or("QOI dimensions overflow")?;
     let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let mut index = [[0u8; 4]; 64];
     let mut px = [0u8, 0u8, 0u8, 255u8];
@@ -1348,7 +1377,11 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         rgba16[d] = u16::from(px[0]) * 257;
         rgba16[d + 1] = u16::from(px[1]) * 257;
         rgba16[d + 2] = u16::from(px[2]) * 257;
-        rgba16[d + 3] = if channels == 4 { u16::from(px[3]) * 257 } else { 65_535 };
+        rgba16[d + 3] = if channels == 4 {
+            u16::from(px[3]) * 257
+        } else {
+            65_535
+        };
         out_idx += 1;
     }
 
@@ -1469,9 +1502,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     }
     let cmap = &data[cmap_start..pos];
 
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("TGA dimensions overflow")?;
+    let pixels = width.checked_mul(height).ok_or("TGA dimensions overflow")?;
     let raw_bytes = pixels.checked_mul(bpp).ok_or("TGA raster size overflow")?;
     let mut raw = reserve_byte_buffer(raw_bytes, resident)?;
     let rle = img_type >= 9;
@@ -1547,7 +1578,11 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
                     let g = (((v >> 5) & 31) * 255 / 31) as u8;
                     let b = ((v & 31) * 255 / 31) as u8;
                     let a = if has_alpha {
-                        if (v & 0x8000) != 0 { 255 } else { 0 }
+                        if (v & 0x8000) != 0 {
+                            255
+                        } else {
+                            0
+                        }
                     } else {
                         255
                     };
@@ -1646,9 +1681,7 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     if width == 0 || height == 0 || start < 1664 || start >= data.len() {
         return Err("Invalid DPX dimensions or pixel data offset".into());
     }
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("DPX dimensions overflow")?;
+    let pixels = width.checked_mul(height).ok_or("DPX dimensions overflow")?;
     let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let has_alpha = matches!(descriptor, 51 | 52);
     let channels: usize = match descriptor {
@@ -1860,7 +1893,9 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
             }
         }
     } else {
-        return Err(format!("Unsupported DPX bit depth {bit_size} / packing {packing}"));
+        return Err(format!(
+            "Unsupported DPX bit depth {bit_size} / packing {packing}"
+        ));
     }
 
     let mut color = ColorMetadata::default();
@@ -1898,7 +1933,11 @@ pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
 // GIF Decoder (GIF87a / GIF89a LZW + Multi-Frame Animation + Transparency)
 // ===========================================================================
 
-fn gif_lzw_decode(min_code_size: u8, sub_blocks: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+fn gif_lzw_decode(
+    min_code_size: u8,
+    sub_blocks: &[u8],
+    expected: usize,
+) -> Result<Vec<u8>, String> {
     if min_code_size < 2 || min_code_size > 8 {
         return Err(format!("Invalid GIF LZW minimum code size {min_code_size}"));
     }
@@ -2160,7 +2199,9 @@ pub fn decode_gif_bytes(
         return Err("GIF contains no image frames".into());
     }
     let fps = if frames.len() > 1 && total_ms > 0 {
-        let hz = ((frames.len() as f64) * 1000.0 / (total_ms as f64)).round().clamp(1.0, 60.0) as u32;
+        let hz = ((frames.len() as f64) * 1000.0 / (total_ms as f64))
+            .round()
+            .clamp(1.0, 60.0) as u32;
         (hz, 1)
     } else {
         (10, 1)
@@ -2170,10 +2211,7 @@ pub fn decode_gif_bytes(
     } else if let Some(ref tc) = selector.timecode {
         crate::preview_media_io::parse_smpte_timecode(tc, fps)? as usize
     } else if let Some(ms) = selector.time_ms {
-        frames
-            .iter()
-            .rposition(|(t, _)| *t <= ms)
-            .unwrap_or(0)
+        frames.iter().rposition(|(t, _)| *t <= ms).unwrap_or(0)
     } else {
         0
     };
@@ -2380,19 +2418,34 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             if maxval > 255 {
                 bit_depth = 16;
             }
-            let scale = |v: u32| ((u64::from(v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16;
+            let scale = |v: u32| {
+                ((u64::from(v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16
+            };
             if magic == "P2" {
                 for i in 0..pixels {
-                    let v: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P2 sample")?;
+                    let v: u32 = next_pnm_tok(data, &mut at)?
+                        .parse()
+                        .map_err(|_| "Invalid P2 sample")?;
                     let g = scale(v);
                     rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
                 }
             } else {
                 for i in 0..pixels {
-                    let r: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 R")?;
-                    let g: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 G")?;
-                    let b: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 B")?;
-                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[scale(r), scale(g), scale(b), 65_535]);
+                    let r: u32 = next_pnm_tok(data, &mut at)?
+                        .parse()
+                        .map_err(|_| "Invalid P3 R")?;
+                    let g: u32 = next_pnm_tok(data, &mut at)?
+                        .parse()
+                        .map_err(|_| "Invalid P3 G")?;
+                    let b: u32 = next_pnm_tok(data, &mut at)?
+                        .parse()
+                        .map_err(|_| "Invalid P3 B")?;
+                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[
+                        scale(r),
+                        scale(g),
+                        scale(b),
+                        65_535,
+                    ]);
                 }
             }
         }
@@ -2420,7 +2473,8 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
                 } else {
                     u32::from(u16::from_be_bytes([payload[i * 2], payload[i * 2 + 1]]))
                 };
-                let g = ((u64::from(raw_v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16;
+                let g = ((u64::from(raw_v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval))
+                    as u16;
                 rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
             }
         }
@@ -2672,7 +2726,13 @@ fn vp8l_decode_image_stream(
         meta_img = Some(m);
     }
 
-    let green_size = 256 + 24 + if color_cache_bits > 0 { 1usize << color_cache_bits } else { 0 };
+    let green_size = 256
+        + 24
+        + if color_cache_bits > 0 {
+            1usize << color_cache_bits
+        } else {
+            0
+        };
     let mut groups: Vec<[Vp8lHuff; 5]> = Vec::with_capacity(num_groups);
     for _ in 0..num_groups {
         let g = read_vp8l_huff(br, green_size)?;
@@ -2684,16 +2744,126 @@ fn vp8l_decode_image_stream(
     }
 
     const DIST_MAP: [(i32, i32); 120] = [
-        (0,1),(1,0),(1,1),(-1,1),(0,2),(2,0),(1,2),(-1,2),(2,1),(-2,1),(2,2),(-2,2),
-        (0,3),(3,0),(1,3),(-1,3),(3,1),(-3,1),(2,3),(-2,3),(3,2),(-3,2),(0,4),(4,0),
-        (1,4),(-1,4),(4,1),(-4,1),(3,3),(-3,3),(2,4),(-2,4),(4,2),(-4,2),(0,5),(3,4),
-        (-3,4),(4,3),(-4,3),(5,0),(1,5),(-1,5),(5,1),(-5,1),(2,5),(-2,5),(5,2),(-5,2),
-        (4,4),(-4,4),(3,5),(-3,5),(5,3),(-5,3),(0,6),(6,0),(1,6),(-1,6),(6,1),(-6,1),
-        (2,6),(-2,6),(6,2),(-6,2),(4,5),(-4,5),(5,4),(-5,4),(3,6),(-3,6),(6,3),(-6,3),
-        (0,7),(7,0),(1,7),(-1,7),(5,5),(-5,5),(7,1),(-7,1),(4,6),(-4,6),(6,4),(-6,4),
-        (2,7),(-2,7),(7,2),(-7,2),(3,7),(-3,7),(7,3),(-7,3),(5,6),(-5,6),(6,5),(-6,5),
-        (8,0),(4,7),(-4,7),(7,4),(-7,4),(8,1),(8,2),(6,6),(-6,6),(8,3),(5,7),(-5,7),
-        (7,5),(-7,5),(8,4),(6,7),(-6,7),(7,6),(-7,6),(8,5),(7,7),(-7,7),(8,6),(8,7),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (-1, 1),
+        (0, 2),
+        (2, 0),
+        (1, 2),
+        (-1, 2),
+        (2, 1),
+        (-2, 1),
+        (2, 2),
+        (-2, 2),
+        (0, 3),
+        (3, 0),
+        (1, 3),
+        (-1, 3),
+        (3, 1),
+        (-3, 1),
+        (2, 3),
+        (-2, 3),
+        (3, 2),
+        (-3, 2),
+        (0, 4),
+        (4, 0),
+        (1, 4),
+        (-1, 4),
+        (4, 1),
+        (-4, 1),
+        (3, 3),
+        (-3, 3),
+        (2, 4),
+        (-2, 4),
+        (4, 2),
+        (-4, 2),
+        (0, 5),
+        (3, 4),
+        (-3, 4),
+        (4, 3),
+        (-4, 3),
+        (5, 0),
+        (1, 5),
+        (-1, 5),
+        (5, 1),
+        (-5, 1),
+        (2, 5),
+        (-2, 5),
+        (5, 2),
+        (-5, 2),
+        (4, 4),
+        (-4, 4),
+        (3, 5),
+        (-3, 5),
+        (5, 3),
+        (-5, 3),
+        (0, 6),
+        (6, 0),
+        (1, 6),
+        (-1, 6),
+        (6, 1),
+        (-6, 1),
+        (2, 6),
+        (-2, 6),
+        (6, 2),
+        (-6, 2),
+        (4, 5),
+        (-4, 5),
+        (5, 4),
+        (-5, 4),
+        (3, 6),
+        (-3, 6),
+        (6, 3),
+        (-6, 3),
+        (0, 7),
+        (7, 0),
+        (1, 7),
+        (-1, 7),
+        (5, 5),
+        (-5, 5),
+        (7, 1),
+        (-7, 1),
+        (4, 6),
+        (-4, 6),
+        (6, 4),
+        (-6, 4),
+        (2, 7),
+        (-2, 7),
+        (7, 2),
+        (-7, 2),
+        (3, 7),
+        (-3, 7),
+        (7, 3),
+        (-7, 3),
+        (5, 6),
+        (-5, 6),
+        (6, 5),
+        (-6, 5),
+        (8, 0),
+        (4, 7),
+        (-4, 7),
+        (7, 4),
+        (-7, 4),
+        (8, 1),
+        (8, 2),
+        (6, 6),
+        (-6, 6),
+        (8, 3),
+        (5, 7),
+        (-5, 7),
+        (7, 5),
+        (-7, 5),
+        (8, 4),
+        (6, 7),
+        (-6, 7),
+        (7, 6),
+        (-7, 6),
+        (8, 5),
+        (7, 7),
+        (-7, 7),
+        (8, 6),
+        (8, 7),
     ];
 
     let mut cache = if color_cache_bits > 0 {
@@ -2701,7 +2871,9 @@ fn vp8l_decode_image_stream(
     } else {
         Vec::new()
     };
-    let total = width.checked_mul(height).ok_or("VP8L dimensions overflow")?;
+    let total = width
+        .checked_mul(height)
+        .ok_or("VP8L dimensions overflow")?;
     let mut out = reserve_u32_buffer(total, resident)?;
     let mut idx = 0usize;
     while idx < total {
@@ -2766,10 +2938,22 @@ fn vp8l_decode_image_stream(
 }
 
 enum Vp8lTransform {
-    Predictor { bits: usize, data: LeasedU32, tw: usize },
-    Color { bits: usize, data: LeasedU32, tw: usize },
+    Predictor {
+        bits: usize,
+        data: LeasedU32,
+        tw: usize,
+    },
+    Color {
+        bits: usize,
+        data: LeasedU32,
+        tw: usize,
+    },
     SubtractGreen,
-    ColorIndexing { palette: LeasedU32, width_bits: usize, orig_w: usize },
+    ColorIndexing {
+        palette: LeasedU32,
+        width_bits: usize,
+        orig_w: usize,
+    },
 }
 
 fn add_argb(a: u32, b: u32) -> u32 {
@@ -2822,7 +3006,11 @@ fn select_pred(l: u32, t: u32, tl: u32) -> u32 {
         pl += (p - vl).abs();
         pt += (p - vt).abs();
     }
-    if pl < pt { l } else { t }
+    if pl < pt {
+        l
+    } else {
+        t
+    }
 }
 
 pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, String> {
@@ -2859,14 +3047,22 @@ fn decode_vp8l_pixels(
                 let tw = cur_w.div_ceil(1 << bits);
                 let th = orig_h.div_ceil(1 << bits);
                 let tdata = vp8l_decode_image_stream(&mut br, tw, th, false, resident)?;
-                transforms.push(Vp8lTransform::Predictor { bits, data: tdata, tw });
+                transforms.push(Vp8lTransform::Predictor {
+                    bits,
+                    data: tdata,
+                    tw,
+                });
             }
             1 => {
                 let bits = br.read_bits(3)? as usize + 2;
                 let tw = cur_w.div_ceil(1 << bits);
                 let th = orig_h.div_ceil(1 << bits);
                 let tdata = vp8l_decode_image_stream(&mut br, tw, th, false, resident)?;
-                transforms.push(Vp8lTransform::Color { bits, data: tdata, tw });
+                transforms.push(Vp8lTransform::Color {
+                    bits,
+                    data: tdata,
+                    tw,
+                });
             }
             2 => transforms.push(Vp8lTransform::SubtractGreen),
             3 => {
@@ -2965,7 +3161,11 @@ fn decode_vp8l_pixels(
                     }
                 }
             }
-            Vp8lTransform::ColorIndexing { palette, width_bits, orig_w: next_w } => {
+            Vp8lTransform::ColorIndexing {
+                palette,
+                width_bits,
+                orig_w: next_w,
+            } => {
                 let unpack_len = next_w
                     .checked_mul(orig_h)
                     .ok_or("VP8L color-indexing dimensions overflow")?;
@@ -3045,7 +3245,12 @@ fn apply_webp_alpha(
     let pixels = match flags & 3 {
         0 if payload.len() == width * height => None,
         0 => return Err("WebP alpha plane size mismatch".into()),
-        1 => Some(decode_vp8l_pixels(Vp8lBits::new(payload), width, height, resident)?),
+        1 => Some(decode_vp8l_pixels(
+            Vp8lBits::new(payload),
+            width,
+            height,
+            resident,
+        )?),
         _ => return Err("Unknown WebP alpha compression".into()),
     };
     let filter = (flags >> 2) & 3;
@@ -3063,7 +3268,8 @@ fn apply_webp_alpha(
             1 => alpha(i - 1),
             2 => alpha(i - width),
             _ => (i16::from(alpha(i - 1)) + i16::from(alpha(i - width))
-                - i16::from(alpha(i - width - 1))).clamp(0, 255) as u8,
+                - i16::from(alpha(i - width - 1)))
+            .clamp(0, 255) as u8,
         };
         rgba[i * 4 + 3] = u16::from(residual.wrapping_add(prediction)) * 257;
     }
@@ -3079,7 +3285,8 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
-        let clen = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        let clen = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
         pos += 8;
         if pos + clen > data.len() {
             return Err("Truncated WebP chunk".into());

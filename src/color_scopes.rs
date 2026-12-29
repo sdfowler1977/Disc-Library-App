@@ -361,15 +361,14 @@ impl Frame {
             let [r, g, b] = if transfer == 18 {
                 // ITU-R BT.2100 Table 5: HLG OOTF scales scene-linear RGB by
                 // scene luminance Y_s^(gamma - 1) so saturated hues stay stable.
-                let scene = [self.red[i], self.green[i], self.blue[i]]
-                    .map(|v| hlg_oetf_inv(unit(v)));
+                let scene =
+                    [self.red[i], self.green[i], self.blue[i]].map(|v| hlg_oetf_inv(unit(v)));
                 let ys = (weights[0] * scene[0] + weights[1] * scene[1] + weights[2] * scene[2])
                     .max(0.0);
                 let ootf = if ys > 0.0 { 1000.0 * ys.powf(0.2) } else { 0.0 };
                 scene.map(|v| v * ootf)
             } else {
-                [self.red[i], self.green[i], self.blue[i]]
-                    .map(|v| display_nits(unit(v), transfer))
+                [self.red[i], self.green[i], self.blue[i]].map(|v| display_nits(unit(v), transfer))
             };
             let display = if self.primaries == Some(9) {
                 [
@@ -516,9 +515,7 @@ fn display_nits(signal: f64, transfer: u16) -> f64 {
         16 => {
             let p = e.powf(32.0 / 2523.0);
             let denom = (2413.0 / 128.0 - 2392.0 / 128.0 * p).max(1e-12);
-            10000.0
-                * ((p - 3424.0 / 4096.0).max(0.0) / denom)
-                    .powf(16384.0 / 2610.0)
+            10000.0 * ((p - 3424.0 / 4096.0).max(0.0) / denom).powf(16384.0 / 2610.0)
         }
         18 => 1000.0 * hlg_oetf_inv(e).powf(1.2),
         _ => 100.0 * e.powf(2.4),
@@ -2503,7 +2500,12 @@ impl GradingPipeline {
 
     /// Matching and export must use the same rounding and key order. Skip
     /// identity stages without copying the planes or launching more workers.
-    fn apply_controls(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
+    fn apply_controls(
+        &self,
+        frame: &Frame,
+        workers: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> R<Frame> {
         if cancelled() {
             return Err("Grade cancelled".into());
         }
@@ -3002,7 +3004,10 @@ pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
 /// A MOV requests the entire timeline. The movie reader identifies the
 /// container from the source bytes, including files without a suffix.
 fn validate_grade_destination(input: &Value, path: &Path) -> R<&'static str> {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
         refuse_parent_traversal(path, "output")?;
         if let Some(source) = path_of(input, "source")? {
             if still_source(&source)? {
@@ -4256,17 +4261,24 @@ fn grade(input: &Value, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Value
         let mut dimensions = (0usize, 0usize);
         let mut depth = 0;
         let stage = Staged::new(&output, "output", |file| {
-            count = writer(&source, &output, file, graph.preserve, cancelled, &mut |picture| {
-                let _working = reserve_budget(
-                    frame_resident_bytes(&picture)
-                        .saturating_mul(10)
-                        .saturating_add(PNG_WORKSPACE),
-                )?;
-                let graded = graph.apply(&picture, workers, cancelled)?;
-                dimensions = (graded.width, graded.height);
-                depth = graded.depth;
-                media::encode_png(&graded)
-            })?;
+            count = writer(
+                &source,
+                &output,
+                file,
+                graph.preserve,
+                cancelled,
+                &mut |picture| {
+                    let _working = reserve_budget(
+                        frame_resident_bytes(&picture)
+                            .saturating_mul(10)
+                            .saturating_add(PNG_WORKSPACE),
+                    )?;
+                    let graded = graph.apply(&picture, workers, cancelled)?;
+                    dimensions = (graded.width, graded.height);
+                    depth = graded.depth;
+                    media::encode_png(&graded)
+                },
+            )?;
             Ok(())
         })?;
         let result = json!({"action":"grade","source":source,"output":output,"output_format":"mov",

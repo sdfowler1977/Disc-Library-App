@@ -273,9 +273,18 @@ pub fn analyze_mp4_sync(path: &Path) -> R<SyncDiagnostic> {
         if video_ms >= 60_000 && first.effective_end_ms >= 60_000 {
             let ratio = first.effective_end_ms as f64 / video_ms as f64;
             let classics = [
-                (1001.0 / 1000.0, "24.000 -> 23.976 fps (0.1% NTSC pull-down drift)"),
-                (1000.0 / 1001.0, "23.976 -> 24.000 fps (0.1% speed-up drift)"),
-                (25.0 / (24_000.0 / 1001.0), "25.000 PAL -> 23.976 film (4.27% speed drift)"),
+                (
+                    1001.0 / 1000.0,
+                    "24.000 -> 23.976 fps (0.1% NTSC pull-down drift)",
+                ),
+                (
+                    1000.0 / 1001.0,
+                    "23.976 -> 24.000 fps (0.1% speed-up drift)",
+                ),
+                (
+                    25.0 / (24_000.0 / 1001.0),
+                    "25.000 PAL -> 23.976 film (4.27% speed drift)",
+                ),
                 ((24_000.0 / 1001.0) / 25.0, "23.976 film -> 25.000 PAL"),
             ];
             for (target_ratio, label) in classics {
@@ -469,11 +478,8 @@ pub fn resync_mp4_audio(
 
         let mut file = File::open(input)
             .map_err(|e| format!("Cannot open input MP4 '{}': {e}", input.display()))?;
-        let total_work = video.sizes.len()
-            + audio_tracks
-                .iter()
-                .map(|t| t.sizes.len())
-                .sum::<usize>();
+        let total_work =
+            video.sizes.len() + audio_tracks.iter().map(|t| t.sizes.len()).sum::<usize>();
         let mut done_work = 0usize;
         let mut sample_buf = Vec::new();
 
@@ -482,7 +488,11 @@ pub fn resync_mp4_audio(
             mp4::read_sample_into(&mut file, video, i, &mut sample_buf)?;
             let keyframe =
                 video.sync_samples.is_empty() || video.sync_samples.contains(&((i + 1) as u32));
-            writer.write_video_sample_at(&sample_buf, keyframe, video.composition_offset_frames(i))?;
+            writer.write_video_sample_at(
+                &sample_buf,
+                keyframe,
+                video.composition_offset_frames(i),
+            )?;
             done_work += 1;
             if i % 512 == 511 {
                 progress((done_work as f32 / total_work.max(1) as f32) * 0.9)?;
@@ -533,9 +543,9 @@ pub fn resync_mp4_audio(
                                 writer.set_audio_frame_samples(w_idx, spf);
                                 writer.write_audio_sample(w_idx, &silent)?;
                             }
-                            let padded_ms = ((pad_frames as u128 * frame_ticks * 1000
-                                + u128::from(sr) / 2)
-                                / u128::from(sr)) as u64;
+                            let padded_ms =
+                                ((pad_frames as u128 * frame_ticks * 1000 + u128::from(sr) / 2)
+                                    / u128::from(sr)) as u64;
                             lead_ms = lead_ms.saturating_sub(padded_ms);
                             total_silent_added += pad_frames;
                         }
@@ -558,11 +568,11 @@ pub fn resync_mp4_audio(
                 // Negative shift: advance audio by dropping whole leading
                 // frames and encoding exact sub-frame trim via `media_start`.
                 let advance_ms = (-net_ms) as u64;
-                let advance_ticks =
-                    ((u128::from(advance_ms) * u128::from(sr) + 500) / 1000) as u64;
+                let advance_ticks = ((u128::from(advance_ms) * u128::from(sr) + 500) / 1000) as u64;
                 let max_skip = track.sizes.len().saturating_sub(1);
                 let skip_frames = ((advance_ticks / u64::from(spf)) as usize).min(max_skip);
-                let residual_ticks = advance_ticks.saturating_sub(skip_frames as u64 * u64::from(spf));
+                let residual_ticks =
+                    advance_ticks.saturating_sub(skip_frames as u64 * u64::from(spf));
                 total_trimmed += skip_frames;
                 for i in skip_frames..track.sizes.len() {
                     mp4::read_sample_into(&mut file, track, i, &mut sample_buf)?;
@@ -581,7 +591,10 @@ pub fn resync_mp4_audio(
         }
 
         // Preserve any VobSub (`mp4s`) subtitle tracks cleanly.
-        for sub in tracks.iter().filter(|t| t.codec == "mp4s" && !t.sizes.is_empty()) {
+        for sub in tracks
+            .iter()
+            .filter(|t| t.codec == "mp4s" && !t.sizes.is_empty())
+        {
             let mut palette = [0u8; 64];
             if sub.audio_specific_config_raw.len() >= 64 {
                 palette.copy_from_slice(&sub.audio_specific_config_raw[..64]);
@@ -994,7 +1007,8 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         0
     };
     let need_frames = (window_sec / frame_sec).ceil() as usize + 2;
-    let mut file = File::open(path).map_err(|e| format!("Cannot open '{}': {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("Cannot open '{}': {e}", path.display()))?;
 
     // Leading silence pad if `start_sec < delay_sec`.
     let lead_zero_samples = if media_t0 < 0.0 {
@@ -1012,15 +1026,18 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         let width = if audio.codec == "in24" { 3 } else { 2 };
         let channels = usize::from(audio.channels.max(1));
         for frame in raw.chunks_exact(channels * width) {
-            let sum: f64 = frame.chunks_exact(width).map(|c| {
-                let value = match (width, audio.pcm_little_endian) {
-                    (3, true) => i32::from_le_bytes([0, c[0], c[1], c[2]]),
-                    (3, false) => i32::from_be_bytes([c[0], c[1], c[2], 0]),
-                    (_, true) => i32::from_le_bytes([0, 0, c[0], c[1]]),
-                    (_, false) => i32::from_be_bytes([c[0], c[1], 0, 0]),
-                };
-                f64::from(value) / 2147483648.
-            }).sum();
+            let sum: f64 = frame
+                .chunks_exact(width)
+                .map(|c| {
+                    let value = match (width, audio.pcm_little_endian) {
+                        (3, true) => i32::from_le_bytes([0, c[0], c[1], c[2]]),
+                        (3, false) => i32::from_be_bytes([c[0], c[1], c[2], 0]),
+                        (_, true) => i32::from_le_bytes([0, 0, c[0], c[1]]),
+                        (_, false) => i32::from_be_bytes([c[0], c[1], 0, 0]),
+                    };
+                    f64::from(value) / 2147483648.
+                })
+                .sum();
             mono.push(sum / channels as f64);
         }
     } else if audio.is_ac3 {
@@ -1106,7 +1123,8 @@ fn decode_ac3_bytes_window(raw: &[u8], start_sec: f64, window_sec: f64) -> R<(Ve
 }
 
 fn decode_wav_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f64>, f64)> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read WAV '{}': {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Cannot read WAV '{}': {e}", path.display()))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("Not a valid PCM WAV file".into());
     }
@@ -1200,10 +1218,8 @@ pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<Aut
         });
     }
 
-    let strong: Vec<&AutoSyncCheckpoint> = checkpoints
-        .iter()
-        .filter(|c| c.confidence >= 4.5)
-        .collect();
+    let strong: Vec<&AutoSyncCheckpoint> =
+        checkpoints.iter().filter(|c| c.confidence >= 4.5).collect();
     if strong.is_empty() {
         let best_conf = checkpoints
             .iter()
@@ -1243,11 +1259,8 @@ pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<Aut
         }
     } else {
         let w_sum: f64 = strong.iter().map(|c| c.confidence).sum();
-        let mean_lag = strong
-            .iter()
-            .map(|c| c.lag_ms * c.confidence)
-            .sum::<f64>()
-            / w_sum.max(1e-6);
+        let mean_lag =
+            strong.iter().map(|c| c.lag_ms * c.confidence).sum::<f64>() / w_sum.max(1e-6);
         (mean_lag, 0.0)
     };
 
@@ -1338,7 +1351,9 @@ mod tests {
         let uv = vec![128u8; (w / 2) * (h / 2)];
         for i in 0..video_frames {
             let (s, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, i as u64 * 40_000, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            writer
+                .write_video_sample(&s.avcc_sample, s.keyframe)
+                .unwrap();
         }
         let track = writer.add_audio(AudioTrackSpec::ac3(
             "Original Dolby Digital",
@@ -1408,7 +1423,10 @@ mod tests {
         let mut target_late = vec![0.0f64; n];
         target_late[shift_neg..].copy_from_slice(&base[..n - shift_neg]);
         let (lag_neg, conf_neg) = gcc_phat_lag(&target_late, &base, 2_000);
-        assert!(conf_neg > 15.0, "expected strong confidence, got {conf_neg}");
+        assert!(
+            conf_neg > 15.0,
+            "expected strong confidence, got {conf_neg}"
+        );
         assert!(
             (lag_neg + shift_neg as f64).abs() < 0.5,
             "expected -{shift_neg} samples (-248 ms), got {lag_neg}"
@@ -1417,7 +1435,10 @@ mod tests {
         // Case 3: uncorrelated signal produces low confidence.
         let noise: Vec<f64> = (0..n).map(|_| next_f()).collect();
         let (_, conf_noise) = gcc_phat_lag(&base, &noise, 2_000);
-        assert!(conf_noise < 5.0, "noise should not match strongly: {conf_noise}");
+        assert!(
+            conf_noise < 5.0,
+            "noise should not match strongly: {conf_noise}"
+        );
     }
 
     #[test]
@@ -1443,14 +1464,20 @@ mod tests {
         target[3_000..3_400].copy_from_slice(&burst);
 
         let (lag_neg, conf_neg) = try_gcc_phat_lag(&target, &reference, n - 1).unwrap();
-        assert!(conf_neg > 10.0, "expected strong confidence, got {conf_neg}");
+        assert!(
+            conf_neg > 10.0,
+            "expected strong confidence, got {conf_neg}"
+        );
         assert!(
             (lag_neg + 2_800.0).abs() < 0.5,
             "expected -2800 samples beyond half-length, got {lag_neg}"
         );
 
         let (lag_pos, conf_pos) = try_gcc_phat_lag(&reference, &target, n - 1).unwrap();
-        assert!(conf_pos > 10.0, "expected strong confidence, got {conf_pos}");
+        assert!(
+            conf_pos > 10.0,
+            "expected strong confidence, got {conf_pos}"
+        );
         assert!(
             (lag_pos - 2_800.0).abs() < 0.5,
             "expected +2800 samples beyond half-length, got {lag_pos}"
@@ -1461,7 +1488,10 @@ mod tests {
         let mut long_target = vec![0.0f64; 10_000];
         long_target[6_200..6_600].copy_from_slice(&burst);
         let (lag_asym, conf_asym) = try_gcc_phat_lag(&long_target, &reference, 9_999).unwrap();
-        assert!(conf_asym > 10.0, "expected strong confidence, got {conf_asym}");
+        assert!(
+            conf_asym > 10.0,
+            "expected strong confidence, got {conf_asym}"
+        );
         assert!(
             (lag_asym + 6_000.0).abs() < 0.5,
             "expected -6000 samples across asymmetric lengths, got {lag_asym}"
@@ -1500,7 +1530,10 @@ mod tests {
             orig_video_hash,
             "video must be copied bit-for-bit without re-encoding"
         );
-        assert_eq!(mp4::read_mp4_title(&delayed).unwrap().as_deref(), Some("Sync Test Movie"));
+        assert_eq!(
+            mp4::read_mp4_title(&delayed).unwrap().as_deref(),
+            Some("Sync Test Movie")
+        );
         assert_eq!(mp4::read_chapters(&delayed).unwrap().len(), 1);
         let tracks = mp4::read_tracks(&delayed).unwrap();
         let a = tracks.iter().find(|t| t.is_audio()).unwrap();

@@ -17,17 +17,17 @@ mod interchange_atoms;
 // forbidden sets the product enforces, and the atoms must survive the
 // product's byte gate. `metadata` reaches `types` through `super::`, the
 // way it reaches its siblings in the product.
-#[path = "../src/media_pipeline/types.rs"]
-mod types;
 #[path = "../src/media_pipeline/metadata.rs"]
 mod metadata;
+#[path = "../src/media_pipeline/types.rs"]
+mod types;
 
 use interchange_atoms::{
     parse_chapter_track, parse_chpl, parse_colour_metadata, parse_pixel_aspect_ratio,
     parse_timecode_description, parse_track_name, validate_chapters, verify_playback_only,
     write_chapter_track, write_chpl, write_colour_metadata, write_pixel_aspect_ratio,
-    write_timecode_description, write_track_name, Chapter, ChapterTrack, ColourMetadata,
-    ColourMatrix, ColourPrimaries, ColourTransfer, FrameRate, PixelAspectRatio, Timecode,
+    write_timecode_description, write_track_name, Chapter, ChapterTrack, ColourMatrix,
+    ColourMetadata, ColourPrimaries, ColourTransfer, FrameRate, PixelAspectRatio, Timecode,
     TimecodeDescription,
 };
 
@@ -57,7 +57,11 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
 fn clean_stream() -> Vec<u8> {
     let mut stream = Vec::new();
     stream.extend_from_slice(
-        &write_pixel_aspect_ratio(&PixelAspectRatio { h_spacing: 4, v_spacing: 3 }).unwrap(),
+        &write_pixel_aspect_ratio(&PixelAspectRatio {
+            h_spacing: 4,
+            v_spacing: 3,
+        })
+        .unwrap(),
     );
     stream.extend_from_slice(&write_colour_metadata(&ColourMetadata::bt2020_pq()).unwrap());
     stream.extend_from_slice(
@@ -75,16 +79,28 @@ fn clean_stream() -> Vec<u8> {
     );
     stream.extend_from_slice(
         &write_chpl(&[
-            Chapter { start_ms: 0, label: "Intro".into() },
-            Chapter { start_ms: 1500, label: "Title".into() },
+            Chapter {
+                start_ms: 0,
+                label: "Intro".into(),
+            },
+            Chapter {
+                start_ms: 1500,
+                label: "Title".into(),
+            },
         ])
         .unwrap(),
     );
     stream.extend_from_slice(
         &write_chapter_track(&ChapterTrack {
             chapters: vec![
-                Chapter { start_ms: 0, label: "Intro".into() },
-                Chapter { start_ms: 1500, label: "Title".into() },
+                Chapter {
+                    start_ms: 0,
+                    label: "Intro".into(),
+                },
+                Chapter {
+                    start_ms: 1500,
+                    label: "Title".into(),
+                },
             ],
             duration_ms: 10_000,
         })
@@ -97,38 +113,62 @@ fn clean_stream() -> Vec<u8> {
 #[test]
 fn the_pixel_aspect_ratio_round_trips() {
     for ratio in [
-        PixelAspectRatio { h_spacing: 1, v_spacing: 1 },
-        PixelAspectRatio { h_spacing: 4, v_spacing: 3 },
-        PixelAspectRatio { h_spacing: 12, v_spacing: 11 },
-        PixelAspectRatio { h_spacing: 640, v_spacing: 480 },
+        PixelAspectRatio {
+            h_spacing: 1,
+            v_spacing: 1,
+        },
+        PixelAspectRatio {
+            h_spacing: 4,
+            v_spacing: 3,
+        },
+        PixelAspectRatio {
+            h_spacing: 12,
+            v_spacing: 11,
+        },
+        PixelAspectRatio {
+            h_spacing: 640,
+            v_spacing: 480,
+        },
     ] {
         let bytes = write_pixel_aspect_ratio(&ratio).unwrap();
         assert_eq!(parse_pixel_aspect_ratio(&bytes).unwrap(), ratio);
     }
     // Pin the layout: the size, the type, the version and flags, and the
     // two spacings, all big endian, exactly as a player reads them.
-    let bytes =
-        write_pixel_aspect_ratio(&PixelAspectRatio { h_spacing: 4, v_spacing: 3 }).unwrap();
+    let bytes = write_pixel_aspect_ratio(&PixelAspectRatio {
+        h_spacing: 4,
+        v_spacing: 3,
+    })
+    .unwrap();
     assert_eq!(
         bytes,
-        vec![
-            0, 0, 0, 20, b'p', b'a', b's', b'p', 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3,
-        ]
+        vec![0, 0, 0, 20, b'p', b'a', b's', b'p', 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3,]
     );
 }
 
 #[test]
 fn the_pixel_aspect_ratio_refuses_what_carries_no_ratio() {
-    assert!(write_pixel_aspect_ratio(&PixelAspectRatio { h_spacing: 0, v_spacing: 4 }).is_err());
-    assert!(write_pixel_aspect_ratio(&PixelAspectRatio { h_spacing: 4, v_spacing: 0 }).is_err());
+    assert!(write_pixel_aspect_ratio(&PixelAspectRatio {
+        h_spacing: 0,
+        v_spacing: 4
+    })
+    .is_err());
+    assert!(write_pixel_aspect_ratio(&PixelAspectRatio {
+        h_spacing: 4,
+        v_spacing: 0
+    })
+    .is_err());
     // A zero spacing in a hand-built box is refused on the way back in.
     let hand_built = full_box(b"pasp", 0, 0, &[0, 0, 0, 0, 0, 0, 0, 4]);
     let err = parse_pixel_aspect_ratio(&hand_built).unwrap_err();
     assert!(err.contains("zero spacing"), "{err}");
     // The wrong type, and a truncated box, are refused.
     assert!(parse_pixel_aspect_ratio(&plain_box(b"xxxx", &[0; 12])).is_err());
-    let good =
-        write_pixel_aspect_ratio(&PixelAspectRatio { h_spacing: 4, v_spacing: 3 }).unwrap();
+    let good = write_pixel_aspect_ratio(&PixelAspectRatio {
+        h_spacing: 4,
+        v_spacing: 3,
+    })
+    .unwrap();
     assert!(parse_pixel_aspect_ratio(&good[..8]).is_err());
 }
 
@@ -151,8 +191,8 @@ fn the_colour_descriptions_round_trip() {
     assert_eq!(
         bytes,
         vec![
-            0, 0, 0, 23, b'c', b'o', b'l', b'r', 0, 0, 0, 0, b'n', b'c', b'l', b'x', 0, 1, 0, 1,
-            0, 1, 0,
+            0, 0, 0, 23, b'c', b'o', b'l', b'r', 0, 0, 0, 0, b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0,
+            1, 0,
         ]
     );
     // The full-range flag rides in the high bit and survives the trip.
@@ -169,7 +209,10 @@ fn the_colour_descriptions_round_trip() {
         ColourPrimaries::Smpte170m
     );
     assert_eq!(ColourMetadata::bt601_ntsc().matrix, ColourMatrix::Smpte170m);
-    assert_eq!(ColourMetadata::bt601_pal().primaries, ColourPrimaries::Bt470Bg);
+    assert_eq!(
+        ColourMetadata::bt601_pal().primaries,
+        ColourPrimaries::Bt470Bg
+    );
     assert_eq!(
         ColourMetadata::bt2020_pq().transfer,
         ColourTransfer::Smpte2084
@@ -178,7 +221,10 @@ fn the_colour_descriptions_round_trip() {
         ColourMetadata::bt2020_hlg().transfer,
         ColourTransfer::AribStdB67
     );
-    assert_eq!(ColourMetadata::bt2020_sdr().primaries, ColourPrimaries::Bt2020);
+    assert_eq!(
+        ColourMetadata::bt2020_sdr().primaries,
+        ColourPrimaries::Bt2020
+    );
     assert_eq!(ColourMetadata::bt2020_sdr().transfer, ColourTransfer::Bt709);
 }
 
@@ -235,16 +281,29 @@ fn the_colour_codes_and_names_match_the_profiler_tables() {
 fn the_colour_box_refuses_what_it_cannot_read() {
     // An nclc payload carries no range flag and reads as video range.
     let nclc = full_box(b"colr", 0, 0, &[b'n', b'c', b'l', b'c', 0, 1, 0, 1, 0, 1]);
-    assert_eq!(parse_colour_metadata(&nclc).unwrap(), ColourMetadata::bt709());
+    assert_eq!(
+        parse_colour_metadata(&nclc).unwrap(),
+        ColourMetadata::bt709()
+    );
     // A truncated nclx payload is refused.
     let short = full_box(b"colr", 0, 0, &[b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0, 1]);
     assert!(parse_colour_metadata(&short).is_err());
     // An unsupported colour type is refused.
-    let icc = full_box(b"colr", 0, 0, &[b'r', b'I', b'C', b'C', 0, 0, 0, 0, 0, 0, 0, 0]);
+    let icc = full_box(
+        b"colr",
+        0,
+        0,
+        &[b'r', b'I', b'C', b'C', 0, 0, 0, 0, 0, 0, 0, 0],
+    );
     let err = parse_colour_metadata(&icc).unwrap_err();
     assert!(err.contains("rICC"), "{err}");
     // An unknown primaries code is refused.
-    let bad = full_box(b"colr", 0, 0, &[b'n', b'c', b'l', b'x', 0, 2, 0, 1, 0, 1, 0]);
+    let bad = full_box(
+        b"colr",
+        0,
+        0,
+        &[b'n', b'c', b'l', b'x', 0, 2, 0, 1, 0, 1, 0],
+    );
     assert!(parse_colour_metadata(&bad).is_err());
 }
 
@@ -261,7 +320,10 @@ fn every_frame_rate_names_itself_exactly() {
         (FrameRate::Fps60, 60, 1, "60", 60),
     ];
     for (rate, numerator, denominator, label, fps) in rates {
-        assert_eq!(FrameRate::from_rational(numerator, denominator).unwrap(), rate);
+        assert_eq!(
+            FrameRate::from_rational(numerator, denominator).unwrap(),
+            rate
+        );
         assert_eq!(rate.label(), label);
         assert_eq!(rate.numerator(), numerator);
         assert_eq!(rate.denominator(), denominator);
@@ -380,7 +442,10 @@ fn the_timecode_hits_the_broadcast_anchors() {
         Timecode::from_frames(215_784, FrameRate::Fps5994, true).unwrap(),
         hour60
     );
-    assert_eq!(Timecode::from_frames(111_694, FrameRate::Fps30, false).unwrap(), ndf);
+    assert_eq!(
+        Timecode::from_frames(111_694, FrameRate::Fps30, false).unwrap(),
+        ndf
+    );
 }
 
 #[test]
@@ -389,7 +454,11 @@ fn every_frame_of_a_drop_frame_hour_round_trips() {
     // 29.97, and every label in the hour maps back to its own frame.
     for frames in 0..107_892i64 {
         let tc = Timecode::from_frames(frames, FrameRate::Fps2997, true).unwrap();
-        assert_eq!(tc.to_frames(FrameRate::Fps2997).unwrap(), frames, "frame {frames}");
+        assert_eq!(
+            tc.to_frames(FrameRate::Fps2997).unwrap(),
+            frames,
+            "frame {frames}"
+        );
     }
     // The 59.94 family drops four per minute; spot-check its first minutes.
     for frames in 0..20_000i64 {
@@ -416,7 +485,10 @@ fn the_timecode_refuses_what_it_cannot_carry() {
     let mut tc = Timecode::zero(false);
     assert!(tc.validate(FrameRate::Fps25).is_ok());
     tc.frames = 25;
-    assert!(tc.validate(FrameRate::Fps25).is_err(), "frame 25 does not exist at 25 fps");
+    assert!(
+        tc.validate(FrameRate::Fps25).is_err(),
+        "frame 25 does not exist at 25 fps"
+    );
     tc.frames = 23;
     assert!(tc.validate(FrameRate::Fps23976).is_ok());
     tc.minutes = 60;
@@ -489,7 +561,12 @@ fn the_timecode_description_round_trips() {
             rate,
         };
         let bytes = write_timecode_description(&desc).unwrap();
-        assert_eq!(parse_timecode_description(&bytes).unwrap(), desc, "{}", rate.label());
+        assert_eq!(
+            parse_timecode_description(&bytes).unwrap(),
+            desc,
+            "{}",
+            rate.label()
+        );
     }
     // Drop-frame at 23.976: the flag is refused at the writer.
     let bad = TimecodeDescription {
@@ -581,8 +658,14 @@ fn the_smpte_word_carries_the_label() {
 #[test]
 fn the_chapter_index_matches_the_product_writer() {
     let chapters = vec![
-        Chapter { start_ms: 0, label: "Intro".into() },
-        Chapter { start_ms: 1500, label: "Title".into() },
+        Chapter {
+            start_ms: 0,
+            label: "Intro".into(),
+        },
+        Chapter {
+            start_ms: 1500,
+            label: "Title".into(),
+        },
     ];
     let bytes = write_chpl(&chapters).unwrap();
     // Pin the layout independently: the reserved word, the chapter count,
@@ -623,13 +706,25 @@ fn the_chapter_index_matches_the_product_writer() {
 fn the_chapter_index_refuses_disorder_and_provenance() {
     // A chapter list must strictly advance.
     assert!(validate_chapters(&[
-        Chapter { start_ms: 0, label: "A".into() },
-        Chapter { start_ms: 0, label: "B".into() },
+        Chapter {
+            start_ms: 0,
+            label: "A".into()
+        },
+        Chapter {
+            start_ms: 0,
+            label: "B".into()
+        },
     ])
     .is_err());
     assert!(validate_chapters(&[
-        Chapter { start_ms: 1000, label: "A".into() },
-        Chapter { start_ms: 500, label: "B".into() },
+        Chapter {
+            start_ms: 1000,
+            label: "A".into()
+        },
+        Chapter {
+            start_ms: 500,
+            label: "B".into()
+        },
     ])
     .is_err());
     assert!(validate_chapters(&[]).is_ok());
@@ -682,8 +777,14 @@ fn the_chapter_index_refuses_disorder_and_provenance() {
 fn the_chapter_track_round_trips() {
     let track = ChapterTrack {
         chapters: vec![
-            Chapter { start_ms: 0, label: "Intro".into() },
-            Chapter { start_ms: 1500, label: "Title".into() },
+            Chapter {
+                start_ms: 0,
+                label: "Intro".into(),
+            },
+            Chapter {
+                start_ms: 1500,
+                label: "Title".into(),
+            },
         ],
         duration_ms: 10_000,
     };
@@ -728,8 +829,14 @@ fn the_chapter_track_refuses_a_track_that_cannot_play() {
     // The last chapter must finish inside the track.
     let track = ChapterTrack {
         chapters: vec![
-            Chapter { start_ms: 0, label: "Intro".into() },
-            Chapter { start_ms: 1500, label: "Title".into() },
+            Chapter {
+                start_ms: 0,
+                label: "Intro".into(),
+            },
+            Chapter {
+                start_ms: 1500,
+                label: "Title".into(),
+            },
         ],
         duration_ms: 1000,
     };
@@ -833,13 +940,7 @@ fn the_track_name_round_trips() {
     let err = parse_track_name(&binary).unwrap_err();
     assert!(err.contains("text flag"), "{err}");
     // The wrong item type, and a truncated item, are refused.
-    assert!(
-        parse_track_name(&plain_box(
-            b"namz",
-            &full_box(b"data", 0, 1, &plain_body)
-        ))
-        .is_err()
-    );
+    assert!(parse_track_name(&plain_box(b"namz", &full_box(b"data", 0, 1, &plain_body))).is_err());
     let good = write_track_name("Episode One").unwrap();
     assert!(parse_track_name(&good[..8]).is_err());
 }
@@ -850,16 +951,8 @@ fn the_playback_only_verifier_catches_provenance() {
     // The writing application, the geodata, the user identifier and the
     // comment box are all refused, at the top level and nested.
     for tag in [
-        b"\xa9too",
-        b"\xa9xyz",
-        b"\xa9enc",
-        b"\xa9day",
-        b"\xa9cmt",
-        b"\xa9des",
-        b"loci",
-        b"gps ",
-        b"uuid",
-        b"c2pa",
+        b"\xa9too", b"\xa9xyz", b"\xa9enc", b"\xa9day", b"\xa9cmt", b"\xa9des", b"loci", b"gps ",
+        b"uuid", b"c2pa",
     ] {
         let err = verify_playback_only(&plain_box(tag, b"provenance")).unwrap_err();
         assert!(err.contains("forbidden provenance box"), "{err}");

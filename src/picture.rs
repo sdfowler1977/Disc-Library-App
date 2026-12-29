@@ -434,8 +434,7 @@ fn key_settings(
     crate::chroma_key::Settings,
     Option<crate::memory_budget::DispatchLease>,
 )> {
-    let (settings, lease) =
-        crate::chroma_key::Settings::from_json_with_policy_leased(x, policy)?;
+    let (settings, lease) = crate::chroma_key::Settings::from_json_with_policy_leased(x, policy)?;
     settings.validate()?;
     Ok((settings, lease))
 }
@@ -690,9 +689,8 @@ fn stream_ppm_to_ppm_key(
                 f64::from(src[2]) / 255.0,
             );
         }
-        let part = crate::chroma_key::try_key_with_policy(
-            pixel_slice, width, rows, settings, policy,
-        )?;
+        let part =
+            crate::chroma_key::try_key_with_policy(pixel_slice, width, rows, settings, policy)?;
         merged = Some(match merged {
             Some(mut into) => {
                 crate::chroma_key::merge_reports(&mut into, &part);
@@ -908,10 +906,10 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let count = frame
                 .width
                 .checked_mul(frame.height)
@@ -997,8 +995,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -1073,10 +1070,8 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                         let q = [rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]];
                         let level = f64::from(q[3]) / 255.0;
                         rgba[dst] = (f64::from(q[0]) * level).round().clamp(0.0, 255.0) as u8;
-                        rgba[dst + 1] =
-                            (f64::from(q[1]) * level).round().clamp(0.0, 255.0) as u8;
-                        rgba[dst + 2] =
-                            (f64::from(q[2]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 1] = (f64::from(q[1]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 2] = (f64::from(q[2]) * level).round().clamp(0.0, 255.0) as u8;
                     }
                     rgba.truncate(pixel_count * 3);
                     rgba
@@ -1422,7 +1417,9 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     };
     let mut clip = if compressed_audio.is_some() {
         crate::footage::read_picture_only(source)?
-    } else { crate::footage::read(source)? };
+    } else {
+        crate::footage::read(source)?
+    };
     if clip.width == 0 || clip.height == 0 || clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
@@ -1646,8 +1643,14 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         }
         _ => return Err(format!("Unknown picture operation: {name}")),
     }
-    crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
-        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref(), None)?;
+    crate::footage::write_with_audio(
+        output,
+        &clip,
+        integer(x, "bitrate_kbps", 8000)?,
+        &crate::media_pipeline::types::MediaTags::default(),
+        compressed_audio.as_deref(),
+        None,
+    )?;
     Ok(
         json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
     )
@@ -1777,7 +1780,9 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
         let get = |key: &str| -> Option<&Value> {
             if flat {
-                value.get(&format!("timecode_{key}")).or_else(|| value.get(key))
+                value
+                    .get(&format!("timecode_{key}"))
+                    .or_else(|| value.get(key))
             } else {
                 value.get(key)
             }
@@ -1802,7 +1807,9 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         let component = |key: &str| -> R<u8> {
             match get(key) {
                 None => Ok(0),
-                Some(value) => value.as_u64().and_then(|n| u8::try_from(n).ok())
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
                     .ok_or_else(|| format!("Invalid timecode {key}")),
             }
         };

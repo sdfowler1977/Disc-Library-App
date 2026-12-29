@@ -140,8 +140,8 @@ pub struct AutotagRequest {
 /// reports what happened. Invalid input is refused with the reason and
 /// writes nothing.
 pub fn operation(input: &Value) -> R<Value> {
-    let request: AutotagRequest = serde_json::from_value(input.clone())
-        .map_err(|error| format!("{CONTEXT}: {error}"))?;
+    let request: AutotagRequest =
+        serde_json::from_value(input.clone()).map_err(|error| format!("{CONTEXT}: {error}"))?;
     validate_values(&request)?;
     let action = request.action.as_deref().unwrap_or("status");
     if !ACTIONS.contains(&action) {

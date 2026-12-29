@@ -10,11 +10,11 @@
 #![cfg(target_os = "linux")]
 #![allow(improper_ctypes_definitions)]
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::collections::VecDeque;
 
 type Ptr = *mut c_void;
 
@@ -130,24 +130,22 @@ struct SpaInterface {
 #[repr(C)]
 struct PwCoreMethods {
     version: u32,
-    add_listener: Option<
-        unsafe extern "C" fn(Ptr, Ptr, *const PwCoreEvents, Ptr) -> c_int,
-    >,
+    add_listener: Option<unsafe extern "C" fn(Ptr, Ptr, *const PwCoreEvents, Ptr) -> c_int>,
     hello: Option<unsafe extern "C" fn(Ptr, u32) -> c_int>,
     sync: Option<unsafe extern "C" fn(Ptr, u32, c_int) -> c_int>,
     pong: Option<unsafe extern "C" fn(Ptr, u32, c_int) -> c_int>,
     error: Option<unsafe extern "C" fn(Ptr, u32, c_int, c_int, *const c_char) -> c_int>,
     get_registry: Option<unsafe extern "C" fn(Ptr, u32, usize) -> Ptr>,
-    create_object: Option<unsafe extern "C" fn(Ptr, *const c_char, *const c_char, u32, *const c_void, usize) -> Ptr>,
+    create_object: Option<
+        unsafe extern "C" fn(Ptr, *const c_char, *const c_char, u32, *const c_void, usize) -> Ptr,
+    >,
     destroy: Option<unsafe extern "C" fn(Ptr, Ptr) -> c_int>,
 }
 
 #[repr(C)]
 struct PwRegistryMethods {
     version: u32,
-    add_listener: Option<
-        unsafe extern "C" fn(Ptr, Ptr, *const PwRegistryEvents, Ptr) -> c_int,
-    >,
+    add_listener: Option<unsafe extern "C" fn(Ptr, Ptr, *const PwRegistryEvents, Ptr) -> c_int>,
     bind: Option<unsafe extern "C" fn(Ptr, u32, *const c_char, u32, usize) -> Ptr>,
     destroy: Option<unsafe extern "C" fn(Ptr, u32) -> c_int>,
 }
@@ -155,17 +153,13 @@ struct PwRegistryMethods {
 #[repr(C)]
 struct PwClientMethods {
     version: u32,
-    add_listener: Option<
-        unsafe extern "C" fn(Ptr, Ptr, *const PwClientEvents, Ptr) -> c_int,
-    >,
+    add_listener: Option<unsafe extern "C" fn(Ptr, Ptr, *const PwClientEvents, Ptr) -> c_int>,
 }
 
 #[repr(C)]
 struct PwNodeMethods {
     version: u32,
-    add_listener: Option<
-        unsafe extern "C" fn(Ptr, Ptr, *const PwNodeEvents, Ptr) -> c_int,
-    >,
+    add_listener: Option<unsafe extern "C" fn(Ptr, Ptr, *const PwNodeEvents, Ptr) -> c_int>,
     subscribe_params: Option<unsafe extern "C" fn(Ptr, *mut u32, u32) -> c_int>,
     enum_params: Option<unsafe extern "C" fn(Ptr, c_int, u32, u32, u32, *const u8) -> c_int>,
     set_param: Option<unsafe extern "C" fn(Ptr, u32, u32, *const u8) -> c_int>,
@@ -175,9 +169,7 @@ struct PwNodeMethods {
 #[repr(C)]
 struct PwMetadataMethods {
     version: u32,
-    add_listener: Option<
-        unsafe extern "C" fn(Ptr, Ptr, *const PwMetadataEvents, Ptr) -> c_int,
-    >,
+    add_listener: Option<unsafe extern "C" fn(Ptr, Ptr, *const PwMetadataEvents, Ptr) -> c_int>,
     set_property: Option<
         unsafe extern "C" fn(Ptr, u32, *const c_char, *const c_char, *const c_char) -> c_int,
     >,
@@ -228,8 +220,7 @@ struct PwCoreEvents {
 #[repr(C)]
 struct PwRegistryEvents {
     version: u32,
-    global:
-        Option<unsafe extern "C" fn(Ptr, u32, u32, *const c_char, u32, *const SpaDict)>,
+    global: Option<unsafe extern "C" fn(Ptr, u32, u32, *const c_char, u32, *const SpaDict)>,
     global_remove: Option<unsafe extern "C" fn(Ptr, u32)>,
 }
 
@@ -395,9 +386,7 @@ fn pipewire() -> Result<&'static Api, String> {
         return Ok(api);
     }
     // SAFETY: the name is a NUL-terminated static literal.
-    let api = Api::load(unsafe {
-        std::ffi::CStr::from_bytes_with_nul_unchecked(LIBPIPEWIRE)
-    })?;
+    let api = Api::load(unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(LIBPIPEWIRE) })?;
     // SAFETY: null argc/argv select the environment defaults. Initialization is
     // serialized and a failed load does not prevent a later retry.
     unsafe { (api.pw_init)(std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -621,9 +610,7 @@ fn parse_audio_format_pod(pod_bytes: &[u8]) -> Option<(u32, u32, u32)> {
         };
         match key {
             SPA_FORMAT_AUDIO_FORMAT if eff == SPA_TYPE_ID => fmt = rd_u32(val, 0),
-            SPA_FORMAT_AUDIO_RATE if eff == SPA_TYPE_INT => {
-                rate = rd_i32(val, 0).map(|v| v as u32)
-            }
+            SPA_FORMAT_AUDIO_RATE if eff == SPA_TYPE_INT => rate = rd_i32(val, 0).map(|v| v as u32),
             SPA_FORMAT_AUDIO_CHANNELS if eff == SPA_TYPE_INT => {
                 channels = rd_i32(val, 0).map(|v| v as u32)
             }
@@ -824,8 +811,11 @@ impl Connection {
             if thread_loop.is_null() {
                 return Err("pw_thread_loop_new failed".to_string());
             }
-            let context =
-                (api.pw_context_new)((api.pw_thread_loop_get_loop)(thread_loop), std::ptr::null_mut(), 0);
+            let context = (api.pw_context_new)(
+                (api.pw_thread_loop_get_loop)(thread_loop),
+                std::ptr::null_mut(),
+                0,
+            );
             if context.is_null() {
                 (api.pw_thread_loop_destroy)(thread_loop);
                 return Err("pw_context_new failed".to_string());
@@ -1433,8 +1423,12 @@ pub fn enumerate() -> Result<Vec<AudioDeviceInfo>, String> {
         });
     }
     devices.sort_by(|a, b| {
-        (b.is_default, a.kind.label(), &a.name, a.node_id)
-            .cmp(&(a.is_default, b.kind.label(), &b.name, b.node_id))
+        (b.is_default, a.kind.label(), &a.name, a.node_id).cmp(&(
+            a.is_default,
+            b.kind.label(),
+            &b.name,
+            b.node_id,
+        ))
     });
     devices.dedup_by_key(|d| d.node_id);
     drop(conn);
@@ -1470,7 +1464,12 @@ struct Mix {
 }
 
 impl Mix {
-    fn new(count: usize, sample_rate: u32, channels: u16, limit: Option<usize>) -> Result<Self, String> {
+    fn new(
+        count: usize,
+        sample_rate: u32,
+        channels: u16,
+        limit: Option<usize>,
+    ) -> Result<Self, String> {
         if count == 0 {
             return Err("desktop audio needs at least one source".into());
         }
@@ -1521,9 +1520,7 @@ impl Mix {
 
     fn extend(&mut self, end: usize) -> Result<(), &'static str> {
         if self.limit.is_some_and(|limit| end > limit) {
-            return Err(
-                "desktop audio queue overflow: the reader fell behind the capture budget",
-            );
+            return Err("desktop audio queue overflow: the reader fell behind the capture budget");
         }
         let len = self.samples.len();
         if end > self.samples.capacity() {
@@ -1662,9 +1659,7 @@ unsafe extern "C" fn on_stream_param_changed(data: Ptr, id: u32, param: *const u
     let expected_channels = mix.channels as u32;
     match pod_bytes(param).and_then(parse_audio_format_pod) {
         Some((
-            fmt @ (SPA_AUDIO_FORMAT_F32_LE
-            | SPA_AUDIO_FORMAT_S32_LE
-            | SPA_AUDIO_FORMAT_S16_LE),
+            fmt @ (SPA_AUDIO_FORMAT_F32_LE | SPA_AUDIO_FORMAT_S32_LE | SPA_AUDIO_FORMAT_S16_LE),
             rate,
             channels,
         )) if rate == expected_rate && channels == expected_channels => {
@@ -1728,11 +1723,11 @@ unsafe fn receive(tap: &Tap, buffer: *mut PwBuffer) -> Result<(), &'static str> 
     }
     // SAFETY: the bounds above apply to both the provided and mapped planes.
     let raw = std::slice::from_raw_parts(ptr.add(offset), size);
-    let result = tap.mix.lock().unwrap_or_else(|e| e.into_inner()).mix(
-        tap.index,
-        raw,
-        chunk.flags & 2 != 0,
-    );
+    let result =
+        tap.mix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mix(tap.index, raw, chunk.flags & 2 != 0);
     if let Some((mapped, len)) = mapping {
         // SAFETY: the mapping came from this function's own mmap call.
         unsafe { munmap(mapped, len) };
@@ -1912,7 +1907,9 @@ impl DesktopCapture {
             .max()
             .unwrap_or(CAPTURE_CHANNELS);
         let sample_rate = requested_rate.filter(|&r| r > 0).unwrap_or(native_rate);
-        let channels = requested_channels.filter(|&c| c > 0).unwrap_or(native_channels);
+        let channels = requested_channels
+            .filter(|&c| c > 0)
+            .unwrap_or(native_channels);
         let mix = Arc::new(Mutex::new(Mix::new(
             ids.len(),
             sample_rate,
@@ -1937,7 +1934,9 @@ impl DesktopCapture {
         // Connect all taps under one loop lock. No callback can race a
         // partially populated tap table, including when a later bind fails.
         capture.conn.lock();
-        let result = targets.iter().try_for_each(|target| capture.connect_tap(target));
+        let result = targets
+            .iter()
+            .try_for_each(|target| capture.connect_tap(target));
         capture.conn.unlock();
         result?;
         let deadline = std::time::Instant::now() + NEGOTIATION_TIMEOUT;
@@ -2009,9 +2008,8 @@ impl DesktopCapture {
             }
         }
         // SAFETY: the loop is locked. pw_stream_new takes ownership of props.
-        let stream = unsafe {
-            (api.pw_stream_new)(self.conn.core, c"Desktop audio".as_ptr(), props)
-        };
+        let stream =
+            unsafe { (api.pw_stream_new)(self.conn.core, c"Desktop audio".as_ptr(), props) };
         if stream.is_null() {
             return Err(format!(
                 "could not create a capture stream for node {}",

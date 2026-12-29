@@ -139,8 +139,7 @@ pub fn reduce_rational(num: u32, den: u32) -> (u32, u32) {
 pub type ClipReaderFn = fn(&Path) -> R<StabilizationClip>;
 
 /// Encodes and writes a stabilised program to the destination path.
-pub type ProgramWriterFn =
-    fn(&Path, &StabilizedVideo, &[HostAudioTrack], u32, u32) -> R<()>;
+pub type ProgramWriterFn = fn(&Path, &StabilizedVideo, &[HostAudioTrack], u32, u32) -> R<()>;
 
 static CLIP_READER: OnceLock<ClipReaderFn> = OnceLock::new();
 static PROGRAM_WRITER: OnceLock<ProgramWriterFn> = OnceLock::new();
@@ -165,10 +164,9 @@ fn clip_reader() -> R<ClipReaderFn> {
 }
 
 fn program_writer() -> R<ProgramWriterFn> {
-    PROGRAM_WRITER
-        .get()
-        .copied()
-        .ok_or_else(|| "The video stabilisation operation has no program writer registered".to_owned())
+    PROGRAM_WRITER.get().copied().ok_or_else(|| {
+        "The video stabilisation operation has no program writer registered".to_owned()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -582,8 +580,7 @@ fn parse_request(input: &Value) -> R<Request> {
     let output = path_of(input, "output")?.ok_or("The request carries no output")?;
     let defaults = StabilizationParams::default();
     let params = StabilizationParams {
-        smoothing_window: count_of(input, "smoothing_window")?
-            .unwrap_or(defaults.smoothing_window),
+        smoothing_window: count_of(input, "smoothing_window")?.unwrap_or(defaults.smoothing_window),
         strength: number_of(input, "strength")?.unwrap_or(defaults.strength),
         max_shift: number_of(input, "max_shift")?.unwrap_or(defaults.max_shift),
         border: choice_of(input, "border", &BORDERS)?
@@ -596,16 +593,14 @@ fn parse_request(input: &Value) -> R<Request> {
             .unwrap_or(defaults.estimator),
         block_size: count_of(input, "block_size")?.unwrap_or(defaults.block_size),
         search_range: count_of(input, "search_range")?.unwrap_or(defaults.search_range),
-        estimator_scale: count_of(input, "estimator_scale")?
-            .unwrap_or(defaults.estimator_scale),
+        estimator_scale: count_of(input, "estimator_scale")?.unwrap_or(defaults.estimator_scale),
         workers: validate_workers(input)?,
     };
     Ok(Request {
         source,
         output,
         params,
-        bitrate_kbps: count_of_u32(input, "bitrate_kbps")?
-            .unwrap_or(DEFAULT_BITRATE_KBPS),
+        bitrate_kbps: count_of_u32(input, "bitrate_kbps")?.unwrap_or(DEFAULT_BITRATE_KBPS),
         audio_bitrate_kbps: count_of_u32(input, "audio_bitrate_kbps")?
             .unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS),
     })
@@ -685,7 +680,10 @@ fn pass1_working_bytes(
         0
     };
     let per_worker_block = if params.estimator != Estimator::Phase {
-        let bs = params.block_size.min(working_width.min(working_height)).max(1);
+        let bs = params
+            .block_size
+            .min(working_width.min(working_height))
+            .max(1);
         let grid = ((working_width / bs) as u64)
             .checked_mul((working_height / bs) as u64)
             .ok_or("Block grid overflows memory accounting")?;
@@ -704,8 +702,11 @@ fn pass1_working_bytes(
     // growing motion table has its own lease and overlaps these results.
     let batch_tables = (batch_pairs as u64)
         .checked_mul(std::mem::size_of::<PairMotion>() as u64)
-        .and_then(|n| n.checked_add((batch_pairs as u64 + 1)
-            .checked_mul(std::mem::size_of::<Vec<f64>>() as u64)?))
+        .and_then(|n| {
+            n.checked_add(
+                (batch_pairs as u64 + 1).checked_mul(std::mem::size_of::<Vec<f64>>() as u64)?,
+            )
+        })
         .ok_or("Pass-1 batch table byte count overflows memory accounting")?;
     convert_scratch
         .checked_add(batch_tables)
@@ -822,7 +823,12 @@ pub fn rgb24_luma(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// Box-average downsample of one luma plane by an integer scale.
-fn downsample_luma(luma: &[u8], width: usize, height: usize, scale: usize) -> (Vec<u8>, usize, usize) {
+fn downsample_luma(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> (Vec<u8>, usize, usize) {
     let out_width = width.div_ceil(scale);
     let out_height = height.div_ceil(scale);
     let mut out = vec![0u8; out_width * out_height];
@@ -865,8 +871,7 @@ fn normalize_luma(luma: &[u8]) -> Vec<f64> {
     if deviation <= 1e-9 {
         return vec![0.0; count];
     }
-    luma
-        .iter()
+    luma.iter()
         .map(|v| (f64::from(*v) - mean) / deviation)
         .collect()
 }
@@ -1137,7 +1142,9 @@ fn block_matching(
     let inliers = samples
         .iter()
         .filter(|sample| {
-            sample.confidence > 0.01 && (sample.x - median.0).abs() <= 1.5 && (sample.y - median.1).abs() <= 1.5
+            sample.confidence > 0.01
+                && (sample.x - median.0).abs() <= 1.5
+                && (sample.y - median.1).abs() <= 1.5
         })
         .count();
     let mean_confidence: f64 =
@@ -1242,20 +1249,12 @@ fn match_block(
     };
     let (bdx, bdy, best_cost) = best;
     let offset_x = if bdx - 1 >= low_x && bdx + 1 <= high_x {
-        parabola(
-            sad(bdx - 1, bdy),
-            best_cost,
-            sad(bdx + 1, bdy),
-        )
+        parabola(sad(bdx - 1, bdy), best_cost, sad(bdx + 1, bdy))
     } else {
         0.0
     };
     let offset_y = if bdy - 1 >= low_y && bdy + 1 <= high_y {
-        parabola(
-            sad(bdx, bdy - 1),
-            best_cost,
-            sad(bdx, bdy + 1),
-        )
+        parabola(sad(bdx, bdy - 1), best_cost, sad(bdx, bdy + 1))
     } else {
         0.0
     };
@@ -1322,13 +1321,25 @@ fn fuse_pair(
 ///
 /// Both estimators run at their default tuning and the stronger measurement
 /// wins; a positive x means the content moved right between the pictures.
-pub fn measure_pair_motion(previous: &[u8], next: &[u8], width: usize, height: usize) -> (f64, f64) {
+pub fn measure_pair_motion(
+    previous: &[u8],
+    next: &[u8],
+    width: usize,
+    height: usize,
+) -> (f64, f64) {
     let luma_a = rgb24_luma(previous, width, height);
     let luma_b = rgb24_luma(next, width, height);
     let norm_a = normalize_luma(&luma_a);
     let norm_b = normalize_luma(&luma_b);
     let phase = phase_correlation(&norm_a, &norm_b, width, height);
-    let block = block_matching(&norm_a, &norm_b, width, height, DEFAULT_BLOCK_SIZE, DEFAULT_SEARCH_RANGE);
+    let block = block_matching(
+        &norm_a,
+        &norm_b,
+        width,
+        height,
+        DEFAULT_BLOCK_SIZE,
+        DEFAULT_SEARCH_RANGE,
+    );
     let motion = fuse_pair(Estimator::Both, phase, block, 1);
     (motion.x, motion.y)
 }
@@ -1649,36 +1660,33 @@ fn measure_batch(
     let mut measured = vec![PairMotion::default(); pairs];
     std::thread::scope(|scope| -> R<()> {
         for (index, output) in measured.chunks_mut(chunk).enumerate() {
-            std::thread::Builder::new().spawn_scoped(scope, move || {
-                for (offset, result) in output.iter_mut().enumerate() {
-                    let pair = index * chunk + offset;
-                    let a = &planes[pair];
-                    let b = &planes[pair + 1];
-                    let phase = if params.estimator != Estimator::Block {
-                        phase_correlation(a, b, working_width, working_height)
-                    } else {
-                        None
-                    };
-                    let block = if params.estimator != Estimator::Phase {
-                        block_matching(
-                            a,
-                            b,
-                            working_width,
-                            working_height,
-                            params.block_size,
-                            params.search_range,
-                        )
-                    } else {
-                        None
-                    };
-                    *result = fuse_pair(
-                        params.estimator,
-                        phase,
-                        block,
-                        params.estimator_scale,
-                    );
-                }
-            }).map_err(|e| format!("Cannot start motion measurement: {e}"))?;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for (offset, result) in output.iter_mut().enumerate() {
+                        let pair = index * chunk + offset;
+                        let a = &planes[pair];
+                        let b = &planes[pair + 1];
+                        let phase = if params.estimator != Estimator::Block {
+                            phase_correlation(a, b, working_width, working_height)
+                        } else {
+                            None
+                        };
+                        let block = if params.estimator != Estimator::Phase {
+                            block_matching(
+                                a,
+                                b,
+                                working_width,
+                                working_height,
+                                params.block_size,
+                                params.search_range,
+                            )
+                        } else {
+                            None
+                        };
+                        *result = fuse_pair(params.estimator, phase, block, params.estimator_scale);
+                    }
+                })
+                .map_err(|e| format!("Cannot start motion measurement: {e}"))?;
         }
         Ok(())
     })?;
@@ -1722,20 +1730,30 @@ fn warp_batch_parallel(
     let mut output = Vec::with_capacity(frames.len());
     for _ in frames {
         let mut dest = Vec::new();
-        dest.try_reserve_exact(frame_len).map_err(|e| format!("Cannot allocate warped picture: {e}"))?;
+        dest.try_reserve_exact(frame_len)
+            .map_err(|e| format!("Cannot allocate warped picture: {e}"))?;
         dest.resize(frame_len, 0);
         output.push(dest);
     }
     std::thread::scope(|scope| -> R<()> {
         for (group, targets) in output.chunks_mut(chunk).enumerate() {
-            std::thread::Builder::new().spawn_scoped(scope, move || {
-                for (offset, dest) in targets.iter_mut().enumerate() {
-                    let index = group * chunk + offset;
-                    warp_frame(
-                        &frames[index], width, height, dest, corr[index], rolls[index], border, plan,
-                    );
-                }
-            }).map_err(|e| format!("Cannot start picture warp: {e}"))?;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for (offset, dest) in targets.iter_mut().enumerate() {
+                        let index = group * chunk + offset;
+                        warp_frame(
+                            &frames[index],
+                            width,
+                            height,
+                            dest,
+                            corr[index],
+                            rolls[index],
+                            border,
+                            plan,
+                        );
+                    }
+                })
+                .map_err(|e| format!("Cannot start picture warp: {e}"))?;
         }
         Ok(())
     })?;
@@ -1818,8 +1836,13 @@ fn stabilize_core(
                 ));
             }
             next_frame += take;
-            let batch_motions =
-                measure_batch(params, &planes, working_width, working_height, active_workers)?;
+            let batch_motions = measure_batch(
+                params,
+                &planes,
+                working_width,
+                working_height,
+                active_workers,
+            )?;
             for m in batch_motions {
                 motions.push(m)?;
             }
@@ -1896,10 +1919,7 @@ pub fn stabilize_frames(
 
 /// Runs the video stabilisation operation over a streaming host in two passes
 /// with bounded batch memory and exact live-buffer accounting.
-pub fn stabilize_streaming(
-    input: &Value,
-    host: &dyn StreamingHost,
-) -> R<Value> {
+pub fn stabilize_streaming(input: &Value, host: &dyn StreamingHost) -> R<Value> {
     let started = Instant::now();
     let request = parse_request(input)?;
     validate_paths(&request)?;
@@ -1941,11 +1961,7 @@ fn validate_paths(request: &Request) -> R<()> {
     Ok(())
 }
 
-fn run_streaming(
-    request: Request,
-    host: &dyn StreamingHost,
-    started: Instant,
-) -> R<Value> {
+fn run_streaming(request: Request, host: &dyn StreamingHost, started: Instant) -> R<Value> {
     let info = host.probe(&request.source)?;
     let _timing = reserve_scoped(
         "video_stabilizer:source_timing",
@@ -1953,11 +1969,7 @@ fn run_streaming(
     )?;
     let width = info.width;
     let height = info.height;
-    if width < MIN_PICTURE_EDGE
-        || height < MIN_PICTURE_EDGE
-        || width % 2 != 0
-        || height % 2 != 0
-    {
+    if width < MIN_PICTURE_EDGE || height < MIN_PICTURE_EDGE || width % 2 != 0 || height % 2 != 0 {
         return Err(format!(
             "The source picture is {width}x{height}, which the encoder needs at {MIN_PICTURE_EDGE} pixels along each even edge"
         ));
@@ -1985,8 +1997,7 @@ fn run_streaming(
     // Pass one: stream frames one by one, immediately discarding RGB24 and u8
     // luma planes after computing each normalized f64 working plane, and
     // measuring motion in bounded batches.
-    let mut motions: AccountedVec<PairMotion> =
-        AccountedVec::new("video_stabilizer:motions", yolo);
+    let mut motions: AccountedVec<PairMotion> = AccountedVec::new("video_stabilizer:motions", yolo);
     let mut frame_count = 0usize;
     {
         let mut reader = host.open_reader(&request.source)?;
@@ -2014,12 +2025,8 @@ fn run_streaming(
                 return Err("A source picture carries the wrong byte count".into());
             }
             frame_count += 1;
-            let normalized = rgb24_to_normalized_working(
-                &rgb,
-                width,
-                height,
-                request.params.estimator_scale,
-            );
+            let normalized =
+                rgb24_to_normalized_working(&rgb, width, height, request.params.estimator_scale);
             drop(rgb);
             planes.push(normalized);
             if planes.len() > batch_pairs {
@@ -2068,7 +2075,12 @@ fn run_streaming(
     let mut trajectory_lease = reserve_scoped("video_stabilizer:trajectory", traj_bytes)?;
     let path = camera_path(motions.as_slice());
     let smooth = smooth_path(&path, request.params.smoothing_window);
-    let corr = corrections(&path, &smooth, request.params.strength, request.params.max_shift);
+    let corr = corrections(
+        &path,
+        &smooth,
+        request.params.strength,
+        request.params.max_shift,
+    );
     let rolls = compute_rolls(motions.as_slice(), fps, &request.params);
     let summary = EvidenceSummary::from_parts(motions.as_slice(), &corr);
     drop(path);
@@ -2175,11 +2187,7 @@ pub fn operation(input: &Value) -> R<Value> {
     let clip = reader(&request.source)?;
     let width = clip.width;
     let height = clip.height;
-    if width < MIN_PICTURE_EDGE
-        || height < MIN_PICTURE_EDGE
-        || width % 2 != 0
-        || height % 2 != 0
-    {
+    if width < MIN_PICTURE_EDGE || height < MIN_PICTURE_EDGE || width % 2 != 0 || height % 2 != 0 {
         return Err(format!(
             "The source picture is {width}x{height}, which the encoder needs at {MIN_PICTURE_EDGE} pixels along each even edge"
         ));
@@ -2196,13 +2204,7 @@ pub fn operation(input: &Value) -> R<Value> {
     }
     let fps = reduce_rational(clip.fps.0, clip.fps.1);
 
-    let (stabilized, evidence) = stabilize_core(
-        &clip.frames,
-        width,
-        height,
-        fps,
-        &request.params,
-    )?;
+    let (stabilized, evidence) = stabilize_core(&clip.frames, width, height, fps, &request.params)?;
     let video = StabilizedVideo {
         width,
         height,
@@ -2381,7 +2383,9 @@ mod tests {
     }
 
     fn to_rgb(gray: &[u8]) -> Vec<u8> {
-        gray.iter().flat_map(|&value| [value, value, value]).collect()
+        gray.iter()
+            .flat_map(|&value| [value, value, value])
+            .collect()
     }
 
     /// The picture whose content moved by (dx, dy), sampled on a torus so
@@ -2391,8 +2395,7 @@ mod tests {
             .map(|y| {
                 (0..width)
                     .map(|x| {
-                        let sx =
-                            (((x as i64 - dx) % width as i64) + width as i64) % width as i64;
+                        let sx = (((x as i64 - dx) % width as i64) + width as i64) % width as i64;
                         let sy =
                             (((y as i64 - dy) % height as i64) + height as i64) % height as i64;
                         gray[sy as usize * width + sx as usize]
@@ -2490,9 +2493,15 @@ mod tests {
         let (width, height) = (64, 48);
         let a = texture(width, height);
         let b = shifted(&a, width, height, 3, -2);
-        let peak =
-            block_matching(&normalize_luma(&a), &normalize_luma(&b), width, height, 8, 8)
-                .expect("a block peak");
+        let peak = block_matching(
+            &normalize_luma(&a),
+            &normalize_luma(&b),
+            width,
+            height,
+            8,
+            8,
+        )
+        .expect("a block peak");
         assert!((peak.x - 3.0).abs() < 0.6, "x is {}", peak.x);
         assert!((peak.y + 2.0).abs() < 0.6, "y is {}", peak.y);
     }
@@ -2507,21 +2516,41 @@ mod tests {
 
     #[test]
     fn fuse_pair_takes_the_stronger_estimator_and_scales_it() {
-        let phase = PhasePeak { x: 2.0, y: 1.0, confidence: 0.9 };
-        let block = PhasePeak { x: 5.0, y: 5.0, confidence: 0.4 };
+        let phase = PhasePeak {
+            x: 2.0,
+            y: 1.0,
+            confidence: 0.9,
+        };
+        let block = PhasePeak {
+            x: 5.0,
+            y: 5.0,
+            confidence: 0.4,
+        };
         let both = fuse_pair(Estimator::Both, Some(phase), Some(block), 2);
         assert!(both.measured && both.phase_won);
         assert_eq!((both.x, both.y), (4.0, 2.0));
 
-        let weak_phase = PhasePeak { x: 2.0, y: 1.0, confidence: 0.2 };
-        let strong_block = PhasePeak { x: 5.0, y: 5.0, confidence: 0.8 };
+        let weak_phase = PhasePeak {
+            x: 2.0,
+            y: 1.0,
+            confidence: 0.2,
+        };
+        let strong_block = PhasePeak {
+            x: 5.0,
+            y: 5.0,
+            confidence: 0.8,
+        };
         let fused = fuse_pair(Estimator::Both, Some(weak_phase), Some(strong_block), 1);
         assert!(fused.measured && !fused.phase_won);
         assert_eq!((fused.x, fused.y), (5.0, 5.0));
 
         let phase_only = fuse_pair(
             Estimator::Phase,
-            Some(PhasePeak { x: 2.0, y: 1.0, confidence: 0.9 }),
+            Some(PhasePeak {
+                x: 2.0,
+                y: 1.0,
+                confidence: 0.9,
+            }),
             None,
             1,
         );
@@ -2544,9 +2573,24 @@ mod tests {
     #[test]
     fn camera_path_accumulates_the_pair_motions() {
         let motions = vec![
-            PairMotion { x: 2.0, y: 0.0, measured: true, phase_won: true },
-            PairMotion { x: -1.0, y: 3.0, measured: true, phase_won: false },
-            PairMotion { x: 0.5, y: 0.0, measured: false, phase_won: false },
+            PairMotion {
+                x: 2.0,
+                y: 0.0,
+                measured: true,
+                phase_won: true,
+            },
+            PairMotion {
+                x: -1.0,
+                y: 3.0,
+                measured: true,
+                phase_won: false,
+            },
+            PairMotion {
+                x: 0.5,
+                y: 0.0,
+                measured: false,
+                phase_won: false,
+            },
         ];
         let path = camera_path(&motions);
         assert_eq!(path[0], (0.0, 0.0));
@@ -2649,7 +2693,10 @@ mod tests {
         );
         assert_eq!(sheared[(0 * width + 18) * 3], 255);
         assert_eq!(sheared[(0 * width + 16) * 3], 0);
-        assert!(sheared[(31 * width + 14) * 3] >= 200, "the bottom row shear");
+        assert!(
+            sheared[(31 * width + 14) * 3] >= 200,
+            "the bottom row shear"
+        );
         assert_eq!(sheared[(31 * width + 16) * 3], 0);
 
         let mut straight = vec![0u8; width * height * 3];
@@ -2711,8 +2758,7 @@ mod tests {
             strength: 0.0,
             ..StabilizationParams::default()
         };
-        let video =
-            stabilize_frames(&frames, width, height, (30, 1), &params).expect("stabilize");
+        let video = stabilize_frames(&frames, width, height, (30, 1), &params).expect("stabilize");
         assert_eq!(video.width, width);
         assert_eq!(video.height, height);
         assert_eq!(video.fps, (30, 1));
@@ -2727,7 +2773,10 @@ mod tests {
         let (width, height) = (64, 48);
         let frames = jitter_frames(width, height, &[0, 2, 0, 2, 0, 2, 0, 2]);
         let input_rms = measured_rms(&frames, width, height);
-        assert!(input_rms > 1.5, "the test material must carry jitter: {input_rms}");
+        assert!(
+            input_rms > 1.5,
+            "the test material must carry jitter: {input_rms}"
+        );
 
         for border in [Border::Crop, Border::Zoom] {
             let params = StabilizationParams {
@@ -2756,7 +2805,9 @@ mod tests {
         assert!(error.contains("shaky"), "{error}");
 
         let traversal = json!({"source": "../in.mp4", "output": "out.mp4"});
-        assert!(validate_request(&traversal).unwrap_err().contains("traversal"));
+        assert!(validate_request(&traversal)
+            .unwrap_err()
+            .contains("traversal"));
 
         let missing = json!({"source": "in.mp4"});
         assert!(validate_request(&missing).unwrap_err().contains("output"));
@@ -2869,8 +2920,18 @@ mod tests {
         };
         let evidence = StabilizationEvidence {
             motions: vec![
-                PairMotion { x: 1.0, y: 0.0, measured: true, phase_won: true },
-                PairMotion { x: 0.0, y: 0.0, measured: false, phase_won: false },
+                PairMotion {
+                    x: 1.0,
+                    y: 0.0,
+                    measured: true,
+                    phase_won: true,
+                },
+                PairMotion {
+                    x: 0.0,
+                    y: 0.0,
+                    measured: false,
+                    phase_won: false,
+                },
             ],
             corrections: vec![(1.0, 0.0), (0.0, 0.0)],
             estimator_mix: (1, 0),
@@ -3061,7 +3122,10 @@ mod tests {
         let def_16 = json!({"workers": 16});
         assert!(validate_defaults(&def_16).is_ok());
 
-        assert_eq!(resolve_workers(0).unwrap(), crate::memory_budget::host_cpu_cores());
+        assert_eq!(
+            resolve_workers(0).unwrap(),
+            crate::memory_budget::host_cpu_cores()
+        );
         assert_eq!(resolve_workers(12).unwrap(), 12);
     }
 
@@ -3078,11 +3142,12 @@ mod tests {
         let bytes = pass1_working_bytes(w, h, w, h, &params, 5, 3).unwrap();
         let expected = w * h * (4 + 6 * size_of::<f64>())
             + 3 * grid * (size_of::<BlockSample>() + size_of::<f64>())
-            + 6 * size_of::<Vec<f64>>() + 5 * size_of::<PairMotion>();
+            + 6 * size_of::<Vec<f64>>()
+            + 5 * size_of::<PairMotion>();
         assert_eq!(bytes, expected as u64);
-        let planes: Vec<_> = (0..6).map(|i| {
-            (0..w * h).map(|p| ((p + i) % 71) as f64).collect()
-        }).collect();
+        let planes: Vec<_> = (0..6)
+            .map(|i| (0..w * h).map(|p| ((p + i) % 71) as f64).collect())
+            .collect();
         let serial = measure_batch(&params, &planes, w, h, 1).unwrap();
         let parallel = measure_batch(&params, &planes, w, h, 3).unwrap();
         assert_eq!(parallel.len(), 5);
@@ -3234,7 +3299,11 @@ mod tests {
         )
         .expect("streaming stabilisation succeeds");
 
-        assert_eq!(host.readers_opened.load(Ordering::SeqCst), 2, "two streaming passes");
+        assert_eq!(
+            host.readers_opened.load(Ordering::SeqCst),
+            2,
+            "two streaming passes"
+        );
         assert_eq!(result["frames"], 24);
         assert_eq!(result["fps_num"], 30_000);
         assert_eq!(result["fps_den"], 1001);

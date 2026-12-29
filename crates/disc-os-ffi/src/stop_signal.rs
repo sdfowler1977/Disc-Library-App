@@ -206,7 +206,10 @@ const CTRL_SHUTDOWN_EVENT: u32 = 6;
 unsafe extern "system" fn record_stop(ctrl: u32) -> i32 {
     if matches!(
         ctrl,
-        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
             | CTRL_SHUTDOWN_EVENT
     ) {
         STOP_SIGNAL.store(ctrl, Ordering::Relaxed);

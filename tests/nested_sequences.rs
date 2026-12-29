@@ -42,7 +42,13 @@ fn stage() -> Timeline {
     timeline
         .add_clip(
             sound,
-            Clip::new("Opening sound", "REEL01", seconds(0), seconds(4), seconds(0)),
+            Clip::new(
+                "Opening sound",
+                "REEL01",
+                seconds(0),
+                seconds(4),
+                seconds(0),
+            ),
         )
         .expect("the clip fits");
     timeline
@@ -139,7 +145,9 @@ fn the_notes_and_the_curves_of_the_nested_sequence_are_carried() {
     curve.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::Linear));
     curve.add_key(Keyframe::new(seconds(2), 1.0, Interpolation::Linear));
     source.add_curve(curve);
-    library.insert("Source", source).expect("the source is taken");
+    library
+        .insert("Source", source)
+        .expect("the source is taken");
     library.sequences.insert("Root".to_owned(), stage());
     library
         .place("Root", 0, "Source", seconds(4), seconds(0), None)
@@ -165,7 +173,9 @@ fn the_notes_and_the_curves_can_be_left_behind() {
     let mut source = cut(SOURCE_CUT);
     source.add_marker(Marker::new("Opening note", seconds(1), MarkerColor::Yellow));
     source.add_curve(Curve::new("Grade"));
-    library.insert("Source", source).expect("the source is taken");
+    library
+        .insert("Source", source)
+        .expect("the source is taken");
     library.sequences.insert("Root".to_owned(), stage());
     library
         .place("Root", 0, "Source", seconds(4), seconds(0), None)
@@ -227,7 +237,14 @@ fn an_instance_follows_the_length_of_its_source() {
         .expect("the source is taken");
     library.sequences.insert("Root".to_owned(), stage());
     library
-        .place("Root", 0, "Source", seconds(4), seconds(0), Some(seconds(1)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(4),
+            seconds(0),
+            Some(seconds(1)),
+        )
         .expect("the sequence is placed");
 
     let flat = library
@@ -255,13 +272,7 @@ fn a_sequence_cannot_hold_itself() {
     source
         .add_clip(
             0,
-            Clip::nested(
-                "Self",
-                "Source",
-                seconds(0),
-                seconds(1),
-                seconds(4),
-            ),
+            Clip::nested("Self", "Source", seconds(0), seconds(1), seconds(4)),
         )
         .expect("the clip fits");
     let error = library
@@ -338,7 +349,10 @@ fn the_list_carries_the_sequence_a_clip_holds() {
         .expect("the root is there")
         .to_edl_text()
         .expect("the cut writes");
-    assert!(text.contains("SEQUENCE: Source"), "the list names the sequence: {text}");
+    assert!(
+        text.contains("SEQUENCE: Source"),
+        "the list names the sequence: {text}"
+    );
     let read = cut(&text);
     let picture = read.track(0).expect("the picture track is there");
     let held = picture
@@ -369,7 +383,10 @@ fn the_document_carries_the_sequence_a_clip_holds() {
         .expect("the root is there")
         .to_xml()
         .expect("the cut writes");
-    assert!(document.contains("sequence=\"Source\""), "the document names the sequence: {document}");
+    assert!(
+        document.contains("sequence=\"Source\""),
+        "the document names the sequence: {document}"
+    );
     let read = Timeline::from_xml(&document).expect("the document reads");
     let picture = read.track(0).expect("the picture track is there");
     let held = picture
@@ -434,7 +451,11 @@ fn the_sound_of_the_nested_sequence_can_be_left_behind() {
     let flat = library.flatten("Root", &options).expect("the cut resolves");
     assert!(flat.sound.is_empty(), "the sound stays behind");
     assert_eq!(
-        flat.timeline.track(1).expect("the sound track is there").clips.len(),
+        flat.timeline
+            .track(1)
+            .expect("the sound track is there")
+            .clips
+            .len(),
         1
     );
 }
@@ -462,19 +483,40 @@ fn reversed_or_empty_explicit_window_is_refused() {
 
     // Equal in/out must fail rather than falling back to the full source length.
     let eq_err = library
-        .place("Root", 0, "Source", seconds(4), seconds(1), Some(seconds(1)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(4),
+            seconds(1),
+            Some(seconds(1)),
+        )
         .expect_err("zero-length window must be refused");
     assert!(eq_err.to_string().contains("window"), "{eq_err}");
 
     // Reversed in/out must fail rather than falling back to the full source length.
     let rev_err = library
-        .place("Root", 0, "Source", seconds(4), seconds(2), Some(seconds(1)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(4),
+            seconds(2),
+            Some(seconds(1)),
+        )
         .expect_err("reversed window must be refused");
     assert!(rev_err.to_string().contains("window"), "{rev_err}");
 
     // Negative source_in must fail.
     let neg_err = library
-        .place("Root", 0, "Source", seconds(4), seconds(-1), Some(seconds(1)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(4),
+            seconds(-1),
+            Some(seconds(1)),
+        )
         .expect_err("negative window start must be refused");
     assert!(neg_err.to_string().contains("window"), "{neg_err}");
 }
@@ -492,16 +534,24 @@ fn multi_level_window_clips_grandchild_sequences_and_markers() {
 
     let extra_cut = "TITLE: Extra\nFCM: NON-DROP FRAME\n\n\
 001  REEL05   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n";
-    library.insert("Extra", cut(extra_cut)).expect("extra inserts");
+    library
+        .insert("Extra", cut(extra_cut))
+        .expect("extra inserts");
 
     // Mid holds a 1s clip, then Leaf at 1..4s, then Extra at 4..6s.
     let mid_cut = "TITLE: Mid\nFCM: NON-DROP FRAME\n\n\
 001  REEL02   V     C      01:00:00:00 01:00:01:00 00:00:00:00 00:00:01:00\n";
     let mut mid = cut(mid_cut);
-    mid.add_clip(0, Clip::nested("LeafInst", "Leaf", seconds(0), seconds(3), seconds(1)))
-        .expect("leaf fits");
-    mid.add_clip(0, Clip::nested("ExtraInst", "Extra", seconds(0), seconds(2), seconds(4)))
-        .expect("extra fits");
+    mid.add_clip(
+        0,
+        Clip::nested("LeafInst", "Leaf", seconds(0), seconds(3), seconds(1)),
+    )
+    .expect("leaf fits");
+    mid.add_clip(
+        0,
+        Clip::nested("ExtraInst", "Extra", seconds(0), seconds(2), seconds(4)),
+    )
+    .expect("extra fits");
     library.insert("Mid", mid).expect("mid inserts");
 
     // Root shows only 0..2s of Mid (with follow_source_length = false).
@@ -538,8 +588,11 @@ fn multi_level_source_update_propagates_length_through_intermediate_sequence() {
 
     let mut mid = Timeline::new("Mid", rate());
     mid.add_track(TrackKind::Video, "Picture", Timebase::new(rate()));
-    mid.add_clip(0, Clip::nested("LeafInst", "Leaf", seconds(0), seconds(2), seconds(0)))
-        .expect("leaf fits");
+    mid.add_clip(
+        0,
+        Clip::nested("LeafInst", "Leaf", seconds(0), seconds(2), seconds(0)),
+    )
+    .expect("leaf fits");
     library.insert("Mid", mid).expect("mid inserts");
 
     library.sequences.insert("Root".to_owned(), stage());
@@ -568,7 +621,9 @@ fn nested_instance_dissolve_transition_propagates_to_opening_clip() {
     let two_clips = "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
 001  REEL02   V     C      01:00:00:00 01:00:01:00 00:00:00:00 00:00:01:00\n\
 002  REEL03   V     C      01:00:00:00 01:00:01:00 00:00:01:00 00:00:02:00\n";
-    library.insert("Inner", cut(two_clips)).expect("inner inserts");
+    library
+        .insert("Inner", cut(two_clips))
+        .expect("inner inserts");
     library.sequences.insert("Root".to_owned(), stage());
     library
         .place_with_transition("Root", 0, "Inner", seconds(3), seconds(0), None, "D")
@@ -609,7 +664,12 @@ fn secondary_video_track_placement_preserves_target_track_when_first_track_is_em
     let flat = library
         .flatten("Root", &FlattenOptions::default())
         .expect("flattens");
-    assert!(flat.timeline.track(0).expect("first picture track").clips.is_empty());
+    assert!(flat
+        .timeline
+        .track(0)
+        .expect("first picture track")
+        .clips
+        .is_empty());
     let second = flat.timeline.track(1).expect("second picture track");
     assert_eq!(second.clips.len(), 1);
     assert_eq!(second.clips[0].reel, "REEL02");
@@ -701,11 +761,19 @@ fn cropped_nested_windows_preserve_linear_bezier_and_constant_curves_with_bounda
 
     let mut held_after = Curve::new("HeldAfter");
     held_after.add_key(Keyframe::new(seconds(0), 0.2, Interpolation::Linear));
-    held_after.add_key(Keyframe::new(Rational::new(1, 2), 0.8, Interpolation::Linear));
+    held_after.add_key(Keyframe::new(
+        Rational::new(1, 2),
+        0.8,
+        Interpolation::Linear,
+    ));
     source.add_curve(held_after.clone());
 
     let mut held_before = Curve::new("HeldBefore");
-    held_before.add_key(Keyframe::new(Rational::new(7, 2), 0.35, Interpolation::Linear));
+    held_before.add_key(Keyframe::new(
+        Rational::new(7, 2),
+        0.35,
+        Interpolation::Linear,
+    ));
     held_before.add_key(Keyframe::new(seconds(4), 0.9, Interpolation::Linear));
     source.add_curve(held_before.clone());
 
@@ -715,7 +783,14 @@ fn cropped_nested_windows_preserve_linear_bezier_and_constant_curves_with_bounda
     library.sequences.insert("Root".to_owned(), stage());
     // Crop strictly between outer keys: [1s, 3s] placed at 10s (offset = +9s).
     library
-        .place("Root", 0, "Source", seconds(10), seconds(1), Some(seconds(3)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(10),
+            seconds(1),
+            Some(seconds(3)),
+        )
         .expect("cropped source placed");
 
     let options = FlattenOptions {
@@ -728,7 +803,10 @@ fn cropped_nested_windows_preserve_linear_bezier_and_constant_curves_with_bounda
     assert_eq!(flat.curves.len(), 5);
     assert!(flat.timeline.curve("EmptyCurve").is_none());
 
-    let flat_linear = flat.timeline.curve("LinearGain").expect("linear curve kept");
+    let flat_linear = flat
+        .timeline
+        .curve("LinearGain")
+        .expect("linear curve kept");
     assert_eq!(flat_linear.keys.len(), 2);
     assert_eq!(flat_linear.keys[0].time, seconds(10));
     assert!((flat_linear.keys[0].value - 0.25).abs() < 1e-9);
@@ -953,11 +1031,25 @@ fn update_reports_current_instance_windows_and_durations_after_source_shrinks_or
         .expect("full placement");
     // Instance 1: cropped 1..3s
     library
-        .place("Root", 0, "Source", seconds(8), seconds(1), Some(seconds(3)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(8),
+            seconds(1),
+            Some(seconds(3)),
+        )
         .expect("mid placement");
     // Instance 2: late tail 3..4s (will collapse to 0 duration when source shrinks to 2s)
     library
-        .place("Root", 0, "Source", seconds(12), seconds(3), Some(seconds(4)))
+        .place(
+            "Root",
+            0,
+            "Source",
+            seconds(12),
+            seconds(3),
+            Some(seconds(4)),
+        )
         .expect("tail placement");
 
     // Shrink Source from 4s down to 2s.

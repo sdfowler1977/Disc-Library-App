@@ -105,7 +105,10 @@ impl ImageReader {
             }
         }
         if filled < buf.len() {
-            return Err(format!("Sector {lba} holds {filled} bytes, not {}", buf.len()));
+            return Err(format!(
+                "Sector {lba} holds {filled} bytes, not {}",
+                buf.len()
+            ));
         }
         Ok(buf)
     }
@@ -122,10 +125,7 @@ impl ImageReader {
             ));
         }
         let sector = self.read_sector(lba)?;
-        Ok(self
-            .layout
-            .logical_block(&sector)
-            .map(<[u8]>::to_vec))
+        Ok(self.layout.logical_block(&sector).map(<[u8]>::to_vec))
     }
 
     /// Read `blocks` consecutive logical blocks starting at `lba`.

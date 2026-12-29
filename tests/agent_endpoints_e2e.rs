@@ -111,9 +111,7 @@ where
     let mut advertised = Vec::new();
     for _ in 0..expected_lines {
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("the serve output reads");
+        reader.read_line(&mut line).expect("the serve output reads");
         let trimmed = line.trim().to_owned();
         assert!(
             trimmed.starts_with("http://127.0.0.1:"),
@@ -152,7 +150,9 @@ fn http_raw(
     )
     .expect("the request writes");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("the reply reads");
+    stream
+        .read_to_string(&mut response)
+        .expect("the reply reads");
     let (head, payload) = response
         .split_once("\r\n\r\n")
         .unwrap_or_else(|| panic!("bad reply for {verb} {path}: {response}"));
@@ -310,7 +310,10 @@ fn relocated_binary_serves_mcp_acp_and_a2a_together() {
         "session/prompt",
         json!({"sessionId": id, "prompt": [{"type": "text", "text": "{\"operation\": \"begin_upload\", \"arguments\": {\"size\": -1}}"}]}),
     );
-    assert_eq!(bad_upload_args["error"]["code"], -32602, "{bad_upload_args}");
+    assert_eq!(
+        bad_upload_args["error"]["code"], -32602,
+        "{bad_upload_args}"
+    );
 
     let bad_mime = call(
         port,
@@ -452,7 +455,13 @@ fn switched_off_endpoints_refuse_scoped_and_never_advertise_mcp_when_off() {
     assert_eq!(adv1, vec![format!("http://127.0.0.1:{port1}/mcp")]);
     let ping = call(port1, &key1, "/mcp", "ping", json!({}));
     assert_eq!(ping["result"], json!({}));
-    let acp_off = call(port1, &key1, "/acp", "initialize", json!({"protocolVersion": "1"}));
+    let acp_off = call(
+        port1,
+        &key1,
+        "/acp",
+        "initialize",
+        json!({"protocolVersion": "1"}),
+    );
     assert_eq!(acp_off["error"]["code"], -32601);
     assert_eq!(
         acp_off["error"]["message"],
@@ -493,7 +502,13 @@ fn switched_off_endpoints_refuse_scoped_and_never_advertise_mcp_when_off() {
         mcp_off["error"]["message"],
         json!("The MCP endpoint is switched off")
     );
-    let acp_ok = call(port2, &key2, "/acp", "initialize", json!({"protocolVersion": "1"}));
+    let acp_ok = call(
+        port2,
+        &key2,
+        "/acp",
+        "initialize",
+        json!({"protocolVersion": "1"}),
+    );
     assert_eq!(acp_ok["result"]["protocolVersion"], "1");
     let (card_ok, _, _) = http_raw(port2, &key2, "GET", "/.well-known/agent-card.json", "", "");
     assert_eq!(card_ok, 200);
@@ -564,7 +579,9 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
                     .lines()
                     .find_map(|l| {
                         let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_owned())
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
                     })
                     .unwrap_or_default();
 
@@ -585,7 +602,8 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
                         } else {
                             (
                                 "400 Bad Request",
-                                json!({"error": "rotating_refresh_token_already_burned"}).to_string(),
+                                json!({"error": "rotating_refresh_token_already_burned"})
+                                    .to_string(),
                             )
                         }
                     }
@@ -612,12 +630,14 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
                         if content.contains("data:image/png;base64,") {
                             (
                                 "200 OK",
-                                json!({"choices": [{"message": {"content": "VISION_OK"}}]}).to_string(),
+                                json!({"choices": [{"message": {"content": "VISION_OK"}}]})
+                                    .to_string(),
                             )
                         } else {
                             (
                                 "400 Bad Request",
-                                json!({"error": format!("missing image data URI in {body}")}).to_string(),
+                                json!({"error": format!("missing image data URI in {body}")})
+                                    .to_string(),
                             )
                         }
                     }
@@ -699,7 +719,10 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
             .expect("providers.json readable"),
     )
     .expect("providers.json valid JSON");
-    assert_eq!(persisted["providers"][0]["token"]["access_token"], "fresh-tok-42");
+    assert_eq!(
+        persisted["providers"][0]["token"]["access_token"],
+        "fresh-tok-42"
+    );
     assert_eq!(persisted["providers"][0]["token"]["refresh_token"], "r-2");
     let text_reply_2 = call(
         port,
@@ -789,7 +812,8 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         )
     });
     let wait_start = Instant::now();
-    while slow_entered.load(Ordering::Relaxed) < 2 && wait_start.elapsed() < Duration::from_secs(5) {
+    while slow_entered.load(Ordering::Relaxed) < 2 && wait_start.elapsed() < Duration::from_secs(5)
+    {
         thread::sleep(Duration::from_millis(15));
     }
     assert!(
@@ -814,8 +838,14 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
     let t_cancel = Instant::now();
     let cancelled_1 = prompt_thread_1.join().unwrap();
     let cancelled_2 = prompt_thread_2.join().unwrap();
-    assert_eq!(cancelled_1["result"]["stopReason"], "cancelled", "{cancelled_1}");
-    assert_eq!(cancelled_2["result"]["stopReason"], "cancelled", "{cancelled_2}");
+    assert_eq!(
+        cancelled_1["result"]["stopReason"], "cancelled",
+        "{cancelled_1}"
+    );
+    assert_eq!(
+        cancelled_2["result"]["stopReason"], "cancelled",
+        "{cancelled_2}"
+    );
     assert!(
         t_cancel.elapsed() < Duration::from_secs(3),
         "overlapping cancellation must abort both turns promptly"
@@ -823,7 +853,8 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
 
     // 5. Live A2A message/stream slow task canceled mid-flight via tasks/cancel
     // emits final `canceled` SSE status and stays strictly `canceled` on tasks/get.
-    let mut sse_stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect A2A SSE");
+    let mut sse_stream =
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect A2A SSE");
     sse_stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("SSE timeout");
@@ -861,7 +892,9 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
     let mut first_evt_line = String::new();
     while !first_evt_line.starts_with("data: ") {
         first_evt_line.clear();
-        let n = reader.read_line(&mut first_evt_line).expect("first SSE data");
+        let n = reader
+            .read_line(&mut first_evt_line)
+            .expect("first SSE data");
         assert!(n > 0, "expected working status-update SSE event");
     }
     let working_evt: Value =
@@ -874,11 +907,22 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         .to_owned();
 
     let t_a2a_cancel = Instant::now();
-    let cancel_res = call(port, &key, "/a2a", "tasks/cancel", json!({"id": sse_task_id}));
-    assert_eq!(cancel_res["result"]["status"]["state"], "canceled", "{cancel_res}");
+    let cancel_res = call(
+        port,
+        &key,
+        "/a2a",
+        "tasks/cancel",
+        json!({"id": sse_task_id}),
+    );
+    assert_eq!(
+        cancel_res["result"]["status"]["state"], "canceled",
+        "{cancel_res}"
+    );
 
     let mut rest_sse = String::new();
-    reader.read_to_string(&mut rest_sse).expect("read remaining SSE");
+    reader
+        .read_to_string(&mut rest_sse)
+        .expect("read remaining SSE");
     assert!(
         t_a2a_cancel.elapsed() < Duration::from_secs(3),
         "A2A tasks/cancel must abort live SSE stream promptly"
@@ -901,8 +945,14 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         "canceled SSE task must never emit completed: {final_events:?}"
     );
     let after_get = call(port, &key, "/a2a", "tasks/get", json!({"id": sse_task_id}));
-    assert_eq!(after_get["result"]["status"]["state"], "canceled", "{after_get}");
-    assert_eq!(after_get["result"]["artifacts"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        after_get["result"]["status"]["state"], "canceled",
+        "{after_get}"
+    );
+    assert_eq!(
+        after_get["result"]["artifacts"].as_array().unwrap().len(),
+        0
+    );
 
     stop_ai.store(true, Ordering::Relaxed);
     let _ = ai_thread.join();
@@ -982,6 +1032,12 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
     let migrated = std::fs::read_to_string(data_dir.join("server.key"))
         .expect("server.key created via bounded legacy migration");
     assert_eq!(migrated.trim(), legacy_key);
-    let hello = call(port, &legacy_key, "/acp", "initialize", json!({"protocolVersion": "1"}));
+    let hello = call(
+        port,
+        &legacy_key,
+        "/acp",
+        "initialize",
+        json!({"protocolVersion": "1"}),
+    );
     assert_eq!(hello["result"]["protocolVersion"], "1");
 }

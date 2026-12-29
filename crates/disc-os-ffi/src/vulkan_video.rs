@@ -508,10 +508,7 @@ pub fn decode_single_queue_to_transfer_barrier(
 
 /// Build the single-queue barrier restoring the output image from
 /// `TRANSFER_SRC_OPTIMAL` back to its video decode layout for subsequent frames.
-pub fn decode_single_queue_restore_barrier(
-    image: u64,
-    video_layout: u32,
-) -> VkImageMemoryBarrier2 {
+pub fn decode_single_queue_restore_barrier(image: u64, video_layout: u32) -> VkImageMemoryBarrier2 {
     VkImageMemoryBarrier2 {
         s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         p_next: std::ptr::null(),
@@ -1269,8 +1266,16 @@ pub fn unpack_2plane_8_to_yuv(
     uv_offset: usize,
     uv_pitch: usize,
 ) -> Result<DecodedPicture, String> {
-    let chroma_w = if subsampling_x { width.div_ceil(2) } else { width };
-    let chroma_h = if subsampling_y { height.div_ceil(2) } else { height };
+    let chroma_w = if subsampling_x {
+        width.div_ceil(2)
+    } else {
+        width
+    };
+    let chroma_h = if subsampling_y {
+        height.div_ceil(2)
+    } else {
+        height
+    };
     let uv_row_bytes = chroma_w
         .checked_mul(2)
         .ok_or_else(|| "2-plane 8-bit chroma row overflow".to_string())?;
@@ -1391,8 +1396,16 @@ pub fn unpack_2plane_16_to_yuv(
         return Err(format!("Unsupported 2-plane 16-bit bit depth {bit_depth}"));
     }
     let max_val = (1u16 << bit_depth) - 1;
-    let chroma_w = if subsampling_x { width.div_ceil(2) } else { width };
-    let chroma_h = if subsampling_y { height.div_ceil(2) } else { height };
+    let chroma_w = if subsampling_x {
+        width.div_ceil(2)
+    } else {
+        width
+    };
+    let chroma_h = if subsampling_y {
+        height.div_ceil(2)
+    } else {
+        height
+    };
     let y_row_bytes = width
         .checked_mul(2)
         .ok_or_else(|| "P010/P012 luma row overflow".to_string())?;
@@ -1510,16 +1523,20 @@ pub fn unpack_3plane_to_yuv(
             "Invalid 3-plane pitch: y={y_pitch}, u={u_pitch}, v={v_pitch}"
         ));
     }
-    let check_end = |off: usize, rows: usize, pitch: usize, row_b: usize| -> Result<usize, String> {
-        let end = off
-            .checked_add(rows.saturating_sub(1).saturating_mul(pitch))
-            .and_then(|v| v.checked_add(if rows > 0 { row_b } else { 0 }))
-            .ok_or_else(|| "3-plane bounds overflow".to_string())?;
-        if end > buf.len() {
-            return Err(format!("3-plane buffer too small: len={}, end={end}", buf.len()));
-        }
-        Ok(end)
-    };
+    let check_end =
+        |off: usize, rows: usize, pitch: usize, row_b: usize| -> Result<usize, String> {
+            let end = off
+                .checked_add(rows.saturating_sub(1).saturating_mul(pitch))
+                .and_then(|v| v.checked_add(if rows > 0 { row_b } else { 0 }))
+                .ok_or_else(|| "3-plane bounds overflow".to_string())?;
+            if end > buf.len() {
+                return Err(format!(
+                    "3-plane buffer too small: len={}, end={end}",
+                    buf.len()
+                ));
+            }
+            Ok(end)
+        };
     let _ = check_end(y_offset, height, y_pitch, y_row_bytes)?;
     let _ = check_end(u_offset, chroma_h, u_pitch, c_row_bytes)?;
     let _ = check_end(v_offset, chroma_h, v_pitch, c_row_bytes)?;
@@ -1577,8 +1594,10 @@ pub fn unpack_3plane_to_yuv(
             for col in 0..chroma_w {
                 let pu = su + col * 2;
                 let pv = sv + col * 2;
-                let vu = (u16::from_le_bytes([buf[pu], buf[pu + 1]]) >> spec.msb_shift).min(max_val);
-                let vv = (u16::from_le_bytes([buf[pv], buf[pv + 1]]) >> spec.msb_shift).min(max_val);
+                let vu =
+                    (u16::from_le_bytes([buf[pu], buf[pu + 1]]) >> spec.msb_shift).min(max_val);
+                let vv =
+                    (u16::from_le_bytes([buf[pv], buf[pv + 1]]) >> spec.msb_shift).min(max_val);
                 u16_plane[d + col] = vu;
                 v16_plane[d + col] = vv;
                 u[d + col] = downshift_native_to_8(vu, spec.bit_depth);
@@ -1618,7 +1637,9 @@ pub fn unpack_mono_to_yuv(
         .checked_mul(bps)
         .ok_or_else(|| "Monochrome luma row overflow".to_string())?;
     if y_pitch < y_row_bytes {
-        return Err(format!("Invalid monochrome pitch: y_pitch={y_pitch} (min {y_row_bytes})"));
+        return Err(format!(
+            "Invalid monochrome pitch: y_pitch={y_pitch} (min {y_row_bytes})"
+        ));
     }
     let y_end = y_offset
         .checked_add(height.saturating_sub(1).saturating_mul(y_pitch))
@@ -1976,10 +1997,8 @@ mod linux_impl {
     type FnEnumPhysDevs = unsafe extern "C" fn(P, *mut u32, *mut P) -> i32;
     type FnEnumDevExts =
         unsafe extern "C" fn(P, *const c_char, *mut u32, *mut VkExtensionProperties) -> i32;
-    type FnGetQueueFamilies =
-        unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties);
-    type FnGetQueueFamilies2 =
-        unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties2KHR);
+    type FnGetQueueFamilies = unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties);
+    type FnGetQueueFamilies2 = unsafe extern "C" fn(P, *mut u32, *mut VkQueueFamilyProperties2KHR);
     type FnGetPhysDevProps = unsafe extern "C" fn(P, *mut c_void);
     type FnGetPhysDevProps2 = unsafe extern "C" fn(P, *mut c_void);
     type FnGetMemProps = unsafe extern "C" fn(P, *mut VkPhysicalDeviceMemoryProperties);
@@ -1994,9 +2013,11 @@ mod linux_impl {
     type FnCreateDevice = unsafe extern "C" fn(P, *const VkDeviceCreateInfo, P, *mut P) -> i32;
     type FnDestroyDevice = unsafe extern "C" fn(P, P);
     type FnGetDeviceQueue = unsafe extern "C" fn(P, u32, u32, *mut P);
-    type FnCreateCmdPool = unsafe extern "C" fn(P, *const VkCommandPoolCreateInfo, P, *mut u64) -> i32;
+    type FnCreateCmdPool =
+        unsafe extern "C" fn(P, *const VkCommandPoolCreateInfo, P, *mut u64) -> i32;
     type FnDestroyCmdPool = unsafe extern "C" fn(P, u64, P);
-    type FnAllocCmdBufs = unsafe extern "C" fn(P, *const VkCommandBufferAllocateInfo, *mut P) -> i32;
+    type FnAllocCmdBufs =
+        unsafe extern "C" fn(P, *const VkCommandBufferAllocateInfo, *mut P) -> i32;
     type FnResetCmdBuf = unsafe extern "C" fn(P, u32) -> i32;
     type FnBeginCmdBuf = unsafe extern "C" fn(P, *const VkCommandBufferBeginInfo) -> i32;
     type FnEndCmdBuf = unsafe extern "C" fn(P) -> i32;
@@ -2029,8 +2050,7 @@ mod linux_impl {
     type FnCreateQueryPool =
         unsafe extern "C" fn(P, *const VkQueryPoolCreateInfo, P, *mut u64) -> i32;
     type FnDestroyQueryPool = unsafe extern "C" fn(P, u64, P);
-    type FnGetQueryResults =
-        unsafe extern "C" fn(P, u64, u32, u32, usize, P, u64, u32) -> i32;
+    type FnGetQueryResults = unsafe extern "C" fn(P, u64, u32, u32, usize, P, u64, u32) -> i32;
     type FnCmdResetQueryPool = unsafe extern "C" fn(P, u64, u32, u32);
     type FnCmdBeginQuery = unsafe extern "C" fn(P, u64, u32, u32);
     type FnCmdEndQuery = unsafe extern "C" fn(P, u64, u32);
@@ -2253,18 +2273,25 @@ mod linux_impl {
                     unsafe { std::mem::transmute::<P, $ty>(p) }
                 }};
             }
-            let destroy_instance: FnDestroyInstance = inst_fn!("vkDestroyInstance", FnDestroyInstance);
+            let destroy_instance: FnDestroyInstance =
+                inst_fn!("vkDestroyInstance", FnDestroyInstance);
             let enum_phys: FnEnumPhysDevs = inst_fn!("vkEnumeratePhysicalDevices", FnEnumPhysDevs);
             let enum_dev_exts: FnEnumDevExts =
                 inst_fn!("vkEnumerateDeviceExtensionProperties", FnEnumDevExts);
-            let get_qf: FnGetQueueFamilies =
-                inst_fn!("vkGetPhysicalDeviceQueueFamilyProperties", FnGetQueueFamilies);
+            let get_qf: FnGetQueueFamilies = inst_fn!(
+                "vkGetPhysicalDeviceQueueFamilyProperties",
+                FnGetQueueFamilies
+            );
             let get_mem_props: FnGetMemProps =
                 inst_fn!("vkGetPhysicalDeviceMemoryProperties", FnGetMemProps);
             let create_device: FnCreateDevice = inst_fn!("vkCreateDevice", FnCreateDevice);
             let get_dev_proc: FnGetDevProc = inst_fn!("vkGetDeviceProcAddr", FnGetDevProc);
-            let get_video_caps_p =
-                unsafe { get_inst(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr()) };
+            let get_video_caps_p = unsafe {
+                get_inst(
+                    instance,
+                    c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr(),
+                )
+            };
             if get_video_caps_p.is_null() {
                 unsafe { destroy_instance(instance, null_mut()) };
                 return Err("Vulkan driver does not expose VK_KHR_video_queue".into());
@@ -2291,7 +2318,11 @@ mod linux_impl {
             let h265_prof = VkVideoEncodeH265ProfileInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
                 p_next: null(),
-                std_profile_idc: if pixel_format == PixelFormat::P010 { 2 } else { 1 },
+                std_profile_idc: if pixel_format == PixelFormat::P010 {
+                    2
+                } else {
+                    1
+                },
             };
             let av1_header = if codec == VideoCodec::Av1 {
                 Some(av1::av1_sequence_header(
@@ -2334,7 +2365,8 @@ mod linux_impl {
                 return Err("No Vulkan physical devices available".into());
             }
             let mut phys_devs = vec![null_mut(); dev_count as usize];
-            if unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) } != VK_SUCCESS {
+            if unsafe { enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr()) } != VK_SUCCESS
+            {
                 unsafe { destroy_instance(instance, null_mut()) };
                 return Err("vkEnumeratePhysicalDevices failed".into());
             }
@@ -2388,25 +2420,33 @@ mod linux_impl {
                     qf_count as usize
                 ];
                 unsafe { get_qf(pd, &mut qf_count, qfs.as_mut_ptr()) };
-                let Some(q_idx) = qfs
-                    .iter()
-                    .position(|q| (q.queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0 && q.queue_count > 0)
-                else {
+                let Some(q_idx) = qfs.iter().position(|q| {
+                    (q.queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0 && q.queue_count > 0
+                }) else {
                     continue;
                 };
 
-                let mut h264_enc_caps: VkVideoEncodeH264CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                let mut h264_enc_caps: VkVideoEncodeH264CapabilitiesKHR =
+                    unsafe { std::mem::zeroed() };
                 h264_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
-                let mut h265_enc_caps: VkVideoEncodeH265CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                let mut h265_enc_caps: VkVideoEncodeH265CapabilitiesKHR =
+                    unsafe { std::mem::zeroed() };
                 h265_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
-                let mut av1_enc_caps: av1::VkVideoEncodeAV1CapabilitiesKHR = unsafe { std::mem::zeroed() };
+                let mut av1_enc_caps: av1::VkVideoEncodeAV1CapabilitiesKHR =
+                    unsafe { std::mem::zeroed() };
                 av1_enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
                 let mut enc_caps: VkVideoEncodeCapabilitiesKHR = unsafe { std::mem::zeroed() };
                 enc_caps.s_type = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
                 enc_caps.p_next = match codec {
-                    VideoCodec::H264 => (&mut h264_enc_caps as *mut VkVideoEncodeH264CapabilitiesKHR).cast(),
-                    VideoCodec::Hevc => (&mut h265_enc_caps as *mut VkVideoEncodeH265CapabilitiesKHR).cast(),
-                    VideoCodec::Av1 => (&mut av1_enc_caps as *mut av1::VkVideoEncodeAV1CapabilitiesKHR).cast(),
+                    VideoCodec::H264 => {
+                        (&mut h264_enc_caps as *mut VkVideoEncodeH264CapabilitiesKHR).cast()
+                    }
+                    VideoCodec::Hevc => {
+                        (&mut h265_enc_caps as *mut VkVideoEncodeH265CapabilitiesKHR).cast()
+                    }
+                    VideoCodec::Av1 => {
+                        (&mut av1_enc_caps as *mut av1::VkVideoEncodeAV1CapabilitiesKHR).cast()
+                    }
                 };
                 let mut caps: VkVideoCapabilitiesKHR = unsafe { std::mem::zeroed() };
                 caps.s_type = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
@@ -2474,8 +2514,10 @@ mod linux_impl {
                     let p = unsafe { get_dev_proc(device, cname.as_ptr()) };
                     if p.is_null() {
                         unsafe {
-                            let d: FnDestroyDevice =
-                                std::mem::transmute(get_dev_proc(device, c"vkDestroyDevice".as_ptr()));
+                            let d: FnDestroyDevice = std::mem::transmute(get_dev_proc(
+                                device,
+                                c"vkDestroyDevice".as_ptr(),
+                            ));
                             d(device, null_mut());
                             destroy_instance(instance, null_mut());
                         }
@@ -2603,7 +2645,9 @@ mod linux_impl {
                 flags: 0x02, // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
                 queue_family_index: q_family,
             };
-            if unsafe { create_cmd_pool(device, &cp_ci, null_mut(), &mut enc.cmd_pool) } != VK_SUCCESS {
+            if unsafe { create_cmd_pool(device, &cp_ci, null_mut(), &mut enc.cmd_pool) }
+                != VK_SUCCESS
+            {
                 return Err("vkCreateCommandPool failed".into());
             }
             let cb_ai = VkCommandBufferAllocateInfo {
@@ -2691,8 +2735,9 @@ mod linux_impl {
                 }
                 let mut binds = Vec::with_capacity(reqs.len());
                 for r in &reqs {
-                    let mt = find_memory_type(&mem_props, r.memory_requirements.memory_type_bits, 0)
-                        .ok_or("No matching Vulkan memory type for video session")?;
+                    let mt =
+                        find_memory_type(&mem_props, r.memory_requirements.memory_type_bits, 0)
+                            .ok_or("No matching Vulkan memory type for video session")?;
                     let ai = VkMemoryAllocateInfo {
                         s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                         p_next: null(),
@@ -2738,8 +2783,7 @@ mod linux_impl {
             let vsp_ci = VkVideoSessionParametersCreateInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
                 p_next: if codec == VideoCodec::Av1 {
-                    (&av1_params_ci
-                        as *const av1::VkVideoEncodeAV1SessionParametersCreateInfoKHR)
+                    (&av1_params_ci as *const av1::VkVideoEncodeAV1SessionParametersCreateInfoKHR)
                         .cast()
                 } else {
                     null()
@@ -2759,8 +2803,9 @@ mod linux_impl {
             // leaves the machine carries exactly the header the frames were
             // coded against.
             if codec == VideoCodec::Av1 {
-                let get_encoded_p =
-                    unsafe { get_dev_proc(device, c"vkGetEncodedVideoSessionParametersKHR".as_ptr()) };
+                let get_encoded_p = unsafe {
+                    get_dev_proc(device, c"vkGetEncodedVideoSessionParametersKHR".as_ptr())
+                };
                 if !get_encoded_p.is_null() {
                     let get_encoded: FnGetEncodedSessionParams =
                         unsafe { std::mem::transmute(get_encoded_p) };
@@ -2770,20 +2815,13 @@ mod linux_impl {
                         video_session_parameters: enc.session_params,
                     };
                     let feedback = VkVideoEncodeSessionParametersFeedbackInfoKHR {
-                        s_type:
-                            VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_FEEDBACK_INFO_KHR,
+                        s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_FEEDBACK_INFO_KHR,
                         p_next: null(),
                         has_overrides: 0,
                     };
                     let mut size = 0usize;
                     if unsafe {
-                        get_encoded(
-                            device,
-                            &info,
-                            &feedback,
-                            &mut size,
-                            std::ptr::null_mut(),
-                        )
+                        get_encoded(device, &info, &feedback, &mut size, std::ptr::null_mut())
                     } == VK_SUCCESS
                         && size > 0
                     {
@@ -2826,7 +2864,8 @@ mod linux_impl {
                 queue_family_index_count: 0,
                 p_queue_family_indices: null(),
             };
-            if unsafe { create_buffer(device, &buf_ci, null_mut(), &mut enc.dst_buf) } != VK_SUCCESS {
+            if unsafe { create_buffer(device, &buf_ci, null_mut(), &mut enc.dst_buf) } != VK_SUCCESS
+            {
                 return Err("vkCreateBuffer(VIDEO_ENCODE_DST) failed".into());
             }
             let mut breqs = VkMemoryRequirements {
@@ -3059,7 +3098,9 @@ mod linux_impl {
                 (self.fns.unmap_mem)(self.device, self.src_mem);
             }
 
-            let is_idr = force_keyframe || !self.session_initialized || (self.frame_idx % self.gop_frames == 0);
+            let is_idr = force_keyframe
+                || !self.session_initialized
+                || (self.frame_idx % self.gop_frames == 0);
             let cur_slot = self.dpb_slot;
             let prev_slot = 1 - cur_slot;
 
@@ -3265,7 +3306,8 @@ mod linux_impl {
                         consecutive_bipredictive_frame_count: 0,
                         temporal_layer_count: 1,
                     };
-                    let mut rc_layer = build_vulkan_cbr_rate_control_layer(self.bitrate_bps, self.fps);
+                    let mut rc_layer =
+                        build_vulkan_cbr_rate_control_layer(self.bitrate_bps, self.fps);
                     if self.codec == VideoCodec::Av1 {
                         rc_layer.p_next = (&av1_rc_layer
                             as *const av1::VkVideoEncodeAV1RateControlLayerInfoKHR)
@@ -3312,12 +3354,12 @@ mod linux_impl {
                     frame_presentation_time: 0,
                     current_frame_id: 0,
                     order_hint: (self.av1_order_hint & 0x7F) as u8,
-                    primary_ref_frame: if is_idr { av1::STD_VIDEO_AV1_PRIMARY_REF_NONE } else { 0 },
-                    refresh_frame_flags: if is_idr {
-                        0xFF
+                    primary_ref_frame: if is_idr {
+                        av1::STD_VIDEO_AV1_PRIMARY_REF_NONE
                     } else {
-                        0x01u8 << cur_slot
+                        0
                     },
+                    refresh_frame_flags: if is_idr { 0xFF } else { 0x01u8 << cur_slot },
                     coded_denom: 0,
                     render_width_minus_1: (self.width - 1) as u16,
                     render_height_minus_1: (self.height - 1) as u16,
@@ -3379,7 +3421,11 @@ mod linux_impl {
                     dst_buffer_range: self.dst_size,
                     src_picture_resource: src_res,
                     p_setup_reference_slot: &setup_slot,
-                    reference_slot_count: if !is_idr && self.session_initialized { 1 } else { 0 },
+                    reference_slot_count: if !is_idr && self.session_initialized {
+                        1
+                    } else {
+                        0
+                    },
                     p_reference_slots: if !is_idr && self.session_initialized {
                         &ref_slot
                     } else {
@@ -3448,8 +3494,9 @@ mod linux_impl {
             }
 
             let mut bs_ptr = null_mut();
-            if unsafe { (self.fns.map_mem)(self.device, self.dst_mem, 0, self.dst_size, 0, &mut bs_ptr) }
-                != VK_SUCCESS
+            if unsafe {
+                (self.fns.map_mem)(self.device, self.dst_mem, 0, self.dst_size, 0, &mut bs_ptr)
+            } != VK_SUCCESS
                 || bs_ptr.is_null()
             {
                 return Err("vkMapMemory(dst_mem) failed".into());
@@ -3462,7 +3509,8 @@ mod linux_impl {
                         self.height,
                         self.fps,
                     ));
-                    annex_b.extend_from_slice(&crate::h264_annexb::build_vaapi_h264_pps_annex_b(26));
+                    annex_b
+                        .extend_from_slice(&crate::h264_annexb::build_vaapi_h264_pps_annex_b(26));
                 } else if self.codec == VideoCodec::Hevc {
                     let main10 = self.pixel_format == PixelFormat::P010;
                     annex_b.extend_from_slice(&crate::h264_annexb::build_vaapi_hevc_vps_annex_b(
@@ -3477,7 +3525,8 @@ mod linux_impl {
                         self.height,
                         self.fps,
                     ));
-                    annex_b.extend_from_slice(&crate::h264_annexb::build_vaapi_hevc_pps_annex_b(26));
+                    annex_b
+                        .extend_from_slice(&crate::h264_annexb::build_vaapi_hevc_pps_annex_b(26));
                 } else if let Some(header) = self.av1_sequence_obu.as_ref() {
                     // The AV1 codec operation writes the frames only, so the
                     // sequence header the driver codes against leads them.
@@ -3493,13 +3542,19 @@ mod linux_impl {
 
             self.session_initialized = true;
             self.dpb_slot = prev_slot;
-            self.frame_idx = if is_idr { 1 } else { self.frame_idx.wrapping_add(1) };
+            self.frame_idx = if is_idr {
+                1
+            } else {
+                self.frame_idx.wrapping_add(1)
+            };
             self.av1_order_hint = self.av1_order_hint.wrapping_add(1) & 0x7F;
 
             Ok(self.packer.pack(&annex_b).into_iter().collect())
         }
 
-        pub fn flush_frames(&mut self) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        pub fn flush_frames(
+            &mut self,
+        ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
             Ok(Vec::new())
         }
     }
@@ -3515,7 +3570,11 @@ mod linux_impl {
                 }
                 for slot in 0..2 {
                     if self.dpb_views[slot] != 0 {
-                        (self.fns.destroy_image_view)(self.device, self.dpb_views[slot], null_mut());
+                        (self.fns.destroy_image_view)(
+                            self.device,
+                            self.dpb_views[slot],
+                            null_mut(),
+                        );
                     }
                     if self.dpb_imgs[slot] != 0 {
                         (self.fns.destroy_image)(self.device, self.dpb_imgs[slot], null_mut());
@@ -3663,8 +3722,10 @@ mod linux_impl {
         let enum_phys: FnEnumPhysDevs = inst_fn!("vkEnumeratePhysicalDevices", FnEnumPhysDevs);
         let enum_dev_exts: FnEnumDevExts =
             inst_fn!("vkEnumerateDeviceExtensionProperties", FnEnumDevExts);
-        let get_qf2: FnGetQueueFamilies2 =
-            inst_fn!("vkGetPhysicalDeviceQueueFamilyProperties2", FnGetQueueFamilies2);
+        let get_qf2: FnGetQueueFamilies2 = inst_fn!(
+            "vkGetPhysicalDeviceQueueFamilyProperties2",
+            FnGetQueueFamilies2
+        );
 
         let mut dev_count = 0u32;
         let _ = unsafe { enum_phys(instance, &mut dev_count, null_mut()) };
@@ -3692,7 +3753,8 @@ mod linux_impl {
                 };
                 ext_count as usize
             ];
-            if unsafe { enum_dev_exts(pd, null(), &mut ext_count, exts.as_mut_ptr()) } != VK_SUCCESS {
+            if unsafe { enum_dev_exts(pd, null(), &mut ext_count, exts.as_mut_ptr()) } != VK_SUCCESS
+            {
                 continue;
             }
             let has_ext = |want: &str| {
@@ -3765,9 +3827,9 @@ mod linux_impl {
                     } else {
                         VK_QUEUE_VIDEO_DECODE_BIT_KHR
                     };
-                    let carried = operations.iter().any(|(flags, ops)| {
-                        (flags & queue_flag) != 0 && (*ops & operation) != 0
-                    });
+                    let carried = operations
+                        .iter()
+                        .any(|(flags, ops)| (flags & queue_flag) != 0 && (*ops & operation) != 0);
                     if !carried {
                         continue;
                     }
@@ -3791,7 +3853,7 @@ mod linux_impl {
 #[cfg(target_os = "linux")]
 pub use linux_impl::decode::VulkanVideoDecoder;
 #[cfg(target_os = "linux")]
-pub use linux_impl::{VulkanVideoLiveEncoder, VulkanVideoSupport, vulkan_video_support};
+pub use linux_impl::{vulkan_video_support, VulkanVideoLiveEncoder, VulkanVideoSupport};
 
 #[cfg(test)]
 mod tests {
@@ -3809,24 +3871,51 @@ mod tests {
         );
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, 1_000_023_000);
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, 1_000_023_001);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, 1_000_024_001);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
+            1_000_024_001
+        );
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
             1_000_040_000
         );
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_INFO_KHR, 1_000_299_000);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, 1_000_299_003);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, 1_000_038_007);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR, 1_000_039_007);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR, 1_000_513_000);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+            1_000_299_003
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
+            1_000_038_007
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
+            1_000_039_007
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
+            1_000_513_000
+        );
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
             1_000_513_001
         );
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR, 1_000_513_002);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR, 1_000_513_003);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, 1_000_513_005);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR, 1_000_023_005);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PICTURE_INFO_KHR,
+            1_000_513_002
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+            1_000_513_003
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
+            1_000_513_005
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
+            1_000_023_005
+        );
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR,
             1_000_023_003
@@ -3835,7 +3924,10 @@ mod tests {
             VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
             1_000_023_004
         );
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, 1_000_023_002);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+            1_000_023_002
+        );
         assert_eq!(VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR, 1_000_299_000);
 
         assert_eq!(VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR, 0x0004_0000);
@@ -3873,16 +3965,40 @@ mod tests {
 
     #[test]
     fn vulkan_decode_formats_nvidia_quirk_barriers_and_native_bit_depth_unpackers() {
-        assert_eq!(VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 1_000_156_013);
-        assert_eq!(VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16, 1_000_156_016);
-        assert_eq!(VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16, 1_000_156_023);
-        assert_eq!(VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16, 1_000_156_025);
-        assert_eq!(VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16, 1_000_156_026);
+        assert_eq!(
+            VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            1_000_156_013
+        );
+        assert_eq!(
+            VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16,
+            1_000_156_016
+        );
+        assert_eq!(
+            VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16,
+            1_000_156_023
+        );
+        assert_eq!(
+            VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16,
+            1_000_156_025
+        );
+        assert_eq!(
+            VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16,
+            1_000_156_026
+        );
         assert_eq!(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 1_000_314_000);
         assert_eq!(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, 1_000_314_001);
-        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, 1_000_059_001);
-        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, 1_000_196_000);
-        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, 1_000_023_014);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            1_000_059_001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+            1_000_196_000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR,
+            1_000_023_014
+        );
         assert_eq!(VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR, 1_000_023_015);
 
         #[cfg(target_pointer_width = "64")]
@@ -3897,15 +4013,30 @@ mod tests {
         // NVIDIA proprietary CTS 1.3.8.<3 quirk detection & shifting.
         assert!(nvidia_av1_order_hint_offset_quirk(
             VK_DRIVER_ID_NVIDIA_PROPRIETARY,
-            VkConformanceVersion { major: 1, minor: 3, subminor: 8, patch: 2 }
+            VkConformanceVersion {
+                major: 1,
+                minor: 3,
+                subminor: 8,
+                patch: 2
+            }
         ));
         assert!(!nvidia_av1_order_hint_offset_quirk(
             VK_DRIVER_ID_NVIDIA_PROPRIETARY,
-            VkConformanceVersion { major: 1, minor: 3, subminor: 8, patch: 3 }
+            VkConformanceVersion {
+                major: 1,
+                minor: 3,
+                subminor: 8,
+                patch: 3
+            }
         ));
         assert!(!nvidia_av1_order_hint_offset_quirk(
             3,
-            VkConformanceVersion { major: 1, minor: 3, subminor: 8, patch: 0 }
+            VkConformanceVersion {
+                major: 1,
+                minor: 3,
+                subminor: 8,
+                patch: 0
+            }
         ));
         assert_eq!(
             shift_av1_order_hints_for_quirk([0, 10, 20, 30, 40, 50, 60, 70]),
@@ -3914,12 +4045,24 @@ mod tests {
 
         // Synchronization2 decode/upload/readback barriers.
         let mem_b = decode_to_decode_memory_barrier();
-        assert_eq!(mem_b.src_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
-        assert_eq!(mem_b.src_access_mask, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
-        assert_eq!(mem_b.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(
+            mem_b.src_stage_mask,
+            VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR
+        );
+        assert_eq!(
+            mem_b.src_access_mask,
+            VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR
+        );
+        assert_eq!(
+            mem_b.dst_stage_mask,
+            VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR
+        );
         let up_b = decode_bitstream_upload_barrier(0xAA, 4096);
         assert_eq!(up_b.src_stage_mask, VK_PIPELINE_STAGE_2_HOST_BIT);
-        assert_eq!(up_b.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(
+            up_b.dst_stage_mask,
+            VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR
+        );
         let stg_b = decode_staging_readback_barrier(0xBB, 8192);
         assert_eq!(stg_b.src_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
         assert_eq!(stg_b.dst_stage_mask, VK_PIPELINE_STAGE_2_HOST_BIT);
@@ -4029,14 +4172,26 @@ mod tests {
         assert_eq!(VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR, 1u64 << 26);
         assert_eq!(VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR, 1u64 << 35);
         assert_eq!(VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR, 1u64 << 36);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR, 1_000_512_000);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR, 1_000_512_001);
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR, 1_000_512_003);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
+            1_000_512_000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR,
+            1_000_512_001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
+            1_000_512_003
+        );
         assert_eq!(
             VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
             1_000_512_004
         );
-        assert_eq!(VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR, 1_000_512_005);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
+            1_000_512_005
+        );
 
         #[cfg(target_pointer_width = "64")]
         {
@@ -4051,7 +4206,8 @@ mod tests {
 
         // Single-queue barrier must carry VIDEO_DECODE_BIT_KHR -> TRANSFER_BIT
         // with VIDEO_DECODE_WRITE_BIT_KHR -> TRANSFER_READ_BIT.
-        let sq = decode_single_queue_to_transfer_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
+        let sq =
+            decode_single_queue_to_transfer_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
         assert_eq!(sq.src_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
         assert_eq!(sq.src_access_mask, VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR);
         assert_eq!(sq.dst_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
@@ -4059,10 +4215,14 @@ mod tests {
         assert_eq!(sq.src_queue_family_index, VK_QUEUE_FAMILY_IGNORED);
         assert_eq!(sq.dst_queue_family_index, VK_QUEUE_FAMILY_IGNORED);
 
-        let restore = decode_single_queue_restore_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
+        let restore =
+            decode_single_queue_restore_barrier(0x1234, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR);
         assert_eq!(restore.src_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
         assert_eq!(restore.src_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
-        assert_eq!(restore.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
+        assert_eq!(
+            restore.dst_stage_mask,
+            VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR
+        );
         assert_eq!(
             restore.dst_access_mask,
             VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR
@@ -4090,7 +4250,10 @@ mod tests {
         assert_eq!(acq.src_access_mask, VK_ACCESS_2_NONE);
         assert_eq!(acq.dst_stage_mask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
         assert_eq!(acq.dst_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
-        assert_eq!((rel.old_layout, rel.new_layout), (acq.old_layout, acq.new_layout));
+        assert_eq!(
+            (rel.old_layout, rel.new_layout),
+            (acq.old_layout, acq.new_layout)
+        );
         assert_eq!(
             (rel.src_queue_family_index, rel.dst_queue_family_index),
             (3, 1)
@@ -4116,13 +4279,22 @@ mod tests {
         assert_eq!(ret_rel.src_access_mask, VK_ACCESS_2_TRANSFER_READ_BIT);
         assert_eq!(ret_rel.dst_stage_mask, VK_PIPELINE_STAGE_2_NONE);
         assert_eq!(ret_acq.src_stage_mask, VK_PIPELINE_STAGE_2_NONE);
-        assert_eq!(ret_acq.dst_stage_mask, VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR);
         assert_eq!(
-            (ret_rel.src_queue_family_index, ret_rel.dst_queue_family_index),
+            ret_acq.dst_stage_mask,
+            VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR
+        );
+        assert_eq!(
+            (
+                ret_rel.src_queue_family_index,
+                ret_rel.dst_queue_family_index
+            ),
             (1, 3)
         );
         assert_eq!(
-            (ret_acq.src_queue_family_index, ret_acq.dst_queue_family_index),
+            (
+                ret_acq.src_queue_family_index,
+                ret_acq.dst_queue_family_index
+            ),
             (1, 3)
         );
     }

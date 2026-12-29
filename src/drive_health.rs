@@ -311,8 +311,7 @@ fn integer_sqrt(mut value: u128) -> u128 {
 
 /// The heatmap bin a sector falls into.
 fn bin_index(sector: u64, base: u64, span: u64) -> usize {
-    let scaled = (u128::from(sector) - u128::from(base)) * HEATMAP_BINS as u128
-        / u128::from(span);
+    let scaled = (u128::from(sector) - u128::from(base)) * HEATMAP_BINS as u128 / u128::from(span);
     scaled.min(HEATMAP_BINS as u128 - 1) as usize
 }
 
@@ -466,8 +465,10 @@ impl DriveHealth {
             stats.retries = stats.retries.saturating_add(observation.attempts - 1);
             stats.max_attempts = stats.max_attempts.max(observation.attempts);
             let more = match worst {
-                Some(current) => observation.attempts > current.0
-                    || (observation.attempts == current.0 && observation.sector < current.1),
+                Some(current) => {
+                    observation.attempts > current.0
+                        || (observation.attempts == current.0 && observation.sector < current.1)
+                }
                 None => true,
             };
             if more {
@@ -519,8 +520,7 @@ impl DriveHealth {
         profile.total_micros = self.samples.iter().map(|s| s.elapsed_micros).sum();
         let mean = rates.iter().map(|(rate, _)| *rate).sum::<u64>() / count;
         profile.mean_rate_milli = mean;
-        profile.throughput_milli =
-            profile.total_sectors * 1_000_000_000 / profile.total_micros;
+        profile.throughput_milli = profile.total_sectors * 1_000_000_000 / profile.total_micros;
         profile.min_rate_milli = rates[0].0;
         profile.max_rate_milli = rates.last().expect("sorted rates").0;
         profile.slowest = Some(rates[0].1);
@@ -541,13 +541,10 @@ impl DriveHealth {
         // Drift: compare the first and second halves of the address-ordered
         // reads, so the figure stays a function of the recorded multiset
         // alone. A single sample has no halves.
-        rates.sort_by_key(|(_, sample)| {
-            (sample.sector, sample.elapsed_micros, sample.sectors)
-        });
+        rates.sort_by_key(|(_, sample)| (sample.sector, sample.elapsed_micros, sample.sectors));
         let half = rates.len() / 2;
         if half > 0 {
-            let first_mean = rates[..half].iter().map(|(rate, _)| *rate).sum::<u64>()
-                / half as u64;
+            let first_mean = rates[..half].iter().map(|(rate, _)| *rate).sum::<u64>() / half as u64;
             let second_mean = rates[half..].iter().map(|(rate, _)| *rate).sum::<u64>()
                 / (rates.len() - half) as u64;
             if second_mean < first_mean && first_mean > 0 {
@@ -580,7 +577,12 @@ impl DriveHealth {
         if self.observations.is_empty() {
             return heatmap;
         }
-        let base = self.observations.iter().map(|o| o.sector).min().expect("reads");
+        let base = self
+            .observations
+            .iter()
+            .map(|o| o.sector)
+            .min()
+            .expect("reads");
         let last = self
             .observations
             .iter()
@@ -592,12 +594,15 @@ impl DriveHealth {
         heatmap.span = span;
         for (index, bin) in heatmap.bins.iter_mut().enumerate() {
             bin.index = index;
-            bin.start_sector = base.saturating_add(
-                ceil_div(index as u128 * u128::from(span), HEATMAP_BINS as u128) as u64,
-            );
-            bin.end_sector = base.saturating_add(
-                ceil_div((index + 1) as u128 * u128::from(span), HEATMAP_BINS as u128) as u64,
-            ) - 1;
+            bin.start_sector = base
+                .saturating_add(
+                    ceil_div(index as u128 * u128::from(span), HEATMAP_BINS as u128) as u64,
+                );
+            bin.end_sector = base.saturating_add(ceil_div(
+                (index + 1) as u128 * u128::from(span),
+                HEATMAP_BINS as u128,
+            ) as u64)
+                - 1;
         }
         let mut covered = vec![0u64; HEATMAP_BINS];
         let mut failed = vec![0u64; HEATMAP_BINS];
@@ -852,10 +857,7 @@ impl DriveHealth {
         let advice = self.care_advice();
         let mut out = String::new();
         out.push_str("drive health report\n");
-        out.push_str(&format!(
-            "condition: {}\n",
-            condition_name(condition)
-        ));
+        out.push_str(&format!("condition: {}\n", condition_name(condition)));
         out.push_str("sector retry statistics\n");
         out.push_str(&format!(
             "  reads {}  first pass {}  retried {}  failed {}\n",
@@ -996,8 +998,8 @@ pub fn resolve_optical_drive(root: &std::path::Path) -> R<DriveDevice> {
                 .or_else(|| text.strip_prefix(r"\\?\"))
                 .unwrap_or(&text);
             let bytes = trimmed.as_bytes();
-            let is_root = bytes.len() == 2
-                || (bytes.len() == 3 && (bytes[2] == b'\\' || bytes[2] == b'/'));
+            let is_root =
+                bytes.len() == 2 || (bytes.len() == 3 && (bytes[2] == b'\\' || bytes[2] == b'/'));
             if is_root && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
                 Some(bytes[0].to_ascii_uppercase() as char)
             } else {
@@ -1583,7 +1585,11 @@ mod tests {
         assert_eq!((bin(16).start_sector, bin(16).end_sector), (2_016, 2_079));
         assert_eq!((bin(31).start_sector, bin(31).end_sector), (2_969, 3_031));
         assert_eq!(
-            (bin(0).sectors, bin(0).failed_sectors, bin(0).retried_sectors),
+            (
+                bin(0).sectors,
+                bin(0).failed_sectors,
+                bin(0).retried_sectors
+            ),
             (32, 32, 0)
         );
         assert_eq!((bin(15).sectors, bin(15).retried_sectors), (16, 16));
@@ -1765,10 +1771,7 @@ mod tests {
         for sector in 1_000..1_025 {
             reads.push(obs(sector, 1, 2, ReadOutcome::Retried));
         }
-        assert_eq!(
-            recorded(&reads, &[]).condition(),
-            DiscCondition::Watch
-        );
+        assert_eq!(recorded(&reads, &[]).condition(), DiscCondition::Watch);
 
         // Degraded: a retry rate of 100 per mille.
         let mut reads = Vec::new();
@@ -1778,10 +1781,7 @@ mod tests {
         for sector in 1_000..1_100 {
             reads.push(obs(sector, 1, 2, ReadOutcome::Retried));
         }
-        assert_eq!(
-            recorded(&reads, &[]).condition(),
-            DiscCondition::Degraded
-        );
+        assert_eq!(recorded(&reads, &[]).condition(), DiscCondition::Degraded);
 
         // Failing: a failure rate of 100 per mille.
         let mut reads = Vec::new();
@@ -1789,10 +1789,7 @@ mod tests {
             reads.push(obs(sector, 1, 1, ReadOutcome::FirstPass));
         }
         reads.push(obs(1_000, 1, 3, ReadOutcome::Failed));
-        assert_eq!(
-            recorded(&reads, &[]).condition(),
-            DiscCondition::Failing
-        );
+        assert_eq!(recorded(&reads, &[]).condition(), DiscCondition::Failing);
     }
 
     #[test]
@@ -2029,21 +2026,13 @@ mod tests {
         let source = include_str!("drive_health.rs");
         let product = source.split("#[cfg(test)]").next().unwrap().to_lowercase();
         for token in [
-            "native",
-            "sota",
-            "frontier",
-            "elite",
-            "ultimate",
-            "advanced",
-            "enhanced",
-            "next-gen",
-            "smart",
-            "premium",
-            "turbo",
-            "robust",
-            "seamless",
+            "native", "sota", "frontier", "elite", "ultimate", "advanced", "enhanced", "next-gen",
+            "smart", "premium", "turbo", "robust", "seamless",
         ] {
-            assert!(!product.contains(token), "the naming token {token:?} must not appear");
+            assert!(
+                !product.contains(token),
+                "the naming token {token:?} must not appear"
+            );
         }
     }
 

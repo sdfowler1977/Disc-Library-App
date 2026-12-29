@@ -30,13 +30,7 @@ pub const ORIGINS: [&str; 2] = ["bottom_left", "top_left"];
 pub const ORDERS: [&str; 2] = ["left_right", "right_left"];
 
 /// The ways exported colour relates to the alpha channel of a picture.
-pub const ALPHA_MODES: [&str; 5] = [
-    "keep",
-    "opaque",
-    "straight",
-    "premultiplied",
-    "discard",
-];
+pub const ALPHA_MODES: [&str; 5] = ["keep", "opaque", "straight", "premultiplied", "discard"];
 
 /// The ways a source stores colour against its own alpha channel.
 pub const SOURCE_ALPHA_MODES: [&str; 3] = ["auto", "straight", "premultiplied"];
@@ -366,9 +360,13 @@ fn int_of(input: &Value, key: &str) -> Result<Option<i64>, String> {
         Some(Value::Null) => Err(format!("{key} carries null, which is not a whole number")),
         Some(Value::Number(value)) => match value.as_i64() {
             Some(number) => Ok(Some(number)),
-            None => Err(format!("{key} carries {value}, which is not a whole number")),
+            None => Err(format!(
+                "{key} carries {value}, which is not a whole number"
+            )),
         },
-        Some(value) => Err(format!("{key} carries {value}, which is not a whole number")),
+        Some(value) => Err(format!(
+            "{key} carries {value}, which is not a whole number"
+        )),
     }
 }
 
@@ -428,7 +426,9 @@ fn parse_frame_rate(text: &str) -> Result<disc_library::timeline_edl::Rational, 
         }
         // A decimal rate is exact over its own decimal places, so a rate such
         // as 23.976 travels as 2997/125 rather than as a rounded fraction.
-        let scale = 10f64.powi(i32::try_from(trimmed.split('.').nth(1).map_or(0, |part| part.len())).unwrap_or(0));
+        let scale = 10f64.powi(
+            i32::try_from(trimmed.split('.').nth(1).map_or(0, |part| part.len())).unwrap_or(0),
+        );
         let numerator = (value * scale).round() as i64;
         disc_library::timeline_edl::Rational::checked_new(numerator, scale as i64)
             .filter(|rate| rate.num() > 0)
@@ -453,9 +453,9 @@ pub fn settings_from_request(input: &Value) -> Result<Settings, String> {
     let mut reels = BTreeMap::new();
     if let Some(Value::Object(entries)) = input.get("reels") {
         for (reel, path) in entries {
-            let path = path.as_str().ok_or_else(|| {
-                format!("reels.{reel} carries {path}, which is not a path")
-            })?;
+            let path = path
+                .as_str()
+                .ok_or_else(|| format!("reels.{reel} carries {path}, which is not a path"))?;
             reels.insert(reel.clone(), PathBuf::from(path.trim()));
         }
     }
@@ -692,7 +692,9 @@ fn sequence_path(
 }
 
 /// The frame rate a source picture is measured on.
-fn source_frame_rate(frame: &disc_library::preview_media_io::FrameData) -> disc_library::timeline_edl::Rational {
+fn source_frame_rate(
+    frame: &disc_library::preview_media_io::FrameData,
+) -> disc_library::timeline_edl::Rational {
     let (numerator, denominator) = frame.media.fps;
     disc_library::timeline_edl::Rational::checked_new(
         i64::from(numerator.max(1)),
@@ -706,14 +708,22 @@ fn source_frame_rate(frame: &disc_library::preview_media_io::FrameData) -> disc_
 ///
 /// Equal rates map one to one; a different rate re-times the sequence by the
 /// ratio of the two rates.
-fn retime(position: i128, source: &disc_library::timeline_edl::Rational, output_rate: &disc_library::timeline_edl::Rational) -> i128 {
+fn retime(
+    position: i128,
+    source: &disc_library::timeline_edl::Rational,
+    output_rate: &disc_library::timeline_edl::Rational,
+) -> i128 {
     let numerator = i128::from(source.num()) * i128::from(output_rate.den());
     let denominator = i128::from(source.den()) * i128::from(output_rate.num());
     (position * numerator * 2 + denominator) / (denominator * 2)
 }
 
 /// The last frame index whose source picture still exists.
-fn last_frame_index(extent: u64, source: &disc_library::timeline_edl::Rational, output_rate: &disc_library::timeline_edl::Rational) -> u64 {
+fn last_frame_index(
+    extent: u64,
+    source: &disc_library::timeline_edl::Rational,
+    output_rate: &disc_library::timeline_edl::Rational,
+) -> u64 {
     if extent == 0 {
         return 0;
     }
@@ -771,8 +781,8 @@ fn timeline_spans(
         .timeline
         .as_deref()
         .ok_or_else(|| format!("{OPERATION_NAME}: needs a timeline edit"))?;
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let timeline = disc_library::timeline_edl::Timeline::from_xml(&text)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let directory = path
@@ -861,7 +871,9 @@ fn timeline_spans(
             } else {
                 source_to
             };
-            let source_end = source_to.max(source_from.saturating_add(1)).min(source_limit);
+            let source_end = source_to
+                .max(source_from.saturating_add(1))
+                .min(source_limit);
             if source_end <= source_from {
                 return Err(format!(
                     "The clip {} of reel {} covers no picture",
@@ -881,11 +893,20 @@ fn timeline_spans(
         }
     }
     spans.sort_by_key(|span| span.from);
-    Ok((spans, timeline.frame_rate, primary_source_rate, width, height))
+    Ok((
+        spans,
+        timeline.frame_rate,
+        primary_source_rate,
+        width,
+        height,
+    ))
 }
 
 /// A timeline position in seconds as a frame index on the given rate.
-fn frame_of(time: disc_library::timeline_edl::Rational, rate: disc_library::timeline_edl::Rational) -> u64 {
+fn frame_of(
+    time: disc_library::timeline_edl::Rational,
+    rate: disc_library::timeline_edl::Rational,
+) -> u64 {
     let numerator = i128::from(time.num()) * i128::from(rate.num());
     let denominator = i128::from(time.den()) * i128::from(rate.den());
     if denominator <= 0 || numerator <= 0 {
@@ -1002,7 +1023,11 @@ fn plan_frames(
     } else if settings.frame_end > 0 {
         settings.frame_end
     } else {
-        let extent = spans.iter().map(|span| span.from + span.length).max().unwrap_or(0);
+        let extent = spans
+            .iter()
+            .map(|span| span.from + span.length)
+            .max()
+            .unwrap_or(0);
         last_frame_index(extent, &timeline_rate, &output_rate)
     };
     if last < settings.frame_start {
@@ -1027,9 +1052,9 @@ fn plan_frames(
         if position < 0 {
             continue;
         }
-        let span = spans
-            .iter()
-            .find(|span| position >= i128::from(span.from) && position < i128::from(span.from + span.length));
+        let span = spans.iter().find(|span| {
+            position >= i128::from(span.from) && position < i128::from(span.from + span.length)
+        });
         let Some(span) = span else {
             continue;
         };
@@ -1037,15 +1062,9 @@ fn plan_frames(
         if offset >= span.length {
             continue;
         }
-        let number = settings.start_number
-            + i64::try_from(index - settings.frame_start).unwrap_or(i64::MAX);
-        let source_frame = source_frame_for_span(
-            span,
-            index,
-            offset,
-            &timeline_rate,
-            &output_rate,
-        );
+        let number =
+            settings.start_number + i64::try_from(index - settings.frame_start).unwrap_or(i64::MAX);
+        let source_frame = source_frame_for_span(span, index, offset, &timeline_rate, &output_rate);
         planned.push(PlannedFrame {
             number,
             path: sequence_path(&settings.output, number, settings.number_padding, &stem)?,
@@ -1111,7 +1130,13 @@ fn tga_footer() -> [u8; 26] {
 }
 
 /// Writes the pixels of one picture in the order the file stores them.
-fn write_picture_pixels(pixels: &[u8], width: usize, height: usize, settings: &Settings, out: &mut Vec<u8>) {
+fn write_picture_pixels(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    out: &mut Vec<u8>,
+) {
     let bytes_per_pixel = settings.bit_depth.bytes_per_pixel();
     let right_to_left = settings.order == Order::RightToLeft;
     for row in 0..height {
@@ -1141,7 +1166,13 @@ fn write_picture_pixels(pixels: &[u8], width: usize, height: usize, settings: &S
 ///
 /// A run of two or more identical pixels becomes one packet; everything else
 /// travels as a raw packet of up to 128 pixels.
-fn write_run_length(pixels: &[u8], width: usize, height: usize, settings: &Settings, out: &mut Vec<u8>) {
+fn write_run_length(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    out: &mut Vec<u8>,
+) {
     let bytes_per_pixel = settings.bit_depth.bytes_per_pixel();
     let ordered = {
         let mut buffer = Vec::with_capacity(width * height * bytes_per_pixel);
@@ -1190,7 +1221,13 @@ fn run_length(pixels: &[u8], bytes_per_pixel: usize, index: usize, total: usize)
 }
 
 /// Writes one picture and reports the bytes it occupies.
-fn write_frame(frame: &PlannedFrame, picture: &[u8], width: usize, height: usize, settings: &Settings) -> Result<u64, String> {
+fn write_frame(
+    frame: &PlannedFrame,
+    picture: &[u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) -> Result<u64, String> {
     let mut file = Vec::new();
     file.extend_from_slice(&tga_header(
         u16::try_from(width).map_err(|_| "The picture is wider than 65535 pixels".to_owned())?,
@@ -1233,9 +1270,9 @@ fn source_pixel(
     };
     if settings.source_alpha == SourceAlpha::Premultiplied && alpha < 255 {
         for channel in colour.iter_mut() {
-            *channel = u8::try_from((u32::from(*channel) * 255 + u32::from(alpha) / 2)
-                / u32::from(alpha))
-                .unwrap_or(255);
+            *channel =
+                u8::try_from((u32::from(*channel) * 255 + u32::from(alpha) / 2) / u32::from(alpha))
+                    .unwrap_or(255);
         }
     }
     (colour, alpha)
@@ -1277,9 +1314,9 @@ pub fn export(settings: &Settings) -> Result<Report, String> {
     let width = width as usize;
     let height = height as usize;
     let next = AtomicUsize::new(0);
-    let results: Vec<Result<(usize, WrittenFile), String>> =
-        std::thread::scope(|scope| -> Result<Vec<Result<(usize, WrittenFile), String>>, String> {
-        let handles: Vec<_> = (0..workers)
+    let results: Vec<Result<(usize, WrittenFile), String>> = std::thread::scope(
+        |scope| -> Result<Vec<Result<(usize, WrittenFile), String>>, String> {
+            let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
                     let mut produced = Vec::new();
@@ -1342,15 +1379,16 @@ pub fn export(settings: &Settings) -> Result<Report, String> {
                 })
             })
             .collect();
-        let mut collected = Vec::new();
-        for handle in handles {
-            let produced = handle
-                .join()
-                .map_err(|_| "A worker stopped while writing the sequence".to_owned())?;
-            collected.extend(produced);
-        }
-        Ok(collected)
-    })?;
+            let mut collected = Vec::new();
+            for handle in handles {
+                let produced = handle
+                    .join()
+                    .map_err(|_| "A worker stopped while writing the sequence".to_owned())?;
+                collected.extend(produced);
+            }
+            Ok(collected)
+        },
+    )?;
 
     let mut written: Vec<(usize, WrittenFile)> = results
         .into_iter()
@@ -1479,7 +1517,10 @@ mod tests {
                 // The reader normalises a bottom-up file back to top-down, so
                 // the picture it answers with is the picture that was written.
                 let base = (row * width + column) * 4;
-                assert_eq!(frame.rgba16[base], u16::from(pixels[(row * width + column) * 4]) * 257);
+                assert_eq!(
+                    frame.rgba16[base],
+                    u16::from(pixels[(row * width + column) * 4]) * 257
+                );
                 assert_eq!(
                     frame.rgba16[base + 1],
                     u16::from(pixels[(row * width + column) * 4 + 1]) * 257
@@ -1655,8 +1696,7 @@ mod tests {
 
     #[test]
     fn a_numbering_template_takes_its_own_width() {
-        let (prefix, width, suffix) =
-            split_numbering_template("shot/frame_%06d.tga").unwrap();
+        let (prefix, width, suffix) = split_numbering_template("shot/frame_%06d.tga").unwrap();
         assert_eq!(prefix, "shot/frame_");
         assert_eq!(width, Some(6));
         assert_eq!(suffix, ".tga");
@@ -1695,9 +1735,7 @@ mod tests {
             source_rate: reel_rate,
         };
         let sampled: Vec<u64> = (0..30)
-            .map(|index| {
-                source_frame_for_span(&span, index, index, &timeline_rate, &timeline_rate)
-            })
+            .map(|index| source_frame_for_span(&span, index, index, &timeline_rate, &timeline_rate))
             .collect();
         assert_eq!(sampled.len(), 30);
         assert_eq!(sampled[0], 0);

@@ -220,7 +220,12 @@ pub fn serve(
             if body.try_reserve(len).is_err() {
                 return close(&mut input.socket, &1009u16.to_be_bytes());
             }
-            body.extend(chunk[..len].iter().enumerate().map(|(i, b)| b ^ mask[(i + offset) % 4]));
+            body.extend(
+                chunk[..len]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ mask[(i + offset) % 4]),
+            );
             offset += len;
         }
         if !live.load(Ordering::Acquire) {
@@ -274,7 +279,10 @@ mod tests {
             effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, false),
             Some(64 * 1024)
         );
-        assert_eq!(effective_max_command_bytes(512 * 1024, false), Some(512 * 1024));
+        assert_eq!(
+            effective_max_command_bytes(512 * 1024, false),
+            Some(512 * 1024)
+        );
         assert_eq!(effective_max_command_bytes(0, false), None);
         assert_eq!(
             effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, true),

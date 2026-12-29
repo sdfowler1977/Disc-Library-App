@@ -930,10 +930,7 @@ fn frame_slot_bytes(source: &StreamingSource, width: u16, height: u16) -> R<u64>
     let out_rgb = out_pixels.saturating_mul(3);
     let indices = out_pixels;
     let dither_rows = u128::from(width).saturating_mul(36);
-    let encoded_est = out_pixels
-        .saturating_mul(3)
-        .div_ceil(2)
-        .saturating_add(288);
+    let encoded_est = out_pixels.saturating_mul(3).div_ceil(2).saturating_add(288);
     let total = src_decode
         .saturating_add(out_rgb)
         .saturating_add(indices)
@@ -1036,7 +1033,10 @@ impl StreamingSource {
             .as_ref()
             .ok_or_else(|| "The operation needs a source".to_string())?;
         let meta = std::fs::metadata(path).map_err(|error| {
-            format!("The source at {} could not be read: {error}", path.display())
+            format!(
+                "The source at {} could not be read: {error}",
+                path.display()
+            )
         })?;
         if meta.is_dir() {
             return Self::open_sequence(path, settings, effective_yolo);
@@ -1048,8 +1048,7 @@ impl StreamingSource {
     }
 
     fn open_still(path: &Path, file_len: u64, effective_yolo: bool) -> R<Self> {
-        let (width, height, rgb, rgb_lease) =
-            decode_still_rgb24(path, file_len, effective_yolo)?;
+        let (width, height, rgb, rgb_lease) = decode_still_rgb24(path, file_len, effective_yolo)?;
         Ok(Self {
             kind: "still",
             width,
@@ -1159,8 +1158,8 @@ impl StreamingSource {
             let group_bytes = reader.decode_group_bytes().unwrap_or(0);
             peak.saturating_add(group_bytes)
         } else {
-            let frame_meta = (frame_count as u64)
-                .saturating_mul(std::mem::size_of::<PrecisionFrame>() as u64);
+            let frame_meta =
+                (frame_count as u64).saturating_mul(std::mem::size_of::<PrecisionFrame>() as u64);
             reader
                 .cache_resident_bytes()
                 .saturating_add(header.estimated_audio_bytes)
@@ -1234,9 +1233,9 @@ impl StreamingSource {
                 Ok(rgb.clone())
             }
             SourceBackend::Sequence { paths, .. } => {
-                let path = paths.get(index).ok_or_else(|| {
-                    format!("Requested sequence frame {index} is out of range")
-                })?;
+                let path = paths
+                    .get(index)
+                    .ok_or_else(|| format!("Requested sequence frame {index} is out of range"))?;
                 let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 let (w, h, rgb, _lease) = decode_still_rgb24(path, file_len, effective_yolo)?;
                 if w != self.width || h != self.height {
@@ -1370,7 +1369,10 @@ fn select_frames(
         settings.end_ms.min(last)
     };
     if end < start {
-        return Err(format!("The range from {} ms to {} ms is empty", start, end));
+        return Err(format!(
+            "The range from {} ms to {} ms is empty",
+            start, end
+        ));
     }
     let step = 1000.0 / settings.frame_rate;
     let estimated_frames = ((((end - start) as f64) / step).floor() as usize).saturating_add(1);
@@ -1462,8 +1464,8 @@ fn placement(
     match fit {
         Fit::Stretch => (0, 0, source_width, source_height, width, height),
         Fit::Fill => {
-            let scale = ((width as f64) / source_width as f64)
-                .max((height as f64) / source_height as f64);
+            let scale =
+                ((width as f64) / source_width as f64).max((height as f64) / source_height as f64);
             let crop_width = ((width as f64) / scale).round() as usize;
             let crop_height = ((height as f64) / scale).round() as usize;
             let x0 = (source_width.saturating_sub(crop_width)) / 2;
@@ -1489,8 +1491,7 @@ fn letterboxed(
     width: usize,
     height: usize,
 ) -> (usize, usize) {
-    let scale =
-        ((width as f64) / source_width as f64).min((height as f64) / source_height as f64);
+    let scale = ((width as f64) / source_width as f64).min((height as f64) / source_height as f64);
     let scaled_width = ((source_width as f64) * scale).round() as usize;
     let scaled_height = ((source_height as f64) * scale).round() as usize;
     (scaled_width.max(1), scaled_height.max(1))
@@ -1563,8 +1564,7 @@ fn prepare_one_frame(
 ) -> R<Vec<u8>> {
     match fit {
         Fit::Stretch | Fit::Fill => {
-            let (x0, y0, x1, y1, _, _) =
-                placement(source_width, source_height, width, height, fit);
+            let (x0, y0, x1, y1, _, _) = placement(source_width, source_height, width, height, fit);
             resample(frame, source_width, x0, y0, x1, y1, width, height)
         }
         Fit::Fit => {
@@ -1585,9 +1585,9 @@ fn prepare_one_frame(
                 .and_then(|p| p.checked_mul(3))
                 .ok_or("Letterbox canvas size overflow")?;
             let mut canvas = Vec::new();
-            canvas
-                .try_reserve_exact(canvas_len)
-                .map_err(|e| format!("Cannot allocate letterbox canvas ({canvas_len} bytes): {e}"))?;
+            canvas.try_reserve_exact(canvas_len).map_err(|e| {
+                format!("Cannot allocate letterbox canvas ({canvas_len} bytes): {e}")
+            })?;
             canvas.resize(canvas_len, 0);
             let offset_x = (width.saturating_sub(inner_width)) / 2;
             let offset_y = (height.saturating_sub(inner_height)) / 2;
@@ -1780,8 +1780,8 @@ fn adaptive_table(
         let quota = if slot_idx + 1 == remaining_frames {
             target_budget - taken
         } else {
-            let proportional = ((target_budget as u128) * (weight as u128)
-                / (total_weight as u128)) as usize;
+            let proportional =
+                ((target_budget as u128) * (weight as u128) / (total_weight as u128)) as usize;
             proportional.max(1).min(target_budget - taken)
         };
         let to_take = quota.min(pixels);
@@ -2058,7 +2058,9 @@ fn diffuse_sliding(
         (0, 2, 0.125),
     ];
     let row_len = width.checked_mul(3).ok_or("Dither row length overflow")?;
-    let ring_len = row_len.checked_mul(3).ok_or("Dither ring buffer overflow")?;
+    let ring_len = row_len
+        .checked_mul(3)
+        .ok_or("Dither ring buffer overflow")?;
     let mut ring = Vec::new();
     ring.try_reserve_exact(ring_len)
         .map_err(|e| format!("Cannot allocate dither scratch rows: {e}"))?;
@@ -2471,7 +2473,9 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
         Some(Value::Null) => Err(format!("{key} carries null, which is not a number")),
         Some(Value::Number(value)) => match value.as_f64() {
             Some(number) if number.is_finite() => Ok(Some(number)),
-            _ => Err(format!("{key} carries {value}, which is not a finite number")),
+            _ => Err(format!(
+                "{key} carries {value}, which is not a finite number"
+            )),
         },
         Some(value) => Err(format!("{key} carries {value}, which is not a number")),
     }
@@ -2503,10 +2507,14 @@ fn unsigned_of(input: &Value, key: &str, ceiling: u64) -> R<u64> {
                 }
                 Ok(u)
             } else {
-                Err(format!("{key} carries {value}, which is not a whole number"))
+                Err(format!(
+                    "{key} carries {value}, which is not a whole number"
+                ))
             }
         }
-        Some(value) => Err(format!("{key} carries {value}, which is not a whole number")),
+        Some(value) => Err(format!(
+            "{key} carries {value}, which is not a whole number"
+        )),
     }
 }
 
@@ -2750,8 +2758,10 @@ mod tests {
             let thresholds = bayer_thresholds(size as usize);
             assert_eq!(thresholds.len(), (size * size) as usize);
             assert!(thresholds.iter().all(|value| (0.0..1.0).contains(value)));
-            let distinct: std::collections::HashSet<u32> =
-                thresholds.iter().map(|value| (*value * 1e6) as u32).collect();
+            let distinct: std::collections::HashSet<u32> = thresholds
+                .iter()
+                .map(|value| (*value * 1e6) as u32)
+                .collect();
             assert_eq!(distinct.len(), thresholds.len(), "every cell is distinct");
         }
     }
@@ -2819,10 +2829,23 @@ mod tests {
         assert!(too_slow.contains("65535"), "{too_slow}");
 
         // Telescoping cumulative centiseconds hold exact playback rate for 60, 30, 24, 8, and 100 fps.
-        for &(fps, frames) in &[(100.0, 100usize), (60.0, 60), (30.0, 30), (24.0, 24), (8.0, 8)] {
+        for &(fps, frames) in &[
+            (100.0, 100usize),
+            (60.0, 60),
+            (30.0, 30),
+            (24.0, 24),
+            (8.0, 8),
+        ] {
             let sum: u64 = (0..frames).map(|i| u64::from(frame_delay_cs(i, fps))).sum();
-            assert_eq!(sum, total_delay_cs(frames, fps), "telescoping sum for {fps} fps");
-            assert_eq!(sum, 100, "{frames} frames at {fps} fps must span exactly 100 cs (1.0 s)");
+            assert_eq!(
+                sum,
+                total_delay_cs(frames, fps),
+                "telescoping sum for {fps} fps"
+            );
+            assert_eq!(
+                sum, 100,
+                "{frames} frames at {fps} fps must span exactly 100 cs (1.0 s)"
+            );
         }
     }
 

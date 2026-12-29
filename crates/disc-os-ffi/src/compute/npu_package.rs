@@ -510,11 +510,11 @@ fn package_names(family: &str) -> Result<Vec<String>, String> {
                 .iter()
                 .position(|&c| c == 0)
                 .ok_or_else(|| {
-                    format!(
-                        "FindPackagesByPackageFamily({family}) returned an unterminated name"
-                    )
+                    format!("FindPackagesByPackageFamily({family}) returned an unterminated name")
                 })?;
-            names.push(String::from_utf16_lossy(&chars[offset..offset + terminator]));
+            names.push(String::from_utf16_lossy(
+                &chars[offset..offset + terminator],
+            ));
         }
         return Ok(names);
     }
@@ -556,9 +556,7 @@ fn package_path(name: &str) -> Result<PathBuf, String> {
             continue;
         }
         if result != 0 {
-            return Err(format!(
-                "GetPackagePathByFullName({name}) failed: {result}"
-            ));
+            return Err(format!("GetPackagePathByFullName({name}) failed: {result}"));
         }
         let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
         return Ok(PathBuf::from(OsString::from_wide(&chars[..end])));
@@ -720,9 +718,8 @@ fn open_with_cdsp(path: &Path, cdsp_dll: &Path) -> Result<Library, String> {
             path.display()
         ));
     }
-    let cdsp = crate::signal::open_verified_cdsp_library(cdsp_dll).map_err(|error| {
-        format!("CDSP transport unavailable for {}: {error}", path.display())
-    })?;
+    let cdsp = crate::signal::open_verified_cdsp_library(cdsp_dll)
+        .map_err(|error| format!("CDSP transport unavailable for {}: {error}", path.display()))?;
     let name = wide(path.as_os_str());
     // SAFETY: the absolute, terminated path is valid for this call. The flags
     // confine dependency resolution to the DLL directory and system defaults.
@@ -955,7 +952,8 @@ mod tests {
             eprintln!("  [{i}] {}", c.display());
         }
         let cdsp = cdsp_dll.expect("cdsp dll missing");
-        let lib = open_with_cdsp(&candidates[0], &cdsp).expect("open_with_cdsp failed on #1 candidate");
+        let lib =
+            open_with_cdsp(&candidates[0], &cdsp).expect("open_with_cdsp failed on #1 candidate");
         type GetProviders =
             unsafe extern "C" fn(*mut *const *const std::ffi::c_void, *mut u32) -> u64;
         let get: GetProviders = unsafe { std::mem::transmute(lib.providers) };
@@ -986,7 +984,12 @@ mod tests {
         }
         let winner = super::super::npu_provider::negotiate(&cands, count)
             .expect("no compatible NPU provider negotiated");
-        let v = cands.iter().find(|c| c.index == winner).unwrap().header.versions;
+        let v = cands
+            .iter()
+            .find(|c| c.index == winner)
+            .unwrap()
+            .header
+            .versions;
         eprintln!(
             "[LIVE WINML QNN LOADED] path={} core={}.{}.{} backend={}.{}.{} (providers={count})",
             lib.path, v[0], v[1], v[2], v[3], v[4], v[5]

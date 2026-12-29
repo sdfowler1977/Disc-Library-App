@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
-use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
+use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
 use disc_library::preview_media_io::{
     encode_png_rgba, read_source_frame, ColorMetadata, FrameData, FrameSelector, MediaMetadata,
 };
@@ -229,7 +229,11 @@ fn assert_smpte_header(
         bytes.len()
     );
     let expected_magic = if big_endian { b"SDPX" } else { b"XPDS" };
-    assert_eq!(&bytes[0..4], expected_magic, "DPX magic must match endianness");
+    assert_eq!(
+        &bytes[0..4],
+        expected_magic,
+        "DPX magic must match endianness"
+    );
     let r16 = |offset: usize| -> u16 {
         if big_endian {
             u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
@@ -255,26 +259,66 @@ fn assert_smpte_header(
         }
     };
     let data_offset = r32(4) as usize;
-    assert_eq!(data_offset, DPX_HEADER_SIZE, "offset 4 must point past the 1664-byte generic header");
-    assert_eq!(&bytes[8..16], b"V2.0\0\0\0\0", "offset 8 must hold the 8-byte ASCII V2.0 version");
-    assert_eq!(r32(16) as usize, bytes.len(), "offset 16 must equal total file size");
-    assert_eq!(r32(24) as usize, DPX_HEADER_SIZE, "offset 24 must report 1664-byte generic header");
-    assert_eq!(r32(764), 0xFFFF_FFFF, "offset 764 must declare unencrypted (0xFFFFFFFF)");
-    assert_eq!(r16(768), 0, "offset 768 orientation must be left-to-right, top-to-bottom (0)");
+    assert_eq!(
+        data_offset, DPX_HEADER_SIZE,
+        "offset 4 must point past the 1664-byte generic header"
+    );
+    assert_eq!(
+        &bytes[8..16],
+        b"V2.0\0\0\0\0",
+        "offset 8 must hold the 8-byte ASCII V2.0 version"
+    );
+    assert_eq!(
+        r32(16) as usize,
+        bytes.len(),
+        "offset 16 must equal total file size"
+    );
+    assert_eq!(
+        r32(24) as usize,
+        DPX_HEADER_SIZE,
+        "offset 24 must report 1664-byte generic header"
+    );
+    assert_eq!(
+        r32(764),
+        0xFFFF_FFFF,
+        "offset 764 must declare unencrypted (0xFFFFFFFF)"
+    );
+    assert_eq!(
+        r16(768),
+        0,
+        "offset 768 orientation must be left-to-right, top-to-bottom (0)"
+    );
     assert_eq!(r16(770), 1, "offset 770 image-element count must be 1");
     assert_eq!(r32(772), width, "offset 772 must hold width");
     assert_eq!(r32(776), height, "offset 776 must hold height");
-    assert_eq!(bytes[800], descriptor_code, "offset 800 must hold descriptor code");
-    assert_eq!(bytes[801], transfer_code, "offset 801 must hold transfer code");
-    assert_eq!(bytes[802], 6, "offset 802 must declare ITU-R BT.709 colorimetric (6)");
+    assert_eq!(
+        bytes[800], descriptor_code,
+        "offset 800 must hold descriptor code"
+    );
+    assert_eq!(
+        bytes[801], transfer_code,
+        "offset 801 must hold transfer code"
+    );
+    assert_eq!(
+        bytes[802], 6,
+        "offset 802 must declare ITU-R BT.709 colorimetric (6)"
+    );
     assert_eq!(bytes[803], bit_depth, "offset 803 must hold bit depth");
     let expected_packing = match bit_depth {
         10 | 12 => 1,
         _ => 0,
     };
-    assert_eq!(r16(804), expected_packing, "offset 804 packing must match bit depth layout");
+    assert_eq!(
+        r16(804),
+        expected_packing,
+        "offset 804 packing must match bit depth layout"
+    );
     assert_eq!(r16(806), 0, "offset 806 encoding must be uncompressed (0)");
-    assert_eq!(r32(808) as usize, DPX_HEADER_SIZE, "offset 808 image-element offset must equal 1664");
+    assert_eq!(
+        r32(808) as usize,
+        DPX_HEADER_SIZE,
+        "offset 808 image-element offset must equal 1664"
+    );
     assert_eq!(r32(812), 0, "offset 812 end-of-line padding must be 0");
     assert_eq!(r32(816), 0, "offset 816 end-of-image padding must be 0");
     assert_eq!(
@@ -287,7 +331,10 @@ fn assert_smpte_header(
 /// Independent SMPTE 268M-2003 pixel reader that verifies padding bits and
 /// interoperable channel order directly from raw bytes.
 fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
-    assert!(bytes.len() >= DPX_HEADER_SIZE, "DPX header must be at least 1664 bytes");
+    assert!(
+        bytes.len() >= DPX_HEADER_SIZE,
+        "DPX header must be at least 1664 bytes"
+    );
     let big = match &bytes[0..4] {
         b"SDPX" => true,
         b"XPDS" => false,
@@ -308,7 +355,10 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
         }
     };
     let start = r32(808) as usize;
-    assert!(start >= DPX_HEADER_SIZE, "raster must not start inside generic header");
+    assert!(
+        start >= DPX_HEADER_SIZE,
+        "raster must not start inside generic header"
+    );
     let width = r32(772) as usize;
     let height = r32(776) as usize;
     let descriptor = bytes[800];
@@ -503,7 +553,9 @@ fn combined(output: &std::process::Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -515,7 +567,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -578,7 +632,10 @@ fn a_prores_sequence_exports_and_reads_back_at_sixteen_bits() {
         assert_eq!(decoded.height, HEIGHT);
         assert!(decoded.has_alpha, "an RGBA descriptor keeps its alpha flag");
         let expected = source_frame(&source, frame as u64);
-        assert_eq!(independent, expected.rgba16, "independent SMPTE reader matches frame {frame}");
+        assert_eq!(
+            independent, expected.rgba16,
+            "independent SMPTE reader matches frame {frame}"
+        );
         assert_round_trip(&decoded, &expected.rgba16, 0, &format!("frame {frame}"));
     }
 }
@@ -608,14 +665,17 @@ fn every_bit_depth_endianness_and_descriptor_round_trips() {
                         "descriptor": descriptor,
                     }),
                 );
-                assert_eq!(report["bit_depth"], json!(depth), "the report names the depth");
+                assert_eq!(
+                    report["bit_depth"],
+                    json!(depth),
+                    "the report names the depth"
+                );
                 assert_eq!(report["endianness"], json!(endianness));
                 assert_eq!(report["descriptor_code"], json!(descriptor_code));
                 assert_eq!(report["frames"], json!(1));
 
-                let file = output.with_file_name(format!(
-                    "matrix-{depth}-{endianness}-{descriptor}_0000.dpx"
-                ));
+                let file = output
+                    .with_file_name(format!("matrix-{depth}-{endianness}-{descriptor}_0000.dpx"));
                 let bytes = fs::read(&file).expect("the frame reads");
                 assert_smpte_header(
                     &bytes,
@@ -660,7 +720,11 @@ fn every_bit_depth_endianness_and_descriptor_round_trips() {
     assert_eq!(report["descriptor_code"], json!(51));
     let file = output.with_file_name("matrix-auto_0000.dpx");
     let decoded = decode_dpx(&file);
-    let expected = expected_samples(&source, report["bit_depth"].as_u64().unwrap_or(16) as u8, 51);
+    let expected = expected_samples(
+        &source,
+        report["bit_depth"].as_u64().unwrap_or(16) as u8,
+        51,
+    );
     assert_round_trip(&decoded, &expected, 0, "the automatic descriptor");
 }
 
@@ -684,7 +748,10 @@ fn the_transfer_characteristic_is_written_and_reported() {
     assert_eq!(report["transfer"], json!("bt709"));
     assert_eq!(report["transfer_code"], json!(6));
     let decoded = decode_dpx(&output.with_file_name("bt709_0000.dpx"));
-    assert_eq!(decoded.color.transfer, "bt709", "the file names its transfer");
+    assert_eq!(
+        decoded.color.transfer, "bt709",
+        "the file names its transfer"
+    );
 
     let linear = root.join("linear");
     let report = export(
@@ -698,7 +765,10 @@ fn the_transfer_characteristic_is_written_and_reported() {
     assert_eq!(report["transfer"], json!("linear"));
     assert_eq!(report["transfer_code"], json!(2));
     let decoded = decode_dpx(&linear.with_file_name("linear_0000.dpx"));
-    assert_eq!(decoded.color.transfer, "linear", "the file names its transfer");
+    assert_eq!(
+        decoded.color.transfer, "linear",
+        "the file names its transfer"
+    );
 }
 
 #[test]
@@ -901,10 +971,7 @@ fn a_timeline_exports_every_segment_in_order() {
     for (index, (file, source_index)) in expected.iter().enumerate() {
         assert!(file.is_file(), "the timeline wrote picture {index}");
         let decoded = decode_dpx(file);
-        let baseline = source_frame(
-            if index < 2 { &first } else { &second },
-            *source_index,
-        );
+        let baseline = source_frame(if index < 2 { &first } else { &second }, *source_index);
         assert_round_trip(
             &decoded,
             &baseline.rgba16,
@@ -924,19 +991,34 @@ fn settings_drive_the_export() {
     write_png_still(&still);
     let source = source_frame(&still, 0);
 
-    let answer = cli_ok(&data, &["--settings-set", "dpx_sequence_export.bit_depth=12"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.bit_depth=12"],
+    );
     assert_eq!(answer["key"], json!("dpx_sequence_export.bit_depth"));
     assert_eq!(answer["value"], json!("12"));
-    let answer = cli_ok(&data, &["--settings-set", "dpx_sequence_export.endianness=little"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.endianness=little"],
+    );
     assert_eq!(answer["key"], json!("dpx_sequence_export.endianness"));
-    let answer = cli_ok(&data, &["--settings-set", "dpx_sequence_export.descriptor=abgr"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.descriptor=abgr"],
+    );
     assert_eq!(answer["key"], json!("dpx_sequence_export.descriptor"));
     let answer = cli_ok(
         &data,
-        &["--settings-set", "dpx_sequence_export.name_template=frame_%04d"],
+        &[
+            "--settings-set",
+            "dpx_sequence_export.name_template=frame_%04d",
+        ],
     );
     assert_eq!(answer["key"], json!("dpx_sequence_export.name_template"));
-    let answer = cli_ok(&data, &["--settings-set", "dpx_sequence_export.name_start=5"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.name_start=5"],
+    );
     assert_eq!(answer["key"], json!("dpx_sequence_export.name_start"));
 
     let output = root.join("settings-out");
@@ -957,7 +1039,12 @@ fn settings_drive_the_export() {
     assert!(file.is_file(), "the named settings wrote the picture");
     let decoded = decode_dpx(&file);
     let expected = expected_samples(&source, 12, 52);
-    assert_round_trip(&decoded, &expected, tolerance(12), "the settings-driven export");
+    assert_round_trip(
+        &decoded,
+        &expected,
+        tolerance(12),
+        "the settings-driven export",
+    );
 }
 
 #[test]
@@ -982,7 +1069,10 @@ fn bad_requests_are_refused_without_writing_a_file() {
             .to_string(),
         ],
     );
-    assert!(error.contains("11"), "the refusal names the bad depth: {error}");
+    assert!(
+        error.contains("11"),
+        "the refusal names the bad depth: {error}"
+    );
     assert!(!output.with_file_name("refused-depth_0000.dpx").exists());
 
     // A field the operation does not publish.
@@ -1051,7 +1141,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -1172,7 +1263,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -1223,25 +1317,22 @@ fn the_served_surface_lists_and_exports_the_operation() {
         "probe_cache_frames",
         "memory_budget_mb",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
     assert_eq!(
         properties["bit_depth"]["enum"],
         json!(["8", "10", "12", "16"]),
         "the bit depth choice carries every depth"
     );
-    assert_eq!(
-        properties["endianness"]["enum"],
-        json!(["big", "little"])
-    );
+    assert_eq!(properties["endianness"]["enum"], json!(["big", "little"]));
     assert_eq!(
         properties["descriptor"]["enum"],
         json!(["auto", "luma", "rgb", "rgba", "abgr"])
     );
-    assert_eq!(
-        properties["transfer"]["enum"],
-        json!(["linear", "bt709"])
-    );
+    assert_eq!(properties["transfer"]["enum"], json!(["linear", "bt709"]));
     assert_eq!(
         properties["resource_mode"]["enum"],
         json!(["auto", "standard", "performance", "yolo"])
@@ -1263,7 +1354,11 @@ fn the_served_surface_lists_and_exports_the_operation() {
             "descriptor": "rgba",
         }),
     );
-    assert_ne!(result["isError"], json!(true), "the served export succeeds: {result}");
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "the served export succeeds: {result}"
+    );
     let text = result["content"][0]["text"]
         .as_str()
         .expect("the answer carries text");
@@ -1293,11 +1388,18 @@ fn the_served_surface_lists_and_exports_the_operation() {
             "bogus": true,
         }),
     );
-    assert_eq!(refused["isError"], json!(true), "the refused call fails: {refused}");
+    assert_eq!(
+        refused["isError"],
+        json!(true),
+        "the refused call fails: {refused}"
+    );
     let text = refused["content"][0]["text"]
         .as_str()
         .expect("the refusal carries text");
-    assert!(text.contains("bogus"), "the refusal names the field: {text}");
+    assert!(
+        text.contains("bogus"),
+        "the refusal names the field: {text}"
+    );
 }
 
 #[test]
@@ -1321,7 +1423,11 @@ fn the_alpha_channel_export_still_works() {
             .to_string(),
         ],
     );
-    assert_eq!(answer["alpha_written"], json!(true), "the alpha export still carries its plane");
+    assert_eq!(
+        answer["alpha_written"],
+        json!(true),
+        "the alpha export still carries its plane"
+    );
     assert!(output.is_file(), "the alpha export wrote its still");
 }
 
@@ -1365,10 +1471,7 @@ fn small_2x1_frame_emits_full_smpte_header_and_round_trips_as_source() {
     // pixel 1 = pure green -> R=0x0000, G=0xFFFF, B=0x0000
     assert_eq!(
         &bytes[DPX_HEADER_SIZE..],
-        &[
-            0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
-        ],
+        &[0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,],
         "descriptor 50 16-bit big-endian must store R,G,B on disk for interoperable readers"
     );
 
@@ -1432,10 +1535,7 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     // pixel 0: R=65535, G=16384, B=0,     A=32768
     // pixel 1: R=0,     G=65535, B=49152, A=16384
     let png = root.join("two_rgba.png");
-    let src_rgba = vec![
-        65_535u16, 16_384, 0, 32_768,
-        0, 65_535, 49_152, 16_384,
-    ];
+    let src_rgba = vec![65_535u16, 16_384, 0, 32_768, 0, 65_535, 49_152, 16_384];
     let frame = FrameData::from_rgba16(
         2,
         1,
@@ -1520,10 +1620,26 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     let b = fs::read(rgb10.with_file_name("rgb10_0000.dpx")).unwrap();
     assert_smpte_header(&b, true, 2, 1, 50, 6, 10);
     let w0 = u32::from_be_bytes(b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w0 & 0x3, 0, "10-bit Method A must have 2 trailing zero padding bits");
-    assert_eq!((w0 >> 22) & 0x3FF, scale_sample(65_535, 10), "datum 0 in bits 31..22 is R");
-    assert_eq!((w0 >> 12) & 0x3FF, scale_sample(16_384, 10), "datum 1 in bits 21..12 is G");
-    assert_eq!((w0 >> 2) & 0x3FF, scale_sample(0, 10), "datum 2 in bits 11..2 is B");
+    assert_eq!(
+        w0 & 0x3,
+        0,
+        "10-bit Method A must have 2 trailing zero padding bits"
+    );
+    assert_eq!(
+        (w0 >> 22) & 0x3FF,
+        scale_sample(65_535, 10),
+        "datum 0 in bits 31..22 is R"
+    );
+    assert_eq!(
+        (w0 >> 12) & 0x3FF,
+        scale_sample(16_384, 10),
+        "datum 1 in bits 21..12 is G"
+    );
+    assert_eq!(
+        (w0 >> 2) & 0x3FF,
+        scale_sample(0, 10),
+        "datum 2 in bits 11..2 is B"
+    );
 
     // 4. 10-bit RGBA (descriptor 51) -> packing = 1 (Method A): 8 datums across 3 32-bit words (12 bytes),
     //    every 32-bit word carrying 2 trailing zero padding bits in bits 1..0.
@@ -1549,7 +1665,10 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
         .chunks_exact(4)
         .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
         .collect();
-    assert!(words.iter().all(|w| (w & 0x3) == 0), "every 10-bit Method A word has trailing 00");
+    assert!(
+        words.iter().all(|w| (w & 0x3) == 0),
+        "every 10-bit Method A word has trailing 00"
+    );
     // Word 0 = (R0, G0, B0), Word 1 = (A0, R1, G1), Word 2 = (B1, A1, 0)
     assert_eq!((words[0] >> 22) & 0x3FF, scale_sample(65_535, 10));
     assert_eq!((words[0] >> 12) & 0x3FF, scale_sample(16_384, 10));
@@ -1579,9 +1698,16 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     let s_r = u16::from_be_bytes([b[DPX_HEADER_SIZE], b[DPX_HEADER_SIZE + 1]]);
     let s_g = u16::from_be_bytes([b[DPX_HEADER_SIZE + 2], b[DPX_HEADER_SIZE + 3]]);
     let s_b = u16::from_be_bytes([b[DPX_HEADER_SIZE + 4], b[DPX_HEADER_SIZE + 5]]);
-    assert_eq!(s_r, 0xFFF0, "12-bit Method A max red must be 0xFFF0 (bits 15..4 with 4 trailing pad bits)");
+    assert_eq!(
+        s_r, 0xFFF0,
+        "12-bit Method A max red must be 0xFFF0 (bits 15..4 with 4 trailing pad bits)"
+    );
     assert_eq!(s_g >> 4, scale_sample(16_384, 12) as u16);
-    assert_eq!(s_g & 0x000F, 0, "12-bit Method A trailing 4 padding bits must be zero");
+    assert_eq!(
+        s_g & 0x000F,
+        0,
+        "12-bit Method A trailing 4 padding bits must be zero"
+    );
     assert_eq!(s_b, (scale_sample(0, 12) as u16) << 4);
 
     // 6. 8-bit RGB (descriptor 50) -> packing = 0, R,G,B order, 2x1 line (6 bytes) padded to 8 bytes.
@@ -1639,15 +1765,27 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     );
     let b16 = fs::read(out16.with_file_name("luma16_0000.dpx")).unwrap();
     assert_smpte_header(&b16, true, 3, 1, 6, 6, 16);
-    assert_eq!(b16[802], 6, "header colorimetric specification must be ITU-R BT.709 (6)");
+    assert_eq!(
+        b16[802], 6,
+        "header colorimetric specification must be ITU-R BT.709 (6)"
+    );
 
     let y_red = u16::from_be_bytes([b16[DPX_HEADER_SIZE], b16[DPX_HEADER_SIZE + 1]]);
     let y_green = u16::from_be_bytes([b16[DPX_HEADER_SIZE + 2], b16[DPX_HEADER_SIZE + 3]]);
     let y_blue = u16::from_be_bytes([b16[DPX_HEADER_SIZE + 4], b16[DPX_HEADER_SIZE + 5]]);
 
-    assert_eq!(y_red, 13_933, "pure red BT.709 luma must be round(65535 * 0.2126) = 13933 (not Rec. 601 19594)");
-    assert_eq!(y_green, 46_871, "pure green BT.709 luma must be round(65535 * 0.7152) = 46871 (not Rec. 601 38469)");
-    assert_eq!(y_blue, 4_732, "pure blue BT.709 luma must be round(65535 * 0.0722) = 4732 (not Rec. 601 7470)");
+    assert_eq!(
+        y_red, 13_933,
+        "pure red BT.709 luma must be round(65535 * 0.2126) = 13933 (not Rec. 601 19594)"
+    );
+    assert_eq!(
+        y_green, 46_871,
+        "pure green BT.709 luma must be round(65535 * 0.7152) = 46871 (not Rec. 601 38469)"
+    );
+    assert_eq!(
+        y_blue, 4_732,
+        "pure blue BT.709 luma must be round(65535 * 0.0722) = 4732 (not Rec. 601 7470)"
+    );
 
     // Also verify 10-bit Method A luma packs all 3 pixels into a single 32-bit word per Figure 3:
     // trailing 2 zero padding bits (bits 1..0), datum 0 at bits 11..2, datum 1 at 21..12, datum 2 at 31..22.
@@ -1664,9 +1802,21 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     );
     let b10 = fs::read(out10.with_file_name("luma10_0000.dpx")).unwrap();
     assert_smpte_header(&b10, true, 3, 1, 6, 6, 10);
-    assert_eq!(b10.len() - DPX_HEADER_SIZE, 4, "3 luma pixels at 10-bit Method A fit in 1 32-bit word");
-    let w = u32::from_be_bytes(b10[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w & 0x3, 0, "10-bit Method A luma must carry 2 trailing zero padding bits");
+    assert_eq!(
+        b10.len() - DPX_HEADER_SIZE,
+        4,
+        "3 luma pixels at 10-bit Method A fit in 1 32-bit word"
+    );
+    let w = u32::from_be_bytes(
+        b10[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        w & 0x3,
+        0,
+        "10-bit Method A luma must carry 2 trailing zero padding bits"
+    );
     assert_eq!((w >> 2) & 0x3FF, scale_sample(13_933, 10));
     assert_eq!((w >> 12) & 0x3FF, scale_sample(46_871, 10));
     assert_eq!((w >> 22) & 0x3FF, scale_sample(4_732, 10));
@@ -1751,9 +1901,7 @@ fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
     // Real 3x1 16-bit RGBA PNG with pure primaries + distinct alpha levels.
     let png = root.join("primaries_rgba.png");
     let rgba_src = vec![
-        65_535u16, 0, 0, 32_768,
-        0, 65_535, 0, 49_152,
-        0, 0, 65_535, 65_535,
+        65_535u16, 0, 0, 32_768, 0, 65_535, 0, 49_152, 0, 0, 65_535, 65_535,
     ];
     let frame = FrameData::from_rgba16(
         3,
@@ -1887,7 +2035,13 @@ fn single_frame_export_parallelizes_across_multicore_cpu_and_matches_single_work
         .map(|n| n.get())
         .unwrap_or(1);
 
-    for (depth, descriptor) in [(8, "rgb"), (10, "rgb"), (10, "luma"), (12, "rgba"), (16, "abgr")] {
+    for (depth, descriptor) in [
+        (8, "rgb"),
+        (10, "rgb"),
+        (10, "luma"),
+        (12, "rgba"),
+        (16, "abgr"),
+    ] {
         let out_parallel = root.join(format!("par-{depth}-{descriptor}"));
         let par_report = export(
             &data,
@@ -1928,8 +2082,12 @@ fn single_frame_export_parallelizes_across_multicore_cpu_and_matches_single_work
         assert_eq!(ser_report["frame_workers"], json!(1));
         assert_eq!(ser_report["row_workers"], json!(1));
 
-        let par_bytes = fs::read(out_parallel.with_file_name(format!("par-{depth}-{descriptor}_0000.dpx"))).unwrap();
-        let ser_bytes = fs::read(out_serial.with_file_name(format!("ser-{depth}-{descriptor}_0000.dpx"))).unwrap();
+        let par_bytes =
+            fs::read(out_parallel.with_file_name(format!("par-{depth}-{descriptor}_0000.dpx")))
+                .unwrap();
+        let ser_bytes =
+            fs::read(out_serial.with_file_name(format!("ser-{depth}-{descriptor}_0000.dpx")))
+                .unwrap();
         assert_eq!(
             par_bytes, ser_bytes,
             "parallel single-frame DPX export must be byte-for-byte identical to single-worker export ({depth}-bit {descriptor})"
@@ -2074,11 +2232,26 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
     assert_eq!(yolo_explicit["probe_cache_frames"], json!(5));
 
     // 2. Explicit dpx_sequence_export.* settings drive workers, cache sizes, and resource mode.
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=performance"]);
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "dpx_sequence_export.resource_mode=performance",
+        ],
+    );
     cli_ok(&data, &["--settings-set", "dpx_sequence_export.workers=2"]);
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.read_cache_frames=6"]);
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.probe_cache_frames=3"]);
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=256"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.read_cache_frames=6"],
+    );
+    cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.probe_cache_frames=3"],
+    );
+    cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.memory_budget_mb=256"],
+    );
     let cfg_report = export(
         &data,
         json!({
@@ -2091,17 +2264,29 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
     assert_eq!(cfg_report["read_cache_frames"], json!(6));
     assert_eq!(cfg_report["probe_cache_frames"], json!(3));
     assert!(
-        cfg_report["memory_ceiling_bytes"].as_u64().unwrap_or(u64::MAX) <= 256 * 1024 * 1024,
+        cfg_report["memory_ceiling_bytes"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            <= 256 * 1024 * 1024,
         "explicit memory_budget_mb must cap memory_ceiling_bytes: {cfg_report}"
     );
 
     // 3. Global memory_budget.mode & memory_budget.ceiling_bytes govern auto DPX runs:
     //    a tight ceiling smaller than one frame refuses cleanly in standard mode,
     //    while YOLO lifts software caps and completes the export cleanly.
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=auto"]);
-    cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.resource_mode=auto"],
+    );
+    cli_ok(
+        &data,
+        &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"],
+    );
     cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
-    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=1024"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=1024"],
+    );
 
     let tight_out = root.join("tight-std");
     let err = cli_fails(
@@ -2135,7 +2320,9 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
     );
     assert_eq!(yolo_override["yolo"], json!(true));
     assert_eq!(yolo_override["frames"], json!(FRAMES));
-    assert!(yolo_override_out.with_file_name("tight-yolo_0000.dpx").is_file());
+    assert!(yolo_override_out
+        .with_file_name("tight-yolo_0000.dpx")
+        .is_file());
 }
 
 #[test]
@@ -2163,7 +2350,10 @@ fn unicode_name_and_output_templates_succeed_over_cli_and_rpc() {
     );
     assert_eq!(report["frames"], json!(1));
     let cli_file = cli_dir.join("café_0.dpx");
-    assert!(cli_file.is_file(), "CLI must write café_0.dpx without panicking");
+    assert!(
+        cli_file.is_file(),
+        "CLI must write café_0.dpx without panicking"
+    );
     let bytes = fs::read(&cli_file).unwrap();
     assert_smpte_header(&bytes, true, 3, 1, 50, 6, 16);
     assert_primary_rgb_order(
@@ -2184,7 +2374,10 @@ fn unicode_name_and_output_templates_succeed_over_cli_and_rpc() {
     );
     assert_eq!(cjk_report["frames"], json!(1));
     let cjk_file = cli_dir.join("映像_0000.DPX");
-    assert!(cjk_file.is_file(), "CLI must preserve existing case-insensitive .DPX extension");
+    assert!(
+        cjk_file.is_file(),
+        "CLI must preserve existing case-insensitive .DPX extension"
+    );
 
     // 3. Served RPC with the exact UTF-8 name_template "café_%d" must succeed with HTTP 200
     //    and leave the request worker and server healthy.
@@ -2207,7 +2400,10 @@ fn unicode_name_and_output_templates_succeed_over_cli_and_rpc() {
         "RPC Unicode template must succeed: {rpc_result}"
     );
     let rpc_file = rpc_dir.join("café_0.dpx");
-    assert!(rpc_file.is_file(), "RPC must write café_0.dpx without panicking its worker");
+    assert!(
+        rpc_file.is_file(),
+        "RPC must write café_0.dpx without panicking its worker"
+    );
     let rpc_bytes = fs::read(&rpc_file).unwrap();
     assert_smpte_header(&rpc_bytes, true, 3, 1, 50, 6, 16);
     assert_primary_rgb_order(
@@ -2261,8 +2457,14 @@ fn relative_output_templates_write_into_requested_directory_once() {
 
     let frame0 = root.join("relative").join("shot_0000.dpx");
     let frame1 = root.join("relative").join("shot_0001.dpx");
-    assert!(frame0.is_file(), "frame 0 must exist at relative/shot_0000.dpx");
-    assert!(frame1.is_file(), "frame 1 must exist at relative/shot_0001.dpx");
+    assert!(
+        frame0.is_file(),
+        "frame 0 must exist at relative/shot_0000.dpx"
+    );
+    assert!(
+        frame1.is_file(),
+        "frame 1 must exist at relative/shot_0001.dpx"
+    );
     assert!(
         !root.join("relative").join("relative").exists(),
         "relative directory must never be duplicated"
@@ -2294,7 +2496,11 @@ fn relative_output_templates_write_into_requested_directory_once() {
         "nested relative Unicode output template must succeed: {}",
         combined(&nested_out)
     );
-    assert!(root.join("nested").join("sub").join("café_000.dpx").is_file());
+    assert!(root
+        .join("nested")
+        .join("sub")
+        .join("café_000.dpx")
+        .is_file());
     assert!(!root.join("nested").join("sub").join("nested").exists());
 
     // 3. Placeholder in parent directory rather than file name returns a scoped error.
@@ -2424,7 +2630,11 @@ fn name_start_overflow_returns_scoped_error_without_panic_or_partial_output() {
             "descriptor": "rgb",
         }),
     );
-    assert_eq!(single_ok["isError"], json!(false), "single frame at i64::MAX succeeds: {single_ok}");
+    assert_eq!(
+        single_ok["isError"],
+        json!(false),
+        "single frame at i64::MAX succeeds: {single_ok}"
+    );
     assert!(max_single_dir.join(format!("f_{}.dpx", i64::MAX)).is_file());
 
     let max_two_dir = root.join("max-two");
@@ -2440,7 +2650,9 @@ fn name_start_overflow_returns_scoped_error_without_panic_or_partial_output() {
         }),
     );
     assert_eq!(two_ok["frames"], json!(2));
-    assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX - 1)).is_file());
+    assert!(max_two_dir
+        .join(format!("f_{}.dpx", i64::MAX - 1))
+        .is_file());
     assert!(max_two_dir.join(format!("f_{}.dpx", i64::MAX)).is_file());
 }
 
@@ -2494,10 +2706,19 @@ fn concurrent_rpc_requests_isolate_per_request_resource_mode_and_memory_override
         let source = root.join("overlap.mov");
         write_prores_4444_sized(&source, 64, 48, 12);
 
-        cli_ok(&data, &["--settings-set", "dpx_sequence_export.resource_mode=auto"]);
-        cli_ok(&data, &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"]);
+        cli_ok(
+            &data,
+            &["--settings-set", "dpx_sequence_export.resource_mode=auto"],
+        );
+        cli_ok(
+            &data,
+            &["--settings-set", "dpx_sequence_export.memory_budget_mb=0"],
+        );
         cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
-        cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=1024"]);
+        cli_ok(
+            &data,
+            &["--settings-set", "memory_budget.ceiling_bytes=1024"],
+        );
 
         let server = Arc::new(Server::start(&data));
         let rounds = 3usize;

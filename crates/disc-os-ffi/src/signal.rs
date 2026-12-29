@@ -247,10 +247,10 @@ mod windows_driver {
                 continue;
             }
             let hardware = String::from_utf16_lossy(&ids).to_ascii_uppercase();
-            let cdsp_8380 = hardware.contains("ACPI\\QCOM0D0A")
-                || hardware.contains("ACPI\\VEN_QCOM&DEV_0D0A");
-            let other_device = hardware.contains("ACPI\\QCOM0C5C")
-                || hardware.contains("ACPI\\VEN_QCOM&DEV_0C5C");
+            let cdsp_8380 =
+                hardware.contains("ACPI\\QCOM0D0A") || hardware.contains("ACPI\\VEN_QCOM&DEV_0D0A");
+            let other_device =
+                hardware.contains("ACPI\\QCOM0C5C") || hardware.contains("ACPI\\VEN_QCOM&DEV_0C5C");
             if !cdsp_8380 && !other_device {
                 index = match index.checked_add(1) {
                     Some(n) => n,
@@ -328,7 +328,9 @@ mod windows_driver {
             if !path.parent().is_some_and(|dir| {
                 dir.is_absolute()
                     && (!cdsp_8380
-                        || path.file_name().and_then(|name| name.to_str())
+                        || path
+                            .file_name()
+                            .and_then(|name| name.to_str())
                             .is_some_and(|name| name.eq_ignore_ascii_case("qcnspmcdm8380.inf")))
                     && dir.file_name().is_some_and(|name| {
                         let name = name.to_string_lossy().to_ascii_lowercase();
@@ -339,8 +341,7 @@ mod windows_driver {
                         }
                     })
                     && dir.join("libcdsprpc.dll").is_file()
-            })
-            {
+            }) {
                 index = match index.checked_add(1) {
                     Some(n) => n,
                     None => break,
@@ -358,8 +359,8 @@ mod windows_driver {
         unsafe {
             SetupDiDestroyDeviceInfoList(set);
         }
-        let dir =
-            found.ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
+        let dir = found
+            .ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
         let mut guard = CACHED_DRIVER_PACKAGE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -422,11 +423,20 @@ mod windows_driver {
                         .filter(|_| dir.file_name().is_some_and(|n| n == "deps")),
                 )
                 .find(|p| {
-                    let Ok(parent) = p.canonicalize() else { return false };
-                    ["libdisc_signal.so", "libdisc_signal.cat"].iter().all(|name| {
-                        let file = p.join(name);
-                        file.is_file() && file.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf)) == Some(parent.clone())
-                    })
+                    let Ok(parent) = p.canonicalize() else {
+                        return false;
+                    };
+                    ["libdisc_signal.so", "libdisc_signal.cat"]
+                        .iter()
+                        .all(|name| {
+                            let file = p.join(name);
+                            file.is_file()
+                                && file
+                                    .canonicalize()
+                                    .ok()
+                                    .and_then(|path| path.parent().map(Path::to_path_buf))
+                                    == Some(parent.clone())
+                        })
                 })
                 .ok_or("signed CDSP module and catalog unavailable")?;
             let path = std::env::join_paths([
@@ -1104,7 +1114,6 @@ mod windows_driver {
         }
         dispatch_inner(pixels, width, height, scale, None).map(|(values, _, _)| values)
     }
-
 
     fn bicubic_dispatch(pixels: &[f32], width: usize, height: usize) -> Result<Vec<f32>, String> {
         let area = width.checked_mul(height).ok_or("CDSP tile overflow")?;

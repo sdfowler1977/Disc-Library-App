@@ -216,7 +216,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -228,7 +230,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -480,7 +484,11 @@ fn the_export_writes_a_timeline_the_decoder_reads_back() {
     assert_eq!(answer["frames_written"], json!(4));
     assert_eq!(answer["fps"], json!(48));
     let names = written_files(&held);
-    assert_eq!(names.len(), 4, "the held cut wrote one file per output frame");
+    assert_eq!(
+        names.len(),
+        4,
+        "the held cut wrote one file per output frame"
+    );
     for (index, name) in names.iter().enumerate() {
         let decoded = read_qoi(&held.join(name));
         let colour = fixture_colour(index / 2 + 1, 0);
@@ -972,7 +980,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -994,7 +1003,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -1014,7 +1025,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -1024,8 +1036,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -1042,8 +1058,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -1067,7 +1087,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -1113,7 +1136,10 @@ fn the_served_surface_exports_the_sequence() {
         "number_start",
         "number_width",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
     assert_eq!(properties["channels"]["enum"], json!(["rgb", "rgba"]));
     assert_eq!(properties["colorspace"]["enum"], json!(["srgb", "linear"]));
@@ -1132,8 +1158,8 @@ fn the_served_surface_exports_the_sequence() {
         .iter()
         .filter_map(|part| part["text"].as_str())
         .collect::<String>();
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["frames_written"], json!(FRAMES));
     assert_eq!(result["channels"], json!(4));
 
@@ -1181,12 +1207,17 @@ fn the_operations_widget_carries_the_control() {
     }
 
     // The declaration still carries the digest of its own body.
-    let declared = widget["content_digest"].as_str().expect("the digest is declared");
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("the digest is declared");
     let mut body = widget.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "the operations declaration digest is stale");
+    assert_eq!(
+        declared, computed,
+        "the operations declaration digest is stale"
+    );
 }
 
 #[test]

@@ -82,11 +82,7 @@ pub fn set_hardware_decode_config(cfg: HardwareDecodeConfig) {
 /// buffer while respecting the active `MemoryPolicy` budget (uncapped in YOLO
 /// mode, proportional RAM budget in Standard/Performance, and always fallible).
 #[cfg(any(target_os = "linux", test))]
-fn try_push_gop_unit(
-    history: &mut Vec<Vec<u8>>,
-    history_bytes: &mut usize,
-    sample: &[u8],
-) -> bool {
+fn try_push_gop_unit(history: &mut Vec<Vec<u8>>, history_bytes: &mut usize, sample: &[u8]) -> bool {
     let Some(next_bytes) = history_bytes.checked_add(sample.len()) else {
         return false;
     };
@@ -154,7 +150,10 @@ fn validate_decoded_frame_geometry(frame: &DecodedYuvFrame) -> Result<(), String
         ));
     }
     if !matches!(frame.bit_depth, 8 | 10 | 12 | 16) {
-        return Err(format!("invalid decoded frame bit depth {}", frame.bit_depth));
+        return Err(format!(
+            "invalid decoded frame bit depth {}",
+            frame.bit_depth
+        ));
     }
     let expected_y = frame
         .width
@@ -271,12 +270,8 @@ pub fn sample_contains_idr(sample: &[u8]) -> bool {
     let mut at = 0usize;
     let mut parsed_avcc = false;
     while at + 4 <= sample.len() {
-        let len = u32::from_be_bytes([
-            sample[at],
-            sample[at + 1],
-            sample[at + 2],
-            sample[at + 3],
-        ]) as usize;
+        let len = u32::from_be_bytes([sample[at], sample[at + 1], sample[at + 2], sample[at + 3]])
+            as usize;
         if len == 0 || at + 4 + len > sample.len() {
             break;
         }
@@ -1114,10 +1109,7 @@ pub const AV1_LIVE_PROBE_DEFAULT_SIZE: (usize, usize) = (128, 128);
 /// default `128x128` geometry and verify every decoded Y, U, and V plane
 /// against `SoftwareAv1Decoder`.
 pub fn live_av1_decode_probe() -> Result<HardwareDecodeProbeReceipt, String> {
-    live_av1_decode_probe_with_size(
-        AV1_LIVE_PROBE_DEFAULT_SIZE.0,
-        AV1_LIVE_PROBE_DEFAULT_SIZE.1,
-    )
+    live_av1_decode_probe_with_size(AV1_LIVE_PROBE_DEFAULT_SIZE.0, AV1_LIVE_PROBE_DEFAULT_SIZE.1)
 }
 
 /// Run a live multi-frame AV1 hardware decode probe at an explicit coded size
@@ -1344,7 +1336,9 @@ mod tests {
         let mut enc = RealH264Encoder::new(w, h, 30, 800);
         let avcc = enc.avcc_record();
         let y0: Vec<u8> = (0..(w * h)).map(|i| ((i * 3) & 0xFF) as u8).collect();
-        let y1: Vec<u8> = (0..(w * h)).map(|i| (((i * 3) + 17) & 0xFF) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h))
+            .map(|i| (((i * 3) + 17) & 0xFF) as u8)
+            .collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let (f0, _) = enc.encode_yuv420p(&topo, &y0, &uv, &uv, 0, true);
         let (f1, _) = enc.encode_yuv420p(&topo, &y1, &uv, &uv, 33_333, false);
@@ -1390,7 +1384,9 @@ mod tests {
         let mut enc = RealH264Encoder::new(w, h, 30, 800);
         let avcc = enc.avcc_record();
         let y0: Vec<u8> = (0..(w * h)).map(|i| ((i * 3) & 0xFF) as u8).collect();
-        let y1: Vec<u8> = (0..(w * h)).map(|i| (((i * 3) + 23) & 0xFF) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h))
+            .map(|i| (((i * 3) + 23) & 0xFF) as u8)
+            .collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let (f0_idr, _) = enc.encode_yuv420p(&topo, &y0, &uv, &uv, 0, true);
         let (f1_p, _) = enc.encode_yuv420p(&topo, &y1, &uv, &uv, 33_333, false);
@@ -1431,7 +1427,9 @@ mod tests {
         let mut enc = RealH264Encoder::new(w, h, 30, 800);
         let avcc = enc.avcc_record();
         let y0: Vec<u8> = (0..(w * h)).map(|i| ((i * 5) & 0xFF) as u8).collect();
-        let y1: Vec<u8> = (0..(w * h)).map(|i| (((i * 5) + 11) & 0xFF) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h))
+            .map(|i| (((i * 5) + 11) & 0xFF) as u8)
+            .collect();
         let u: Vec<u8> = (0..((w / 2) * (h / 2)))
             .map(|i| (80 + (i % 90)) as u8)
             .collect();
@@ -1460,7 +1458,9 @@ mod tests {
         let y1: Vec<u8> = (0..(w * h)).map(|i| (60 + ((i * 3) % 140)) as u8).collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu1_hidden = enc.encode_yuv420p(&y1, &uv, &uv, false, false, 1 << 3).unwrap();
+        let tu1_hidden = enc
+            .encode_yuv420p(&y1, &uv, &uv, false, false, 1 << 3)
+            .unwrap();
         let tu2_show = enc.encode_show_existing_frame(3);
 
         let mut dec = Av1VideoDecoder::from_av1c(&av1c).expect("AV1 decoder opens");
@@ -1493,7 +1493,9 @@ mod tests {
         let y1: Vec<u8> = (0..(w * h)).map(|i| (56 + ((i * 2) % 140)) as u8).collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let tu0_key = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu1_inter = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+        let tu1_inter = enc
+            .encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1)
+            .unwrap();
 
         let mut ref_sw = SoftwareAv1Decoder::from_av1c(&av1c).unwrap();
         let _ = ref_sw.decode_temporal_unit(&tu0_key).unwrap();
@@ -1535,8 +1537,8 @@ mod tests {
             h
         }
         for vec in EXACT_INTRA_VECTORS {
-            let sz = u32::from_le_bytes([vec.ivf[32], vec.ivf[33], vec.ivf[34], vec.ivf[35]])
-                as usize;
+            let sz =
+                u32::from_le_bytes([vec.ivf[32], vec.ivf[33], vec.ivf[34], vec.ivf[35]]) as usize;
             let tu = &vec.ivf[44..44 + sz];
             let mut dec = Av1VideoDecoder::from_sequence_obu(tu)
                 .unwrap_or_else(|e| panic!("{}: Av1VideoDecoder open failed: {e}", vec.name));
@@ -1566,7 +1568,9 @@ mod tests {
         let y1: Vec<u8> = (0..(w * h)).map(|i| (56 + ((i * 3) % 140)) as u8).collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+        let tu1 = enc
+            .encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1)
+            .unwrap();
 
         let mut ref_sw = SoftwareAv1Decoder::from_av1c(&av1c).unwrap();
         let ref_f0 = ref_sw.decode_temporal_unit(&tu0).unwrap();
@@ -1586,11 +1590,17 @@ mod tests {
             .accept_or_fallback_hw_frames(&tu0, vec![corrupt_severe])
             .expect("divergent hardware output must fall back to verified CPU decode");
         assert_eq!(out0.len(), 1);
-        assert_eq!(out0[0].y, ref_f0[0].y, "must publish exact CPU pixels, never corrupt hw pixels");
+        assert_eq!(
+            out0[0].y, ref_f0[0].y,
+            "must publish exact CPU pixels, never corrupt hw pixels"
+        );
         assert_eq!(out0[0].u, ref_f0[0].u);
         assert_eq!(out0[0].v, ref_f0[0].v);
         let r = dec_severe.receipt();
-        assert_eq!(r.hardware_frames, 0, "corrupt hw frame must not be counted as hw success");
+        assert_eq!(
+            r.hardware_frames, 0,
+            "corrupt hw frame must not be counted as hw success"
+        );
         assert_eq!(r.software_frames, 1);
         assert_eq!(r.last_engine, Some(DecodeEngine::SoftwareAv1));
         assert!(
@@ -1621,7 +1631,10 @@ mod tests {
             .expect("subtle hw divergence must fall back to CPU");
         assert_eq!(out_subtle[0].y, ref_f0[0].y);
         assert_eq!(dec_subtle.receipt().hardware_frames, 0);
-        assert_eq!(dec_subtle.receipt().last_engine, Some(DecodeEngine::SoftwareAv1));
+        assert_eq!(
+            dec_subtle.receipt().last_engine,
+            Some(DecodeEngine::SoftwareAv1)
+        );
 
         // 3. Matching hardware output is accepted and counted as VulkanVideoAv1.
         let mut dec_ok = Av1VideoDecoder::from_av1c(&av1c).unwrap();
@@ -1634,7 +1647,10 @@ mod tests {
             .expect("exact matching hw output is accepted");
         assert_eq!(out_ok[0].y, ref_f0[0].y);
         assert_eq!(dec_ok.receipt().hardware_frames, 1);
-        assert_eq!(dec_ok.receipt().last_engine, Some(DecodeEngine::VulkanVideoAv1));
+        assert_eq!(
+            dec_ok.receipt().last_engine,
+            Some(DecodeEngine::VulkanVideoAv1)
+        );
     }
 
     #[test]
@@ -1664,7 +1680,9 @@ mod tests {
         let y1 = vec![104u8; w * h];
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let tu_key = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu_inter = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+        let tu_inter = enc
+            .encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1)
+            .unwrap();
 
         let mut dec = Av1VideoDecoder::from_av1c(&av1c).unwrap();
         dec.record_gop_temporal_unit(&tu_key);
@@ -1792,10 +1810,9 @@ mod tests {
             (STD_VIDEO_AV1_PROFILE_HIGH, 10u8, false, false),
             (STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12u8, true, false),
         ] {
-            let mut enc = RealAv1Encoder::new_with_profile(
-                w, h, 30, 4, 0, profile, bd, false, sx, sy,
-            )
-            .unwrap();
+            let mut enc =
+                RealAv1Encoder::new_with_profile(w, h, 30, 4, 0, profile, bd, false, sx, sy)
+                    .unwrap();
             let cw = if sx { w / 2 } else { w };
             let ch = if sy { h / 2 } else { h };
             let mid = 1u16 << (u32::from(bd) - 1);
@@ -1838,7 +1855,10 @@ mod tests {
 
         let mut tus: Vec<Vec<u8>> = Vec::new();
         // TU 0: KEY_FRAME (refresh 0xFF -> all 8 slots start at frame 0)
-        tus.push(enc.encode_yuv420p(&make_luma(30), &uv, &uv, true, true, 0xFF).unwrap());
+        tus.push(
+            enc.encode_yuv420p(&make_luma(30), &uv, &uv, true, true, 0xFF)
+                .unwrap(),
+        );
         // TUs 1..=7: 7 distinct INTER frames filling logical slots 1..=7 so all 8 logical
         // slots hold 8 distinct frames simultaneously.
         for slot in 1..STD_VIDEO_AV1_NUM_REF_FRAMES {
@@ -1849,11 +1869,17 @@ mod tests {
             );
         }
         // TU 8: non-reference INTER frame (refresh_frame_flags == 0)
-        tus.push(enc.encode_yuv420p(&make_luma(220), &uv, &uv, false, true, 0x00).unwrap());
+        tus.push(
+            enc.encode_yuv420p(&make_luma(220), &uv, &uv, false, true, 0x00)
+                .unwrap(),
+        );
         // TU 9: show_existing_frame(3) -> must still display TU 3's exact pixels
         tus.push(enc.encode_show_existing_frame(3));
         // TU 10: partial-refresh INTER frame refreshing only logical slot 2
-        tus.push(enc.encode_yuv420p(&make_luma(195), &uv, &uv, false, true, 1 << 2).unwrap());
+        tus.push(
+            enc.encode_yuv420p(&make_luma(195), &uv, &uv, false, true, 1 << 2)
+                .unwrap(),
+        );
         // TU 11: show_existing_frame(5) -> must still display TU 5's exact pixels
         tus.push(enc.encode_show_existing_frame(5));
 
@@ -1904,7 +1930,11 @@ mod tests {
                             frame.refresh_frame_flags,
                             frame.reference_info(),
                             (frame.frame_width, frame.frame_height),
-                            if frame.refresh_frame_flags != 0 { pic } else { None },
+                            if frame.refresh_frame_flags != 0 {
+                                pic
+                            } else {
+                                None
+                            },
                         );
                     }
                     Av1ParsedFrame::ShowExisting {
@@ -1971,9 +2001,18 @@ mod tests {
         for tu_idx in 8..tus.len() {
             let out = dec.decode_temporal_unit(&tus[tu_idx]).unwrap();
             assert_eq!(out.len(), ref_outputs[tu_idx].len());
-            assert_eq!(out[0].y, ref_outputs[tu_idx][0].y, "TU {tu_idx} Y fallback exact");
-            assert_eq!(out[0].u, ref_outputs[tu_idx][0].u, "TU {tu_idx} U fallback exact");
-            assert_eq!(out[0].v, ref_outputs[tu_idx][0].v, "TU {tu_idx} V fallback exact");
+            assert_eq!(
+                out[0].y, ref_outputs[tu_idx][0].y,
+                "TU {tu_idx} Y fallback exact"
+            );
+            assert_eq!(
+                out[0].u, ref_outputs[tu_idx][0].u,
+                "TU {tu_idx} U fallback exact"
+            );
+            assert_eq!(
+                out[0].v, ref_outputs[tu_idx][0].v,
+                "TU {tu_idx} V fallback exact"
+            );
         }
         assert_eq!(dec.last_engine(), Some(DecodeEngine::SoftwareAv1));
         assert!(dec

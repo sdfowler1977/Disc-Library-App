@@ -111,7 +111,10 @@ pub struct AutomationController {
 
 impl AutomationController {
     pub fn new(policy: AutomationPolicy) -> Self {
-        Self { policy, state: AutomationState::default() }
+        Self {
+            policy,
+            state: AutomationState::default(),
+        }
     }
 
     pub fn phase(&self) -> CapturePhase {
@@ -231,7 +234,11 @@ impl AutomationController {
         AutomationEvent::None
     }
 
-    fn feed_credits(&mut self, analysis: &FrameAnalysis, _content_detected: bool) -> AutomationEvent {
+    fn feed_credits(
+        &mut self,
+        analysis: &FrameAnalysis,
+        _content_detected: bool,
+    ) -> AutomationEvent {
         self.state.recorded_frames += 1;
         // Credits end the moment real picture returns; silence still stops.
         if analysis.visual != VisualKind::ScrollingCredits {
@@ -274,8 +281,8 @@ impl AutomationController {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::analysis::AUDIO_GATE_DBFS_TENTHS;
+    use super::*;
 
     fn policy(fps: u32) -> AutomationPolicy {
         AutomationPolicy {
@@ -297,7 +304,11 @@ mod tests {
             dark_pct: 10,
             bright_pct: 10,
             audio_active,
-            audio_rms_dbfs_tenths: if audio_active { -300 } else { AUDIO_GATE_DBFS_TENTHS - 100 },
+            audio_rms_dbfs_tenths: if audio_active {
+                -300
+            } else {
+                AUDIO_GATE_DBFS_TENTHS - 100
+            },
         }
     }
 
@@ -356,7 +367,11 @@ mod tests {
         }
         assert_eq!(c.phase(), CapturePhase::Recording);
         for i in 0..9 {
-            assert_eq!(c.feed(&black_silent(), false, None), AutomationEvent::None, "frame {i}");
+            assert_eq!(
+                c.feed(&black_silent(), false, None),
+                AutomationEvent::None,
+                "frame {i}"
+            );
         }
         assert_eq!(c.phase(), CapturePhase::Recording);
         assert_eq!(
@@ -372,7 +387,10 @@ mod tests {
         for _ in 0..9 {
             c2.feed(&black_silent(), false, None);
         }
-        assert_eq!(c2.feed(&black_audible(), false, None), AutomationEvent::None);
+        assert_eq!(
+            c2.feed(&black_audible(), false, None),
+            AutomationEvent::None
+        );
         for _ in 0..9 {
             assert_eq!(c2.feed(&black_silent(), false, None), AutomationEvent::None);
         }
@@ -402,7 +420,10 @@ mod tests {
                 "frame {i}"
             );
         }
-        assert_eq!(c.feed(&black_audible(), false, None), AutomationEvent::ProtectedPlaybackBlocked);
+        assert_eq!(
+            c.feed(&black_audible(), false, None),
+            AutomationEvent::ProtectedPlaybackBlocked
+        );
         assert_eq!(c.phase(), CapturePhase::Blocked);
         // Blocked stays blocked until the engine restarts the controller.
         assert_eq!(c.feed(&active(), true, None), AutomationEvent::None);
@@ -431,7 +452,10 @@ mod tests {
             c.feed(&active(), true, None);
         }
         let credits = analysis(VisualKind::ScrollingCredits, true);
-        assert_eq!(c.feed(&credits, true, None), AutomationEvent::CreditsStarted);
+        assert_eq!(
+            c.feed(&credits, true, None),
+            AutomationEvent::CreditsStarted
+        );
         assert_eq!(c.phase(), CapturePhase::InCredits);
         // Credits lasting many frames stay preserved.
         for _ in 0..50 {
@@ -450,18 +474,33 @@ mod tests {
     #[test]
     fn episode_changes_are_reported_while_recording() {
         let mut c = AutomationController::new(policy(30));
-        assert_eq!(c.feed(&active(), true, Some("Show S01E01")), AutomationEvent::None);
-        assert_eq!(c.feed(&active(), true, Some("Show S01E01")), AutomationEvent::None);
-        assert_eq!(c.feed(&active(), true, Some("Show S01E01")), AutomationEvent::Start);
+        assert_eq!(
+            c.feed(&active(), true, Some("Show S01E01")),
+            AutomationEvent::None
+        );
+        assert_eq!(
+            c.feed(&active(), true, Some("Show S01E01")),
+            AutomationEvent::None
+        );
+        assert_eq!(
+            c.feed(&active(), true, Some("Show S01E01")),
+            AutomationEvent::Start
+        );
         assert_eq!(c.state().last_episode_title.as_deref(), Some("Show S01E01"));
         // Same title: no event.
-        assert_eq!(c.feed(&active(), true, Some("Show S01E01")), AutomationEvent::None);
+        assert_eq!(
+            c.feed(&active(), true, Some("Show S01E01")),
+            AutomationEvent::None
+        );
         // Next episode: the boundary fires once and re-anchors.
         assert_eq!(
             c.feed(&active(), true, Some("Show S01E02")),
             AutomationEvent::EpisodeChanged("Show S01E02".into())
         );
-        assert_eq!(c.feed(&active(), true, Some("Show S01E02")), AutomationEvent::None);
+        assert_eq!(
+            c.feed(&active(), true, Some("Show S01E02")),
+            AutomationEvent::None
+        );
         assert_eq!(c.state().last_episode_title.as_deref(), Some("Show S01E02"));
         // The first ever title is an anchor, not a change.
         let mut c2 = AutomationController::new(policy(30));

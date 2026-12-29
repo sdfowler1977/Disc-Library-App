@@ -115,11 +115,7 @@ pub fn accelerators_enabled_by_policy() -> bool {
     if let Ok(text) = std::fs::read_to_string(&studio_path) {
         if let Ok(doc) = serde_json::from_str::<Value>(&text) {
             if let Some(overrides) = doc.get("overrides").and_then(Value::as_object) {
-                if overrides
-                    .get("enc.force_software")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
+                if overrides.get("enc.force_software").and_then(Value::as_bool) == Some(true) {
                     return false;
                 }
                 if overrides
@@ -361,16 +357,17 @@ impl ScheduledH264Encoder {
             (H264Backend::Cpu(Box::new(sw)), Some(avcc))
         };
 
-        let (backend, avcc_record, fallback_used, fallback_reason) =
-            if let Some(reason) = forced_cpu_fallback_reason {
-                let (b, avcc) = build_cpu();
-                (b, avcc, true, Some(reason))
-            } else if topology.accelerators_enabled {
-                match open_hardware_h264_backend(safe_w, safe_h, safe_fps, bitrate_kbps, gop) {
-                    Ok(hw) => (hw, None, false, None),
-                    Err(err) => {
-                        let (b, avcc) = build_cpu();
-                        (
+        let (backend, avcc_record, fallback_used, fallback_reason) = if let Some(reason) =
+            forced_cpu_fallback_reason
+        {
+            let (b, avcc) = build_cpu();
+            (b, avcc, true, Some(reason))
+        } else if topology.accelerators_enabled {
+            match open_hardware_h264_backend(safe_w, safe_h, safe_fps, bitrate_kbps, gop) {
+                Ok(hw) => (hw, None, false, None),
+                Err(err) => {
+                    let (b, avcc) = build_cpu();
+                    (
                             b,
                             avcc,
                             true,
@@ -378,20 +375,20 @@ impl ScheduledH264Encoder {
                                 "No compatible hardware H.264 encoder available ({err}); executed on multicore CPU"
                             )),
                         )
-                    }
                 }
-            } else {
-                let (b, avcc) = build_cpu();
-                (
-                    b,
-                    avcc,
-                    false,
-                    Some(
-                        "Hardware accelerators disabled by policy; executed on multicore CPU"
-                            .to_owned(),
-                    ),
-                )
-            };
+            }
+        } else {
+            let (b, avcc) = build_cpu();
+            (
+                b,
+                avcc,
+                false,
+                Some(
+                    "Hardware accelerators disabled by policy; executed on multicore CPU"
+                        .to_owned(),
+                ),
+            )
+        };
 
         Self {
             width: safe_w,
@@ -463,17 +460,32 @@ impl ScheduledH264Encoder {
                 #[cfg(target_os = "linux")]
                 H264Backend::HardwareNvenc(hw) => {
                     let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
-                    hw.encode_frame(&self.nv12_buf, pts_ms.saturating_mul(1_000), dur_us, force_keyframe)
+                    hw.encode_frame(
+                        &self.nv12_buf,
+                        pts_ms.saturating_mul(1_000),
+                        dur_us,
+                        force_keyframe,
+                    )
                 }
                 #[cfg(target_os = "linux")]
                 H264Backend::HardwareVulkan(hw) => {
                     let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
-                    hw.encode_frame(&self.nv12_buf, pts_ms.saturating_mul(1_000), dur_us, force_keyframe)
+                    hw.encode_frame(
+                        &self.nv12_buf,
+                        pts_ms.saturating_mul(1_000),
+                        dur_us,
+                        force_keyframe,
+                    )
                 }
                 #[cfg(target_os = "linux")]
                 H264Backend::HardwareVaapi(hw) => {
                     let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
-                    hw.encode_frame(&self.nv12_buf, pts_ms.saturating_mul(1_000), dur_us, force_keyframe)
+                    hw.encode_frame(
+                        &self.nv12_buf,
+                        pts_ms.saturating_mul(1_000),
+                        dur_us,
+                        force_keyframe,
+                    )
                 }
                 H264Backend::Cpu(_) => unreachable!(),
             };
@@ -828,7 +840,14 @@ fn cut_mp4_reencoded_attempt(
     let chapters = cut::clip_chapters(source, start_ms, end_ms).map_err(EncodeStepError::Fatal)?;
     let fps = cut::picture_rate(video);
     let mut writer = if overwrite {
-        mp4::Mp4Writer::create(target, video.width, video.height, fps, media_tags, &chapters)
+        mp4::Mp4Writer::create(
+            target,
+            video.width,
+            video.height,
+            fps,
+            media_tags,
+            &chapters,
+        )
     } else {
         mp4::Mp4Writer::create_exclusive(
             target,
@@ -864,8 +883,9 @@ fn cut_mp4_reencoded_attempt(
         config_written = true;
     }
 
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)
-        .map_err(|e| EncodeStepError::Fatal(format!("The picture of the recording cannot be read: {e}")))?;
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).map_err(|e| {
+        EncodeStepError::Fatal(format!("The picture of the recording cannot be read: {e}"))
+    })?;
     let mut file = File::open(source)
         .map_err(|e| EncodeStepError::Fatal(format!("Cannot open {}: {e}", source.display())))?;
     let mut sample_buf = Vec::new();
@@ -875,9 +895,9 @@ fn cut_mp4_reencoded_attempt(
     for index in first..last {
         mp4::read_sample_into(&mut file, video, index, &mut sample_buf)
             .map_err(EncodeStepError::Fatal)?;
-        let picture = decoder
-            .decode_avcc_sample(&sample_buf)
-            .map_err(|e| EncodeStepError::Fatal(format!("The picture at {index} cannot be read: {e}")))?;
+        let picture = decoder.decode_avcc_sample(&sample_buf).map_err(|e| {
+            EncodeStepError::Fatal(format!("The picture at {index} cannot be read: {e}"))
+        })?;
         // Decode from the preceding sync sample only to warm the decoder.
         if times[index] < start_ms {
             continue;
@@ -978,9 +998,13 @@ fn cut_mp4_reencoded_attempt(
         }
         let channels = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
-        let mut aac_dec = AacLcStreamDecoder::new(channels, rate).map_err(EncodeStepError::Fatal)?;
-        let sound =
-            crate::media_pipeline::aac::AacEncoder::new(rate, track.channels.max(1), audio_bitrate_kbps);
+        let mut aac_dec =
+            AacLcStreamDecoder::new(channels, rate).map_err(EncodeStepError::Fatal)?;
+        let sound = crate::media_pipeline::aac::AacEncoder::new(
+            rate,
+            track.channels.max(1),
+            audio_bitrate_kbps,
+        );
         let index = writer.add_audio(mp4::AudioTrackSpec::aac(
             if track.name.trim().is_empty() {
                 "Audio".to_owned()
@@ -1016,8 +1040,9 @@ fn cut_mp4_reencoded_attempt(
         audio_tracks += 1;
     }
 
-    let subtitle_tracks = cut::copy_mp4_subtitles(&mut writer, &mut file, &tracks, video, start_ms, end_ms)
-        .map_err(EncodeStepError::Fatal)?;
+    let subtitle_tracks =
+        cut::copy_mp4_subtitles(&mut writer, &mut file, &tracks, video, start_ms, end_ms)
+            .map_err(EncodeStepError::Fatal)?;
     writer.finish().map_err(EncodeStepError::Fatal)?;
     let cover_written = track_tags
         .cover
@@ -1148,8 +1173,9 @@ fn cut_mp4_reencoded_to_mkv_attempt(
         topology,
         forced_cpu_fallback_reason,
     );
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)
-        .map_err(|e| EncodeStepError::Fatal(format!("The picture of the recording cannot be read: {e}")))?;
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).map_err(|e| {
+        EncodeStepError::Fatal(format!("The picture of the recording cannot be read: {e}"))
+    })?;
 
     let mut specs = vec![mkv::MkvTrackSpec {
         track_number: 1,
@@ -1245,9 +1271,9 @@ fn cut_mp4_reencoded_to_mkv_attempt(
     for index in first..last {
         mp4::read_sample_into(&mut file, video, index, &mut sample_buf)
             .map_err(EncodeStepError::Fatal)?;
-        let picture = decoder
-            .decode_avcc_sample(&sample_buf)
-            .map_err(|e| EncodeStepError::Fatal(format!("The picture at {index} cannot be read: {e}")))?;
+        let picture = decoder.decode_avcc_sample(&sample_buf).map_err(|e| {
+            EncodeStepError::Fatal(format!("The picture at {index} cannot be read: {e}"))
+        })?;
         // Decode from the preceding sync sample only to warm the decoder.
         if times[index] < start_ms {
             continue;
@@ -1372,7 +1398,8 @@ fn cut_mp4_reencoded_to_mkv_attempt(
         }
         let channels = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
-        let mut aac_dec = AacLcStreamDecoder::new(channels, rate).map_err(EncodeStepError::Fatal)?;
+        let mut aac_dec =
+            AacLcStreamDecoder::new(channels, rate).map_err(EncodeStepError::Fatal)?;
         let mut pcm_batch = Vec::with_capacity(16 * 1024 * channels);
         for sample_index in audio_first..audio_last {
             mp4::read_sample_into(&mut file, track, sample_index, &mut sample_buf)
@@ -1393,8 +1420,16 @@ fn cut_mp4_reencoded_to_mkv_attempt(
         audio_tracks += 1;
     }
 
-    cut::mux_samples(&mut file, &mut writer, &tracks, &subtitles, first..last, start_ms, end_ms)
-        .map_err(EncodeStepError::Fatal)?;
+    cut::mux_samples(
+        &mut file,
+        &mut writer,
+        &tracks,
+        &subtitles,
+        first..last,
+        start_ms,
+        end_ms,
+    )
+    .map_err(EncodeStepError::Fatal)?;
     writer
         .finish_with_chapters(Some(end_ms.saturating_sub(start_ms)), &chapters)
         .map_err(EncodeStepError::Fatal)?;
@@ -1435,7 +1470,10 @@ impl PictureEncoder {
         forced_cpu_fallback_reason: Option<String>,
     ) -> R<Self> {
         if video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty() {
-            return Err(format!("Cannot re-encode Matroska video codec {:?}", video.codec_id));
+            return Err(format!(
+                "Cannot re-encode Matroska video codec {:?}",
+                video.codec_id
+            ));
         }
         let frames = u64::from(video.width.max(16)) * u64::from(video.height.max(16));
         let lease = super::acquire_budget(policy, "reencode_mkv", frames.saturating_mul(6))?;
@@ -1448,7 +1486,8 @@ impl PictureEncoder {
             4
         };
         let fps = if video.default_duration_ns > 0 {
-            ((1_000_000_000 + video.default_duration_ns / 2) / video.default_duration_ns).max(1) as u32
+            ((1_000_000_000 + video.default_duration_ns / 2) / video.default_duration_ns).max(1)
+                as u32
         } else {
             24
         };
@@ -1524,10 +1563,16 @@ impl SoundEncoder {
         } else {
             aac_lc::validate_aac_lc_config(&track.codec_private)?
         };
-        let lease = super::acquire_budget(policy, "reencode_audio", u64::from(channels) * 16 * 1024 * 8)?;
+        let lease = super::acquire_budget(
+            policy,
+            "reencode_audio",
+            u64::from(channels) * 16 * 1024 * 8,
+        )?;
         Ok(Self {
             decoder: AacLcStreamDecoder::new(usize::from(channels), rate)?,
-            encoder: AacPcmStream::new(crate::media_pipeline::aac::AacEncoder::new(rate, channels, bitrate)),
+            encoder: AacPcmStream::new(crate::media_pipeline::aac::AacEncoder::new(
+                rate, channels, bitrate,
+            )),
             channels: usize::from(channels),
             samples: Vec::new(),
             first_ms: None,
@@ -1539,7 +1584,13 @@ impl SoundEncoder {
         self.encoder.audio_specific_config().to_vec()
     }
 
-    pub(super) fn push(&mut self, out: &mut mkv::MkvWriter, number: u64, pts: u64, raw: &[u8]) -> R<()> {
+    pub(super) fn push(
+        &mut self,
+        out: &mut mkv::MkvWriter,
+        number: u64,
+        pts: u64,
+        raw: &[u8],
+    ) -> R<()> {
         self.first_ms.get_or_insert(pts);
         self.decoder.decode_frame(raw, &mut self.samples)?;
         if self.samples.len() >= self.channels * 16 * 1024 {

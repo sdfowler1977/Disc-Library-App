@@ -20,9 +20,9 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 const DIF_BLOCK_SIZE: usize = 80;
 const DV_PACK_TIMECODE: u8 = 0x13;
 const AUDIO_PAYLOAD: &[u8] = &[
-    0x10, 0x20, 0x30, 0x40, 0x11, 0x21, 0x31, 0x41, 0x12, 0x22, 0x32, 0x42, 0x13, 0x23, 0x33,
-    0x43, 0x14, 0x24, 0x34, 0x44, 0x15, 0x25, 0x35, 0x45, 0x16, 0x26, 0x36, 0x46, 0x17, 0x27,
-    0x37, 0x47, 0x18, 0x28, 0x38, 0x48, 0x19, 0x29, 0x39, 0x49,
+    0x10, 0x20, 0x30, 0x40, 0x11, 0x21, 0x31, 0x41, 0x12, 0x22, 0x32, 0x42, 0x13, 0x23, 0x33, 0x43,
+    0x14, 0x24, 0x34, 0x44, 0x15, 0x25, 0x35, 0x45, 0x16, 0x26, 0x36, 0x46, 0x17, 0x27, 0x37, 0x47,
+    0x18, 0x28, 0x38, 0x48, 0x19, 0x29, 0x39, 0x49,
 ];
 
 struct Scratch {
@@ -42,7 +42,12 @@ impl Scratch {
             let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
             let path = root.join(format!("intake-{label}-{pid}-{nanos}-{seq}"));
             match fs::create_dir(&path) {
-                Ok(()) => return Scratch { path, created: true },
+                Ok(()) => {
+                    return Scratch {
+                        path,
+                        created: true,
+                    }
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("the scratch folder is created at {}: {err}", path.display()),
             }
@@ -80,7 +85,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn command(data: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-    command.current_dir(data).args(args).env("DISC_LIBRARY_DATA", data);
+    command
+        .current_dir(data)
+        .args(args)
+        .env("DISC_LIBRARY_DATA", data);
     command
 }
 
@@ -115,7 +123,9 @@ fn cli_fails_env(data: &Path, args: &[&str], remove_envs: &[&str]) -> String {
 }
 
 fn run_cli(data: &Path, args: &[&str]) -> Output {
-    command(data, args).output().expect("the product binary runs")
+    command(data, args)
+        .output()
+        .expect("the product binary runs")
 }
 
 fn combined(output: &Output) -> String {
@@ -164,7 +174,8 @@ fn free_port() -> u16 {
 }
 
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -191,10 +202,22 @@ impl Server {
             .spawn()
             .expect("the server starts");
         // Own the child before checking startup so a failed assertion also stops it.
-        let mut server = Server { port, key: String::new(), child };
-        let mut stdout = BufReader::new(server.child.stdout.take().expect("the server prints its address"));
+        let mut server = Server {
+            port,
+            key: String::new(),
+            child,
+        };
+        let mut stdout = BufReader::new(
+            server
+                .child
+                .stdout
+                .take()
+                .expect("the server prints its address"),
+        );
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         assert_eq!(line.trim(), format!("http://127.0.0.1:{port}/mcp"));
         server.key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts")
@@ -205,8 +228,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -216,8 +239,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -235,7 +262,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -292,7 +322,10 @@ impl Server {
             json!({ "name": name, "arguments": arguments }),
         );
         assert_eq!(result["isError"], json!(true), "the {name} call fails");
-        result["content"][0]["text"].as_str().unwrap_or("").to_string()
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     }
 }
 
@@ -377,11 +410,7 @@ fn build_metadata(duration: f64, width: u32, height: u32, framerate: f64) -> Vec
 
 fn build_flv() -> Vec<u8> {
     let mut out = flv_header();
-    out.extend_from_slice(&flv_tag(
-        18,
-        0,
-        &build_metadata(1000.0, 320, 240, 25.0),
-    ));
+    out.extend_from_slice(&flv_tag(18, 0, &build_metadata(1000.0, 320, 240, 25.0)));
     out.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x00, 0x12, 0x10]));
     out.extend_from_slice(&flv_tag(
         9,
@@ -528,7 +557,8 @@ fn build_avi() -> Vec<u8> {
 
 fn write_fixtures(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf) {
     let dv = scratch.path().join("tape.dv");
-    fs::write(&dv, build_dv(true, 2, Some((1, 2, 3, 4, false)))).expect("the DV fixture is written");
+    fs::write(&dv, build_dv(true, 2, Some((1, 2, 3, 4, false))))
+        .expect("the DV fixture is written");
     let flv = scratch.path().join("flash.flv");
     fs::write(&flv, build_flv()).expect("the FLV fixture is written");
     let avi = scratch.path().join("interleaved.avi");
@@ -570,10 +600,14 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
         &data,
         json!({ "action": "inspect", "source": dv.display().to_string() }),
     );
-    let listed = inspect["packet_list"].as_array().expect("inspect lists packets");
+    let listed = inspect["packet_list"]
+        .as_array()
+        .expect("inspect lists packets");
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|packet| packet["kind"] == json!("video")));
-    assert!(listed.iter().all(|packet| packet["size"].as_u64().unwrap_or(0) > 0));
+    assert!(listed
+        .iter()
+        .all(|packet| packet["size"].as_u64().unwrap_or(0) > 0));
 
     let dv_demux_dir = scratch.path().join("dv-demux");
     let demuxed = intake_cli(
@@ -586,7 +620,8 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     );
     assert_eq!(demuxed["video_packets"], json!(2));
     let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(demuxed["manifest"].as_str().unwrap()).expect("the manifest is written"),
+        &fs::read_to_string(demuxed["manifest"].as_str().unwrap())
+            .expect("the manifest is written"),
     )
     .expect("the manifest is JSON");
     assert_eq!(manifest["family"], json!("dv"));
@@ -705,7 +740,10 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     assert_eq!(flv_converted["container"], json!("mp4"));
     assert_eq!(flv_converted["video_packets"], json!(2));
     assert_eq!(flv_converted["audio_packets"], json!(1));
-    assert_eq!(&fs::read(&flv_mp4).expect("the FLV MP4 is written")[4..8], b"ftyp");
+    assert_eq!(
+        &fs::read(&flv_mp4).expect("the FLV MP4 is written")[4..8],
+        b"ftyp"
+    );
 
     let flv_mkv = scratch.path().join("flash.mkv");
     let flv_mkv_result = intake_cli(
@@ -753,7 +791,10 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     let index = intake_cli(&data, json!({"action":"inspect","source":avi}));
     let audio_offset = index["packet_list"][2]["offset"].as_u64().unwrap() as usize;
     let bytes = fs::read(&avi).unwrap();
-    assert_eq!(&bytes[audio_offset..audio_offset + AUDIO_PAYLOAD.len()], AUDIO_PAYLOAD);
+    assert_eq!(
+        &bytes[audio_offset..audio_offset + AUDIO_PAYLOAD.len()],
+        AUDIO_PAYLOAD
+    );
 
     let avi_demux_dir = scratch.path().join("avi-demux");
     let avi_demux = intake_cli(
@@ -770,7 +811,9 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
         fs::read(avi_demux_dir.join("audio_t0_000000.bin")).expect("the AVI audio packet exists");
     assert_eq!(demuxed_audio, AUDIO_PAYLOAD);
     for name in ["video_000000.bin", "video_000001.bin"] {
-        assert!(!fs::read(avi_demux_dir.join(name)).expect("a video packet exists").is_empty());
+        assert!(!fs::read(avi_demux_dir.join(name))
+            .expect("a video packet exists")
+            .is_empty());
     }
 
     let avi_wav = scratch.path().join("interleaved.wav");
@@ -788,7 +831,10 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     let wav_bytes = fs::read(&avi_wav).expect("the WAV is written");
     assert_eq!(&wav_bytes[..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
-    assert_eq!(&wav_bytes[wav_bytes.len() - AUDIO_PAYLOAD.len()..], AUDIO_PAYLOAD);
+    assert_eq!(
+        &wav_bytes[wav_bytes.len() - AUDIO_PAYLOAD.len()..],
+        AUDIO_PAYLOAD
+    );
 
     let avi_flac = scratch.path().join("interleaved.flac");
     let flac_converted = intake_cli(
@@ -805,7 +851,9 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     assert!(flac_bytes.len() > 42);
     let decoded = disc_library::audio_codecs::flac::decode_flac(&flac_bytes).unwrap();
     assert_eq!(decoded.channels, 2);
-    let audio: Vec<_> = decoded.samples.iter()
+    let audio: Vec<_> = decoded
+        .samples
+        .iter()
         .flat_map(|s| ((*s * 32768.0).round() as i16).to_le_bytes())
         .collect();
     assert_eq!(audio, AUDIO_PAYLOAD);
@@ -822,7 +870,10 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     assert_eq!(avi_mp4_converted["container"], json!("mp4"));
     assert_eq!(avi_mp4_converted["video_packets"], json!(2));
     assert_eq!(avi_mp4_converted["audio_packets"], json!(1));
-    assert_eq!(&fs::read(&avi_mp4).expect("the AVI MP4 is written")[4..8], b"ftyp");
+    assert_eq!(
+        &fs::read(&avi_mp4).expect("the AVI MP4 is written")[4..8],
+        b"ftyp"
+    );
 
     // The action form of the CLI flag goes through the same operation path.
     let action_form = cli_ok(
@@ -837,10 +888,7 @@ fn cli_probes_demuxes_and_converts_legacy_fixtures() {
     assert_eq!(action_form["family"], json!("dv"));
 
     // The pre-existing survey flag still answers with its files array.
-    let legacy_cli = cli_ok(
-        &data,
-        &["--legacy-intake", dv.to_str().unwrap()],
-    );
+    let legacy_cli = cli_ok(&data, &["--legacy-intake", dv.to_str().unwrap()]);
     assert_eq!(legacy_cli["files"][0]["family"], json!("dv"));
     assert_eq!(legacy_cli["files"][0]["packets"], json!(2));
 }
@@ -985,7 +1033,10 @@ fn served_rpc_and_settings_runtime_effects() {
         .iter()
         .find(|tool| tool["name"] == json!("legacy_intake"))
         .expect("the legacy intake tool is registered");
-    assert_eq!(legacy_tool["inputSchema"]["additionalProperties"], json!(false));
+    assert_eq!(
+        legacy_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
 
     // Direct RPC arguments.
     let probe = server.call(
@@ -1032,7 +1083,10 @@ fn served_rpc_and_settings_runtime_effects() {
             "surprise": true,
         }),
     );
-    assert!(schema_refusal.contains("Unknown legacy_intake field \"surprise\""), "{schema_refusal}");
+    assert!(
+        schema_refusal.contains("Unknown legacy_intake field \"surprise\""),
+        "{schema_refusal}"
+    );
     let engine_refusal = server.fails(
         "legacy_intake",
         json!({
@@ -1059,7 +1113,10 @@ fn served_rpc_and_settings_runtime_effects() {
             "source": scratch.path().join("missing.dv").display().to_string(),
         }),
     );
-    assert!(corrupt_refusal.contains("Cannot read the file") || corrupt_refusal.contains("No such file"));
+    assert!(
+        corrupt_refusal.contains("Cannot read the file")
+            || corrupt_refusal.contains("No such file")
+    );
 
     // Settings are registered with types, defaults and validation.
     let default_container = server.call(
@@ -1100,7 +1157,10 @@ fn served_rpc_and_settings_runtime_effects() {
     );
     assert_eq!(default_convert["container"], json!("mkv"));
     let default_path = PathBuf::from(default_convert["output"].as_str().unwrap());
-    assert_eq!(default_path.extension().and_then(|e| e.to_str()), Some("mkv"));
+    assert_eq!(
+        default_path.extension().and_then(|e| e.to_str()),
+        Some("mkv")
+    );
     assert_eq!(
         &fs::read(&default_path).expect("the default MKV is written")[..4],
         &[0x1A, 0x45, 0xDF, 0xA3]
@@ -1188,7 +1248,10 @@ fn served_rpc_and_settings_runtime_effects() {
         }),
     );
     assert_eq!(flv_mp4_result["audio_packets"], json!(1));
-    assert_eq!(&fs::read(&flv_mp4).expect("the RPC MP4 is written")[4..8], b"ftyp");
+    assert_eq!(
+        &fs::read(&flv_mp4).expect("the RPC MP4 is written")[4..8],
+        b"ftyp"
+    );
     let flv_mkv = scratch.path().join("rpc-flash.mkv");
     let flv_mkv_result = server.call(
         "legacy_intake",
@@ -1213,16 +1276,24 @@ fn served_rpc_and_settings_runtime_effects() {
 fn transport_demux_extracts_elementary_payloads_for_both_packet_sizes() {
     fn packet(pid: u16, payload: &[u8]) -> [u8; 188] {
         let mut bytes = [0xff; 188];
-        bytes[..6].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30,
-            (183 - payload.len()) as u8, 0]);
+        bytes[..6].copy_from_slice(&[
+            0x47,
+            0x40 | (pid >> 8) as u8,
+            pid as u8,
+            0x30,
+            (183 - payload.len()) as u8,
+            0,
+        ]);
         bytes[188 - payload.len()..].copy_from_slice(payload);
         bytes
     }
     let scratch = Scratch::new("transport");
     let data = scratch.data();
     let pat = [0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
-    let pmt = [0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0,
-        2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0, 0, 0, 0, 0];
+    let pmt = [
+        0, 2, 0xb0, 23, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2,
+        0xf0, 0, 0, 0, 0, 0,
+    ];
     let picture = [0, 0, 1, 0xb3, 0x2d, 1, 0xe0, 0x34, 0x00, 0, 0x20, 0];
     let audio = [0xff, 0xf1, 0x50, 0x80, 0x01, 0x5f, 0xfc, 1, 2, 3];
     let mut video_pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
@@ -1231,7 +1302,12 @@ fn transport_demux_extracts_elementary_payloads_for_both_packet_sizes() {
     audio_pes.extend_from_slice(&audio);
     for ext in ["ts", "m2ts"] {
         let mut bytes = Vec::new();
-        for part in [packet(0, &pat), packet(256, &pmt), packet(257, &video_pes), packet(258, &audio_pes)] {
+        for part in [
+            packet(0, &pat),
+            packet(256, &pmt),
+            packet(257, &video_pes),
+            packet(258, &audio_pes),
+        ] {
             if ext == "m2ts" {
                 bytes.extend_from_slice(&[0; 4]);
             }
@@ -1240,7 +1316,10 @@ fn transport_demux_extracts_elementary_payloads_for_both_packet_sizes() {
         let source = scratch.path().join(format!("clip.{ext}"));
         let out = scratch.path().join(ext);
         fs::write(&source, bytes).unwrap();
-        intake_cli(&data, json!({"action":"demux","source":source,"output_dir":out}));
+        intake_cli(
+            &data,
+            json!({"action":"demux","source":source,"output_dir":out}),
+        );
         assert_eq!(fs::read(out.join("video_000000.bin")).unwrap(), picture);
         assert_eq!(fs::read(out.join("audio_t0_000000.bin")).unwrap(), audio);
     }
@@ -1268,12 +1347,18 @@ fn iec_dv_keeps_frame_geometry_and_extracts_audio_in_sample_order() {
         assert_eq!(result["frames"], 1);
         assert_eq!(result["audio_packets"], 1);
         let out = scratch.path().join(standard);
-        intake_cli(&data, json!({"action":"demux","source":source,"output_dir":out}));
+        intake_cli(
+            &data,
+            json!({"action":"demux","source":source,"output_dir":out}),
+        );
         let audio = fs::read(out.join("audio_t0_000000.bin")).unwrap();
         assert_eq!(audio.len(), audio_frames * 4);
         assert_eq!(&audio[..2], &1234i16.to_le_bytes());
         let wav = out.join("sound.wav");
-        intake_cli(&data, json!({"action":"convert","source":source,"output":wav}));
+        intake_cli(
+            &data,
+            json!({"action":"convert","source":source,"output":wav}),
+        );
         assert_eq!(&fs::read(wav).unwrap()[44..], audio);
         frame.pop();
         fs::write(&source, &frame).unwrap();
@@ -1286,7 +1371,10 @@ fn action_arguments_and_request_preferences_override_defaults() {
     let scratch = Scratch::new("defaults");
     let data = scratch.data();
     let (dv, _, _) = write_fixtures(&scratch);
-    cli_ok(&data, &["--settings-set", "legacy_intake.default_tv_system=ntsc"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "legacy_intake.default_tv_system=ntsc"],
+    );
     let positional = cli_ok(&data, &["--legacy-intake", dv.to_str().unwrap()]);
     assert_eq!(positional["files"][0]["tv_system"], "ntsc");
     let single = intake_cli(&data, json!({"source":dv}));
@@ -1297,9 +1385,17 @@ fn action_arguments_and_request_preferences_override_defaults() {
     let answer = cli_ok(&data, &["--legacy-intake", "probe", &text]);
     assert_eq!(answer["tv_system"], "pal");
     cli_fails(&data, &["--legacy-intake", "convert", &text]);
-    let output = command(&data, &["--legacy-intake", "inspect", &json!({"source":dv}).to_string()])
-        .env("DISC_LIBRARY_LEGACY_INTAKE_DEFAULT_TV_SYSTEM", "pal")
-        .output().unwrap();
+    let output = command(
+        &data,
+        &[
+            "--legacy-intake",
+            "inspect",
+            &json!({"source":dv}).to_string(),
+        ],
+    )
+    .env("DISC_LIBRARY_LEGACY_INTAKE_DEFAULT_TV_SYSTEM", "pal")
+    .output()
+    .unwrap();
     assert!(output.status.success(), "{}", combined(&output));
     let inspected: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(inspected["tv_system"], "pal");
@@ -1323,15 +1419,31 @@ fn batch_intake_preserves_good_files_and_recovers_after_refusal() {
     assert_eq!(survey["files"][0]["survey"]["family"], "dv");
     assert!(survey["files"][1]["error"].is_string());
     assert_eq!(survey["files"][2]["demux"]["audio_packets"], 1);
-    assert_eq!(survey["files"][2]["demux"]["packet_list"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        survey["files"][2]["demux"]["packet_list"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
     let server = Server::start(&data);
     server.handshake();
-    let bad = server.rpc("tools/call", json!({"name":"legacy_intake","arguments":{"source":missing}}));
+    let bad = server.rpc(
+        "tools/call",
+        json!({"name":"legacy_intake","arguments":{"source":missing}}),
+    );
     assert_eq!(bad["isError"], true);
     assert_eq!(server.call("legacy_intake", request), survey);
-    assert_eq!(server.call("legacy_intake", json!({"input": {"source": dv}}))["files"][0]["demux"]["packets"], 2);
-    assert!(server.call("get_capabilities", json!({}))["tools"].as_array().unwrap()
-        .iter().any(|tool| tool == "vhs_restore"));
+    assert_eq!(
+        server.call("legacy_intake", json!({"input": {"source": dv}}))["files"][0]["demux"]
+            ["packets"],
+        2
+    );
+    assert!(server.call("get_capabilities", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == "vhs_restore"));
 }
 
 #[test]
@@ -1341,17 +1453,29 @@ fn intake_writes_are_exclusive_and_never_redirect_a_batch() {
     let (dv, _, avi) = write_fixtures(&scratch);
     let output = scratch.path().join("keep.mp4");
     fs::write(&output, b"keep").unwrap();
-    intake_cli_fails(&data, json!({"action":"convert","source":dv,"output":output}));
+    intake_cli_fails(
+        &data,
+        json!({"action":"convert","source":dv,"output":output}),
+    );
     assert_eq!(fs::read(&output).unwrap(), b"keep");
     let packet = scratch.path().join("video_000000.bin");
     fs::write(&packet, b"clip").unwrap();
-    intake_cli_fails(&data, json!({"action":"demux","source":avi,"output_dir":scratch.path()}));
+    intake_cli_fails(
+        &data,
+        json!({"action":"demux","source":avi,"output_dir":scratch.path()}),
+    );
     assert_eq!(fs::read(&packet).unwrap(), b"clip");
     assert!(!scratch.path().join("manifest.json").exists());
     let target = scratch.path().join("batch.mov");
-    intake_cli_fails(&data, json!({"action":"remux","source":avi,"sources":[dv],"output":target}));
+    intake_cli_fails(
+        &data,
+        json!({"action":"remux","source":avi,"sources":[dv],"output":target}),
+    );
     assert!(!target.exists());
-    let answer = intake_cli(&data, json!({"action":"remux","source_path":avi,"destination":target}));
+    let answer = intake_cli(
+        &data,
+        json!({"action":"remux","source_path":avi,"destination":target}),
+    );
     assert_eq!(answer["action"], "remux");
     assert_eq!(answer["output_bytes"], fs::metadata(target).unwrap().len());
 }
@@ -1371,15 +1495,25 @@ fn operations_widget_declares_legacy_intake_with_valid_digest() {
     assert_eq!(control["label"], json!("Legacy intake"));
     let actions = control["actions"].as_array().expect("actions are listed");
     for action in ["probe", "inspect", "demux", "convert", "remux"] {
-        assert!(actions.iter().any(|value| value == action), "action {action} is declared");
+        assert!(
+            actions.iter().any(|value| value == action),
+            "action {action} is declared"
+        );
     }
     let fields = control["fields"].as_array().expect("fields are listed");
-    assert!(fields.iter().any(|field| field.as_str().unwrap_or("").starts_with("source:path")));
-    assert!(fields.iter().any(|field| field.as_str().unwrap_or("").starts_with("output:path")));
     assert!(fields
         .iter()
-        .any(|field| field.as_str().unwrap_or("").starts_with("container:choice:")));
-    assert!(fields.iter().any(|field| field.as_str().unwrap_or("") == "preserve_timecode:bool"));
+        .any(|field| field.as_str().unwrap_or("").starts_with("source:path")));
+    assert!(fields
+        .iter()
+        .any(|field| field.as_str().unwrap_or("").starts_with("output:path")));
+    assert!(fields.iter().any(|field| field
+        .as_str()
+        .unwrap_or("")
+        .starts_with("container:choice:")));
+    assert!(fields
+        .iter()
+        .any(|field| field.as_str().unwrap_or("") == "preserve_timecode:bool"));
 
     document.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&document).expect("the canonical JSON encodes");
@@ -1401,12 +1535,19 @@ fn find_iso_boxes<'a>(data: &'a [u8], target: &[u8; 4]) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
-        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
+        let size32 =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
         let kind = &data[pos + 4..pos + 8];
         let (hdr, size) = if size32 == 1 && pos + 16 <= data.len() {
             let s64 = u64::from_be_bytes([
-                data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11],
-                data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15],
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
             ]);
             (16usize, s64 as usize)
         } else if size32 >= 8 {
@@ -1421,7 +1562,10 @@ fn find_iso_boxes<'a>(data: &'a [u8], target: &[u8; 4]) -> Vec<&'a [u8]> {
         if kind == target {
             out.push(body);
         }
-        if matches!(kind, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts") {
+        if matches!(
+            kind,
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts"
+        ) {
             out.extend(find_iso_boxes(body, target));
         }
         pos += size;
@@ -1489,7 +1633,10 @@ fn blocker1_aggregate_memory_budget_refuses_cleanly_and_yolo_succeeds() {
     );
     assert_eq!(ok["container"], json!("mp4"));
     assert!(yolo_out.exists());
-    assert_eq!(ok["output_bytes"], json!(fs::metadata(&yolo_out).unwrap().len()));
+    assert_eq!(
+        ok["output_bytes"],
+        json!(fs::metadata(&yolo_out).unwrap().len())
+    );
 }
 
 #[test]
@@ -1508,8 +1655,14 @@ fn blocker2_strict_codec_validation_refuses_fake_webm_and_unknown_codecs() {
             "output": bad_dv_webm.display().to_string(),
         }),
     );
-    assert!(dv_refused.contains("WebM"), "expected WebM refusal: {dv_refused}");
-    assert!(!bad_dv_webm.exists(), "refused remux must not leave output file");
+    assert!(
+        dv_refused.contains("WebM"),
+        "expected WebM refusal: {dv_refused}"
+    );
+    assert!(
+        !bad_dv_webm.exists(),
+        "refused remux must not leave output file"
+    );
 
     let bad_avi_webm = scratch.path().join("bad-avi-remux.webm");
     let avi_refused = intake_cli_fails(
@@ -1520,7 +1673,10 @@ fn blocker2_strict_codec_validation_refuses_fake_webm_and_unknown_codecs() {
             "output": bad_avi_webm.display().to_string(),
         }),
     );
-    assert!(avi_refused.contains("WebM"), "expected WebM refusal: {avi_refused}");
+    assert!(
+        avi_refused.contains("WebM"),
+        "expected WebM refusal: {avi_refused}"
+    );
     assert!(!bad_avi_webm.exists());
 
     // WebM convert on DV MUST transcode to genuine V_VP8 with VP8 start code 9D 01 2A.
@@ -1536,7 +1692,10 @@ fn blocker2_strict_codec_validation_refuses_fake_webm_and_unknown_codecs() {
     assert_eq!(converted["transcoded"], json!(true));
     assert_eq!(converted["video_codec"], json!("vp8"));
     let webm_bytes = fs::read(&real_webm).expect("webm written");
-    assert!(webm_bytes.windows(5).any(|w| w == b"V_VP8"), "must carry V_VP8 CodecID");
+    assert!(
+        webm_bytes.windows(5).any(|w| w == b"V_VP8"),
+        "must carry V_VP8 CodecID"
+    );
     assert!(
         !webm_bytes.windows(15).any(|w| w == b"V_MS/VFW/FOURCC"),
         "WebM must never contain V_MS/VFW/FOURCC"
@@ -1625,11 +1784,7 @@ fn blocker3_mp4_exact_ntsc_rational_clock_mvhd_duration_and_audio_resync_elst() 
     // Premiere-style +120 ms audio resync -> MP4.
     let flv_with_avcc = scratch.path().join("flv_avcc.flv");
     let mut flv_stream = flv_header();
-    flv_stream.extend_from_slice(&flv_tag(
-        18,
-        0,
-        &build_metadata(1.0, 320, 240, 25.0),
-    ));
+    flv_stream.extend_from_slice(&flv_tag(18, 0, &build_metadata(1.0, 320, 240, 25.0)));
     let mut avc_seq_tag = vec![0x17, 0x00, 0x00, 0x00, 0x00];
     let avcc_bytes =
         disc_library::media_pipeline::h264::RealH264Encoder::new(320, 240, 25, 2000).avcc_record();
@@ -1639,13 +1794,17 @@ fn blocker3_mp4_exact_ntsc_rational_clock_mvhd_duration_and_audio_resync_elst() 
     flv_stream.extend_from_slice(&flv_tag(
         9,
         50,
-        &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88],
+        &[
+            0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+        ],
     ));
     flv_stream.extend_from_slice(&flv_tag(8, 50, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
     flv_stream.extend_from_slice(&flv_tag(
         9,
         90,
-        &[0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x41, 0x9A],
+        &[
+            0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x41, 0x9A,
+        ],
     ));
     fs::write(&flv_with_avcc, &flv_stream).unwrap();
 
@@ -1661,8 +1820,14 @@ fn blocker3_mp4_exact_ntsc_rational_clock_mvhd_duration_and_audio_resync_elst() 
     );
     assert_eq!(flv_res["audio_resync_ms"], json!(120));
     let flv_bytes = fs::read(&flv_mp4).unwrap();
-    assert!(flv_bytes.windows(4).any(|w| w == b"avcC"), "H.264 track must carry avcC");
-    assert!(flv_bytes.windows(4).any(|w| w == b"esds"), "AAC track must carry esds");
+    assert!(
+        flv_bytes.windows(4).any(|w| w == b"avcC"),
+        "H.264 track must carry avcC"
+    );
+    assert!(
+        flv_bytes.windows(4).any(|w| w == b"esds"),
+        "AAC track must carry esds"
+    );
     let elsts = find_iso_boxes(&flv_bytes, b"elst");
     assert!(
         elsts.len() >= 2,
@@ -1671,16 +1836,16 @@ fn blocker3_mp4_exact_ntsc_rational_clock_mvhd_duration_and_audio_resync_elst() 
     // Audio track mdhd timescale must be exact sample_rate (44100) and stts delta == 1024.
     let flv_mdhds = find_iso_boxes(&flv_bytes, b"mdhd");
     assert!(
-        flv_mdhds.iter().any(|m| {
-            u32::from_be_bytes([m[12], m[13], m[14], m[15]]) == 44_100
-        }),
+        flv_mdhds
+            .iter()
+            .any(|m| { u32::from_be_bytes([m[12], m[13], m[14], m[15]]) == 44_100 }),
         "AAC track mdhd timescale must equal exact 44100 Hz"
     );
     let flv_sttss = find_iso_boxes(&flv_bytes, b"stts");
     assert!(
-        flv_sttss.iter().any(|s| {
-            s.len() >= 16 && u32::from_be_bytes([s[12], s[13], s[14], s[15]]) == 1024
-        }),
+        flv_sttss
+            .iter()
+            .any(|s| { s.len() >= 16 && u32::from_be_bytes([s[12], s[13], s[14], s[15]]) == 1024 }),
         "AAC track stts delta must be exact 1024 samples"
     );
     let _ = flv;
@@ -1712,7 +1877,10 @@ fn blocker4_premiere_2pass_vbr_crf_intra_and_prores_dnxhr_mezzanine_roundtrip() 
     assert_eq!(vbr2["rate_control"], json!("vbr_2pass"));
     assert_eq!(vbr2["vbr_passes"], json!(2));
     let tracks = disc_library::media_pipeline::mp4::read_tracks(&vbr2_mp4).unwrap();
-    let vtrack = tracks.iter().find(|t| t.is_video()).expect("H.264 video track");
+    let vtrack = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("H.264 video track");
     assert_eq!(vtrack.codec, "avc1");
     assert_eq!(vtrack.sizes.len(), 2);
     let mp4_raw = fs::read(&vbr2_mp4).unwrap();
@@ -1721,7 +1889,9 @@ fn blocker4_premiere_2pass_vbr_crf_intra_and_prores_dnxhr_mezzanine_roundtrip() 
             .expect("valid avcC");
     for (&off, &sz) in vtrack.offsets.iter().zip(vtrack.sizes.iter()) {
         let sample = &mp4_raw[off as usize..(off as usize + sz as usize)];
-        let pic = dec.decode_avcc_sample(sample).expect("2-pass H.264 frame decodes");
+        let pic = dec
+            .decode_avcc_sample(sample)
+            .expect("2-pass H.264 frame decodes");
         assert_eq!(pic.y.len(), 720 * 576);
     }
 
@@ -1755,12 +1925,19 @@ fn blocker4_premiere_2pass_vbr_crf_intra_and_prores_dnxhr_mezzanine_roundtrip() 
     assert_eq!(prores["video_codec"], json!("prores_422"));
     assert_eq!(prores["container"], json!("mov"));
     let prores_bytes = fs::read(&prores_mov).unwrap();
-    assert!(prores_bytes.windows(4).any(|w| w == b"apcn"), "ProRes 422 fourcc");
-    assert!(prores_bytes.windows(4).any(|w| w == b"colr"), "ProRes colr atom");
+    assert!(
+        prores_bytes.windows(4).any(|w| w == b"apcn"),
+        "ProRes 422 fourcc"
+    );
+    assert!(
+        prores_bytes.windows(4).any(|w| w == b"colr"),
+        "ProRes colr atom"
+    );
     let pr_tracks = disc_library::media_pipeline::mp4::read_tracks(&prores_mov).unwrap();
     let pr_v = pr_tracks.iter().find(|t| t.is_video()).unwrap();
     assert_eq!(pr_v.sizes.len(), 2);
-    let pr_frame0 = &prores_bytes[pr_v.offsets[0] as usize..pr_v.offsets[0] as usize + pr_v.sizes[0] as usize];
+    let pr_frame0 =
+        &prores_bytes[pr_v.offsets[0] as usize..pr_v.offsets[0] as usize + pr_v.sizes[0] as usize];
     let pr_dec = disc_library::media_pipeline::mezzanine::decode_frame_yuv420p(
         disc_library::media_pipeline::mezzanine::MezzanineCodec::ProRes422,
         pr_frame0,
@@ -1781,12 +1958,22 @@ fn blocker4_premiere_2pass_vbr_crf_intra_and_prores_dnxhr_mezzanine_roundtrip() 
     );
     assert_eq!(dnx["video_codec"], json!("dnxhr_hq"));
     let dnx_bytes = fs::read(&dnx_mov).unwrap();
-    assert!(dnx_bytes.windows(4).any(|w| w == b"AVdn"), "DNxHR AVdn fourcc");
-    assert!(dnx_bytes.windows(4).any(|w| w == b"ACLR"), "DNxHR ACLR atom");
-    assert!(dnx_bytes.windows(4).any(|w| w == b"ARES"), "DNxHR ARES atom");
+    assert!(
+        dnx_bytes.windows(4).any(|w| w == b"AVdn"),
+        "DNxHR AVdn fourcc"
+    );
+    assert!(
+        dnx_bytes.windows(4).any(|w| w == b"ACLR"),
+        "DNxHR ACLR atom"
+    );
+    assert!(
+        dnx_bytes.windows(4).any(|w| w == b"ARES"),
+        "DNxHR ARES atom"
+    );
     let dnx_tracks = disc_library::media_pipeline::mp4::read_tracks(&dnx_mov).unwrap();
     let dnx_v = dnx_tracks.iter().find(|t| t.is_video()).unwrap();
-    let dnx_frame0 = &dnx_bytes[dnx_v.offsets[0] as usize..dnx_v.offsets[0] as usize + dnx_v.sizes[0] as usize];
+    let dnx_frame0 =
+        &dnx_bytes[dnx_v.offsets[0] as usize..dnx_v.offsets[0] as usize + dnx_v.sizes[0] as usize];
     let dnx_dec = disc_library::media_pipeline::mezzanine::decode_frame_yuv420p(
         disc_library::media_pipeline::mezzanine::MezzanineCodec::DnxHrHq,
         dnx_frame0,
@@ -1872,7 +2059,11 @@ fn blocker5_radio_podcast_wishlist_and_scheduler_work_via_cli_and_mcp() {
         3,
     );
     let (st2_port, h2) = spawn_once_server(
-        make_icy_response("Jazz Lounge", "Miles - Blue Horizon", "Coltrane - Starlight"),
+        make_icy_response(
+            "Jazz Lounge",
+            "Miles - Blue Horizon",
+            "Coltrane - Starlight",
+        ),
         1,
     );
 
@@ -1942,13 +2133,20 @@ fn blocker5_radio_podcast_wishlist_and_scheduler_work_via_cli_and_mcp() {
         ],
     );
     let tracks = cap["report"]["tracks"].as_array().unwrap();
-    assert!(tracks.len() >= 2, "must split into separate song tracks: {cap}");
+    assert!(
+        tracks.len() >= 2,
+        "must split into separate song tracks: {cap}"
+    );
     let matched_track = tracks
         .iter()
         .find(|t| t["title"] == "Neon Drift")
         .expect("wishlist track captured");
     let mp3_bytes = fs::read(matched_track["path"].as_str().unwrap()).unwrap();
-    assert_eq!(&mp3_bytes[..3], b"ID3", "MP3 track must carry real ID3v2.3 tag");
+    assert_eq!(
+        &mp3_bytes[..3],
+        b"ID3",
+        "MP3 track must carry real ID3v2.3 tag"
+    );
     assert!(mp3_bytes.windows(10).any(|w| w == b"Neon Drift"));
 
     // Confirm wishlist fulfillment was persisted.
@@ -2128,14 +2326,20 @@ fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bi
     // Inspect raw MP4 boxes: strictly 1 stts entry (constant 1000-tick delta @ 25000 Hz = exact 25 fps).
     let cfr_bytes = fs::read(&cfr_mp4).unwrap();
     let tracks = disc_library::media_pipeline::mp4::read_tracks(&cfr_mp4).unwrap();
-    let vtrack = tracks.iter().find(|t| t.is_video()).expect("CFR video track");
+    let vtrack = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("CFR video track");
     assert_eq!(vtrack.timescale, 25_000);
     assert_eq!(vtrack.sizes.len(), 6);
     assert_eq!(vtrack.sample_durations, vec![1000u32; 6]);
     let stts_boxes = find_iso_boxes(&cfr_bytes, b"stts");
     let vid_stts = stts_boxes[0];
     let entry_count = u32::from_be_bytes([vid_stts[4], vid_stts[5], vid_stts[6], vid_stts[7]]);
-    assert_eq!(entry_count, 1, "CFR video track must have a single constant stts entry");
+    assert_eq!(
+        entry_count, 1,
+        "CFR video track must have a single constant stts entry"
+    );
 
     // Decode all 6 output frames and verify exact visual duplication & drop cadence!
     let mut dec = BaselineH264Decoder::from_avcc(&vtrack.avcc_record).expect("valid avcC");
@@ -2217,7 +2421,11 @@ fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bi
     let src_avcc = src_enc.avcc_record();
     let src_flv = scratch.path().join("moving_1s.flv");
     let mut mflv = flv_header();
-    mflv.extend_from_slice(&flv_tag(18, 0, &build_metadata(1.0, mw as u32, mh as u32, 25.0)));
+    mflv.extend_from_slice(&flv_tag(
+        18,
+        0,
+        &build_metadata(1.0, mw as u32, mh as u32, 25.0),
+    ));
     let mut mseq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
     mseq.extend_from_slice(&src_avcc);
     mflv.extend_from_slice(&flv_tag(9, 0, &mseq));
@@ -2234,7 +2442,13 @@ fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bi
             (f as u64) * 40_000,
             f == 0,
         );
-        let mut body = vec![if cf.keyframe { 0x17 } else { 0x27 }, 0x01, 0x00, 0x00, 0x00];
+        let mut body = vec![
+            if cf.keyframe { 0x17 } else { 0x27 },
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+        ];
         body.extend_from_slice(&cf.avcc_sample);
         mflv.extend_from_slice(&flv_tag(9, (f * 40) as u32, &body));
     }
@@ -2352,12 +2566,23 @@ fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bi
         }),
     );
     let pr_raw = fs::read(&pr_mov).unwrap();
-    assert!(pr_raw.windows(16).any(|w| w == b"Apple ProRes 422"), "QuickTime compressorname");
-    assert!(pr_raw.windows(4).any(|w| w == b"fiel"), "QuickTime fiel atom");
+    assert!(
+        pr_raw.windows(16).any(|w| w == b"Apple ProRes 422"),
+        "QuickTime compressorname"
+    );
+    assert!(
+        pr_raw.windows(4).any(|w| w == b"fiel"),
+        "QuickTime fiel atom"
+    );
     let pr_tracks = disc_library::media_pipeline::mp4::read_tracks(&pr_mov).unwrap();
     let pr_vt = pr_tracks.iter().find(|t| t.is_video()).unwrap();
-    assert_eq!(pr_vt.sizes.len(), 6, "CFR ProRes output must also carry 6 conformed frames");
-    let pr_sample0 = &pr_raw[pr_vt.offsets[0] as usize..pr_vt.offsets[0] as usize + pr_vt.sizes[0] as usize];
+    assert_eq!(
+        pr_vt.sizes.len(),
+        6,
+        "CFR ProRes output must also carry 6 conformed frames"
+    );
+    let pr_sample0 =
+        &pr_raw[pr_vt.offsets[0] as usize..pr_vt.offsets[0] as usize + pr_vt.sizes[0] as usize];
     let pr_spec = verify_prores_rdd36_frame(pr_sample0).expect("SMPTE RDD 36 spec check passes");
     assert_eq!((pr_spec.width, pr_spec.height), (128, 96));
     assert!(pr_spec.has_luma_qmat && pr_spec.has_chroma_qmat);
@@ -2380,7 +2605,8 @@ fn p1_01_cfr_resampling_duplicates_and_drops_vfr_frames_and_measures_premiere_bi
     assert!(dnx_raw.windows(4).any(|w| w == b"ARES"));
     let dnx_tracks = disc_library::media_pipeline::mp4::read_tracks(&dnx_mov).unwrap();
     let dnx_vt = dnx_tracks.iter().find(|t| t.is_video()).unwrap();
-    let dnx_sample0 = &dnx_raw[dnx_vt.offsets[0] as usize..dnx_vt.offsets[0] as usize + dnx_vt.sizes[0] as usize];
+    let dnx_sample0 =
+        &dnx_raw[dnx_vt.offsets[0] as usize..dnx_vt.offsets[0] as usize + dnx_vt.sizes[0] as usize];
     let dnx_spec = verify_dnxhr_st2019_frame(dnx_sample0).expect("SMPTE ST 2019 spec check passes");
     assert_eq!(dnx_spec.compression_id, 1272);
     assert_eq!((dnx_spec.width, dnx_spec.height), (128, 96));
@@ -2410,11 +2636,14 @@ fn p1_02_https_radio_icy_redirect_podcast_and_untrusted_cert_rejection() {
         )
         .into_bytes();
         let mut c1 = vec![0xAAu8; metaint];
-        c1[0] = 0xFF; c1[1] = 0xFB;
+        c1[0] = 0xFF;
+        c1[1] = 0xFB;
         let mut c2 = vec![0xBBu8; metaint];
-        c2[0] = 0xFF; c2[1] = 0xFB;
+        c2[0] = 0xFF;
+        c2[1] = 0xFB;
         let mut c3 = vec![0xCCu8; metaint];
-        c3[0] = 0xFF; c3[1] = 0xFB;
+        c3[0] = 0xFF;
+        c3[1] = 0xFB;
         resp.extend_from_slice(&c1);
         resp.extend_from_slice(&meta(s1));
         resp.extend_from_slice(&c2);
@@ -2534,7 +2763,10 @@ fn p1_02_https_radio_icy_redirect_podcast_and_untrusted_cert_rejection() {
         &[("SSL_CERT_FILE", &ca_str)],
     );
     let tracks = cap["report"]["tracks"].as_array().unwrap();
-    assert!(tracks.len() >= 2, "HTTPS ICY capture must split songs: {cap}");
+    assert!(
+        tracks.len() >= 2,
+        "HTTPS ICY capture must split songs: {cap}"
+    );
     let matched = tracks
         .iter()
         .find(|t| t["title"] == "Crystal Pulse")
@@ -2619,14 +2851,16 @@ fn p1_03_unattended_background_scheduler_executes_due_radio_and_podcast_without_
             let _ = tls12_loopback::serve_https_once(stream, &id_clone, |_req| {
                 let mut body = b"ICY 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Auto FM\r\nicy-metaint: 256\r\n\r\n".to_vec();
                 let mut c1 = vec![0xAAu8; 256];
-                c1[0] = 0xFF; c1[1] = 0xFB;
+                c1[0] = 0xFF;
+                c1[1] = 0xFB;
                 let title = b"StreamTitle='Auto Artist - Night Signal';";
                 let blocks = title.len().div_ceil(16);
                 let mut meta = vec![blocks as u8];
                 meta.extend_from_slice(title);
                 meta.resize(1 + blocks * 16, 0);
                 let mut c2 = vec![0xBBu8; 256];
-                c2[0] = 0xFF; c2[1] = 0xFB;
+                c2[0] = 0xFF;
+                c2[1] = 0xFB;
                 body.extend_from_slice(&c1);
                 body.extend_from_slice(&meta);
                 body.extend_from_slice(&c2);
@@ -2725,8 +2959,12 @@ fn p1_03_unattended_background_scheduler_executes_due_radio_and_podcast_without_
     while Instant::now() < deadline {
         let list = server.call("radio_podcast", json!({"action": "schedule_list"}));
         let arr = list["schedules"].as_array().cloned().unwrap_or_default();
-        let r_done = arr.iter().any(|s| s["id"] == "auto-radio-https" && s["run_count"] == 1);
-        let p_done = arr.iter().any(|s| s["id"] == "auto-podcast-rec" && s["run_count"] == 1);
+        let r_done = arr
+            .iter()
+            .any(|s| s["id"] == "auto-radio-https" && s["run_count"] == 1);
+        let p_done = arr
+            .iter()
+            .any(|s| s["id"] == "auto-podcast-rec" && s["run_count"] == 1);
         if r_done && p_done {
             both_done = true;
             final_list = list;
@@ -2741,33 +2979,56 @@ fn p1_03_unattended_background_scheduler_executes_due_radio_and_podcast_without_
     );
 
     let scheds = final_list["schedules"].as_array().unwrap();
-    let r_sched = scheds.iter().find(|s| s["id"] == "auto-radio-https").unwrap();
+    let r_sched = scheds
+        .iter()
+        .find(|s| s["id"] == "auto-radio-https")
+        .unwrap();
     assert_eq!(r_sched["last_status"], json!("completed"));
-    assert_eq!(r_sched["enabled"], json!(false), "one-shot schedule disables after unattended completion");
+    assert_eq!(
+        r_sched["enabled"],
+        json!(false),
+        "one-shot schedule disables after unattended completion"
+    );
 
-    let p_sched = scheds.iter().find(|s| s["id"] == "auto-podcast-rec").unwrap();
+    let p_sched = scheds
+        .iter()
+        .find(|s| s["id"] == "auto-podcast-rec")
+        .unwrap();
     assert_eq!(p_sched["last_status"], json!("completed"));
-    assert_eq!(p_sched["enabled"], json!(true), "recurring schedule stays enabled");
+    assert_eq!(
+        p_sched["enabled"],
+        json!(true),
+        "recurring schedule stays enabled"
+    );
     assert!(p_sched["next_run_epoch_secs"].as_u64().unwrap() >= now + 3500);
 
     let sstat = server.call("radio_podcast", json!({"action": "scheduler_status"}));
     assert_eq!(sstat["scheduler"]["running"], json!(true));
-    assert!(sstat["scheduler"]["unattended_runs_completed"].as_u64().unwrap() >= 2);
     assert!(
-        sstat["scheduler"]["recent_runs"]
-            .as_array()
+        sstat["scheduler"]["unattended_runs_completed"]
+            .as_u64()
             .unwrap()
-            .iter()
-            .any(|r| r["trigger"] == "unattended" && r["status"] == "completed")
+            >= 2
     );
+    assert!(sstat["scheduler"]["recent_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["trigger"] == "unattended" && r["status"] == "completed"));
 
     // Verify captured audio files actually exist on disk.
     let radio_files: Vec<_> = fs::read_dir(&radio_out)
         .unwrap()
         .filter_map(Result::ok)
         .collect();
-    assert!(!radio_files.is_empty(), "unattended radio capture wrote MP3 track(s)");
-    let pod_ep = pod_out.join("Podcasts").join("Auto Pod").join("Auto Ep.mp3");
+    assert!(
+        !radio_files.is_empty(),
+        "unattended radio capture wrote MP3 track(s)"
+    );
+    let pod_ep = pod_out
+        .join("Podcasts")
+        .join("Auto Pod")
+        .join("Auto Ep.mp3");
     assert_eq!(fs::read(&pod_ep).unwrap(), ep_bytes);
 
     // Exercise explicit stop & restart controls.
@@ -2802,7 +3063,10 @@ fn p2_02_widget_modules_are_wired_into_production_cli_and_mcp() {
         "CLI --codec-widgets must expose measured encoder telemetry: {cli_cw}"
     );
     assert!(
-        cli_cw["encoder"]["measured_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
+        cli_cw["encoder"]["measured_bitrate_kbps"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
         "CLI --codec-widgets must report measured bitrate: {cli_cw}"
     );
     let server = Server::start(&data);
@@ -2835,17 +3099,19 @@ fn p2_02_widget_modules_are_wired_into_production_cli_and_mcp() {
     fs::write(&clip_m2v, &m2v).unwrap();
     let chaps = cli_ok(
         &data,
-        &["--scene-chapters", &clip_m2v.display().to_string(), "--frames", "10"],
+        &[
+            "--scene-chapters",
+            &clip_m2v.display().to_string(),
+            "--frames",
+            "10",
+        ],
     );
     assert_eq!(
         chaps["widget"]["widget"],
         json!("widget.disc-library.subtitles-chapters"),
         "--scene-chapters must populate audio_sub_widgets SubtitlesChaptersSurface view: {chaps}"
     );
-    assert_eq!(
-        chaps["widget"]["contract"],
-        json!("disc-library.chapters")
-    );
+    assert_eq!(chaps["widget"]["contract"], json!("disc-library.chapters"));
 }
 
 // ---------------------------------------------------------------------------
@@ -3109,7 +3375,11 @@ fn audit_p1_01_mp4_ctts_reordering_and_sub_ms_timing_e2e() {
             "cfr": true
         }),
     );
-    assert_eq!(remux_res["source_vfr"], json!(false), "29.97 fps ctts stream must not be flagged VFR: {remux_res}");
+    assert_eq!(
+        remux_res["source_vfr"],
+        json!(false),
+        "29.97 fps ctts stream must not be flagged VFR: {remux_res}"
+    );
     let remux_bytes = fs::read(&remux_mp4).unwrap();
     assert!(
         !find_iso_boxes(&remux_bytes, b"ctts").is_empty(),
@@ -3147,7 +3417,11 @@ fn audit_p1_01_mp4_ctts_reordering_and_sub_ms_timing_e2e() {
         let mean = pic.y.iter().map(|&p| u64::from(p)).sum::<u64>() / (pic.y.len() as u64);
         got_lumas.push(mean as i64);
     }
-    for (idx, (&got, &exp)) in got_lumas.iter().zip([40i64, 100, 160, 220].iter()).enumerate() {
+    for (idx, (&got, &exp)) in got_lumas
+        .iter()
+        .zip([40i64, 100, 160, 220].iter())
+        .enumerate()
+    {
         assert!(
             (got - exp).abs() <= 14,
             "presentation-order frame {idx} mismatch: got {got}, expected ~{exp} (all={got_lumas:?})"
@@ -3314,13 +3588,18 @@ fn audit_p1_04_bounded_radio_concurrency_and_schedule_admission_cap_e2e() {
     let status = cli_ok(&data, &["--radio-podcast", r#"{"action":"status"}"#]);
     let max_workers = status["max_workers"].as_u64().unwrap_or(0);
     let schedule_limit = status["schedule_limit"].as_u64().unwrap_or(0);
-    assert!(max_workers >= 1, "radio max_workers must be reported and >= 1: {status}");
+    assert!(
+        max_workers >= 1,
+        "radio max_workers must be reported and >= 1: {status}"
+    );
     assert!(
         schedule_limit >= 1,
         "Standard mode must expose a finite schedule admission limit: {status}"
     );
     assert_eq!(
-        status["resource_mode"].as_str().map(|s| s.to_ascii_lowercase()),
+        status["resource_mode"]
+            .as_str()
+            .map(|s| s.to_ascii_lowercase()),
         Some("standard".to_owned()),
         "{status}"
     );
@@ -3367,8 +3646,7 @@ fn audit_p1_04_bounded_radio_concurrency_and_schedule_admission_cap_e2e() {
     );
     assert_eq!(res["stations_captured"], json!(4), "{res}");
     assert!(
-        res["workers_used"].as_u64().unwrap_or(999)
-            <= res["worker_limit"].as_u64().unwrap_or(0),
+        res["workers_used"].as_u64().unwrap_or(999) <= res["worker_limit"].as_u64().unwrap_or(0),
         "workers_used must never exceed worker_limit bound: {res}"
     );
     for t in threads {
@@ -3383,7 +3661,11 @@ fn audit_p1_05_p2_01_standard_mode_and_crf_distinct_from_cqp_e2e() {
 
     // 1. Default product mode is Standard Mode ("standard").
     let mode = cli_ok(&data, &["--settings-get", "capture.mode"]);
-    assert_eq!(mode["value"], json!("standard"), "default mode must be standard: {mode}");
+    assert_eq!(
+        mode["value"],
+        json!("standard"),
+        "default mode must be standard: {mode}"
+    );
 
     // 2. Professional encoder rate control (including CRF distinct from CQP) is accessible in Standard Mode.
     let set_crf = cli_ok(&data, &["--settings-set", "output.rate_control=crf"]);
@@ -3391,7 +3673,11 @@ fn audit_p1_05_p2_01_standard_mode_and_crf_distinct_from_cqp_e2e() {
     let enc_crf = cli_ok(&data, &["--settings-set", "enc.rate_control=crf"]);
     assert_eq!(enc_crf["value"], json!("crf"));
     let got_rc = cli_ok(&data, &["--settings-get", "output.rate_control"]);
-    assert_eq!(got_rc["value"], json!("crf"), "output.rate_control=crf must not collapse to cqp");
+    assert_eq!(
+        got_rc["value"],
+        json!("crf"),
+        "output.rate_control=crf must not collapse to cqp"
+    );
 
     // 3. Switch to Professional and migrate legacy "basic" cleanly back to "standard".
     let pro = cli_ok(&data, &["--settings-set", "capture.mode=professional"]);
@@ -3406,7 +3692,10 @@ fn audit_p1_06_radio_station_catalog_search_browse_import_probe_and_capture_e2e(
     let data = scratch.data();
 
     // 1. Built-in taxonomy & search work offline out of the box.
-    let genres = cli_ok(&data, &["--radio-podcast", r#"{"action":"catalog_genres"}"#]);
+    let genres = cli_ok(
+        &data,
+        &["--radio-podcast", r#"{"action":"catalog_genres"}"#],
+    );
     assert!(
         genres["total_stations"].as_u64().unwrap_or(0) >= 30,
         "built-in station catalog must ship curated stations: {genres}"
@@ -3434,7 +3723,9 @@ fn audit_p1_06_radio_station_catalog_search_browse_import_probe_and_capture_e2e(
                 let _ = s.read(&mut req);
                 let hdr = "ICY 200 OK\r\nicy-name: Catalog Live FM\r\nicy-genre: Electronic\r\nicy-br: 192\r\nicy-metaint: 16\r\nContent-Type: audio/mpeg\r\n\r\n";
                 let _ = s.write_all(hdr.as_bytes());
-                let audio = [0xFFu8, 0xFB, 0x90, 0x64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                let audio = [
+                    0xFFu8, 0xFB, 0x90, 0x64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+                ];
                 let _ = s.write_all(&audio);
                 let meta = b"StreamTitle='Nova - Catalog Signal';";
                 let blocks = (meta.len() + 15) / 16;
@@ -3448,9 +3739,8 @@ fn audit_p1_06_radio_station_catalog_search_browse_import_probe_and_capture_e2e(
         }
     });
 
-    let m3u_body = format!(
-        "#EXTM3U\r\n#EXTINF:-1,Catalog Live FM\r\nhttp://127.0.0.1:{radio_port}/live\r\n"
-    );
+    let m3u_body =
+        format!("#EXTM3U\r\n#EXTINF:-1,Catalog Live FM\r\nhttp://127.0.0.1:{radio_port}/live\r\n");
     let m3u_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let m3u_port = m3u_listener.local_addr().unwrap().port();
     let m3u_thread = std::thread::spawn(move || {
@@ -3491,7 +3781,10 @@ fn audit_p1_06_radio_station_catalog_search_browse_import_probe_and_capture_e2e(
     assert_eq!(probed["probe"]["reachable"], json!(true), "{probed}");
     assert_eq!(probed["probe"]["station"], json!("Catalog Live FM"));
     assert_eq!(probed["probe"]["bitrate_kbps"], json!(192));
-    assert_eq!(probed["probe"]["current_title"], json!("Nova - Catalog Signal"));
+    assert_eq!(
+        probed["probe"]["current_title"],
+        json!("Nova - Catalog Signal")
+    );
 
     let out_dir = scratch.path().join("catalog-cap");
     let cap = cli_ok(
@@ -3555,25 +3848,41 @@ fn audit_p1_06_studio_browser_game_image_text_sources_mcp_e2e() {
         "source_switch",
         json!({"kind": "game_capture", "id": "game_capture:any_fullscreen", "layer": "game"}),
     );
-    assert_eq!(g["layers"].as_array().unwrap().last().unwrap()["kind"], json!("game_capture"), "{g}");
+    assert_eq!(
+        g["layers"].as_array().unwrap().last().unwrap()["kind"],
+        json!("game_capture"),
+        "{g}"
+    );
 
     let i = server.call(
         "source_switch",
         json!({"kind": "image", "id": img_path.display().to_string(), "layer": "badge"}),
     );
-    assert_eq!(i["layers"].as_array().unwrap().last().unwrap()["kind"], json!("image"), "{i}");
+    assert_eq!(
+        i["layers"].as_array().unwrap().last().unwrap()["kind"],
+        json!("image"),
+        "{i}"
+    );
 
     let t = server.call(
         "source_switch",
         json!({"kind": "text", "id": "text:ON AIR", "layer": "banner"}),
     );
-    assert_eq!(t["layers"].as_array().unwrap().last().unwrap()["kind"], json!("text"), "{t}");
+    assert_eq!(
+        t["layers"].as_array().unwrap().last().unwrap()["kind"],
+        json!("text"),
+        "{t}"
+    );
 
     let b = server.call(
         "source_switch",
         json!({"kind": "browser", "id": "html:<div style=\"background:#224488\">Alert</div>", "layer": "overlay"}),
     );
-    assert_eq!(b["layers"].as_array().unwrap().last().unwrap()["kind"], json!("browser"), "{b}");
+    assert_eq!(
+        b["layers"].as_array().unwrap().last().unwrap()["kind"],
+        json!("browser"),
+        "{b}"
+    );
 
     let status = server.call("studio_status", json!({}));
     assert!(
@@ -3633,9 +3942,10 @@ fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
     );
     assert_eq!(mkv_remux["video_packets"], json!(2));
     let remux_tracks = read_tracks(&mkv_remux_mp4).expect("read MKV->MP4 tracks");
-    assert!(remux_tracks
-        .iter()
-        .any(|t| t.is_video() && t.codec == "avc1" && !t.avcc_record.is_empty() && t.sizes.len() == 2));
+    assert!(remux_tracks.iter().any(|t| t.is_video()
+        && t.codec == "avc1"
+        && !t.avcc_record.is_empty()
+        && t.sizes.len() == 2));
 
     // 2. Standard AMF0 0x02+0x03 FLV with 48 kHz mono AAC AudioSpecificConfig and B-frame CTO -> MP4.
     let avcc = RealH264Encoder::new(160, 96, 25, 1000).avcc_record();
@@ -3660,7 +3970,12 @@ fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
             ((c >> 16) & 0xFF) as u8,
             ((c >> 8) & 0xFF) as u8,
             (c & 0xFF) as u8,
-            0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+            0x65,
+            0x88,
         ]
     };
     let mut flv_bytes = flv_header();
@@ -3693,10 +4008,16 @@ fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
         }),
     );
     let flv_tracks = read_tracks(&flv_mp4).expect("read FLV->MP4 tracks");
-    let fv = flv_tracks.iter().find(|t| t.is_video()).expect("FLV video track");
+    let fv = flv_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("FLV video track");
     assert_eq!(fv.sample_durations, vec![3600, 3600, 3600]);
     assert_eq!(fv.composition_offsets, vec![0, 7200, -3600]);
-    let fa = flv_tracks.iter().find(|t| &t.handler == b"soun").expect("FLV audio track");
+    let fa = flv_tracks
+        .iter()
+        .find(|t| &t.handler == b"soun")
+        .expect("FLV audio track");
     assert_eq!(fa.timescale, 48_000);
 
     // 3. MPEG-TS containing a 3-frame H.264 Annex-B elementary stream -> convert MP4 decodes ALL 3 frames.
@@ -3736,9 +4057,13 @@ fn repair_mkv_demux_flv_bframe_ctts_and_ts_multiframe_h264_e2e() {
         }
     }
     let mut ts_bytes = Vec::new();
-    let pat = [0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+    let pat = [
+        0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0,
+    ];
     // Stream type 0x1B = H.264/AVC on PID 0x0101.
-    let pmt = [0u8, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0];
+    let pmt = [
+        0u8, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0,
+    ];
     let push_ts = |out: &mut Vec<u8>, pid: u16, pusi: bool, cc: &mut u8, payload: &[u8]| {
         let mut pkt = [0xFFu8; 188];
         let adapt_len = 184 - payload.len();
@@ -3842,9 +4167,21 @@ fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
         &data,
         json!({"action": "probe", "source": flv_path.display().to_string()}),
     );
-    assert_eq!(probe["video"]["codec"], json!("flv1"), "FLV codec 2 must probe as flv1: {probe}");
-    assert_eq!(probe["video"]["width"], json!(64), "FLV1 width must come from picture header: {probe}");
-    assert_eq!(probe["video"]["height"], json!(48), "FLV1 height must come from picture header: {probe}");
+    assert_eq!(
+        probe["video"]["codec"],
+        json!("flv1"),
+        "FLV codec 2 must probe as flv1: {probe}"
+    );
+    assert_eq!(
+        probe["video"]["width"],
+        json!(64),
+        "FLV1 width must come from picture header: {probe}"
+    );
+    assert_eq!(
+        probe["video"]["height"],
+        json!(48),
+        "FLV1 height must come from picture header: {probe}"
+    );
 
     // 2. Remux FLV1 -> MP4 and MOV MUST be refused cleanly (never mislabeled as s263).
     for ext in ["mp4", "mov"] {
@@ -3861,7 +4198,10 @@ fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
             err.to_ascii_lowercase().contains("flv1") || err.to_ascii_lowercase().contains("s263"),
             "FLV1 remux to {ext} must explain refusal honestly: {err}"
         );
-        assert!(!out.exists(), "refused FLV1 remux must not leave a file behind");
+        assert!(
+            !out.exists(),
+            "refused FLV1 remux must not leave a file behind"
+        );
     }
 
     // 3. Remux FLV1 -> MKV MUST use V_MS/VFW/FOURCC with FLV1 BITMAPINFOHEADER (NOT V_MPEG4/ISO/ASP) and 64x48!
@@ -3882,7 +4222,10 @@ fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
         .iter()
         .find(|t| t.track_type == 1)
         .expect("MKV video track");
-    assert_eq!(rv.codec_id, "V_MS/VFW/FOURCC", "MKV remux must NOT mislabel FLV1 as V_MPEG4/ISO/ASP");
+    assert_eq!(
+        rv.codec_id, "V_MS/VFW/FOURCC",
+        "MKV remux must NOT mislabel FLV1 as V_MPEG4/ISO/ASP"
+    );
     assert_eq!(rv.codec_private.get(16..20), Some(b"FLV1".as_slice()));
     assert_eq!((rv.width, rv.height), (64, 48));
 
@@ -3897,11 +4240,18 @@ fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
                 "output": out.display().to_string(),
             }),
         );
-        assert_eq!(res["transcoded"], json!(true), "FLV1 convert to {ext} must transcode: {res}");
+        assert_eq!(
+            res["transcoded"],
+            json!(true),
+            "FLV1 convert to {ext} must transcode: {res}"
+        );
         assert_eq!(res["video_packets"], json!(3));
         let bytes = fs::read(&out).unwrap();
         verify_clean_metadata(&bytes).expect("FLV1 converted ISO output must have clean metadata");
-        assert!(!bytes.windows(4).any(|w| w == b"s263"), "{ext} must never carry s263 for FLV1");
+        assert!(
+            !bytes.windows(4).any(|w| w == b"s263"),
+            "{ext} must never carry s263 for FLV1"
+        );
         let tracks = read_tracks(&out).expect("read converted ISO tracks");
         let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
         assert_eq!(vt.codec, "avc1");
@@ -3993,11 +4343,22 @@ fn bar_audit_88_flv1_conversion_mp4_mov_mkv_webm_and_remux_safety_e2e() {
         .collect();
     assert_eq!(wblocks.len(), 3);
     for blk in &wblocks {
-        assert!(blk.data.len() >= 10, "VP8 keyframe must carry 10-byte uncompressed header");
-        assert_eq!(&blk.data[3..6], &[0x9D, 0x01, 0x2A], "VP8 keyframe sync code");
+        assert!(
+            blk.data.len() >= 10,
+            "VP8 keyframe must carry 10-byte uncompressed header"
+        );
+        assert_eq!(
+            &blk.data[3..6],
+            &[0x9D, 0x01, 0x2A],
+            "VP8 keyframe sync code"
+        );
         let vp8_w = u16::from_le_bytes([blk.data[6], blk.data[7]]) & 0x3FFF;
         let vp8_h = u16::from_le_bytes([blk.data[8], blk.data[9]]) & 0x3FFF;
-        assert_eq!((vp8_w, vp8_h), (64, 48), "VP8 frame header dimensions must match 64x48");
+        assert_eq!(
+            (vp8_w, vp8_h),
+            (64, 48),
+            "VP8 frame header dimensions must match 64x48"
+        );
     }
 }
 
@@ -4062,7 +4423,11 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
         flv.extend_from_slice(&flv_tag(9, dts, &payload));
     }
     for aidx in 0..4u32 {
-        flv.extend_from_slice(&flv_tag(8, aidx * 21, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
+        flv.extend_from_slice(&flv_tag(
+            8,
+            aidx * 21,
+            &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24],
+        ));
     }
 
     let flv_path = scratch.path().join("h264_bframes_10.flv");
@@ -4080,12 +4445,24 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
                 "output": out.display().to_string(),
             }),
         );
-        assert_eq!(res["video_packets"], json!(10), "{ext} must preserve all 10 frames: {res}");
+        assert_eq!(
+            res["video_packets"],
+            json!(10),
+            "{ext} must preserve all 10 frames: {res}"
+        );
         let bytes = fs::read(&out).unwrap();
         let tracks = read_tracks(&out).expect("read ISO tracks");
         let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
-        assert_eq!(vt.sizes.len(), 10, "{ext} stsz must have all 10 video frames");
-        assert_eq!(vt.composition_offsets.len(), 10, "{ext} ctts must cover all 10 frames");
+        assert_eq!(
+            vt.sizes.len(),
+            10,
+            "{ext} stsz must have all 10 video frames"
+        );
+        assert_eq!(
+            vt.composition_offsets.len(),
+            10,
+            "{ext} ctts must cover all 10 frames"
+        );
         let expected_ctts: Vec<i64> = schedule_dts_cto
             .iter()
             .map(|&(_, cto, _)| i64::from(cto) * 90)
@@ -4095,7 +4472,10 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
         // Parse video elst box body (find_iso_boxes strips the 8-byte size+type header:
         // body[0] = version, body[4..8] = entry_count, then v1 entries of 8+8+4 bytes).
         let elsts = find_iso_boxes(&bytes, b"elst");
-        assert!(!elsts.is_empty(), "{ext} must write elst to align positive B-frame ctts");
+        assert!(
+            !elsts.is_empty(),
+            "{ext} must write elst to align positive B-frame ctts"
+        );
         let elst = elsts[0];
         let version = elst[0];
         let entry_count = u32::from_be_bytes([elst[4], elst[5], elst[6], elst[7]]);
@@ -4114,13 +4494,21 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
                 i64::from(i32::from_be_bytes(elst[12..16].try_into().unwrap())),
             )
         };
-        assert_eq!(media_time, 67 * 90, "{ext} elst media_time must equal min_pts (67ms @ 90kHz)");
+        assert_eq!(
+            media_time,
+            67 * 90,
+            "{ext} elst media_time must equal min_pts (67ms @ 90kHz)"
+        );
 
         // Verify ALL 10 frames' media PTS fall strictly inside [media_time, media_time + seg_dur),
         // proving ZERO frames are dropped at the end!
         let mut dts_ticks: i64 = 0;
         let mut presented_pts: Vec<i64> = Vec::with_capacity(10);
-        for (&dur, &ctts) in vt.sample_durations.iter().zip(vt.composition_offsets.iter()) {
+        for (&dur, &ctts) in vt
+            .sample_durations
+            .iter()
+            .zip(vt.composition_offsets.iter())
+        {
             let pts = dts_ticks + i64::from(ctts);
             assert!(
                 pts >= media_time && pts < media_time + seg_dur as i64,
@@ -4132,7 +4520,10 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
         }
         presented_pts.sort();
         assert_eq!(presented_pts.len(), 10);
-        assert_eq!(presented_pts[0], 0, "{ext} first displayed frame must map to movie PTS 0");
+        assert_eq!(
+            presented_pts[0], 0,
+            "{ext} first displayed frame must map to movie PTS 0"
+        );
         for win in presented_pts.windows(2) {
             assert!(
                 win[1] > win[0],
@@ -4180,7 +4571,10 @@ fn bar_audit_88_h264_flv_bframes_preserve_all_frames_and_monotonic_pts_e2e() {
     let mut sorted_pts = block_ts.clone();
     sorted_pts.sort();
     for win in sorted_pts.windows(2) {
-        assert!(win[1] > win[0], "MKV reordered PTS must be strictly monotonic: {sorted_pts:?}");
+        assert!(
+            win[1] > win[0],
+            "MKV reordered PTS must be strictly monotonic: {sorted_pts:?}"
+        );
     }
 }
 
@@ -4305,13 +4699,12 @@ fn bar_audit_88_mjpeg_lavc_strip_and_radio_podcast_defaults_e2e() {
         "min_bitrate_kbps": 128,
     }))
     .is_ok());
+    assert!(disc_library::radio_podcast::validate_defaults(
+        &json!({"url": "http://127.0.0.1/live"})
+    )
+    .is_err());
     assert!(
-        disc_library::radio_podcast::validate_defaults(&json!({"url": "http://127.0.0.1/live"}))
-            .is_err()
-    );
-    assert!(
-        disc_library::radio_podcast::validate_defaults(&json!({"output_dir": "/tmp/out"}))
-            .is_err()
+        disc_library::radio_podcast::validate_defaults(&json!({"output_dir": "/tmp/out"})).is_err()
     );
     assert!(disc_library::radio_podcast::validate_defaults(&json!({"unknown_key": 1})).is_err());
     assert!(disc_library::radio_podcast::validate_defaults(&json!({"timeout_ms": 0})).is_err());
@@ -4338,10 +4731,7 @@ fn bar_audit_88_mjpeg_lavc_strip_and_radio_podcast_defaults_e2e() {
     );
     let err2 = cli_fails(
         &data,
-        &[
-            "--settings-set",
-            r#"radio_podcast={"unknown_field":42}"#,
-        ],
+        &["--settings-set", r#"radio_podcast={"unknown_field":42}"#],
     );
     assert!(
         err2.to_ascii_lowercase().contains("unknown"),
@@ -4431,10 +4821,9 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
             "output_dir": vob_demux_dir.display().to_string(),
         }),
     );
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(vob_demux["manifest"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(vob_demux["manifest"].as_str().unwrap()).unwrap())
+            .unwrap();
     assert_eq!(manifest["packets"][0]["dts_ticks"], json!(90_000));
     assert_eq!(manifest["packets"][0]["pts_ticks"], json!(96_006));
     assert_eq!(manifest["packets"][0]["composition_offset"], json!(6_006));
@@ -4452,7 +4841,10 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
     );
     assert_eq!(vob_remux["video_packets"], json!(4));
     let vob_tracks = read_tracks(&vob_mp4).unwrap();
-    let vt = vob_tracks.iter().find(|t| t.is_video()).expect("VOB video track");
+    let vt = vob_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("VOB video track");
     assert_eq!(vt.timescale, 90_000);
     assert_eq!(vt.sample_durations, vec![3003, 3003, 3003, 3003]);
     assert_eq!(vt.composition_offsets, vec![6006, 0, 6006, 0]);
@@ -4460,7 +4852,9 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
     // 2. Real 30 fps H.264 MPEG-TS with PES PTS/DTS (including B-frame ordering):
     //    CLI probe derives 30/1 (never hardcoded 25 fps), CLI remux to MP4 preserves
     //    avcC + stts + ctts + decodable samples, and CLI convert decodes all 4 frames.
-    let pat = [0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+    let pat = [
+        0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0,
+    ];
     let pmt = [
         0u8, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0,
     ];
@@ -4582,7 +4976,10 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
     assert_eq!(ts_remux["video_packets"], json!(4));
     let ts_mp4_bytes = fs::read(&ts_remux_mp4).unwrap();
     let ts_tracks = read_tracks(&ts_remux_mp4).unwrap();
-    let tv = ts_tracks.iter().find(|t| t.is_video()).expect("TS video track");
+    let tv = ts_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("TS video track");
     assert_eq!(tv.timescale, 90_000);
     assert_eq!(tv.sample_durations, vec![3000, 3000, 3000, 3000]);
     assert_eq!(tv.composition_offsets, vec![6000, 0, 6000, 0]);
@@ -4612,7 +5009,10 @@ fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
     let untimed_path = scratch.path().join("untimed_h264.ts");
     fs::write(&untimed_path, &untimed_ts).unwrap();
 
-    let _set = cli_ok(&data, &["--settings-set", "legacy_intake.fallback_fps=24000/1001"]);
+    let _set = cli_ok(
+        &data,
+        &["--settings-set", "legacy_intake.fallback_fps=24000/1001"],
+    );
     let probed_from_setting = intake_cli(
         &data,
         json!({
@@ -4696,8 +5096,8 @@ fn uncapped_intake_limits_preserve_valid_media_across_cli_rpc_and_yolo_policy() 
     }
     amf.extend_from_slice(&[0x00, 0x00, 0x09]);
 
-    let avcc = disc_library::media_pipeline::h264::RealH264Encoder::new(64, 64, 25, 800)
-        .avcc_record();
+    let avcc =
+        disc_library::media_pipeline::h264::RealH264Encoder::new(64, 64, 25, 800).avcc_record();
     let mut avc_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
     avc_seq.extend_from_slice(&avcc);
 
@@ -4709,7 +5109,9 @@ fn uncapped_intake_limits_preserve_valid_media_across_cli_rpc_and_yolo_policy() 
     flv_bytes.extend_from_slice(&flv_tag(
         9,
         0,
-        &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88],
+        &[
+            0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88,
+        ],
     ));
     flv_bytes.extend_from_slice(&flv_tag(8, 0, &[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24]));
     fs::write(&big_meta_flv, &flv_bytes).unwrap();
@@ -4878,7 +5280,8 @@ fn uncapped_intake_limits_preserve_valid_media_across_cli_rpc_and_yolo_policy() 
         &data,
         &[
             "--memory-budget",
-            &json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 16_384 }).to_string(),
+            &json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 16_384 })
+                .to_string(),
         ],
     );
     let tight_err = intake_cli_fails(

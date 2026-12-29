@@ -176,7 +176,11 @@ fn impulse_response_wav(root: &Path, frames: usize) -> PathBuf {
         state ^= state << 17;
         let noise = ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
         let decay = (-(index as f64) / (frames as f64 / 6.0)).exp();
-        samples.push((noise * decay * 20_000.0).round().clamp(-32_768.0, 32_767.0) as i16);
+        samples.push(
+            (noise * decay * 20_000.0)
+                .round()
+                .clamp(-32_768.0, 32_767.0) as i16,
+        );
     }
     write_wav(&path, &samples, 1, RATE);
     path
@@ -237,9 +241,7 @@ fn read_wav(path: &Path) -> Wav {
             .collect(),
         (3, 32) => bytes[start..start + size]
             .chunks_exact(4)
-            .map(|quad| {
-                f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]])
-            })
+            .map(|quad| f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
             .collect(),
         (1, 32) => bytes[start..start + size]
             .chunks_exact(4)
@@ -414,7 +416,8 @@ fn free_port() -> u16 {
 /// The sixteen-line settings file the served product reads; line index 9 is
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -436,7 +439,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -456,8 +461,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(180)))
             .expect("the read timeout is set");
@@ -467,8 +472,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -486,7 +495,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -511,7 +523,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -564,10 +579,17 @@ fn a_room_is_applied_to_a_programme() {
     assert_eq!(report_body["damping"], json!(0.0));
     assert_eq!(report_body["channels"], json!(2));
     assert_eq!(report_body["sample_rate"], json!(RATE));
-    assert_eq!(report_body["input_frames"], json!(PROGRAMME_SECONDS * RATE as usize));
+    assert_eq!(
+        report_body["input_frames"],
+        json!(PROGRAMME_SECONDS * RATE as usize)
+    );
     assert!(
-        report_body["output_frames"].as_u64().expect("the output frames")
-            > report_body["input_frames"].as_u64().expect("the input frames"),
+        report_body["output_frames"]
+            .as_u64()
+            .expect("the output frames")
+            > report_body["input_frames"]
+                .as_u64()
+                .expect("the input frames"),
         "the room adds a tail to the programme"
     );
 
@@ -577,13 +599,17 @@ fn a_room_is_applied_to_a_programme() {
     assert_eq!(delivered.rate, RATE);
     assert_eq!(
         delivered.samples.len() / 2,
-        report_body["output_frames"].as_u64().expect("the output frames") as usize,
+        report_body["output_frames"]
+            .as_u64()
+            .expect("the output frames") as usize,
         "the delivery is as long as the report says"
     );
 
     // The independent measurement of the delivered file agrees with the
     // figure the operation reported.
-    let reported = report_body["measured_rt60_s"].as_f64().expect("a measured decay");
+    let reported = report_body["measured_rt60_s"]
+        .as_f64()
+        .expect("a measured decay");
     let independent = measure_rt60(&delivered).expect("an independent measurement");
     assert!(
         (independent - reported).abs() <= 0.25 * reported + 0.1,
@@ -645,8 +671,7 @@ fn damping_shortens_the_decay_the_room_delivers() {
 
     // The independent measurement of the two deliveries agrees.
     let open_measured = measure_rt60(&read_wav(&root.join("open.wav"))).expect("a measurement");
-    let damped_measured =
-        measure_rt60(&read_wav(&root.join("damped.wav"))).expect("a measurement");
+    let damped_measured = measure_rt60(&read_wav(&root.join("damped.wav"))).expect("a measurement");
     assert!(
         damped_measured < open_measured,
         "the damped delivery decays in {damped_measured} seconds against {open_measured}"
@@ -819,10 +844,9 @@ fn a_batch_writes_one_delivery_per_source() {
         let path = file["output"].as_str().expect("the output path");
         assert!(Path::new(path).exists(), "{path} is written");
     }
-    let written: Value = serde_json::from_str(
-        &fs::read_to_string(&report).expect("the report is written"),
-    )
-    .expect("the report is JSON");
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("the report is written"))
+            .expect("the report is JSON");
     assert_eq!(written["processed"], json!(2));
 }
 
@@ -961,7 +985,8 @@ fn an_unknown_room_is_refused_and_named() {
         &scratch.data(),
         &[
             "--audio-reverb",
-            &json!({"source": source, "output": root.join("out.wav"), "room": "bathtub"}).to_string(),
+            &json!({"source": source, "output": root.join("out.wav"), "room": "bathtub"})
+                .to_string(),
         ],
         &[],
     );
@@ -1003,7 +1028,10 @@ fn an_existing_delivery_is_never_written_over_by_accident() {
         &json!({"source": source, "output": output, "overwrite": true}),
     );
     assert_eq!(replaced["processed"], json!(1));
-    assert!(read_wav(&output).samples.len() > 44, "the delivery is a WAV file");
+    assert!(
+        read_wav(&output).samples.len() > 44,
+        "the delivery is a WAV file"
+    );
 }
 
 #[test]
@@ -1055,7 +1083,9 @@ fn the_served_mcp_surface_publishes_the_room() {
         "the tool describes the room"
     );
     let schema = &entry["inputSchema"];
-    let properties = schema["properties"].as_object().expect("the schema has properties");
+    let properties = schema["properties"]
+        .as_object()
+        .expect("the schema has properties");
     for field in [
         "source",
         "output",
@@ -1172,10 +1202,7 @@ fn an_out_of_range_diffusion_is_refused_and_named() {
         failure.contains("diffusion"),
         "the failure names the field: {failure}"
     );
-    assert!(
-        !output.exists(),
-        "the refused request writes no delivery"
-    );
+    assert!(!output.exists(), "the refused request writes no delivery");
 }
 
 #[test]
@@ -1226,10 +1253,7 @@ fn the_live_room_plays_the_programme() {
         json!((30.0 / 1000.0 * f64::from(RATE)).round() as u64),
         "the room holds the programme back by the pre-delay"
     );
-    assert!(
-        !output.exists(),
-        "the live room writes no delivery"
-    );
+    assert!(!output.exists(), "the live room writes no delivery");
 }
 
 #[test]
@@ -1362,7 +1386,11 @@ fn the_served_mcp_surface_recovers_after_a_scoped_failure() {
             "diffusion": 1.5,
         }),
     );
-    assert_eq!(failed["isError"], json!(true), "scoped failure must report isError=true: {failed}");
+    assert_eq!(
+        failed["isError"],
+        json!(true),
+        "scoped failure must report isError=true: {failed}"
+    );
     let err_text = failed["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         err_text.contains("diffusion"),
@@ -1484,14 +1512,20 @@ fn multichannel_programme_is_reverberated_without_forced_downmix() {
     );
     assert_eq!(result["files"][0]["report"]["channels"], json!(6));
     let delivered = read_wav(&output);
-    assert_eq!(delivered.channels, 6, "5.1 delivery must keep all 6 channels");
+    assert_eq!(
+        delivered.channels, 6,
+        "5.1 delivery must keep all 6 channels"
+    );
     let out_frames = delivered.samples.len() / 6;
     assert!(out_frames > frames, "5.1 delivery must carry a reverb tail");
     for ch in 0..6usize {
         let tail_peak = (frames..out_frames)
             .map(|f| delivered.samples[f * 6 + ch].abs())
             .fold(0.0f32, f32::max);
-        assert!(tail_peak > 1e-3, "channel {ch} must carry reverb tail energy");
+        assert!(
+            tail_peak > 1e-3,
+            "channel {ch} must carry reverb tail energy"
+        );
     }
 
     // Explicit downmix: true still folds 6 channels down to stereo.
@@ -1641,7 +1675,10 @@ fn offline_memory_budget_refuses_under_tight_ceiling_and_yolo_override_preserves
         err.contains("memory") && err.contains("standard"),
         "tight Standard ceiling must fail offline render truthfully: {err}"
     );
-    assert!(!refused_out.exists(), "refused render must not write a file");
+    assert!(
+        !refused_out.exists(),
+        "refused render must not write a file"
+    );
 
     // Per-request resource_mode="yolo" lifts the ceiling and writes the delivery.
     let ok = reverb(

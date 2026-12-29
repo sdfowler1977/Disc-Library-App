@@ -7,8 +7,8 @@
 //! it. Blocks compress independently, so independent blocks run on separate CPU
 //! workers while the assembled stream stays deterministic.
 
-use std::collections::BinaryHeap;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// The smallest match DEFLATE encodes.
 const MIN_MATCH: usize = 3;
@@ -555,11 +555,7 @@ fn distance_code(distance: usize) -> (u16, u8, u16) {
     while index + 1 < DISTANCE_BASE.len() && distance > DISTANCE_BASE[index] as usize {
         index += 1;
     }
-    (
-        index as u16,
-        DISTANCE_EXTRA[index],
-        DISTANCE_BASE[index],
-    )
+    (index as u16, DISTANCE_EXTRA[index], DISTANCE_BASE[index])
 }
 
 /// Accumulates bits least significant first, the order DEFLATE stores them in.
@@ -583,7 +579,11 @@ impl BitWriter {
         if count == 0 {
             return;
         }
-        let mask = if count >= 32 { u32::MAX } else { (1u32 << count) - 1 };
+        let mask = if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
         self.accumulator |= (value & mask) << self.held;
         self.held += count;
         while self.held >= 8 {
@@ -628,7 +628,9 @@ impl BitWriter {
 /// code still shorter than the limit, which keeps the Kraft sum at or below one
 /// so the lengths always name a real prefix code.
 fn code_lengths(weights: &[u32], limit: usize) -> Vec<u8> {
-    let active: Vec<usize> = (0..weights.len()).filter(|index| weights[*index] > 0).collect();
+    let active: Vec<usize> = (0..weights.len())
+        .filter(|index| weights[*index] > 0)
+        .collect();
     let mut lengths = vec![0u8; weights.len()];
     match active.len() {
         0 => return lengths,
@@ -717,7 +719,11 @@ fn code_lengths(weights: &[u32], limit: usize) -> Vec<u8> {
 
 /// Canonical codes for a set of code lengths.
 fn canonical_codes(lengths: &[u8]) -> Vec<u32> {
-    let deepest = lengths.iter().map(|length| u32::from(*length)).max().unwrap_or(0);
+    let deepest = lengths
+        .iter()
+        .map(|length| u32::from(*length))
+        .max()
+        .unwrap_or(0);
     let mut counts = vec![0u32; deepest as usize + 1];
     for length in lengths {
         if *length > 0 {
@@ -893,7 +899,13 @@ fn write_symbol(writer: &mut BitWriter, tree: &Tree, symbol: usize, extra: u32, 
 }
 
 /// Writes the DEFLATE symbol pair one match needs.
-fn write_match(writer: &mut BitWriter, literals: &Tree, distances: &Tree, length: u16, distance: u16) {
+fn write_match(
+    writer: &mut BitWriter,
+    literals: &Tree,
+    distances: &Tree,
+    length: u16,
+    distance: u16,
+) {
     let (symbol, extra_bits, base) = length_code(usize::from(length));
     write_symbol(
         writer,
@@ -1218,14 +1230,16 @@ fn paeth(left: u32, above: u32, corner: u32) -> u32 {
 /// byte, where no byte-wise decoder can undo it.
 fn filter_row(previous: &[u8], current: &[u8], bpp: usize, filter: RowFilter) -> (u8, Vec<u8>) {
     let mut filtered = vec![0u8; current.len()];
-    let at = |row: &[u8], index: usize| -> u8 {
-        *row.get(index).unwrap_or(&0)
-    };
+    let at = |row: &[u8], index: usize| -> u8 { *row.get(index).unwrap_or(&0) };
     match filter {
         RowFilter::None => filtered.copy_from_slice(current),
         RowFilter::Sub => {
             for (index, byte) in current.iter().enumerate() {
-                let left = if index >= bpp { at(current, index - bpp) } else { 0 };
+                let left = if index >= bpp {
+                    at(current, index - bpp)
+                } else {
+                    0
+                };
                 filtered[index] = byte.wrapping_sub(left);
             }
         }
@@ -1236,18 +1250,32 @@ fn filter_row(previous: &[u8], current: &[u8], bpp: usize, filter: RowFilter) ->
         }
         RowFilter::Average => {
             for (index, byte) in current.iter().enumerate() {
-                let left = if index >= bpp { u32::from(at(current, index - bpp)) } else { 0 };
+                let left = if index >= bpp {
+                    u32::from(at(current, index - bpp))
+                } else {
+                    0
+                };
                 let above = u32::from(at(previous, index));
                 filtered[index] = byte.wrapping_sub(((left + above) / 2) as u8);
             }
         }
         RowFilter::Paeth => {
             for (index, byte) in current.iter().enumerate() {
-                let left = if index >= bpp { at(current, index - bpp) } else { 0 };
+                let left = if index >= bpp {
+                    at(current, index - bpp)
+                } else {
+                    0
+                };
                 let above = at(previous, index);
-                let corner = if index >= bpp { at(previous, index - bpp) } else { 0 };
+                let corner = if index >= bpp {
+                    at(previous, index - bpp)
+                } else {
+                    0
+                };
                 filtered[index] =
-                    byte.wrapping_sub(paeth(u32::from(left), u32::from(above), u32::from(corner)) as u8);
+                    byte.wrapping_sub(
+                        paeth(u32::from(left), u32::from(above), u32::from(corner)) as u8
+                    );
             }
         }
         RowFilter::Auto => unreachable!("the automatic filter selects among the five"),
@@ -1348,8 +1376,10 @@ pub fn encode(picture: &Picture, options: &Options) -> R<Vec<u8>> {
             sample_bytes
         ));
     }
-    let width = usize::try_from(picture.width).map_err(|_| "png_encoder: the picture width overflows".to_owned())?;
-    let height = usize::try_from(picture.height).map_err(|_| "png_encoder: the picture height overflows".to_owned())?;
+    let width = usize::try_from(picture.width)
+        .map_err(|_| "png_encoder: the picture width overflows".to_owned())?;
+    let height = usize::try_from(picture.height)
+        .map_err(|_| "png_encoder: the picture height overflows".to_owned())?;
     let expected = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(stride * sample_bytes))
@@ -1456,7 +1486,10 @@ pub fn encode(picture: &Picture, options: &Options) -> R<Vec<u8>> {
 pub fn from_rgb8(width: u32, height: u32, rgb: &[u8]) -> R<Vec<u8>> {
     let pixels = usize::try_from(width)
         .map_err(|_| "png_encoder: the picture width overflows".to_owned())?
-        .checked_mul(usize::try_from(height).map_err(|_| "png_encoder: the picture height overflows".to_owned())?)
+        .checked_mul(
+            usize::try_from(height)
+                .map_err(|_| "png_encoder: the picture height overflows".to_owned())?,
+        )
         .ok_or_else(|| "png_encoder: the picture size overflows".to_owned())?;
     if rgb.len() != pixels * 3 {
         return Err(format!(
@@ -1473,7 +1506,10 @@ pub fn from_rgb8(width: u32, height: u32, rgb: &[u8]) -> R<Vec<u8>> {
 pub fn from_rgba16(width: u32, height: u32, rgba: &[u16]) -> R<Vec<u8>> {
     let pixels = usize::try_from(width)
         .map_err(|_| "png_encoder: the picture width overflows".to_owned())?
-        .checked_mul(usize::try_from(height).map_err(|_| "png_encoder: the picture height overflows".to_owned())?)
+        .checked_mul(
+            usize::try_from(height)
+                .map_err(|_| "png_encoder: the picture height overflows".to_owned())?,
+        )
         .ok_or_else(|| "png_encoder: the picture size overflows".to_owned())?;
     if rgba.len() != pixels * 4 {
         return Err(format!(
@@ -1522,7 +1558,9 @@ mod tests {
                 .all(|(length, weight)| *weight == 0 || *length > 0),
             "an active symbol was left without a code"
         );
-        assert!(lengths.iter().all(|length| u32::from(*length) <= TREE_BITS as u32));
+        assert!(lengths
+            .iter()
+            .all(|length| u32::from(*length) <= TREE_BITS as u32));
     }
 
     /// A skewed weight distribution still produces a valid bounded code.
@@ -1548,7 +1586,9 @@ mod tests {
                 .all(|(length, weight)| *weight == 0 || *length > 0),
             "an active symbol was left without a code"
         );
-        assert!(lengths.iter().all(|length| u32::from(*length) <= TREE_BITS as u32));
+        assert!(lengths
+            .iter()
+            .all(|length| u32::from(*length) <= TREE_BITS as u32));
     }
 
     /// The stream is byte-identical whichever worker count produced it.
@@ -1652,7 +1692,10 @@ mod tests {
                 let x = (index / 3) as u64 % u64::from(width);
                 let y = (index / 3) as u64 / u64::from(width);
                 assert_eq!(
-                    u32::try_from(decoded.components[channel].samples[(y * width as u64 + x) as usize]).unwrap_or_default(),
+                    u32::try_from(
+                        decoded.components[channel].samples[(y * width as u64 + x) as usize]
+                    )
+                    .unwrap_or_default(),
                     u32::from(*sample),
                     "level {level} channel {channel} mismatch at ({x},{y})"
                 );
@@ -1705,7 +1748,10 @@ mod tests {
                 let x = (index / 4) as u64 % u64::from(width);
                 let y = (index / 4) as u64 / u64::from(width);
                 assert_eq!(
-                    u32::try_from(decoded.components[channel].samples[(y * width as u64 + x) as usize]).unwrap_or_default(),
+                    u32::try_from(
+                        decoded.components[channel].samples[(y * width as u64 + x) as usize]
+                    )
+                    .unwrap_or_default(),
                     u32::from(*sample),
                     "{interlace:?} channel {channel} mismatch at ({x},{y})"
                 );
@@ -1726,7 +1772,10 @@ mod tests {
             },
         )
         .expect_err("two by two pixels of three samples is not four");
-        assert!(error.contains("sample bytes"), "unexpected refusal: {error}");
+        assert!(
+            error.contains("sample bytes"),
+            "unexpected refusal: {error}"
+        );
 
         let short = vec![0u8; 11];
         let wrong = Picture::new(2, 2, false, &short);
@@ -1778,7 +1827,10 @@ mod tests {
                 let x = (index / 3) as u64 % u64::from(width);
                 let y = (index / 3) as u64 / u64::from(width);
                 assert_eq!(
-                    u32::try_from(decoded.components[channel].samples[(y * width as u64 + x) as usize]).unwrap_or_default(),
+                    u32::try_from(
+                        decoded.components[channel].samples[(y * width as u64 + x) as usize]
+                    )
+                    .unwrap_or_default(),
                     u32::from(*sample),
                     "{} mismatch at sample {index}",
                     filter.label()
@@ -1786,5 +1838,4 @@ mod tests {
             }
         }
     }
-
 }

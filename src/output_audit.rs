@@ -141,10 +141,7 @@ pub fn audit_file(path: &Path) -> R<AuditReceipt> {
         digest: String::new(),
     };
     let digest = receipt_digest(&receipt);
-    Ok(AuditReceipt {
-        digest,
-        ..receipt
-    })
+    Ok(AuditReceipt { digest, ..receipt })
 }
 
 // ---------------------------------------------------------------------------
@@ -194,11 +191,13 @@ fn audit_mp4(path: &Path, bytes: &[u8], findings: &mut Vec<String>) {
             for (index, track) in tracks.iter().enumerate() {
                 if let Some(ref summary) = frag_summary {
                     if track.sizes.is_empty() {
-                        let track_id = trak_ids
-                            .get(index)
-                            .copied()
-                            .unwrap_or((index + 1) as u32);
-                        audit_fragmented_track(bytes, track, summary.tracks.get(&track_id), findings);
+                        let track_id = trak_ids.get(index).copied().unwrap_or((index + 1) as u32);
+                        audit_fragmented_track(
+                            bytes,
+                            track,
+                            summary.tracks.get(&track_id),
+                            findings,
+                        );
                         continue;
                     }
                 }
@@ -218,9 +217,7 @@ fn audit_mp4(path: &Path, bytes: &[u8], findings: &mut Vec<String>) {
             for hdlr in find_boxes(bytes, mdia.0, mdia.1, b"hdlr") {
                 if let Some(name) = hdlr_name(&bytes[hdlr.0..hdlr.1]) {
                     if metadata::looks_like_provenance(&name) {
-                        findings.push(format!(
-                            "a track handler names a tool or a host: {name}"
-                        ));
+                        findings.push(format!("a track handler names a tool or a host: {name}"));
                     }
                 }
             }
@@ -357,13 +354,21 @@ fn inspect_mp4_fragments(
                         p += 4;
                     }
                     if flags & 0x08 != 0 && p + 4 <= body.len() {
-                        tfhd_default_dur =
-                            Some(u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]));
+                        tfhd_default_dur = Some(u32::from_be_bytes([
+                            body[p],
+                            body[p + 1],
+                            body[p + 2],
+                            body[p + 3],
+                        ]));
                         p += 4;
                     }
                     if flags & 0x10 != 0 && p + 4 <= body.len() {
-                        tfhd_default_size =
-                            Some(u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]));
+                        tfhd_default_size = Some(u32::from_be_bytes([
+                            body[p],
+                            body[p + 1],
+                            body[p + 2],
+                            body[p + 3],
+                        ]));
                     }
                 }
             }
@@ -401,7 +406,8 @@ fn inspect_mp4_fragments(
                         if p + 4 > body.len() {
                             break;
                         }
-                        let d = u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]);
+                        let d =
+                            u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]);
                         p += 4;
                         d
                     } else {
@@ -411,7 +417,8 @@ fn inspect_mp4_fragments(
                         if p + 4 > body.len() {
                             break;
                         }
-                        let s = u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]);
+                        let s =
+                            u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]);
                         p += 4;
                         s
                     } else {
@@ -486,9 +493,7 @@ fn audit_udta(bytes: &[u8], udta: (usize, usize), findings: &mut Vec<String>) {
     if let Some(chpl) = find_first_box(bytes, udta.0, udta.1, b"chpl") {
         for label in chpl_labels(&bytes[chpl.0..chpl.1]) {
             if metadata::looks_like_provenance(&label) {
-                findings.push(format!(
-                    "a chapter label names a tool or a host: {label}"
-                ));
+                findings.push(format!("a chapter label names a tool or a host: {label}"));
             }
         }
     }
@@ -508,9 +513,7 @@ fn audit_udta(bytes: &[u8], udta: (usize, usize), findings: &mut Vec<String>) {
             for (_, body_start, body_end) in child_bodies(bytes, ilst.0, ilst.1) {
                 if let Some(text) = data_box_text(&bytes[body_start..body_end]) {
                     if metadata::looks_like_provenance(&text) {
-                        findings.push(format!(
-                            "a user data item names a tool or a host: {text}"
-                        ));
+                        findings.push(format!("a user data item names a tool or a host: {text}"));
                     }
                 }
             }
@@ -667,9 +670,7 @@ fn audit_transport_stream(bytes: &[u8], findings: &mut Vec<String>) {
         findings.push("the transport stream ends with a truncated packet".to_string());
     }
     let packets = bytes.len() / packet_size;
-    if packets == 0
-        || (0..packets).any(|idx| bytes[idx * packet_size + prefix] != 0x47)
-    {
+    if packets == 0 || (0..packets).any(|idx| bytes[idx * packet_size + prefix] != 0x47) {
         findings.push("the transport stream has broken packet sync".to_string());
     }
     match transport::demux(bytes) {
@@ -684,7 +685,9 @@ fn audit_transport_stream(bytes: &[u8], findings: &mut Vec<String>) {
                 if matches!(track.codec, transport::Codec::H264 | transport::Codec::Hevc)
                     && !track.bytes.windows(3).any(|w| w == [0, 0, 1])
                 {
-                    findings.push("the transport video stream carries no Annex-B start codes".to_string());
+                    findings.push(
+                        "the transport video stream carries no Annex-B start codes".to_string(),
+                    );
                 }
             }
         }
@@ -821,7 +824,9 @@ fn audit_flv(bytes: &[u8], findings: &mut Vec<String>) {
                 }
                 for text in strings {
                     if metadata::looks_like_provenance(&text) {
-                        findings.push(format!("an FLV metadata string names a tool or a host: {text}"));
+                        findings.push(format!(
+                            "an FLV metadata string names a tool or a host: {text}"
+                        ));
                     }
                 }
             }
@@ -903,12 +908,17 @@ fn scan_amf0_value(
                 if *pos + klen > buf.len() {
                     return false;
                 }
-                let key = std::str::from_utf8(&buf[*pos..*pos + klen]).ok().map(str::to_owned);
+                let key = std::str::from_utf8(&buf[*pos..*pos + klen])
+                    .ok()
+                    .map(str::to_owned);
                 *pos += klen;
                 if let Some(ref k) = key {
                     strings.push(k.clone());
                 }
-                if key.as_deref() == Some("duration") && buf.get(*pos) == Some(&0x00) && *pos + 9 <= buf.len() {
+                if key.as_deref() == Some("duration")
+                    && buf.get(*pos) == Some(&0x00)
+                    && *pos + 9 <= buf.len()
+                {
                     let val = f64::from_be_bytes([
                         buf[*pos + 1],
                         buf[*pos + 2],
@@ -934,7 +944,8 @@ fn scan_amf0_value(
             if *pos + 4 > buf.len() {
                 return false;
             }
-            let count = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]) as usize;
+            let count = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]])
+                as usize;
             *pos += 4;
             for _ in 0..count {
                 if !scan_amf0_value(buf, pos, strings, duration, depth + 1) {
@@ -947,7 +958,8 @@ fn scan_amf0_value(
             if *pos + 4 > buf.len() {
                 return false;
             }
-            let len = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]) as usize;
+            let len = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]])
+                as usize;
             *pos += 4;
             if *pos + len > buf.len() {
                 return false;
@@ -967,13 +979,22 @@ fn scan_amf0_value(
 // ---------------------------------------------------------------------------
 
 /// Every direct child box of a byte range, as a name, box start, and body span.
-fn child_boxes_with_start(bytes: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize, usize)> {
+fn child_boxes_with_start(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Vec<([u8; 4], usize, usize, usize)> {
     let mut out = Vec::new();
     let mut pos = start;
     while pos + 8 <= end {
         let size32 =
             u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let here = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let here = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
         let (header_len, box_size) = match size32 {
             1 => {
                 if pos + 16 > end {
@@ -1043,14 +1064,7 @@ fn mvhd_duration_ms(body: &[u8]) -> u64 {
         }
         let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
         let duration = u64::from_be_bytes([
-            body[24],
-            body[25],
-            body[26],
-            body[27],
-            body[28],
-            body[29],
-            body[30],
-            body[31],
+            body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
         ]);
         if timescale == 0 {
             return 0;
@@ -1166,8 +1180,8 @@ mod tests {
     use crate::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
     use crate::media_pipeline::compute::ComputeTopology;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
-    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     use crate::media_pipeline::scratch_dir;
     use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy};
 
@@ -1193,20 +1207,19 @@ mod tests {
         )
         .expect("writer");
         writer.set_video_config(encoder.avcc_record());
-        let audio =
-            writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
+        let audio = writer.add_audio(AudioTrackSpec::aac(
+            "Stereo",
+            *b"eng",
+            48_000,
+            2,
+            [0x11, 0x90],
+        ));
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
         for index in 0..4u64 {
             let luma = vec![64u8; 64 * 32];
             let chroma = vec![128u8; 64 * 32 / 4];
-            let (sample, _) = encoder.encode_yuv420p(
-                &topo,
-                &luma,
-                &chroma,
-                &chroma,
-                index * 40_000,
-                index == 0,
-            );
+            let (sample, _) =
+                encoder.encode_yuv420p(&topo, &luma, &chroma, &chroma, index * 40_000, index == 0);
             writer
                 .write_video_sample(&sample.avcc_sample, sample.keyframe)
                 .expect("video");
@@ -1303,10 +1316,7 @@ mod tests {
         let receipt = audit_file(&spliced).expect("audit the spliced movie");
         assert!(!receipt.clean);
         assert!(
-            receipt
-                .findings
-                .iter()
-                .any(|f| f.contains("supplemental")),
+            receipt.findings.iter().any(|f| f.contains("supplemental")),
             "findings: {:?}",
             receipt.findings
         );
@@ -1344,10 +1354,7 @@ mod tests {
         let receipt = audit_file(&path).expect("audit the tagged movie");
         assert!(!receipt.clean);
         assert!(
-            receipt
-                .findings
-                .iter()
-                .any(|f| f.contains("chapter label")),
+            receipt.findings.iter().any(|f| f.contains("chapter label")),
             "findings: {:?}",
             receipt.findings
         );
@@ -1511,10 +1518,7 @@ mod tests {
         write_matroska(&path, None, Some("Dune"), None);
         let receipt = audit_file(&path).expect("audit the stream");
         assert!(!receipt.clean);
-        assert!(receipt
-            .findings
-            .iter()
-            .any(|f| f.contains("no duration")));
+        assert!(receipt.findings.iter().any(|f| f.contains("no duration")));
     }
 
     #[test]
@@ -1525,10 +1529,7 @@ mod tests {
         let receipt = audit_file(&path).expect("audit the stream");
         assert!(!receipt.clean);
         assert!(
-            receipt
-                .findings
-                .iter()
-                .any(|f| f.contains("text element")),
+            receipt.findings.iter().any(|f| f.contains("text element")),
             "findings: {:?}",
             receipt.findings
         );
@@ -1617,10 +1618,7 @@ mod tests {
         write_program_stream(&path, false);
         let receipt = audit_file(&path).expect("audit the stream");
         assert!(!receipt.clean);
-        assert!(receipt
-            .findings
-            .iter()
-            .any(|f| f.contains("no duration")));
+        assert!(receipt.findings.iter().any(|f| f.contains("no duration")));
     }
 
     #[test]

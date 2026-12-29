@@ -260,7 +260,10 @@ pub fn validate_disc_mastering_defaults(obj: &Map<String, Value>) -> Result<(), 
     Ok(())
 }
 
-fn non_blank_opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+fn non_blank_opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, String> {
     match obj.get(key) {
         None => Ok(None),
         Some(Value::Null) => Err(format!("Field {key:?} must be a non-empty string path")),
@@ -361,7 +364,9 @@ fn collect_directory_entries(
     Ok(())
 }
 
-fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, Vec<PathBuf>), String> {
+fn parse_iso_entries(
+    obj: &Map<String, Value>,
+) -> Result<(Vec<ImageInputEntry>, Vec<PathBuf>), String> {
     let mut entries = Vec::new();
     let mut raw_sources = Vec::new();
     if let Some(val) = obj.get("sources") {
@@ -451,7 +456,9 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
         }
     }
     if entries.is_empty() {
-        return Err("Provide \"source\" or non-empty \"sources\" to master an optical image".to_owned());
+        return Err(
+            "Provide \"source\" or non-empty \"sources\" to master an optical image".to_owned(),
+        );
     }
     Ok((entries, raw_sources))
 }

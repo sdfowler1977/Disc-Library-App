@@ -133,7 +133,16 @@ mod test_x11_fixture {
         buf.resize(buf.len() + pad, 0);
     }
 
-    fn fill_rect(buf: &mut Vec<u8>, drawable: u32, gc: u32, color: u32, x: i16, y: i16, w: u16, h: u16) {
+    fn fill_rect(
+        buf: &mut Vec<u8>,
+        drawable: u32,
+        gc: u32,
+        color: u32,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+    ) {
         // ChangeGC (opcode 56), mask = GCForeground (4)
         buf.extend_from_slice(&[56, 0, 4, 0]);
         push_u32(buf, gc);
@@ -167,7 +176,8 @@ mod test_x11_fixture {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for _ in 0..DISPLAY_RANGE_LEN {
                     let seq = NEXT_DISPLAY_NUM.fetch_add(1, Ordering::SeqCst);
-                    let num = DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
+                    let num =
+                        DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
                     let sock = format!("/tmp/.X11-unix/X{num}");
                     let lock = format!("/tmp/.X{num}-lock");
                     if Path::new(&sock).exists() || Path::new(&lock).exists() {
@@ -240,7 +250,10 @@ mod test_x11_fixture {
                 };
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
                 // X11 connection setup (little-endian, protocol 11.0, no auth needed with -ac).
-                if sock.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err() {
+                if sock
+                    .write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .is_err()
+                {
                     let _ = tx.send(false);
                     return;
                 }
@@ -269,8 +282,10 @@ mod test_x11_fixture {
                     setup[screen_off + 2],
                     setup[screen_off + 3],
                 ]);
-                let sw = u16::from_le_bytes([setup[screen_off + 20], setup[screen_off + 21]]).max(640);
-                let sh = u16::from_le_bytes([setup[screen_off + 22], setup[screen_off + 23]]).max(480);
+                let sw =
+                    u16::from_le_bytes([setup[screen_off + 20], setup[screen_off + 21]]).max(640);
+                let sh =
+                    u16::from_le_bytes([setup[screen_off + 22], setup[screen_off + 23]]).max(480);
                 let root_depth = setup[screen_off + 38];
 
                 let Some(atom_net_wm_name) = intern_atom(&mut sock, b"_NET_WM_NAME") else {
@@ -364,8 +379,14 @@ mod test_x11_fixture {
                 }
 
                 let palette: [u32; 8] = [
-                    0x001f_476e, 0x002f_6794, 0x003a_7d65, 0x006e_5835,
-                    0x0053_4073, 0x002b_6a7a, 0x007a_4648, 0x0039_5880,
+                    0x001f_476e,
+                    0x002f_6794,
+                    0x003a_7d65,
+                    0x006e_5835,
+                    0x0053_4073,
+                    0x002b_6a7a,
+                    0x007a_4648,
+                    0x0039_5880,
                 ];
                 let build_paint = || {
                     let mut p = Vec::with_capacity(2048);
@@ -527,7 +548,8 @@ fn wake_screen() {
 /// The settings file the server reads at start: line-based, and the tenth
 /// line is the MCP switch the served checks turn on.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -626,7 +648,8 @@ struct Picture {
 /// blocks over filter-zero rows, and the reader verifies the stream's
 /// checksum so a corrupt picture fails here instead of passing as content.
 fn read_picture(path: &Path) -> Picture {
-    let data = fs::read(path).unwrap_or_else(|e| panic!("the picture exists at {}: {e}", path.display()));
+    let data =
+        fs::read(path).unwrap_or_else(|e| panic!("the picture exists at {}: {e}", path.display()));
     assert!(data.starts_with(b"\x89PNG\r\n\x1a\n"), "the file is a PNG");
     let mut pos = 8;
     let mut width = 0u32;
@@ -651,14 +674,22 @@ fn read_picture(path: &Path) -> Picture {
     }
     let raw = inflate_stored(&idat);
     let stride = width as usize * 3;
-    assert_eq!(raw.len(), height as usize * (stride + 1), "the stream carries every row");
+    assert_eq!(
+        raw.len(),
+        height as usize * (stride + 1),
+        "the stream carries every row"
+    );
     let mut pixels = Vec::with_capacity(stride * height as usize);
     for row in 0..height as usize {
         let filter = raw[row * (stride + 1)];
         assert_eq!(filter, 0, "the writer stores filter-zero rows");
         pixels.extend_from_slice(&raw[row * (stride + 1) + 1..(row + 1) * (stride + 1)]);
     }
-    Picture { width, height, pixels }
+    Picture {
+        width,
+        height,
+        pixels,
+    }
 }
 
 /// Decode the zlib stream of stored deflate blocks the writer holds and
@@ -673,11 +704,17 @@ fn inflate_stored(idat: &[u8]) -> Vec<u8> {
         pos += 1;
         let last = header & 1 != 0;
         assert_eq!(header >> 1 & 3, 0, "the writer stores uncompressed blocks");
-        let len = u16::from_le_bytes(idat[pos..pos + 2].try_into().expect("a block length")) as usize;
+        let len =
+            u16::from_le_bytes(idat[pos..pos + 2].try_into().expect("a block length")) as usize;
         pos += 2;
-        let nlen = u16::from_le_bytes(idat[pos..pos + 2].try_into().expect("a block complement")) as usize;
+        let nlen =
+            u16::from_le_bytes(idat[pos..pos + 2].try_into().expect("a block complement")) as usize;
         pos += 2;
-        assert_eq!(len, !nlen & 0xffff, "the block length carries its complement");
+        assert_eq!(
+            len,
+            !nlen & 0xffff,
+            "the block length carries its complement"
+        );
         out.extend_from_slice(&idat[pos..pos + len]);
         pos += len;
         if last {
@@ -690,7 +727,11 @@ fn inflate_stored(idat: &[u8]) -> Vec<u8> {
         a = (a + byte as u32) % 65521;
         b = (b + a) % 65521;
     }
-    assert_eq!(stored, (b << 16) | a, "the zlib stream carries its checksum");
+    assert_eq!(
+        stored,
+        (b << 16) | a,
+        "the zlib stream carries its checksum"
+    );
     out
 }
 
@@ -830,8 +871,11 @@ impl Server {
 
     /// One JSON-RPC request, answered with its parsed response.
     fn post(&self, body: &V) -> V {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
-        stream.set_read_timeout(Some(Duration::from_secs(30))).expect("the read timeout is set");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("the read timeout is set");
         let text = body.to_string();
         let head = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -839,8 +883,12 @@ impl Server {
             self.key,
             text.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request is sent");
-        stream.write_all(text.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request is sent");
+        stream
+            .write_all(text.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -856,7 +904,10 @@ impl Server {
             .unwrap_or(0);
         assert_eq!(status, 200, "the server answers with 200: {head_text}");
         let value: V = serde_json::from_slice(&raw[split + 4..]).unwrap_or_else(|e| {
-            panic!("the response parses: {e}: {}", String::from_utf8_lossy(&raw[split + 4..]))
+            panic!(
+                "the response parses: {e}: {}",
+                String::from_utf8_lossy(&raw[split + 4..])
+            )
         });
         assert_eq!(value["jsonrpc"], "2.0");
         value
@@ -925,13 +976,32 @@ fn enumeration_reports_displays_and_windows() {
     let data = scratch("enumeration");
     let displays_text = run_cli(&data, &["--list-displays", "--json"], &[]);
     let displays = displays_of(&displays_text);
-    assert!(!displays.is_empty(), "the desktop reports at least one display");
+    assert!(
+        !displays.is_empty(),
+        "the desktop reports at least one display"
+    );
     for display in &displays {
         let id = display["id"].as_str().expect("a display carries an id");
-        assert!(id.starts_with("monitor:"), "the display id names a monitor: {id}");
-        assert!(display["name"].as_str().is_some(), "the display carries a name");
-        assert!(display["physical_width"].as_u64().expect("a physical width") >= 2);
-        assert!(display["physical_height"].as_u64().expect("a physical height") >= 2);
+        assert!(
+            id.starts_with("monitor:"),
+            "the display id names a monitor: {id}"
+        );
+        assert!(
+            display["name"].as_str().is_some(),
+            "the display carries a name"
+        );
+        assert!(
+            display["physical_width"]
+                .as_u64()
+                .expect("a physical width")
+                >= 2
+        );
+        assert!(
+            display["physical_height"]
+                .as_u64()
+                .expect("a physical height")
+                >= 2
+        );
         assert!(display["scale_percent"].as_u64().expect("a scale percent") >= 1);
         assert!(display["dpi_x1000"].as_u64().expect("a density") > 0);
         assert!(display["primary"].is_boolean());
@@ -939,15 +1009,27 @@ fn enumeration_reports_displays_and_windows() {
 
     let windows_text = run_cli(&data, &["--list-windows", "--json"], &[]);
     let windows = windows_of(&windows_text);
-    assert!(!windows.is_empty(), "the desktop carries at least one window");
+    assert!(
+        !windows.is_empty(),
+        "the desktop carries at least one window"
+    );
     let display_count = displays.len();
     for window in &windows {
-        assert!(window["id"].as_u64().expect("a window id") > 0, "the window carries an id");
-        assert!(window["title"].as_str().expect("a title").len() >= 2, "the window carries a title");
+        assert!(
+            window["id"].as_u64().expect("a window id") > 0,
+            "the window carries an id"
+        );
+        assert!(
+            window["title"].as_str().expect("a title").len() >= 2,
+            "the window carries a title"
+        );
         assert!(window["width"].as_u64().expect("a width") >= 32);
         assert!(window["height"].as_u64().expect("a height") >= 32);
         let monitor = window["monitor_index"].as_u64().expect("a monitor index") as usize;
-        assert!(monitor < display_count, "the owning display exists: {window}");
+        assert!(
+            monitor < display_count,
+            "the owning display exists: {window}"
+        );
         assert!(window["visible"].as_bool().expect("a visibility flag"));
     }
 }
@@ -961,12 +1043,25 @@ fn region_capture_writes_physical_pixels_without_black_borders() {
     let out = data.join("region.png");
     let picture = capture_until_live(
         &data,
-        &["--capture-display", "0", "--region", "0,0,320,240", "--out", out.to_str().expect("a path")],
+        &[
+            "--capture-display",
+            "0",
+            "--region",
+            "0,0,320,240",
+            "--out",
+            out.to_str().expect("a path"),
+        ],
         &out,
         5,
     );
-    assert_eq!(picture.width, 320, "the picture is the region width in physical pixels");
-    assert_eq!(picture.height, 240, "the picture is the region height in physical pixels");
+    assert_eq!(
+        picture.width, 320,
+        "the picture is the region width in physical pixels"
+    );
+    assert_eq!(
+        picture.height, 240,
+        "the picture is the region height in physical pixels"
+    );
 
     let total = (picture.width * picture.height) as usize;
     let content = nonzero_pixels(&picture.pixels);
@@ -974,7 +1069,11 @@ fn region_capture_writes_physical_pixels_without_black_borders() {
         content * 20 >= total,
         "the picture carries real content: {content} of {total} pixels are not black"
     );
-    let border = border_nonzero_pixels(&picture.pixels, picture.width as usize, picture.height as usize);
+    let border = border_nonzero_pixels(
+        &picture.pixels,
+        picture.width as usize,
+        picture.height as usize,
+    );
     assert!(
         border > 0,
         "the picture's edges carry screen content, not a black border from mis-framed coordinates"
@@ -999,7 +1098,11 @@ fn window_selection_captures_the_window_geometry() {
     let screen_height = display["physical_height"].as_u64().expect("a height") as i64;
     let out = data.join("window.png");
 
-    let mut picture = Picture { width: 0, height: 0, pixels: Vec::new() };
+    let mut picture = Picture {
+        width: 0,
+        height: 0,
+        pixels: Vec::new(),
+    };
     let mut expect = (0u64, 0u64);
     for _ in 0..8 {
         wake_screen();
@@ -1071,9 +1174,15 @@ fn region_detection_measures_and_ai_refines_a_real_frame() {
     let deterministic: V =
         serde_json::from_str(run_cli(&data, &["--detect-region", "monitor:0"], &[]).trim())
             .expect("the detection answers with JSON");
-    assert_eq!(deterministic["width"], width, "the detection reads the whole display");
+    assert_eq!(
+        deterministic["width"], width,
+        "the detection reads the whole display"
+    );
     assert_eq!(deterministic["height"], height);
-    assert_eq!(deterministic["source"], "deterministic", "no adviser stands for the bare run");
+    assert_eq!(
+        deterministic["source"], "deterministic",
+        "no adviser stands for the bare run"
+    );
     assert_eq!(
         deterministic["note"],
         json!("AI unavailable: no adviser is configured"),
@@ -1104,10 +1213,19 @@ fn region_detection_measures_and_ai_refines_a_real_frame() {
     ];
     let w = width as i64;
     let h = height as i64;
-    assert!(bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= w && bounds[3] <= h, "the measurement stays inside the frame: {bounds:?}");
-    assert!(bounds[0] < bounds[2] && bounds[1] < bounds[3], "the measurement carries area: {bounds:?}");
     assert!(
-        proposal[0] >= bounds[0] && proposal[1] >= bounds[1] && proposal[2] <= bounds[2] && proposal[3] <= bounds[3],
+        bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= w && bounds[3] <= h,
+        "the measurement stays inside the frame: {bounds:?}"
+    );
+    assert!(
+        bounds[0] < bounds[2] && bounds[1] < bounds[3],
+        "the measurement carries area: {bounds:?}"
+    );
+    assert!(
+        proposal[0] >= bounds[0]
+            && proposal[1] >= bounds[1]
+            && proposal[2] <= bounds[2]
+            && proposal[3] <= bounds[3],
         "the proposal tightens the measurement without leaving it: {proposal:?} inside {bounds:?}"
     );
     assert!(
@@ -1126,7 +1244,10 @@ fn region_detection_measures_and_ai_refines_a_real_frame() {
         "the adviser stands for the assisted run"
     );
     if source == "refined" {
-        assert!(note.is_null(), "a refined proposal carries no fallback note");
+        assert!(
+            note.is_null(),
+            "a refined proposal carries no fallback note"
+        );
         // A refined proposal is not required to be strictly tighter. When
         // the frame carries picture to every measured edge the adviser gives
         // up nothing and the proposal stands equal to the measurement; the
@@ -1175,7 +1296,11 @@ fn capture_display_with_ai_region_reports_the_proposed_region() {
         .find(marker)
         .map(|index| index + marker.len())
         .unwrap_or_else(|| panic!("the summary carries a proposed region: {summary}"));
-    let spec = summary[start..].split(')').next().unwrap_or_default().trim();
+    let spec = summary[start..]
+        .split(')')
+        .next()
+        .unwrap_or_default()
+        .trim();
     let fields: Vec<&str> = spec.split(',').collect();
     assert_eq!(
         fields.len(),
@@ -1183,7 +1308,9 @@ fn capture_display_with_ai_region_reports_the_proposed_region() {
         "the proposed region is the left,top,width,height spec: {summary}"
     );
     assert!(
-        fields.iter().all(|field| field.trim().parse::<i64>().is_ok()),
+        fields
+            .iter()
+            .all(|field| field.trim().parse::<i64>().is_ok()),
         "every field of the proposed spec is a number: {summary}"
     );
     assert!(
@@ -1211,14 +1338,20 @@ fn served_capture_tools_do_real_work() {
         "capture_settings",
         "capture_display",
     ] {
-        assert!(names.iter().any(|name| name == tool), "the catalog carries {tool}: {names:?}");
+        assert!(
+            names.iter().any(|name| name == tool),
+            "the catalog carries {tool}: {names:?}"
+        );
     }
 
     let displays = server.ok("display_list", json!({}))["displays"]
         .as_array()
         .cloned()
         .expect("a display list");
-    assert!(!displays.is_empty(), "the served session enumerates the desktop");
+    assert!(
+        !displays.is_empty(),
+        "the served session enumerates the desktop"
+    );
     let expected_stable_id = displays[0]["id"].as_str().expect("a display id").to_owned();
     assert!(
         expected_stable_id.starts_with("monitor:") && expected_stable_id != "monitor:0",
@@ -1229,16 +1362,28 @@ fn served_capture_tools_do_real_work() {
         .as_array()
         .cloned()
         .expect("a window list");
-    assert!(!windows.is_empty(), "the served session enumerates the windows");
+    assert!(
+        !windows.is_empty(),
+        "the served session enumerates the windows"
+    );
 
     let settings = server.ok(
         "capture_select_source",
         json!({"source": "monitor:0", "region": "0,0,640,480"}),
     );
-    assert_eq!(settings["source"], expected_stable_id, "the served session persists stable display id");
-    assert_eq!(settings["region"], "0,0,640,480", "the selection carries its region");
+    assert_eq!(
+        settings["source"], expected_stable_id,
+        "the served session persists stable display id"
+    );
+    assert_eq!(
+        settings["region"], "0,0,640,480",
+        "the selection carries its region"
+    );
 
-    let detection = server.ok("capture_region_detect", json!({"source": "monitor:0", "ai": true}));
+    let detection = server.ok(
+        "capture_region_detect",
+        json!({"source": "monitor:0", "ai": true}),
+    );
     assert_eq!(
         detection["resolved"]["grab"],
         json!([0, 0, 640, 480]),
@@ -1251,14 +1396,14 @@ fn served_capture_tools_do_real_work() {
     assert!(proposed[2].as_i64().expect("a right") <= measured[2].as_i64().expect("a right"));
 
     let settings = server.ok("capture_region_set", json!({"region": "16,24,320,200"}));
-    assert_eq!(settings["region"], "16,24,320,200", "the served session sets the region");
+    assert_eq!(
+        settings["region"], "16,24,320,200",
+        "the served session sets the region"
+    );
 
     // Execute capture_display via JSON-RPC using the SAVED source and region (no overrides!).
     let rpc_out = data.join("rpc-saved.png");
-    let captured = server.ok(
-        "capture_display",
-        json!({"out": rpc_out.to_str().unwrap()}),
-    );
+    let captured = server.ok("capture_display", json!({"out": rpc_out.to_str().unwrap()}));
     assert_eq!(captured["format"], "png");
     assert_eq!(captured["width"], 320);
     assert_eq!(captured["height"], 200);
@@ -1280,7 +1425,10 @@ fn served_capture_tools_do_real_work() {
     // The configuration the served session wrote is the configuration the
     // command line reads (both --capture-settings and --settings-get).
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
-    assert_eq!(persisted["region"], "16,24,320,200", "the served choice persists");
+    assert_eq!(
+        persisted["region"], "16,24,320,200",
+        "the served choice persists"
+    );
     assert_eq!(persisted["region_origin"], "config");
     assert_eq!(persisted["source"], expected_stable_id);
     assert_eq!(persisted["source_origin"], "config");
@@ -1298,7 +1446,10 @@ fn served_capture_tools_do_real_work() {
 fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
     let data = scratch("settings");
     let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
-    let stable_id = displays[0]["id"].as_str().expect("stable display id").to_owned();
+    let stable_id = displays[0]["id"]
+        .as_str()
+        .expect("stable display id")
+        .to_owned();
     assert!(
         stable_id.starts_with("monitor:") && stable_id != "monitor:0",
         "enumerated display must have a stable non-numeric id: {stable_id}"
@@ -1306,12 +1457,24 @@ fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
 
     let written = settings_json(&run_cli(&data, &["--capture-source", "monitor:0"], &[]));
     assert_eq!(written["source"], stable_id);
-    assert_eq!(written["source_origin"], "cli", "the command line holds its own value");
+    assert_eq!(
+        written["source_origin"], "cli",
+        "the command line holds its own value"
+    );
 
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
-    assert_eq!(persisted["source"], stable_id, "the stable display id survives the process");
-    assert_eq!(persisted["source_origin"], "config", "a fresh process reads it from the config");
-    assert!(data.join("studio.json").exists(), "unified studio.json is written");
+    assert_eq!(
+        persisted["source"], stable_id,
+        "the stable display id survives the process"
+    );
+    assert_eq!(
+        persisted["source_origin"], "config",
+        "a fresh process reads it from the config"
+    );
+    assert!(
+        data.join("studio.json").exists(),
+        "unified studio.json is written"
+    );
     assert!(
         !data.join("capture-settings.json").exists(),
         "split capture-settings.json must not exist"
@@ -1322,7 +1485,10 @@ fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
         &["--capture-settings"],
         &[("DISC_CAPTURE_SOURCE", "monitor:1")],
     ));
-    assert_eq!(environment["source"], "monitor:1", "the environment outranks the configuration");
+    assert_eq!(
+        environment["source"], "monitor:1",
+        "the environment outranks the configuration"
+    );
     assert_eq!(environment["source_origin"], "environment");
 
     let overridden = settings_json(&run_cli(
@@ -1330,7 +1496,10 @@ fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
         &["--capture-source", "monitor:0"],
         &[("DISC_CAPTURE_SOURCE", "monitor:1")],
     ));
-    assert_eq!(overridden["source"], stable_id, "the command line outranks the environment");
+    assert_eq!(
+        overridden["source"], stable_id,
+        "the command line outranks the environment"
+    );
     assert_eq!(overridden["source_origin"], "cli");
 
     let environment_again = settings_json(&run_cli(
@@ -1342,8 +1511,16 @@ fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
     assert_eq!(environment_again["source_origin"], "environment");
 
     // Round-trip via --settings-set and verify saved region reaches --capture-display!
-    run_cli(&data, &["--settings-set", "capture.region=16,24,320,240"], &[]);
-    run_cli(&data, &["--settings-set", "capture.region_mode=manual"], &[]);
+    run_cli(
+        &data,
+        &["--settings-set", "capture.region=16,24,320,240"],
+        &[],
+    );
+    run_cli(
+        &data,
+        &["--settings-set", "capture.region_mode=manual"],
+        &[],
+    );
     run_cli(&data, &["--settings-set", "capture.dpi_framing=true"], &[]);
 
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
@@ -1354,7 +1531,11 @@ fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
 
     // Run --capture-display WITHOUT passing source or --region on CLI: saved studio.json values MUST apply!
     let saved_out = data.join("from-saved.png");
-    run_cli(&data, &["--capture-display", "--out", saved_out.to_str().unwrap()], &[]);
+    run_cli(
+        &data,
+        &["--capture-display", "--out", saved_out.to_str().unwrap()],
+        &[],
+    );
     let pic = read_picture(&saved_out);
     assert_eq!(
         (pic.width, pic.height),
@@ -1456,7 +1637,10 @@ fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_clean
             json!({"key": "capture.dpi_framing", "value": "maybe"}),
         );
         let after_rpc = fs::read_to_string(data.join("studio.json")).expect("studio.json intact");
-        assert_eq!(after_rpc, before_json, "failed RPC calls must not mutate studio.json");
+        assert_eq!(
+            after_rpc, before_json,
+            "failed RPC calls must not mutate studio.json"
+        );
 
         // Valid RPC `settings_set` on `capture.*` must clear `Origin::Profile` shadowing
         // so `capture_settings` reflects the updated value immediately, and restore cleanly.
@@ -1489,7 +1673,12 @@ fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_clean
         vec!["--capture-region", "0,0,100,100"],
         vec!["--list-displays", "--json"],
         vec!["--detect-region", "0"],
-        vec!["--capture-display", "0", "--out", corrupt_out.to_str().unwrap()],
+        vec![
+            "--capture-display",
+            "0",
+            "--out",
+            corrupt_out.to_str().unwrap(),
+        ],
     ] {
         let out = run_cli_raw(&corrupt_dir, &args, &[]);
         assert!(
@@ -1510,7 +1699,10 @@ fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_clean
             args
         );
     }
-    assert!(!corrupt_out.exists(), "no capture output should be written on corrupt config");
+    assert!(
+        !corrupt_out.exists(),
+        "no capture output should be written on corrupt config"
+    );
 
     // Corrupt studio.json on --serve RPC must return isError: true without overwriting.
     let server = Server::start(&corrupt_dir, &[]);
@@ -1518,7 +1710,10 @@ fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_clean
         ("capture_settings", json!({})),
         ("display_list", json!({})),
         ("capture_select_source", json!({"source": "monitor:0"})),
-        ("capture_display", json!({"out": corrupt_out.to_str().unwrap()})),
+        (
+            "capture_display",
+            json!({"out": corrupt_out.to_str().unwrap()}),
+        ),
     ] {
         let err = server.err(tool, args);
         assert!(
@@ -1544,7 +1739,14 @@ fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_format
         let path = data.join(bad_name);
         let out = run_cli_raw(
             &data,
-            &["--capture-display", "0", "--region", "0,0,160,120", "--out", path.to_str().unwrap()],
+            &[
+                "--capture-display",
+                "0",
+                "--region",
+                "0,0,160,120",
+                "--out",
+                path.to_str().unwrap(),
+            ],
             &[],
         );
         assert!(
@@ -1583,10 +1785,16 @@ fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_format
         if name.ends_with(".mp4") {
             assert_eq!(&bytes[4..8], magic, "{name} must have ftyp box");
         } else {
-            assert!(bytes.starts_with(magic), "{name} must start with genuine format magic");
+            assert!(
+                bytes.starts_with(magic),
+                "{name} must start with genuine format magic"
+            );
         }
         if name.ends_with(".jpg") {
-            assert!(bytes.ends_with(b"\xFF\xD9"), "JPEG must end with EOI marker");
+            assert!(
+                bytes.ends_with(b"\xFF\xD9"),
+                "JPEG must end with EOI marker"
+            );
         }
         if let Ok(probe) = Command::new("ffprobe")
             .args([
@@ -1623,7 +1831,10 @@ fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_format
         "capture_display",
         json!({"source": "0", "region": "0,0,160,120", "out": bad_rpc.to_str().unwrap()}),
     );
-    assert!(!bad_rpc.exists(), "rejected RPC capture_display must leave NO file behind");
+    assert!(
+        !bad_rpc.exists(),
+        "rejected RPC capture_display must leave NO file behind"
+    );
 
     let good_rpc_jpg = data.join("rpc-real.jpg");
     let reply = server.ok(
@@ -1671,7 +1882,12 @@ fn layout_mixed_dpi_capture_unknown_flags_and_off_edge_clamping() {
     // Mixed-DPI --list-displays reports Right physical 480x360 at origin x=400 (NOT 600).
     let listed = displays_of(&run_cli(
         &data,
-        &["--list-displays", "--json", "--layout", layout_path.to_str().unwrap()],
+        &[
+            "--list-displays",
+            "--json",
+            "--layout",
+            layout_path.to_str().unwrap(),
+        ],
         &[],
     ));
     assert_eq!(listed.len(), 2);
@@ -1766,8 +1982,12 @@ fn layout_mixed_dpi_capture_unknown_flags_and_off_edge_clamping() {
 fn out_of_bounds_regions_refused_everywhere_and_partial_overlap_clamps() {
     let data = scratch("b1-region-bounds");
     let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
-    let sw = displays[0]["physical_width"].as_u64().expect("display width") as i32;
-    let sh = displays[0]["physical_height"].as_u64().expect("display height") as i32;
+    let sw = displays[0]["physical_width"]
+        .as_u64()
+        .expect("display width") as i32;
+    let sh = displays[0]["physical_height"]
+        .as_u64()
+        .expect("display height") as i32;
 
     run_cli(&data, &["--capture-source", "monitor:0"], &[]);
     run_cli(&data, &["--capture-region", "16,24,320,240"], &[]);
@@ -1817,7 +2037,10 @@ fn out_of_bounds_regions_refused_everywhere_and_partial_overlap_clamps() {
 
         // Capture remains unpoisoned and still captures the valid 320x240 saved region!
         let still_ok = data.join("still-unpoisoned.png");
-        let captured = server.ok("capture_display", json!({"out": still_ok.to_str().unwrap()}));
+        let captured = server.ok(
+            "capture_display",
+            json!({"out": still_ok.to_str().unwrap()}),
+        );
         assert_eq!(captured["width"], json!(320));
         assert_eq!(captured["height"], json!(240));
     }
@@ -2094,7 +2317,12 @@ fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_lef
     };
     let setmon = Command::new("xrandr")
         .env("DISPLAY", &iso.display)
-        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
+        .args([
+            "--setmonitor",
+            "gapleft",
+            "1920/508x1080/285+-1920+0",
+            "none",
+        ])
         .output()
         .expect("xrandr is available");
     assert!(
@@ -2116,7 +2344,10 @@ fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_lef
         .iter()
         .find(|d| d["name"].as_str() == Some("gapleft") && d["x"].as_i64() == Some(-1920))
         .unwrap_or_else(|| panic!("expected negative-origin gapleft monitor: {displays:?}"));
-    let gap_id = gap_mon["id"].as_str().expect("gapleft monitor id").to_owned();
+    let gap_id = gap_mon["id"]
+        .as_str()
+        .expect("gapleft monitor id")
+        .to_owned();
 
     // 1. Real (0,0) monitor MUST capture cleanly at full 1920x1080 with real pixels.
     let real_out = data.join("real-screen.png");
@@ -2210,7 +2441,12 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     };
     let setmon = Command::new("xrandr")
         .env("DISPLAY", &iso.display)
-        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
+        .args([
+            "--setmonitor",
+            "gapleft",
+            "1920/508x1080/285+-1920+0",
+            "none",
+        ])
         .output()
         .expect("xrandr is available");
     assert!(
@@ -2245,7 +2481,12 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     let still_all = data.join("still-all-refused.png");
     let still_out = run_cli_raw(
         &data,
-        &["--capture-display", "all", "--out", still_all.to_str().unwrap()],
+        &[
+            "--capture-display",
+            "all",
+            "--out",
+            still_all.to_str().unwrap(),
+        ],
         &env_disp,
     );
     assert!(
@@ -2311,7 +2552,10 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
             "studio_status must stay running=false after refused capture_start"
         );
         assert!(
-            !data.join("captures").join(format!("{rec_name}.mp4")).exists(),
+            !data
+                .join("captures")
+                .join(format!("{rec_name}.mp4"))
+                .exists(),
             "Studio recording of 'all' ({mode}) must never leave a black-bar .mp4 on disk"
         );
     }
@@ -2332,7 +2576,10 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
         &env_disp,
     );
     let basic_info = inspect_mp4(&basic_real_mp4);
-    assert_eq!((basic_info.video_width, basic_info.video_height), (1920, 1080));
+    assert_eq!(
+        (basic_info.video_width, basic_info.video_height),
+        (1920, 1080)
+    );
     assert!(basic_info.has_avcc && basic_info.video_samples > 0);
     let basic_meta: V = serde_json::from_str(
         run_cli(
@@ -2344,7 +2591,10 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     )
     .expect("in-process decode of real Basic recording");
     assert!(
-        basic_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        basic_meta["max_frame_average_light_level"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 1.0,
         "real Basic recording must carry non-black pixels: {basic_meta}"
     );
 
@@ -2353,7 +2603,10 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     let studio_stop = server.ok("capture_stop", json!({}));
     let studio_real_mp4 = PathBuf::from(studio_stop["output"].as_str().unwrap());
     let studio_info = inspect_mp4(&studio_real_mp4);
-    assert_eq!((studio_info.video_width, studio_info.video_height), (1920, 1080));
+    assert_eq!(
+        (studio_info.video_width, studio_info.video_height),
+        (1920, 1080)
+    );
     assert!(studio_info.has_avcc && studio_info.video_samples > 0 && studio_info.audio_samples > 0);
     let studio_meta: V = serde_json::from_str(
         run_cli(
@@ -2365,7 +2618,10 @@ fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
     )
     .expect("in-process decode of real Studio recording");
     assert!(
-        studio_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        studio_meta["max_frame_average_light_level"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 1.0,
         "real Studio recording must carry non-black pixels: {studio_meta}"
     );
 }
@@ -2413,7 +2669,10 @@ fn mp4_children(bytes: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, 
 
 fn inspect_mp4(path: &Path) -> Mp4TrackSummary {
     let bytes = fs::read(path).expect("mp4 exists");
-    assert!(bytes.len() > 32 && &bytes[4..8] == b"ftyp", "valid MP4 ftyp header");
+    assert!(
+        bytes.len() > 32 && &bytes[4..8] == b"ftyp",
+        "valid MP4 ftyp header"
+    );
     let mut summary = Mp4TrackSummary::default();
     for (top_kind, moov_s, moov_e) in mp4_children(&bytes, 0, bytes.len()) {
         if &top_kind != b"moov" {
@@ -2554,18 +2813,29 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
 
     // Unconditional ISO-BMFF + in-process H.264 decode proof (works even without external ffprobe).
     let full_info = inspect_mp4(&full_mp4);
-    assert_eq!((full_info.video_width, full_info.video_height), (full_w, full_h));
+    assert_eq!(
+        (full_info.video_width, full_info.video_height),
+        (full_w, full_h)
+    );
     assert!(full_info.has_avcc && full_info.video_samples > 0);
     assert_eq!(full_info.audio_sample_rate, 48000);
     assert_eq!(full_info.audio_channels, 2);
     assert!(full_info.has_esds && full_info.audio_samples > 0);
 
     let hdr_meta: V = serde_json::from_str(
-        run_cli(&data, &["--hdr-dynamic-meta", full_mp4.to_str().unwrap()], &[]).trim(),
+        run_cli(
+            &data,
+            &["--hdr-dynamic-meta", full_mp4.to_str().unwrap()],
+            &[],
+        )
+        .trim(),
     )
     .expect("in-process H.264 decode via --hdr-dynamic-meta");
     assert!(
-        hdr_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        hdr_meta["max_frame_average_light_level"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 1.0,
         "decoded uncropped H.264 frames must carry real non-black luminance: {hdr_meta}"
     );
 
@@ -2660,9 +2930,30 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
     // 2. G1: Cropped Studio recordings (16:9 640x360 and non-16:9 400x400, 960x1080)
     // must record at exact crop dimensions with zero 1920x1080 stretch and zero black bars!
     for (rec_name, region_spec, rx, ry, cw, ch) in [
-        ("studio-640x360", "10,10,640,360", 10u32, 10u32, 640u32, 360u32),
-        ("studio-400x400", "100,100,400,400", 100u32, 100u32, 400u32, 400u32),
-        ("studio-960x1080", "0,0,960,1080", 0u32, 0u32, 960u32, 1080u32),
+        (
+            "studio-640x360",
+            "10,10,640,360",
+            10u32,
+            10u32,
+            640u32,
+            360u32,
+        ),
+        (
+            "studio-400x400",
+            "100,100,400,400",
+            100u32,
+            100u32,
+            400u32,
+            400u32,
+        ),
+        (
+            "studio-960x1080",
+            "0,0,960,1080",
+            0u32,
+            0u32,
+            960u32,
+            1080u32,
+        ),
     ] {
         server.ok("capture_region_set", json!({"region": region_spec}));
         server.ok("capture_start", json!({"name": rec_name}));
@@ -2681,7 +2972,12 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
             run_cli(&data, &["--hdr-dynamic-meta", mp4.to_str().unwrap()], &[]).trim(),
         )
         .expect("in-process H.264 decode of cropped recording");
-        assert!(crop_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0);
+        assert!(
+            crop_meta["max_frame_average_light_level"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 1.0
+        );
 
         if let Ok(v_probe) = Command::new("ffprobe")
             .args([
@@ -2765,7 +3061,10 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
     // 3. G1 AI region mode: clear manual region, set region_mode=ai, and verify output matches AI-detected even size!
     server.ok("capture_region_set", json!({"region": ""}));
     run_cli(&data, &["--capture-region-mode", "ai"], &[]);
-    let det = server.ok("capture_region_detect", json!({"source": "monitor:0", "ai": true}));
+    let det = server.ok(
+        "capture_region_detect",
+        json!({"source": "monitor:0", "ai": true}),
+    );
     let prop = det["proposed"].as_array().expect("proposed array");
     let exp_ai_w = ((prop[2].as_i64().unwrap() - prop[0].as_i64().unwrap()).max(2) as u32) & !1;
     let exp_ai_h = ((prop[3].as_i64().unwrap() - prop[1].as_i64().unwrap()).max(2) as u32) & !1;
@@ -2807,7 +3106,8 @@ fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_ze
     // consistent (`running: false`), and never leave a solid-black `.mp4` on disk.
     let unbacked_data = scratch("g2-unbacked-display-refusal");
     let unbacked_server = Server::start(&unbacked_data, &[("DISPLAY", ":253")]);
-    let unbacked_err = unbacked_server.err("capture_start", json!({"name": "unbacked-should-fail"}));
+    let unbacked_err =
+        unbacked_server.err("capture_start", json!({"name": "unbacked-should-fail"}));
     assert!(
         !unbacked_err.is_empty(),
         "unreadable display must return an error on capture_start"

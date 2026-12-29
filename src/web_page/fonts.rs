@@ -95,7 +95,10 @@ fn extract_first_css_url(value: &str) -> Option<String> {
     let idx = lower.find("url(")?;
     let rest = &value[idx + 4..];
     let end = rest.find(')')?;
-    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let inner = rest[..end]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
     if inner.is_empty() {
         None
     } else {
@@ -136,7 +139,12 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
     let mut tables: BTreeMap<[u8; 4], &[u8]> = BTreeMap::new();
     for i in 0..num_tables {
         let base = 12 + i * 16;
-        let tag = [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]];
+        let tag = [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ];
         let offset = be_u32(bytes, base + 8).ok_or("truncated table offset")? as usize;
         let length = be_u32(bytes, base + 12).ok_or("truncated table length")? as usize;
         if let Some(slice) = bytes.get(offset..offset.saturating_add(length)) {
@@ -144,13 +152,27 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
         }
     }
 
-    let head = *tables.get(b"head").ok_or("TrueType font missing head table")?;
-    let maxp = *tables.get(b"maxp").ok_or("TrueType font missing maxp table")?;
-    let hhea = *tables.get(b"hhea").ok_or("TrueType font missing hhea table")?;
-    let hmtx = *tables.get(b"hmtx").ok_or("TrueType font missing hmtx table")?;
-    let cmap = *tables.get(b"cmap").ok_or("TrueType font missing cmap table")?;
-    let loca = *tables.get(b"loca").ok_or("TrueType font missing loca table")?;
-    let glyf = *tables.get(b"glyf").ok_or("TrueType font missing glyf table")?;
+    let head = *tables
+        .get(b"head")
+        .ok_or("TrueType font missing head table")?;
+    let maxp = *tables
+        .get(b"maxp")
+        .ok_or("TrueType font missing maxp table")?;
+    let hhea = *tables
+        .get(b"hhea")
+        .ok_or("TrueType font missing hhea table")?;
+    let hmtx = *tables
+        .get(b"hmtx")
+        .ok_or("TrueType font missing hmtx table")?;
+    let cmap = *tables
+        .get(b"cmap")
+        .ok_or("TrueType font missing cmap table")?;
+    let loca = *tables
+        .get(b"loca")
+        .ok_or("TrueType font missing loca table")?;
+    let glyf = *tables
+        .get(b"glyf")
+        .ok_or("TrueType font missing glyf table")?;
 
     let units_per_em = be_u16(head, 18).ok_or("truncated head.unitsPerEm")? as f64;
     if units_per_em < 16.0 {
@@ -177,7 +199,12 @@ pub fn decode_truetype_font(bytes: &[u8], fallback: &Font) -> R<Font> {
     // unmapped characters remain legible at consistent size.
     let fb_scale = (ascent_px + descent_px) / font_em_height(fallback);
     for (&ch, fb_glyph) in &fallback.glyphs {
-        if let GlyphCoverage::Bitmap { width, height, data } = &fb_glyph.coverage {
+        if let GlyphCoverage::Bitmap {
+            width,
+            height,
+            data,
+        } = &fb_glyph.coverage
+        {
             let nw = ((*width as f64 * fb_scale).round() as u32).max(1);
             let nh = ((*height as f64 * fb_scale).round() as u32).max(1);
             let mut resampled = vec![0.0f64; (nw * nh) as usize];
@@ -351,7 +378,9 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
         }
     }
     let sub_off = best_offset.ok_or("TrueType cmap contains no supported encoding subtable")?;
-    let sub = cmap.get(sub_off..).ok_or("TrueType cmap subtable out of bounds")?;
+    let sub = cmap
+        .get(sub_off..)
+        .ok_or("TrueType cmap subtable out of bounds")?;
     let format = be_u16(sub, 0).ok_or("truncated cmap subtable format")?;
     let mut map = Vec::new();
     match format {
@@ -381,7 +410,8 @@ fn parse_cmap(cmap: &[u8]) -> R<Vec<(char, usize)>> {
                     let gid = if range_off == 0 {
                         code.wrapping_add_signed(delta) as usize
                     } else {
-                        let idx_pos = range_off_pos + range_off + usize::from(code - start_code) * 2;
+                        let idx_pos =
+                            range_off_pos + range_off + usize::from(code - start_code) * 2;
                         let raw = be_u16(sub, idx_pos).unwrap_or(0);
                         if raw == 0 {
                             0

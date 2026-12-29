@@ -161,9 +161,7 @@ impl PciMenu {
     }
 
     pub(crate) fn button(&self, number: usize) -> Option<&PciButton> {
-        number
-            .checked_sub(1)
-            .and_then(|idx| self.buttons.get(idx))
+        number.checked_sub(1).and_then(|idx| self.buttons.get(idx))
     }
 
     pub(crate) fn navigate(&self, current: usize, dir: MenuDirection) -> usize {
@@ -520,7 +518,8 @@ impl DvdVm {
                         0x01 => {
                             // SetSTN
                             let (audio, subtitle, angle) = if is_imm {
-                                let a = ((cmd[3] & 0x80) != 0).then(|| u32::from(cmd[3] & 0x07) + 1);
+                                let a =
+                                    ((cmd[3] & 0x80) != 0).then(|| u32::from(cmd[3] & 0x07) + 1);
                                 let s = if (cmd[4] & 0x80) != 0 {
                                     if (cmd[4] & 0x40) != 0 {
                                         Some(u32::from(cmd[4] & 0x1F) + 1)
@@ -546,13 +545,13 @@ impl DvdVm {
                                 } else {
                                     None
                                 };
-                                let ang = ((cmd[5] & 0x80) != 0)
-                                    .then(|| u32::from((self.read_reg(cmd[5] & 0x0F) & 0x0F).max(1)));
+                                let ang = ((cmd[5] & 0x80) != 0).then(|| {
+                                    u32::from((self.read_reg(cmd[5] & 0x0F) & 0x0F).max(1))
+                                });
                                 (a, s, ang)
                             };
-                            self.last_command = Some(format!(
-                                "SetSTN(a={audio:?},s={subtitle:?},ang={angle:?})"
-                            ));
+                            self.last_command =
+                                Some(format!("SetSTN(a={audio:?},s={subtitle:?},ang={angle:?})"));
                             effect = VmEffect::SetStreams {
                                 audio,
                                 subtitle,
@@ -1116,7 +1115,10 @@ impl BlurayMovieObjects {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HdmvEffect {
-    PlayPlaylist { playlist: u16, mark: Option<u32> },
+    PlayPlaylist {
+        playlist: u16,
+        mark: Option<u32>,
+    },
     JumpTitle(u32),
     JumpObject(usize),
     JumpMark(u32),

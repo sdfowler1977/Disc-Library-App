@@ -1,8 +1,8 @@
 //! Quality and restoration choices are independent. Do all cleanup on the
 //! source pixel grid, before resizing, with the same settings across a shot.
+pub use crate::restoration::*;
 use crate::{disc::R, media};
 use std::path::Path;
-pub use crate::restoration::*;
 /// Encode a source into an MP4 file with the in-process pipeline.
 ///
 /// The pictures are decoded, cleaned up, scaled and encoded to H.264 without
@@ -32,11 +32,20 @@ pub fn encode_with_upscale_mode(
     upscale_mode_override: Option<&str>,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
-    encode_using(input, out, info, height, q, detail, upscale_mode_override, progress,
+    encode_using(
+        input,
+        out,
+        info,
+        height,
+        q,
+        detail,
+        upscale_mode_override,
+        progress,
         |request, pool| match pool {
             Some(pool) => crate::media_pipeline::encode_with_neural_pool(request, pool),
             None => crate::media_pipeline::encode(request),
-        })
+        },
+    )
 }
 
 /// Retain the shared scaler, quality policy and read-back verification when a
@@ -81,8 +90,7 @@ pub(crate) fn encode_using(
     } else {
         Vec::new()
     };
-    let resolved_tier =
-        crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg, &hw_workers);
+    let resolved_tier = crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg, &hw_workers);
     let weights = if upscaling && resolved_tier != crate::temporal_vsr::ResolvedUpscaleMode::Fast {
         crate::temporal_vsr::ProTuning::load_active()
             .weights_path
@@ -151,7 +159,8 @@ pub(crate) fn encode_using(
             crate::media_pipeline::scale::Resampler::Lanczos
         },
         frame_rate: None,
-        detail: (detail || (upscaling && resolved_tier == crate::temporal_vsr::ResolvedUpscaleMode::Fast))
+        detail: (detail
+            || (upscaling && resolved_tier == crate::temporal_vsr::ResolvedUpscaleMode::Fast))
             && !q.grain()
             && !use_neural,
         // The clean-up debands on the grid of the source and the scale

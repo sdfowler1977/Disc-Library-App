@@ -178,8 +178,21 @@ const DISC_IMAGE_EXTS: &[&str] = &["iso", "img", "mdf", "nrg", "udf", "iso9660"]
 /// Suffixes a writer uses while a file is still incomplete. A file under one
 /// of these is skipped until the writer releases it.
 const PARTIAL_EXTS: &[&str] = &[
-    "part", "partial", "tmp", "temp", "crdownload", "download", "opdownload", "!ut", "!qB",
-    "swp", "swx", "aof", "sam", "tmd", "afd",
+    "part",
+    "partial",
+    "tmp",
+    "temp",
+    "crdownload",
+    "download",
+    "opdownload",
+    "!ut",
+    "!qB",
+    "swp",
+    "swx",
+    "aof",
+    "sam",
+    "tmd",
+    "afd",
 ];
 
 /// The kind of conversion a file needs, decided by its extension.
@@ -287,7 +300,8 @@ pub fn is_video_ts_dir(path: &Path) -> bool {
     if named_video_ts {
         return true;
     }
-    ["VIDEO_TS", "video_ts"].iter()
+    ["VIDEO_TS", "video_ts"]
+        .iter()
         .any(|name| local_metadata(&path.join(name)).is_ok_and(|m| m.is_dir()))
 }
 
@@ -339,7 +353,10 @@ impl WatchSettings {
         }
         for folder in &folders {
             if !folder.is_dir() {
-                return Err(format!("watch folder {} is not a directory", folder.display()));
+                return Err(format!(
+                    "watch folder {} is not a directory",
+                    folder.display()
+                ));
             }
         }
         let output_dir = input
@@ -411,7 +428,9 @@ impl WatchSettings {
 pub fn count_setting(input: &Value, key: &str, default: u32) -> R<u32> {
     match input.get(key) {
         None => Ok(default),
-        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| format!("{key} must be an unsigned 32-bit integer")),
     }
 }
@@ -419,13 +438,12 @@ pub fn count_setting(input: &Value, key: &str, default: u32) -> R<u32> {
 fn u64_setting(input: &Value, key: &str, default: u64) -> R<u64> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(default),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .ok_or_else(|| format!("watch_folder_auto_convert {key} must be a non-negative whole number")),
-        Some(Value::String(s)) => s
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("watch_folder_auto_convert {key} must be a non-negative whole number")),
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+            format!("watch_folder_auto_convert {key} must be a non-negative whole number")
+        }),
+        Some(Value::String(s)) => s.trim().parse::<u64>().map_err(|_| {
+            format!("watch_folder_auto_convert {key} must be a non-negative whole number")
+        }),
         Some(_) => Err(format!(
             "watch_folder_auto_convert {key} must be a non-negative whole number"
         )),
@@ -505,8 +523,8 @@ fn read_folders(input: &Value) -> R<Vec<PathBuf>> {
 
 /// Reject links, including directory junctions, before examining any media.
 fn local_metadata(path: &Path) -> R<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     #[cfg(windows)]
     let link = {
         use std::os::windows::fs::MetadataExt;
@@ -515,7 +533,10 @@ fn local_metadata(path: &Path) -> R<fs::Metadata> {
     #[cfg(not(windows))]
     let link = metadata.is_symlink();
     if link {
-        return Err(format!("symbolic link in watched media: {}", path.display()));
+        return Err(format!(
+            "symbolic link in watched media: {}",
+            path.display()
+        ));
     }
     Ok(metadata)
 }
@@ -523,8 +544,7 @@ fn local_metadata(path: &Path) -> R<fs::Metadata> {
 /// Hash every byte with bounded memory. A partial read or a changed file
 /// cannot become the durable identity of a finished input.
 pub fn content_fingerprint(path: &Path) -> R<String> {
-    content_fingerprint_cancellable(path, &|| false)?
-        .ok_or_else(|| "fingerprint cancelled".into())
+    content_fingerprint_cancellable(path, &|| false)?.ok_or_else(|| "fingerprint cancelled".into())
 }
 
 /// Cancellable variant of [`content_fingerprint`]. Checks `should_stop` before
@@ -547,7 +567,9 @@ pub fn content_fingerprint_cancellable(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(0o400000); // O_NOFOLLOW
     }
-    let mut file = options.open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
     let before = file.metadata().map_err(|e| e.to_string())?;
     let len = before.len();
     let mut hash = Sha256::new();
@@ -559,7 +581,8 @@ pub fn content_fingerprint_cancellable(
             return Ok(None);
         }
         let n = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..n]).map_err(|e| format!("read {}: {e}", path.display()))?;
+        file.read_exact(&mut buffer[..n])
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
         hash.update(&buffer[..n]);
         remaining -= n as u64;
     }
@@ -582,8 +605,7 @@ pub fn content_fingerprint_cancellable(
 /// are named or placed, while two rips of the same film with differing
 /// bytes are told apart, because every file's content is folded in.
 pub fn directory_fingerprint(dir: &Path) -> R<String> {
-    directory_fingerprint_cancellable(dir, &|| false)?
-        .ok_or_else(|| "fingerprint cancelled".into())
+    directory_fingerprint_cancellable(dir, &|| false)?.ok_or_else(|| "fingerprint cancelled".into())
 }
 
 /// Cancellable variant of [`directory_fingerprint`].
@@ -600,7 +622,8 @@ pub fn directory_fingerprint_cancellable(
         if !local_metadata(&folder)?.is_dir() {
             return Err(format!("{} is not a disc directory", folder.display()));
         }
-        let children = fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
+        let children =
+            fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
         for child in children {
             if should_stop() {
                 return Ok(None);
@@ -610,8 +633,11 @@ pub fn directory_fingerprint_cancellable(
             if metadata.is_dir() {
                 pending.push(path);
             } else if metadata.is_file() {
-                let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?
-                    .to_str().ok_or_else(|| format!("invalid disc filename: {}", path.display()))?;
+                let rel = path
+                    .strip_prefix(dir)
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or_else(|| format!("invalid disc filename: {}", path.display()))?;
                 let Some(digest) = content_fingerprint_cancellable(&path, should_stop)? else {
                     return Ok(None);
                 };
@@ -646,8 +672,7 @@ pub fn directory_fingerprint_cancellable(
 /// The content identity of one watch candidate: a file is fingerprinted by
 /// its bytes, a directory (a VIDEO_TS disc image) by the fold of its tree.
 pub fn fingerprint_path(path: &Path) -> R<String> {
-    fingerprint_path_cancellable(path, &|| false)?
-        .ok_or_else(|| "fingerprint cancelled".into())
+    fingerprint_path_cancellable(path, &|| false)?.ok_or_else(|| "fingerprint cancelled".into())
 }
 
 /// Cancellable variant of [`fingerprint_path`].
@@ -800,8 +825,8 @@ fn observe_candidate(
         if should_stop() {
             return Ok(None);
         }
-        let children = fs::read_dir(&folder)
-            .map_err(|e| format!("read {}: {e}", folder.display()))?;
+        let children =
+            fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
         for child in children {
             if should_stop() {
                 return Ok(None);
@@ -999,15 +1024,19 @@ impl ConvertQueue {
     pub fn load(path: PathBuf, max_attempts: u32) -> R<Self> {
         match fs::read_to_string(&path) {
             Ok(text) => {
-                let document: Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let document: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
                 ConvertQueue::from_value(&document, path, max_attempts)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ConvertQueue {
                 path,
                 jobs: BTreeMap::new(),
                 next_id: 1,
-                max_attempts: if max_attempts == 0 { DEFAULT_MAX_ATTEMPTS } else { max_attempts },
+                max_attempts: if max_attempts == 0 {
+                    DEFAULT_MAX_ATTEMPTS
+                } else {
+                    max_attempts
+                },
                 backoff: RetryBackoff::default(),
             }),
             Err(err) => Err(format!("{}: {err}", path.display())),
@@ -1045,15 +1074,19 @@ impl ConvertQueue {
             .and_then(Value::as_array)
             .ok_or_else(|| format!("{}: jobs must be a list", path.display()))?;
         for row in rows {
-            let job: ConvertJob =
-                serde_json::from_value(row.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let job: ConvertJob = serde_json::from_value(row.clone())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             jobs.insert(job.id, job);
         }
         Ok(ConvertQueue {
             path,
             jobs,
             next_id,
-            max_attempts: if max_attempts == 0 { stored_attempts.max(1) } else { max_attempts },
+            max_attempts: if max_attempts == 0 {
+                stored_attempts.max(1)
+            } else {
+                max_attempts
+            },
             backoff: RetryBackoff::default(),
         })
     }
@@ -1124,14 +1157,15 @@ impl ConvertQueue {
 
     /// The job carrying this content fingerprint, if any.
     pub fn find_by_content(&self, content_key: &str) -> Option<&ConvertJob> {
-        self.jobs.values().rev().find(|job| job.content_key == content_key)
+        self.jobs
+            .values()
+            .rev()
+            .find(|job| job.content_key == content_key)
     }
 
     /// The job whose source is this path, if any.
     pub fn find_by_source(&self, source: &Path) -> Option<&ConvertJob> {
-        self.jobs
-            .values()
-            .find(|job| job.source == source)
+        self.jobs.values().find(|job| job.source == source)
     }
 
     /// How many jobs stand in each state.
@@ -1203,10 +1237,7 @@ impl ConvertQueue {
             if job.state != ConvertState::Queued {
                 continue;
             }
-            if job
-                .retry_after_ms
-                .is_some_and(|ready| ready > now)
-            {
+            if job.retry_after_ms.is_some_and(|ready| ready > now) {
                 continue;
             }
             job.state = ConvertState::Running;
@@ -1319,11 +1350,7 @@ impl ConvertQueue {
             .unwrap_or_else(|| "output".to_owned());
         let ext = kind.output_extension();
         let taken = |path: &Path| {
-            fs::symlink_metadata(path).is_ok()
-                || self
-                    .jobs
-                    .values()
-                    .any(|job| job.output == path)
+            fs::symlink_metadata(path).is_ok() || self.jobs.values().any(|job| job.output == path)
         };
         let first = output_dir.join(format!("{stem}.{ext}"));
         if !taken(&first) {
@@ -1490,9 +1517,18 @@ impl WatchScanner {
                 }
             };
             if output.as_ref().is_some_and(|dir| root.starts_with(dir)) {
-                return Err(format!("watch folder {} must be outside the output directory", folder.display()));
+                return Err(format!(
+                    "watch folder {} must be outside the output directory",
+                    folder.display()
+                ));
             }
-            if !self.collect(root, output.as_deref(), should_stop, &mut candidates, &mut report) {
+            if !self.collect(
+                root,
+                output.as_deref(),
+                should_stop,
+                &mut candidates,
+                &mut report,
+            ) {
                 return Ok(None);
             }
         }
@@ -1590,7 +1626,8 @@ impl WatchScanner {
                     Ok(None) => return Ok(None),
                     Ok(Some(key)) => key,
                     Err(error) => {
-                        if self.settings.settle_ms > 0 && error.contains("changed while being read") {
+                        if self.settings.settle_ms > 0 && error.contains("changed while being read")
+                        {
                             report.settling.push(path);
                         } else {
                             report.unreadable.push((path, error));
@@ -1618,10 +1655,9 @@ impl WatchScanner {
                         if self.settings.settle_ms > 0 {
                             report.settling.push(path);
                         } else {
-                            report.unreadable.push((
-                                path,
-                                "source changed while being read".into(),
-                            ));
+                            report
+                                .unreadable
+                                .push((path, "source changed while being read".into()));
                         }
                         continue;
                     }
@@ -1683,7 +1719,10 @@ impl WatchScanner {
         let PreparedScan { mut report, ready } = scan;
         let now = now_ms();
         for (path, kind, content_key) in ready {
-            if queue.jobs().any(|job| job.output == path || job.moved_original.as_ref() == Some(&path)) {
+            if queue
+                .jobs()
+                .any(|job| job.output == path || job.moved_original.as_ref() == Some(&path))
+            {
                 continue;
             }
             if let Some(existing) = queue.find_by_content(&content_key).cloned() {
@@ -1741,7 +1780,9 @@ impl WatchScanner {
             }
             if is_video_ts_dir(&folder) {
                 if output.is_some_and(|dir| dir.starts_with(&folder)) {
-                    report.unreadable.push((folder, "output directory inside disc source".into()));
+                    report
+                        .unreadable
+                        .push((folder, "output directory inside disc source".into()));
                 } else {
                     out.push(folder);
                 }
@@ -1775,8 +1816,12 @@ impl WatchScanner {
                         if is_video_ts_dir(&path) || self.settings.include_subfolders {
                             if is_hidden_entry(&path, &meta) {
                                 out.push(path);
-                            } else if self.settings.scan_depth != 0 && depth >= self.settings.scan_depth {
-                                report.unreadable.push((path, format!("scan_depth limit at {depth}")));
+                            } else if self.settings.scan_depth != 0
+                                && depth >= self.settings.scan_depth
+                            {
+                                report
+                                    .unreadable
+                                    .push((path, format!("scan_depth limit at {depth}")));
                             } else {
                                 pending.push((path, depth + 1));
                             }
@@ -1831,9 +1876,18 @@ mod tests {
 
     #[test]
     fn classification_follows_the_extension() {
-        assert_eq!(classify_file(Path::new("a/movie.mkv")), Some(ConvertKind::Video));
-        assert_eq!(classify_file(Path::new("a/song.wav")), Some(ConvertKind::Audio));
-        assert_eq!(classify_file(Path::new("a/movie.iso")), Some(ConvertKind::DiscImage));
+        assert_eq!(
+            classify_file(Path::new("a/movie.mkv")),
+            Some(ConvertKind::Video)
+        );
+        assert_eq!(
+            classify_file(Path::new("a/song.wav")),
+            Some(ConvertKind::Audio)
+        );
+        assert_eq!(
+            classify_file(Path::new("a/movie.iso")),
+            Some(ConvertKind::DiscImage)
+        );
         assert_eq!(classify_file(Path::new("a/notes.txt")), None);
     }
 
@@ -1865,9 +1919,15 @@ mod tests {
         let second = dir.join("second.bin");
         fs::write(&first, &bytes).unwrap();
         fs::write(&second, &bytes).unwrap();
-        assert_eq!(content_fingerprint(&first).unwrap(), content_fingerprint(&second).unwrap());
+        assert_eq!(
+            content_fingerprint(&first).unwrap(),
+            content_fingerprint(&second).unwrap()
+        );
         fs::write(&second, b"different").unwrap();
-        assert_ne!(content_fingerprint(&first).unwrap(), content_fingerprint(&second).unwrap());
+        assert_ne!(
+            content_fingerprint(&first).unwrap(),
+            content_fingerprint(&second).unwrap()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2001,8 +2061,7 @@ mod tests {
         fs::write(&movie, b"movie bytes").unwrap();
         let output_dir = dir.join("converted");
         fs::create_dir_all(&output_dir).unwrap();
-        let mut queue =
-            ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
         let scanner = WatchScanner::new(test_settings(watched.clone(), output_dir));
         let first = scanner.scan(&mut queue).unwrap();
         assert_eq!(first.enqueued.len(), 1);
@@ -2053,15 +2112,35 @@ mod tests {
 
         let held = scanner.scan(&mut queue).unwrap();
         let movie_canon = fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone());
-        assert_eq!(held.settling, vec![movie_canon], "nested write must hold settle: {held:?}");
-        assert!(held.enqueued.is_empty(), "growing DVD folder must not enqueue: {held:?}");
-        assert_eq!(held.finished, 0, "growing DVD folder is not finished: {held:?}");
+        assert_eq!(
+            held.settling,
+            vec![movie_canon],
+            "nested write must hold settle: {held:?}"
+        );
+        assert!(
+            held.enqueued.is_empty(),
+            "growing DVD folder must not enqueue: {held:?}"
+        );
+        assert_eq!(
+            held.finished, 0,
+            "growing DVD folder is not finished: {held:?}"
+        );
 
         std::thread::sleep(std::time::Duration::from_millis(settle_ms + 100));
         let ready = scanner.scan(&mut queue).unwrap();
-        assert!(ready.settling.is_empty(), "settled DVD folder should release: {ready:?}");
-        assert_eq!(ready.enqueued.len(), 1, "settled DVD folder should enqueue: {ready:?}");
-        assert_eq!(ready.finished, 1, "settled DVD folder should count finished: {ready:?}");
+        assert!(
+            ready.settling.is_empty(),
+            "settled DVD folder should release: {ready:?}"
+        );
+        assert_eq!(
+            ready.enqueued.len(),
+            1,
+            "settled DVD folder should enqueue: {ready:?}"
+        );
+        assert_eq!(
+            ready.finished, 1,
+            "settled DVD folder should count finished: {ready:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2087,12 +2166,19 @@ mod tests {
 
         let held = scanner.scan(&mut queue).unwrap();
         let movie_canon = fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone());
-        assert_eq!(held.partial, vec![movie_canon], "nested .part must hold disc: {held:?}");
+        assert_eq!(
+            held.partial,
+            vec![movie_canon],
+            "nested .part must hold disc: {held:?}"
+        );
         assert!(held.enqueued.is_empty());
 
         fs::rename(&partial_vob, video_ts.join("VTS_01_1.VOB")).unwrap();
         let ready = scanner.scan(&mut queue).unwrap();
-        assert!(ready.partial.is_empty(), "released VOB should scan clean: {ready:?}");
+        assert!(
+            ready.partial.is_empty(),
+            "released VOB should scan clean: {ready:?}"
+        );
         assert_eq!(ready.enqueued.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2195,7 +2281,10 @@ mod tests {
         assert_eq!(r1.cached, 0, "{r1:?}");
         assert_eq!(r1.reconciled, 0, "{r1:?}");
         assert_eq!(r1.enqueued.len(), 2, "{r1:?}");
-        assert!(cache_path.is_file(), "persistent fingerprint cache should be written");
+        assert!(
+            cache_path.is_file(),
+            "persistent fingerprint cache should be written"
+        );
 
         // Scan 2 within reconcile_interval_ms: both fingerprints served from cache.
         let p2 = scanner
@@ -2235,7 +2324,11 @@ mod tests {
         assert_eq!(r4.hashed, 2, "{r4:?}");
         assert_eq!(r4.cached, 0, "{r4:?}");
         assert_eq!(r4.reconciled, 0, "{r4:?}");
-        assert_eq!(r4.enqueued.len(), 2, "changed files must enqueue new jobs: {r4:?}");
+        assert_eq!(
+            r4.enqueued.len(),
+            2,
+            "changed files must enqueue new jobs: {r4:?}"
+        );
 
         // Once reconcile_interval_ms elapses, cached entries are reconciled.
         let p5 = reloaded
@@ -2354,9 +2447,17 @@ mod tests {
         let dot_file_c = fs::canonicalize(&dot_file).unwrap_or(dot_file);
         let dot_dir_c = fs::canonicalize(&dot_dir).unwrap_or(dot_dir);
         let dot_dvd_c = fs::canonicalize(&dot_dvd).unwrap_or(dot_dvd);
-        assert_eq!(report.enqueued.len(), 1, "only visible.mkv should enqueue: {report:?}");
+        assert_eq!(
+            report.enqueued.len(),
+            1,
+            "only visible.mkv should enqueue: {report:?}"
+        );
         assert_eq!(report.finished, 1, "{report:?}");
-        assert_eq!(report.partial.len(), 3, "dot-hidden entries must be skipped: {report:?}");
+        assert_eq!(
+            report.partial.len(),
+            3,
+            "dot-hidden entries must be skipped: {report:?}"
+        );
         assert!(report.partial.contains(&dot_file_c), "{report:?}");
         assert!(report.partial.contains(&dot_dir_c), "{report:?}");
         assert!(report.partial.contains(&dot_dvd_c), "{report:?}");
@@ -2394,9 +2495,18 @@ mod tests {
         disc_os_ffi::fs::set_hidden_attribute(&hidden_subdir, true).unwrap();
         disc_os_ffi::fs::set_hidden_attribute(&hidden_dvd, true).unwrap();
 
-        assert!(is_partial(&hidden_file), "Windows-hidden file must be excluded");
-        assert!(is_partial(&hidden_subdir), "Windows-hidden folder must be excluded");
-        assert!(is_partial(&hidden_dvd), "Windows-hidden DVD folder must be excluded");
+        assert!(
+            is_partial(&hidden_file),
+            "Windows-hidden file must be excluded"
+        );
+        assert!(
+            is_partial(&hidden_subdir),
+            "Windows-hidden folder must be excluded"
+        );
+        assert!(
+            is_partial(&hidden_dvd),
+            "Windows-hidden DVD folder must be excluded"
+        );
         assert!(!is_partial(&visible), "visible file must not be excluded");
 
         let scanner = WatchScanner::new(test_settings(watched, output_dir));
@@ -2407,9 +2517,17 @@ mod tests {
         let hidden_subdir_c =
             fs::canonicalize(&hidden_subdir).unwrap_or_else(|_| hidden_subdir.clone());
         let hidden_dvd_c = fs::canonicalize(&hidden_dvd).unwrap_or_else(|_| hidden_dvd.clone());
-        assert_eq!(first.enqueued.len(), 1, "only visible.mkv should enqueue: {first:?}");
+        assert_eq!(
+            first.enqueued.len(),
+            1,
+            "only visible.mkv should enqueue: {first:?}"
+        );
         assert_eq!(first.finished, 1, "{first:?}");
-        assert_eq!(first.partial.len(), 3, "hidden entries must be skipped: {first:?}");
+        assert_eq!(
+            first.partial.len(),
+            3,
+            "hidden entries must be skipped: {first:?}"
+        );
         assert!(first.partial.contains(&hidden_file_c), "{first:?}");
         assert!(first.partial.contains(&hidden_subdir_c), "{first:?}");
         assert!(first.partial.contains(&hidden_dvd_c), "{first:?}");
@@ -2421,7 +2539,10 @@ mod tests {
 
         assert!(!is_partial(&hidden_file));
         let second = scanner.scan(&mut queue).unwrap();
-        assert!(second.partial.is_empty(), "unhidden entries must scan clean: {second:?}");
+        assert!(
+            second.partial.is_empty(),
+            "unhidden entries must scan clean: {second:?}"
+        );
         assert_eq!(
             second.enqueued.len(),
             3,

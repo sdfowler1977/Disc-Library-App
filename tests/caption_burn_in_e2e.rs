@@ -15,59 +15,59 @@
 use disc_library::capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-#[path = "../src/media_pipeline/types.rs"]
-pub mod types;
-#[path = "../src/overrides.rs"]
-pub mod overrides;
-#[path = "../src/media_pipeline/metadata.rs"]
-pub mod metadata;
-#[path = "../src/media_pipeline/compute.rs"]
-pub mod compute;
-#[path = "../src/media_pipeline/h264_cabac.rs"]
-pub mod h264_cabac;
-#[path = "../src/media_pipeline/h264_deblock.rs"]
-pub mod h264_deblock;
-#[path = "../src/media_pipeline/h264.rs"]
-pub mod h264;
+#[path = "../src/media_pipeline/aac.rs"]
+pub mod aac;
+#[path = "../src/media_pipeline/aac_lc.rs"]
+pub mod aac_lc;
+#[path = "../src/media_pipeline/ac3.rs"]
+pub mod ac3;
+#[path = "../src/media_pipeline/analysis.rs"]
+pub mod analysis;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+pub mod av1;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_cdf.rs"]
 pub mod av1_cdf;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_dsp.rs"]
 pub mod av1_dsp;
-#[allow(dead_code)]
-#[path = "../src/media_pipeline/av1.rs"]
-pub mod av1;
+#[path = "../src/media_pipeline/compute.rs"]
+pub mod compute;
+#[path = "../src/media_pipeline/containers.rs"]
+pub mod containers;
+#[path = "../src/media_pipeline/h264.rs"]
+pub mod h264;
+#[path = "../src/media_pipeline/h264_cabac.rs"]
+pub mod h264_cabac;
+#[path = "../src/media_pipeline/h264_deblock.rs"]
+pub mod h264_deblock;
 #[path = "../src/media_pipeline/hardware_decode.rs"]
 pub mod hardware_decode;
-#[path = "../src/media_pipeline/aac_lc.rs"]
-pub mod aac_lc;
-#[path = "../src/media_pipeline/aac.rs"]
-pub mod aac;
+#[path = "../src/media_pipeline/legacy.rs"]
+pub mod legacy;
+#[path = "../src/media_pipeline/metadata.rs"]
+pub mod metadata;
 #[path = "../src/media_pipeline/mp2.rs"]
 pub mod mp2;
 #[path = "../src/media_pipeline/mp4.rs"]
 pub mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/overrides.rs"]
+pub mod overrides;
 #[path = "../src/media_pipeline/picture_clock.rs"]
 pub mod picture_clock;
+#[path = "../src/media_pipeline/profile.rs"]
+pub mod profile;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
 #[path = "../src/media_pipeline/source.rs"]
 pub mod source;
-#[path = "../src/media_pipeline/containers.rs"]
-pub mod containers;
-#[path = "../src/media_pipeline/profile.rs"]
-pub mod profile;
-#[path = "../src/media_pipeline/legacy.rs"]
-pub mod legacy;
-#[path = "../src/media_pipeline/analysis.rs"]
-pub mod analysis;
-#[path = "../src/media_pipeline/ac3.rs"]
-pub mod ac3;
 #[path = "../src/media_pipeline/transport.rs"]
 pub mod transport;
+#[path = "../src/media_pipeline/types.rs"]
+pub mod types;
 mod media_pipeline {
     pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
 
@@ -274,33 +274,27 @@ fn write_recording(dir: &Path) -> PathBuf {
     let a_enc = aac::AacEncoder::new(rate, channels, 128);
     let asc = a_enc.audio_specific_config();
     let track = writer.add_audio(mp4::AudioTrackSpec::aac(
-        "Sound 1",
-        *b"eng",
-        rate,
-        channels,
-        asc,
+        "Sound 1", *b"eng", rate, channels, asc,
     ));
     let duration_secs = VIDEO_FRAMES as f64 / f64::from(VIDEO_FPS);
     let total_frames = ((duration_secs * f64::from(rate)).round() as usize).max(2048);
     let mut pcm = Vec::with_capacity(total_frames * usize::from(channels));
     for n in 0..total_frames {
-        let s = ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / rate as f32).sin() * 18_000.0)
-            as i16;
+        let s =
+            ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / rate as f32).sin() * 18_000.0) as i16;
         for _ in 0..channels {
             pcm.push(s);
         }
     }
     let mut stream = aac::AacPcmStream::new(a_enc);
     for pkt in stream.push(&pcm) {
-        writer
-            .set_audio_frame_samples(track, pkt.samples_per_channel as u32);
+        writer.set_audio_frame_samples(track, pkt.samples_per_channel as u32);
         writer
             .write_audio_sample(track, &pkt.data)
             .expect("audio sample written");
     }
     for pkt in stream.finish() {
-        writer
-            .set_audio_frame_samples(track, pkt.samples_per_channel as u32);
+        writer.set_audio_frame_samples(track, pkt.samples_per_channel as u32);
         writer
             .write_audio_sample(track, &pkt.data)
             .expect("tail audio sample written");
@@ -330,7 +324,10 @@ fn read_picture(path: &Path) -> (u32, u32, Vec<(u8, u8, u8)>) {
     );
     let width: u32 = tokens[1].parse().unwrap();
     let height: u32 = tokens[2].parse().unwrap();
-    assert_eq!(tokens[3], "255", "the operation wrote a picture at another peak");
+    assert_eq!(
+        tokens[3], "255",
+        "the operation wrote a picture at another peak"
+    );
     at += 1;
     let need = width as usize * height as usize;
     assert_eq!(
@@ -555,8 +552,14 @@ fn decode_cea_decodes_a_six_oh_eight_capture() {
     assert_eq!(receipt["source_kind"], json!("cea608"));
     assert_eq!(receipt["cue_count"], json!(1));
     let text = fs::read_to_string(&output).unwrap();
-    assert!(text.contains("WHAT"), "the decoded sidecar carries the cue: {text}");
-    assert!(text.contains("00:00:01,030"), "the decoded sidecar keeps the time: {text}");
+    assert!(
+        text.contains("WHAT"),
+        "the decoded sidecar carries the cue: {text}"
+    );
+    assert!(
+        text.contains("00:00:01,030"),
+        "the decoded sidecar keeps the time: {text}"
+    );
     assert_eq!(
         receipt["sha256"],
         sha256_hex(&fs::read(&output).unwrap()),
@@ -581,8 +584,14 @@ fn decode_cea_decodes_a_seven_oh_eight_capture() {
     assert_eq!(receipt["source_kind"], json!("cea708"));
     assert_eq!(receipt["cue_count"], json!(1));
     let text = fs::read_to_string(dir.join("decoded.vtt")).unwrap();
-    assert!(text.starts_with("WEBVTT"), "the decoded sidecar is WebVTT: {text}");
-    assert!(text.contains("OK"), "the decoded sidecar carries the cue: {text}");
+    assert!(
+        text.starts_with("WEBVTT"),
+        "the decoded sidecar is WebVTT: {text}"
+    );
+    assert!(
+        text.contains("OK"),
+        "the decoded sidecar carries the cue: {text}"
+    );
 }
 
 #[test]
@@ -598,7 +607,10 @@ fn decode_cea_refuses_a_plain_sidecar_and_an_mp4_output() {
             "format": "srt",
         }),
     );
-    assert!(refusal.contains("CEA"), "the refusal names the capture: {refusal}");
+    assert!(
+        refusal.contains("CEA"),
+        "the refusal names the capture: {refusal}"
+    );
     let capture = write_cea608_capture(dir.path());
     let refusal = refused(
         dir.path(),
@@ -609,7 +621,10 @@ fn decode_cea_refuses_a_plain_sidecar_and_an_mp4_output() {
             "format": "mp4",
         }),
     );
-    assert!(refusal.contains("mp4"), "the refusal names the format: {refusal}");
+    assert!(
+        refusal.contains("mp4"),
+        "the refusal names the format: {refusal}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +800,10 @@ fn inject_muxes_captions_and_carries_the_recording() {
             found_second = true;
         }
     }
-    assert!(found_first && found_second, "both cues ride in the caption track");
+    assert!(
+        found_first && found_second,
+        "both cues ride in the caption track"
+    );
 }
 
 #[test]
@@ -828,9 +846,8 @@ fn inject_writes_sidecars_in_every_format() {
             }),
         );
         assert_eq!(receipt["output_format"], json!(format));
-        let text = fs::read_to_string(&output).unwrap_or_else(|error| {
-            panic!("{}: {error}", output.display())
-        });
+        let text = fs::read_to_string(&output)
+            .unwrap_or_else(|error| panic!("{}: {error}", output.display()));
         assert!(!text.is_empty(), "the {format} sidecar is written");
         match format {
             "srt" => assert!(text.contains("FIRST CAPTION")),
@@ -871,7 +888,10 @@ fn path_safety_and_overwrite_rules() {
             "height": 48,
         }),
     );
-    assert!(refusal.contains(".."), "the refusal names the traversal: {refusal}");
+    assert!(
+        refusal.contains(".."),
+        "the refusal names the traversal: {refusal}"
+    );
     // An existing output is refused until overwrite is allowed.
     let output = dir.join("picture.ppm");
     let request = json!({
@@ -884,7 +904,10 @@ fn path_safety_and_overwrite_rules() {
     });
     operation(dir.path(), request.clone());
     let refusal = refused(dir.path(), request.clone());
-    assert!(refusal.contains("overwrite"), "the refusal names the rule: {refusal}");
+    assert!(
+        refusal.contains("overwrite"),
+        "the refusal names the rule: {refusal}"
+    );
     // With overwrite the picture is replaced.
     let mut replaced_request = request.clone();
     replaced_request["overwrite"] = json!(true);
@@ -914,7 +937,10 @@ fn path_safety_and_overwrite_rules() {
                 "height": 48,
             }),
         );
-        assert!(refusal.contains("symlink"), "the refusal names the link: {refusal}");
+        assert!(
+            refusal.contains("symlink"),
+            "the refusal names the link: {refusal}"
+        );
     }
 }
 
@@ -1183,7 +1209,10 @@ fn the_operations_widget_carries_the_operation() {
         "overwrite",
         "yolo",
     ] {
-        assert!(fields.contains(&field), "the widget carries {field}: {entry}");
+        assert!(
+            fields.contains(&field),
+            "the widget carries {field}: {entry}"
+        );
     }
 }
 
@@ -1229,7 +1258,10 @@ fn burn_produces_burned_video_embedded_mp4_subtitle_and_sidecar_set_simultaneous
     assert_eq!(video_track.sizes.len(), VIDEO_FRAMES);
     let audio_track = tracks.iter().find(|t| t.is_audio()).expect("audio track");
     assert!(!audio_track.sizes.is_empty());
-    let sub_track = tracks.iter().find(|t| t.is_subtitle()).expect("embedded subtitle track");
+    let sub_track = tracks
+        .iter()
+        .find(|t| t.is_subtitle())
+        .expect("embedded subtitle track");
 
     // Decode frame 25 (t = 1000 ms, when "FIRST CAPTION" is on screen) and
     // verify high-luma burned pixels appear in the bottom caption band compared
@@ -1281,7 +1313,10 @@ fn burn_produces_burned_video_embedded_mp4_subtitle_and_sidecar_set_simultaneous
             }
         }
     }
-    assert!(found_first && found_second, "embedded subtitle track must carry both cues");
+    assert!(
+        found_first && found_second,
+        "embedded subtitle track must carry both cues"
+    );
 
     // Verify all four requested sidecars were written simultaneously.
     let sidecars = receipt["sidecars"].as_array().expect("sidecar receipts");
@@ -1290,8 +1325,14 @@ fn burn_produces_burned_video_embedded_mp4_subtitle_and_sidecar_set_simultaneous
         assert_eq!(sidecars[idx]["format"], json!(fmt));
         let path = PathBuf::from(sidecars[idx]["output"].as_str().unwrap());
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("FIRST CAPTION"), "{fmt} sidecar missing FIRST CAPTION: {text}");
-        assert!(text.contains("SECOND CAPTION"), "{fmt} sidecar missing SECOND CAPTION: {text}");
+        assert!(
+            text.contains("FIRST CAPTION"),
+            "{fmt} sidecar missing FIRST CAPTION: {text}"
+        );
+        assert!(
+            text.contains("SECOND CAPTION"),
+            "{fmt} sidecar missing SECOND CAPTION: {text}"
+        );
         assert_eq!(sidecars[idx]["sha256"], sha256_hex(text.as_bytes()));
     }
 }
@@ -1318,10 +1359,7 @@ fn burn_mov_with_separate_embedded_mp4_and_comma_sidecars() {
     );
     assert_eq!(receipt["output_format"], json!("mov"));
     assert_eq!(receipt["frames"], json!(VIDEO_FRAMES as u64));
-    assert_eq!(
-        receipt["embedded_output"]["subtitle_samples"],
-        json!(2)
-    );
+    assert_eq!(receipt["embedded_output"]["subtitle_samples"], json!(2));
     assert!(burned_mov.is_file());
     assert!(embedded_mp4.is_file());
     assert!(sidecar_dir.join("burned.srt").is_file());
@@ -1348,7 +1386,10 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
             "overwrite": true,
         }),
     );
-    assert!(err.contains("same file"), "must report path collision: {err}");
+    assert!(
+        err.contains("same file"),
+        "must report path collision: {err}"
+    );
     assert_eq!(
         sha256_hex(&fs::read(&video).expect("video input must remain intact")),
         original_sha,
@@ -1368,7 +1409,10 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
             "overwrite": true,
         }),
     );
-    assert!(err.contains("same file"), "must detect ./ equivalent collision: {err}");
+    assert!(
+        err.contains("same file"),
+        "must detect ./ equivalent collision: {err}"
+    );
     assert_eq!(sha256_hex(&fs::read(&video).unwrap()), original_sha);
 
     // 3. Symlinked parent directory alias with overwrite=true MUST be refused.
@@ -1396,7 +1440,10 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
                 "overwrite": true,
             }),
         );
-        assert!(err.contains("same file"), "must detect symlinked-parent collision: {err}");
+        assert!(
+            err.contains("same file"),
+            "must detect symlinked-parent collision: {err}"
+        );
         assert_eq!(sha256_hex(&fs::read(&video).unwrap()), original_sha);
     }
 
@@ -1414,7 +1461,10 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
             "overwrite": true,
         }),
     );
-    assert!(err.contains("same file"), "must detect hard-link collision: {err}");
+    assert!(
+        err.contains("same file"),
+        "must detect hard-link collision: {err}"
+    );
     assert_eq!(sha256_hex(&fs::read(&video).unwrap()), original_sha);
     assert_eq!(sha256_hex(&fs::read(&hard_video).unwrap()), original_sha);
 
@@ -1438,7 +1488,9 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
     );
     assert!(!err.is_empty());
     assert_eq!(
-        sha256_hex(&fs::read(&existing_out).expect("existing output must survive failed overwrite")),
+        sha256_hex(
+            &fs::read(&existing_out).expect("existing output must survive failed overwrite")
+        ),
         keep_sha,
         "staged MP4 publication must preserve pre-existing output when muxing fails"
     );
@@ -1503,8 +1555,12 @@ fn live_caption_rpc_session_ingests_cea_packets_and_emits_mp4_and_sidecars() {
 
     let tracks = mp4::read_tracks(&out_mp4).unwrap();
     assert_eq!(tracks.iter().filter(|t| t.is_subtitle()).count(), 1);
-    assert!(fs::read_to_string(dir.join("live_embedded.srt")).unwrap().contains("WHAT"));
-    assert!(fs::read_to_string(dir.join("live_embedded.vtt")).unwrap().contains("WHAT"));
+    assert!(fs::read_to_string(dir.join("live_embedded.srt"))
+        .unwrap()
+        .contains("WHAT"));
+    assert!(fs::read_to_string(dir.join("live_embedded.vtt"))
+        .unwrap()
+        .contains("WHAT"));
 }
 
 #[test]
@@ -1559,7 +1615,10 @@ fn settings_set(dir: &Path, value: &str) -> std::process::Output {
 }
 
 fn settings_get(dir: &Path) -> Value {
-    let output = process(dir).args(["--settings-get", "caption_burn_in"]).output().unwrap();
+    let output = process(dir)
+        .args(["--settings-get", "caption_burn_in"])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "the registry reads the setting: {}",
@@ -1651,7 +1710,10 @@ fn one_shot_cli_live_caption_session_persists_across_processes_and_flushes_real_
     assert_eq!(started["live"]["runtime"], json!("persisted"));
     assert_eq!(started["live"]["capture_attached"], json!(false));
     let state_file = PathBuf::from(started["live"]["state_file"].as_str().unwrap());
-    assert!(state_file.is_file(), "persisted live session state must exist on disk");
+    assert!(
+        state_file.is_file(),
+        "persisted live session state must exist on disk"
+    );
 
     // Process 2: check status via shorthand CLI syntax after Process 1 exited.
     let status_out = process(dir.path())
@@ -1714,8 +1776,14 @@ fn one_shot_cli_live_caption_session_persists_across_processes_and_flushes_real_
             "overwrite": true,
         }),
     );
-    assert!(err.contains("same file"), "collision must be refused: {err}");
-    let still_active = operation(dir.path(), json!({"action": "live_status", "timestamp_ms": 1100}));
+    assert!(
+        err.contains("same file"),
+        "collision must be refused: {err}"
+    );
+    let still_active = operation(
+        dir.path(),
+        json!({"action": "live_status", "timestamp_ms": 1100}),
+    );
     assert_eq!(still_active["live"]["active"], json!(true));
     assert_eq!(still_active["live"]["visible"][0]["text"], json!("LIVE"));
 
@@ -1736,12 +1804,19 @@ fn one_shot_cli_live_caption_session_persists_across_processes_and_flushes_real_
     assert_eq!(stopped["persisted_cleared"], json!(true));
     assert_eq!(stopped["cue_count"], json!(1));
     assert_eq!(stopped["embedded_output"]["subtitle_samples"], json!(1));
-    assert!(!state_file.exists(), "live_stop must remove persisted session state");
+    assert!(
+        !state_file.exists(),
+        "live_stop must remove persisted session state"
+    );
 
     let tracks = mp4::read_tracks(&out_mp4).unwrap();
     assert_eq!(tracks.iter().filter(|t| t.is_subtitle()).count(), 1);
-    assert!(fs::read_to_string(dir.join("cli_live_embedded.srt")).unwrap().contains("LIVE"));
-    assert!(fs::read_to_string(dir.join("cli_live_embedded.vtt")).unwrap().contains("LIVE"));
+    assert!(fs::read_to_string(dir.join("cli_live_embedded.srt"))
+        .unwrap()
+        .contains("LIVE"));
+    assert!(fs::read_to_string(dir.join("cli_live_embedded.vtt"))
+        .unwrap()
+        .contains("LIVE"));
 
     // Process 7: status is now truthfully inactive.
     let after_stop = operation(dir.path(), json!({"action": "live_status"}));
@@ -1782,7 +1857,11 @@ fn one_shot_cli_live_commands_route_to_running_serve_runtime_and_explicit_connec
     let explicit_conn = dir.join("explicit_runtime.conn");
     fs::write(
         &explicit_conn,
-        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key.trim()),
+        format!(
+            "http://127.0.0.1:{}/mcp\n{}\n",
+            server.port,
+            server.key.trim()
+        ),
     )
     .unwrap();
     let ingested = operation(
@@ -1828,7 +1907,10 @@ fn one_shot_cli_live_commands_route_to_running_serve_runtime_and_explicit_connec
             "connection": dead_conn.to_str().unwrap(),
         }),
     );
-    assert!(!dead_err.is_empty(), "unreachable explicit connection must fail");
+    assert!(
+        !dead_err.is_empty(),
+        "unreachable explicit connection must fail"
+    );
 
     // 4. Stop via one-shot CLI (auto-routed) and verify real media output +
     //    server transitions to inactive.
@@ -1848,7 +1930,9 @@ fn one_shot_cli_live_commands_route_to_running_serve_runtime_and_explicit_connec
     assert_eq!(stopped["was_active"], json!(true));
     assert_eq!(stopped["cue_count"], json!(1));
     assert!(out_mp4.is_file());
-    assert!(fs::read_to_string(dir.join("routed_live.srt")).unwrap().contains("WHAT"));
+    assert!(fs::read_to_string(dir.join("routed_live.srt"))
+        .unwrap()
+        .contains("WHAT"));
 
     let rpc_final = server.structured("caption_burn_in", json!({"action": "live_status"}));
     assert_eq!(rpc_final["live"]["active"], json!(false));
@@ -1930,7 +2014,11 @@ fn production_studio_recording_burns_live_captions_through_packet_sink_onto_real
             .as_str()
             .expect("capture_stop must return output path"),
     );
-    assert!(recorded_path.is_file(), "recorded MP4 must exist at {}", recorded_path.display());
+    assert!(
+        recorded_path.is_file(),
+        "recorded MP4 must exist at {}",
+        recorded_path.display()
+    );
 
     // Confirm live_status truthfully recorded burned frames and glyphs.
     let live_after = server.structured("caption_burn_in", json!({"action": "live_status"}));
@@ -1946,8 +2034,14 @@ fn production_studio_recording_burns_live_captions_through_packet_sink_onto_real
     // Decode the real recorded MP4 from disk and verify burned bright pixels,
     // embedded timed-text subtitle track, and companion sidecars!
     let tracks = mp4::read_tracks(&recorded_path).expect("real recorded MP4 parses");
-    let video_track = tracks.iter().find(|t| t.is_video()).expect("recorded video track");
-    assert!(!video_track.sizes.is_empty(), "recorded video track must carry frames");
+    let video_track = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("recorded video track");
+    assert!(
+        !video_track.sizes.is_empty(),
+        "recorded video track must carry frames"
+    );
     let sub_track = tracks
         .iter()
         .find(|t| t.is_subtitle())
@@ -1988,7 +2082,10 @@ fn production_studio_recording_burns_live_captions_through_packet_sink_onto_real
             }
         }
     }
-    assert!(found_sub, "recorded MP4 subtitle track must carry LIVE BURN");
+    assert!(
+        found_sub,
+        "recorded MP4 subtitle track must carry LIVE BURN"
+    );
 
     let srt_path = recorded_path.with_extension("srt");
     let vtt_path = recorded_path.with_extension("vtt");
@@ -2023,7 +2120,10 @@ fn burning_into_mp4_honors_low_requested_bitrate_without_silent_floor() {
     assert_eq!(receipt["output_format"], json!("mp4"));
     assert_eq!(receipt["burned"], json!(true));
     assert_eq!(receipt["video_samples"], json!(VIDEO_FRAMES as u64));
-    assert_eq!(receipt["sha256"], sha256_hex(&fs::read(&output_low).unwrap()));
+    assert_eq!(
+        receipt["sha256"],
+        sha256_hex(&fs::read(&output_low).unwrap())
+    );
 
     let tracks = mp4::read_tracks(&output_low).expect("low-bitrate burned MP4 reads back");
     let video_track = tracks.iter().find(|t| t.is_video()).expect("video track");
@@ -2089,8 +2189,7 @@ fn analysis_decodes_burned_h264_mp4_and_av1_mp4_through_hardware_decode() {
         analysis::count_decoded_frames(&burned).expect("analysis counts burned H.264 frames"),
         VIDEO_FRAMES as u64
     );
-    let decoded_h264 =
-        analysis::decode_video(&burned).expect("analysis decodes burned H.264 MP4");
+    let decoded_h264 = analysis::decode_video(&burned).expect("analysis decodes burned H.264 MP4");
     assert_eq!(decoded_h264.frames.len(), VIDEO_FRAMES);
     assert_eq!(
         (decoded_h264.width, decoded_h264.height),
@@ -2136,8 +2235,12 @@ fn analysis_decodes_burned_h264_mp4_and_av1_mp4_through_hardware_decode() {
     )
     .expect("create av01 MP4");
     writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
-    writer.write_video_sample(&tu0, true).expect("write av01 keyframe");
-    writer.write_video_sample(&tu1, false).expect("write av01 inter");
+    writer
+        .write_video_sample(&tu0, true)
+        .expect("write av01 keyframe");
+    writer
+        .write_video_sample(&tu1, false)
+        .expect("write av01 inter");
     writer.finish().expect("finish av01 MP4");
 
     assert_eq!(
@@ -2186,7 +2289,11 @@ fn build_annexb_ga94_sei_hex(triplets: &[[u8; 3]]) -> String {
             zeros = 0;
         }
         nal.push(byte);
-        zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
     }
     let mut hex = String::with_capacity(nal.len() * 2);
     for b in nal {
@@ -2292,8 +2399,12 @@ fn live_persisted_sei_stream_compacts_incrementally_and_survives_concurrent_rpc_
     );
     assert_eq!(stopped["was_active"], json!(true));
     assert_eq!(stopped["cue_count"], json!(1));
-    assert!(fs::read_to_string(dir.join("live_sei_embedded.srt")).unwrap().contains("SYNC"));
-    assert!(fs::read_to_string(dir.join("live_sei_embedded.vtt")).unwrap().contains("SYNC"));
+    assert!(fs::read_to_string(dir.join("live_sei_embedded.srt"))
+        .unwrap()
+        .contains("SYNC"));
+    assert!(fs::read_to_string(dir.join("live_sei_embedded.vtt"))
+        .unwrap()
+        .contains("SYNC"));
     let tracks = mp4::read_tracks(&out_mp4).unwrap();
     assert_eq!(tracks.iter().filter(|t| t.is_subtitle()).count(), 1);
     assert!(!dir.join("live_caption_session.json").exists());

@@ -331,7 +331,9 @@ fn u64_field(value: &Value, key: &str) -> Result<u64, String> {
 fn u32_field(value: &Value, key: &str) -> Result<u32, String> {
     match value.get(key).and_then(Value::as_u64) {
         Some(number) if number <= u64::from(u32::MAX) => Ok(number as u32),
-        _ => Err(format!("the recipe history file is missing the numeric field {key:?}")),
+        _ => Err(format!(
+            "the recipe history file is missing the numeric field {key:?}"
+        )),
     }
 }
 
@@ -405,9 +407,7 @@ impl RecipeHistory {
         let supporting = self
             .records
             .iter()
-            .filter(|record| {
-                fingerprint_distance(record.fingerprint, fingerprint) <= CLASS_RADIUS
-            })
+            .filter(|record| fingerprint_distance(record.fingerprint, fingerprint) <= CLASS_RADIUS)
             .count();
         if let Some((anchor, distance)) = self.nearest_class(fingerprint) {
             if distance <= CLASS_RADIUS {
@@ -421,8 +421,7 @@ impl RecipeHistory {
                             supporting_records: supporting,
                         };
                     }
-                    if let Some((record_distance, recipe)) =
-                        self.nearest_record_within(fingerprint)
+                    if let Some((record_distance, recipe)) = self.nearest_record_within(fingerprint)
                     {
                         return WarmStart {
                             recipe,
@@ -601,25 +600,18 @@ impl RecipeHistory {
         lines.push(format!("Recorded jobs: {}", report.record_count));
         lines.push(format!("Classes: {}", report.class_count));
         lines.push(format!("Fingerprint: {fingerprint}"));
-        lines.push(format!(
-            "Warm start basis: {}",
-            basis_name(warm.basis)
-        ));
-        lines.push(format!(
-            "Warm start distance: {}",
-            warm.nearest_distance
-        ));
+        lines.push(format!("Warm start basis: {}", basis_name(warm.basis)));
+        lines.push(format!("Warm start distance: {}", warm.nearest_distance));
         lines.push(format!(
             "Class anchor: {}",
-            warm
-                .class_anchor
+            warm.class_anchor
                 .map_or_else(|| "none".to_owned(), |anchor| anchor.to_string())
         ));
+        lines.push(format!("Supporting records: {}", warm.supporting_records));
         lines.push(format!(
-            "Supporting records: {}",
-            warm.supporting_records
+            "Product baseline: {}",
+            parameter_list(report.baseline)
         ));
-        lines.push(format!("Product baseline: {}", parameter_list(report.baseline)));
         if let Some(anchor) = warm.class_anchor {
             if let Some(class) = report.classes.iter().find(|class| class.anchor == anchor) {
                 lines.push(format!("Class default: {}", parameter_list(class.default)));
@@ -686,8 +678,7 @@ impl RecipeHistory {
     /// format marker is refused rather than guessed at; unknown extra fields
     /// are ignored, so a newer file still loads.
     pub fn load(path: &Path) -> Result<RecipeHistory, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let document: Value = serde_json::from_str(&text)
             .map_err(|e| format!("parse the recipe history file: {e}"))?;
         let format = document
@@ -707,9 +698,11 @@ impl RecipeHistory {
         for value in records {
             history.records.push(JobRecord {
                 fingerprint: u64_field(value, "fingerprint")?,
-                parameters: recipe_field(value.get("parameters").ok_or(
-                    "a record in the recipe history file carries no parameters object",
-                )?)?,
+                parameters: recipe_field(
+                    value.get("parameters").ok_or(
+                        "a record in the recipe history file carries no parameters object",
+                    )?,
+                )?,
                 quality_delta: f64_field(value, "quality_delta")?,
             });
         }
@@ -732,9 +725,14 @@ impl RecipeHistory {
             for observation in observations {
                 parsed.push(recipe_field(observation)?);
             }
-            history
-                .classes
-                .insert(anchor, ClassState { anchor, default, observations: parsed });
+            history.classes.insert(
+                anchor,
+                ClassState {
+                    anchor,
+                    default,
+                    observations: parsed,
+                },
+            );
         }
         Ok(history)
     }

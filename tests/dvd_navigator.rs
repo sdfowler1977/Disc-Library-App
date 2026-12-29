@@ -43,16 +43,14 @@ fn build_vts_ifo(pgcs: &[PgcSpec]) -> Vec<u8> {
         let srp = pgcit_base + 8 + 8 * k;
         image[srp] = 0x81;
         let pgc_base = pgc_bases[k];
-        image[srp + 4..srp + 8]
-            .copy_from_slice(&((pgc_base - pgcit_base) as u32).to_be_bytes());
+        image[srp + 4..srp + 8].copy_from_slice(&((pgc_base - pgcit_base) as u32).to_be_bytes());
 
         image[pgc_base + 2] = spec.programs.len() as u8;
         image[pgc_base + 3] = spec.cells.len() as u8;
         let map_off = 0xECusize;
         image[pgc_base + 0xE6..pgc_base + 0xE8].copy_from_slice(&(map_off as u16).to_be_bytes());
         let cell_off = map_off + spec.programs.len();
-        image[pgc_base + 0xE8..pgc_base + 0xEA]
-            .copy_from_slice(&(cell_off as u16).to_be_bytes());
+        image[pgc_base + 0xE8..pgc_base + 0xEA].copy_from_slice(&(cell_off as u16).to_be_bytes());
         for (i, &v) in spec.programs.iter().enumerate() {
             image[pgc_base + map_off + i] = v;
         }
@@ -194,9 +192,18 @@ fn multi_angle_cell_filtering_selects_one_cell_per_block() {
     // Angle one is the feature path; angles two and three swap in their own
     // cell while every ordinary cell stays in place.
     assert_eq!(pgc.playback_path().expect("path"), vec![0, 1, 2, 5, 6]);
-    assert_eq!(pgc.cells_for_angle(1).expect("angle 1"), vec![0, 1, 2, 5, 6]);
-    assert_eq!(pgc.cells_for_angle(2).expect("angle 2"), vec![0, 1, 3, 5, 6]);
-    assert_eq!(pgc.cells_for_angle(3).expect("angle 3"), vec![0, 1, 4, 5, 6]);
+    assert_eq!(
+        pgc.cells_for_angle(1).expect("angle 1"),
+        vec![0, 1, 2, 5, 6]
+    );
+    assert_eq!(
+        pgc.cells_for_angle(2).expect("angle 2"),
+        vec![0, 1, 3, 5, 6]
+    );
+    assert_eq!(
+        pgc.cells_for_angle(3).expect("angle 3"),
+        vec![0, 1, 4, 5, 6]
+    );
     assert!(pgc.cells_for_angle(0).is_err());
     assert!(pgc.cells_for_angle(4).is_err());
 
@@ -352,10 +359,7 @@ fn spu_rle_bitmap_decodes_with_highlight_and_alpha_controls() {
     assert!(spu.highlighted);
     assert_eq!(spu.start_ms, 1024);
     assert_eq!(spu.end_ms, 1024);
-    assert_eq!(
-        (spu.x, spu.y, spu.width, spu.height),
-        (0, 0, 4, 2)
-    );
+    assert_eq!((spu.x, spu.y, spu.width, spu.height), (0, 0, 4, 2));
     assert!(!spu.is_8bit);
 
     // The control-sequence colormap and alpha survive decoding.
@@ -422,9 +426,7 @@ fn spu_rle_deinterlaces_top_and_bottom_fields() {
     assert!(!spu.highlighted);
     assert_eq!(
         spu.bitmap,
-        vec![
-            2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1
-        ]
+        vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1]
     );
 }
 

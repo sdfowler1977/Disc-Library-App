@@ -105,11 +105,22 @@ impl WindowCaptureMethod {
     pub fn available_for_platform() -> &'static [Self] {
         #[cfg(windows)]
         {
-            &[Self::Auto, Self::Wgc, Self::DxgiDwm, Self::BitBlt, Self::PrintWindow]
+            &[
+                Self::Auto,
+                Self::Wgc,
+                Self::DxgiDwm,
+                Self::BitBlt,
+                Self::PrintWindow,
+            ]
         }
         #[cfg(target_os = "linux")]
         {
-            &[Self::Auto, Self::WaylandPipeWire, Self::X11Composite, Self::X11XImage]
+            &[
+                Self::Auto,
+                Self::WaylandPipeWire,
+                Self::X11Composite,
+                Self::X11XImage,
+            ]
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -190,7 +201,9 @@ where
                 Err(err) => last_err = err,
             }
         }
-        return Err(format!("All automatic window capture methods failed: {last_err}"));
+        return Err(format!(
+            "All automatic window capture methods failed: {last_err}"
+        ));
     }
 
     let (effective, target_fallback) = requested.resolve_for_target(is_window);
@@ -198,11 +211,13 @@ where
         Ok(val) => Ok((val, effective, target_fallback)),
         Err(primary_err) => {
             let reason_prefix = match target_fallback {
-                Some(ref tf) => format!(
-                    "{tf}; '{}' also failed ({primary_err})",
-                    effective.as_str()
+                Some(ref tf) => {
+                    format!("{tf}; '{}' also failed ({primary_err})", effective.as_str())
+                }
+                None => format!(
+                    "requested '{}' unavailable ({primary_err})",
+                    requested.as_str()
                 ),
-                None => format!("requested '{}' unavailable ({primary_err})", requested.as_str()),
             };
             for &candidate in default_chain {
                 if candidate == requested || candidate == effective {
@@ -314,7 +329,12 @@ pub struct CaptureRect {
 
 impl CaptureRect {
     pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Drop odd width/height bits; every encoder in the engine needs even planes.
@@ -342,7 +362,12 @@ impl CaptureRect {
         let bottom = (i64::from(self.y) + i64::from(self.height))
             .min(i64::from(other.y) + i64::from(other.height));
         if right > x && bottom > y {
-            Some(Self::new(x as i32, y as i32, (right - x) as u32, (bottom - y) as u32))
+            Some(Self::new(
+                x as i32,
+                y as i32,
+                (right - x) as u32,
+                (bottom - y) as u32,
+            ))
         } else {
             None
         }
@@ -420,7 +445,12 @@ pub fn clamp_rect_to_screen(rect: CaptureRect, screen: CaptureRect) -> Option<Ca
     if width < 2 || height < 2 {
         return None;
     }
-    Some(CaptureRect::new(intersected.x, intersected.y, width, height))
+    Some(CaptureRect::new(
+        intersected.x,
+        intersected.y,
+        width,
+        height,
+    ))
 }
 
 /// Determine the virtual-desktop bounding rectangle backed by the X11 root
@@ -709,7 +739,8 @@ impl WindowObserver {
     pub fn changed(&mut self) -> WindowChange {
         let current = game_target(&self.id);
         #[cfg(target_os = "linux")]
-        let change = platform::observer_delta(&mut self.display, &self.id, current.as_ref(), &self.last);
+        let change =
+            platform::observer_delta(&mut self.display, &self.id, current.as_ref(), &self.last);
         #[cfg(not(target_os = "linux"))]
         let change = platform::observer_delta(current.as_ref(), &self.last);
         if let Some(current) = current {
@@ -975,7 +1006,10 @@ pub fn is_sdi_capture_name(name: &str) -> bool {
 
 /// Pair an OS SDI video capture device with its matching embedded audio capture
 /// device from the enumerated microphone/audio-capture list.
-pub fn pair_sdi_audio_device(video: &CameraInfo, audio_devices: &[CameraInfo]) -> Option<CameraInfo> {
+pub fn pair_sdi_audio_device(
+    video: &CameraInfo,
+    audio_devices: &[CameraInfo],
+) -> Option<CameraInfo> {
     let video_lower = video.name.trim().to_ascii_lowercase();
     let video_class = classify_sdi_vendor(&video.name);
     let mut best: Option<(u8, &CameraInfo)> = None;
@@ -1142,7 +1176,7 @@ pub fn capture_capabilities() -> CaptureCapabilities {
 mod platform {
     #![allow(non_snake_case)]
     use super::{CaptureRect, MonitorInfo, SdiDevice, WindowInfo};
-    use crate::capture_win::{BitmapInfoHeader, H, P, Rect};
+    use crate::capture_win::{BitmapInfoHeader, Rect, H, P};
     use crate::platform_win::wide;
 
     #[repr(C)]
@@ -1183,8 +1217,26 @@ mod platform {
         fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
         fn SelectObject(dc: H, obj: H) -> H;
         fn DeleteObject(obj: H) -> i32;
-        fn BitBlt(dst: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, rop: u32) -> i32;
-        fn GetDIBits(dc: H, bmp: H, start: u32, lines: u32, bits: P, bmi: *mut BitmapInfoHeader, usage: u32) -> i32;
+        fn BitBlt(
+            dst: H,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            src: H,
+            sx: i32,
+            sy: i32,
+            rop: u32,
+        ) -> i32;
+        fn GetDIBits(
+            dc: H,
+            bmp: H,
+            start: u32,
+            lines: u32,
+            bits: P,
+            bmi: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
     }
 
     #[link(name = "shcore")]
@@ -1199,7 +1251,12 @@ mod platform {
         fn GetProcAddress(lib: P, name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> P;
-        fn QueryFullProcessImageNameW(process: P, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: P,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
     use crate::win_kernel::CloseHandle;
@@ -1250,7 +1307,8 @@ mod platform {
             let mut dpi_y = 0u32;
             // SAFETY: hmon is the handle the system just handed to the callback;
             // GetDpiForMonitor writes two u32 outputs and returns an HRESULT.
-            let reported = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            let reported =
+                unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
             let (scale, dpi_x1000) = if reported == 0 && dpi_x > 0 {
                 (super::scale_from_dpi(dpi_x), dpi_x.saturating_mul(1000))
             } else {
@@ -1261,7 +1319,11 @@ mod platform {
             list.push(MonitorInfo {
                 id,
                 index,
-                name: if name.is_empty() { format!("Display {}", index + 1) } else { name },
+                name: if name.is_empty() {
+                    format!("Display {}", index + 1)
+                } else {
+                    name
+                },
                 bounds: CaptureRect::new(r.l, r.t, width, height),
                 primary: (info.dw_flags & 1) != 0,
                 scale_percent: scale,
@@ -1408,8 +1470,7 @@ mod platform {
                     if QueryFullProcessImageNameW(hproc, 0, img.as_mut_ptr(), &mut cap) != 0
                         && cap > 0
                     {
-                        let full =
-                            String::from_utf16_lossy(&img[..(cap as usize).min(img.len())]);
+                        let full = String::from_utf16_lossy(&img[..(cap as usize).min(img.len())]);
                         if let Some(stem) = std::path::Path::new(&full)
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -1476,7 +1537,9 @@ mod platform {
                 return Err("GDI bitmap creation failed".to_string());
             }
             let old = SelectObject(mem_dc, bmp);
-            let blt = BitBlt(mem_dc, 0, 0, width, height, screen_dc, rect.x, rect.y, SRCCOPY);
+            let blt = BitBlt(
+                mem_dc, 0, 0, width, height, screen_dc, rect.x, rect.y, SRCCOPY,
+            );
             let mut bmi = BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 width,
@@ -1491,7 +1554,15 @@ mod platform {
                 clr_important: 0,
             };
             if blt != 0 {
-                GetDIBits(mem_dc, bmp, 0, height as u32, out.as_mut_ptr() as P, &mut bmi, 0);
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    height as u32,
+                    out.as_mut_ptr() as P,
+                    &mut bmi,
+                    0,
+                );
             }
             SelectObject(mem_dc, old);
             DeleteObject(bmp);
@@ -1537,8 +1608,7 @@ mod platform {
                     let name = b"SetProcessDpiAwarenessContext\0";
                     let proc = GetProcAddress(user32, name.as_ptr());
                     if !proc.is_null() {
-                        let set: unsafe extern "system" fn(H) -> i32 =
-                            std::mem::transmute(proc);
+                        let set: unsafe extern "system" fn(H) -> i32 = std::mem::transmute(proc);
                         if set(PER_MONITOR_AWARE_V2) != 0 {
                             FreeLibrary(user32);
                             return true;
@@ -1582,10 +1652,8 @@ mod platform {
         let reader = open_capture_device(device).ok()?;
         let mut q = MfDeviceQuery::default();
         // MF_MT_VIDEO_TIMECODE / SMPTE ancillary timecode marker GUID.
-        const MF_MT_ORIGINAL_4CC: crate::media_mf::G =
-            g(0xd7be3fe0_2bc7_492d_b843_61a1919b70c3);
-        const MF_MT_MPEG2_FLAGS: crate::media_mf::G =
-            g(0x31e3991d_f701_4b2f_b426_8ae3bda9e04b);
+        const MF_MT_ORIGINAL_4CC: crate::media_mf::G = g(0xd7be3fe0_2bc7_492d_b843_61a1919b70c3);
+        const MF_MT_MPEG2_FLAGS: crate::media_mf::G = g(0x31e3991d_f701_4b2f_b426_8ae3bda9e04b);
         let _ = MF_MT_MPEG2_FLAGS;
         for idx in 0..128u32 {
             let Ok(Some(mt)) = reader.native_media_type(V, idx) else {
@@ -1723,13 +1791,18 @@ mod platform {
                 let nul = (0..=length as usize)
                     .position(|i| unsafe { *text.add(i) } == 0)
                     .unwrap_or(length as usize);
-                let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, nul) });
+                let name =
+                    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, nul) });
                 found.push(super::CameraInfo {
                     index: index as u32,
                     name: if name.is_empty() {
                         format!(
                             "{} {}",
-                            if kind == super::DeviceKind::Camera { "Camera" } else { "Microphone" },
+                            if kind == super::DeviceKind::Camera {
+                                "Camera"
+                            } else {
+                                "Microphone"
+                            },
                             index + 1
                         )
                     } else {
@@ -1755,7 +1828,11 @@ mod platform {
     /// Enumerate cameras and microphones through the OS media capture API.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |_, _| {});
-        found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID, |_, _| {}));
+        found.extend(enumerate_mf(
+            super::DeviceKind::Microphone,
+            AUDCAP_GUID,
+            |_, _| {},
+        ));
         found
     }
 
@@ -1811,7 +1888,9 @@ mod platform {
 
     /// Open one video capture device and keep its media source beside the
     /// reader, so the camera controls the source exposes stay reachable.
-    pub fn open_capture_source(device: &super::CameraInfo) -> Result<(P, crate::media_mf::C), String> {
+    pub fn open_capture_source(
+        device: &super::CameraInfo,
+    ) -> Result<(P, crate::media_mf::C), String> {
         use crate::media_mf::{g, C, G};
         const MEDIA_SOURCE: G = g(0x279a808d_aec7_40c8_9c6b_a6b492c78a66);
         let subtype = match device.kind {
@@ -1856,8 +1935,7 @@ mod platform {
     // The in-house window observer. A window event hook is installed out of
     // context, so the observer never enters the target process and never has
     // to share an address space with the game.
-    type WinEventProc =
-        unsafe extern "system" fn(H, u32, H, i32, H, u32, u32);
+    type WinEventProc = unsafe extern "system" fn(H, u32, H, i32, H, u32, u32);
 
     #[repr(C)]
     struct Point {
@@ -2011,7 +2089,10 @@ mod platform {
         // SAFETY: EnumWindows invokes game_window_cb once per top-level window
         // and the lparam outlives the synchronous enumeration.
         unsafe {
-            EnumWindows(game_window_cb, (&mut found as *mut Vec<super::GameTarget>) as isize);
+            EnumWindows(
+                game_window_cb,
+                (&mut found as *mut Vec<super::GameTarget>) as isize,
+            );
         }
         mark_fullscreen(&mut found);
         found
@@ -2028,8 +2109,8 @@ mod platform {
 
     pub fn observe_window(id: &str) -> super::R<super::WindowObserver> {
         let handle: u64 = id.parse().map_err(|_| format!("Unknown window '{id}'"))?;
-        let state = unsafe { read_target(handle as H) }
-            .ok_or_else(|| format!("Window '{id}' is gone"))?;
+        let state =
+            unsafe { read_target(handle as H) }.ok_or_else(|| format!("Window '{id}' is gone"))?;
         // SAFETY: the callback lives in this module and the hook is out of
         // context, so no target-process code is entered.
         let hook = unsafe {
@@ -2123,7 +2204,11 @@ mod platform {
         }
         let raw = x11::safe_XGetWindowPropertyRaw(display, win as x11::H, atom, 0, 1024, false, 0)?;
         if raw.format == 8 && !raw.data.is_empty() {
-            let end = raw.data.iter().position(|&b| b == 0).unwrap_or(raw.data.len());
+            let end = raw
+                .data
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw.data.len());
             let s = String::from_utf8_lossy(&raw.data[..end]).trim().to_owned();
             (!s.is_empty()).then_some(s)
         } else {
@@ -2320,7 +2405,10 @@ mod platform {
             self.bounds
         }
 
-        pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
+        pub fn capture_region_bgra(
+            &mut self,
+            rect: CaptureRect,
+        ) -> super::R<(usize, usize, Vec<u8>)> {
             let (w, h, mut bgra) = capture_region_on_display(self.display, self.root, rect)?;
             if self.options.capture_cursor {
                 let origin_x = rect.x.max(self.bounds.x);
@@ -2348,14 +2436,9 @@ mod platform {
             if attr.width < 2 || attr.height < 2 {
                 return Err(format!("X11 window {window_id} is unavailable"));
             }
-            let (wx, wy, _) = x11::safe_XTranslateCoordinates(
-                self.display,
-                window_id as x11::H,
-                self.root,
-                0,
-                0,
-            )
-            .unwrap_or((attr.x, attr.y, 0));
+            let (wx, wy, _) =
+                x11::safe_XTranslateCoordinates(self.display, window_id as x11::H, self.root, 0, 0)
+                    .unwrap_or((attr.x, attr.y, 0));
             let win_rect = rect_override.unwrap_or_else(|| {
                 CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32).even()
             });
@@ -2384,9 +2467,7 @@ mod platform {
             let (w, h, mut bgra, origin_x, origin_y, method_used, fallback_reason) =
                 if prefer_composite {
                     match try_composite() {
-                        Ok((w, h, bgra, ox, oy)) => {
-                            (w, h, bgra, ox, oy, M::X11Composite, None)
-                        }
+                        Ok((w, h, bgra, ox, oy)) => (w, h, bgra, ox, oy, M::X11Composite, None),
                         Err(err) => {
                             let (w, h, bgra) =
                                 capture_region_on_display(self.display, self.root, win_rect)?;
@@ -2469,7 +2550,11 @@ mod platform {
                 x11::safe_XGetWindowPropertyRaw(display, root, atom, 0, 16384, false, 0)
             {
                 if raw.format == 8 && !raw.data.is_empty() {
-                    let end = raw.data.iter().position(|&b| b == 0).unwrap_or(raw.data.len());
+                    let end = raw
+                        .data
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw.data.len());
                     let text = String::from_utf8_lossy(&raw.data[..end]);
                     if let Some(dpi_x1000) = super::parse_xft_dpi_from_resources(&text) {
                         return dpi_x1000;
@@ -2582,17 +2667,17 @@ mod platform {
         let mut used_ids: Vec<String> = Vec::with_capacity(entries.len());
         for entry in entries {
             let idx = found.len();
-            let id = super::stable_monitor_id(
-                &entry.raw_name,
-                &format!("x11-output-{idx}"),
-                &used_ids,
-            );
+            let id =
+                super::stable_monitor_id(&entry.raw_name, &format!("x11-output-{idx}"), &used_ids);
             used_ids.push(id.clone());
             found.push(MonitorInfo {
                 id,
                 index: idx,
                 name: if entry.raw_name.is_empty() {
-                    format!("X11 output ({}x{})", entry.bounds.width, entry.bounds.height)
+                    format!(
+                        "X11 output ({}x{})",
+                        entry.bounds.width, entry.bounds.height
+                    )
                 } else {
                     entry.raw_name
                 },
@@ -2619,9 +2704,8 @@ mod platform {
         {
             if raw.kind == 33 && raw.format == 32 {
                 for chunk in raw.data.chunks_exact(4) {
-                    let window = u64::from(u32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ]));
+                    let window =
+                        u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                     if let Some(window_info) = read_window(display, root, window, &monitors) {
                         found.push(window_info);
                     }
@@ -2769,8 +2853,7 @@ mod platform {
             for px in out.chunks_exact_mut(4) {
                 px[3] = 0xFF;
             }
-            let blitted =
-                composite_xwayland_tree(display, root, root as u64, clamped, &mut out, 0);
+            let blitted = composite_xwayland_tree(display, root, root as u64, clamped, &mut out, 0);
             if blitted == 0 {
                 return Err("X11 GetImage returned no readable pixels".to_string());
             }
@@ -2950,28 +3033,19 @@ mod platform {
             // class name is the one a desktop entry or a launcher uses.
             let mut parts = raw.data.split(|&byte| byte == 0);
             let instance = parts.next().unwrap_or_default();
-            let class = parts
-                .find(|part| !part.is_empty())
-                .unwrap_or(instance);
+            let class = parts.find(|part| !part.is_empty()).unwrap_or(instance);
             String::from_utf8_lossy(class).into_owned()
         })
         .unwrap_or_default();
         let pid_atom = atom(display, "_NET_WM_PID");
-        let pid = x11::safe_XGetWindowPropertyRaw(
-            display,
-            window as x11::H,
-            pid_atom,
-            0,
-            1,
-            false,
-            6,
-        )
-        .and_then(|raw| {
-            raw.data
-                .get(..4)
-                .map(|byte| u32::from_le_bytes([byte[0], byte[1], byte[2], byte[3]]))
-        })
-        .filter(|&pid| pid > 0);
+        let pid =
+            x11::safe_XGetWindowPropertyRaw(display, window as x11::H, pid_atom, 0, 1, false, 6)
+                .and_then(|raw| {
+                    raw.data
+                        .get(..4)
+                        .map(|byte| u32::from_le_bytes([byte[0], byte[1], byte[2], byte[3]]))
+                })
+                .filter(|&pid| pid > 0);
         let (origin_x, origin_y, _) =
             x11::safe_XTranslateCoordinates(display, window as x11::H, root, 0, 0)?;
         let bounds = CaptureRect::new(
@@ -3052,9 +3126,8 @@ mod platform {
         {
             if raw.kind == 33 && raw.format == 32 {
                 for chunk in raw.data.chunks_exact(4) {
-                    let window = u64::from(u32::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3],
-                    ]));
+                    let window =
+                        u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                     if let Some(target) =
                         read_game_target(display, root, window, &monitors, focused)
                     {
@@ -3178,7 +3251,11 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
     #[cfg(windows)]
     {
         let monitors = platform::enumerate_monitors();
-        if let Some(primary) = monitors.iter().find(|m| m.primary).or_else(|| monitors.first()) {
+        if let Some(primary) = monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())
+        {
             if primary.dpi_x1000 > 0 {
                 return Some(primary.dpi_x1000);
             }
@@ -3302,11 +3379,7 @@ pub fn capture_window_bgra_with_options(
         let h = target.height as usize;
         let mut bgra = vec![0u8; w * h * 4];
         let (method_used, fallback_reason) = crate::capture_win::capture_window_bgra_with_options(
-            hwnd,
-            w as i32,
-            h as i32,
-            &mut bgra,
-            options,
+            hwnd, w as i32, h as i32, &mut bgra, options,
         )?;
         Ok(WindowCaptureFrame {
             width: w,
@@ -3323,11 +3396,9 @@ pub fn capture_window_bgra_with_options(
             WindowCaptureMethod::WaylandPipeWire | WindowCaptureMethod::Auto
         ) && crate::wayland_pipewire::is_wayland_session()
         {
-            if let Ok(mut pw) =
-                crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
-                    options.capture_cursor,
-                )
-            {
+            if let Ok(mut pw) = crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
+                options.capture_cursor,
+            ) {
                 let rect = rect_override.unwrap_or_else(|| pw.bounds()).even();
                 let (width, height, bgra) = pw.capture_region_bgra(rect)?;
                 return Ok(WindowCaptureFrame {
@@ -3442,8 +3513,12 @@ impl LinuxDisplaySession {
 
     pub fn fallback_reason(&self) -> Option<&str> {
         match self {
-            Self::WaylandPipeWire { fallback_reason, .. } => fallback_reason.as_deref(),
-            Self::X11 { fallback_reason, .. } => fallback_reason.as_deref(),
+            Self::WaylandPipeWire {
+                fallback_reason, ..
+            } => fallback_reason.as_deref(),
+            Self::X11 {
+                fallback_reason, ..
+            } => fallback_reason.as_deref(),
         }
     }
 
@@ -3467,7 +3542,10 @@ impl LinuxDisplaySession {
         rect_override: Option<CaptureRect>,
     ) -> R<WindowCaptureFrame> {
         match self {
-            Self::WaylandPipeWire { session, fallback_reason } => {
+            Self::WaylandPipeWire {
+                session,
+                fallback_reason,
+            } => {
                 let rect = rect_override.unwrap_or_else(|| session.bounds()).even();
                 let (width, height, bgra) = session.capture_region_bgra(rect)?;
                 Ok(WindowCaptureFrame {
@@ -3584,10 +3662,7 @@ pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
                 continue;
             }
             let queried = platform::query_mf_sdi_capabilities(cam);
-            let is_sdi = name_match
-                || queried
-                    .as_ref()
-                    .is_some_and(|q| q.has_sdi_broadcast_fourcc);
+            let is_sdi = name_match || queried.as_ref().is_some_and(|q| q.has_sdi_broadcast_fourcc);
             if is_sdi {
                 let audio = pair_sdi_audio_device(cam, &audio_devices);
                 let idx = endpoints.len();
@@ -3600,7 +3675,13 @@ pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
                             q.timecode_in,
                             "media_foundation_media_types",
                         ),
-                        None => (Vec::new(), false, false, false, "media_foundation_unqueried"),
+                        None => (
+                            Vec::new(),
+                            false,
+                            false,
+                            false,
+                            "media_foundation_unqueried",
+                        ),
                     };
                 endpoints.push(SdiEndpoint {
                     id: format!("sdi:{idx}"),
@@ -3628,13 +3709,11 @@ pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
     #[cfg(target_os = "linux")]
     {
         for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
-            let sys_name = std::fs::read_to_string(format!(
-                "/sys/class/video4linux/video{}/name",
-                cam.index
-            ))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
+            let sys_name =
+                std::fs::read_to_string(format!("/sys/class/video4linux/video{}/name", cam.index))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default();
             let name_match = classify_sdi_vendor(&sys_name).is_some();
             if let Ok(v4l2_caps) = crate::v4l2_sdi::probe_v4l2_device(&cam.name, name_match) {
                 if v4l2_caps.is_sdi_capable {
@@ -3937,9 +4016,7 @@ unsafe impl Send for CaptureSession {}
 /// The video capture device runtime for platforms without one.
 #[cfg(not(any(windows, target_os = "linux")))]
 mod capture_runtime {
-    use super::{
-        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, R,
-    };
+    use super::{CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, R};
 
     pub fn list_devices() -> Vec<CaptureDeviceInfo> {
         Vec::new()
@@ -4335,11 +4412,7 @@ mod capture_runtime {
             let card = text(&capability.card);
             found.push(CaptureDeviceInfo {
                 index: found.len() as u32,
-                name: if card.is_empty() {
-                    name
-                } else {
-                    card.clone()
-                },
+                name: if card.is_empty() { name } else { card.clone() },
                 path: path.to_string_lossy().into_owned(),
                 driver: text(&capability.driver),
                 card,
@@ -4356,7 +4429,13 @@ mod capture_runtime {
             descriptor.index = index;
             descriptor.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             // SAFETY: the descriptor is initialized and outlives the call.
-            let code = unsafe { ioctl(fd, VIDIOC_ENUM_FMT, &mut descriptor as *mut FormatDescriptor) };
+            let code = unsafe {
+                ioctl(
+                    fd,
+                    VIDIOC_ENUM_FMT,
+                    &mut descriptor as *mut FormatDescriptor,
+                )
+            };
             if code < 0 {
                 break;
             }
@@ -4447,8 +4526,13 @@ mod capture_runtime {
             interval.width = width;
             interval.height = height;
             // SAFETY: the request is initialized and outlives the call.
-            let code =
-                unsafe { ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &mut interval as *mut FrameInterval) };
+            let code = unsafe {
+                ioctl(
+                    fd,
+                    VIDIOC_ENUM_FRAMEINTERVALS,
+                    &mut interval as *mut FrameInterval,
+                )
+            };
             if code < 0 {
                 break;
             }
@@ -4458,8 +4542,7 @@ mod capture_runtime {
             let rate = |numer: u32, denom: u32| (denom, numer);
             match interval.kind {
                 V4L2_FRMIVAL_TYPE_DISCRETE => {
-                    let (numerator, denominator) =
-                        rate(interval.values[0], interval.values[1]);
+                    let (numerator, denominator) = rate(interval.values[0], interval.values[1]);
                     rates.push(DeviceFrameRate {
                         numerator,
                         denominator,
@@ -4676,7 +4759,9 @@ mod capture_runtime {
             // SAFETY: the request is initialized and outlives the call.
             let code = unsafe { ioctl(self.fd, VIDIOC_S_FMT, &mut format as *mut Format) };
             if code < 0 {
-                return Err(errno_text("The device refuses the requested picture format"));
+                return Err(errno_text(
+                    "The device refuses the requested picture format",
+                ));
             }
             self.width = format.pix.width.max(1);
             self.height = format.pix.height.max(1);
@@ -4694,12 +4779,16 @@ mod capture_runtime {
             parameter.capture.time_per_frame_numerator = request.rate_denominator.max(1);
             parameter.capture.time_per_frame_denominator = request.rate_numerator.max(1);
             // SAFETY: the request is initialized and outlives the call.
-            let code = unsafe { ioctl(self.fd, VIDIOC_S_PARM, &mut parameter as *mut StreamParameter) };
+            let code = unsafe {
+                ioctl(
+                    self.fd,
+                    VIDIOC_S_PARM,
+                    &mut parameter as *mut StreamParameter,
+                )
+            };
             if code >= 0 {
-                self.interval_ms = interval_milliseconds(
-                    request.rate_numerator,
-                    request.rate_denominator,
-                );
+                self.interval_ms =
+                    interval_milliseconds(request.rate_numerator, request.rate_denominator);
             }
 
             let mut buffers = RequestBuffers::default();
@@ -4707,7 +4796,8 @@ mod capture_runtime {
             buffers.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             buffers.memory = V4L2_MEMORY_MMAP;
             // SAFETY: the request is initialized and outlives the call.
-            let code = unsafe { ioctl(self.fd, VIDIOC_REQBUFS, &mut buffers as *mut RequestBuffers) };
+            let code =
+                unsafe { ioctl(self.fd, VIDIOC_REQBUFS, &mut buffers as *mut RequestBuffers) };
             if code < 0 || buffers.count == 0 {
                 return Err(errno_text("The device cannot map capture buffers"));
             }
@@ -4736,10 +4826,7 @@ mod capture_runtime {
                 if address == ptr::null_mut() {
                     return Err(errno_text("The capture buffer cannot be mapped"));
                 }
-                self.mapped.push(Mapped {
-                    address,
-                    length,
-                });
+                self.mapped.push(Mapped { address, length });
                 let mut queue = buffer;
                 queue.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 // SAFETY: the buffer is mapped and the request outlives the call.
@@ -4778,9 +4865,8 @@ mod capture_runtime {
             };
             let used = used.min(mapped.length);
             // SAFETY: the mapping covers `length` bytes and `used` is within it.
-            let data = unsafe {
-                std::slice::from_raw_parts(mapped.address as *const u8, used).to_vec()
-            };
+            let data =
+                unsafe { std::slice::from_raw_parts(mapped.address as *const u8, used).to_vec() };
             let elapsed = self.started.elapsed().as_millis() as u64;
             let pts_ms = if buffer.timestamp_seconds > 0 || buffer.timestamp_microseconds > 0 {
                 (buffer.timestamp_seconds.max(0) as u64) * 1000
@@ -4810,7 +4896,9 @@ mod capture_runtime {
                 // SAFETY: the index names a mapped buffer and the request outlives the call.
                 let code = unsafe { ioctl(self.fd, VIDIOC_QBUF, &mut buffer as *mut Buffer) };
                 if code < 0 {
-                    return Err(errno_text("A capture buffer cannot be returned to the device"));
+                    return Err(errno_text(
+                        "A capture buffer cannot be returned to the device",
+                    ));
                 }
                 self.queued.push_back(index);
                 let _ = slot;
@@ -4858,7 +4946,9 @@ mod capture_runtime {
             // SAFETY: the request is initialized and outlives the call.
             let code = unsafe { ioctl(self.fd, VIDIOC_G_CTRL, &mut control as *mut Control) };
             if code < 0 {
-                return Err(errno_text(&format!("The device does not report control {id:#x}")));
+                return Err(errno_text(&format!(
+                    "The device does not report control {id:#x}"
+                )));
             }
             Ok(i64::from(control.value))
         }
@@ -4958,15 +5048,7 @@ mod capture_runtime {
         "Backlight Compensation",
         "Gain",
     ];
-    const CAMERA_NAMES: [&str; 7] = [
-        "Pan",
-        "Tilt",
-        "Roll",
-        "Zoom",
-        "Exposure",
-        "Iris",
-        "Focus",
-    ];
+    const CAMERA_NAMES: [&str; 7] = ["Pan", "Tilt", "Roll", "Zoom", "Exposure", "Iris", "Focus"];
 
     fn query(source: P, iid: mf::G) -> Option<P> {
         let mut out: P = std::ptr::null_mut();
@@ -5120,10 +5202,7 @@ mod capture_runtime {
             let subtype = mf::kind(request.fourcc);
             let media = mf::C::ty(mf::VID, subtype)?;
             media.pair(mf::SIZE, (request.width, request.height))?;
-            media.pair(
-                mf::RATE,
-                (request.rate_numerator, request.rate_denominator),
-            )?;
+            media.pair(mf::RATE, (request.rate_numerator, request.rate_denominator))?;
             reader.select(mf::V, true)?;
             reader.set(mf::V, &media)?;
             let interval = {
@@ -5352,9 +5431,15 @@ mod tests {
 
     #[test]
     fn sdi_capture_name_classification_audio_pairing_and_key_fill_truthfulness() {
-        assert_eq!(classify_sdi_vendor("Broadcast 12G-SDI Input 1"), Some("SDI"));
+        assert_eq!(
+            classify_sdi_vendor("Broadcast 12G-SDI Input 1"),
+            Some("SDI")
+        );
         assert_eq!(classify_sdi_vendor("3G-SDI Capture Channel 2"), Some("SDI"));
-        assert_eq!(classify_sdi_vendor("SMPTE Serial Digital In 1"), Some("SDI"));
+        assert_eq!(
+            classify_sdi_vendor("SMPTE Serial Digital In 1"),
+            Some("SDI")
+        );
         assert_eq!(classify_sdi_vendor("Integrated Webcam"), None);
         assert_eq!(classify_sdi_vendor("SDI Virtual Camera"), None);
         assert_eq!(classify_sdi_vendor("USB Capture Dongle"), None);
@@ -5402,7 +5487,10 @@ mod tests {
             capability_source: "v4l2_ioctl",
         }];
         finalize_sdi_endpoint_key_fill(&mut single, &[false]);
-        assert!(!single[0].device.key_fill, "single YUV-only SDI input has no key/fill");
+        assert!(
+            !single[0].device.key_fill,
+            "single YUV-only SDI input has no key/fill"
+        );
 
         single.push(SdiEndpoint {
             id: "sdi:1".into(),
@@ -5507,7 +5595,10 @@ mod tests {
         );
         // Empty or bare numeric falls back to non-numeric tag
         assert_eq!(stable_monitor_id("", "display-1", &[]), "monitor:display-1");
-        assert_eq!(stable_monitor_id("0", "x11-output-0", &[]), "monitor:x11-output-0");
+        assert_eq!(
+            stable_monitor_id("0", "x11-output-0", &[]),
+            "monitor:x11-output-0"
+        );
     }
 
     #[test]
@@ -5630,7 +5721,10 @@ mod tests {
 
     #[test]
     fn parse_xft_dpi_from_resources_honors_exact_precedence_and_rejects_junk() {
-        assert_eq!(parse_xft_dpi_from_resources("Xft.dpi:\t144\n"), Some(144_000));
+        assert_eq!(
+            parse_xft_dpi_from_resources("Xft.dpi:\t144\n"),
+            Some(144_000)
+        );
         assert_eq!(
             parse_xft_dpi_from_resources("  Xft.dpi : 120.5  \n"),
             Some(120_500)
@@ -5645,10 +5739,7 @@ mod tests {
             parse_xft_dpi_from_resources("Xft.dpi: 144\n*dpi: 288\n"),
             Some(144_000)
         );
-        assert_eq!(
-            parse_xft_dpi_from_resources("*dpi: 168\n"),
-            Some(168_000)
-        );
+        assert_eq!(parse_xft_dpi_from_resources("*dpi: 168\n"), Some(168_000));
         // Non-positive, blank, commented, or malformed values return None.
         assert_eq!(parse_xft_dpi_from_resources(""), None);
         assert_eq!(parse_xft_dpi_from_resources("! Xft.dpi: 144\n"), None);

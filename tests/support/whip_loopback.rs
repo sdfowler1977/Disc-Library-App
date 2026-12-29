@@ -602,10 +602,9 @@ impl P256Point {
             let delta = p.z.mul_mod(p.z, P256_P);
             let gamma = p.y.mul_mod(p.y, P256_P);
             let beta = p.x.mul_mod(gamma, P256_P);
-            let prod = p
-                .x
-                .sub_mod(delta, P256_P)
-                .mul_mod(p.x.add_mod(delta, P256_P), P256_P);
+            let prod =
+                p.x.sub_mod(delta, P256_P)
+                    .mul_mod(p.x.add_mod(delta, P256_P), P256_P);
             let alpha = prod.add_mod(prod, P256_P).add_mod(prod, P256_P);
             let beta2 = beta.add_mod(beta, P256_P);
             let beta4 = beta2.add_mod(beta2, P256_P);
@@ -655,7 +654,10 @@ impl P256Point {
             }
             let h = u2.sub_mod(p.x, P256_P);
             let hh = h.mul_mod(h, P256_P);
-            let i = hh.add_mod(hh, P256_P).add_mod(hh, P256_P).add_mod(hh, P256_P);
+            let i = hh
+                .add_mod(hh, P256_P)
+                .add_mod(hh, P256_P)
+                .add_mod(hh, P256_P);
             let j = h.mul_mod(i, P256_P);
             let diff = s2.sub_mod(p.y, P256_P);
             let r = diff.add_mod(diff, P256_P);
@@ -1376,7 +1378,8 @@ fn spawn_loopback_whip_server_inner(
                         if hs_type == 1 && body.len() > 35 {
                             if body[35] == 0 {
                                 if let Some(ref msg) = hvr_msg {
-                                    let _ = udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, msg), peer);
+                                    let _ =
+                                        udp_srv.send_to(&encode_dtls(22, 0, tx_seq_e0, msg), peer);
                                     tx_seq_e0 += 1;
                                 }
                             } else if !server_flight.is_empty() {
@@ -1477,8 +1480,12 @@ fn spawn_loopback_whip_server_inner(
                         let mut seed_cs = [0u8; 64];
                         seed_cs[..32].copy_from_slice(&client_random);
                         seed_cs[32..].copy_from_slice(&server_random);
-                        master_secret
-                            .copy_from_slice(&tls12_prf_sha256(&premaster, b"master secret", &seed_cs, 48));
+                        master_secret.copy_from_slice(&tls12_prf_sha256(
+                            &premaster,
+                            b"master secret",
+                            &seed_cs,
+                            48,
+                        ));
                         let mut seed_sc = [0u8; 64];
                         seed_sc[..32].copy_from_slice(&server_random);
                         seed_sc[32..].copy_from_slice(&client_random);
@@ -1508,7 +1515,8 @@ fn spawn_loopback_whip_server_inner(
                             }
                             full_t.extend_from_slice(&pt);
                             let thash: [u8; 32] = Sha256::digest(&full_t).into();
-                            let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
+                            let sv =
+                                tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
                             let fin = make_hs(20, tx_mseq, &sv);
                             tx_mseq += 1;
                             server_fin_msg = Some(fin);
@@ -1524,7 +1532,8 @@ fn spawn_loopback_whip_server_inner(
                             s_aad[8] = 22;
                             s_aad[9..11].copy_from_slice(&DTLS12_VERSION);
                             s_aad[11..13].copy_from_slice(&(fin_ref.len() as u16).to_be_bytes());
-                            let (ct_b, s_tag) = aes128_gcm_encrypt(&s_key, &s_nonce, &s_aad, fin_ref);
+                            let (ct_b, s_tag) =
+                                aes128_gcm_encrypt(&s_key, &s_nonce, &s_aad, fin_ref);
                             let mut payload = Vec::with_capacity(8 + ct_b.len() + 16);
                             payload.extend_from_slice(&en);
                             payload.extend_from_slice(&ct_b);
@@ -1564,7 +1573,8 @@ fn spawn_loopback_whip_server_inner(
                             }
                             full_t.extend_from_slice(&pt);
                             let thash: [u8; 32] = Sha256::digest(&full_t).into();
-                            let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
+                            let sv =
+                                tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
                             let fin = make_hs(20, tx_mseq, &sv);
                             tx_mseq += 1;
                             server_fin_msg = Some(fin);
@@ -1581,7 +1591,8 @@ fn spawn_loopback_whip_server_inner(
                             s_aad[8] = 22;
                             s_aad[9..11].copy_from_slice(&DTLS12_VERSION);
                             s_aad[11..13].copy_from_slice(&(fin_ref.len() as u16).to_be_bytes());
-                            let (ct_b, s_tag) = aes128_gcm_encrypt(&s_key, &s_nonce, &s_aad, fin_ref);
+                            let (ct_b, s_tag) =
+                                aes128_gcm_encrypt(&s_key, &s_nonce, &s_aad, fin_ref);
                             let mut payload = Vec::with_capacity(8 + ct_b.len() + 16);
                             payload.extend_from_slice(&en);
                             payload.extend_from_slice(&ct_b);

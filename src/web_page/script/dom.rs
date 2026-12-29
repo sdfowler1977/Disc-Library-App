@@ -122,7 +122,10 @@ impl DomArena {
     }
 
     pub fn is_element(&self, id: NodeId) -> bool {
-        matches!(self.nodes.get(id.0).map(|n| &n.kind), Some(DomKind::Element(_)))
+        matches!(
+            self.nodes.get(id.0).map(|n| &n.kind),
+            Some(DomKind::Element(_))
+        )
     }
 
     pub fn get_attribute(&self, id: NodeId, name: &str) -> Option<String> {
@@ -256,7 +259,12 @@ impl DomArena {
         child
     }
 
-    pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) -> NodeId {
+    pub fn replace_child(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        old_child: NodeId,
+    ) -> NodeId {
         self.insert_before(parent, new_child, Some(old_child));
         self.remove_child(parent, old_child);
         old_child
@@ -265,7 +273,11 @@ impl DomArena {
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let (kind, attrs, children) = {
             let node = &self.nodes[id.0];
-            (node.kind.clone(), node.attributes.clone(), node.children.clone())
+            (
+                node.kind.clone(),
+                node.attributes.clone(),
+                node.children.clone(),
+            )
         };
         let new_id = NodeId(self.nodes.len());
         self.nodes.push(DomNode {
@@ -567,7 +579,10 @@ impl DomArena {
         }
         let mut matches = Vec::new();
         for nid in self.descendants_elements(root, false) {
-            if selectors.iter().any(|sel| self.matches_single_selector(nid, sel)) {
+            if selectors
+                .iter()
+                .any(|sel| self.matches_single_selector(nid, sel))
+            {
                 matches.push(nid);
             }
         }
@@ -580,7 +595,10 @@ impl DomArena {
             return None;
         }
         for nid in self.descendants_elements(root, false) {
-            if selectors.iter().any(|sel| self.matches_single_selector(nid, sel)) {
+            if selectors
+                .iter()
+                .any(|sel| self.matches_single_selector(nid, sel))
+            {
                 return Some(nid);
             }
         }
@@ -589,7 +607,9 @@ impl DomArena {
 
     pub fn matches_selector(&self, id: NodeId, selector_list: &str) -> bool {
         let selectors = split_selector_list(selector_list);
-        selectors.iter().any(|sel| self.matches_single_selector(id, sel))
+        selectors
+            .iter()
+            .any(|sel| self.matches_single_selector(id, sel))
     }
 
     pub fn closest(&self, id: NodeId, selector_list: &str) -> Option<NodeId> {
@@ -767,10 +787,7 @@ impl DomArena {
         ] {
             if let Some((attr, raw_val)) = spec.split_once(split_token) {
                 let attr = attr.trim();
-                let val = raw_val
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
+                let val = raw_val.trim().trim_matches('"').trim_matches('\'');
                 let Some(actual) = self.get_attribute(id, attr) else {
                     return false;
                 };
@@ -907,7 +924,10 @@ impl DomArena {
 
     /// Rebuild `Document` from the mutated DOM arena and collect any rendered
     /// Canvas2D pictures keyed by element path from `document.root`.
-    pub fn to_document(&self, original_unknown: &[String]) -> (Document, Vec<(Vec<usize>, Picture)>) {
+    pub fn to_document(
+        &self,
+        original_unknown: &[String],
+    ) -> (Document, Vec<(Vec<usize>, Picture)>) {
         let mut stylesheets = Vec::new();
         let mut stylesheet_hrefs = Vec::new();
         let mut scripts = 0usize;
@@ -1019,7 +1039,9 @@ impl DomArena {
         }
     }
 
-    pub fn collect_inline_and_external_scripts(&self) -> Vec<(NodeId, Option<String>, String, bool)> {
+    pub fn collect_inline_and_external_scripts(
+        &self,
+    ) -> Vec<(NodeId, Option<String>, String, bool)> {
         let mut out = Vec::new();
         for nid in self.descendants_elements(self.root, false) {
             if self.tag_name(nid) != Some("script") {
@@ -1053,7 +1075,11 @@ impl DomArena {
         out
     }
 
-    pub fn computed_style_map(&self, id: NodeId, rules_map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    pub fn computed_style_map(
+        &self,
+        id: NodeId,
+        rules_map: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let mut out = rules_map.clone();
         for (k, v) in self.style_map(id) {
             out.insert(k, v);

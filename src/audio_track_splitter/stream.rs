@@ -135,24 +135,13 @@ impl OutputFormat {
 }
 
 /// Every output format the operation can write, in status order.
-pub const WRITABLE_FORMATS: &[&str] =
-    &["wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "m4b", "alac", "aiff"];
+pub const WRITABLE_FORMATS: &[&str] = &[
+    "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "m4b", "alac", "aiff",
+];
 
 /// Every input format the operation reads, in status order.
 pub const READABLE_FORMATS: &[&str] = &[
-    "wav",
-    "flac",
-    "mp3",
-    "mp2",
-    "ogg",
-    "opus",
-    "aiff",
-    "m4a",
-    "m4b",
-    "mp4",
-    "mov",
-    "mkv",
-    "mka",
+    "wav", "flac", "mp3", "mp2", "ogg", "opus", "aiff", "m4a", "m4b", "mp4", "mov", "mkv", "mka",
 ];
 
 /// Recognize an input from its leading bytes.
@@ -258,7 +247,12 @@ pub fn read_wav(bytes: &[u8]) -> R<PcmTrack> {
     let mut data: Option<&[u8]> = None;
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let body_start = pos + 8;
         let body_end = body_start.saturating_add(size).min(bytes.len());
         match id {
@@ -360,7 +354,9 @@ fn wav_sample_to_f32(fmt: &WavFmt, raw: &[u8]) -> R<f32> {
                 buf.copy_from_slice(&raw[..8]);
                 Ok(f64::from_le_bytes(buf) as f32)
             }
-            (bits, width) => Err(format!("Unsupported float WAVE bit depth {bits} at {width} bytes")),
+            (bits, width) => Err(format!(
+                "Unsupported float WAVE bit depth {bits} at {width} bytes"
+            )),
         };
     }
     if fmt.format_code != 1 {
@@ -379,14 +375,20 @@ fn wav_sample_to_f32(fmt: &WavFmt, raw: &[u8]) -> R<f32> {
             let mut buf = [0u8; 4];
             buf[..3].copy_from_slice(&raw[..3]);
             let v = i32::from_le_bytes(buf);
-            let signed = if v & 0x0080_0000 != 0 { v | !0x00FF_FFFF } else { v };
+            let signed = if v & 0x0080_0000 != 0 {
+                v | !0x00FF_FFFF
+            } else {
+                v
+            };
             Ok(signed as f32 / 8388608.0)
         }
         (32, 4) => {
             let v = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             Ok(v as f32 / 2147483648.0)
         }
-        (bits, width) => Err(format!("Unsupported WAVE PCM bit depth {bits} at {width} bytes")),
+        (bits, width) => Err(format!(
+            "Unsupported WAVE PCM bit depth {bits} at {width} bytes"
+        )),
     }
 }
 
@@ -481,12 +483,12 @@ pub fn write_wav(track: &PcmTrack) -> R<Vec<u8>> {
 /// The standard RIFF speaker position mask for a channel count.
 fn standard_channel_mask(channels: usize) -> u32 {
     match channels {
-        1 => 0x4,          // front centre
-        2 => 0x3,          // front left | front right
-        4 => 0x33,         // front left | front right | back left | back right
-        6 => 0x3F,         // 5.1 layout
-        8 => 0x63F,        // 7.1 layout
-        _ => 0x3,          // front pair, plus anything unspecified
+        1 => 0x4,   // front centre
+        2 => 0x3,   // front left | front right
+        4 => 0x33,  // front left | front right | back left | back right
+        6 => 0x3F,  // 5.1 layout
+        8 => 0x63F, // 7.1 layout
+        _ => 0x3,   // front pair, plus anything unspecified
     }
 }
 
@@ -512,7 +514,9 @@ fn write_wav_sample(out: &mut Vec<u8>, sample: f32, float: bool, bits: u8) {
             out.push(((v >> 16) & 0xFF) as u8);
         }
         _ => {
-            let v = (sample * 2147483648.0).round().clamp(-2147483648.0, 2147483647.0) as i32;
+            let v = (sample * 2147483648.0)
+                .round()
+                .clamp(-2147483648.0, 2147483647.0) as i32;
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -572,19 +576,11 @@ pub fn render_output_with_cover(
         }
         OutputFormat::Mp3 => {
             let frames = mpeg_audio::encode_mp3(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2_with_cover(
-                frames,
-                tags,
-                cover,
-            ))
+            Ok(super::tags::prepend_id3v2_with_cover(frames, tags, cover))
         }
         OutputFormat::Mp2 => {
             let frames = mpeg_audio::encode_mp2(track, bitrate_kbps)?;
-            Ok(super::tags::prepend_id3v2_with_cover(
-                frames,
-                tags,
-                cover,
-            ))
+            Ok(super::tags::prepend_id3v2_with_cover(frames, tags, cover))
         }
         OutputFormat::Ogg => {
             let comments = comments_with_cover(tags, cover);

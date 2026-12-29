@@ -63,7 +63,12 @@ fn read_head(path: &Path, count: usize) -> R<Vec<u8>> {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("premiere_ingest: cannot read {}: {e}", path.display())),
+            Err(e) => {
+                return Err(format!(
+                    "premiere_ingest: cannot read {}: {e}",
+                    path.display()
+                ))
+            }
         }
     }
     buf.truncate(filled);
@@ -97,7 +102,9 @@ pub(crate) fn detect_ingest_kind(path: &Path) -> R<IngestSourceKind> {
         )),
         SourceKind::Legacy(Legacy::Dv) => Ok(IngestSourceKind::Dv),
         SourceKind::Legacy(Legacy::Flv) => Ok(IngestSourceKind::Flv),
-        SourceKind::Legacy(Legacy::Bink1 | Legacy::Bink2) => Ok(IngestSourceKind::ProbeOnly("bink")),
+        SourceKind::Legacy(Legacy::Bink1 | Legacy::Bink2) => {
+            Ok(IngestSourceKind::ProbeOnly("bink"))
+        }
         SourceKind::Legacy(Legacy::Smacker) => Ok(IngestSourceKind::ProbeOnly("smacker")),
     }
 }
@@ -123,9 +130,11 @@ impl LegacyIndex {
             IngestSourceKind::Avi => Ok(Self::Avi(AviIndex::open(path)?)),
             IngestSourceKind::Dv => Ok(Self::Dv(DvIndex::open(path)?)),
             IngestSourceKind::Flv => Ok(Self::Flv(FlvIndex::open(path)?)),
-            IngestSourceKind::ProgramStream => {
-                Ok(Self::ProgramStream(PsIndex::open_vobs(&[path.to_path_buf()], "mpeg-ps", &[])?))
-            }
+            IngestSourceKind::ProgramStream => Ok(Self::ProgramStream(PsIndex::open_vobs(
+                &[path.to_path_buf()],
+                "mpeg-ps",
+                &[],
+            )?)),
             IngestSourceKind::DvdIfo => Ok(Self::ProgramStream(PsIndex::open_ifo(path)?)),
             IngestSourceKind::TransportStream => Ok(Self::TransportStream(TsIndex::open(path)?)),
             IngestSourceKind::Mpeg2Elementary => Ok(Self::Mpeg2Es(Mpeg2EsIndex::open(path)?)),
@@ -183,9 +192,10 @@ fn analyze_probe_only(path: &Path, container_name: &str) -> R<SourceTiming> {
         ));
     }
     let rate = FrameRate::new(info.fps.0.max(1), info.fps.1.max(1));
-    let est_frames = ((u128::from(info.ticks) * u128::from(rate.num) + 5_000_000 * u128::from(rate.den))
+    let est_frames = ((u128::from(info.ticks) * u128::from(rate.num)
+        + 5_000_000 * u128::from(rate.den))
         / (10_000_000 * u128::from(rate.den)))
-        .max(1) as usize;
+    .max(1) as usize;
     Ok(constant_rate_timing(
         container_name,
         info.size.0,
@@ -323,11 +333,17 @@ impl AviIndex {
             .map_err(|e| format!("premiere_ingest: cannot stat AVI {}: {e}", path.display()))?
             .len();
         if file_len < 12 {
-            return Err(format!("premiere_ingest: {} is too short to be an AVI", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is too short to be an AVI",
+                path.display()
+            ));
         }
         let hdr = read_exact_at(&mut file, 0, 12)?;
         if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"AVI " {
-            return Err(format!("premiere_ingest: {} is not a RIFF AVI file", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is not a RIFF AVI file",
+                path.display()
+            ));
         }
         let riff_size = u64::from(le32(&hdr, 4));
         let riff_end = (8 + riff_size).min(file_len);
@@ -734,11 +750,17 @@ impl FlvIndex {
             .map_err(|e| format!("premiere_ingest: cannot stat FLV {}: {e}", path.display()))?
             .len();
         if file_len < 13 {
-            return Err(format!("premiere_ingest: {} is too short to be an FLV", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is too short to be an FLV",
+                path.display()
+            ));
         }
         let hdr = read_exact_at(&mut file, 0, 9)?;
         if &hdr[0..3] != b"FLV" {
-            return Err(format!("premiere_ingest: {} is not an FLV file", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is not an FLV file",
+                path.display()
+            ));
         }
         let data_offset = u64::from(u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]])).max(9);
         let mut pos = data_offset + 4; // skip PreviousTagSize0
@@ -775,14 +797,16 @@ impl FlvIndex {
                 }
                 if codec_id == 7 && data_size >= 5 {
                     let avc_pkt_type = vh[1];
-                    let cts_raw = (i32::from(vh[2]) << 16) | (i32::from(vh[3]) << 8) | i32::from(vh[4]);
+                    let cts_raw =
+                        (i32::from(vh[2]) << 16) | (i32::from(vh[3]) << 8) | i32::from(vh[4]);
                     let cts_signed = if cts_raw & 0x80_0000 != 0 {
                         cts_raw | !0xFF_FFFF
                     } else {
                         cts_raw
                     };
                     if avc_pkt_type == 0 {
-                        avcc_record = read_exact_at(&mut file, body_start + 5, (data_size - 5) as usize)?;
+                        avcc_record =
+                            read_exact_at(&mut file, body_start + 5, (data_size - 5) as usize)?;
                     } else if avc_pkt_type == 1 && data_size > 5 {
                         let pts_ms = (i128::from(dts_ms) + i128::from(cts_signed)).max(0) as u64;
                         if let Ok(sz) = u32::try_from(data_size - 5) {
@@ -814,7 +838,8 @@ impl FlvIndex {
                 }
                 if fmt == 10 && data_size >= 2 {
                     if ah[1] == 0 {
-                        aac_config = read_exact_at(&mut file, body_start + 2, (data_size - 2) as usize)?;
+                        aac_config =
+                            read_exact_at(&mut file, body_start + 2, (data_size - 2) as usize)?;
                         if let Ok((sr, ch)) = aac_lc::validate_aac_lc_config(&aac_config) {
                             audio_sr = sr;
                             audio_ch = ch;
@@ -882,7 +907,9 @@ impl FlvIndex {
         let frames = tick_pts.len();
         let nominal_rate = FrameRate::new(1_000, default_dur_ms.max(1) as u32);
         let average_rate = FrameRate::new(
-            (frames as u64).saturating_mul(1_000).min(u64::from(u32::MAX)) as u32,
+            (frames as u64)
+                .saturating_mul(1_000)
+                .min(u64::from(u32::MAX)) as u32,
             total_ms.min(u64::from(u32::MAX)).max(1) as u32,
         );
 
@@ -928,8 +955,16 @@ impl FlvIndex {
             average_rate,
             frame_duration_ms: tick_durations.first().copied().unwrap_or(default_dur_ms),
             distinct_frame_durations: distinct.len(),
-            shortest_frame_ms: tick_durations.iter().copied().min().unwrap_or(default_dur_ms),
-            longest_frame_ms: tick_durations.iter().copied().max().unwrap_or(default_dur_ms),
+            shortest_frame_ms: tick_durations
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(default_dur_ms),
+            longest_frame_ms: tick_durations
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(default_dur_ms),
             duration_ms: total_ms,
             start_delay_ticks: first_pts_ms,
             start_delay_timescale: 1_000,
@@ -974,7 +1009,8 @@ fn parse_ifo_audio_meta(bytes: &[u8]) -> Vec<IfoAudioMeta> {
         let b1 = bytes[base + 1];
         let sr = if ((b1 >> 4) & 3) == 1 { 96_000 } else { 48_000 };
         let ch = u16::from((b1 & 7) + 1);
-        let lang = if bytes[base + 2].is_ascii_alphabetic() && bytes[base + 3].is_ascii_alphabetic() {
+        let lang = if bytes[base + 2].is_ascii_alphabetic() && bytes[base + 3].is_ascii_alphabetic()
+        {
             let l0 = bytes[base + 2].to_ascii_lowercase();
             let l1 = bytes[base + 3].to_ascii_lowercase();
             match &[l0, l1] {
@@ -1046,8 +1082,12 @@ pub(crate) struct PsIndex {
 
 impl PsIndex {
     fn open_ifo(ifo_path: &Path) -> R<Self> {
-        let bytes = std::fs::read(ifo_path)
-            .map_err(|e| format!("premiere_ingest: cannot read IFO {}: {e}", ifo_path.display()))?;
+        let bytes = std::fs::read(ifo_path).map_err(|e| {
+            format!(
+                "premiere_ingest: cannot read IFO {}: {e}",
+                ifo_path.display()
+            )
+        })?;
         let mut ifo_audio = parse_ifo_audio_meta(&bytes);
         if bytes.starts_with(b"DVDVIDEO-VMG") {
             if let Some(vts) = ifo_path.parent().map(|d| d.join("VTS_01_0.IFO")) {
@@ -1140,7 +1180,10 @@ impl PsIndex {
             let first_pts = scan.first_pts.unwrap_or(base_pts);
             let (codec, sr, ch) = if matches!(substream, Some(0x80..=0x87)) {
                 let split = ac3::split_syncframes(&scan.sample_buf);
-                let hdr = split.frames.first().and_then(|f| ac3::parse_frame_header(f));
+                let hdr = split
+                    .frames
+                    .first()
+                    .and_then(|f| ac3::parse_frame_header(f));
                 (
                     "ac-3",
                     hdr.map_or(meta.map_or(48_000, |m| m.sample_rate), |h| h.sample_rate),
@@ -1487,7 +1530,10 @@ impl Mpeg2FrameScanner {
     fn process(&mut self, eof: bool) {
         let mut pos = 0usize;
         while pos + 3 <= self.buf.len() {
-            let Some(rel) = self.buf[pos..].windows(3).position(|w| w == [0x00, 0x00, 0x01]) else {
+            let Some(rel) = self.buf[pos..]
+                .windows(3)
+                .position(|w| w == [0x00, 0x00, 0x01])
+            else {
                 let keep = if eof { 0 } else { self.buf.len().min(2) };
                 let drop_n = self.buf.len() - keep;
                 self.drain_prefix(drop_n);
@@ -1624,7 +1670,8 @@ impl H264TsScanner {
         }
         if self.cur_au_is_field {
             if self.pending_field {
-                self.frame_pts.push(self.pending_field_pts.or(self.cur_au_pts));
+                self.frame_pts
+                    .push(self.pending_field_pts.or(self.cur_au_pts));
                 self.pending_field = false;
                 self.pending_field_pts = None;
             } else {
@@ -1780,9 +1827,7 @@ fn rate_matches_deltas_90k(rate: FrameRate, deltas: &[u64]) -> bool {
         return true;
     }
     let period = 90_000.0 * f64::from(rate.den) / f64::from(rate.num.max(1));
-    deltas
-        .iter()
-        .all(|&d| (d as f64 - period).abs() <= 2.5)
+    deltas.iter().all(|&d| (d as f64 - period).abs() <= 2.5)
 }
 
 fn build_ts_timing(
@@ -1791,7 +1836,16 @@ fn build_ts_timing(
     height: u32,
     raw_frame_pts: &[Option<u64>],
     header_rate: Option<FrameRate>,
-    audio_raw: Vec<(u16, TsCodec, &'static str, u32, u16, [u8; 3], String, Option<u64>)>,
+    audio_raw: Vec<(
+        u16,
+        TsCodec,
+        &'static str,
+        u32,
+        u16,
+        [u8; 3],
+        String,
+        Option<u64>,
+    )>,
 ) -> (SourceTiming, Vec<TsAudioTrack>, usize) {
     let frames = raw_frame_pts.len();
     let mut unwrapped: Vec<Option<u64>> = Vec::with_capacity(frames);
@@ -1937,8 +1991,7 @@ fn build_ts_timing(
     } else if let Some(hr) = header_rate.filter(|&r| rate_matches_deltas_90k(r, &deltas_90k)) {
         Some(hr)
     } else if !deltas_90k.is_empty() {
-        let avg_period =
-            deltas_90k.iter().copied().sum::<u64>() as f64 / deltas_90k.len() as f64;
+        let avg_period = deltas_90k.iter().copied().sum::<u64>() as f64 / deltas_90k.len() as f64;
         TS_STANDARD_RATES
             .iter()
             .map(|&(n, d)| FrameRate::new(n, d))
@@ -1955,7 +2008,10 @@ fn build_ts_timing(
                 let min_d = deltas_90k.iter().copied().min().unwrap_or(0);
                 let max_d = deltas_90k.iter().copied().max().unwrap_or(0);
                 if min_d > 0 && max_d.saturating_sub(min_d) <= 2 {
-                    Some(FrameRate::new(90_000, default_step_90k.min(u64::from(u32::MAX)) as u32))
+                    Some(FrameRate::new(
+                        90_000,
+                        default_step_90k.min(u64::from(u32::MAX)) as u32,
+                    ))
                 } else {
                     None
                 }
@@ -1983,9 +2039,7 @@ fn build_ts_timing(
         for i in 0..frames {
             let rel = filled_pts[i].saturating_sub(video_first_pts_90k);
             let dur = if i + 1 < frames {
-                filled_pts[i + 1]
-                    .saturating_sub(filled_pts[i])
-                    .max(1)
+                filled_pts[i + 1].saturating_sub(filled_pts[i]).max(1)
             } else {
                 default_step_90k.max(1)
             };
@@ -2011,8 +2065,7 @@ fn build_ts_timing(
             header_rate.unwrap_or_else(|| FrameRate::whole(25))
         };
         let nominal_rate = header_rate.unwrap_or(average_rate);
-        let start_delay_ms =
-            ((u128::from(video_first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
+        let start_delay_ms = ((u128::from(video_first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
         SourceTiming {
             container: container.to_owned(),
             width,
@@ -2164,11 +2217,13 @@ impl TsIndex {
                         "premiere_ingest: transport stream holds zero H.264 pictures".to_owned(),
                     );
                 }
-                let vui_rate = sps
-                    .timing
-                    .frame_rate()
-                    .map(|(n, d)| FrameRate::new(n, d));
-                (sps.width as u32, sps.height as u32, vui_rate, h264_scanner.frame_pts)
+                let vui_rate = sps.timing.frame_rate().map(|(n, d)| FrameRate::new(n, d));
+                (
+                    sps.width as u32,
+                    sps.height as u32,
+                    vui_rate,
+                    h264_scanner.frame_pts,
+                )
             }
         };
 
@@ -2278,8 +2333,12 @@ pub(crate) struct Mpeg2EsIndex {
 
 impl Mpeg2EsIndex {
     fn open(path: &Path) -> R<Self> {
-        let mut file = File::open(path)
-            .map_err(|e| format!("premiere_ingest: cannot open MPEG-2 ES {}: {e}", path.display()))?;
+        let mut file = File::open(path).map_err(|e| {
+            format!(
+                "premiere_ingest: cannot open MPEG-2 ES {}: {e}",
+                path.display()
+            )
+        })?;
         let mut seq_buf = Vec::new();
         let mut saw_seq = None;
         let mut mpeg2_scanner = Mpeg2FrameScanner::new();
@@ -2305,7 +2364,10 @@ impl Mpeg2EsIndex {
         mpeg2_scanner.finish();
         let pic_count = mpeg2_scanner.frame_pts.len();
         let seq = saw_seq.ok_or_else(|| {
-            format!("premiere_ingest: {} has no MPEG-2 sequence header", path.display())
+            format!(
+                "premiere_ingest: {} has no MPEG-2 sequence header",
+                path.display()
+            )
         })?;
         if pic_count == 0 {
             return Err(format!(
@@ -2324,9 +2386,7 @@ impl Mpeg2EsIndex {
             1_000,
             Vec::new(),
         );
-        Ok(Self {
-            timing,
-        })
+        Ok(Self { timing })
     }
 }
 
@@ -2350,23 +2410,40 @@ pub(crate) struct TapeIndex {
 
 impl TapeIndex {
     fn open(path: &Path) -> R<Self> {
-        let mut file = File::open(path)
-            .map_err(|e| format!("premiere_ingest: cannot open DISCTAPE1 {}: {e}", path.display()))?;
+        let mut file = File::open(path).map_err(|e| {
+            format!(
+                "premiere_ingest: cannot open DISCTAPE1 {}: {e}",
+                path.display()
+            )
+        })?;
         let file_len = file
             .metadata()
-            .map_err(|e| format!("premiere_ingest: cannot stat DISCTAPE1 {}: {e}", path.display()))?
+            .map_err(|e| {
+                format!(
+                    "premiere_ingest: cannot stat DISCTAPE1 {}: {e}",
+                    path.display()
+                )
+            })?
             .len();
         let header_len = TAPE_CONTAINER_MAGIC.len() + 4 * 6 + 8 * 2; // 9 + 24 + 16 = 49
         if file_len < header_len as u64 {
-            return Err(format!("premiere_ingest: {} is a truncated DISCTAPE1 capture", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is a truncated DISCTAPE1 capture",
+                path.display()
+            ));
         }
         let hdr = read_exact_at(&mut file, 0, header_len)?;
         if &hdr[..9] != &TAPE_CONTAINER_MAGIC {
-            return Err(format!("premiere_ingest: {} is not a DISCTAPE1 capture", path.display()));
+            return Err(format!(
+                "premiere_ingest: {} is not a DISCTAPE1 capture",
+                path.display()
+            ));
         }
         let version = le32(&hdr, 9);
         if version != TAPE_CONTAINER_VERSION {
-            return Err(format!("premiere_ingest: DISCTAPE1 version {version} is not supported"));
+            return Err(format!(
+                "premiere_ingest: DISCTAPE1 version {version} is not supported"
+            ));
         }
         let w = le32(&hdr, 13) as usize;
         let h = le32(&hdr, 17) as usize;
@@ -2379,7 +2456,9 @@ impl TapeIndex {
             return Err("premiere_ingest: invalid DISCTAPE1 geometry or frame count".to_owned());
         }
         let plane = w.checked_mul(h).ok_or("DISCTAPE1 geometry overflow")?;
-        let cplane = (w / 2).checked_mul(h / 2).ok_or("DISCTAPE1 geometry overflow")?;
+        let cplane = (w / 2)
+            .checked_mul(h / 2)
+            .ok_or("DISCTAPE1 geometry overflow")?;
         let frame_bytes = plane
             .checked_add(cplane * 2)
             .ok_or("DISCTAPE1 frame size overflow")?;
@@ -2686,8 +2765,10 @@ impl LegacyVideoStream {
                         continue;
                     }
                     let pts_ms = idx as u64 * *frame_dur_ms;
-                    if matches!(fourcc_low.as_str(), "dvsd" | "dvhd" | "dv25" | "dv" | "dv  " | "cdvc")
-                        || dv::is_iec_dv_frame(&payload)
+                    if matches!(
+                        fourcc_low.as_str(),
+                        "dvsd" | "dvhd" | "dv25" | "dv" | "dv  " | "cdvc"
+                    ) || dv::is_iec_dv_frame(&payload)
                     {
                         let f = dv::decode_dv_frame_video(&payload)?;
                         return Ok(Some(DecodedMp4VideoFrame {
@@ -2701,7 +2782,9 @@ impl LegacyVideoStream {
                         let ylen = (*width) * (*height);
                         let clen = (*width / 2) * (*height / 2);
                         if payload.len() < ylen + 2 * clen {
-                            return Err("premiere_ingest: truncated planar YUV AVI frame".to_owned());
+                            return Err(
+                                "premiere_ingest: truncated planar YUV AVI frame".to_owned()
+                            );
                         }
                         let (u, v) = if fourcc_low == "yv12" {
                             (
@@ -2726,7 +2809,9 @@ impl LegacyVideoStream {
                         let ylen = w * h;
                         let clen = (w / 2) * (h / 2);
                         if payload.len() < ylen * 2 {
-                            return Err("premiere_ingest: truncated packed YUV AVI frame".to_owned());
+                            return Err(
+                                "premiere_ingest: truncated packed YUV AVI frame".to_owned()
+                            );
                         }
                         let uyvy = fourcc_low == "uyvy";
                         let mut y = vec![16u8; ylen];
@@ -2781,7 +2866,9 @@ impl LegacyVideoStream {
                         let bytes_per_pixel = usize::from(effective_bpp / 8);
                         let stride = (w * bytes_per_pixel + 3) & !3;
                         if payload.len() < stride * h {
-                            return Err("premiere_ingest: truncated uncompressed RGB AVI frame".to_owned());
+                            return Err(
+                                "premiere_ingest: truncated uncompressed RGB AVI frame".to_owned()
+                            );
                         }
                         let mut y = vec![16u8; w * h];
                         let mut u = vec![128u8; (w / 2) * (h / 2)];
@@ -2790,10 +2877,8 @@ impl LegacyVideoStream {
                             let p = row_off + x * bytes_per_pixel;
                             match effective_bpp {
                                 16 => {
-                                    let word = u32::from(u16::from_le_bytes([
-                                        payload[p],
-                                        payload[p + 1],
-                                    ]));
+                                    let word =
+                                        u32::from(u16::from_le_bytes([payload[p], payload[p + 1]]));
                                     let [rm, gm, bm] =
                                         bitfields.unwrap_or([0x7C00, 0x03E0, 0x001F]);
                                     (
@@ -2838,10 +2923,11 @@ impl LegacyVideoStream {
                             };
                             for x in 0..w {
                                 let (r, g, b) = read_rgb(src_row, x);
-                                y[row * w + x] =
-                                    (16.0 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0)
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
+                                y[row * w + x] = (16.0
+                                    + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                             }
                         }
                         for cy in 0..h / 2 {
@@ -2868,14 +2954,14 @@ impl LegacyVideoStream {
                                 let g = (g00 + g01 + g10 + g11) * 0.25;
                                 let b = (b00 + b01 + b10 + b11) * 0.25;
                                 let ci = cy * (w / 2) + cx;
-                                u[ci] =
-                                    (128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
-                                v[ci] =
-                                    (128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
+                                u[ci] = (128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                                v[ci] = (128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
                             }
                         }
                         return Ok(Some(DecodedMp4VideoFrame {
@@ -2885,7 +2971,10 @@ impl LegacyVideoStream {
                             pts_ms,
                             duration_ms: *frame_dur_ms,
                         }));
-                    } else if matches!(fourcc_low.as_str(), "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x") {
+                    } else if matches!(
+                        fourcc_low.as_str(),
+                        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x"
+                    ) {
                         let dec = prores::decode_prores_frame(&payload)?;
                         let (y, u, v) = dec.to_yuv420p_8bit();
                         return Ok(Some(DecodedMp4VideoFrame {
@@ -3360,8 +3449,13 @@ enum LegacyAudioStreamKind {
 
 enum PsAudioDecoder {
     Ac3(Ac3StreamDecoder),
-    Mp2 { decoder: Mp2Decoder, pending: Vec<u8> },
-    Lpcm { pending_byte: Option<u8> },
+    Mp2 {
+        decoder: Mp2Decoder,
+        pending: Vec<u8>,
+    },
+    Lpcm {
+        pending_byte: Option<u8>,
+    },
 }
 
 enum TsAudioDecoder {
@@ -3684,8 +3778,7 @@ impl LegacyAudioStream {
                     .audio_tracks
                     .get(track_idx)
                     .ok_or("premiere_ingest: transport stream audio track out of range")?;
-                let delay_ms =
-                    ((u128::from(tr.first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
+                let delay_ms = ((u128::from(tr.first_pts_90k) * 1_000 + 45_000) / 90_000) as u64;
                 let meta = AudioTrackMeta {
                     name: tr.name.clone(),
                     language: String::from_utf8_lossy(&tr.language).to_string(),
@@ -3704,10 +3797,7 @@ impl LegacyAudioStream {
                 let decoder = match tr.codec {
                     TsCodec::Ac3 => TsAudioDecoder::Ac3(Ac3StreamDecoder::new()),
                     TsCodec::Aac => TsAudioDecoder::Aac {
-                        decoder: AacLcStreamDecoder::new(
-                            usize::from(tr.channels),
-                            tr.sample_rate,
-                        )?,
+                        decoder: AacLcStreamDecoder::new(usize::from(tr.channels), tr.sample_rate)?,
                         pending: Vec::new(),
                     },
                     TsCodec::MpegAudio => TsAudioDecoder::Mp2 {
@@ -4032,8 +4122,9 @@ impl AudioChunkStream for LegacyAudioStream {
                                             let slice = &chunk.data[pos..];
                                             for pair in slice.chunks_exact(2) {
                                                 out.push(
-                                                    f32::from(i16::from_be_bytes([pair[0], pair[1]]))
-                                                        / 32768.0,
+                                                    f32::from(i16::from_be_bytes([
+                                                        pair[0], pair[1],
+                                                    ])) / 32768.0,
                                                 );
                                             }
                                             if slice.len() % 2 == 1 {
@@ -4116,9 +4207,7 @@ impl AudioChunkStream for LegacyAudioStream {
                                 let mut pos = 0usize;
                                 if let Some(hi) = pending_byte.take() {
                                     if let Some(&lo) = chunk.data.first() {
-                                        out.push(
-                                            f32::from(i16::from_be_bytes([hi, lo])) / 32768.0,
-                                        );
+                                        out.push(f32::from(i16::from_be_bytes([hi, lo])) / 32768.0);
                                         pos = 1;
                                     } else {
                                         *pending_byte = Some(hi);
@@ -4168,8 +4257,7 @@ impl AudioChunkStream for LegacyAudioStream {
                     return Ok(false);
                 }
                 let take_frames = STREAM_BLOCK_FRAMES.min(*total_frames - *emitted_frames);
-                let byte_off =
-                    *audio_offset + (*emitted_frames as u64) * (*channels as u64) * 4;
+                let byte_off = *audio_offset + (*emitted_frames as u64) * (*channels as u64) * 4;
                 let raw = read_exact_at(file, byte_off, take_frames * (*channels) * 4)?;
                 for c in raw.chunks_exact(4) {
                     out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));

@@ -14,9 +14,9 @@
 
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
-use disc_library::media_pipeline::profile::Colour;
 use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::Mp4Writer;
+use disc_library::media_pipeline::profile::Colour;
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
 
@@ -141,7 +141,11 @@ fn letterboxed_source(dir: &Path, name: &str) -> PathBuf {
         let by = BARS + (frame * 8) % (ch - bh);
         for row in by..by + bh {
             for col in bx..bx + bw {
-                y[row * W + col] = if ((col + row + frame) / 4) % 2 == 0 { 250 } else { 60 };
+                y[row * W + col] = if ((col + row + frame) / 4) % 2 == 0 {
+                    250
+                } else {
+                    60
+                };
             }
         }
         planes.push((y, u, v));
@@ -158,24 +162,18 @@ fn letterboxed_source(dir: &Path, name: &str) -> PathBuf {
     let mut encoder = RealH264Encoder::with_config(cfg);
     let mut coded = Vec::new();
     for (index, (y, u, v)) in planes.iter().enumerate() {
-        coded.extend(
-            encoder.encode_picture(
-                &topo,
-                y,
-                u,
-                v,
-                index as u64 * frame_us,
-                index == 0,
-            ),
-        );
+        coded.extend(encoder.encode_picture(&topo, y, u, v, index as u64 * frame_us, index == 0));
     }
     coded.extend(encoder.flush_pictures(&topo));
-    assert_eq!(coded.len(), FRAMES, "the source encoder must emit every frame");
+    assert_eq!(
+        coded.len(),
+        FRAMES,
+        "the source encoder must emit every frame"
+    );
 
     let path = dir.join(name);
-    let mut writer =
-        Mp4Writer::create(&path, W as u32, H as u32, FPS, &MediaTags::default(), &[])
-            .expect("create Mp4Writer");
+    let mut writer = Mp4Writer::create(&path, W as u32, H as u32, FPS, &MediaTags::default(), &[])
+        .expect("create Mp4Writer");
     writer.set_video_config(encoder.avcc_record());
     for (decode_index, (coded_frame, _receipt)) in coded.iter().enumerate() {
         let display = ((coded_frame.pts_us + frame_us / 2) / frame_us) as i32;
@@ -252,7 +250,11 @@ impl Serve {
             .trim_end_matches("/mcp")
             .trim_end_matches('/')
             .to_string();
-        Serve { child, address, key }
+        Serve {
+            child,
+            address,
+            key,
+        }
     }
 
     fn post(&self, body: &Value) -> (u16, Vec<u8>) {
@@ -292,8 +294,7 @@ impl Serve {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        let reply =
-            self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
+        let reply = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
         assert!(
             reply.get("error").is_none(),
             "transport error for {name}: {reply}"
@@ -400,7 +401,10 @@ fn the_capture_writes_a_cropped_upscaled_mp4_and_leaves_zero_residual_bars() {
         "output": output.to_string_lossy(),
         "max_frames": 20,
     });
-    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &request.to_string()],
+    );
 
     assert_eq!(receipt["action"], json!("capture"));
     assert!(output.is_file(), "the capture must write its output");
@@ -460,7 +464,14 @@ fn the_resource_profiles_shape_the_plan_envelope() {
     let std_workers = expected_standard_workers(cores);
 
     for (profile, workers, queue_depth, queue_uncapped, memory_uncapped, lookahead) in [
-        ("standard", std_workers, (std_workers * 2).max(4), false, false, 0usize),
+        (
+            "standard",
+            std_workers,
+            (std_workers * 2).max(4),
+            false,
+            false,
+            0usize,
+        ),
         ("performance", cores, (cores * 4).max(8), false, false, 8),
         ("yolo", cores, 0, true, true, 24),
     ] {
@@ -469,7 +480,10 @@ fn the_resource_profiles_shape_the_plan_envelope() {
             "source": source_text,
             "resource_profile": profile,
         });
-        let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+        let receipt = cli(
+            &scratch.dir,
+            &["--universal-auto-capture", &request.to_string()],
+        );
         let plan = &receipt["output"];
         assert_eq!(plan["resource_profile"], json!(profile));
         assert_eq!(plan["cpu_cores"], json!(cores));
@@ -503,7 +517,10 @@ fn professional_mode_applies_the_manual_crop_and_keeps_the_automation_shared() {
         "crop_left": 10,
         "crop_right": 10,
     });
-    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &request.to_string()],
+    );
 
     assert_eq!(receipt["mode"], json!("professional"));
     assert!(output.is_file());
@@ -540,7 +557,10 @@ fn auto_start_off_records_every_frame_from_the_manual_start() {
         "auto_start": false,
         "max_frames": 12,
     });
-    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &request.to_string()],
+    );
 
     assert!(output.is_file());
     assert_eq!(receipt["frames"], json!(12));
@@ -588,7 +608,10 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
         assert_eq!(row["visible"], json!(true), "{key} visibility");
     }
 
-    let before = cli(&scratch.dir, &["--settings-get", "cap.universal_auto.auto_start"]);
+    let before = cli(
+        &scratch.dir,
+        &["--settings-get", "cap.universal_auto.auto_start"],
+    );
     assert_eq!(before["value"], json!(true));
 
     // An operator change persists and the next process reads it back.
@@ -598,7 +621,10 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
     );
     assert_eq!(set["key"], json!("cap.universal_auto.black_luma"));
     assert_eq!(set["value"], json!(30));
-    let after = cli(&scratch.dir, &["--settings-get", "cap.universal_auto.black_luma"]);
+    let after = cli(
+        &scratch.dir,
+        &["--settings-get", "cap.universal_auto.black_luma"],
+    );
     assert_eq!(after["value"], json!(30));
     assert!(scratch.dir.join("studio.json").is_file());
 
@@ -612,7 +638,10 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
     assert_eq!(set["value"], json!("yolo"));
     let source = letterboxed_source(&scratch.dir, "source.mp4");
     let request = json!({"action": "plan", "source": source.to_string_lossy()});
-    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &request.to_string()],
+    );
     let cores = host_cpu_cores();
     let std_workers = expected_standard_workers(cores);
     assert_eq!(
@@ -628,7 +657,10 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
         "source": source.to_string_lossy(),
         "resource_profile": "standard",
     });
-    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &request.to_string()],
+    );
     assert_eq!(
         receipt["output"]["resource_profile"],
         json!("standard"),
@@ -658,7 +690,10 @@ fn the_cli_publishes_the_flag_and_the_catalog_entry_is_complete() {
         .unwrap();
     assert!(!bad.status.success(), "an unknown field must be refused");
     let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(stderr.contains("nonsense"), "the refusal names the field: {stderr}");
+    assert!(
+        stderr.contains("nonsense"),
+        "the refusal names the field: {stderr}"
+    );
 
     // The catalog entry: the operation is registered with its full field
     // description and empty defaults.
@@ -688,8 +723,13 @@ fn the_mcp_surface_lists_the_typed_tool_and_drives_a_real_plan() {
         .iter()
         .find(|tool| tool["name"] == json!("universal_auto_capture"))
         .expect("universal_auto_capture is listed as a tool");
-    let props = tool["inputSchema"]["properties"].as_object().expect("properties");
-    assert!(props.contains_key("input"), "the tool accepts the input envelope");
+    let props = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert!(
+        props.contains_key("input"),
+        "the tool accepts the input envelope"
+    );
     assert_eq!(
         props["action"]["enum"],
         json!(["plan", "capture"]),
@@ -737,16 +777,19 @@ fn the_mcp_surface_lists_the_typed_tool_and_drives_a_real_plan() {
 /// and its content digest still covers the whole document.
 #[test]
 fn the_widget_declaration_carries_the_typed_control() {
-    let document: Value =
-        serde_json::from_str(include_str!("../design/widgets/widget.disc-library.operations.dzv3"))
-            .expect("the operations widget declaration parses");
+    let document: Value = serde_json::from_str(include_str!(
+        "../design/widgets/widget.disc-library.operations.dzv3"
+    ))
+    .expect("the operations widget declaration parses");
     let control = document["controls"]["universal_auto_capture"]
         .as_object()
         .expect("the operations widget carries the universal_auto_capture control");
     assert_eq!(control["label"], json!("Universal auto capture"));
     assert_eq!(control["actions"], json!(["plan", "capture"]));
 
-    let fields = control["fields"].as_array().expect("the control has fields");
+    let fields = control["fields"]
+        .as_array()
+        .expect("the control has fields");
     let field_names: Vec<&str> = fields
         .iter()
         .filter_map(|field| field.as_str())
@@ -807,7 +850,10 @@ fn the_widget_declaration_carries_the_typed_control() {
         .expect("the declaration carries its content digest");
     let canonical = serde_json::to_string(&body).expect("canonical serialization");
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(stored, computed, "the content digest must cover the document");
+    assert_eq!(
+        stored, computed,
+        "the content digest must cover the document"
+    );
 }
 
 /// Requirements 1 and 2, on the real desktop: the live leg locks a target on
@@ -818,9 +864,7 @@ fn the_widget_declaration_carries_the_typed_control() {
 fn the_live_desktop_locks_a_target_and_measures_it() {
     let scratch = Scratch::new("live");
     // Wake the screen so the grab sees the desktop, not the blanker.
-    let _ = Command::new("xset")
-        .args(["dpms", "force", "on"])
-        .output();
+    let _ = Command::new("xset").args(["dpms", "force", "on"]).output();
 
     let mut receipt: Option<Value> = None;
     let mut last_error = String::new();
@@ -836,9 +880,7 @@ fn the_live_desktop_locks_a_target_and_measures_it() {
         last_error = String::from_utf8_lossy(&output.stderr).into_owned();
         if attempt < 2 {
             std::thread::sleep(Duration::from_millis(300));
-            let _ = Command::new("xset")
-                .args(["dpms", "force", "on"])
-                .output();
+            let _ = Command::new("xset").args(["dpms", "force", "on"]).output();
         }
     }
     let receipt = receipt.unwrap_or_else(|| {
@@ -887,7 +929,10 @@ fn auto_upscale_false_and_bitrate_kbps_override_control_real_encode() {
         "auto_upscale": false,
         "bitrate_kbps": 750,
     });
-    let plan_receipt = cli(&scratch.dir, &["--universal-auto-capture", &plan_req.to_string()]);
+    let plan_receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &plan_req.to_string()],
+    );
     let out_plan = &plan_receipt["output"];
     assert_eq!(out_plan["width"], json!(272));
     assert_eq!(out_plan["height"], json!(192));
@@ -908,11 +953,17 @@ fn auto_upscale_false_and_bitrate_kbps_override_control_real_encode() {
         "bitrate_kbps": 300,
         "max_frames": 12,
     });
-    let low_receipt = cli(&scratch.dir, &["--universal-auto-capture", &low_req.to_string()]);
+    let low_receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &low_req.to_string()],
+    );
     assert_eq!(low_receipt["output_plan"]["width"], json!(272));
     assert_eq!(low_receipt["output_plan"]["height"], json!(192));
     assert_eq!(low_receipt["output_plan"]["bitrate_kbps"], json!(300));
-    assert_eq!(low_receipt["output_plan"]["bitrate_overridden"], json!(true));
+    assert_eq!(
+        low_receipt["output_plan"]["bitrate_overridden"],
+        json!(true)
+    );
 
     let high_out = scratch.dir.join("high.mp4");
     let high_req = json!({
@@ -924,11 +975,17 @@ fn auto_upscale_false_and_bitrate_kbps_override_control_real_encode() {
         "bitrate_kbps": 6000,
         "max_frames": 12,
     });
-    let high_receipt = cli(&scratch.dir, &["--universal-auto-capture", &high_req.to_string()]);
+    let high_receipt = cli(
+        &scratch.dir,
+        &["--universal-auto-capture", &high_req.to_string()],
+    );
     assert_eq!(high_receipt["output_plan"]["width"], json!(272));
     assert_eq!(high_receipt["output_plan"]["height"], json!(192));
     assert_eq!(high_receipt["output_plan"]["bitrate_kbps"], json!(6000));
-    assert_eq!(high_receipt["output_plan"]["bitrate_overridden"], json!(true));
+    assert_eq!(
+        high_receipt["output_plan"]["bitrate_overridden"],
+        json!(true)
+    );
 
     let low_bytes = low_receipt["bytes"].as_u64().unwrap();
     let high_bytes = high_receipt["bytes"].as_u64().unwrap();
@@ -1210,8 +1267,15 @@ fn multi_pass_stepped_bars_converge_past_four_passes_on_real_mp4() {
     let mut encoder = RealH264Encoder::with_config(cfg);
 
     let source = scratch.dir.join("stepped.mp4");
-    let mut writer = Mp4Writer::create(&source, SIZE as u32, SIZE as u32, FPS, &MediaTags::default(), &[])
-        .expect("create stepped Mp4Writer");
+    let mut writer = Mp4Writer::create(
+        &source,
+        SIZE as u32,
+        SIZE as u32,
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create stepped Mp4Writer");
     writer.set_video_config(encoder.avcc_record());
     for i in 0..FRAMES {
         let (coded, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, i as u64 * frame_us, i == 0);
@@ -1513,9 +1577,21 @@ fn broadened_source_formats_decode_matroska_avi_and_raw_h264_sources() {
             "{label} format label"
         );
         assert_eq!(plan["bars"]["median"]["top"], json!(24), "{label} top bar");
-        assert_eq!(plan["bars"]["median"]["bottom"], json!(24), "{label} bottom bar");
-        assert_eq!(plan["bars"]["median"]["left"], json!(24), "{label} left bar");
-        assert_eq!(plan["bars"]["median"]["right"], json!(24), "{label} right bar");
+        assert_eq!(
+            plan["bars"]["median"]["bottom"],
+            json!(24),
+            "{label} bottom bar"
+        );
+        assert_eq!(
+            plan["bars"]["median"]["left"],
+            json!(24),
+            "{label} left bar"
+        );
+        assert_eq!(
+            plan["bars"]["median"]["right"],
+            json!(24),
+            "{label} right bar"
+        );
 
         let output = scratch.dir.join(format!("{label}-captured.mp4"));
         let capture = cli(
@@ -1539,12 +1615,36 @@ fn broadened_source_formats_decode_matroska_avi_and_raw_h264_sources() {
 
         // Reopen written MP4 and verify zero residual bars at native 272x192.
         let recheck = run_plan(&scratch.dir, &output);
-        assert_eq!(recheck["bars"]["content"]["width"], json!(272), "{label} width");
-        assert_eq!(recheck["bars"]["content"]["height"], json!(192), "{label} height");
-        assert_eq!(recheck["bars"]["median"]["top"], json!(0), "{label} residual top");
-        assert_eq!(recheck["bars"]["median"]["bottom"], json!(0), "{label} residual bottom");
-        assert_eq!(recheck["bars"]["median"]["left"], json!(0), "{label} residual left");
-        assert_eq!(recheck["bars"]["median"]["right"], json!(0), "{label} residual right");
+        assert_eq!(
+            recheck["bars"]["content"]["width"],
+            json!(272),
+            "{label} width"
+        );
+        assert_eq!(
+            recheck["bars"]["content"]["height"],
+            json!(192),
+            "{label} height"
+        );
+        assert_eq!(
+            recheck["bars"]["median"]["top"],
+            json!(0),
+            "{label} residual top"
+        );
+        assert_eq!(
+            recheck["bars"]["median"]["bottom"],
+            json!(0),
+            "{label} residual bottom"
+        );
+        assert_eq!(
+            recheck["bars"]["median"]["left"],
+            json!(0),
+            "{label} residual left"
+        );
+        assert_eq!(
+            recheck["bars"]["median"]["right"],
+            json!(0),
+            "{label} residual right"
+        );
     }
 }
 
@@ -1949,10 +2049,28 @@ fn runtime_configurable_automation_and_output_formats_work_via_cli_settings_and_
     }
 
     // Persist motion_threshold, content_start_streak, codec, rate_control, keyframe interval.
-    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.motion_threshold=0.07"]);
-    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.content_start_streak=2"]);
-    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.keyframe_interval_seconds=1"]);
-    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.rate_control=vbr"]);
+    cli(
+        &scratch.dir,
+        &["--settings-set", "cap.universal_auto.motion_threshold=0.07"],
+    );
+    cli(
+        &scratch.dir,
+        &[
+            "--settings-set",
+            "cap.universal_auto.content_start_streak=2",
+        ],
+    );
+    cli(
+        &scratch.dir,
+        &[
+            "--settings-set",
+            "cap.universal_auto.keyframe_interval_seconds=1",
+        ],
+    );
+    cli(
+        &scratch.dir,
+        &["--settings-set", "cap.universal_auto.rate_control=vbr"],
+    );
     let plan = run_plan(&scratch.dir, &source);
     assert!((plan["automation"]["motion_threshold"].as_f64().unwrap() - 0.07).abs() < 1e-4);
     assert_eq!(plan["automation"]["content_start_streak"], json!(2));
@@ -2008,8 +2126,12 @@ fn runtime_configurable_automation_and_output_formats_work_via_cli_settings_and_
     assert_eq!(hevc_receipt["container"], json!("mp4"));
     assert_eq!(hevc_receipt["rate_control"], json!("vbr"));
     let hevc_tracks = read_tracks(&hevc_out).expect("read HEVC MP4 tracks");
-    assert!(hevc_tracks.iter().any(|t| t.is_video() && t.codec == "hvc1"));
-    assert!(hevc_tracks.iter().any(|t| !t.is_video() && t.codec == "mp4a"));
+    assert!(hevc_tracks
+        .iter()
+        .any(|t| t.is_video() && t.codec == "hvc1"));
+    assert!(hevc_tracks
+        .iter()
+        .any(|t| !t.is_video() && t.codec == "mp4a"));
 
     // 4. AV1 in MKV with CRF + AAC audio.
     let av1_out = scratch.dir.join("av1-out.mkv");
@@ -2078,7 +2200,10 @@ fn accelerators_enabled_by_default_with_yolo_compute_and_truthful_cpu_fallback()
     assert_eq!(plan["accelerators"]["policy"], json!("auto"));
     assert_eq!(plan["accelerators"]["enabled"], json!(true));
     assert!(
-        !plan["accelerators"]["cpu_simd"].as_array().unwrap().is_empty(),
+        !plan["accelerators"]["cpu_simd"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "CPU SIMD inventory must be reported"
     );
 
@@ -2194,7 +2319,10 @@ fn duration_is_runtime_configurable_and_unbounded_under_yolo_and_stop_after() {
 
     let settings_plan = run_plan(&scratch.dir, &source);
     assert_eq!(settings_plan["duration_limit"]["unbounded"], json!(false));
-    assert_eq!(settings_plan["duration_limit"]["duration_seconds"], json!(1));
+    assert_eq!(
+        settings_plan["duration_limit"]["duration_seconds"],
+        json!(1)
+    );
     assert_eq!(
         settings_plan["duration_limit"]["source"],
         json!("settings_duration_seconds")
@@ -2292,7 +2420,10 @@ fn duration_is_runtime_configurable_and_unbounded_under_yolo_and_stop_after() {
     );
     assert_eq!(rpc_2s["frames"], json!(30));
     assert_eq!(rpc_2s["duration_limit"]["duration_seconds"], json!(2));
-    assert_eq!(rpc_2s["duration_limit"]["source"], json!("duration_seconds"));
+    assert_eq!(
+        rpc_2s["duration_limit"]["source"],
+        json!("duration_seconds")
+    );
 
     let rpc_long_plan = server.ok(
         "universal_auto_capture",

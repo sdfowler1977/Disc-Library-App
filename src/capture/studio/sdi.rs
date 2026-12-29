@@ -91,7 +91,9 @@ impl Timecode {
         self.validate(fps)?;
         let fps = fps as i64;
         if !self.drop_frame {
-            return Ok((((self.hours as i64 * 60 + self.minutes as i64) * 60 + self.seconds as i64) * fps)
+            return Ok((((self.hours as i64 * 60 + self.minutes as i64) * 60
+                + self.seconds as i64)
+                * fps)
                 + self.frames as i64);
         }
         let fpm = 60 * fps;
@@ -151,7 +153,11 @@ impl Timecode {
         }
         // The first `drops` frame numbers of a skipping minute never appear
         // on the label, so the label index runs ahead of the real count.
-        let label_index = if minute_in_group > 0 { rest + drops } else { rest };
+        let label_index = if minute_in_group > 0 {
+            rest + drops
+        } else {
+            rest
+        };
         let total_minutes = group * 10 + minute_in_group;
         Ok(Self {
             hours: (total_minutes / 60) as u8,
@@ -285,7 +291,9 @@ impl Rp188PayloadType {
             0x00 => Ok(Self::Ltc),
             0x01 => Ok(Self::Vitc1),
             0x02 => Ok(Self::Vitc2),
-            other => Err(format!("Unsupported RP 188 DBB1 payload type 0x{other:02X}")),
+            other => Err(format!(
+                "Unsupported RP 188 DBB1 payload type 0x{other:02X}"
+            )),
         }
     }
 }
@@ -300,7 +308,10 @@ impl Rp188PayloadType {
 /// - `UDW[15]` holds an XOR checksum over bytes `0..15` for packet integrity.
 pub fn encode_rp188_atc(kind: Rp188PayloadType, tc: &Timecode) -> R<[u8; 16]> {
     if tc.minutes > 59 || tc.seconds > 59 || tc.frames > 99 || tc.hours > 99 {
-        return Err(format!("Timecode {} cannot be encoded into RP 188 ATC", tc.format()));
+        return Err(format!(
+            "Timecode {} cannot be encoded into RP 188 ATC",
+            tc.format()
+        ));
     }
     let mut pkt = [0u8; 16];
     let dbb1 = kind as u8;
@@ -589,9 +600,8 @@ pub fn decode_ltc_audio_pcm16(
         .chunks_exact(ch)
         .map(|frame| frame[target])
         .collect();
-    let expected_bit_len =
-        (f64::from(sample_rate.max(8_000)) * f64::from(fps_den.max(1)))
-            / (f64::from(fps_num.max(1)) * 80.0);
+    let expected_bit_len = (f64::from(sample_rate.max(8_000)) * f64::from(fps_den.max(1)))
+        / (f64::from(fps_num.max(1)) * 80.0);
     if expected_bit_len < 2.0 {
         return None;
     }
@@ -727,11 +737,7 @@ pub fn sdi_effective_workers(
     let cores = policy.runtime_limits().cpu_cores.max(1);
     let max_bands = height.max(1);
     let is_yolo = yolo_override || policy.mode.is_yolo();
-    let mode_label = if is_yolo {
-        "yolo"
-    } else {
-        policy.mode.key()
-    };
+    let mode_label = if is_yolo { "yolo" } else { policy.mode.key() };
     let workers = if requested == 0 {
         let auto = if is_yolo {
             cores
@@ -750,13 +756,8 @@ pub fn sdi_effective_workers(
     (workers, cores, mode_label, is_yolo)
 }
 
-fn parallel_row_bands_u8<F>(
-    height: usize,
-    workers: usize,
-    row_bytes: usize,
-    out: &mut [u8],
-    f: F,
-) where
+fn parallel_row_bands_u8<F>(height: usize, workers: usize, row_bytes: usize, out: &mut [u8], f: F)
+where
     F: Fn(usize, usize, &mut [u8]) + Sync,
 {
     let bands = workers.clamp(1, height.max(1));
@@ -781,13 +782,8 @@ fn parallel_row_bands_u8<F>(
     });
 }
 
-fn parallel_row_bands_u16<F>(
-    height: usize,
-    workers: usize,
-    row_elems: usize,
-    out: &mut [u16],
-    f: F,
-) where
+fn parallel_row_bands_u16<F>(height: usize, workers: usize, row_elems: usize, out: &mut [u16], f: F)
+where
     F: Fn(usize, usize, &mut [u16]) + Sync,
 {
     let bands = workers.clamp(1, height.max(1));
@@ -955,33 +951,40 @@ pub fn blend_over_16(dst: &mut SdiFrame16, src: &SdiFrame16, workers: usize) {
     let dst_w = dst.width as usize;
     let src_w = src.width as usize;
     let src_buf = &src.bgra16;
-    parallel_row_bands_u16(h, workers, dst_w * 4, &mut dst.bgra16[..h * dst_w * 4], |y0, y1, band| {
-        for (local_y, y) in (y0..y1).enumerate() {
-            let srow = &src_buf[y * src_w * 4..y * src_w * 4 + w * 4];
-            let drow = &mut band[local_y * dst_w * 4..local_y * dst_w * 4 + w * 4];
-            for x in 0..w {
-                let p = x * 4;
-                let a = u64::from(srow[p + 3]);
-                if a == 0 {
-                    continue;
-                }
-                if a == 65_535 {
-                    drow[p] = srow[p];
-                    drow[p + 1] = srow[p + 1];
-                    drow[p + 2] = srow[p + 2];
-                    drow[p + 3] = 65_535;
-                } else {
-                    let inv = 65_535 - a;
-                    for c in 0..3 {
-                        drow[p + c] =
-                            ((u64::from(srow[p + c]) * a + u64::from(drow[p + c]) * inv + 32_767)
-                                / 65_535) as u16;
+    parallel_row_bands_u16(
+        h,
+        workers,
+        dst_w * 4,
+        &mut dst.bgra16[..h * dst_w * 4],
+        |y0, y1, band| {
+            for (local_y, y) in (y0..y1).enumerate() {
+                let srow = &src_buf[y * src_w * 4..y * src_w * 4 + w * 4];
+                let drow = &mut band[local_y * dst_w * 4..local_y * dst_w * 4 + w * 4];
+                for x in 0..w {
+                    let p = x * 4;
+                    let a = u64::from(srow[p + 3]);
+                    if a == 0 {
+                        continue;
                     }
-                    drow[p + 3] = 65_535;
+                    if a == 65_535 {
+                        drow[p] = srow[p];
+                        drow[p + 1] = srow[p + 1];
+                        drow[p + 2] = srow[p + 2];
+                        drow[p + 3] = 65_535;
+                    } else {
+                        let inv = 65_535 - a;
+                        for c in 0..3 {
+                            drow[p + c] = ((u64::from(srow[p + c]) * a
+                                + u64::from(drow[p + c]) * inv
+                                + 32_767)
+                                / 65_535) as u16;
+                        }
+                        drow[p + 3] = 65_535;
+                    }
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Composite an SDI fill frame (and optional paired key matte frame) in full
@@ -1064,8 +1067,7 @@ pub fn composite_key_fill_16(
                     let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
                     for x in 0..w {
                         let p = x * 4;
-                        let raw_matte =
-                            luma16([krow[p], krow[p + 1], krow[p + 2], krow[p + 3]]);
+                        let raw_matte = luma16([krow[p], krow[p + 1], krow[p + 2], krow[p + 3]]);
                         let matte = if mode == SdiKeyFillMode::ExternalKeyInverted {
                             65_535u16.saturating_sub(raw_matte)
                         } else {
@@ -1259,7 +1261,11 @@ fn bgra16_to_ycbcr_bt709_10(px: [u16; 4]) -> (f64, f64, f64) {
     let y = 64.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 876.0;
     let cb = 512.0 + (-0.114572 * r - 0.385428 * g + 0.5 * b) * 896.0;
     let cr = 512.0 + (0.5 * r - 0.454153 * g - 0.045847 * b) * 896.0;
-    (y.clamp(64.0, 940.0), cb.clamp(64.0, 960.0), cr.clamp(64.0, 960.0))
+    (
+        y.clamp(64.0, 940.0),
+        cb.clamp(64.0, 960.0),
+        cr.clamp(64.0, 960.0),
+    )
 }
 
 #[inline]
@@ -1268,7 +1274,9 @@ fn ycbcr_bt709_to_bgra(y_f: f64, cb_f: f64, cr_f: f64) -> [u8; 4] {
     let cb = (cb_f - 128.0) * (255.0 / 224.0);
     let cr = (cr_f - 128.0) * (255.0 / 224.0);
     let r = (y + 1.5748 * cr).round().clamp(0.0, 255.0) as u8;
-    let g = (y - 0.187324 * cb - 0.468124 * cr).round().clamp(0.0, 255.0) as u8;
+    let g = (y - 0.187324 * cb - 0.468124 * cr)
+        .round()
+        .clamp(0.0, 255.0) as u8;
     let b = (y + 1.8556 * cb).round().clamp(0.0, 255.0) as u8;
     [b, g, r, 255]
 }
@@ -1281,20 +1289,29 @@ fn bgra_to_ycbcr_bt709_8(px: [u8; 4]) -> (f64, f64, f64) {
     let y = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * (219.0 / 255.0);
     let cb = 128.0 + (-0.114572 * r - 0.385428 * g + 0.5 * b) * (224.0 / 255.0);
     let cr = 128.0 + (0.5 * r - 0.454153 * g - 0.045847 * b) * (224.0 / 255.0);
-    (y.clamp(16.0, 235.0), cb.clamp(16.0, 240.0), cr.clamp(16.0, 240.0))
+    (
+        y.clamp(16.0, 235.0),
+        cb.clamp(16.0, 240.0),
+        cr.clamp(16.0, 240.0),
+    )
 }
 
 /// Convert 8-bit 4:2:2 UYVY (`Cb0 Y0 Cr0 Y1`) SDI pixels to top-down BGRA16 in parallel.
 pub fn uyvy_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("UYVY requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "UYVY requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let row_in = w * 2;
     let expected = row_in * h;
     if src.len() < expected {
-        return Err(format!("UYVY buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "UYVY buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let mut out = vec![0u16; w * h * 4];
     parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
@@ -1320,14 +1337,19 @@ pub fn uyvy_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usi
 /// Convert 8-bit 4:2:2 UYVY (`Cb0 Y0 Cr0 Y1`) SDI pixels to top-down BGRA in parallel.
 pub fn uyvy_to_bgra(src: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("UYVY requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "UYVY requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let row_in = w * 2;
     let expected = row_in * h;
     if src.len() < expected {
-        return Err(format!("UYVY buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "UYVY buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let (workers, _, _, _) = sdi_effective_workers(h, 0, false);
     let mut out = vec![0u8; w * h * 4];
@@ -1352,13 +1374,18 @@ pub fn uyvy_to_bgra(src: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
 /// Pack top-down BGRA pixels into 8-bit 4:2:2 UYVY (`Cb0 Y0 Cr0 Y1`) in parallel.
 pub fn bgra_to_uyvy(bgra: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("UYVY requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "UYVY requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 4;
     if bgra.len() != expected {
-        return Err(format!("BGRA buffer holds {} bytes, expected {expected}", bgra.len()));
+        return Err(format!(
+            "BGRA buffer holds {} bytes, expected {expected}",
+            bgra.len()
+        ));
     }
     let (workers, _, _, _) = sdi_effective_workers(h, 0, false);
     let mut out = vec![0u8; w * h * 2];
@@ -1384,14 +1411,19 @@ pub fn bgra_to_uyvy(bgra: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
 /// BGRA16 without 8-bit quantization, parallelized across `workers` CPU bands (R4 + R7).
 pub fn v210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("v210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "v210 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let stride = v210_stride_bytes(width);
     let w = width as usize;
     let h = height as usize;
     let expected = stride * h;
     if src.len() < expected {
-        return Err(format!("v210 buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "v210 buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let mut out = vec![0u16; w * h * 4];
     parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
@@ -1401,10 +1433,26 @@ pub fn v210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usi
             let mut x = 0usize;
             let mut off = 0usize;
             while x < w {
-                let w0 = u32::from_le_bytes([line[off], line[off + 1], line[off + 2], line[off + 3]]);
-                let w1 = u32::from_le_bytes([line[off + 4], line[off + 5], line[off + 6], line[off + 7]]);
-                let w2 = u32::from_le_bytes([line[off + 8], line[off + 9], line[off + 10], line[off + 11]]);
-                let w3 = u32::from_le_bytes([line[off + 12], line[off + 13], line[off + 14], line[off + 15]]);
+                let w0 =
+                    u32::from_le_bytes([line[off], line[off + 1], line[off + 2], line[off + 3]]);
+                let w1 = u32::from_le_bytes([
+                    line[off + 4],
+                    line[off + 5],
+                    line[off + 6],
+                    line[off + 7],
+                ]);
+                let w2 = u32::from_le_bytes([
+                    line[off + 8],
+                    line[off + 9],
+                    line[off + 10],
+                    line[off + 11],
+                ]);
+                let w3 = u32::from_le_bytes([
+                    line[off + 12],
+                    line[off + 13],
+                    line[off + 14],
+                    line[off + 15],
+                ]);
                 off += 16;
 
                 let cb0 = f64::from(w0 & 0x3FF);
@@ -1453,13 +1501,18 @@ pub fn bgra16_to_v210_parallel(
     workers: usize,
 ) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("v210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "v210 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 4;
     if bgra16.len() != expected {
-        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+        return Err(format!(
+            "BGRA16 buffer holds {} samples, expected {expected}",
+            bgra16.len()
+        ));
     }
     let stride = v210_stride_bytes(width);
     let mut out = vec![0u8; stride * h];
@@ -1475,12 +1528,8 @@ pub fn bgra16_to_v210_parallel(
                 for slot in 0..6 {
                     let cx = (x + slot).min(w - 1);
                     let p = cx * 4;
-                    px_ycbcr[slot] = bgra16_to_ycbcr_bt709_10([
-                        srow[p],
-                        srow[p + 1],
-                        srow[p + 2],
-                        srow[p + 3],
-                    ]);
+                    px_ycbcr[slot] =
+                        bgra16_to_ycbcr_bt709_10([srow[p], srow[p + 1], srow[p + 2], srow[p + 3]]);
                 }
                 let cb0 = to10((px_ycbcr[0].1 + px_ycbcr[1].1) * 0.5);
                 let cr0 = to10((px_ycbcr[0].2 + px_ycbcr[1].2) * 0.5);
@@ -1524,11 +1573,16 @@ pub fn v210_to_bgra(src: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
 /// Pack top-down BGRA8 pixels into 10-bit 4:2:2 SMPTE 292M `v210` SDI raster in parallel.
 pub fn bgra_to_v210(bgra: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("v210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "v210 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let expected = width as usize * height as usize * 4;
     if bgra.len() != expected {
-        return Err(format!("BGRA buffer holds {} bytes, expected {expected}", bgra.len()));
+        return Err(format!(
+            "BGRA buffer holds {} bytes, expected {expected}",
+            bgra.len()
+        ));
     }
     let (workers, _, _, _) = sdi_effective_workers(height as usize, 0, false);
     let frame8 = Frame::from_bgra(width, height, 0, bgra.to_vec())?;
@@ -1566,14 +1620,19 @@ fn bgra16_to_ycbcr_bt709_12(px: [u16; 4]) -> (f64, f64, f64) {
 /// to top-down BGRA16 in parallel across `workers` CPU bands (R4 + R7).
 pub fn r210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
     if width < 2 || height < 2 {
-        return Err(format!("r210 requires dimensions >= 2x2, got {width}x{height}"));
+        return Err(format!(
+            "r210 requires dimensions >= 2x2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let row_in = w * 4;
     let expected = row_in * h;
     if src.len() < expected {
-        return Err(format!("r210 buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "r210 buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let scale10 = |c: u32| -> u16 { ((c * 65_535 + 511) / 1_023) as u16 };
     let mut out = vec![0u16; w * h * 4];
@@ -1610,13 +1669,18 @@ pub fn bgra16_to_r210_parallel(
     workers: usize,
 ) -> R<Vec<u8>> {
     if width < 2 || height < 2 {
-        return Err(format!("r210 requires dimensions >= 2x2, got {width}x{height}"));
+        return Err(format!(
+            "r210 requires dimensions >= 2x2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 4;
     if bgra16.len() != expected {
-        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+        return Err(format!(
+            "BGRA16 buffer holds {} samples, expected {expected}",
+            bgra16.len()
+        ));
     }
     let to10 = |c: u16| -> u32 { ((u32::from(c) * 1_023 + 32_767) / 65_535).min(1_023) };
     let mut out = vec![0u8; w * h * 4];
@@ -1641,14 +1705,19 @@ pub fn bgra16_to_r210_parallel(
 /// to top-down BGRA16 in parallel.
 pub fn y210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("Y210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "Y210 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let row_in = w * 4;
     let expected = row_in * h;
     if src.len() < expected {
-        return Err(format!("Y210 buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "Y210 buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let mut out = vec![0u16; w * h * 4];
     parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
@@ -1677,13 +1746,18 @@ pub fn bgra16_to_y210_parallel(
     workers: usize,
 ) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("Y210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "Y210 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 4;
     if bgra16.len() != expected {
-        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+        return Err(format!(
+            "BGRA16 buffer holds {} samples, expected {expected}",
+            bgra16.len()
+        ));
     }
     let to10_hi = |v: f64| -> u16 { (v.round().clamp(64.0, 960.0) as u16) << 6 };
     let mut out = vec![0u8; w * h * 4];
@@ -1692,8 +1766,10 @@ pub fn bgra16_to_y210_parallel(
             let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
             let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
             for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
-                let (y_a, cb0, cr0) = bgra16_to_ycbcr_bt709_10([pair[0], pair[1], pair[2], pair[3]]);
-                let (y_b, cb1, cr1) = bgra16_to_ycbcr_bt709_10([pair[4], pair[5], pair[6], pair[7]]);
+                let (y_a, cb0, cr0) =
+                    bgra16_to_ycbcr_bt709_10([pair[0], pair[1], pair[2], pair[3]]);
+                let (y_b, cb1, cr1) =
+                    bgra16_to_ycbcr_bt709_10([pair[4], pair[5], pair[6], pair[7]]);
                 let off = pair_idx * 8;
                 drow[off..off + 2].copy_from_slice(&to10_hi(y_a).to_le_bytes());
                 drow[off + 2..off + 4].copy_from_slice(&to10_hi((cb0 + cb1) * 0.5).to_le_bytes());
@@ -1709,14 +1785,19 @@ pub fn bgra16_to_y210_parallel(
 /// to top-down BGRA16 preserving full 12-bit dynamic range in parallel (R4 + R7).
 pub fn y212_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("Y212 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "Y212 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let row_in = w * 4;
     let expected = row_in * h;
     if src.len() < expected {
-        return Err(format!("Y212 buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "Y212 buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let mut out = vec![0u16; w * h * 4];
     parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
@@ -1745,13 +1826,18 @@ pub fn bgra16_to_y212_parallel(
     workers: usize,
 ) -> R<Vec<u8>> {
     if width < 2 || height < 2 || width % 2 != 0 {
-        return Err(format!("Y212 requires even width >= 2 and height >= 2, got {width}x{height}"));
+        return Err(format!(
+            "Y212 requires even width >= 2 and height >= 2, got {width}x{height}"
+        ));
     }
     let w = width as usize;
     let h = height as usize;
     let expected = w * h * 4;
     if bgra16.len() != expected {
-        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+        return Err(format!(
+            "BGRA16 buffer holds {} samples, expected {expected}",
+            bgra16.len()
+        ));
     }
     let to12_hi = |v: f64| -> u16 { (v.round().clamp(256.0, 3_840.0) as u16) << 4 };
     let mut out = vec![0u8; w * h * 4];
@@ -1760,8 +1846,10 @@ pub fn bgra16_to_y212_parallel(
             let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
             let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
             for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
-                let (y_a, cb0, cr0) = bgra16_to_ycbcr_bt709_12([pair[0], pair[1], pair[2], pair[3]]);
-                let (y_b, cb1, cr1) = bgra16_to_ycbcr_bt709_12([pair[4], pair[5], pair[6], pair[7]]);
+                let (y_a, cb0, cr0) =
+                    bgra16_to_ycbcr_bt709_12([pair[0], pair[1], pair[2], pair[3]]);
+                let (y_b, cb1, cr1) =
+                    bgra16_to_ycbcr_bt709_12([pair[4], pair[5], pair[6], pair[7]]);
                 let off = pair_idx * 8;
                 drow[off..off + 2].copy_from_slice(&to12_hi(y_a).to_le_bytes());
                 drow[off + 2..off + 4].copy_from_slice(&to12_hi((cb0 + cb1) * 0.5).to_le_bytes());
@@ -1784,7 +1872,10 @@ pub fn bgra16_bytes_to_bgra16_parallel(
     let h = height as usize;
     let expected = w * h * 8;
     if src.len() < expected {
-        return Err(format!("BGRA16 buffer truncated: {} bytes, expected {expected}", src.len()));
+        return Err(format!(
+            "BGRA16 buffer truncated: {} bytes, expected {expected}",
+            src.len()
+        ));
     }
     let mut out = vec![0u16; w * h * 4];
     parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
@@ -1810,7 +1901,10 @@ pub fn bgra16_to_bgra16_bytes_parallel(
     let h = height as usize;
     let expected = w * h * 4;
     if bgra16.len() != expected {
-        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+        return Err(format!(
+            "BGRA16 buffer holds {} samples, expected {expected}",
+            bgra16.len()
+        ));
     }
     let mut out = vec![0u8; w * h * 8];
     parallel_row_bands_u8(h, workers, w * 8, &mut out, |y0, y1, dst| {
@@ -1932,7 +2026,11 @@ pub fn extract_sdi_audio_channels(
         }
     }
     Ok(Some(AudioChunk {
-        sample_rate: if sample_rate == 0 { 48_000 } else { sample_rate },
+        sample_rate: if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        },
         channels: out_ch as u16,
         samples: out,
     }))
@@ -1980,7 +2078,8 @@ pub struct SdiFixtureWriter {
 
 impl SdiFixtureWriter {
     pub fn create(path: &Path, header: SdiFixtureHeader) -> R<Self> {
-        if header.width < 2 || header.height < 2 || header.width % 2 != 0 || header.height % 2 != 0 {
+        if header.width < 2 || header.height < 2 || header.width % 2 != 0 || header.height % 2 != 0
+        {
             return Err(format!(
                 "SDI fixture requires even dimensions >= 2x2, got {}x{}",
                 header.width, header.height
@@ -2334,20 +2433,23 @@ impl SdiSourceConfig {
         };
         if let Some(reg) = reg {
             use disc_library::settings_registry::{Origin, SettingValue};
-            let is_explicit = |origin: Origin| {
-                matches!(origin, Origin::UserOverride | Origin::CliOrServeSession)
-            };
+            let is_explicit =
+                |origin: Origin| matches!(origin, Origin::UserOverride | Origin::CliOrServeSession);
             if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_device") {
                 if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.device = v.trim().to_owned();
                 }
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_key_device") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_key_device")
+            {
                 if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.key_device = v.trim().to_owned();
                 }
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_input_format") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_input_format")
+            {
                 if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.input_format = SdiInputFormat::parse(&v)?;
                 }
@@ -2355,7 +2457,10 @@ impl SdiSourceConfig {
             let kf_bool = reg.get_with_origin("cap.pro.sdi_key_fill").ok();
             let kf_mode = reg.get_with_origin("cap.pro.sdi_key_fill_mode").ok();
             match (kf_bool, kf_mode) {
-                (Some((SettingValue::Bool(enabled), b_orig)), Some((SettingValue::Text(m), m_orig))) => {
+                (
+                    Some((SettingValue::Bool(enabled), b_orig)),
+                    Some((SettingValue::Text(m), m_orig)),
+                ) => {
                     if is_explicit(m_orig) && !is_explicit(b_orig) {
                         cfg.key_fill_mode = SdiKeyFillMode::parse(&m)?;
                     } else if !enabled && (is_explicit(b_orig) || !is_explicit(m_orig)) {
@@ -2367,12 +2472,16 @@ impl SdiSourceConfig {
                 (Some((SettingValue::Bool(false), b_orig)), None) if is_explicit(b_orig) => {
                     cfg.key_fill_mode = SdiKeyFillMode::Off;
                 }
-                (_, Some((SettingValue::Text(m), m_orig))) if is_explicit(m_orig) || !m.trim().is_empty() => {
+                (_, Some((SettingValue::Text(m), m_orig)))
+                    if is_explicit(m_orig) || !m.trim().is_empty() =>
+                {
                     cfg.key_fill_mode = SdiKeyFillMode::parse(&m)?;
                 }
                 _ => {}
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_audio_channels") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_audio_channels")
+            {
                 if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.audio_channels = SdiAudioChannelSelection::parse(&v)?;
                 }
@@ -2380,7 +2489,10 @@ impl SdiSourceConfig {
             let tc_bool = reg.get_with_origin("cap.pro.sdi_timecode").ok();
             let tc_src = reg.get_with_origin("cap.pro.sdi_timecode_source").ok();
             match (tc_bool, tc_src) {
-                (Some((SettingValue::Bool(enabled), b_orig)), Some((SettingValue::Text(s), s_orig))) => {
+                (
+                    Some((SettingValue::Bool(enabled), b_orig)),
+                    Some((SettingValue::Text(s), s_orig)),
+                ) => {
                     if is_explicit(s_orig) && !is_explicit(b_orig) {
                         cfg.timecode_source = SdiTimecodeSource::parse(&s)?;
                     } else if !enabled && (is_explicit(b_orig) || !is_explicit(s_orig)) {
@@ -2392,17 +2504,23 @@ impl SdiSourceConfig {
                 (Some((SettingValue::Bool(false), b_orig)), None) if is_explicit(b_orig) => {
                     cfg.timecode_source = SdiTimecodeSource::Off;
                 }
-                (_, Some((SettingValue::Text(s), s_orig))) if is_explicit(s_orig) || !s.trim().is_empty() => {
+                (_, Some((SettingValue::Text(s), s_orig)))
+                    if is_explicit(s_orig) || !s.trim().is_empty() =>
+                {
                     cfg.timecode_source = SdiTimecodeSource::parse(&s)?;
                 }
                 _ => {}
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_timecode_drop_frame") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_timecode_drop_frame")
+            {
                 if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.timecode_drop_frame = SdiDropFrameMode::parse(&v)?;
                 }
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_fixture_path") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_fixture_path")
+            {
                 if is_explicit(origin) {
                     let trimmed = v.trim();
                     cfg.fixture_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
@@ -2410,7 +2528,9 @@ impl SdiSourceConfig {
                     cfg.fixture_path = Some(PathBuf::from(v.trim()));
                 }
             }
-            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_key_fixture_path") {
+            if let Ok((SettingValue::Text(v), origin)) =
+                reg.get_with_origin("cap.pro.sdi_key_fixture_path")
+            {
                 if is_explicit(origin) {
                     let trimmed = v.trim();
                     cfg.key_fixture_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
@@ -2657,7 +2777,13 @@ impl<F, K> KeyFillSynchronizer<F, K> {
                 let delta = key_cur.0 as i128 - fill_cur.0 as i128;
                 if delta.abs() <= tol {
                     self.aligned_pairs = self.aligned_pairs.saturating_add(1);
-                    return Ok(Some((fill_cur.0, fill_cur.1, key_cur.0, key_cur.1, delta as i64)));
+                    return Ok(Some((
+                        fill_cur.0,
+                        fill_cur.1,
+                        key_cur.0,
+                        key_cur.1,
+                        delta as i64,
+                    )));
                 }
                 return Err(format!(
                     "SDI key/fill timestamp skew {} us exceeds strict limit {} us (fill={} us, key={} us)",
@@ -2668,7 +2794,13 @@ impl<F, K> KeyFillSynchronizer<F, K> {
                 let delta = key_cur.0 as i128 - fill_cur.0 as i128;
                 if delta.abs() <= tol {
                     self.aligned_pairs = self.aligned_pairs.saturating_add(1);
-                    return Ok(Some((fill_cur.0, fill_cur.1, key_cur.0, key_cur.1, delta as i64)));
+                    return Ok(Some((
+                        fill_cur.0,
+                        fill_cur.1,
+                        key_cur.0,
+                        key_cur.1,
+                        delta as i64,
+                    )));
                 }
                 if key_cur.0 < fill_cur.0 {
                     // Key lags behind fill: drop stale key frame and read next key frame.
@@ -2715,7 +2847,13 @@ impl<F, K> KeyFillSynchronizer<F, K> {
                 }
                 let delta = key_cur.0 as i128 - fill_cur.0 as i128;
                 self.aligned_pairs = self.aligned_pairs.saturating_add(1);
-                Ok(Some((fill_cur.0, fill_cur.1, key_cur.0, key_cur.1, delta as i64)))
+                Ok(Some((
+                    fill_cur.0,
+                    fill_cur.1,
+                    key_cur.0,
+                    key_cur.1,
+                    delta as i64,
+                )))
             }
         }
     }
@@ -2748,11 +2886,7 @@ pub struct FixtureSdiTransport {
 }
 
 impl FixtureSdiTransport {
-    pub fn open(
-        fill_path: &Path,
-        key_path: Option<&Path>,
-        loop_fixture: bool,
-    ) -> R<Self> {
+    pub fn open(fill_path: &Path, key_path: Option<&Path>, loop_fixture: bool) -> R<Self> {
         Self::open_with_sync(
             fill_path,
             key_path,
@@ -2927,7 +3061,10 @@ impl SdiTransport for FixtureSdiTransport {
 
 /// Match an [`SdiEndpoint`] from the probed list by preference (empty = first,
 /// index number, `sdi:<n>`, exact vendor, substring vendor, or model match).
-pub fn select_endpoint<'a>(endpoints: &'a [SdiEndpoint], preferred: &str) -> Option<&'a SdiEndpoint> {
+pub fn select_endpoint<'a>(
+    endpoints: &'a [SdiEndpoint],
+    preferred: &str,
+) -> Option<&'a SdiEndpoint> {
     if endpoints.is_empty() {
         return None;
     }
@@ -2944,14 +3081,14 @@ pub fn select_endpoint<'a>(endpoints: &'a [SdiEndpoint], preferred: &str) -> Opt
     let lower = stripped.to_ascii_lowercase();
     endpoints
         .iter()
-        .find(|ep| ep.id.eq_ignore_ascii_case(pref) || ep.device.vendor.to_ascii_lowercase() == lower)
+        .find(|ep| {
+            ep.id.eq_ignore_ascii_case(pref) || ep.device.vendor.to_ascii_lowercase() == lower
+        })
         .or_else(|| {
             endpoints.iter().find(|ep| {
                 let vendor = ep.device.vendor.to_ascii_lowercase();
                 let model = ep.device.model.to_ascii_lowercase();
-                vendor.contains(&lower)
-                    || lower.contains(&vendor)
-                    || model.contains(&lower)
+                vendor.contains(&lower) || lower.contains(&vendor) || model.contains(&lower)
             })
         })
 }
@@ -3288,8 +3425,7 @@ impl OsSdiHardwareTransport {
                 let kv = open_capture_device(key_dev)?;
                 kv.select(ALL, false)?;
                 kv.select(V, true)?;
-                let (kfmt, _, _, kstride) =
-                    negotiate_mf_sdi_format(&kv, Some(size), Some(fps))?;
+                let (kfmt, _, _, kstride) = negotiate_mf_sdi_format(&kv, Some(size), Some(fps))?;
                 key_pixel_format = kfmt;
                 key_stride = kstride;
                 key_label = Some(key_ep.device.model.clone());
@@ -3461,50 +3597,43 @@ impl SdiTransport for OsSdiHardwareTransport {
         #[cfg(windows)]
         {
             use disc_os_ffi::media_mf::A;
-            let (
-                pts_us,
-                key_pts_us,
-                delta_us,
-                fill_plane,
-                key_plane,
-                dropped_fill,
-                dropped_key,
-            ) = if let Some(ref kv) = self.key_video {
-                let fill_video = &self.fill_video;
-                let size = self.size;
-                let fill_fmt = self.pixel_format;
-                let key_fmt = self.key_pixel_format;
-                let fill_stride = self.stride;
-                let key_stride = self.key_stride;
-                let Some((f_pts, f_plane, k_pts, k_plane, delta)) = self.sync.next_pair(
-                    || read_mf_plane(fill_video, fill_fmt, size, fill_stride, "fill"),
-                    || read_mf_plane(kv, key_fmt, size, key_stride, "key"),
-                )?
-                else {
-                    return Ok(None);
+            let (pts_us, key_pts_us, delta_us, fill_plane, key_plane, dropped_fill, dropped_key) =
+                if let Some(ref kv) = self.key_video {
+                    let fill_video = &self.fill_video;
+                    let size = self.size;
+                    let fill_fmt = self.pixel_format;
+                    let key_fmt = self.key_pixel_format;
+                    let fill_stride = self.stride;
+                    let key_stride = self.key_stride;
+                    let Some((f_pts, f_plane, k_pts, k_plane, delta)) = self.sync.next_pair(
+                        || read_mf_plane(fill_video, fill_fmt, size, fill_stride, "fill"),
+                        || read_mf_plane(kv, key_fmt, size, key_stride, "key"),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    (
+                        f_pts,
+                        Some(k_pts),
+                        Some(delta),
+                        f_plane,
+                        Some(k_plane),
+                        self.sync.dropped_fill,
+                        self.sync.dropped_key,
+                    )
+                } else {
+                    let Some((f_pts, f_plane)) = read_mf_plane(
+                        &self.fill_video,
+                        self.pixel_format,
+                        self.size,
+                        self.stride,
+                        "fill",
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    (f_pts, None, None, f_plane, None, 0, 0)
                 };
-                (
-                    f_pts,
-                    Some(k_pts),
-                    Some(delta),
-                    f_plane,
-                    Some(k_plane),
-                    self.sync.dropped_fill,
-                    self.sync.dropped_key,
-                )
-            } else {
-                let Some((f_pts, f_plane)) = read_mf_plane(
-                    &self.fill_video,
-                    self.pixel_format,
-                    self.size,
-                    self.stride,
-                    "fill",
-                )?
-                else {
-                    return Ok(None);
-                };
-                (f_pts, None, None, f_plane, None, 0, 0)
-            };
 
             let mut audio_pcm16 = Vec::new();
             if let Some(ref aud) = self.audio {
@@ -3513,8 +3642,7 @@ impl SdiTransport for OsSdiHardwareTransport {
                         let _ = asamp.pixels(|p| {
                             if p.len() >= 2 {
                                 audio_pcm16.extend(
-                                    p.chunks_exact(2)
-                                        .map(|c| i16::from_le_bytes([c[0], c[1]])),
+                                    p.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])),
                                 );
                             }
                             Ok(())
@@ -3620,7 +3748,10 @@ impl SdiTransport for OsSdiHardwareTransport {
 
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            Err(format!("SDI hardware source '{}' is unavailable on this host", self.label))
+            Err(format!(
+                "SDI hardware source '{}' is unavailable on this host",
+                self.label
+            ))
         }
     }
 }
@@ -3721,8 +3852,11 @@ impl SdiFrameSource {
                 ));
             }
         }
-        let (workers, cpu_cores, resource_mode, yolo_mode) =
-            sdi_effective_workers(sample.height as usize, self.config.workers, self.config.yolo);
+        let (workers, cpu_cores, resource_mode, yolo_mode) = sdi_effective_workers(
+            sample.height as usize,
+            self.config.workers,
+            self.config.yolo,
+        );
         let fill_16 = decode_sdi_plane_16(
             sample.pixel_format,
             &sample.fill_bytes,
@@ -3742,8 +3876,12 @@ impl SdiFrameSource {
             )?),
             None => None,
         };
-        let composited_16 =
-            composite_key_fill_16(key_16.as_ref(), &fill_16, self.config.key_fill_mode, workers)?;
+        let composited_16 = composite_key_fill_16(
+            key_16.as_ref(),
+            &fill_16,
+            self.config.key_fill_mode,
+            workers,
+        )?;
 
         let (tc, carrier) = self.resolve_timecode(&sample)?;
         self.last_timecode = tc;
@@ -3787,7 +3925,10 @@ impl SdiFrameSource {
         Ok(Some(composited_16))
     }
 
-    fn resolve_timecode(&mut self, sample: &SdiCapturedSample) -> R<(Option<Timecode>, &'static str)> {
+    fn resolve_timecode(
+        &mut self,
+        sample: &SdiCapturedSample,
+    ) -> R<(Option<Timecode>, &'static str)> {
         let nominal_fps = ((u64::from(sample.fps_num) + u64::from(sample.fps_den) / 2)
             / u64::from(sample.fps_den.max(1)))
         .max(1) as u32;
@@ -3858,12 +3999,14 @@ impl SdiFrameSource {
                     .start_timecode
                     .and_then(|tc| tc.to_frames(nominal_fps).ok())
                     .unwrap_or(0);
-                let tc = Timecode::from_frames(base + self.record_run_frame, nominal_fps, drop_frame)?;
+                let tc =
+                    Timecode::from_frames(base + self.record_run_frame, nominal_fps, drop_frame)?;
                 self.record_run_frame += 1;
                 (Some(tc), "record_run")
             }
             SdiTimecodeSource::FreeRun => {
-                let frame_no = (sample.pts_ms.saturating_mul(u64::from(nominal_fps)) / 1_000) as i64;
+                let frame_no =
+                    (sample.pts_ms.saturating_mul(u64::from(nominal_fps)) / 1_000) as i64;
                 let tc = Timecode::from_frames(frame_no, nominal_fps, drop_frame)?;
                 (Some(tc), "free_run")
             }
@@ -3902,7 +4045,8 @@ impl FrameSource for SdiFrameSource {
         while self.audio_queue.front().is_some_and(|(p, _)| *p <= pts_ms) {
             let (_, chunk) = self.audio_queue.pop_front().expect("checked audio queue");
             if let Some(existing) = &mut mixed {
-                if existing.channels == chunk.channels && existing.sample_rate == chunk.sample_rate {
+                if existing.channels == chunk.channels && existing.sample_rate == chunk.sample_rate
+                {
                     existing.samples.extend(chunk.samples);
                 }
             } else {
@@ -4037,7 +4181,10 @@ fn save_frame16_output(path: &Path, frame: &SdiFrame16, workers: usize) -> R<u8>
             fs::create_dir_all(parent).map_err(|e| format!("Create output directory: {e}"))?;
         }
     }
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("v210")) {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("v210"))
+    {
         let bytes = bgra16_to_v210_parallel(&frame.bgra16, frame.width, frame.height, workers)?;
         fs::write(path, bytes).map_err(|e| format!("Write v210 snapshot: {e}"))?;
         return Ok(10);
@@ -4087,11 +4234,9 @@ fn write_wav_audio(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]
             fs::create_dir_all(parent).map_err(|e| format!("Create WAV directory: {e}"))?;
         }
     }
-    let float_samples: Vec<f32> = samples
-        .iter()
-        .map(|&s| f32::from(s) / 32768.0)
-        .collect();
-    let track = crate::audio_mastering::Soundtrack::new(sample_rate, usize::from(channels), float_samples);
+    let float_samples: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    let track =
+        crate::audio_mastering::Soundtrack::new(sample_rate, usize::from(channels), float_samples);
     crate::audio_mastering::write_wave(path, &track, crate::audio_mastering::WaveFormat::Pcm16)
 }
 
@@ -5219,7 +5364,10 @@ mod tests {
         assert_eq!(back, tc);
         // The one-hour anchor: 108000 frames non-drop.
         let hour = Timecode::from_frames(108_000, 30, false).unwrap();
-        assert_eq!((hour.hours, hour.minutes, hour.seconds, hour.frames), (1, 0, 0, 0));
+        assert_eq!(
+            (hour.hours, hour.minutes, hour.seconds, hour.frames),
+            (1, 0, 0, 0)
+        );
         assert!(!hour.drop_frame);
         assert_eq!(hour.format(), "01:00:00.00");
     }
@@ -5301,7 +5449,10 @@ mod tests {
         assert!(tc.validate(30).is_err());
         tc.seconds = 0;
         tc.frames = 30;
-        assert!(tc.validate(30).is_err(), "frame 30 does not exist at 30 fps");
+        assert!(
+            tc.validate(30).is_err(),
+            "frame 30 does not exist at 30 fps"
+        );
         tc.frames = 29;
         assert!(tc.validate(60).is_ok());
         // Drop frame needs the 29.97/59.94 family.
@@ -5367,7 +5518,10 @@ mod tests {
         let half = Frame::solid([128, 128, 128, 255], 4, 4, 0);
         let out = composite_key_fill(&half, &fill).unwrap();
         let blended = out.pixel(0, 0);
-        assert!(blended[1] > 80 && blended[1] < 120, "grey matte halved the fill: {blended:?}");
+        assert!(
+            blended[1] > 80 && blended[1] < 120,
+            "grey matte halved the fill: {blended:?}"
+        );
         // Mismatched geometry is refused.
         let small = Frame::solid([0, 0, 0, 255], 2, 2, 0);
         assert!(composite_key_fill(&key, &small).is_err());
@@ -5433,7 +5587,10 @@ mod tests {
             assert_eq!(decoded_tc, tc);
             let mut bad = pkt;
             bad[3] ^= 0x01;
-            assert!(parse_rp188_atc(&bad).is_err(), "corrupted checksum must fail");
+            assert!(
+                parse_rp188_atc(&bad).is_err(),
+                "corrupted checksum must fail"
+            );
         }
         assert_eq!(Timecode::parse("01:02:03;04").unwrap().drop_frame, true);
         assert_eq!(Timecode::parse("01:02:03.04").unwrap().drop_frame, false);
@@ -5474,12 +5631,9 @@ mod tests {
             }
         }
         let fill = Frame::solid([10, 200, 50, 255], 4, 4, 10);
-        let straight = composite_key_fill_with_mode(
-            Some(&key),
-            &fill,
-            SdiKeyFillMode::ExternalKeyFill,
-        )
-        .unwrap();
+        let straight =
+            composite_key_fill_with_mode(Some(&key), &fill, SdiKeyFillMode::ExternalKeyFill)
+                .unwrap();
         let mut canvas = Frame::solid([100, 20, 200, 255], 4, 4, 10);
         super::super::super::frame::blend_over(&mut canvas, &straight, 0, 0);
         // White key left side shows fill; black key right side reveals backdrop!
@@ -5487,12 +5641,9 @@ mod tests {
         assert_eq!(canvas.pixel(3, 0), [100, 20, 200, 255]);
 
         // Inverted key reverses which half shows fill vs backdrop.
-        let inverted = composite_key_fill_with_mode(
-            Some(&key),
-            &fill,
-            SdiKeyFillMode::ExternalKeyInverted,
-        )
-        .unwrap();
+        let inverted =
+            composite_key_fill_with_mode(Some(&key), &fill, SdiKeyFillMode::ExternalKeyInverted)
+                .unwrap();
         let mut canvas2 = Frame::solid([100, 20, 200, 255], 4, 4, 10);
         super::super::super::frame::blend_over(&mut canvas2, &inverted, 0, 0);
         assert_eq!(canvas2.pixel(0, 0), [100, 20, 200, 255]);
@@ -5519,13 +5670,9 @@ mod tests {
         assert_eq!(pair2.channels, 2);
         assert_eq!(&pair2.samples[..4], &[3000, 4000, 3000, 4000]);
 
-        let muted = extract_sdi_audio_channels(
-            &interleaved,
-            8,
-            48_000,
-            &SdiAudioChannelSelection::Off,
-        )
-        .unwrap();
+        let muted =
+            extract_sdi_audio_channels(&interleaved, 8, 48_000, &SdiAudioChannelSelection::Off)
+                .unwrap();
         assert!(muted.is_none());
     }
 
@@ -5565,8 +5712,16 @@ mod tests {
         let mut src = SdiFrameSource::open(&cfg).unwrap();
         let f0 = src.read_frame().unwrap().unwrap();
         assert_eq!((f0.width, f0.height), (16, 8));
-        assert_eq!(f0.pixel(15, 0)[3], 0, "top-right key matte is black -> transparent");
-        assert_eq!(f0.pixel(0, 7)[3], 255, "bottom-left key matte is white -> opaque");
+        assert_eq!(
+            f0.pixel(15, 0)[3],
+            0,
+            "top-right key matte is black -> transparent"
+        );
+        assert_eq!(
+            f0.pixel(0, 7)[3],
+            255,
+            "bottom-left key matte is white -> opaque"
+        );
         assert_eq!(src.last_timecode().unwrap().format(), "01:00:00.00");
         assert_eq!(src.last_timecode_carrier(), "rp188_vitc");
         let aud = src.take_audio(f0.pts_ms).unwrap().unwrap();
@@ -5586,7 +5741,10 @@ mod tests {
             })
             .err()
             .expect("must fail truthfully when no SDI hardware exists");
-            assert!(err.contains("SDI source") && err.contains("unavailable"), "{err}");
+            assert!(
+                err.contains("SDI source") && err.contains("unavailable"),
+                "{err}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5659,7 +5817,10 @@ mod tests {
             "loop_fixture": false
         }))
         .unwrap();
-        assert_eq!(rec["frames_recorded"], 4, "must stop at non-looping fixture EOF");
+        assert_eq!(
+            rec["frames_recorded"], 4,
+            "must stop at non-looping fixture EOF"
+        );
         assert_eq!(rec["audio_channels"], 2, "MP4 folds 8ch to 2ch truthfully");
         assert_eq!(rec["input_audio_channels"], 8);
 
@@ -5703,7 +5864,10 @@ mod tests {
         )
         .unwrap();
         let resolved = SdiSourceConfig::from_settings_and_registry(&studio, Some(&reg)).unwrap();
-        assert_eq!(resolved.fixture_path, None, "explicit user clear must override EngineSettings");
+        assert_eq!(
+            resolved.fixture_path, None,
+            "explicit user clear must override EngineSettings"
+        );
         assert_eq!(resolved.key_fill_mode, SdiKeyFillMode::ExternalKeyInverted);
 
         let _ = fs::remove_dir_all(&dir);
@@ -5737,7 +5901,13 @@ mod tests {
                 fline[off + 12..off + 16].copy_from_slice(&w3.to_le_bytes());
 
                 // Key matte: full white Y10=940 on lower half, mid-grey Y10=502 vs 503 on upper half.
-                let ky = if row >= 4 { 940u32 } else if g == 0 { 502u32 } else { 503u32 };
+                let ky = if row >= 4 {
+                    940u32
+                } else if g == 0 {
+                    502u32
+                } else {
+                    503u32
+                };
                 let kw0 = cb | (ky << 10) | (cr << 20);
                 let kw1 = ky | (cb << 10) | (ky << 20);
                 let kw2 = cr | (ky << 10) | (cb << 20);
@@ -5753,10 +5923,22 @@ mod tests {
         let dec_1 = v210_to_bgra16_parallel(&fill_v210, w, h, 1).unwrap();
         let dec_4 = v210_to_bgra16_parallel(&fill_v210, w, h, 4).unwrap();
         let dec_8 = v210_to_bgra16_parallel(&fill_v210, w, h, 8).unwrap();
-        assert_eq!(dec_1, dec_4, "4-worker parallel v210 decode must match 1-worker bit-for-bit");
-        assert_eq!(dec_1, dec_8, "8-worker YOLO v210 decode must match 1-worker bit-for-bit");
+        assert_eq!(
+            dec_1, dec_4,
+            "4-worker parallel v210 decode must match 1-worker bit-for-bit"
+        );
+        assert_eq!(
+            dec_1, dec_8,
+            "8-worker YOLO v210 decode must match 1-worker bit-for-bit"
+        );
 
-        let fill16 = SdiFrame16 { width: w, height: h, pts_ms: 0, bit_depth: 10, bgra16: dec_4 };
+        let fill16 = SdiFrame16 {
+            width: w,
+            height: h,
+            pts_ms: 0,
+            bit_depth: 10,
+            bgra16: dec_4,
+        };
         let key16 = SdiFrame16 {
             width: w,
             height: h,
@@ -5764,9 +5946,16 @@ mod tests {
             bit_depth: 10,
             bgra16: v210_to_bgra16_parallel(&key_v210, w, h, 4).unwrap(),
         };
-        let comp_1 = composite_key_fill_16(Some(&key16), &fill16, SdiKeyFillMode::ExternalKeyFill, 1).unwrap();
-        let comp_4 = composite_key_fill_16(Some(&key16), &fill16, SdiKeyFillMode::ExternalKeyFill, 4).unwrap();
-        assert_eq!(comp_1, comp_4, "parallel 16-bit key/fill composite must be deterministic");
+        let comp_1 =
+            composite_key_fill_16(Some(&key16), &fill16, SdiKeyFillMode::ExternalKeyFill, 1)
+                .unwrap();
+        let comp_4 =
+            composite_key_fill_16(Some(&key16), &fill16, SdiKeyFillMode::ExternalKeyFill, 4)
+                .unwrap();
+        assert_eq!(
+            comp_1, comp_4,
+            "parallel 16-bit key/fill composite must be deterministic"
+        );
 
         // Adjacent 10-bit levels Y10=500 and Y10=501 MUST remain distinct in 16-bit RGB AND matte alpha!
         let px_left = comp_4.pixel(1, 5);
@@ -5809,11 +5998,17 @@ mod tests {
             VecDeque::from([(66_000, 20), (100_000, 30), (133_000, 40)]);
         let mut sync = KeyFillSynchronizer::<u32, u32>::new(16_000, SdiKeyFillSyncPolicy::Align);
         let p0 = sync
-            .next_pair(|| Ok(fill_frames.pop_front()), || Ok(key_frames.pop_front()))
+            .next_pair(
+                || Ok(fill_frames.pop_front()),
+                || Ok(key_frames.pop_front()),
+            )
             .unwrap()
             .expect("must align fill frame 2 with key frame 20 at 66ms");
         assert_eq!((p0.1, p0.3, p0.4), (2, 20, 0));
-        assert_eq!(sync.dropped_fill, 2, "must drop 2 stale fill frames before 66ms");
+        assert_eq!(
+            sync.dropped_fill, 2,
+            "must drop 2 stale fill frames before 66ms"
+        );
         assert_eq!(sync.dropped_key, 0);
 
         // 2. Drifting stream: key drifts backward so frame k=1 lags by 25ms (> 16ms tol) -> dropped!
@@ -5835,7 +6030,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((a.1, a.3), (100, 200));
-        assert_eq!((b.1, b.3, b.4), (101, 202, 1_000), "lagging key 201 must be dropped");
+        assert_eq!(
+            (b.1, b.3, b.4),
+            (101, 202, 1_000),
+            "lagging key 201 must be dropped"
+        );
         assert_eq!((c.1, c.3, c.4), (102, 203, -1_000));
         assert_eq!(sync_d.dropped_key, 1);
 
@@ -5880,7 +6079,7 @@ mod tests {
         for _ in 0..2 {
             for &s in &ltc_mono {
                 stereo.push(0i16); // ch1 silent
-                stereo.push(s);    // ch2 carries hardware LTC audio
+                stereo.push(s); // ch2 carries hardware LTC audio
             }
         }
         let decoded_ltc =
@@ -5911,18 +6110,27 @@ mod tests {
         // 1. 10-bit RGB 4:4:4 r210 preserves distinct sub-8-bit steps.
         let r210 = bgra16_to_r210_parallel(&ramp, w, h, 2).unwrap();
         let r210_back = r210_to_bgra16_parallel(&r210, w, h, 2).unwrap();
-        assert_ne!(r210_back[0], r210_back[4], "r210 must distinguish sub-8-bit steps");
+        assert_ne!(
+            r210_back[0], r210_back[4],
+            "r210 must distinguish sub-8-bit steps"
+        );
         assert!((i32::from(r210_back[0]) - i32::from(ramp[0])).abs() <= 80);
 
         // 2. 10-bit 4:2:2 Y210 preserves 10-bit precision.
         let y210 = bgra16_to_y210_parallel(&ramp, w, h, 2).unwrap();
         let y210_back = y210_to_bgra16_parallel(&y210, w, h, 2).unwrap();
-        assert_ne!(y210_back[1], y210_back[5], "Y210 must distinguish 10-bit luma steps");
+        assert_ne!(
+            y210_back[1], y210_back[5],
+            "Y210 must distinguish 10-bit luma steps"
+        );
 
         // 3. 12-bit 4:2:2 Y212 preserves fine 12-bit steps across adjacent pixels.
         let y212 = bgra16_to_y212_parallel(&ramp, w, h, 2).unwrap();
         let y212_back = y212_to_bgra16_parallel(&y212, w, h, 2).unwrap();
-        assert_ne!(y212_back[1], y212_back[5], "Y212 must distinguish 12-bit luma steps");
+        assert_ne!(
+            y212_back[1], y212_back[5],
+            "Y212 must distinguish 12-bit luma steps"
+        );
         assert!((i32::from(y212_back[1]) - i32::from(ramp[1])).abs() <= 200);
 
         // 4. 16-bit BGRA16 round-trips bit-for-bit losslessly.

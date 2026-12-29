@@ -280,7 +280,9 @@ where
 
     let readable_start_sample = origin_sample.max(0) as u64;
     let clamped_end_sample = match disc_limit_sample {
-        Some(limit) => target_end_sample.min(limit).max(i128::from(readable_start_sample)) as u64,
+        Some(limit) => target_end_sample
+            .min(limit)
+            .max(i128::from(readable_start_sample)) as u64,
         None => target_end_sample.max(i128::from(readable_start_sample)) as u64,
     };
     let readable_samples = clamped_end_sample.saturating_sub(readable_start_sample);
@@ -323,19 +325,22 @@ where
         let cur_frame = cur_sample / SAMPLES_PER_FRAME as u64;
         let sub_sample = (cur_sample % SAMPLES_PER_FRAME as u64) as usize;
 
-        let overlap_frames = if config.jitter_correction && config.overlap_frames > 0 && !prev_tail.is_empty() {
-            let max_by_tail = (prev_tail.len() / BYTES_PER_SAMPLE) / SAMPLES_PER_FRAME;
-            let want_ov = (config.overlap_frames as usize).min(max_by_tail);
-            (want_ov as u64).min(cur_frame) as usize
-        } else {
-            0
-        };
+        let overlap_frames =
+            if config.jitter_correction && config.overlap_frames > 0 && !prev_tail.is_empty() {
+                let max_by_tail = (prev_tail.len() / BYTES_PER_SAMPLE) / SAMPLES_PER_FRAME;
+                let want_ov = (config.overlap_frames as usize).min(max_by_tail);
+                (want_ov as u64).min(cur_frame) as usize
+            } else {
+                0
+            };
 
         let read_start_frame = cur_frame - overlap_frames as u64;
         let nominal_new_start = overlap_frames
             .checked_mul(SAMPLES_PER_FRAME)
             .and_then(|s| s.checked_add(sub_sample))
-            .ok_or_else(|| "cd_rip: overlap sample offset overflows host address space".to_owned())?;
+            .ok_or_else(|| {
+                "cd_rip: overlap sample offset overflows host address space".to_owned()
+            })?;
 
         let total_block_samples = (nominal_new_start as u64)
             .checked_add(want_samples_u64)
@@ -414,8 +419,11 @@ where
         report.effective_transfer_frames = Some(end_stats.effective_transfer_frames);
         report.adapter_limit_frames = end_stats.adapter_limit_frames;
         report.transfers_issued = Some(end_stats.transfers_issued.saturating_sub(base_transfers));
-        report.constraint_reductions =
-            Some(end_stats.constraint_reductions.saturating_sub(base_reductions));
+        report.constraint_reductions = Some(
+            end_stats
+                .constraint_reductions
+                .saturating_sub(base_reductions),
+        );
     }
 
     Ok(report)
@@ -953,7 +961,8 @@ mod tests {
             for i in 0..total_samples {
                 let t = i as f64 / 44_100.0;
                 let left = ((std::f64::consts::TAU * freq_hz * t).sin() * 14000.0).round() as i16;
-                let right = ((std::f64::consts::TAU * (freq_hz * 1.25) * t).cos() * 14000.0).round() as i16;
+                let right =
+                    ((std::f64::consts::TAU * (freq_hz * 1.25) * t).cos() * 14000.0).round() as i16;
                 pcm.extend_from_slice(&left.to_le_bytes());
                 pcm.extend_from_slice(&right.to_le_bytes());
             }
@@ -999,7 +1008,8 @@ mod tests {
                 if src_sample >= 0 && (src_sample as usize) < total_samples {
                     let s = src_sample as usize * BYTES_PER_SAMPLE;
                     let d = i * BYTES_PER_SAMPLE;
-                    out[d..d + BYTES_PER_SAMPLE].copy_from_slice(&self.pcm[s..s + BYTES_PER_SAMPLE]);
+                    out[d..d + BYTES_PER_SAMPLE]
+                        .copy_from_slice(&self.pcm[s..s + BYTES_PER_SAMPLE]);
                 }
             }
             if let Some(indices) = self.corrupt_map.get(&(frame, pass)) {
@@ -1028,7 +1038,9 @@ mod tests {
         // Block 0 (frame 0): pass 0 corrupted, passes 1 & 2 clean.
         media.corrupt_map.insert((0, 0), vec![100, 101, 500]);
         // Block 1 (read_start = 10 - 2 = 8): pass 0 I/O error, passes 1 & 2 clean.
-        media.error_map.insert((8, 0), "transient read timeout".to_owned());
+        media
+            .error_map
+            .insert((8, 0), "transient read timeout".to_owned());
 
         let config = SecureConfig {
             mode: ExtractionMode::Secure,
@@ -1206,8 +1218,9 @@ mod tests {
             block_frames: 10,
             transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
-        let single_report = extract_track(&mut media, 0, 20, 0, Some(20), &single_secure, |_| Ok(()))
-            .expect("single-pass secure extraction succeeds");
+        let single_report =
+            extract_track(&mut media, 0, 20, 0, Some(20), &single_secure, |_| Ok(()))
+                .expect("single-pass secure extraction succeeds");
         assert!(!single_report.verified);
         assert_eq!(single_report.blocks_read, 2);
         assert_eq!(single_report.unverified_blocks, 2);
@@ -1242,7 +1255,10 @@ mod tests {
             },
         )
         .expect_err("cancelled extraction must return scoped error");
-        assert!(err.contains("cd_rip:") && err.contains("cancelled"), "got: {err}");
+        assert!(
+            err.contains("cd_rip:") && err.contains("cancelled"),
+            "got: {err}"
+        );
         assert_eq!(chunks, 2);
     }
 }

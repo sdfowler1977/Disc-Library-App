@@ -39,8 +39,7 @@ use crate::network_delivery::{Delivery, DeliveryOptions, DeliveryReceipt, Recove
 // ---------------------------------------------------------------------------
 
 /// The path of the drive health widget declaration.
-pub const DRIVE_HEALTH_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.drive-health.dzv3";
+pub const DRIVE_HEALTH_WIDGET_FILE: &str = "design/widgets/widget.disc-library.drive-health.dzv3";
 
 /// The path of the network delivery widget declaration.
 pub const NETWORK_DELIVERY_WIDGET_FILE: &str =
@@ -71,8 +70,14 @@ pub const NETWORK_DELIVERY_DATA_CONTRACT: &str = "network.delivery.receipt";
 /// [`DriveHealthSurface`] and back, and the tests pin the list both ways.
 pub const DRIVE_HEALTH_COMMANDS: [(&str, &str); 4] = [
     ("widget.disc-library.drive-health.actions.clear", "clear"),
-    ("widget.disc-library.drive-health.actions.record_rate", "record_rate"),
-    ("widget.disc-library.drive-health.actions.record_read", "record_read"),
+    (
+        "widget.disc-library.drive-health.actions.record_rate",
+        "record_rate",
+    ),
+    (
+        "widget.disc-library.drive-health.actions.record_read",
+        "record_read",
+    ),
     ("widget.disc-library.drive-health.actions.report", "report"),
 ];
 
@@ -80,8 +85,14 @@ pub const DRIVE_HEALTH_COMMANDS: [(&str, &str); 4] = [
 /// each command and the command name. Every entry is wired to a handler on
 /// [`NetworkDeliverySurface`] and back, and the tests pin the list both ways.
 pub const NETWORK_DELIVERY_COMMANDS: [(&str, &str); 2] = [
-    ("widget.disc-library.network-delivery.actions.deliver", "deliver"),
-    ("widget.disc-library.network-delivery.actions.recover", "recover"),
+    (
+        "widget.disc-library.network-delivery.actions.deliver",
+        "deliver",
+    ),
+    (
+        "widget.disc-library.network-delivery.actions.recover",
+        "recover",
+    ),
 ];
 
 /// The drive health widget declaration.
@@ -91,13 +102,8 @@ pub const NETWORK_DELIVERY_COMMANDS: [(&str, &str); 2] = [
 pub fn drive_health_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse_runtime(
-            DRIVE_HEALTH_SOURCE,
-            &WIDGET,
-            WIDGET_CATALOG,
-            "widget",
-        )
-        .unwrap_or_else(|error| panic!("the drive health declaration is unreadable: {error}"))
+        crate::design_widgets::parse_runtime(DRIVE_HEALTH_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| panic!("the drive health declaration is unreadable: {error}"))
     })
 }
 
@@ -185,10 +191,9 @@ fn validate_declaration(
         .map(|(node, command)| ((*node).to_owned(), (*command).to_owned()))
         .collect();
     if declared != expected {
-        return Err(format!(
-            "{file}: the declared commands differ from the pinned command table"
-        )
-        .into());
+        return Err(
+            format!("{file}: the declared commands differ from the pinned command table").into(),
+        );
     }
     Ok(())
 }
@@ -257,7 +262,9 @@ fn u64_field(args: &Value, key: &str) -> R<u64> {
 /// Refuse a number that does not fit the field the engine reads it into.
 fn fit(name: &str, value: u64, maximum: u64) -> R<u64> {
     if value > maximum {
-        return Err(format!("The command arguments carry a {name} out of range."));
+        return Err(format!(
+            "The command arguments carry a {name} out of range."
+        ));
     }
     Ok(value)
 }
@@ -583,13 +590,12 @@ impl DriveHealthSurface {
             "failed" => ReadOutcome::Failed,
             other => return Err(format!("The outcome {other:?} is not a read outcome.")),
         };
-        self.health
-            .record_read(ReadObservation {
-                sector,
-                sectors,
-                attempts,
-                outcome,
-            })?;
+        self.health.record_read(ReadObservation {
+            sector,
+            sectors,
+            attempts,
+            outcome,
+        })?;
         // A new reading makes any rendered report stale.
         self.report = None;
         Ok(())
@@ -644,7 +650,11 @@ impl DriveHealthSurface {
             "record_read" => {
                 let args = parse_args(args)?;
                 let sector = u64_field(&args, "sector")?;
-                let sectors = fit("sector span", u64_field(&args, "sectors")?, u64::from(u32::MAX))?;
+                let sectors = fit(
+                    "sector span",
+                    u64_field(&args, "sectors")?,
+                    u64::from(u32::MAX),
+                )?;
                 let attempts = u64_field(&args, "attempts")?;
                 let outcome = string_field(&args, "outcome")?;
                 self.record_read(sector, sectors as u32, attempts, &outcome)?;
@@ -653,7 +663,11 @@ impl DriveHealthSurface {
             "record_rate" => {
                 let args = parse_args(args)?;
                 let sector = u64_field(&args, "sector")?;
-                let sectors = fit("sector span", u64_field(&args, "sectors")?, u64::from(u32::MAX))?;
+                let sectors = fit(
+                    "sector span",
+                    u64_field(&args, "sectors")?,
+                    u64::from(u32::MAX),
+                )?;
                 let elapsed_micros = u64_field(&args, "elapsed_micros")?;
                 self.record_rate(sector, sectors as u32, elapsed_micros)?;
                 Ok(format!("Rate sample recorded at sector {sector}."))
@@ -798,10 +812,7 @@ impl NetworkDeliverySurface {
                     "{} bytes in {} chunks, {} attempts.",
                     receipt.size, receipt.chunks, receipt.attempts
                 ),
-                format!(
-                    "Resumed: {}.",
-                    if receipt.resumed { "yes" } else { "no" }
-                ),
+                format!("Resumed: {}.", if receipt.resumed { "yes" } else { "no" }),
             ],
         }
     }
@@ -847,14 +858,13 @@ impl NetworkDeliverySurface {
                 let args = parse_args(args)?;
                 let source = PathBuf::from(string_field(&args, "source")?);
                 let dest_root = PathBuf::from(string_field(&args, "destination")?);
-                let file_name =
-                    match args.get("file_name").and_then(|value| value.as_str()) {
-                        Some(name) => name.to_owned(),
-                        None => source
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .ok_or_else(|| "The source path names no file.".to_owned())?,
-                    };
+                let file_name = match args.get("file_name").and_then(|value| value.as_str()) {
+                    Some(name) => name.to_owned(),
+                    None => source
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .ok_or_else(|| "The source path names no file.".to_owned())?,
+                };
                 let options = match args.get("chunk_bytes").and_then(|value| value.as_u64()) {
                     Some(bytes) if bytes > 0 => {
                         let mut options = DeliveryOptions::default();
@@ -888,8 +898,8 @@ impl NetworkDeliverySurface {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use crate::network_delivery::RecoveryAction;
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use serde_json::json;
 
     /// A scratch directory under the system temporary directory, unique to
@@ -900,7 +910,10 @@ mod tests {
             .expect("the clock runs")
             .as_nanos();
         let mut path = std::env::temp_dir();
-        path.push(format!("disc-library-lane35-{tag}-{}-{stamp}", std::process::id()));
+        path.push(format!(
+            "disc-library-lane35-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&path).expect("the scratch directory is created");
         path
     }
@@ -938,8 +951,21 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.catalog, WIDGET_CATALOG);
         assert_eq!(declaration.schema_version, 2);
-        let slots: Vec<&str> = declaration.slots.iter().map(|slot| slot.id.as_str()).collect();
-        assert_eq!(slots, ["content", "decoration", "status", "actions", "future_extensions"]);
+        let slots: Vec<&str> = declaration
+            .slots
+            .iter()
+            .map(|slot| slot.id.as_str())
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                "content",
+                "decoration",
+                "status",
+                "actions",
+                "future_extensions"
+            ]
+        );
         // Every root child is bound to a declared slot and the slot counts
         // stay inside the catalog's bounds.
         let root = declaration.root();
@@ -973,15 +999,24 @@ mod tests {
 
     #[test]
     fn both_declarations_pass_the_strict_widget_contract() {
-        let drive_health_commands: Vec<&str> =
-            DRIVE_HEALTH_COMMANDS.iter().map(|(_, command)| *command).collect();
+        let drive_health_commands: Vec<&str> = DRIVE_HEALTH_COMMANDS
+            .iter()
+            .map(|(_, command)| *command)
+            .collect();
         let document: Value =
             serde_json::from_str(DRIVE_HEALTH_SOURCE).expect("the declaration is JSON");
-        validate_widget(&document, DRIVE_HEALTH_ID, &drive_health_commands, DRIVE_HEALTH_DATA_CONTRACT)
-            .unwrap_or_else(|error| panic!("the drive health declaration: {error}"));
+        validate_widget(
+            &document,
+            DRIVE_HEALTH_ID,
+            &drive_health_commands,
+            DRIVE_HEALTH_DATA_CONTRACT,
+        )
+        .unwrap_or_else(|error| panic!("the drive health declaration: {error}"));
 
-        let network_delivery_commands: Vec<&str> =
-            NETWORK_DELIVERY_COMMANDS.iter().map(|(_, command)| *command).collect();
+        let network_delivery_commands: Vec<&str> = NETWORK_DELIVERY_COMMANDS
+            .iter()
+            .map(|(_, command)| *command)
+            .collect();
         let document: Value =
             serde_json::from_str(NETWORK_DELIVERY_SOURCE).expect("the declaration is JSON");
         validate_widget(
@@ -995,7 +1030,8 @@ mod tests {
 
     #[test]
     fn the_compiled_declarations_match_the_files_on_disk() {
-        let compiled: Value = serde_json::from_str(DRIVE_HEALTH_SOURCE).expect("the declaration is JSON");
+        let compiled: Value =
+            serde_json::from_str(DRIVE_HEALTH_SOURCE).expect("the declaration is JSON");
         let on_disk =
             load_widget(DRIVE_HEALTH_WIDGET_FILE).expect("the declaration reads from disk");
         assert_eq!(compiled, on_disk);
@@ -1044,7 +1080,10 @@ mod tests {
         let tampered = serde_json::to_string(&document).expect("the document re-serializes");
         let error = design_widgets::parse(&tampered, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a tampered declaration must be refused");
-        assert!(error.contains("digest"), "the refusal must name the digest: {error}");
+        assert!(
+            error.contains("digest"),
+            "the refusal must name the digest: {error}"
+        );
     }
 
     #[test]
@@ -1082,14 +1121,22 @@ mod tests {
                 ),
             )
             .expect("record_read runs");
-        assert!(message.starts_with("Read recorded at sector 300."), "{message}");
+        assert!(
+            message.starts_with("Read recorded at sector 300."),
+            "{message}"
+        );
         let message = surface
             .run(
                 "record_rate",
-                Some(&json!({"sector": 400, "sectors": 8, "elapsed_micros": 1_000_000}).to_string()),
+                Some(
+                    &json!({"sector": 400, "sectors": 8, "elapsed_micros": 1_000_000}).to_string(),
+                ),
             )
             .expect("record_rate runs");
-        assert!(message.starts_with("Rate sample recorded at sector 400."), "{message}");
+        assert!(
+            message.starts_with("Rate sample recorded at sector 400."),
+            "{message}"
+        );
         let report = surface.run("report", None).expect("report runs");
         assert!(report.contains("drive health report"), "{report}");
         let message = surface.run("clear", None).expect("clear runs");
@@ -1159,13 +1206,34 @@ mod tests {
         // The retry histogram carries every attempt count, in attempt order.
         let rows = surface.retry_rows();
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], RetryRow { attempts: 1, reads: 90 });
-        assert_eq!(rows[1], RetryRow { attempts: 2, reads: 1 });
-        assert_eq!(rows[2], RetryRow { attempts: 3, reads: 12 });
+        assert_eq!(
+            rows[0],
+            RetryRow {
+                attempts: 1,
+                reads: 90
+            }
+        );
+        assert_eq!(
+            rows[1],
+            RetryRow {
+                attempts: 2,
+                reads: 1
+            }
+        );
+        assert_eq!(
+            rows[2],
+            RetryRow {
+                attempts: 3,
+                reads: 12
+            }
+        );
 
         // The rate profile names the slowest window and the mean rate.
         let lines = surface.rate_lines();
-        assert_eq!(lines[0], "Slowest window: sector 2000, 8 sectors in 2000000 us.");
+        assert_eq!(
+            lines[0],
+            "Slowest window: sector 2000, 8 sectors in 2000000 us."
+        );
         assert_eq!(lines[1], "Mean rate: 6000 milli-sectors per second.");
         assert_eq!(lines[2], "Samples: 2.");
 
@@ -1218,23 +1286,35 @@ mod tests {
         assert_eq!(status.reads, 0);
         assert_eq!(status.retries, 0);
         assert_eq!(status.worst_sector, None);
-        assert_eq!(status.lines(), vec!["No readings are recorded yet.".to_owned()]);
+        assert_eq!(
+            status.lines(),
+            vec!["No readings are recorded yet.".to_owned()]
+        );
         assert!(surface.retry_rows().is_empty());
-        assert_eq!(surface.rate_lines(), vec!["No read-rate sample is recorded yet.".to_owned()]);
+        assert_eq!(
+            surface.rate_lines(),
+            vec!["No read-rate sample is recorded yet.".to_owned()]
+        );
         assert!(surface.gap_rows().is_empty());
         assert!(surface.care_rows().is_empty());
         let rows = surface.heatmap_rows();
         assert_eq!(rows.len(), crate::drive_health::HEATMAP_BINS);
-        assert!(rows.iter().all(|row| row.sectors == 0 && row.severity == "clear"));
+        assert!(rows
+            .iter()
+            .all(|row| row.sectors == 0 && row.severity == "clear"));
     }
 
     #[test]
     fn drive_health_run_refuses_unknown_commands_and_bad_arguments() {
         let mut surface = DriveHealthSurface::new();
-        let error = surface.run("nonsense", None).expect_err("an unknown command is refused");
+        let error = surface
+            .run("nonsense", None)
+            .expect_err("an unknown command is refused");
         assert!(error.contains("declares no command"), "{error}");
 
-        let error = surface.run("record_read", None).expect_err("missing arguments are refused");
+        let error = surface
+            .run("record_read", None)
+            .expect_err("missing arguments are refused");
         assert!(error.contains("needs its arguments"), "{error}");
 
         let error = surface
@@ -1245,7 +1325,10 @@ mod tests {
         let error = surface
             .run(
                 "record_read",
-                Some(&json!({"sector": 1, "sectors": 2, "attempts": 1, "outcome": "unknown"}).to_string()),
+                Some(
+                    &json!({"sector": 1, "sectors": 2, "attempts": 1, "outcome": "unknown"})
+                        .to_string(),
+                ),
             )
             .expect_err("an unknown outcome is refused");
         assert!(error.contains("not a read outcome"), "{error}");
@@ -1253,7 +1336,10 @@ mod tests {
         let error = surface
             .run(
                 "record_read",
-                Some(&json!({"sector": 1, "sectors": 0, "attempts": 1, "outcome": "first_pass"}).to_string()),
+                Some(
+                    &json!({"sector": 1, "sectors": 0, "attempts": 1, "outcome": "first_pass"})
+                        .to_string(),
+                ),
             )
             .expect_err("an empty read is refused");
         assert!(error.contains("at least one sector"), "{error}");
@@ -1261,7 +1347,10 @@ mod tests {
         let error = surface
             .run(
                 "record_read",
-                Some(&json!({"sector": 1, "sectors": 2, "attempts": 1, "outcome": "retried"}).to_string()),
+                Some(
+                    &json!({"sector": 1, "sectors": 2, "attempts": 1, "outcome": "retried"})
+                        .to_string(),
+                ),
             )
             .expect_err("a retried read with one attempt is refused");
         assert!(error.contains("at least two attempts"), "{error}");
@@ -1307,7 +1396,10 @@ mod tests {
         std::fs::create_dir_all(&dest_root).expect("the destination is created");
 
         let mut surface = NetworkDeliverySurface::new();
-        assert_eq!(surface.status_lines(), vec!["No delivery is recorded yet.".to_owned()]);
+        assert_eq!(
+            surface.status_lines(),
+            vec!["No delivery is recorded yet.".to_owned()]
+        );
 
         let args = json!({
             "source": source.display().to_string(),
@@ -1316,7 +1408,9 @@ mod tests {
             "chunk_bytes": 512,
         })
         .to_string();
-        let message = surface.run("deliver", Some(&args)).expect("the delivery runs");
+        let message = surface
+            .run("deliver", Some(&args))
+            .expect("the delivery runs");
         assert!(message.starts_with("Delivered "), "{message}");
         assert_eq!(surface.receipts().len(), 1);
 
@@ -1328,8 +1422,7 @@ mod tests {
         assert_eq!(row.chunks, 8);
         assert_eq!(row.attempts, 1);
         assert!(!row.resumed);
-        let expected =
-            crate::library_catalog::content_digest(&source).expect("the digest reads");
+        let expected = crate::library_catalog::content_digest(&source).expect("the digest reads");
         assert_eq!(row.digest, expected);
         assert!(dest_root.join("payload.bin").is_file());
 
@@ -1356,10 +1449,15 @@ mod tests {
 
         let mut surface = NetworkDeliverySurface::new();
         let receipt = surface
-            .deliver(&source, &dest_root, "payload.bin", Some(DeliveryOptions {
-                chunk_bytes: 512,
-                ..DeliveryOptions::default()
-            }))
+            .deliver(
+                &source,
+                &dest_root,
+                "payload.bin",
+                Some(DeliveryOptions {
+                    chunk_bytes: 512,
+                    ..DeliveryOptions::default()
+                }),
+            )
             .expect("the delivery runs");
         let delivered = dest_root.join("payload.bin");
         assert!(delivered.is_file());
@@ -1401,10 +1499,14 @@ mod tests {
     #[test]
     fn network_delivery_run_refuses_unknown_commands_and_bad_arguments() {
         let mut surface = NetworkDeliverySurface::new();
-        let error = surface.run("nonsense", None).expect_err("an unknown command is refused");
+        let error = surface
+            .run("nonsense", None)
+            .expect_err("an unknown command is refused");
         assert!(error.contains("declares no command"), "{error}");
 
-        let error = surface.run("deliver", None).expect_err("missing arguments are refused");
+        let error = surface
+            .run("deliver", None)
+            .expect_err("missing arguments are refused");
         assert!(error.contains("needs its arguments"), "{error}");
 
         let root = scratch_dir("refusals");
@@ -1508,7 +1610,10 @@ mod tests {
         });
         assert_eq!(
             render_lines(&response),
-            vec!["Drive sound.".to_string(), "First pass reads: 4.".to_string()]
+            vec![
+                "Drive sound.".to_string(),
+                "First pass reads: 4.".to_string()
+            ]
         );
         assert!(render_lines(&json!({"widget": {"id": DRIVE_HEALTH_ID}})).is_empty());
         assert!(render_lines(&json!({"jobs": []})).is_empty());

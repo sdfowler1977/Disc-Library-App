@@ -168,7 +168,10 @@ impl Serve {
                     .unwrap()
                     .to_string();
             }
-            assert!(Instant::now() < deadline, "server did not announce its address");
+            assert!(
+                Instant::now() < deadline,
+                "server did not announce its address"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         let key_path = data.join("server.key");
@@ -179,7 +182,10 @@ impl Serve {
                     break key.trim().to_string();
                 }
             }
-            assert!(Instant::now() < deadline, "server did not write its bearer key");
+            assert!(
+                Instant::now() < deadline,
+                "server did not write its bearer key"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         let address = address
@@ -231,7 +237,10 @@ impl Serve {
 
     fn call(&self, name: &str, arguments: Value) -> Value {
         let reply = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
-        assert!(reply.get("error").is_none(), "transport error for {name}: {reply}");
+        assert!(
+            reply.get("error").is_none(),
+            "transport error for {name}: {reply}"
+        );
         reply["result"].clone()
     }
 
@@ -266,7 +275,10 @@ fn whep_studio_command_line_normalizes_actions_and_refuses_unknown_fields() {
     assert_eq!(receipt["whip_path"], "/whip/<resource>");
     assert_eq!(receipt["whep_path"], "/whep/<resource>");
     assert!(receipt["http_port"].as_u64().unwrap_or(0) > 0);
-    assert!(!receipt["fingerprint"].as_str().unwrap_or_default().is_empty());
+    assert!(!receipt["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty());
     assert_eq!(receipt["resource_mode"], "standard");
 
     // Case-insensitive action and trimmed name work identically in validator and executor (P2-4).
@@ -289,7 +301,11 @@ fn whep_studio_command_line_normalizes_actions_and_refuses_unknown_fields() {
     // Strict field rejection refuses unknown fields and bad actions.
     let (ok, _, stderr) = run_cli(
         &data,
-        &["--whep-studio", "start", r#"{"name":"cam1","unknown_field":1}"#],
+        &[
+            "--whep-studio",
+            "start",
+            r#"{"name":"cam1","unknown_field":1}"#,
+        ],
     );
     assert!(!ok, "an unknown field is refused");
     assert!(stderr.contains("unknown_field"), "{stderr}");
@@ -320,7 +336,15 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
     let properties = schema["properties"].as_object().expect("schema properties");
-    for field in ["action", "name", "url", "http_port", "bind", "token", "yolo"] {
+    for field in [
+        "action",
+        "name",
+        "url",
+        "http_port",
+        "bind",
+        "token",
+        "yolo",
+    ] {
         assert!(
             properties.contains_key(field),
             "the schema exposes {field}: {properties:?}"
@@ -328,7 +352,14 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
     }
     assert_eq!(
         properties["action"]["enum"],
-        json!(["start", "stop", "status", "sessions", "connect", "disconnect"])
+        json!([
+            "start",
+            "stop",
+            "status",
+            "sessions",
+            "connect",
+            "disconnect"
+        ])
     );
 
     // 1. Start endpoint with YOLO mode enabled.
@@ -383,7 +414,10 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
     // 4. draft-ietf-wish-whep egress POST /whep/camera1 -> 201 Created, a=sendonly!
     let whep_ans = post_http(port, "/whep/camera1", &viewer_offer(), Some("tok123"));
     assert!(whep_ans.starts_with("HTTP/1.1 201"), "{whep_ans}");
-    assert!(whep_ans.contains("Location: /whep/camera1/viewers/"), "{whep_ans}");
+    assert!(
+        whep_ans.contains("Location: /whep/camera1/viewers/"),
+        "{whep_ans}"
+    );
     assert!(whep_ans.contains("a=sendonly"), "{whep_ans}");
     let whep_m_lines: Vec<&str> = whep_ans.lines().filter(|l| l.starts_with("m=")).collect();
     assert_eq!(whep_m_lines.len(), 1, "{whep_ans}");
@@ -408,7 +442,10 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
         "{connected}"
     );
 
-    let v_status = server.ok("whep_studio", json!({"action": "status", "name": "cam-viewer"}));
+    let v_status = server.ok(
+        "whep_studio",
+        json!({"action": "status", "name": "cam-viewer"}),
+    );
     assert_eq!(v_status["state"], "connected");
     assert_eq!(v_status["resource_mode"], "standard");
 
@@ -419,11 +456,17 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
     assert_eq!(disconnected["state"], "disconnected");
 
     // 6. Status includes resource_mode, and stop restores standard R16 budget (P2-5).
-    let status = server.ok("whep_studio", json!({"action": "status", "name": "studio-ep"}));
+    let status = server.ok(
+        "whep_studio",
+        json!({"action": "status", "name": "studio-ep"}),
+    );
     assert_eq!(status["state"], "listening");
     assert_eq!(status["resource_mode"], "yolo");
 
-    let stopped = server.ok("whep_studio", json!({"action": "stop", "name": "studio-ep"}));
+    let stopped = server.ok(
+        "whep_studio",
+        json!({"action": "stop", "name": "studio-ep"}),
+    );
     assert_eq!(stopped["state"], "stopped");
     assert_eq!(stopped["resource_mode"], "standard");
 
@@ -462,7 +505,14 @@ fn whep_studio_operations_widget_declares_the_control_with_valid_digest() {
     assert_eq!(control["label"], "WHEP studio viewer");
     assert_eq!(
         control["actions"],
-        json!(["start", "stop", "status", "sessions", "connect", "disconnect"])
+        json!([
+            "start",
+            "stop",
+            "status",
+            "sessions",
+            "connect",
+            "disconnect"
+        ])
     );
     assert_eq!(
         control["fields"],
@@ -507,7 +557,10 @@ fn whep_studio_relocated_binary_serves_whip_and_whep_from_a_foreign_directory() 
     let receipt: Value = serde_json::from_slice(&output.stdout).expect("the receipt is JSON");
     assert_eq!(receipt["state"], "listening");
     assert!(receipt["http_port"].as_u64().unwrap_or(0) > 0);
-    assert!(!receipt["fingerprint"].as_str().unwrap_or_default().is_empty());
+    assert!(!receipt["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty());
 
     let server = Serve::start_with(relocated(&binary, &data, &outside), data.clone());
     let port = free_port();

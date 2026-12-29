@@ -412,9 +412,7 @@ fn sanitize_slug(raw: &str) -> String {
 fn sanitize_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control()
-            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
             out.push(' ');
         } else {
             out.push(ch);
@@ -441,12 +439,15 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn sha256_file(path: &Path) -> R<(u64, String)> {
-    let mut file = fs::File::open(path).map_err(|e| format!("Open {} for digest: {e}", path.display()))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Open {} for digest: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("Read {}: {e}", path.display()))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Read {}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -527,9 +528,7 @@ pub(crate) fn validate_request(fields: &serde_json::Map<String, Value>) -> R<()>
     }
     let action = match fields.get("action") {
         None | Some(Value::Null) => "status",
-        Some(v) => v
-            .as_str()
-            .ok_or("radio_podcast action must be text")?,
+        Some(v) => v.as_str().ok_or("radio_podcast action must be text")?,
     };
     if !ACTIONS.contains(&action) {
         return Err(format!(
@@ -555,9 +554,7 @@ pub(crate) fn validate_request(fields: &serde_json::Map<String, Value>) -> R<()>
     }
     if let Some(lufs) = fields.get("loudness_lufs") {
         if !lufs.is_null() {
-            let v = lufs
-                .as_f64()
-                .ok_or("loudness_lufs must be a number")?;
+            let v = lufs.as_f64().ok_or("loudness_lufs must be a number")?;
             if !v.is_finite() || !(-70.0..=0.0).contains(&v) {
                 return Err("loudness_lufs must be between -70.0 and 0.0".into());
             }
@@ -594,25 +591,61 @@ pub fn mcp_input_properties() -> Value {
     ] {
         props.insert(key.into(), json!({"type": "string"}));
     }
-    props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 8, "maximum": 10000}));
-    props.insert("min_bitrate_kbps".into(), json!({"type": "integer", "minimum": 0, "maximum": 10000}));
-    props.insert("limit".into(), json!({"type": "integer", "minimum": 1, "maximum": 1000}));
-    props.insert("output_format".into(), json!({"type": "string", "enum": OUTPUT_FORMATS}));
-    props.insert("loudness_lufs".into(), json!({"type": "number", "minimum": -70.0, "maximum": 0.0}));
-    props.insert("max_seconds".into(), json!({"type": "integer", "minimum": 1, "maximum": 86400}));
-    props.insert("max_tracks".into(), json!({"type": "integer", "minimum": 1, "maximum": 1000}));
-    props.insert("max_bytes".into(), json!({"type": "integer", "minimum": 1024, "maximum": 1073741824}));
+    props.insert(
+        "bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 8, "maximum": 10000}),
+    );
+    props.insert(
+        "min_bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": 10000}),
+    );
+    props.insert(
+        "limit".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": 1000}),
+    );
+    props.insert(
+        "output_format".into(),
+        json!({"type": "string", "enum": OUTPUT_FORMATS}),
+    );
+    props.insert(
+        "loudness_lufs".into(),
+        json!({"type": "number", "minimum": -70.0, "maximum": 0.0}),
+    );
+    props.insert(
+        "max_seconds".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": 86400}),
+    );
+    props.insert(
+        "max_tracks".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": 1000}),
+    );
+    props.insert(
+        "max_bytes".into(),
+        json!({"type": "integer", "minimum": 1024, "maximum": 1073741824}),
+    );
     props.insert("write_tags".into(), json!({"type": "boolean"}));
     props.insert("split_on_silence".into(), json!({"type": "boolean"}));
     props.insert("wishlist_only".into(), json!({"type": "boolean"}));
     props.insert("enabled".into(), json!({"type": "boolean"}));
-    props.insert("start_unix".into(), json!({"type": "integer", "minimum": 0}));
-    props.insert("duration_seconds".into(), json!({"type": "integer", "minimum": 1, "maximum": 86400}));
-    props.insert("recurrence".into(), json!({"type": "string", "enum": RECURRENCES}));
+    props.insert(
+        "start_unix".into(),
+        json!({"type": "integer", "minimum": 0}),
+    );
+    props.insert(
+        "duration_seconds".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": 86400}),
+    );
+    props.insert(
+        "recurrence".into(),
+        json!({"type": "string", "enum": RECURRENCES}),
+    );
     props.insert("now_unix".into(), json!({"type": "integer", "minimum": 0}));
     props.insert("execute".into(), json!({"type": "boolean"}));
     props.insert("auto_save".into(), json!({"type": "boolean"}));
-    props.insert("max_episodes_per_refresh".into(), json!({"type": "integer", "minimum": 1, "maximum": 200}));
+    props.insert(
+        "max_episodes_per_refresh".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": 200}),
+    );
     Value::Object(props)
 }
 
@@ -624,14 +657,38 @@ pub fn mcp_input_properties() -> Value {
 // catalog scheduler owns interval jobs and feed downloads. Shared list
 // operations report both stores, including the scheduler's live state.
 fn subscription_request(fields: &serde_json::Map<String, Value>) -> bool {
-    let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
+    let action = fields
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
     match action {
-        "status" | "schedule_list" | "wishlist_list" | "wishlist_remove" | "schedule_remove" => false,
+        "status" | "schedule_list" | "wishlist_list" | "wishlist_remove" | "schedule_remove" => {
+            false
+        }
         "wishlist_add" => fields.contains_key("name"),
-        "schedule_add" => ["station_id", "start_unix", "duration_seconds", "recurrence", "name"]
-            .iter().any(|k| fields.contains_key(*k)),
-        "podcast_download" => ["podcast_id", "id", "episode_guid", "enclosure_url", "show", "title", "output_format"]
-            .iter().any(|k| fields.contains_key(*k)) || !fields.contains_key("output_dir"),
+        "schedule_add" => [
+            "station_id",
+            "start_unix",
+            "duration_seconds",
+            "recurrence",
+            "name",
+        ]
+        .iter()
+        .any(|k| fields.contains_key(*k)),
+        "podcast_download" => {
+            [
+                "podcast_id",
+                "id",
+                "episode_guid",
+                "enclosure_url",
+                "show",
+                "title",
+                "output_format",
+            ]
+            .iter()
+            .any(|k| fields.contains_key(*k))
+                || !fields.contains_key("output_dir")
+        }
         _ => ACTIONS.contains(&action),
     }
 }
@@ -847,10 +904,18 @@ fn op_station_add(input: &Value) -> R<Value> {
         id: id.clone(),
         name: name.to_owned(),
         url: url.to_owned(),
-        genre: input["genre"].as_str().unwrap_or("general").trim().to_owned(),
+        genre: input["genre"]
+            .as_str()
+            .unwrap_or("general")
+            .trim()
+            .to_owned(),
         country: input["country"].as_str().unwrap_or("").trim().to_owned(),
         language: input["language"].as_str().unwrap_or("en").trim().to_owned(),
-        codec: input["codec"].as_str().unwrap_or("mp3").trim().to_ascii_lowercase(),
+        codec: input["codec"]
+            .as_str()
+            .unwrap_or("mp3")
+            .trim()
+            .to_ascii_lowercase(),
         bitrate_kbps: input["bitrate_kbps"].as_u64().unwrap_or(128) as u32,
         homepage: input["homepage"].as_str().unwrap_or("").trim().to_owned(),
         curated: false,
@@ -960,8 +1025,7 @@ pub fn parse_playlist_entries(text: &str) -> Vec<(String, String)> {
 
 fn op_playlist_import(input: &Value) -> R<Value> {
     let raw_text = if let Some(src) = input["source"].as_str().filter(|s| !s.trim().is_empty()) {
-        fs::read_to_string(src)
-            .map_err(|e| format!("Cannot read playlist file {src:?}: {e}"))?
+        fs::read_to_string(src).map_err(|e| format!("Cannot read playlist file {src:?}: {e}"))?
     } else if let Some(txt) = input["playlist_text"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -974,7 +1038,11 @@ fn op_playlist_import(input: &Value) -> R<Value> {
     if entries.is_empty() {
         return Err("No valid http:// or https:// radio stations found in playlist".into());
     }
-    let genre = input["genre"].as_str().unwrap_or("imported").trim().to_owned();
+    let genre = input["genre"]
+        .as_str()
+        .unwrap_or("imported")
+        .trim()
+        .to_owned();
     let country = input["country"].as_str().unwrap_or("").trim().to_owned();
     let language = input["language"].as_str().unwrap_or("en").trim().to_owned();
     let mut state = load_store()?;
@@ -1027,7 +1095,9 @@ fn parse_http_url(url: &str) -> R<ParsedUrl> {
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err(format!("Unsupported URL scheme (expected http:// or https://): {url}"));
+        return Err(format!(
+            "Unsupported URL scheme (expected http:// or https://): {url}"
+        ));
     };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
@@ -1077,11 +1147,7 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
     if loc.starts_with('/') {
         format!("{scheme}://{host_port}{loc}")
     } else {
-        let prefix = base
-            .path
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("");
+        let prefix = base.path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         format!("{scheme}://{host_port}{prefix}/{loc}")
     }
 }
@@ -1152,7 +1218,9 @@ fn open_http_stream(
                 .to_socket_addrs()
                 .map_err(|e| format!("Resolve {}:{}: {e}", parsed.host, parsed.port))?
                 .next()
-                .ok_or_else(|| format!("No address resolved for {}:{}", parsed.host, parsed.port))?;
+                .ok_or_else(|| {
+                    format!("No address resolved for {}:{}", parsed.host, parsed.port)
+                })?;
             let stream = TcpStream::connect_timeout(&addr, timeout)
                 .map_err(|e| format!("Connect {}: {e}", addr))?;
             let _ = stream.set_read_timeout(Some(timeout));
@@ -1160,12 +1228,12 @@ fn open_http_stream(
             StreamConn::Plain(stream)
         };
 
-        let host_hdr = if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80)
-        {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
+        let host_hdr =
+            if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+                parsed.host.clone()
+            } else {
+                format!("{}:{}", parsed.host, parsed.port)
+            };
         let mut req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DiscLibrary/1.0\r\nAccept: */*\r\nConnection: close\r\n",
             parsed.path, host_hdr
@@ -1193,7 +1261,9 @@ fn open_http_stream(
                 .read(&mut tmp)
                 .map_err(|e| format!("Read HTTP headers from {current}: {e}"))?;
             if n == 0 {
-                return Err(format!("Connection closed before HTTP headers from {current}"));
+                return Err(format!(
+                    "Connection closed before HTTP headers from {current}"
+                ));
             }
             raw.extend_from_slice(&tmp[..n]);
         };
@@ -1523,7 +1593,13 @@ fn infer_codec_from_url_or_mime(url: &str, content_type: &str) -> &'static str {
     }
 }
 
-fn wishlist_matches(rule: &RadioWishlist, artist: &str, title: &str, genre: &str, station: &str) -> bool {
+fn wishlist_matches(
+    rule: &RadioWishlist,
+    artist: &str,
+    title: &str,
+    genre: &str,
+    station: &str,
+) -> bool {
     if !rule.enabled {
         return false;
     }
@@ -1596,7 +1672,11 @@ fn finalize_recorded_track(
     };
 
     let want_transcode = output_format != "source" && output_format != source_ext;
-    let raw_ext = if source_ext == "aac" { "aac" } else { source_ext };
+    let raw_ext = if source_ext == "aac" {
+        "aac"
+    } else {
+        source_ext
+    };
     let mut raw_bytes = seg.bytes.clone();
     if write_tags && raw_ext == "mp3" && !raw_bytes.starts_with(b"ID3") {
         let mut tagged = build_id3v2_tag(&seg.title, &seg.artist, station_name, genre);
@@ -1724,13 +1804,13 @@ fn op_record_station(input: &Value) -> R<Value> {
     let deadline = Instant::now() + Duration::from_secs(max_seconds);
 
     let process_chunk = |chunk: &[u8],
-                             demuxer: &mut IcyDemuxer,
-                             segments: &mut Vec<RawTrackSegment>,
-                             current_artist: &mut String,
-                             current_title: &mut String,
-                             current_audio: &mut Vec<u8>,
-                             total_audio_bytes: &mut usize,
-                             icy_updates: &mut usize| {
+                         demuxer: &mut IcyDemuxer,
+                         segments: &mut Vec<RawTrackSegment>,
+                         current_artist: &mut String,
+                         current_title: &mut String,
+                         current_audio: &mut Vec<u8>,
+                         total_audio_bytes: &mut usize,
+                         icy_updates: &mut usize| {
         for ev in demuxer.push(chunk) {
             match ev {
                 IcyEvent::Audio(bytes) => {
@@ -1952,7 +2032,9 @@ fn op_wishlist_add(input: &Value) -> R<Value> {
     let genre = input["genre"].as_str().unwrap_or("").trim().to_owned();
     let station = input["station"].as_str().unwrap_or("").trim().to_owned();
     if artist.is_empty() && title.is_empty() && genre.is_empty() && station.is_empty() {
-        return Err("wishlist_add requires at least one criterion: artist, title, genre, or station".into());
+        return Err(
+            "wishlist_add requires at least one criterion: artist, title, genre, or station".into(),
+        );
     }
     let id = input["id"]
         .as_str()
@@ -2257,13 +2339,12 @@ fn decode_xml_entities(raw: &str) -> String {
         if bytes[i] == b'&' && i + 3 < bytes.len() && bytes[i + 1] == b'#' {
             if let Some(semi) = s[i..].find(';') {
                 let code = &s[i + 2..i + semi];
-                let parsed = if let Some(hex) =
-                    code.strip_prefix('x').or_else(|| code.strip_prefix('X'))
-                {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    code.parse::<u32>().ok()
-                };
+                let parsed =
+                    if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        code.parse::<u32>().ok()
+                    };
                 if let Some(ch) = parsed.and_then(char::from_u32) {
                     out.push(ch);
                     i += semi + 1;
@@ -2297,7 +2378,9 @@ fn extract_xml_tag_body(xml: &str, tag: &str) -> Option<String> {
         }
         let body_start = open_end + 1;
         let close_rel = xml[body_start..].find(&close_tag)?;
-        return Some(decode_xml_entities(&xml[body_start..body_start + close_rel]));
+        return Some(decode_xml_entities(
+            &xml[body_start..body_start + close_rel],
+        ));
     }
     None
 }
@@ -2506,7 +2589,10 @@ fn download_episode_to_library(
         Duration::from_secs(30),
     )?;
     if raw_bytes.is_empty() {
-        return Err(format!("Downloaded episode enclosure is empty: {}", ep.enclosure_url));
+        return Err(format!(
+            "Downloaded episode enclosure is empty: {}",
+            ep.enclosure_url
+        ));
     }
     let mime = if !ep.mime_type.is_empty() {
         ep.mime_type.as_str()
@@ -2743,9 +2829,7 @@ fn op_podcast_refresh(input: &Value) -> R<Value> {
         let do_auto_save = override_auto_save.unwrap_or(sub.auto_save);
         let out_dir = override_out_dir
             .clone()
-            .or_else(|| {
-                (!sub.output_dir.trim().is_empty()).then(|| PathBuf::from(&sub.output_dir))
-            })
+            .or_else(|| (!sub.output_dir.trim().is_empty()).then(|| PathBuf::from(&sub.output_dir)))
             .unwrap_or_else(default_output_root);
         let fmt = override_format
             .clone()
@@ -2761,13 +2845,8 @@ fn op_podcast_refresh(input: &Value) -> R<Value> {
                 if ep.downloaded {
                     continue;
                 }
-                let (dest, bytes, sha, actual_fmt) = download_episode_to_library(
-                    &sub.title,
-                    ep,
-                    &out_dir,
-                    &fmt,
-                    sub.loudness_lufs,
-                )?;
+                let (dest, bytes, sha, actual_fmt) =
+                    download_episode_to_library(&sub.title, ep, &out_dir, &fmt, sub.loudness_lufs)?;
                 ep.downloaded = true;
                 ep.saved_path = Some(dest.display().to_string());
                 ep.sha256 = Some(sha.clone());
@@ -2976,8 +3055,20 @@ mod tests {
         let pls = "[playlist]\nNumberOfEntries=2\nFile1=http://example.invalid/one.mp3\nTitle1=Station One\nFile2=https://example.invalid/two.flac\nTitle2=Station Two\n";
         let pls_entries = parse_playlist_entries(pls);
         assert_eq!(pls_entries.len(), 2);
-        assert_eq!(pls_entries[0], ("Station One".into(), "http://example.invalid/one.mp3".into()));
-        assert_eq!(pls_entries[1], ("Station Two".into(), "https://example.invalid/two.flac".into()));
+        assert_eq!(
+            pls_entries[0],
+            (
+                "Station One".into(),
+                "http://example.invalid/one.mp3".into()
+            )
+        );
+        assert_eq!(
+            pls_entries[1],
+            (
+                "Station Two".into(),
+                "https://example.invalid/two.flac".into()
+            )
+        );
     }
 
     #[test]
@@ -3002,7 +3093,10 @@ mod tests {
         assert_eq!(feed.episodes.len(), 1);
         assert_eq!(feed.episodes[0].guid, "ep-001");
         assert_eq!(feed.episodes[0].title, "Episode 1: Tape & Vinyl");
-        assert_eq!(feed.episodes[0].enclosure_url, "https://example.invalid/ep1.mp3");
+        assert_eq!(
+            feed.episodes[0].enclosure_url,
+            "https://example.invalid/ep1.mp3"
+        );
 
         let atom = r#"<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -3019,6 +3113,9 @@ mod tests {
         assert_eq!(afeed.title, "Atom Cast");
         assert_eq!(afeed.episodes.len(), 1);
         assert_eq!(afeed.episodes[0].title, "Pilot & Demo");
-        assert_eq!(afeed.episodes[0].enclosure_url, "http://127.0.0.1:8080/pilot.wav");
+        assert_eq!(
+            afeed.episodes[0].enclosure_url,
+            "http://127.0.0.1:8080/pilot.wav"
+        );
     }
 }

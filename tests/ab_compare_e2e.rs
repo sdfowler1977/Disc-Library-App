@@ -44,8 +44,10 @@ fn scratch_dir(name: &str) -> TempDir {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir()
-        .join(format!("ab-compare-e2e-{name}-{}-{stamp}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "ab-compare-e2e-{name}-{}-{stamp}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     TempDir(dir)
 }
@@ -223,7 +225,10 @@ fn mp4_boxes(bytes: &[u8]) -> Vec<(String, usize)> {
 /// The width and height a PNG header declares, read from the written file.
 fn png_dimensions(path: &Path) -> (u32, u32) {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    assert_eq!(
+        &bytes[0..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
     assert_eq!(&bytes[12..16], b"IHDR");
     let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
@@ -307,7 +312,9 @@ fn comparison(source: &Path, second: &Path, output: &Path, extra: Value) -> Valu
 }
 
 fn number(value: &Value) -> f64 {
-    value.as_f64().unwrap_or_else(|| panic!("a number, got {value}"))
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("a number, got {value}"))
 }
 
 fn assert_close(actual: f64, expected: f64, tolerance: f64, what: &str) {
@@ -347,9 +354,14 @@ impl Serve {
             .spawn()
             .expect("the RPC server starts");
         let mut address = String::new();
-        BufReader::new(child.stdout.as_mut().expect("the server prints its address"))
-            .read_line(&mut address)
-            .expect("the address line is read");
+        BufReader::new(
+            child
+                .stdout
+                .as_mut()
+                .expect("the server prints its address"),
+        )
+        .read_line(&mut address)
+        .expect("the address line is read");
         assert!(
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
@@ -375,7 +387,7 @@ impl Serve {
     }
 
     fn rpc_raw(&self, body: &Value) -> Value {
-        self.endpoint("mcp",body)
+        self.endpoint("mcp", body)
     }
 
     fn endpoint(&self, endpoint: &str, body: &Value) -> Value {
@@ -395,7 +407,9 @@ impl Serve {
         stream.write_all(&payload).expect("the request is sent");
         stream.flush().expect("the request is flushed");
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).expect("the reply is read");
+        stream
+            .read_to_end(&mut response)
+            .expect("the reply is read");
         let split = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -464,7 +478,10 @@ fn side_by_side_png_comparison_reports_exact_metrics() {
     assert_eq!(result["second"]["frames"], 1);
     assert_eq!(
         result["output"],
-        std::path::absolute(&output).unwrap().to_string_lossy().as_ref()
+        std::path::absolute(&output)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
     );
 
     // The written still is a real PNG of the doubled side-by-side geometry.
@@ -473,8 +490,7 @@ fn side_by_side_png_comparison_reports_exact_metrics() {
 
     // The red channel moved by exactly 32 everywhere; green and blue did not.
     let sidecar_path = dir.join("cmp.metrics.json");
-    let sidecar: Value =
-        serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+    let sidecar: Value = serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
     assert_eq!(sidecar["operation"], "ab_compare");
     assert_eq!(sidecar["mode"], "side_by_side");
     assert_eq!(sidecar["frames_compared"], 1);
@@ -489,19 +505,50 @@ fn side_by_side_png_comparison_reports_exact_metrics() {
     let expected_psnr = 10.0 * (65025.0 / expected_mse).log10();
     assert_close(number(&frame["psnr_db"]), expected_psnr, 1e-4, "psnr_db");
     let ssim = number(&frame["ssim"]);
-    assert!(ssim > 0.0 && ssim < 1.0, "ssim of a changed frame, got {ssim}");
-    assert_close(number(&frame["channels"]["red"]["mean_delta"]), 32.0, 1e-9, "red mean delta");
-    assert_close(number(&frame["channels"]["red"]["rmse"]), 32.0, 1e-9, "red rmse");
-    assert_close(number(&frame["channels"]["green"]["mean_delta"]), 0.0, 1e-9, "green mean delta");
-    assert_close(number(&frame["channels"]["blue"]["mean_delta"]), 0.0, 1e-9, "blue mean delta");
+    assert!(
+        ssim > 0.0 && ssim < 1.0,
+        "ssim of a changed frame, got {ssim}"
+    );
+    assert_close(
+        number(&frame["channels"]["red"]["mean_delta"]),
+        32.0,
+        1e-9,
+        "red mean delta",
+    );
+    assert_close(
+        number(&frame["channels"]["red"]["rmse"]),
+        32.0,
+        1e-9,
+        "red rmse",
+    );
+    assert_close(
+        number(&frame["channels"]["green"]["mean_delta"]),
+        0.0,
+        1e-9,
+        "green mean delta",
+    );
+    assert_close(
+        number(&frame["channels"]["blue"]["mean_delta"]),
+        0.0,
+        1e-9,
+        "blue mean delta",
+    );
 
     // The aggregate travels in the answer too.
     let aggregate = &result["metrics"];
     assert_eq!(aggregate["frames_compared"], 1);
     assert_eq!(aggregate["identical_frames"], 0);
     assert_eq!(aggregate["max_delta"], 32);
-    assert_close(number(&aggregate["mean_psnr_db"]), expected_psnr, 1e-4, "mean psnr");
-    assert_eq!(sidecar["aggregate"]["mean_psnr_db"], result["metrics"]["mean_psnr_db"]);
+    assert_close(
+        number(&aggregate["mean_psnr_db"]),
+        expected_psnr,
+        1e-4,
+        "mean psnr",
+    );
+    assert_eq!(
+        sidecar["aggregate"]["mean_psnr_db"],
+        result["metrics"]["mean_psnr_db"]
+    );
 }
 
 #[test]
@@ -512,10 +559,19 @@ fn identical_inputs_report_identical_frames_and_null_psnr() {
     let output = dir.join("same.png");
     let rgb = gradient_rgb();
     fs::write(&first, make_png(WIDTH, HEIGHT, &rgb)).unwrap();
-    fs::write(&first.with_file_name("copy.png"), make_png(WIDTH, HEIGHT, &rgb)).unwrap();
+    fs::write(
+        &first.with_file_name("copy.png"),
+        make_png(WIDTH, HEIGHT, &rgb),
+    )
+    .unwrap();
     let second = dir.join("copy.png");
 
-    let result = comparison(&first, &second, &output, json!({"mode": "difference", "metrics": true}));
+    let result = comparison(
+        &first,
+        &second,
+        &output,
+        json!({"mode": "difference", "metrics": true}),
+    );
 
     assert_eq!(result["format"], "png");
     assert_eq!(result["width"], 32);
@@ -523,7 +579,10 @@ fn identical_inputs_report_identical_frames_and_null_psnr() {
     assert_eq!(result["metrics"]["frames_compared"], 1);
     assert_eq!(result["metrics"]["identical_frames"], 1);
     assert_eq!(result["metrics"]["max_delta"], 0);
-    assert!(result["metrics"]["mean_psnr_db"].is_null(), "an identical pair has no finite PSNR");
+    assert!(
+        result["metrics"]["mean_psnr_db"].is_null(),
+        "an identical pair has no finite PSNR"
+    );
 
     let sidecar: Value =
         serde_json::from_slice(&fs::read(dir.join("same.metrics.json")).unwrap()).unwrap();
@@ -533,8 +592,16 @@ fn identical_inputs_report_identical_frames_and_null_psnr() {
     assert_eq!(number(&frame["rmse"]), 0.0);
     assert_eq!(number(&frame["mae"]), 0.0);
     assert_eq!(frame["max_delta"], 0);
-    assert!(frame["psnr_db"].is_null(), "an identical frame has no finite PSNR");
-    assert_close(number(&frame["ssim"]), 1.0, 1e-12, "ssim of an identical pair");
+    assert!(
+        frame["psnr_db"].is_null(),
+        "an identical frame has no finite PSNR"
+    );
+    assert_close(
+        number(&frame["ssim"]),
+        1.0,
+        1e-12,
+        "ssim of an identical pair",
+    );
 
     assert_eq!(&head(&output, 2), b"\x89P");
     assert_eq!(png_dimensions(&output), (32, 32));
@@ -564,7 +631,10 @@ fn bmp_inputs_compare_through_split_modes_without_metrics_sidecar() {
     assert_eq!(result["metrics"]["frames_compared"], 1);
     assert_eq!(result["metrics"]["identical_frames"], 0);
     assert_eq!(&head(&vertical, 2), b"BM");
-    assert!(!dir.join("split_v.metrics.json").exists(), "no sidecar without the switch");
+    assert!(
+        !dir.join("split_v.metrics.json").exists(),
+        "no sidecar without the switch"
+    );
 
     let horizontal = dir.join("split_h.bmp");
     let result = comparison(
@@ -614,13 +684,26 @@ fn video_inputs_compare_into_real_mp4_and_mkv_containers() {
     assert_eq!(result["height"], 48);
     assert_eq!(result["frames"], 3);
     let bytes = fs::read(&mp4).unwrap();
-    assert_eq!(&bytes[4..8], b"ftyp", "the file is an MP4, not a renamed still");
+    assert_eq!(
+        &bytes[4..8],
+        b"ftyp",
+        "the file is an MP4, not a renamed still"
+    );
     let boxes = mp4_boxes(&bytes);
     let kinds: Vec<&str> = boxes.iter().map(|(kind, _)| kind.as_str()).collect();
-    assert!(kinds.contains(&"moov"), "the file carries a movie box: {kinds:?}");
-    assert!(kinds.contains(&"mdat"), "the file carries media data: {kinds:?}");
+    assert!(
+        kinds.contains(&"moov"),
+        "the file carries a movie box: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"mdat"),
+        "the file carries media data: {kinds:?}"
+    );
     let media = boxes.iter().find(|(kind, _)| kind == "mdat").unwrap().1;
-    assert!(media > 8, "the media box holds encoded frames, got {media} bytes");
+    assert!(
+        media > 8,
+        "the media box holds encoded frames, got {media} bytes"
+    );
 
     let mkv = dir.join("cmp.mkv");
     let result = comparison(&first, &second, &mkv, json!({"mode": "difference"}));
@@ -629,9 +712,15 @@ fn video_inputs_compare_into_real_mp4_and_mkv_containers() {
     assert_eq!(result["height"], 48);
     assert_eq!(result["frames"], 3);
     let bytes = fs::read(&mkv).unwrap();
-    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "the file is an EBML/MKV stream");
+    assert_eq!(
+        &bytes[0..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "the file is an EBML/MKV stream"
+    );
     assert!(
-        bytes.windows(4).any(|window| window == &[0x18, 0x53, 0x80, 0x67]),
+        bytes
+            .windows(4)
+            .any(|window| window == &[0x18, 0x53, 0x80, 0x67]),
         "the file carries an EBML segment"
     );
 
@@ -677,7 +766,10 @@ fn unsupported_output_extensions_are_refused_before_writing() {
         error.contains("png, bmp, mp4, mkv, mov, ts, flv, fmp4 or hybrid_mp4"),
         "the refusal lists what is supported: {error}"
     );
-    assert!(!exotic.exists(), "nothing was written for a refused extension");
+    assert!(
+        !exotic.exists(),
+        "nothing was written for a refused extension"
+    );
 
     let bare = dir.join("cmp");
     let error = run_refused(
@@ -693,7 +785,10 @@ fn unsupported_output_extensions_are_refused_before_writing() {
         ],
     );
     assert!(error.contains("carries no extension"), "{error}");
-    assert!(!bare.exists(), "nothing was written for an extensionless output");
+    assert!(
+        !bare.exists(),
+        "nothing was written for an extensionless output"
+    );
 }
 
 #[test]
@@ -712,7 +807,10 @@ fn strict_field_validation_refuses_bad_requests_before_io() {
             "output": dir.join("never.png").to_string_lossy(),
         });
         for (key, value) in overrides.as_object().unwrap() {
-            request.as_object_mut().unwrap().insert(key.clone(), value.clone());
+            request
+                .as_object_mut()
+                .unwrap()
+                .insert(key.clone(), value.clone());
         }
         request
     };
@@ -841,18 +939,48 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
             "{key} must advertise minLength: 1 in closed MCP inputSchema"
         );
     }
-    assert_eq!(properties["mode"]["enum"], json!(["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]));
+    assert_eq!(
+        properties["mode"]["enum"],
+        json!([
+            "side_by_side",
+            "split_horizontal",
+            "split_vertical",
+            "difference",
+            "heatmap"
+        ])
+    );
     assert_eq!(properties["split_ratio"]["type"], "number");
     assert_eq!(properties["split_ratio"]["minimum"], json!(0.0));
     assert_eq!(properties["split_ratio"]["maximum"], json!(1.0));
     assert_eq!(properties["difference_gain"]["type"], "number");
-    assert_eq!(properties["difference_gain"]["exclusiveMinimum"], json!(0.0));
+    assert_eq!(
+        properties["difference_gain"]["exclusiveMinimum"],
+        json!(0.0)
+    );
     assert_eq!(properties["metrics"]["type"], "boolean");
-    assert_eq!(properties["reference"]["enum"],json!(["first","second"]));
-    assert_eq!(properties["alignment"]["enum"],json!(["frame","time"]));
-    assert_eq!(properties["video_codec"]["enum"], json!(["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]));
-    assert_eq!(properties["rate_control"]["enum"], json!(["vbr", "cbr", "crf", "cqp", "lossless", "abr"]));
-    assert_eq!(properties["multipass"]["enum"], json!(["single", "quarter_res", "full_res"]));
+    assert_eq!(properties["reference"]["enum"], json!(["first", "second"]));
+    assert_eq!(properties["alignment"]["enum"], json!(["frame", "time"]));
+    assert_eq!(
+        properties["video_codec"]["enum"],
+        json!([
+            "auto",
+            "h264",
+            "h264_intra",
+            "hevc",
+            "prores",
+            "prores_hq",
+            "prores_lt",
+            "prores_proxy"
+        ])
+    );
+    assert_eq!(
+        properties["rate_control"]["enum"],
+        json!(["vbr", "cbr", "crf", "cqp", "lossless", "abr"])
+    );
+    assert_eq!(
+        properties["multipass"]["enum"],
+        json!(["single", "quarter_res", "full_res"])
+    );
     assert_eq!(properties["video_bitrate_kbps"]["minimum"], json!(1));
     assert_eq!(properties["max_bitrate_kbps"]["minimum"], json!(0));
     assert_eq!(properties["qp_crf"]["maximum"], json!(51));
@@ -860,20 +988,29 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
     let fps_one_of = properties["output_fps"]["oneOf"]
         .as_array()
         .expect("output_fps must declare strict oneOf schema");
-    assert_eq!(fps_one_of.len(), 3, "output_fps supports rational/number string, positive number, or [num, den] array");
+    assert_eq!(
+        fps_one_of.len(),
+        3,
+        "output_fps supports rational/number string, positive number, or [num, den] array"
+    );
     assert_eq!(fps_one_of[0]["type"], "string");
-    assert!(fps_one_of[0]["pattern"].as_str().is_some_and(|p| p.contains("[1-9]")));
+    assert!(fps_one_of[0]["pattern"]
+        .as_str()
+        .is_some_and(|p| p.contains("[1-9]")));
     assert_eq!(fps_one_of[1]["type"], "number");
     assert_eq!(fps_one_of[1]["exclusiveMinimum"], json!(0.0));
     assert_eq!(fps_one_of[2]["type"], "array");
     assert_eq!(fps_one_of[2]["minItems"], json!(2));
     assert_eq!(fps_one_of[2]["maxItems"], json!(2));
     assert_eq!(properties["keyframe_interval"]["minimum"], json!(0));
-    assert_eq!(schema["oneOf"][0]["required"],json!(["source","second","output"]));
-    assert_eq!(schema["oneOf"][1]["maxProperties"],1);
-    let wrapped=&schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
-    assert_eq!(wrapped["additionalProperties"],false);
-    assert_eq!(wrapped["properties"]["alignment"],properties["alignment"]);
+    assert_eq!(
+        schema["oneOf"][0]["required"],
+        json!(["source", "second", "output"])
+    );
+    assert_eq!(schema["oneOf"][1]["maxProperties"], 1);
+    let wrapped = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert_eq!(wrapped["additionalProperties"], false);
+    assert_eq!(wrapped["properties"]["alignment"], properties["alignment"]);
 
     // All core ab_compare settings keys must report category "nle_color" via settings_get.
     for key in [
@@ -924,7 +1061,10 @@ fn served_mcp_offers_a_strict_schema_and_runs_the_comparison() {
             "mode": "difference",
         }),
     );
-    assert_eq!(result["isError"], false, "the direct call was refused: {result}");
+    assert_eq!(
+        result["isError"], false,
+        "the direct call was refused: {result}"
+    );
     assert_eq!(result["structuredContent"]["format"], "png");
     assert_eq!(png_dimensions(&diff), (32, 32));
 
@@ -1045,7 +1185,9 @@ fn saved_settings_drive_the_operation_and_describe() {
             .find(|row| row["key"] == key)
             .unwrap_or_else(|| panic!("{key} is described"));
         assert_eq!(row["readers"], readers, "{key} carries its reader count");
-        assert!(row["modes"].as_array().is_some_and(|modes| !modes.is_empty()));
+        assert!(row["modes"]
+            .as_array()
+            .is_some_and(|modes| !modes.is_empty()));
     }
 
     // A saved child key becomes the operation default.
@@ -1055,13 +1197,11 @@ fn saved_settings_drive_the_operation_and_describe() {
     assert_eq!(got["origin"], "user override");
 
     let heat = dir.join("saved_heat.png");
-    let result = comparison(
-        &first,
-        &second,
-        &heat,
-        json!({}),
+    let result = comparison(&first, &second, &heat, json!({}));
+    assert_eq!(
+        result["mode"], "heatmap",
+        "the saved mode drives the operation"
     );
-    assert_eq!(result["mode"], "heatmap", "the saved mode drives the operation");
     assert_eq!(png_dimensions(&heat), (32, 32));
 
     // A saved metrics switch writes the sidecar without asking.
@@ -1098,7 +1238,10 @@ fn saved_settings_drive_the_operation_and_describe() {
     let child_res = comparison(&small, &large, &child_out, json!({"mode": "difference"}));
     assert_eq!(child_res["reference"], "second");
     assert_eq!(child_res["alignment"], "time");
-    assert_eq!(child_res["dimension_alignment"]["reference_dimensions"], json!([24, 18]));
+    assert_eq!(
+        child_res["dimension_alignment"]["reference_dimensions"],
+        json!([24, 18])
+    );
     assert_eq!(child_res["dimension_alignment"]["resampled_input"], "first");
     assert_eq!(png_dimensions(&child_out), (24, 18));
 
@@ -1126,15 +1269,20 @@ fn saved_settings_drive_the_operation_and_describe() {
     assert_eq!(result["reference"], "second");
     assert_eq!(result["alignment"], "time");
     assert_eq!(number(&result["difference_gain"]), 3.0);
-    assert_eq!(number(&result["split_ratio"]), 0.5, "untouched keys keep their defaults");
+    assert_eq!(
+        number(&result["split_ratio"]),
+        0.5,
+        "untouched keys keep their defaults"
+    );
     assert_eq!(result["metrics"]["identical_frames"], 0);
 }
 
 #[test]
 fn operations_widget_declares_the_ab_compare_control() {
-    let document: Value =
-        serde_json::from_slice(&fs::read(root().join("design/widgets/widget.disc-library.operations.dzv3")).unwrap())
-            .unwrap();
+    let document: Value = serde_json::from_slice(
+        &fs::read(root().join("design/widgets/widget.disc-library.operations.dzv3")).unwrap(),
+    )
+    .unwrap();
     let control = &document["controls"]["ab_compare"];
     assert_eq!(control["label"], "A/B comparison");
     assert_eq!(
@@ -1173,7 +1321,10 @@ fn operations_widget_declares_the_ab_compare_control() {
             .filter(|(key, _)| key.as_str() != "content_digest")
             .map(|(key, value)| (key.clone(), value.clone())),
     );
-    let digest = format!("sha256:{:x}", Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes()));
+    let digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes())
+    );
     assert_eq!(stored, digest, "the operations widget digest drifted");
 }
 
@@ -1219,7 +1370,11 @@ fn split_vertical_wipe_seam_matches_identical_inputs_and_aligns_right_half() {
         for x in 0..WIDTH as usize {
             let base = (y * WIDTH as usize + x) * 3;
             let pa = if x < 16 { [10, 20, 30] } else { [40, 50, 60] };
-            let pb = if x < 16 { [100, 110, 120] } else { [200, 210, 220] };
+            let pb = if x < 16 {
+                [100, 110, 120]
+            } else {
+                [200, 210, 220]
+            };
             let pe = if x < 16 { pa } else { pb };
             img_a[base..base + 3].copy_from_slice(&pa);
             img_b[base..base + 3].copy_from_slice(&pb);
@@ -1282,7 +1437,11 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
         ],
     );
     assert!(!err.is_empty());
-    assert_eq!(fs::read(&existing_png).unwrap(), sentinel, "existing still was clobbered");
+    assert_eq!(
+        fs::read(&existing_png).unwrap(),
+        sentinel,
+        "existing still was clobbered"
+    );
 
     // 2. Existing output video must not be overwritten.
     let existing_mp4 = dir.join("existing.mp4");
@@ -1299,7 +1458,11 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
             .to_string(),
         ],
     );
-    assert_eq!(fs::read(&existing_mp4).unwrap(), sentinel, "existing video was clobbered");
+    assert_eq!(
+        fs::read(&existing_mp4).unwrap(),
+        sentinel,
+        "existing video was clobbered"
+    );
 
     // 3. Existing metrics sidecar must not be overwritten, and main output must not be left behind.
     let fresh_out = dir.join("fresh.png");
@@ -1341,7 +1504,11 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
             .to_string(),
         ],
     );
-    assert_eq!(fs::read(&first).unwrap(), first_bytes, "source was clobbered");
+    assert_eq!(
+        fs::read(&first).unwrap(),
+        first_bytes,
+        "source was clobbered"
+    );
 
     let _ = run_refused(
         dir,
@@ -1355,7 +1522,11 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
             .to_string(),
         ],
     );
-    assert_eq!(fs::read(&second).unwrap(), second_bytes, "second was clobbered");
+    assert_eq!(
+        fs::read(&second).unwrap(),
+        second_bytes,
+        "second was clobbered"
+    );
 
     // 5. Dangling symlinks at output or sidecar, and aliased source paths (symlinked dir / hardlink).
     #[cfg(unix)]
@@ -1399,8 +1570,14 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
                 .to_string(),
             ],
         );
-        assert!(!sidecar_target.exists(), "dangling sidecar target must not be created");
-        assert!(!sidecar_out.exists(), "main output must not be left when sidecar is a dangling symlink");
+        assert!(
+            !sidecar_target.exists(),
+            "dangling sidecar target must not be created"
+        );
+        assert!(
+            !sidecar_out.exists(),
+            "main output must not be left when sidecar is a dangling symlink"
+        );
 
         let link_dir = dir.join("alias_dir");
         symlink(dir, &link_dir).unwrap();
@@ -1451,7 +1628,10 @@ fn output_safety_refuses_overwrite_sidecar_clobber_source_clobber_symlinks_and_p
             .to_string(),
         ],
     );
-    assert!(!dir.join("trav.png").exists(), ".. traversal in output must be refused");
+    assert!(
+        !dir.join("trav.png").exists(),
+        ".. traversal in output must be refused"
+    );
 
     let trav_src = sub.join("..").join("first.png");
     let never_a = dir.join("never_a.png");
@@ -1734,21 +1914,41 @@ fn video_cross_container_extension_spoofing_is_refused() {
 
     // Legitimate containers with matching extensions still compare cleanly.
     let valid_out = dir.join("valid_mp4_vs_mkv.png");
-    let ok = comparison(&real_mp4, &real_mkv, &valid_out, json!({"mode": "difference"}));
+    let ok = comparison(
+        &real_mp4,
+        &real_mkv,
+        &valid_out,
+        json!({"mode": "difference"}),
+    );
     assert_eq!(ok["metrics"]["identical_frames"], 3);
 
     let valid_mov = dir.join("valid_alias.mov");
     fs::write(&valid_mov, &mp4_bytes).unwrap();
     let valid_mov_out = dir.join("valid_mov.png");
-    let ok_mov = comparison(&valid_mov, &real_mp4, &valid_mov_out, json!({"mode": "difference"}));
+    let ok_mov = comparison(
+        &valid_mov,
+        &real_mp4,
+        &valid_mov_out,
+        json!({"mode": "difference"}),
+    );
     assert_eq!(ok_mov["metrics"]["identical_frames"], 3);
 
     let valid_flv_out = dir.join("valid_flv.png");
-    let ok_flv = comparison(&real_flv, &real_flv, &valid_flv_out, json!({"mode": "difference"}));
+    let ok_flv = comparison(
+        &real_flv,
+        &real_flv,
+        &valid_flv_out,
+        json!({"mode": "difference"}),
+    );
     assert_eq!(ok_flv["metrics"]["frames_compared"], 3);
 
     let valid_ts_out = dir.join("valid_ts.png");
-    let ok_ts = comparison(&real_ts, &real_ts, &valid_ts_out, json!({"mode": "difference"}));
+    let ok_ts = comparison(
+        &real_ts,
+        &real_ts,
+        &valid_ts_out,
+        json!({"mode": "difference"}),
+    );
     assert_eq!(ok_ts["metrics"]["frames_compared"], 3);
 
     // Cross-container spoofing pairs must ALL be refused as both source and second.
@@ -1857,7 +2057,10 @@ fn settings_describe_ab_compare_uses_neutral_domain_wording() {
     for entry in entries {
         if let Some(key) = entry["key"].as_str() {
             if key == "ab_compare" || key.starts_with("ab_compare.") {
-                let label = entry["label"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let label = entry["label"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 assert!(
                     !label.contains("-style"),
                     "ab_compare setting label must not carry branded style qualifiers: {entry}"
@@ -1885,7 +2088,12 @@ fn odd_dimensions_preserve_exact_metrics_still_geometry_and_video_boundary_paddi
 
     // Still difference output preserves exact 17x13 dimensions and exact MSE = 43350.0.
     let diff_out = dir.join("diff_17x13.png");
-    let diff_res = comparison(&first, &second, &diff_out, json!({"mode": "difference", "metrics": true}));
+    let diff_res = comparison(
+        &first,
+        &second,
+        &diff_out,
+        json!({"mode": "difference", "metrics": true}),
+    );
     assert_eq!(diff_res["width"], 17);
     assert_eq!(diff_res["height"], 13);
     assert_eq!(diff_res["first"]["width"], 17);
@@ -1906,7 +2114,12 @@ fn odd_dimensions_preserve_exact_metrics_still_geometry_and_video_boundary_paddi
     assert_eq!(sbs_res["width"], 34);
     assert_eq!(sbs_res["height"], 13);
     assert_eq!(png_dimensions(&sbs_out), (34, 13));
-    assert_close(number(&sbs_res["metrics"]["mean_mse"]), 43350.0, 1e-6, "sbs exact MSE");
+    assert_close(
+        number(&sbs_res["metrics"]["mean_mse"]),
+        43350.0,
+        1e-6,
+        "sbs exact MSE",
+    );
 
     // Odd 17x17 PNGs muxed to MP4 pad ONLY at the video encoding boundary (18x18),
     // while reporting exact 17x17 inputs and exact unpadded MSE = 43350.0.
@@ -1927,7 +2140,12 @@ fn odd_dimensions_preserve_exact_metrics_still_geometry_and_video_boundary_paddi
     assert_eq!(vid_res["height"], 18);
     assert_eq!(vid_res["first"]["width"], 17);
     assert_eq!(vid_res["first"]["height"], 17);
-    assert_close(number(&vid_res["metrics"]["mean_mse"]), 43350.0, 1e-6, "video exact unpadded MSE");
+    assert_close(
+        number(&vid_res["metrics"]["mean_mse"]),
+        43350.0,
+        1e-6,
+        "video exact unpadded MSE",
+    );
     let mp4_bytes = fs::read(&mp4_out).unwrap();
     assert_eq!(&mp4_bytes[4..8], b"ftyp");
 }
@@ -2081,7 +2299,10 @@ fn r16_memory_budget_ceiling_refuses_in_standard_mode_and_yolo_lifts_cap() {
 
     // Configure a tight Standard mode ceiling (16 KiB) that 128x128 decode exceeds.
     run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
-    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=16384"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=16384"],
+    );
 
     let refused_out = dir.join("refused_standard.png");
     let req = json!({
@@ -2127,7 +2348,10 @@ fn r16_standard_ceiling_enforces_exact_ssim_and_scale_working_set() {
     fs::write(&second_128, make_png(128, 128, &vec![60u8; 128 * 128 * 3])).unwrap();
 
     run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
-    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=800000"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=800000"],
+    );
 
     let refused_ssim = dir.join("refused_ssim.png");
     let err = run_refused(
@@ -2150,7 +2374,10 @@ fn r16_standard_ceiling_enforces_exact_ssim_and_scale_working_set() {
     assert!(!refused_ssim.exists());
 
     // At 1,000,000 B, true peak (884,736 B) now stays strictly under ceiling and succeeds.
-    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=1000000"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=1000000"],
+    );
     let ok_1m = dir.join("ok_1m.png");
     let res = run_json(
         dir,
@@ -2178,7 +2405,10 @@ fn r16_standard_ceiling_enforces_exact_ssim_and_scale_working_set() {
     fs::write(&first_64, make_png(64, 64, &vec![40u8; 64 * 64 * 3])).unwrap();
     fs::write(&second_256, make_png(256, 256, &vec![80u8; 256 * 256 * 3])).unwrap();
 
-    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=550000"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=550000"],
+    );
     let refused_scale = dir.join("refused_scale.png");
     let scale_req = json!({
         "source": first_64.to_string_lossy(),
@@ -2600,7 +2830,12 @@ fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_re
         assert_eq!(res["encode"]["max_bitrate_kbps"], 2600);
         assert_eq!(res["encode"]["cfr"], true);
         assert!(res["execution"]["simd_isa"].is_string());
-        assert!(res["execution"]["compute_topology"]["cpu_cores"].as_u64().unwrap() >= 1);
+        assert!(
+            res["execution"]["compute_topology"]["cpu_cores"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
         // Exported two-pass MP4 reads back cleanly through ab_compare.
         let rb = comparison(
             &out,
@@ -2654,7 +2889,10 @@ fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_re
         &dir.join("prores_rb.png"),
         json!({"mode": "difference"}),
     );
-    assert_eq!(prores_rb["metrics"]["identical_frames"], prores_res["frames"]);
+    assert_eq!(
+        prores_rb["metrics"]["identical_frames"],
+        prores_res["frames"]
+    );
 
     // 4. ProRes 422 Standard into Matroska .mkv + readback!
     let prores_mkv = dir.join("cmp_prores.mkv");
@@ -2681,7 +2919,11 @@ fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_re
             "max_bitrate_kbps",
         ),
         ("bad_qp.mp4", json!({"qp_crf": 77}), "qp_crf"),
-        ("bad_br.mp4", json!({"video_bitrate_kbps": 0}), "video_bitrate_kbps"),
+        (
+            "bad_br.mp4",
+            json!({"video_bitrate_kbps": 0}),
+            "video_bitrate_kbps",
+        ),
         (
             "prores_in_mp4.mp4",
             json!({"video_codec": "prores"}),
@@ -2707,7 +2949,10 @@ fn tunable_video_export_supports_two_pass_crf_cqp_prores_mezzanine_and_strict_re
             err.contains(expected_substr),
             "{name}: expected {expected_substr:?} in error, got: {err}"
         );
-        assert!(!bad_out.exists(), "{name}: refused export must not create file");
+        assert!(
+            !bad_out.exists(),
+            "{name}: refused export must not create file"
+        );
     }
 }
 
@@ -2943,7 +3188,10 @@ fn ab_compare_truthful_profiles_lossless_abr_presets_and_10bit_high_depth_export
     // Output PNG of a >8-bit comparison must also be 16-bit PNG (no 8-bit cap!).
     assert_eq!(cmp_back["output_bit_depth"], 16);
     let diff_png_bytes = fs::read(dir.join("hi16_prores_diff.png")).unwrap();
-    assert_eq!(diff_png_bytes[24], 16, "10-bit ProRes diff PNG must be 16-bit");
+    assert_eq!(
+        diff_png_bytes[24], 16,
+        "10-bit ProRes diff PNG must be 16-bit"
+    );
 }
 
 #[test]
@@ -2967,8 +3215,14 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     assert_eq!(dim_res["dimension_mismatch"], true);
     assert_eq!(dim_res["timing_mismatch"], false);
     assert_eq!(dim_res["dimension_alignment"]["matched"], false);
-    assert_eq!(dim_res["dimension_alignment"]["reference_dimensions"], json!([24, 16]));
-    assert_eq!(dim_res["dimension_alignment"]["second_dimensions"], json!([36, 24]));
+    assert_eq!(
+        dim_res["dimension_alignment"]["reference_dimensions"],
+        json!([24, 16])
+    );
+    assert_eq!(
+        dim_res["dimension_alignment"]["second_dimensions"],
+        json!([36, 24])
+    );
     assert_eq!(dim_res["dimension_alignment"]["resampled_input"], "second");
     assert_eq!(dim_res["dimension_alignment"]["resampler"], "lanczos3");
     let sidecar: Value =
@@ -3005,11 +3259,12 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
         &[(y10.clone(), u10.clone(), v10.clone())],
     )
     .unwrap();
-    let (_av1c_2020, s_2020) = disc_library::media_pipeline::av1_comparison_codec::encode_av1_stream(
-        &cfg_2020,
-        &[(y10, u10, v10)],
-    )
-    .unwrap();
+    let (_av1c_2020, s_2020) =
+        disc_library::media_pipeline::av1_comparison_codec::encode_av1_stream(
+            &cfg_2020,
+            &[(y10, u10, v10)],
+        )
+        .unwrap();
 
     let ivf_709 = dir.join("av1_709.ivf");
     let obu_709 = dir.join("av1_709.av1");
@@ -3022,7 +3277,8 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     fs::write(&obu_709, &s_709[0]).unwrap();
     fs::write(
         &ivf_2020,
-        disc_library::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &s_2020).unwrap(),
+        disc_library::media_pipeline::av1_comparison_codec::write_ivf(w, h, 25, 1, &s_2020)
+            .unwrap(),
     )
     .unwrap();
 
@@ -3057,7 +3313,10 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
         "BT.709 vs BT.2020 matrix delta should be clearly non-zero: {av1_mat_diff}"
     );
     let mat_diff_png = fs::read(dir.join("av1_mat_diff.png")).unwrap();
-    assert_eq!(mat_diff_png[24], 16, "10-bit AV1 comparison PNG output must be 16-bit");
+    assert_eq!(
+        mat_diff_png[24], 16,
+        "10-bit AV1 comparison PNG output must be 16-bit"
+    );
 
     // 5. ProRes MOV staging respects Standard memory/disk budget when tightly capped and succeeds in YOLO.
     let prores_src = dir.join("prores_budget_src.png");
@@ -3072,7 +3331,10 @@ fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e()
     // Configure a 64 KiB Standard ceiling: well above the tiny ~2 KB ProRes MOV header/sample
     // bytes, yet below the ~70 KiB ProRes 64x64 decode working set (y10/cb10/cr10 + rgb24 + rgba16).
     run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
-    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=65536"]);
+    run_json(
+        dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=65536"],
+    );
     let tight_out = dir.join("prores_tight.png");
     let tight_req = json!({
         "source": prores_mov,
@@ -3125,9 +3387,19 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
 
     // 1. Default still -> MP4 keeps 25/1 fps.
     let still_def = dir.join("still_default.mp4");
-    let res_def = comparison(&still_a, &still_b, &still_def, json!({"mode": "split_vertical"}));
+    let res_def = comparison(
+        &still_a,
+        &still_b,
+        &still_def,
+        json!({"mode": "split_vertical"}),
+    );
     assert_eq!(res_def["encode"]["fps"], json!([25, 1]));
-    let rb_def = comparison(&still_def, &still_def, &dir.join("rb_def.png"), json!({"mode": "difference"}));
+    let rb_def = comparison(
+        &still_def,
+        &still_def,
+        &dir.join("rb_def.png"),
+        json!({"mode": "difference"}),
+    );
     assert_eq!(rb_def["first"]["fps"], json!([25, 1]));
 
     // 2. CLI explicit rational output_fps ("30000/1001") on stills writes exact rational MP4 and MKV!
@@ -3139,7 +3411,12 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
         json!({"mode": "split_vertical", "output_fps": "30000/1001"}),
     );
     assert_eq!(res_ntsc["encode"]["fps"], json!([30_000, 1001]));
-    let rb_ntsc = comparison(&still_ntsc, &still_ntsc, &dir.join("rb_ntsc.png"), json!({"mode": "difference"}));
+    let rb_ntsc = comparison(
+        &still_ntsc,
+        &still_ntsc,
+        &dir.join("rb_ntsc.png"),
+        json!({"mode": "difference"}),
+    );
     assert_eq!(rb_ntsc["first"]["fps"], json!([30_000, 1001]));
 
     let still_mkv = dir.join("still_60.mkv");
@@ -3150,7 +3427,12 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
         json!({"mode": "split_vertical", "output_fps": "60/1"}),
     );
     assert_eq!(res_mkv["encode"]["fps"], json!([60, 1]));
-    let rb_mkv = comparison(&still_mkv, &still_mkv, &dir.join("rb_mkv.png"), json!({"mode": "difference"}));
+    let rb_mkv = comparison(
+        &still_mkv,
+        &still_mkv,
+        &dir.join("rb_mkv.png"),
+        json!({"mode": "difference"}),
+    );
     let mkv_fps_num = rb_mkv["first"]["fps"][0].as_f64().unwrap();
     let mkv_fps_den = rb_mkv["first"]["fps"][1].as_f64().unwrap();
     assert!(
@@ -3162,13 +3444,33 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
     // 3. Real 24fps video inputs preserve 24/1 source cadence by default and allow rational override.
     let vid24_a = dir.join("vid24_a.mp4");
     let vid24_b = dir.join("vid24_b.mp4");
-    let _ = comparison(&still_a, &still_a, &vid24_a, json!({"mode": "split_vertical", "output_fps": "24/1"}));
-    let _ = comparison(&still_b, &still_b, &vid24_b, json!({"mode": "split_vertical", "output_fps": "24/1"}));
+    let _ = comparison(
+        &still_a,
+        &still_a,
+        &vid24_a,
+        json!({"mode": "split_vertical", "output_fps": "24/1"}),
+    );
+    let _ = comparison(
+        &still_b,
+        &still_b,
+        &vid24_b,
+        json!({"mode": "split_vertical", "output_fps": "24/1"}),
+    );
 
     let vid_def = dir.join("vid_default.mp4");
-    let res_vdef = comparison(&vid24_a, &vid24_b, &vid_def, json!({"mode": "side_by_side"}));
+    let res_vdef = comparison(
+        &vid24_a,
+        &vid24_b,
+        &vid_def,
+        json!({"mode": "side_by_side"}),
+    );
     assert_eq!(res_vdef["encode"]["fps"], json!([24, 1]));
-    let rb_vdef = comparison(&vid_def, &vid_def, &dir.join("rb_vdef.png"), json!({"mode": "difference"}));
+    let rb_vdef = comparison(
+        &vid_def,
+        &vid_def,
+        &dir.join("rb_vdef.png"),
+        json!({"mode": "difference"}),
+    );
     assert_eq!(rb_vdef["first"]["fps"], json!([24, 1]));
 
     let vid_override = dir.join("vid_override.mp4");
@@ -3179,7 +3481,12 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
         json!({"mode": "side_by_side", "output_fps": [60_000, 1001]}),
     );
     assert_eq!(res_vov["encode"]["fps"], json!([60_000, 1001]));
-    let rb_vov = comparison(&vid_override, &vid_override, &dir.join("rb_vov.png"), json!({"mode": "difference"}));
+    let rb_vov = comparison(
+        &vid_override,
+        &vid_override,
+        &dir.join("rb_vov.png"),
+        json!({"mode": "difference"}),
+    );
     assert_eq!(rb_vov["first"]["fps"], json!([60_000, 1001]));
 
     // 4. Saved settings precedence: composite ab_compare < child ab_compare.output_fps < explicit CLI ("auto" restores default).
@@ -3199,7 +3506,10 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
     );
     assert_eq!(res_comp["encode"]["fps"], json!([48, 1]));
 
-    run_json(&cfg_dir, &["--settings-set", "ab_compare.output_fps=24000/1001"]);
+    run_json(
+        &cfg_dir,
+        &["--settings-set", "ab_compare.output_fps=24000/1001"],
+    );
     let out_child = cfg_dir.join("from_child.mp4");
     let res_child = run_json(
         &cfg_dir,
@@ -3232,7 +3542,11 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
     assert_eq!(res_auto_vid["encode"]["fps"], json!([24, 1]));
 
     // Invalid saved settings are strictly refused at set time.
-    for bad in ["ab_compare.output_fps=0/1", "ab_compare.output_fps=30/0", "ab_compare.output_fps=bogus"] {
+    for bad in [
+        "ab_compare.output_fps=0/1",
+        "ab_compare.output_fps=30/0",
+        "ab_compare.output_fps=bogus",
+    ] {
         let err = run_refused(&cfg_dir, &["--settings-set", bad]);
         assert!(!err.is_empty(), "{bad} must be refused");
     }
@@ -3251,7 +3565,10 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
             "output_fps": "30/0",
         }),
     );
-    assert_eq!(mcp_bad["isError"], true, "invalid output_fps must be refused: {mcp_bad}");
+    assert_eq!(
+        mcp_bad["isError"], true,
+        "invalid output_fps must be refused: {mcp_bad}"
+    );
     assert!(!mcp_dir.join("bad_fps.mp4").exists());
 
     let mcp_ok_path = mcp_dir.join("mcp_ntsc.mp4");
@@ -3265,9 +3582,20 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
             "output_fps": "30000/1001",
         }),
     );
-    assert_eq!(mcp_ok["isError"], false, "valid MCP output_fps must succeed after scoped error: {mcp_ok}");
-    assert_eq!(mcp_ok["structuredContent"]["encode"]["fps"], json!([30_000, 1001]));
-    let rb_mcp = comparison(&mcp_ok_path, &mcp_ok_path, &mcp_dir.join("rb_mcp.png"), json!({"mode": "difference"}));
+    assert_eq!(
+        mcp_ok["isError"], false,
+        "valid MCP output_fps must succeed after scoped error: {mcp_ok}"
+    );
+    assert_eq!(
+        mcp_ok["structuredContent"]["encode"]["fps"],
+        json!([30_000, 1001])
+    );
+    let rb_mcp = comparison(
+        &mcp_ok_path,
+        &mcp_ok_path,
+        &mcp_dir.join("rb_mcp.png"),
+        json!({"mode": "difference"}),
+    );
     assert_eq!(rb_mcp["first"]["fps"], json!([30_000, 1001]));
 
     let mcp_arr_path = mcp_dir.join("mcp_arr.mp4");
@@ -3281,6 +3609,12 @@ fn ab_compare_output_fps_rational_cli_settings_and_mcp_e2e() {
             "output_fps": [24_000, 1001],
         }),
     );
-    assert_eq!(mcp_arr["isError"], false, "rational array MCP output_fps must succeed: {mcp_arr}");
-    assert_eq!(mcp_arr["structuredContent"]["encode"]["fps"], json!([24_000, 1001]));
+    assert_eq!(
+        mcp_arr["isError"], false,
+        "rational array MCP output_fps must succeed: {mcp_arr}"
+    );
+    assert_eq!(
+        mcp_arr["structuredContent"]["encode"]["fps"],
+        json!([24_000, 1001])
+    );
 }

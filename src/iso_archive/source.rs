@@ -116,8 +116,8 @@ impl SectorSource {
         if is_device_path_hint(path) {
             return Self::open_device(path);
         }
-        let metadata = std::fs::metadata(path)
-            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let metadata =
+            std::fs::metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let is_device = is_device_path(path, &metadata);
         if is_device {
             return Self::open_device(path);
@@ -226,7 +226,10 @@ impl SectorSource {
                         .map_err(|error| format!("Cannot read sector {first_lba}: {error}"))?
                 }
                 SourceKind::Device => {
-                    let device = self.device.as_ref().expect("a device source holds a device");
+                    let device = self
+                        .device
+                        .as_ref()
+                        .expect("a device source holds a device");
                     device.read_raw_sectors(first_lba, buf).unwrap_or(0)
                 }
             };
@@ -249,13 +252,7 @@ impl SectorSource {
     /// Write the sectors a failed read left empty.
     ///
     /// The number of sectors that were filled is returned.
-    pub fn fill(
-        &self,
-        sectors: u64,
-        buf: &mut [u8],
-        policy: &ReadPolicy,
-        previous: &[u8],
-    ) -> u64 {
+    pub fn fill(&self, sectors: u64, buf: &mut [u8], policy: &ReadPolicy, previous: &[u8]) -> u64 {
         fill_sectors(self.sector_size(), sectors, buf, policy, previous)
     }
 }
@@ -396,8 +393,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the scratch directory is created");
         let path = dir.join("short.bin");
         std::fs::write(&path, vec![7u8; 1024]).expect("the scratch file is written");
-        let mut source = SectorSource::open(&path, Some(SectorLayout::Logical2048))
-            .expect("the source opens");
+        let mut source =
+            SectorSource::open(&path, Some(SectorLayout::Logical2048)).expect("the source opens");
         let mut buf = vec![0u8; 2048 * 2];
         let policy = ReadPolicy {
             retry_count: 0,
@@ -421,8 +418,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the scratch directory is created");
         let path = dir.join("short.bin");
         std::fs::write(&path, vec![7u8; 1024]).expect("the scratch file is written");
-        let source = SectorSource::open(&path, Some(SectorLayout::Logical2048))
-            .expect("the source opens");
+        let source =
+            SectorSource::open(&path, Some(SectorLayout::Logical2048)).expect("the source opens");
         let mut buf = vec![0u8; 2048 * 2];
         let policy = ReadPolicy {
             retry_count: 0,
@@ -443,8 +440,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the scratch directory is created");
         let path = dir.join("short.bin");
         std::fs::write(&path, vec![7u8; 1024]).expect("the scratch file is written");
-        let mut source = SectorSource::open(&path, Some(SectorLayout::Logical2048))
-            .expect("the source opens");
+        let mut source =
+            SectorSource::open(&path, Some(SectorLayout::Logical2048)).expect("the source opens");
         let mut buf = vec![0u8; 2048 * 2];
         let error = source
             .read(0, 2, &mut buf, &ReadPolicy::default())

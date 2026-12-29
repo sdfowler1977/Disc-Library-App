@@ -51,8 +51,8 @@ use crate::media_pipeline::color::{rgb24_to_yuv420p, yuv420p_to_rgb24};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
 use crate::media_pipeline::metadata;
-use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::mp4::{read_sample, read_tracks, Mp4Track, Mp4Writer};
+use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::source::{self, SourceKind as SourceFileKind};
 use crate::media_pipeline::types::MediaTags;
@@ -676,7 +676,9 @@ fn plan_target(named: Option<u32>, native_height: u32) -> R<Option<u32>> {
         }
     };
     if target == 0 || target % 2 != 0 {
-        return Err(format!("The upscale target {target} must be a positive even number"));
+        return Err(format!(
+            "The upscale target {target} must be a positive even number"
+        ));
     }
     Ok(Some(target))
 }
@@ -743,7 +745,10 @@ impl BasicRecorder {
         let fitted = fit_to_encoder(frame, self.width, self.height)?;
         let rgb = upscale::bgra_to_rgb24(&fitted);
         let (y, u, v) = rgb24_to_yuv420p(&rgb, self.width as usize, self.height as usize)?;
-        let encoder = self.encoder.as_mut().ok_or("The recorder holds no encoder")?;
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or("The recorder holds no encoder")?;
         let (sample, _receipt) =
             encoder.encode_yuv420p(&self.topology, &y, &u, &v, self.pts_us, false);
         let writer = self.writer.as_mut().ok_or("The recorder holds no writer")?;
@@ -898,8 +903,8 @@ fn run_studio(
     proof.source_frames = read.get();
     let target_file = output_dir.join("studio.mp4");
     if written > 0 {
-        let bytes =
-            std::fs::read(&target_file).map_err(|e| format!("Cannot read the finished file: {e}"))?;
+        let bytes = std::fs::read(&target_file)
+            .map_err(|e| format!("Cannot read the finished file: {e}"))?;
         let mut file = FileProof {
             path: target_file,
             bytes: bytes.len() as u64,
@@ -1148,8 +1153,7 @@ impl Decoder {
                     .find(|t| t.is_video())
                     .ok_or("The MP4 file holds no video track")?;
                 let video = BaselineH264Decoder::from_avcc(&track.avcc_record)?;
-                let file =
-                    File::open(input).map_err(|e| format!("Cannot open the source: {e}"))?;
+                let file = File::open(input).map_err(|e| format!("Cannot open the source: {e}"))?;
                 Ok(Decoder::Mp4 {
                     file,
                     track,
@@ -1490,8 +1494,8 @@ mod tests {
                 break;
             };
             let intra = sequence + intra;
-            let predicted = find_bytes(&clip[intra + 4..], b"\x00\x00\x01\x00")
-                .map(|found| intra + 4 + found);
+            let predicted =
+                find_bytes(&clip[intra + 4..], b"\x00\x00\x01\x00").map(|found| intra + 4 + found);
             match predicted {
                 Some(predicted) => out.extend_from_slice(&clip[sequence..predicted]),
                 None => out.extend_from_slice(&clip[sequence..]),
@@ -1536,7 +1540,11 @@ mod tests {
                     (16 + index * 8).min(235) as u8
                 } else {
                     let block = ((column + index * 4) / 8 + row / 8) % 2;
-                    if block == 0 { 220 } else { 40 }
+                    if block == 0 {
+                        220
+                    } else {
+                        40
+                    }
                 };
             }
         }
@@ -1600,7 +1608,10 @@ mod tests {
             receipt.basic.events
         );
         assert_eq!(receipt.basic.auto_stop, Some(StopReason::Silent));
-        assert!(receipt.basic.crop.is_some(), "the picture crop must be applied");
+        assert!(
+            receipt.basic.crop.is_some(),
+            "the picture crop must be applied"
+        );
         assert!(receipt.basic.frames_out > 0, "pictures must be recorded");
         assert_eq!(receipt.basic.upscale, UpscalePlan::Bicubic);
 
@@ -1647,7 +1658,10 @@ mod tests {
         assert!(json["studio"]["clip"]["frames"].as_u64().unwrap_or(0) > 0);
         assert!(json["checks"].as_array().map(|c| c.len()) == Some(12));
         let text = receipt.to_text();
-        assert!(text.contains("\"result\""), "the receipt must be printed as text");
+        assert!(
+            text.contains("\"result\""),
+            "the receipt must be printed as text"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1731,8 +1745,14 @@ mod tests {
         assert!(plan_target(Some(241), 480).is_err());
         assert!(plan_target(Some(5_001), 480).is_err());
         // There is no floor and no ceiling: any positive even target works.
-        assert_eq!(plan_target(Some(4_000), 480).expect("4000 is fine"), Some(4_000));
-        assert_eq!(plan_target(Some(8_640), 480).expect("8640 is fine"), Some(8_640));
+        assert_eq!(
+            plan_target(Some(4_000), 480).expect("4000 is fine"),
+            Some(4_000)
+        );
+        assert_eq!(
+            plan_target(Some(8_640), 480).expect("8640 is fine"),
+            Some(8_640)
+        );
         assert_eq!(plan_target(Some(720), 480).expect("720 is fine"), Some(720));
     }
 
@@ -1862,9 +1882,7 @@ mod tests {
                 );
             }
             for index in 0..count as u64 {
-                let result = session
-                    .step(index * step_ms, None)
-                    .expect("step");
+                let result = session.step(index * step_ms, None).expect("step");
                 if index < shift as u64 {
                     // Nothing is due yet, so the layer has no picture yet.
                     assert!(
@@ -1890,8 +1908,8 @@ mod tests {
     /// holding the real media pictures back by the configured delay.
     #[test]
     fn global_render_delay_keeps_static_color_backdrop_visible_behind_real_media() {
-        use disc_library::render_delay_filter::{self, RenderDelayControl, RenderDelaySpec};
         use super::super::studio::sources::ColorSource;
+        use disc_library::render_delay_filter::{self, RenderDelayControl, RenderDelaySpec};
         use std::sync::{Arc, Mutex};
 
         let dir = scratch_dir("render-delay-color-backdrop");
@@ -2008,7 +2026,9 @@ mod tests {
         let reports = session.registry_mut().render_delay_reports();
         assert_eq!(reports.len(), 2, "both delayed sources must report status");
         assert!(
-            reports.iter().any(|r| r.source == "color:blue" && r.reserved_bytes > 0),
+            reports
+                .iter()
+                .any(|r| r.source == "color:blue" && r.reserved_bytes > 0),
             "color backdrop hold reservation must be reported"
         );
         // Clearing active delay releases all held buffers.
@@ -2047,7 +2067,7 @@ mod tests {
         write_marked_source(&source, count, 64, 48);
         let pictures = decoded_pictures(&source);
         let frame_bytes = 64u64 * 48 * 4; // 12,288 bytes
-        // Ceiling fits ~2 frames (28 KiB), smaller than a 5-frame delay (~61 KiB).
+                                          // Ceiling fits ~2 frames (28 KiB), smaller than a 5-frame delay (~61 KiB).
         let tight_ceiling = frame_bytes * 2 + 4096;
 
         // 1. Standard mode enforces the tight ceiling without panicking or leaking.
@@ -2088,12 +2108,13 @@ mod tests {
                     read: Rc::new(Cell::new(0)),
                 }),
             );
-            assert!(session.registry_mut().set_render_delay(
-                PROOF_SOURCE_ID,
-                &RenderDelaySpec::frames(5, 25, 1),
-            ));
+            assert!(session
+                .registry_mut()
+                .set_render_delay(PROOF_SOURCE_ID, &RenderDelaySpec::frames(5, 25, 1),));
             for index in 0..count as u64 {
-                session.step(index * step_ms, None).expect("step survives Standard budget");
+                session
+                    .step(index * step_ms, None)
+                    .expect("step survives Standard budget");
                 let report = session
                     .registry_mut()
                     .render_delay_reports()
@@ -2156,10 +2177,9 @@ mod tests {
                     read: Rc::new(Cell::new(0)),
                 }),
             );
-            assert!(session.registry_mut().set_render_delay(
-                PROOF_SOURCE_ID,
-                &RenderDelaySpec::frames(5, 25, 1),
-            ));
+            assert!(session
+                .registry_mut()
+                .set_render_delay(PROOF_SOURCE_ID, &RenderDelaySpec::frames(5, 25, 1),));
             for index in 0..count as u64 {
                 let result = session.step(index * step_ms, None).expect("step in YOLO");
                 if index >= 5 {

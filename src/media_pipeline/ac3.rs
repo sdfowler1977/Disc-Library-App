@@ -31,10 +31,10 @@ fn wave_to_ac3_indices(channels: usize) -> Option<&'static [usize]> {
     match channels {
         1 => Some(&[0]),
         2 => Some(&[0, 1]),
-        3 => Some(&[0, 2, 1]),                 // L, C, R
-        4 => Some(&[0, 1, 2, 3]),              // L, R, Ls, Rs
-        5 => Some(&[0, 2, 1, 3, 4]),           // L, C, R, Ls, Rs
-        6 => Some(&[0, 2, 1, 4, 5, 3]),        // L, C, R, Ls, Rs, LFE
+        3 => Some(&[0, 2, 1]),          // L, C, R
+        4 => Some(&[0, 1, 2, 3]),       // L, R, Ls, Rs
+        5 => Some(&[0, 2, 1, 3, 4]),    // L, C, R, Ls, Rs
+        6 => Some(&[0, 2, 1, 4, 5, 3]), // L, C, R, Ls, Rs, LFE
         _ => None,
     }
 }
@@ -1564,9 +1564,7 @@ impl Ac3StreamDecoder {
                 &mut switches,
                 &mut self.dither,
             )
-            .map_err(|e| {
-                format!("{e} in frame at byte {}", self.bytes_consumed + off as u64)
-            })?;
+            .map_err(|e| format!("{e} in frame at byte {}", self.bytes_consumed + off as u64))?;
             for (block, flags) in switches.iter().enumerate() {
                 let mut block_out = [[0.0f32; BINS]; 6];
                 for ch in 0..channels {
@@ -1962,14 +1960,14 @@ fn kbd_window_512() -> &'static [f64; BLOCK] {
 /// Forward 512->256 MDCT that is the exact mathematical dual of `imdct(_, false)`
 /// (tested to <1e-13 roundtrip reconstruction error).
 fn forward_mdct_512(samples: &[f64; BLOCK]) -> [f64; BINS] {
-    static COS_TABLE: std::sync::OnceLock<Box<[[f64; BLOCK]; BINS]>> =
-        std::sync::OnceLock::new();
+    static COS_TABLE: std::sync::OnceLock<Box<[[f64; BLOCK]; BINS]>> = std::sync::OnceLock::new();
     let cos = COS_TABLE.get_or_init(|| {
         let mut tbl = vec![[0.0f64; BLOCK]; BINS].into_boxed_slice();
         for k in 0..BINS {
             let kf = k as f64 + 0.5;
             for n in 0..BLOCK {
-                tbl[k][n] = -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos() / 256.0;
+                tbl[k][n] =
+                    -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos() / 256.0;
             }
         }
         tbl.try_into().unwrap()
@@ -2112,12 +2110,20 @@ impl Ac3StreamEncoder {
     /// Construct a streaming AC-3 encoder for `channels` (`1..=6`), resolving
     /// `sample_rate` to `48_000`/`44_100`/`32_000` Hz and snapping
     /// `desired_bitrate_kbps` (0 = channel default) to a valid discrete AC-3 rate.
-    pub fn new(sample_rate: u32, channels: usize, desired_bitrate_kbps: u32) -> Result<Self, String> {
+    pub fn new(
+        sample_rate: u32,
+        channels: usize,
+        desired_bitrate_kbps: u32,
+    ) -> Result<Self, String> {
         let kbps = resolve_bitrate_kbps(channels, desired_bitrate_kbps);
         Self::with_exact_bitrate(sample_rate, channels, kbps)
     }
 
-    fn with_exact_bitrate(sample_rate: u32, channels: usize, bitrate_kbps: u32) -> Result<Self, String> {
+    fn with_exact_bitrate(
+        sample_rate: u32,
+        channels: usize,
+        bitrate_kbps: u32,
+    ) -> Result<Self, String> {
         let (acmod, has_lfe, fbw_count): (u8, bool, usize) = match channels {
             1 => (1, false, 1),
             2 => (2, false, 2),
@@ -2225,7 +2231,17 @@ impl Ac3StreamEncoder {
     /// `frmsizecod`, `acmod`, and `lfeon` for container configuration (`dac3`).
     pub fn header_syncframe(&self) -> Vec<u8> {
         build_silent_frame_raw(self.fscod, self.frmsizecod, self.acmod, self.has_lfe)
-            .unwrap_or_else(|| vec![0x0B, 0x77, 0, 0, (self.fscod << 6) | self.frmsizecod, 0x40, self.acmod << 5])
+            .unwrap_or_else(|| {
+                vec![
+                    0x0B,
+                    0x77,
+                    0,
+                    0,
+                    (self.fscod << 6) | self.frmsizecod,
+                    0x40,
+                    self.acmod << 5,
+                ]
+            })
     }
 
     fn encode_frame_1536(&mut self, frame_pcm: &[f32]) -> Result<Vec<u8>, String> {
@@ -2258,7 +2274,11 @@ impl Ac3StreamEncoder {
 
         let mut ch_exps: Vec<Vec<u8>> = Vec::with_capacity(channels);
         for ch in 0..channels {
-            let end = if self.has_lfe && ch == self.fbw_count { 7 } else { self.fbw_end };
+            let end = if self.has_lfe && ch == self.fbw_count {
+                7
+            } else {
+                self.fbw_end
+            };
             let mut exps = vec![24u8; end];
             for bin in 0..end {
                 let mut peak = 0.0f64;
@@ -2488,14 +2508,18 @@ impl Ac3StreamEncoder {
     /// WAV speaker order is permuted once into AC-3 bitstream order.
     pub fn push_audio(&mut self, audio: AudioBuffer<'_>) -> Result<Vec<(Vec<u8>, u32)>, String> {
         if audio.channels != self.channels {
-            return Err(format!("AC-3 expected {} channels, got {}", self.channels, audio.channels));
+            return Err(format!(
+                "AC-3 expected {} channels, got {}",
+                self.channels, audio.channels
+            ));
         }
         if audio.samples.len() % self.channels != 0 {
             return Err("AC-3 input ends in a partial interleaved sample".into());
         }
         let order = wave_to_ac3_indices(self.channels)
             .ok_or_else(|| format!("AC-3 unsupported channel count {}", self.channels))?;
-        if audio.layout == ChannelLayout::Wave && order.iter().enumerate().any(|(i, &src)| i != src) {
+        if audio.layout == ChannelLayout::Wave && order.iter().enumerate().any(|(i, &src)| i != src)
+        {
             for frame in audio.samples.chunks_exact(self.channels) {
                 for &src in order {
                     self.pending.push(frame[src]);
@@ -2510,7 +2534,11 @@ impl Ac3StreamEncoder {
     /// Push standard WAV-order interleaved PCM. Use `push_audio` for PCM
     /// already in AC-3 bitstream order.
     pub fn push_f32(&mut self, samples: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
-        self.push_audio(AudioBuffer { samples, channels: self.channels, layout: ChannelLayout::Wave })
+        self.push_audio(AudioBuffer {
+            samples,
+            channels: self.channels,
+            layout: ChannelLayout::Wave,
+        })
     }
 
     fn drain_complete_frames(&mut self) -> Result<Vec<(Vec<u8>, u32)>, String> {
@@ -2532,10 +2560,12 @@ impl Ac3StreamEncoder {
         }
         let chunk_samples = 1536 * self.channels;
         // Append 256-sample overlap tail so the final MDCT block reconstructs cleanly.
-        self.pending.resize(self.pending.len() + BINS * self.channels, 0.0);
+        self.pending
+            .resize(self.pending.len() + BINS * self.channels, 0.0);
         let rem = self.pending.len() % chunk_samples;
         if rem != 0 {
-            self.pending.resize(self.pending.len() + (chunk_samples - rem), 0.0);
+            self.pending
+                .resize(self.pending.len() + (chunk_samples - rem), 0.0);
         }
         let mut out = Vec::new();
         while self.pending.len() >= chunk_samples {
@@ -2588,46 +2618,77 @@ mod tests {
         for channels in [3usize, 4, 5, 6] {
             let frequencies: Vec<f64> = (0..channels).map(|ch| 180.0 + 120.0 * ch as f64).collect();
             let wave: Vec<f32> = (0..frames)
-                .flat_map(|i| frequencies.iter().map(move |&hz| {
-                    (0.3 * (std::f64::consts::TAU * hz * i as f64 / rate as f64).sin()) as f32
-                }))
+                .flat_map(|i| {
+                    frequencies.iter().map(move |&hz| {
+                        (0.3 * (std::f64::consts::TAU * hz * i as f64 / rate as f64).sin()) as f32
+                    })
+                })
                 .collect();
             let order = wave_to_ac3_indices(channels).unwrap();
-            let ac3_ordered: Vec<f32> = wave.chunks_exact(channels)
+            let ac3_ordered: Vec<f32> = wave
+                .chunks_exact(channels)
                 .flat_map(|frame| order.iter().map(|&src| frame[src]))
                 .collect();
             let mut wave_encoder = Ac3StreamEncoder::new(rate, channels, 0).unwrap();
             let mut ac3_encoder = Ac3StreamEncoder::new(rate, channels, 0).unwrap();
             let mut wave_bytes = Vec::new();
             let mut ac3_bytes = Vec::new();
-            for (bytes, _) in wave_encoder.push_audio(AudioBuffer {
-                samples: &wave, channels, layout: ChannelLayout::Wave,
-            }).unwrap().into_iter().chain(wave_encoder.flush().unwrap()) {
+            for (bytes, _) in wave_encoder
+                .push_audio(AudioBuffer {
+                    samples: &wave,
+                    channels,
+                    layout: ChannelLayout::Wave,
+                })
+                .unwrap()
+                .into_iter()
+                .chain(wave_encoder.flush().unwrap())
+            {
                 wave_bytes.extend(bytes);
             }
-            for (bytes, _) in ac3_encoder.push_audio(AudioBuffer {
-                samples: &ac3_ordered, channels, layout: ChannelLayout::Ac3,
-            }).unwrap().into_iter().chain(ac3_encoder.flush().unwrap()) {
+            for (bytes, _) in ac3_encoder
+                .push_audio(AudioBuffer {
+                    samples: &ac3_ordered,
+                    channels,
+                    layout: ChannelLayout::Ac3,
+                })
+                .unwrap()
+                .into_iter()
+                .chain(ac3_encoder.flush().unwrap())
+            {
                 ac3_bytes.extend(bytes);
             }
-            assert_eq!(wave_bytes, ac3_bytes, "layout conversion should preserve the speaker signals");
+            assert_eq!(
+                wave_bytes, ac3_bytes,
+                "layout conversion should preserve the speaker signals"
+            );
             assert_eq!(validate_stream(&wave_bytes).unwrap().crc_errors, 0);
             let decoded = decode_pcm(&wave_bytes).unwrap().into_wave();
             assert_eq!(decoded.layout, ChannelLayout::Wave);
             for (speaker, plane) in decoded.planes.iter().enumerate() {
                 let energy = |hz: f64| {
-                    let (re, im) = plane[3072..7872].iter().enumerate().fold((0.0, 0.0), |(re, im), (i, &sample)| {
-                        let angle = std::f64::consts::TAU * hz * i as f64 / rate as f64;
-                        (re + f64::from(sample) * angle.cos(), im + f64::from(sample) * angle.sin())
-                    });
+                    let (re, im) = plane[3072..7872].iter().enumerate().fold(
+                        (0.0, 0.0),
+                        |(re, im), (i, &sample)| {
+                            let angle = std::f64::consts::TAU * hz * i as f64 / rate as f64;
+                            (
+                                re + f64::from(sample) * angle.cos(),
+                                im + f64::from(sample) * angle.sin(),
+                            )
+                        },
+                    );
                     re * re + im * im
                 };
                 let own = energy(frequencies[speaker]);
-                let other = frequencies.iter().enumerate()
+                let other = frequencies
+                    .iter()
+                    .enumerate()
                     .filter(|(index, _)| *index != speaker)
                     .map(|(_, &hz)| energy(hz))
                     .fold(0.0_f64, f64::max);
-                assert!(own > other * 8.0, "{channels}ch speaker {speaker} was swapped: own={own}, other={other}");
+                assert!(
+                    own > other * 8.0,
+                    "{channels}ch speaker {speaker} was swapped: own={own}, other={other}"
+                );
             }
         }
     }
@@ -2957,7 +3018,9 @@ mod tests {
             assert_eq!(pcm.sample_rate, rate);
             assert_eq!(pcm.channels, usize::from(channels));
             assert!(
-                pcm.planes.iter().all(|p| p.len() == 1536 && p.iter().all(|&s| s == 0)),
+                pcm.planes
+                    .iter()
+                    .all(|p| p.len() == 1536 && p.iter().all(|&s| s == 0)),
                 "expected exact silence for {rate}/{channels}/{kbps}"
             );
         }
@@ -3004,8 +3067,8 @@ mod tests {
             let freq = 750.0f64;
             let mut pcm = Vec::with_capacity(total_frames * channels);
             for i in 0..total_frames {
-                let s = (std::f64::consts::TAU * freq * i as f64 / f64::from(rate)).sin() as f32
-                    * 0.5;
+                let s =
+                    (std::f64::consts::TAU * freq * i as f64 / f64::from(rate)).sin() as f32 * 0.5;
                 for ch in 0..channels {
                     // LFE (ch 3 in 5.1) carries low-frequency energy; full-band channels carry 750 Hz.
                     let val = if channels == 6 && ch == 3 {

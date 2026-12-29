@@ -565,7 +565,11 @@ fn compile_inner(
     })
 }
 
-fn tensor_flagged(sizes: &[u32; 4], strides: Option<&[u32; 4]>, flags: u32) -> Result<BufferTensor, String> {
+fn tensor_flagged(
+    sizes: &[u32; 4],
+    strides: Option<&[u32; 4]>,
+    flags: u32,
+) -> Result<BufferTensor, String> {
     let elements = match strides {
         Some([0, 1, 0, 0]) => u64::from(sizes[1]),
         Some([0, 0, 0, 0]) => 1u64,
@@ -574,9 +578,7 @@ fn tensor_flagged(sizes: &[u32; 4], strides: Option<&[u32; 4]>, flags: u32) -> R
             .try_fold(1_u64, |n, &s| n.checked_mul(u64::from(s)))
             .ok_or("tensor size overflow")?,
     };
-    let bytes = elements
-        .checked_mul(2)
-        .ok_or("tensor byte overflow")?;
+    let bytes = elements.checked_mul(2).ok_or("tensor byte overflow")?;
     Ok(BufferTensor {
         data_type: 2, // DML_TENSOR_DATA_TYPE_FLOAT16
         flags,
@@ -702,10 +704,22 @@ pub(super) fn compile_model(
             let out_buf = tensor_flagged(&out_shape, None, 0)?;
             output_bytes = out_buf.bytes;
 
-            let in_t = Tensor { kind: 1, desc: &in_buf as *const _ as _ };
-            let filt_t = Tensor { kind: 1, desc: &filt_buf as *const _ as _ };
-            let bias_t = Tensor { kind: 1, desc: &bias_buf as *const _ as _ };
-            let out_t = Tensor { kind: 1, desc: &out_buf as *const _ as _ };
+            let in_t = Tensor {
+                kind: 1,
+                desc: &in_buf as *const _ as _,
+            };
+            let filt_t = Tensor {
+                kind: 1,
+                desc: &filt_buf as *const _ as _,
+            };
+            let bias_t = Tensor {
+                kind: 1,
+                desc: &bias_buf as *const _ as _,
+            };
+            let out_t = Tensor {
+                kind: 1,
+                desc: &out_buf as *const _ as _,
+            };
 
             let conv = Convolution {
                 input: &in_t,
@@ -723,7 +737,10 @@ pub(super) fn compile_model(
                 group_count: 1,
                 activation: null(),
             };
-            let conv_desc = Operator { kind: 53, desc: &conv as *const _ as _ };
+            let conv_desc = Operator {
+                kind: 53,
+                desc: &conv as *const _ as _,
+            };
             let mut conv_op = null_mut();
             let hr = unsafe { create_op(dml_device, &conv_desc, &IID_OPERATOR, &mut conv_op) };
             if hr < 0 || conv_op.is_null() {
@@ -752,7 +769,13 @@ pub(super) fn compile_model(
 
             let w_input = next_graph_input;
             next_graph_input += 1;
-            push_weight_f16(&mut weights_blob, &mut weight_slices, w_input, layer.weights, filt_buf.bytes)?;
+            push_weight_f16(
+                &mut weights_blob,
+                &mut weight_slices,
+                w_input,
+                layer.weights,
+                filt_buf.bytes,
+            )?;
             input_edges.push(InputEdge {
                 graph_input: w_input as u32,
                 to_node: conv_node,
@@ -762,7 +785,13 @@ pub(super) fn compile_model(
 
             let b_input = next_graph_input;
             next_graph_input += 1;
-            push_weight_f16(&mut weights_blob, &mut weight_slices, b_input, layer.bias, bias_buf.bytes)?;
+            push_weight_f16(
+                &mut weights_blob,
+                &mut weight_slices,
+                b_input,
+                layer.bias,
+                bias_buf.bytes,
+            )?;
             input_edges.push(InputEdge {
                 graph_input: b_input as u32,
                 to_node: conv_node,
@@ -782,18 +811,31 @@ pub(super) fn compile_model(
                 let slope_buf = tensor_flagged(&out_shape, Some(&slope_strides), 1)?; // OWNED_BY_DML
                 let prelu_out_buf = tensor_flagged(&out_shape, None, 0)?;
 
-                let prelu_in_t = Tensor { kind: 1, desc: &prelu_in_buf as *const _ as _ };
-                let slope_t = Tensor { kind: 1, desc: &slope_buf as *const _ as _ };
-                let prelu_out_t = Tensor { kind: 1, desc: &prelu_out_buf as *const _ as _ };
+                let prelu_in_t = Tensor {
+                    kind: 1,
+                    desc: &prelu_in_buf as *const _ as _,
+                };
+                let slope_t = Tensor {
+                    kind: 1,
+                    desc: &slope_buf as *const _ as _,
+                };
+                let prelu_out_t = Tensor {
+                    kind: 1,
+                    desc: &prelu_out_buf as *const _ as _,
+                };
 
                 let prelu = ParameterizedRelu {
                     input: &prelu_in_t,
                     slope: &slope_t,
                     output: &prelu_out_t,
                 };
-                let prelu_desc = Operator { kind: 42, desc: &prelu as *const _ as _ };
+                let prelu_desc = Operator {
+                    kind: 42,
+                    desc: &prelu as *const _ as _,
+                };
                 let mut prelu_op = null_mut();
-                let hr = unsafe { create_op(dml_device, &prelu_desc, &IID_OPERATOR, &mut prelu_op) };
+                let hr =
+                    unsafe { create_op(dml_device, &prelu_desc, &IID_OPERATOR, &mut prelu_op) };
                 if hr < 0 || prelu_op.is_null() {
                     unsafe { release(prelu_op) };
                     return Err(format!("GPU model PReLU creation failed: {hr:#x}"));
@@ -810,7 +852,13 @@ pub(super) fn compile_model(
                 });
                 let a_input = next_graph_input;
                 next_graph_input += 1;
-                push_weight_f16(&mut weights_blob, &mut weight_slices, a_input, &slope_vals, slope_buf.bytes)?;
+                push_weight_f16(
+                    &mut weights_blob,
+                    &mut weight_slices,
+                    a_input,
+                    &slope_vals,
+                    slope_buf.bytes,
+                )?;
                 input_edges.push(InputEdge {
                     graph_input: a_input as u32,
                     to_node: prelu_node,
@@ -836,19 +884,31 @@ pub(super) fn compile_model(
 
     let node_descs: Vec<OperatorNode> = ops
         .iter()
-        .map(|&operator| OperatorNode { operator, name: null() })
+        .map(|&operator| OperatorNode {
+            operator,
+            name: null(),
+        })
         .collect();
     let nodes: Vec<Node> = node_descs
         .iter()
-        .map(|desc| Node { kind: 1, desc: desc as *const _ as _ })
+        .map(|desc| Node {
+            kind: 1,
+            desc: desc as *const _ as _,
+        })
         .collect();
     let inputs: Vec<Edge> = input_edges
         .iter()
-        .map(|desc| Edge { kind: 1, desc: desc as *const _ as _ })
+        .map(|desc| Edge {
+            kind: 1,
+            desc: desc as *const _ as _,
+        })
         .collect();
     let intermediates: Vec<Edge> = inter_edges
         .iter()
-        .map(|desc| Edge { kind: 3, desc: desc as *const _ as _ })
+        .map(|desc| Edge {
+            kind: 3,
+            desc: desc as *const _ as _,
+        })
         .collect();
     let output_desc = OutputEdge {
         from_node: prev_node.unwrap_or(0),
@@ -856,7 +916,10 @@ pub(super) fn compile_model(
         graph_output: 0,
         name: null(),
     };
-    let outputs = [Edge { kind: 2, desc: &output_desc as *const _ as _ }];
+    let outputs = [Edge {
+        kind: 2,
+        desc: &output_desc as *const _ as _,
+    }];
 
     let graph = Graph {
         input_count: next_graph_input as u32,
@@ -868,11 +931,20 @@ pub(super) fn compile_model(
         output_edge_count: 1,
         outputs: outputs.as_ptr(),
         intermediate_edge_count: intermediates.len() as u32,
-        intermediates: if intermediates.is_empty() { null() } else { intermediates.as_ptr() },
+        intermediates: if intermediates.is_empty() {
+            null()
+        } else {
+            intermediates.as_ptr()
+        },
     };
 
-    let compile_graph: unsafe extern "system" fn(Raw, *const Graph, u32, *const Guid, *mut Raw) -> i32 =
-        unsafe { method(dml_device, 17) };
+    let compile_graph: unsafe extern "system" fn(
+        Raw,
+        *const Graph,
+        u32,
+        *const Guid,
+        *mut Raw,
+    ) -> i32 = unsafe { method(dml_device, 17) };
     let mut compiled = null_mut();
     // DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION (0x4) | NONE (0x0) -> 0x4, fallback 0x1.
     let mut hr = unsafe { compile_graph(dml_device, &graph, 0x4, &IID_COMPILED, &mut compiled) };

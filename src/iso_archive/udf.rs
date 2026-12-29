@@ -165,14 +165,16 @@ pub fn read_volume(reader: &mut ImageReader) -> Result<UdfVolume, String> {
     }
     let mut chosen: Option<(u64, UdfVolume)> = None;
     for base in bases {
-        let Some(volume) = read_sequence(reader, base, sequence_location, sequence_sectors)?
-        else {
+        let Some(volume) = read_sequence(reader, base, sequence_location, sequence_sectors)? else {
             continue;
         };
         match &chosen {
             None => chosen = Some((base, volume)),
             Some((chosen_base, chosen_vol)) => {
-                if *chosen_base == 0 && chosen_vol.partition_blocks == 0 && volume.partition_blocks > 0 {
+                if *chosen_base == 0
+                    && chosen_vol.partition_blocks == 0
+                    && volume.partition_blocks > 0
+                {
                     chosen = Some((base, volume));
                 }
             }
@@ -262,10 +264,7 @@ fn find_partition_start(reader: &mut ImageReader) -> Option<u64> {
 }
 
 /// Walk a UDF directory tree and return every entry it holds.
-pub fn walk(
-    reader: &mut ImageReader,
-    volume: &UdfVolume,
-) -> Result<Vec<UdfEntry>, String> {
+pub fn walk(reader: &mut ImageReader, volume: &UdfVolume) -> Result<Vec<UdfEntry>, String> {
     let root = read_root_icb(reader, volume)?;
     let mut entries = Vec::new();
     let path: Vec<u64> = Vec::new();
@@ -285,8 +284,8 @@ fn read_root_icb(reader: &mut ImageReader, volume: &UdfVolume) -> Result<u64, St
 fn read_file_set(reader: &mut ImageReader, volume: &UdfVolume) -> Result<u64, String> {
     let block = volume.partition_start.saturating_add(volume.fsd_block);
     let sector = read_logical_block(reader, block)?;
-    let (tag_id, _) = read_tag(&sector)
-        .ok_or_else(|| "The file set descriptor has no tag".to_owned())?;
+    let (tag_id, _) =
+        read_tag(&sector).ok_or_else(|| "The file set descriptor has no tag".to_owned())?;
     if tag_id != TAG_FILE_SET {
         return Err(format!(
             "The file set descriptor at block {block} carries tag {tag_id} instead of {TAG_FILE_SET}"
@@ -388,15 +387,7 @@ fn read_file_entry(
     };
     let mut failures = Vec::new();
     for (l_ea_at, l_ad_at, info_at, type_at) in candidates.iter().copied() {
-        match parse_file_entry(
-            reader,
-            volume,
-            &sector,
-            l_ea_at,
-            l_ad_at,
-            info_at,
-            type_at,
-        ) {
+        match parse_file_entry(reader, volume, &sector, l_ea_at, l_ad_at, info_at, type_at) {
             Ok(entry) => return Ok(entry),
             Err(reason) => failures.push(reason),
         }
@@ -436,7 +427,10 @@ fn parse_file_entry(
     let l_ea = read_u32(sector, l_ea_at) as usize;
     let l_ad = read_u32(sector, l_ad_at) as usize;
     let ad_start = l_ad_at + 4 + l_ea;
-    if ad_start.checked_add(l_ad).is_none_or(|end| end > sector.len()) {
+    if ad_start
+        .checked_add(l_ad)
+        .is_none_or(|end| end > sector.len())
+    {
         return Err("The allocation descriptors overflow the file entry".to_owned());
     }
     let ad_bytes = &sector[ad_start..ad_start + l_ad];
@@ -455,13 +449,8 @@ fn parse_file_entry(
         });
     }
     let mut visited_aed = Vec::new();
-    let extents = parse_allocation_descriptors(
-        reader,
-        volume,
-        descriptor_type,
-        ad_bytes,
-        &mut visited_aed,
-    )?;
+    let extents =
+        parse_allocation_descriptors(reader, volume, descriptor_type, ad_bytes, &mut visited_aed)?;
     let block_size = volume.block_size.max(1);
     let total: u64 = extents.iter().map(|extent| extent.length).sum();
     if size > total {
@@ -510,13 +499,8 @@ fn parse_allocation_descriptors(
         }
         visited_aed.push(aed_block);
         let chained = read_alloc_extent(reader, volume, aed_block)?;
-        let more = parse_allocation_descriptors(
-            reader,
-            volume,
-            descriptor_type,
-            &chained,
-            visited_aed,
-        )?;
+        let more =
+            parse_allocation_descriptors(reader, volume, descriptor_type, &chained, visited_aed)?;
         all.extend(more);
     }
     Ok(all)
@@ -658,8 +642,9 @@ fn read_identifier_stream(
             if offset + name_at + l_fi > bytes.len() {
                 continue;
             }
-            let l_iu = u16::from_le_bytes([bytes[offset + name_at - 2], bytes[offset + name_at - 1]])
-                as usize;
+            let l_iu =
+                u16::from_le_bytes([bytes[offset + name_at - 2], bytes[offset + name_at - 1]])
+                    as usize;
             let name_start = offset + name_at + l_iu;
             if name_start + l_fi > bytes.len() {
                 continue;
@@ -826,7 +811,13 @@ mod tests {
         short_bytes[0..4].copy_from_slice(&512u32.to_le_bytes());
         short_bytes[4..8].copy_from_slice(&42u32.to_le_bytes());
         let (short_extents, short_next) = parse_short_ad(&short_bytes).expect("short_ad parses");
-        assert_eq!(short_extents, vec![Extent { length: 512, block: 42 }]);
+        assert_eq!(
+            short_extents,
+            vec![Extent {
+                length: 512,
+                block: 42
+            }]
+        );
         assert_eq!(short_next, None);
 
         // Type 1: long_ad (16 bytes)
@@ -834,7 +825,13 @@ mod tests {
         long_bytes[0..4].copy_from_slice(&1024u32.to_le_bytes());
         long_bytes[4..8].copy_from_slice(&77u32.to_le_bytes());
         let (long_extents, long_next) = parse_long_ad(&long_bytes).expect("long_ad parses");
-        assert_eq!(long_extents, vec![Extent { length: 1024, block: 77 }]);
+        assert_eq!(
+            long_extents,
+            vec![Extent {
+                length: 1024,
+                block: 77
+            }]
+        );
         assert_eq!(long_next, None);
 
         // Type 2: ext_ad (20 bytes)
@@ -844,7 +841,13 @@ mod tests {
         ext_bytes[8..12].copy_from_slice(&1500u32.to_le_bytes()); // info length
         ext_bytes[12..16].copy_from_slice(&99u32.to_le_bytes()); // block
         let (ext_extents, ext_next) = parse_extended_ad(&ext_bytes).expect("ext_ad parses");
-        assert_eq!(ext_extents, vec![Extent { length: 1500, block: 99 }]);
+        assert_eq!(
+            ext_extents,
+            vec![Extent {
+                length: 1500,
+                block: 99
+            }]
+        );
         assert_eq!(ext_next, None);
     }
 }

@@ -249,9 +249,7 @@ pub fn status_json(status: &PauseStatus, action: Option<PauseAction>) -> serde_j
 pub fn format_operation_lines(response: &serde_json::Value) -> Vec<String> {
     let action = response["action"].as_str().unwrap_or("status");
     let state = response["state"].as_str().unwrap_or("recording");
-    let paused = response["paused"]
-        .as_bool()
-        .unwrap_or(state == "paused");
+    let paused = response["paused"].as_bool().unwrap_or(state == "paused");
     let headline = match action {
         "pause" => "Recording paused.",
         "resume" => "Recording resumed.",
@@ -270,7 +268,12 @@ pub fn format_operation_lines(response: &serde_json::Value) -> Vec<String> {
         .unwrap_or(0);
     let clock = |ms: u64| {
         let total = ms / 1000;
-        format!("{:02}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+        format!(
+            "{:02}:{:02}:{:02}",
+            total / 3600,
+            (total % 3600) / 60,
+            total % 60
+        )
     };
     vec![
         headline.to_string(),

@@ -491,7 +491,11 @@ impl SizHeader {
             .min(self.ysiz as u64) as usize;
         (tx0, ty0, tx1, ty1)
     }
-    fn comp_bounds(&self, tile_bounds: (usize, usize, usize, usize), c: usize) -> (usize, usize, usize, usize) {
+    fn comp_bounds(
+        &self,
+        tile_bounds: (usize, usize, usize, usize),
+        c: usize,
+    ) -> (usize, usize, usize, usize) {
         let (tx0, ty0, tx1, ty1) = tile_bounds;
         let xr = self.comps[c].xrsiz;
         let yr = self.comps[c].yrsiz;
@@ -822,8 +826,16 @@ fn build_tile_comp_layout(
             &[ORIENT_HL, ORIENT_LH, ORIENT_HH]
         };
 
-        let s_ppx = if r == 0 { ppx_u } else { ppx_u.saturating_sub(1) };
-        let s_ppy = if r == 0 { ppy_u } else { ppy_u.saturating_sub(1) };
+        let s_ppx = if r == 0 {
+            ppx_u
+        } else {
+            ppx_u.saturating_sub(1)
+        };
+        let s_ppy = if r == 0 {
+            ppy_u
+        } else {
+            ppy_u.saturating_sub(1)
+        };
         let cb_exp_x = cc.xcb.min(s_ppx);
         let cb_exp_y = cc.ycb.min(s_ppy);
         let cbw = 1usize << cb_exp_x;
@@ -883,7 +895,11 @@ fn build_tile_comp_layout(
             let needed = slice_bytes
                 .checked_add(tree_bytes)
                 .ok_or("JPEG 2000 layout memory overflow")?;
-            layout_leases.push(reserve_decode_memory("jpeg2000.decode_layout", needed, yolo)?);
+            layout_leases.push(reserve_decode_memory(
+                "jpeg2000.decode_layout",
+                needed,
+                yolo,
+            )?);
         }
 
         let mut precs_at_r = Vec::new();
@@ -904,20 +920,21 @@ fn build_tile_comp_layout(
                     let iy0 = p_sb_y0.max(sb.tby0);
                     let ix1 = p_sb_x1.min(sb.tbx1);
                     let iy1 = p_sb_y1.min(sb.tby1);
-                    let (cb_x0, cb_y0, w, h) = if ix1 <= ix0 || iy1 <= iy0 || sb.ncbx == 0 || sb.ncby == 0 {
-                        (0, 0, 0, 0)
-                    } else {
-                        let gx0 = ix0 >> sb.cb_exp_x;
-                        let gy0 = iy0 >> sb.cb_exp_y;
-                        let gx1 = ceil_div(ix1, cbw);
-                        let gy1 = ceil_div(iy1, cbh);
-                        (
-                            gx0.saturating_sub(sb.cw0),
-                            gy0.saturating_sub(sb.ch0),
-                            gx1.saturating_sub(gx0),
-                            gy1.saturating_sub(gy0),
-                        )
-                    };
+                    let (cb_x0, cb_y0, w, h) =
+                        if ix1 <= ix0 || iy1 <= iy0 || sb.ncbx == 0 || sb.ncby == 0 {
+                            (0, 0, 0, 0)
+                        } else {
+                            let gx0 = ix0 >> sb.cb_exp_x;
+                            let gy0 = iy0 >> sb.cb_exp_y;
+                            let gx1 = ceil_div(ix1, cbw);
+                            let gy1 = ceil_div(iy1, cbh);
+                            (
+                                gx0.saturating_sub(sb.cw0),
+                                gy0.saturating_sub(sb.ch0),
+                                gx1.saturating_sub(gx0),
+                                gy1.saturating_sub(gy0),
+                            )
+                        };
                     band_slices.push(PrecinctBandSlice {
                         band_idx: sb.band_idx,
                         cb_x0,
@@ -1848,7 +1865,13 @@ pub fn decode_codestream_with_options(
                             ran = true;
                             local.push((
                                 tid,
-                                decode_single_tile(siz_ref, tid, &tiles_ref[tid], inner_workers, yolo),
+                                decode_single_tile(
+                                    siz_ref,
+                                    tid,
+                                    &tiles_ref[tid],
+                                    inner_workers,
+                                    yolo,
+                                ),
                             ));
                         }
                         if ran {
@@ -1878,7 +1901,10 @@ pub fn decode_codestream_with_options(
                 })
                 .collect();
             let active = active_tile_threads.load(Ordering::Relaxed).max(1);
-            let peak_workers = active.saturating_mul(max_inner).min(effective_workers).max(1);
+            let peak_workers = active
+                .saturating_mul(max_inner)
+                .min(effective_workers)
+                .max(1);
             (flat, peak_workers, total_cb)
         } else {
             let mut max_w = 1usize;
@@ -2057,7 +2083,12 @@ fn decode_single_tile(
     } else {
         let mut seen = std::collections::HashSet::new();
         for poc in &tile.coding.poc_entries {
-            let full = packet_order(poc.order, poc.lye_poc.min(tile.coding.num_layers), &comp_metas, tb);
+            let full = packet_order(
+                poc.order,
+                poc.lye_poc.min(tile.coding.num_layers),
+                &comp_metas,
+                tb,
+            );
             for pkt in full {
                 if pkt.res >= poc.rs_poc
                     && pkt.res < poc.re_poc
@@ -2286,9 +2317,9 @@ fn decode_single_tile(
             }
             WaveletKind::Irreversible97 => {
                 let mut plane = Vec::new();
-                plane
-                    .try_reserve_exact(plane_samples)
-                    .map_err(|e| format!("cannot allocate float tile plane for component {c}: {e}"))?;
+                plane.try_reserve_exact(plane_samples).map_err(|e| {
+                    format!("cannot allocate float tile plane for component {c}: {e}")
+                })?;
                 plane.resize(plane_samples, 0.0f64);
                 flt_planes[c] = Some(plane);
             }
@@ -2344,72 +2375,72 @@ fn decode_single_tile(
     }
 
     let codeblocks_decoded = decode_jobs.len();
-    let (decoded_blocks, cb_workers_used): (Vec<tier1::Block>, usize) =
-        if decode_jobs.len() > 1 && workers > 1 {
-            let nthreads = workers.min(decode_jobs.len());
-            let next_job = AtomicUsize::new(0);
-            let active_threads = AtomicUsize::new(0);
-            let jobs_ref = &decode_jobs;
-            let mut results: Vec<Option<tier1::Block>> =
-                (0..decode_jobs.len()).map(|_| None).collect();
+    let (decoded_blocks, cb_workers_used): (Vec<tier1::Block>, usize) = if decode_jobs.len() > 1
+        && workers > 1
+    {
+        let nthreads = workers.min(decode_jobs.len());
+        let next_job = AtomicUsize::new(0);
+        let active_threads = AtomicUsize::new(0);
+        let jobs_ref = &decode_jobs;
+        let mut results: Vec<Option<tier1::Block>> = (0..decode_jobs.len()).map(|_| None).collect();
 
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(nthreads);
-                for _ in 0..nthreads {
-                    let next_ref = &next_job;
-                    let active_ref = &active_threads;
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        let mut ran = false;
-                        loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= jobs_ref.len() {
-                                break;
-                            }
-                            ran = true;
-                            let job = &jobs_ref[idx];
-                            let block = tier1::decode(
-                                job.orient,
-                                job.bw,
-                                job.bh,
-                                job.numbps,
-                                &job.segments,
-                                job.cblksty,
-                            );
-                            local.push((idx, block));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for _ in 0..nthreads {
+                let next_ref = &next_job;
+                let active_ref = &active_threads;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut ran = false;
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= jobs_ref.len() {
+                            break;
                         }
-                        if ran {
-                            active_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        local
-                    }));
-                }
-                for handle in handles {
-                    for (idx, block) in handle.join().expect("codeblock decode worker panicked") {
-                        results[idx] = Some(block);
+                        ran = true;
+                        let job = &jobs_ref[idx];
+                        let block = tier1::decode(
+                            job.orient,
+                            job.bw,
+                            job.bh,
+                            job.numbps,
+                            &job.segments,
+                            job.cblksty,
+                        );
+                        local.push((idx, block));
                     }
+                    if ran {
+                        active_ref.fetch_add(1, Ordering::Relaxed);
+                    }
+                    local
+                }));
+            }
+            for handle in handles {
+                for (idx, block) in handle.join().expect("codeblock decode worker panicked") {
+                    results[idx] = Some(block);
                 }
-            });
-            (
-                results.into_iter().map(|b| b.unwrap()).collect(),
-                active_threads.load(Ordering::Relaxed).max(1),
-            )
-        } else {
-            let blocks = decode_jobs
-                .iter()
-                .map(|job| {
-                    tier1::decode(
-                        job.orient,
-                        job.bw,
-                        job.bh,
-                        job.numbps,
-                        &job.segments,
-                        job.cblksty,
-                    )
-                })
-                .collect();
-            (blocks, 1)
-        };
+            }
+        });
+        (
+            results.into_iter().map(|b| b.unwrap()).collect(),
+            active_threads.load(Ordering::Relaxed).max(1),
+        )
+    } else {
+        let blocks = decode_jobs
+            .iter()
+            .map(|job| {
+                tier1::decode(
+                    job.orient,
+                    job.bw,
+                    job.bh,
+                    job.numbps,
+                    &job.segments,
+                    job.cblksty,
+                )
+            })
+            .collect();
+        (blocks, 1)
+    };
 
     // Scatter decoded code-blocks deterministically into each component plane.
     for (job, block) in decode_jobs.iter().zip(decoded_blocks.into_iter()) {
@@ -2440,11 +2471,7 @@ fn decode_single_tile(
             }
         } else {
             let plane = int_planes[job.comp].as_mut().unwrap();
-            let roi_thresh = if roi_shift > 0 {
-                1i64 << roi_shift
-            } else {
-                0
-            };
+            let roi_thresh = if roi_shift > 0 { 1i64 << roi_shift } else { 0 };
             for y in 0..job.bh {
                 let py = job.buf_oy + job.ly0 + y;
                 for x in 0..job.bw {
@@ -2708,7 +2735,12 @@ pub fn encode_codestream_with_stats(
     let default_quant = if params.lossless {
         QuantParams::reversible(nl, base_depth, params.guard_bits, false)
     } else {
-        QuantParams::irreversible_expounded(nl, base_depth, params.guard_bits, scale_for_depth(base_depth))
+        QuantParams::irreversible_expounded(
+            nl,
+            base_depth,
+            params.guard_bits,
+            scale_for_depth(base_depth),
+        )
     };
 
     let mut quant_overrides = BTreeMap::new();
@@ -2754,96 +2786,91 @@ pub fn encode_codestream_with_stats(
 
     let (encoded_tiles, workers_used, total_codeblocks) = loop {
         type TileEncOut = Result<(Vec<u8>, usize, usize), TileEncodeError>;
-        let (results, workers_used, total_cb): (Vec<TileEncOut>, usize, usize) =
-            if num_tiles > 1 && requested_workers > 1 {
-                let tile_threads = requested_workers.min(num_tiles);
-                let inner_workers = (requested_workers / tile_threads).max(1);
-                let next_tile = AtomicUsize::new(0);
-                let active_tile_threads = AtomicUsize::new(0);
-                let mut slots: Vec<Option<TileEncOut>> = (0..num_tiles).map(|_| None).collect();
-                let siz_ref = &siz;
-                let coding_ref = &coding;
+        let (results, workers_used, total_cb): (Vec<TileEncOut>, usize, usize) = if num_tiles > 1
+            && requested_workers > 1
+        {
+            let tile_threads = requested_workers.min(num_tiles);
+            let inner_workers = (requested_workers / tile_threads).max(1);
+            let next_tile = AtomicUsize::new(0);
+            let active_tile_threads = AtomicUsize::new(0);
+            let mut slots: Vec<Option<TileEncOut>> = (0..num_tiles).map(|_| None).collect();
+            let siz_ref = &siz;
+            let coding_ref = &coding;
 
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(tile_threads);
-                    for _ in 0..tile_threads {
-                        let next_ref = &next_tile;
-                        let active_ref = &active_tile_threads;
-                        handles.push(scope.spawn(move || {
-                            let mut local = Vec::new();
-                            let mut ran = false;
-                            loop {
-                                let tid = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if tid >= num_tiles {
-                                    break;
-                                }
-                                ran = true;
-                                local.push((
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(tile_threads);
+                for _ in 0..tile_threads {
+                    let next_ref = &next_tile;
+                    let active_ref = &active_tile_threads;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut ran = false;
+                        loop {
+                            let tid = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if tid >= num_tiles {
+                                break;
+                            }
+                            ran = true;
+                            local.push((
+                                tid,
+                                encode_single_tile(
+                                    image,
+                                    siz_ref,
+                                    coding_ref,
+                                    params,
                                     tid,
-                                    encode_single_tile(
-                                        image,
-                                        siz_ref,
-                                        coding_ref,
-                                        params,
-                                        tid,
-                                        inner_workers,
-                                    ),
-                                ));
-                            }
-                            if ran {
-                                active_ref.fetch_add(1, Ordering::Relaxed);
-                            }
-                            local
-                        }));
-                    }
-                    for handle in handles {
-                        for (tid, res) in handle.join().expect("tile encode worker panicked") {
-                            slots[tid] = Some(res);
+                                    inner_workers,
+                                ),
+                            ));
                         }
+                        if ran {
+                            active_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                        local
+                    }));
+                }
+                for handle in handles {
+                    for (tid, res) in handle.join().expect("tile encode worker panicked") {
+                        slots[tid] = Some(res);
                     }
-                });
+                }
+            });
 
-                let mut max_inner = 1usize;
-                let mut total_cb = 0usize;
-                let flat: Vec<TileEncOut> = slots
-                    .into_iter()
-                    .map(|r| {
-                        let r = r.unwrap();
-                        if let Ok((_, w_used, cbs)) = &r {
-                            max_inner = max_inner.max(*w_used);
-                            total_cb += *cbs;
-                        }
-                        r
-                    })
-                    .collect();
-                let active = active_tile_threads.load(Ordering::Relaxed).max(1);
-                let peak = active
-                    .saturating_mul(max_inner)
-                    .min(requested_workers)
-                    .max(1);
-                (flat, peak, total_cb)
-            } else {
-                let mut max_w = 1usize;
-                let mut total_cb = 0usize;
-                let flat: Vec<TileEncOut> = (0..num_tiles)
-                    .map(|tid| {
-                        let r = encode_single_tile(
-                            image,
-                            &siz,
-                            &coding,
-                            params,
-                            tid,
-                            requested_workers,
-                        );
-                        if let Ok((_, w_used, cbs)) = &r {
-                            max_w = max_w.max(*w_used);
-                            total_cb += *cbs;
-                        }
-                        r
-                    })
-                    .collect();
-                (flat, max_w, total_cb)
-            };
+            let mut max_inner = 1usize;
+            let mut total_cb = 0usize;
+            let flat: Vec<TileEncOut> = slots
+                .into_iter()
+                .map(|r| {
+                    let r = r.unwrap();
+                    if let Ok((_, w_used, cbs)) = &r {
+                        max_inner = max_inner.max(*w_used);
+                        total_cb += *cbs;
+                    }
+                    r
+                })
+                .collect();
+            let active = active_tile_threads.load(Ordering::Relaxed).max(1);
+            let peak = active
+                .saturating_mul(max_inner)
+                .min(requested_workers)
+                .max(1);
+            (flat, peak, total_cb)
+        } else {
+            let mut max_w = 1usize;
+            let mut total_cb = 0usize;
+            let flat: Vec<TileEncOut> = (0..num_tiles)
+                .map(|tid| {
+                    let r =
+                        encode_single_tile(image, &siz, &coding, params, tid, requested_workers);
+                    if let Ok((_, w_used, cbs)) = &r {
+                        max_w = max_w.max(*w_used);
+                        total_cb += *cbs;
+                    }
+                    r
+                })
+                .collect();
+            (flat, max_w, total_cb)
+        };
 
         let mut bumped = false;
         let mut hard_err: Option<String> = None;
@@ -3041,8 +3068,7 @@ fn encode_single_tile(
         let active_threads = AtomicUsize::new(0);
         let siz_ref = &siz;
         if params.lossless {
-            let mut indexed: Vec<(usize, Vec<i64>)> =
-                int_planes.into_iter().enumerate().collect();
+            let mut indexed: Vec<(usize, Vec<i64>)> = int_planes.into_iter().enumerate().collect();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in indexed.chunks_mut(chunk_size) {
@@ -3065,8 +3091,7 @@ fn encode_single_tile(
             });
             int_planes = indexed.into_iter().map(|(_, p)| p).collect();
         } else {
-            let mut indexed: Vec<(usize, Vec<f64>)> =
-                flt_planes.into_iter().enumerate().collect();
+            let mut indexed: Vec<(usize, Vec<f64>)> = flt_planes.into_iter().enumerate().collect();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in indexed.chunks_mut(chunk_size) {
@@ -3404,7 +3429,12 @@ fn encode_single_tile(
                         write_num_passes(&mut hdr, passes);
                         let lblock = &mut cblk_lblock[pkt.comp][slice.band_idx][cb_idx];
                         if seg_chunks.len() == 1 {
-                            write_segment_length(&mut hdr, lblock, seg_chunks[0].1.len(), seg_chunks[0].0);
+                            write_segment_length(
+                                &mut hdr,
+                                lblock,
+                                seg_chunks[0].1.len(),
+                                seg_chunks[0].0,
+                            );
                             body.extend_from_slice(&seg_chunks[0].1);
                         } else {
                             // Multiple terminated segments (TERMALL): compute common lblock increment first.
@@ -3415,7 +3445,8 @@ fn encode_single_tile(
                                 } else {
                                     super::codec::tier2::floor_log2(chunk.len()) + 1
                                 };
-                                let req = min_bits.saturating_sub(super::codec::tier2::floor_log2((*sp).max(1)));
+                                let req = min_bits
+                                    .saturating_sub(super::codec::tier2::floor_log2((*sp).max(1)));
                                 if req > needed_lblock {
                                     needed_lblock = req;
                                 }
@@ -3427,7 +3458,8 @@ fn encode_single_tile(
                             hdr.write_bit(0);
                             *lblock = needed_lblock;
                             for (sp, chunk) in seg_chunks {
-                                let field_bits = *lblock + super::codec::tier2::floor_log2((*sp).max(1));
+                                let field_bits =
+                                    *lblock + super::codec::tier2::floor_log2((*sp).max(1));
                                 hdr.write_bits(chunk.len() as u32, field_bits);
                                 body.extend_from_slice(chunk);
                             }
@@ -3604,7 +3636,8 @@ fn allocate_layers(
         .collect();
 
     for (layer_idx, &budget) in layer_budgets.iter().enumerate() {
-        let include_all = layer_idx + 1 == num_layers && (params.lossless || params.compression_ratio <= 0.0);
+        let include_all =
+            layer_idx + 1 == num_layers && (params.lossless || params.compression_ratio <= 0.0);
         // Binary search slope threshold lambda so total selected bytes <= budget.
         let lambda = if include_all {
             -1.0
@@ -3797,8 +3830,10 @@ mod tests {
             for x in 0..w {
                 let idx = y * w + x;
                 r[idx] = ((x as i64 * 97 + y as i64 * 13) * (max_v / 255).max(1)) % (max_v + 1);
-                g[idx] = ((x as i64 * 31 + y as i64 * 71 + 17) * (max_v / 255).max(1)) % (max_v + 1);
-                b[idx] = ((x as i64 * 53 + y as i64 * 43 + 91) * (max_v / 255).max(1)) % (max_v + 1);
+                g[idx] =
+                    ((x as i64 * 31 + y as i64 * 71 + 17) * (max_v / 255).max(1)) % (max_v + 1);
+                b[idx] =
+                    ((x as i64 * 53 + y as i64 * 43 + 91) * (max_v / 255).max(1)) % (max_v + 1);
                 a[idx] = (((x + y) as i64 * 19) * (max_v / 255).max(1)) % (max_v + 1);
             }
         }
@@ -3880,7 +3915,10 @@ mod tests {
                 .zip(decoded.components.iter())
                 .enumerate()
             {
-                assert_eq!(dec.samples, orig.samples, "lossless mismatch {w}x{h} {bd}b comp {c}");
+                assert_eq!(
+                    dec.samples, orig.samples,
+                    "lossless mismatch {w}x{h} {bd}b comp {c}"
+                );
             }
         }
     }

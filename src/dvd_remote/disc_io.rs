@@ -84,19 +84,18 @@ impl DiscMedium {
         volume_label: Option<String>,
     ) -> Result<Self, String> {
         let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-        let direct_subdir = if !canonical.join("VIDEO_TS").is_dir()
-            && canonical.join("VIDEO_TS.IFO").is_file()
-        {
-            Some("VIDEO_TS")
-        } else if !canonical.join("BDMV").is_dir()
-            && (canonical.join("PLAYLIST").is_dir()
-                || canonical.join("CLIPINF").is_dir()
-                || canonical.join("STREAM").is_dir())
-        {
-            Some("BDMV")
-        } else {
-            None
-        };
+        let direct_subdir =
+            if !canonical.join("VIDEO_TS").is_dir() && canonical.join("VIDEO_TS.IFO").is_file() {
+                Some("VIDEO_TS")
+            } else if !canonical.join("BDMV").is_dir()
+                && (canonical.join("PLAYLIST").is_dir()
+                    || canonical.join("CLIPINF").is_dir()
+                    || canonical.join("STREAM").is_dir())
+            {
+                Some("BDMV")
+            } else {
+                None
+            };
         Ok(Self {
             source: canonical.clone(),
             kind,
@@ -109,8 +108,8 @@ impl DiscMedium {
 
     fn open_image(path: &Path) -> Result<Self, String> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut file =
-            File::open(&canonical).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let mut file = File::open(&canonical)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
@@ -174,7 +173,10 @@ impl DiscMedium {
     /// Physical path on disk for directory/drive sources, or `<image>::<subdir>` for images.
     pub(crate) fn structure_root(&self, subdir: &str) -> PathBuf {
         if let Some(ref root) = self.dir_root {
-            if self.direct_subdir.is_some_and(|s| s.eq_ignore_ascii_case(subdir)) {
+            if self
+                .direct_subdir
+                .is_some_and(|s| s.eq_ignore_ascii_case(subdir))
+            {
                 root.clone()
             } else {
                 let candidate = root.join(subdir);
@@ -211,7 +213,10 @@ impl DiscMedium {
 
     pub(crate) fn file_len(&self, rel: &str) -> Option<u64> {
         if let Some(path) = self.resolve_dir_file(rel) {
-            fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
+            fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
         } else {
             let key = normalize_key(rel);
             self.image_files.get(&key).map(|entry| entry.size_bytes)
@@ -229,8 +234,7 @@ impl DiscMedium {
                     meta.len()
                 ));
             }
-            return fs::read(&path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()));
+            return fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()));
         }
         let key = normalize_key(rel);
         let entry = self
@@ -251,8 +255,8 @@ impl DiscMedium {
             return Ok(Vec::new());
         }
         if let Some(path) = self.resolve_dir_file(rel) {
-            let mut f = File::open(&path)
-                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            let mut f =
+                File::open(&path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
             let total = f
                 .metadata()
                 .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
@@ -398,9 +402,12 @@ impl DiscMedium {
             let Ok(entries) = fs::read_dir(&cur) else {
                 return Some(exact);
             };
-            let matched = entries
-                .flatten()
-                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(seg));
+            let matched = entries.flatten().find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(seg)
+            });
             if let Some(found) = matched {
                 cur = found.path();
             } else {
@@ -453,7 +460,10 @@ fn resolve_optical_drive_spec(raw: &str) -> Result<Option<ResolvedOpticalDrive>,
     {
         let letter = (bytes[0] as char).to_ascii_uppercase();
         let drives = enumerate_optical_drives();
-        if let Some(found) = drives.iter().find(|d| drive_letter(&d.root) == Some(letter)) {
+        if let Some(found) = drives
+            .iter()
+            .find(|d| drive_letter(&d.root) == Some(letter))
+        {
             if !found.mounted {
                 return Err(format!("optical drive {letter}: has no disc inserted"));
             }
@@ -496,7 +506,9 @@ fn enumerate_optical_drives() -> Vec<OpticalDriveInfo> {
         let mut fields = line.split_whitespace();
         let Some(dev) = fields.next() else { continue };
         let Some(mount) = fields.next() else { continue };
-        let Some(fstype) = fields.next() else { continue };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
         if dev.starts_with("/dev/") && matches!(fstype, "iso9660" | "udf" | "fuse.udf") {
             let root = PathBuf::from(mount.replace("\\040", " "));
             let label = root
@@ -526,15 +538,10 @@ fn drive_letter(path: &Path) -> Option<char> {
 fn resolve_drive_selector(spec: &str) -> Result<Option<ResolvedOpticalDrive>, String> {
     let drives = enumerate_optical_drives();
     if drives.is_empty() {
-        return Err(format!(
-            "no optical drive found for selector \"{spec}\""
-        ));
+        return Err(format!("no optical drive found for selector \"{spec}\""));
     }
     let chosen = if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
-        drives
-            .iter()
-            .find(|d| d.mounted)
-            .or_else(|| drives.first())
+        drives.iter().find(|d| d.mounted).or_else(|| drives.first())
     } else if let Ok(index) = spec.parse::<usize>() {
         drives.get(index)
     } else {
@@ -668,11 +675,31 @@ fn parse_iso9660_image(
     let mut out = BTreeMap::new();
     if let Some((lba, len)) = pvd_root {
         let mut ancestors = vec![(lba, len)];
-        walk_iso_dir(file, file_len, lba, len, "", false, 0, &mut ancestors, &mut out)?;
+        walk_iso_dir(
+            file,
+            file_len,
+            lba,
+            len,
+            "",
+            false,
+            0,
+            &mut ancestors,
+            &mut out,
+        )?;
     }
     if let Some((lba, len)) = joliet_root {
         let mut ancestors = vec![(lba, len)];
-        walk_iso_dir(file, file_len, lba, len, "", true, 0, &mut ancestors, &mut out)?;
+        walk_iso_dir(
+            file,
+            file_len,
+            lba,
+            len,
+            "",
+            true,
+            0,
+            &mut ancestors,
+            &mut out,
+        )?;
     }
     Ok((label, out))
 }
@@ -695,7 +722,13 @@ fn walk_iso_dir(
     let off = u64::from(dir_lba)
         .checked_mul(SECTOR_SIZE)
         .ok_or("ISO directory offset overflow")?;
-    let bytes = read_bytes_bounded(file, off, u64::from(dir_len), file_len, MAX_DIR_EXTENT_BYTES)?;
+    let bytes = read_bytes_bounded(
+        file,
+        off,
+        u64::from(dir_len),
+        file_len,
+        MAX_DIR_EXTENT_BYTES,
+    )?;
     let mut pos = 0usize;
     let mut pending: Option<(String, Vec<(u64, u64)>)> = None;
 
@@ -818,9 +851,7 @@ fn decode_osta_dstring(bytes: &[u8]) -> String {
                 .collect();
             String::from_utf16_lossy(&units)
         }
-        _ => String::from_utf8_lossy(bytes)
-            .trim_matches('\0')
-            .to_owned(),
+        _ => String::from_utf8_lossy(bytes).trim_matches('\0').to_owned(),
     }
 }
 
@@ -986,7 +1017,11 @@ fn parse_udf_fe(
             ImagePayloadLoc::Extents(extents)
         }
         3 => ImagePayloadLoc::Inline(ad.to_vec()),
-        other => return Err(format!("unsupported UDF allocation descriptor type {other}")),
+        other => {
+            return Err(format!(
+                "unsupported UDF allocation descriptor type {other}"
+            ))
+        }
     };
     Ok((is_dir, info_len, payload))
 }

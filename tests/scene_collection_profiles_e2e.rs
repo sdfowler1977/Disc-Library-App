@@ -208,7 +208,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
             "directory": collection_dir
         }),
     );
-    assert!(duplicate_import.contains("already exists"), "{duplicate_import}");
+    assert!(
+        duplicate_import.contains("already exists"),
+        "{duplicate_import}"
+    );
     let overwritten = scene_op(
         &dir,
         json!({
@@ -229,7 +232,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
         &dir,
         json!({"action": "show", "collection": "Broadcast", "directory": collection_dir}),
     );
-    assert_eq!(shown["collection"]["format"], "disc-library.scene-collection");
+    assert_eq!(
+        shown["collection"]["format"],
+        "disc-library.scene-collection"
+    );
     assert_eq!(shown["active_scene"], "Live");
     let scenes = shown["collection"]["scenes"].as_array().unwrap();
     assert_eq!(scenes[0]["name"], "BRB");
@@ -247,10 +253,14 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(items[2]["kind"], "browser");
     assert_eq!(items[2]["source_id"], "browser_source");
     let transitions = shown["collection"]["transitions"].as_array().unwrap();
-    assert!(transitions.iter().any(|entry| entry["slot"] == "Fade" && entry["kind"] == "fade"));
+    assert!(transitions
+        .iter()
+        .any(|entry| entry["slot"] == "Fade" && entry["kind"] == "fade"));
     assert_eq!(shown["collection"]["active_transition"], "Fade");
     let hotkeys = shown["collection"]["hotkeys"].as_array().unwrap();
-    assert!(hotkeys.iter().any(|entry| entry["target"] == "OBSBasic.StartStreaming" && entry["key"] == "Ctrl+F1"));
+    assert!(hotkeys
+        .iter()
+        .any(|entry| entry["target"] == "OBSBasic.StartStreaming" && entry["key"] == "Ctrl+F1"));
 
     // Export native and OBS JSON, and check both files.
     let studio_path = dir.join("broadcast.studio.json");
@@ -286,17 +296,26 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     let obs_doc: Value = serde_json::from_slice(&fs::read(&obs_out).unwrap()).unwrap();
     assert_eq!(obs_doc["current_scene"], "Live");
     assert_eq!(obs_doc["current_program_scene"], "Live");
-    assert_eq!(obs_doc["scene_order"], json!([{"name":"BRB"},{"name":"Live"}]));
+    assert_eq!(
+        obs_doc["scene_order"],
+        json!([{"name":"BRB"},{"name":"Live"}])
+    );
     assert_eq!(obs_doc["current_transitions"]["Fade"]["name"], "fade");
     assert_eq!(obs_doc["current_transitions"]["Fade"]["duration"], 300);
-    assert_eq!(obs_doc["hotkeys"]["OBSBasic.StartStreaming"][0]["key"], "Ctrl+F1");
+    assert_eq!(
+        obs_doc["hotkeys"]["OBSBasic.StartStreaming"][0]["key"],
+        "Ctrl+F1"
+    );
     let sources = obs_doc["sources"].as_array().unwrap();
     let live = sources
         .iter()
         .find(|source| source["name"] == "Live" && source["versioned_id"] == "scene")
         .unwrap();
     let live_items = live["settings"]["items"].as_array().unwrap();
-    let display_item = live_items.iter().find(|item| item["name"] == "Display").unwrap();
+    let display_item = live_items
+        .iter()
+        .find(|item| item["name"] == "Display")
+        .unwrap();
     assert_eq!(display_item["pos"]["x"], 120.0);
     assert_eq!(display_item["pos"]["y"], 80.0);
     assert_eq!(display_item["rot"], 45.5);
@@ -305,7 +324,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(display_item["visible"], true);
     assert_eq!(display_item["custom"], "kept");
     assert_eq!(display_item["scale"]["x"], 1.5);
-    let clip = live_items.iter().find(|item| item["name"] == "Clip").unwrap();
+    let clip = live_items
+        .iter()
+        .find(|item| item["name"] == "Clip")
+        .unwrap();
     assert_eq!(clip["visible"], false);
     let browser = sources
         .iter()
@@ -319,8 +341,14 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
         .iter()
         .find(|source| source["name"] == "Clip" && source["versioned_id"] == "ffmpeg_source")
         .unwrap();
-    assert_eq!(clip_source["settings"]["local_file"], path_text(&missing_media));
-    assert_eq!(clip_source["hotkeys"]["OBSBasic.StartReplayBuffer"][0]["key"], "Ctrl+F5");
+    assert_eq!(
+        clip_source["settings"]["local_file"],
+        path_text(&missing_media)
+    );
+    assert_eq!(
+        clip_source["hotkeys"]["OBSBasic.StartReplayBuffer"][0]["key"],
+        "Ctrl+F5"
+    );
 
     // The re-exported OBS document imports again without loss.
     let reimport = scene_op(
@@ -385,7 +413,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
         &dir,
         json!({"action": "list", "directory": collection_dir, "bogus": 1}),
     );
-    assert!(unknown.contains("Unknown scene_collections field 'bogus'"), "{unknown}");
+    assert!(
+        unknown.contains("Unknown scene_collections field 'bogus'"),
+        "{unknown}"
+    );
     let bad_action = scene_error(
         &dir,
         json!({"action": "explode", "directory": collection_dir}),
@@ -429,14 +460,26 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(imported_profile["name"], "Streaming 1440p");
     assert_eq!(imported_profile["profile"]["video"]["width"], 2560);
     assert_eq!(imported_profile["profile"]["video"]["height"], 1440);
-    assert_eq!(imported_profile["profile"]["video"]["frame_rate_numerator"], 60);
-    assert_eq!(imported_profile["profile"]["audio"]["sample_rate_hz"], 48000);
+    assert_eq!(
+        imported_profile["profile"]["video"]["frame_rate_numerator"],
+        60
+    );
+    assert_eq!(
+        imported_profile["profile"]["audio"]["sample_rate_hz"],
+        48000
+    );
     assert_eq!(imported_profile["profile"]["audio"]["channels"], 2);
     assert_eq!(imported_profile["profile"]["audio"]["tracks"], json!([1]));
     assert_eq!(imported_profile["profile"]["encoder"]["codec"], "x264");
-    assert_eq!(imported_profile["profile"]["encoder"]["video_bitrate_kbps"], 6000);
+    assert_eq!(
+        imported_profile["profile"]["encoder"]["video_bitrate_kbps"],
+        6000
+    );
     assert_eq!(imported_profile["profile"]["encoder"]["preset"], "veryfast");
-    assert_eq!(imported_profile["profile"]["output"]["directory"], "/outputs");
+    assert_eq!(
+        imported_profile["profile"]["output"]["directory"],
+        "/outputs"
+    );
     let profile_dup = scene_error(
         &dir,
         json!({
@@ -471,7 +514,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
         json!({"action": "show", "collection": "Broadcast", "directory": collection_dir}),
     );
     assert_eq!(shown_after["active_profile"], "Streaming 1440p");
-    assert_eq!(shown_after["collection"]["active_profile"], "Streaming 1440p");
+    assert_eq!(
+        shown_after["collection"]["active_profile"],
+        "Streaming 1440p"
+    );
     let embedded_profiles = shown_after["collection"]["profiles"].as_array().unwrap();
     assert_eq!(embedded_profiles.len(), 1);
     assert_eq!(embedded_profiles[0]["name"], "Streaming 1440p");
@@ -567,13 +613,19 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     assert_eq!(report["all_present"], false);
     assert_eq!(report["count"], 2);
     let missing = report["missing"].as_array().unwrap();
-    let clip = missing.iter().find(|entry| entry["source"] == "Clip").unwrap();
+    let clip = missing
+        .iter()
+        .find(|entry| entry["source"] == "Clip")
+        .unwrap();
     assert_eq!(clip["scene"], "Live");
     assert_eq!(clip["kind"], "media");
     assert_eq!(clip["field"], "settings.local_file");
     assert_eq!(clip["path"], path_text(&missing_media));
     assert_eq!(clip["candidate"], path_text(&nested.join("show-clip.mp4")));
-    let lut = missing.iter().find(|entry| entry["source"] == "Display").unwrap();
+    let lut = missing
+        .iter()
+        .find(|entry| entry["source"] == "Display")
+        .unwrap();
     assert_eq!(lut["field"], "filters[0].settings.lut");
     assert_eq!(lut["path"], path_text(&missing_lut));
     assert!(lut.get("candidate").is_none());
@@ -615,10 +667,16 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     assert_eq!(repaired["refused"].as_array().unwrap().len(), 0);
     assert!(repaired["saved"].as_str().unwrap().ends_with("Show.json"));
     let relinked = repaired["relinked"].as_array().unwrap();
-    let clip_fix = relinked.iter().find(|entry| entry["source"] == "Clip").unwrap();
+    let clip_fix = relinked
+        .iter()
+        .find(|entry| entry["source"] == "Clip")
+        .unwrap();
     assert_eq!(clip_fix["method"], "folder search");
     assert_eq!(clip_fix["to"], path_text(&nested.join("show-clip.mp4")));
-    let lut_fix = relinked.iter().find(|entry| entry["source"] == "Display").unwrap();
+    let lut_fix = relinked
+        .iter()
+        .find(|entry| entry["source"] == "Display")
+        .unwrap();
     assert_eq!(lut_fix["method"], "named");
     assert_eq!(lut_fix["to"], path_text(&replacement_lut));
 
@@ -658,7 +716,10 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     let refused_paths = refused["refused"].as_array().unwrap();
     assert_eq!(refused_paths.len(), 1);
     assert!(refused_paths[0].as_str().unwrap().contains("absent.mp4"));
-    assert_eq!(refused["still_missing"][0]["path"], path_text(&still_missing));
+    assert_eq!(
+        refused["still_missing"][0]["path"],
+        path_text(&still_missing)
+    );
     assert_eq!(refused["still_missing"][0]["source"], "Clip");
 
     // A named replacement to an existing file completes the repair.
@@ -793,8 +854,13 @@ fn unreadable_scenes_are_scoped_and_recoverable_in_one_server() {
     let scene_error = |name: &str, args: Value| {
         let result = rpc.call(name, args);
         assert_eq!(result["isError"], true, "{name}: {result}");
-        assert!(result["content"][0]["text"].as_str().unwrap().contains("unreadable JSON"),
-            "{name}: {result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unreadable JSON"),
+            "{name}: {result}"
+        );
     };
     scene_error("studio_status", json!({}));
     scene_error("capture_start", json!({"name":"sample"}));
@@ -807,29 +873,56 @@ fn unreadable_scenes_are_scoped_and_recoverable_in_one_server() {
     call("settings_set", json!({"key":key,"value":-9.0}));
     assert_eq!(rpc.rpc("settings.get", json!({"key":key}))["value"], -9.0);
     call("memory_budget", json!({"action":"status"}));
-    let shortcut = call("hotkey_macros", json!({
-        "stroke":"control+k", "bindings":{"control+k":{"kind":"toggle_source_mute"}}
-    }));
+    let shortcut = call(
+        "hotkey_macros",
+        json!({
+            "stroke":"control+k", "bindings":{"control+k":{"kind":"toggle_source_mute"}}
+        }),
+    );
     assert_eq!(shortcut["actions_run"], 1);
     call("studio_events", json!({}));
-    call("restore_presets", json!({
-        "action":"duplicate", "id":"film-grain", "new_id":"show-preset", "label":"Show preset"
-    }));
-    call("settings.set", json!({"key":"restore_presets.default_preset","value":"show-preset"}));
-    let reset = call("restore_presets", json!({"action":"delete","id":"show-preset"}));
+    call(
+        "restore_presets",
+        json!({
+            "action":"duplicate", "id":"film-grain", "new_id":"show-preset", "label":"Show preset"
+        }),
+    );
+    call(
+        "settings.set",
+        json!({"key":"restore_presets.default_preset","value":"show-preset"}),
+    );
+    let reset = call(
+        "restore_presets",
+        json!({"action":"delete","id":"show-preset"}),
+    );
     assert_eq!(reset["default_preset_reset"], true);
     let recovery = rpc.call("recover_recording", json!({"path":dir.join("missing.mp4")}));
     assert_eq!(recovery["isError"], true);
     let reason = recovery["content"][0]["text"].as_str().unwrap();
-    assert!(!reason.is_empty() && !reason.contains("scene file"), "{reason}");
+    assert!(
+        !reason.is_empty() && !reason.contains("scene file"),
+        "{reason}"
+    );
     call("scene_collections", json!({"action":"list"}));
-    call("scene_collections", json!({"action":"create","name":"Standby"}));
+    call(
+        "scene_collections",
+        json!({"action":"create","name":"Standby"}),
+    );
     let source = dir.join("show.json");
-    write_json(&source, &obs_collection_fixture(&dir.join("clip.mp4"), &dir.join("lut.cube")));
-    call("scene_collections", json!({"action":"import","path":source,"name":"Show"}));
+    write_json(
+        &source,
+        &obs_collection_fixture(&dir.join("clip.mp4"), &dir.join("lut.cube")),
+    );
+    call(
+        "scene_collections",
+        json!({"action":"import","path":source,"name":"Show"}),
+    );
     scene_error("studio_status", json!({}));
     assert_eq!(fs::read_to_string(&scenes).unwrap(), "not json at all");
-    call("scene_collections", json!({"action":"switch","collection":"Show"}));
+    call(
+        "scene_collections",
+        json!({"action":"switch","collection":"Show"}),
+    );
     let status = call("studio_status", json!({}));
     assert_eq!(status["scene"]["count"], 2);
     call("scene_switch", json!({"scene":"BRB"}));
@@ -874,7 +967,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             .clone()
     };
     assert_eq!(describe("scene_collections.directory")["unit"], "path");
-    assert_eq!(describe("scene_collections.relink_search_folder")["unit"], "path");
+    assert_eq!(
+        describe("scene_collections.relink_search_folder")["unit"],
+        "path"
+    );
     assert_eq!(
         describe("scene_collections.export_format")["value"],
         "studio_json"
@@ -894,7 +990,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             "interchange_json".to_owned(),
         ),
         ("scene_collections.relink_search_folder", path_text(&search)),
-        ("scene_collections.active_profile", "Streaming 1440p".to_owned()),
+        (
+            "scene_collections.active_profile",
+            "Streaming 1440p".to_owned(),
+        ),
     ];
     for (key, value) in &settings {
         let out = cli(&dir, &["--settings-set", &format!("{key}={value}")]);
@@ -903,7 +1002,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         assert_eq!(got["value"], *value, "{key}");
         assert_eq!(got["origin"], "user override", "{key}");
     }
-    let invalid = cli_error(&dir, &["--settings-set", "scene_collections.export_format=pdf"]);
+    let invalid = cli_error(
+        &dir,
+        &["--settings-set", "scene_collections.export_format=pdf"],
+    );
     assert!(
         invalid.contains("studio_json") && invalid.contains("interchange_json"),
         "{invalid}"
@@ -1102,7 +1204,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         let listed = rpc.call("scene_collections", json!({"action": "list"}));
         assert_eq!(listed["isError"], false, "{listed}");
         assert_eq!(listed["structuredContent"]["count"], 1);
-        assert_eq!(listed["structuredContent"]["collections"][0]["name"], "Auto");
+        assert_eq!(
+            listed["structuredContent"]["collections"][0]["name"],
+            "Auto"
+        );
         let missing_rpc = rpc.call(
             "scene_collections",
             json!({"input": r#"{"action":"detect_missing","collection":"Auto"}"#}),
@@ -1124,7 +1229,9 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             json!({"action": "list", "bogus": true}),
         );
         assert_eq!(bad_rpc["isError"], true, "{bad_rpc}");
-        assert!(bad_rpc.to_string().contains("Unknown scene_collections field"));
+        assert!(bad_rpc
+            .to_string()
+            .contains("Unknown scene_collections field"));
 
         // Switching through RPC updates the persisted active collection and
         // loads the imported scenes into the live studio scene set.
@@ -1157,8 +1264,12 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             .find(|scene| scene["name"] == "Live")
             .unwrap();
         let layers = live["layers"].as_array().unwrap();
-        assert!(layers.iter().any(|layer| layer["name"] == "Display" && layer["kind"] == "screen"));
-        assert!(layers.iter().any(|layer| layer["name"] == "Clip" && layer["visible"] == false));
+        assert!(layers
+            .iter()
+            .any(|layer| layer["name"] == "Display" && layer["kind"] == "screen"));
+        assert!(layers
+            .iter()
+            .any(|layer| layer["name"] == "Clip" && layer["visible"] == false));
 
         // Renaming the active collection keeps the setting consistent.
         let renamed = rpc.call(
@@ -1208,7 +1319,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
                 .as_str()
                 .expect("archived path returned"),
         );
-        assert!(archived_path.is_file(), "archived collection must exist at {archived_path:?}");
+        assert!(
+            archived_path.is_file(),
+            "archived collection must exist at {archived_path:?}"
+        );
         assert!(!custom.join("Auto Renamed.json").exists());
     }
     fs::remove_dir_all(&dir).unwrap();
@@ -1282,7 +1396,10 @@ Preset=veryfast\n",
     assert_eq!(imported["profile"]["audio"]["channels"], 2);
     assert_eq!(imported["profile"]["encoder"]["video_bitrate_kbps"], 6500);
     assert_eq!(imported["profile"]["encoder"]["rate_control"], "");
-    assert_eq!(imported["profile"]["output"]["directory"], path_text(&rec_dir));
+    assert_eq!(
+        imported["profile"]["output"]["directory"],
+        path_text(&rec_dir)
+    );
     assert_eq!(
         imported["profile"]["output"]["file_name"],
         "%CCYY-%MM-%DD_%hh-%mm-%ss"
@@ -1472,7 +1589,10 @@ fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
         }),
     );
     assert_eq!(missing["count"], 1, "{missing}");
-    assert_eq!(missing["missing"][0]["field"], "filters[0].settings.image_path");
+    assert_eq!(
+        missing["missing"][0]["field"],
+        "filters[0].settings.image_path"
+    );
     assert_eq!(missing["missing"][0]["candidate"], path_text(&found_lut));
 
     let relinked = scene_op(
@@ -1610,7 +1730,10 @@ fn crud_security_validation_traversal_and_operation_defaults_guards() {
         &dir,
         json!({"action": "profiles_delete", "profile": "Base Profile", "directory": dir_str}),
     );
-    assert!(active_del_err.contains("active profile"), "{active_del_err}");
+    assert!(
+        active_del_err.contains("active profile"),
+        "{active_del_err}"
+    );
 
     let prof_del = scene_op(
         &dir,
@@ -1637,7 +1760,10 @@ fn crud_security_validation_traversal_and_operation_defaults_guards() {
                 "directory": dir_str
             }),
         );
-        assert!(err.contains(".."), "expected traversal refusal for {bad_export}: {err}");
+        assert!(
+            err.contains(".."),
+            "expected traversal refusal for {bad_export}: {err}"
+        );
         let prof_err = scene_error(
             &dir,
             json!({
@@ -1654,20 +1780,16 @@ fn crud_security_validation_traversal_and_operation_defaults_guards() {
 
     // 3. Unsafe traversal/absolute names refused instead of sanitized and stored.
     for bad_name in ["../escape", "/tmp/evil", "sub/dir", "..\\escape"] {
-        assert!(
-            !scene_error(
-                &dir,
-                json!({"action": "create", "name": bad_name, "directory": dir_str})
-            )
-            .is_empty()
-        );
-        assert!(
-            !scene_error(
-                &dir,
-                json!({"action": "profiles_create", "profile": bad_name, "directory": dir_str})
-            )
-            .is_empty()
-        );
+        assert!(!scene_error(
+            &dir,
+            json!({"action": "create", "name": bad_name, "directory": dir_str})
+        )
+        .is_empty());
+        assert!(!scene_error(
+            &dir,
+            json!({"action": "profiles_create", "profile": bad_name, "directory": dir_str})
+        )
+        .is_empty());
     }
 
     // 4. Invalid directory, null/empty action, and cross-action extraneous fields refused on CLI & MCP.
@@ -1696,7 +1818,13 @@ fn crud_security_validation_traversal_and_operation_defaults_guards() {
         r#"{"format":"xml"}"#,
         "{broken",
     ] {
-        let err = cli_error(&dir, &["--settings-set", &format!("scene_collections={bad_default}")]);
+        let err = cli_error(
+            &dir,
+            &[
+                "--settings-set",
+                &format!("scene_collections={bad_default}"),
+            ],
+        );
         assert!(!err.is_empty(), "CLI must refuse default {bad_default}");
         assert_eq!(
             fs::read_to_string(&studio_json).unwrap(),
@@ -1716,7 +1844,10 @@ fn crud_security_validation_traversal_and_operation_defaults_guards() {
             "settings_set",
             json!({"key": "scene_collections", "value": bad_default}),
         );
-        assert_eq!(resp["isError"], true, "MCP must refuse default {bad_default}: {resp}");
+        assert_eq!(
+            resp["isError"], true,
+            "MCP must refuse default {bad_default}: {resp}"
+        );
         assert_eq!(
             fs::read_to_string(&studio_json).unwrap(),
             before_studio,
@@ -1778,8 +1909,14 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
 
     // Seed two collections and two standalone profiles in the default `<data>/scene-collections`.
     let default_col_dir = dir.join("scene-collections");
-    scene_op_in(&caller_cwd, json!({"action": "create", "name": "Blank One"}));
-    scene_op_in(&caller_cwd, json!({"action": "create", "name": "Blank Two"}));
+    scene_op_in(
+        &caller_cwd,
+        json!({"action": "create", "name": "Blank One"}),
+    );
+    scene_op_in(
+        &caller_cwd,
+        json!({"action": "create", "name": "Blank Two"}),
+    );
     scene_op_in(
         &caller_cwd,
         json!({"action": "profiles_create", "profile": "Profile One"}),
@@ -1839,18 +1976,27 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
     assert_eq!(names, vec!["Blank One", "Blank Two"]);
 
     let prof_listed = scene_op_in(&caller_cwd, json!({"action": "profiles_list"}));
-    assert_eq!(prof_listed["count"], 2, "CLI profiles_list polluted: {prof_listed}");
+    assert_eq!(
+        prof_listed["count"], 2,
+        "CLI profiles_list polluted: {prof_listed}"
+    );
 
     let show_export_err = scene_err_in(
         &caller_cwd,
         json!({"action": "show", "collection": "blank_two_export"}),
     );
-    assert!(show_export_err.contains("does not exist"), "{show_export_err}");
+    assert!(
+        show_export_err.contains("does not exist"),
+        "{show_export_err}"
+    );
     let del_export_err = scene_err_in(
         &caller_cwd,
         json!({"action": "delete", "collection": "blank_two_export"}),
     );
-    assert!(del_export_err.contains("does not exist"), "{del_export_err}");
+    assert!(
+        del_export_err.contains("does not exist"),
+        "{del_export_err}"
+    );
 
     let shown_real = scene_op_in(
         &caller_cwd,
@@ -1876,7 +2022,10 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
         !Path::new(from_inside["path"].as_str().unwrap()).starts_with(&default_col_dir),
         "export when cwd=scene-collections must not write inside scene-collections: {from_inside}"
     );
-    assert_eq!(scene_op_in(&caller_cwd, json!({"action": "list"}))["count"], 2);
+    assert_eq!(
+        scene_op_in(&caller_cwd, json!({"action": "list"}))["count"],
+        2
+    );
 
     // Explicit paths targeting `scene-collections/` or `profiles/` are refused.
     for bad_inside in [
@@ -1911,7 +2060,10 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
     ] {
         let err = scene_err_in(&caller_cwd, bad_col_overwrite);
         assert!(err.contains("already exists"), "{err}");
-        assert_eq!(fs::read_to_string(&expected_col_export).unwrap(), before_col);
+        assert_eq!(
+            fs::read_to_string(&expected_col_export).unwrap(),
+            before_col
+        );
     }
     scene_op_in(
         &caller_cwd,
@@ -2012,7 +2164,10 @@ fn export_overwrite_protection_and_relative_export_no_list_pollution_cli_and_rpc
                 "overwrite": true
             }),
         );
-        assert_eq!(rpc_col_overwritten["isError"], false, "{rpc_col_overwritten}");
+        assert_eq!(
+            rpc_col_overwritten["isError"], false,
+            "{rpc_col_overwritten}"
+        );
 
         let rpc_rel_prof = rpc.call(
             "scene_collections",
@@ -2390,7 +2545,9 @@ fn obs_browser_source_imports_as_live_browser_layer_and_preserves_unknown_plugin
             "directory": path_text(&col_dir)
         }),
     );
-    let items = shown["collection"]["scenes"][0]["items"].as_array().unwrap();
+    let items = shown["collection"]["scenes"][0]["items"]
+        .as_array()
+        .unwrap();
     assert_eq!(items[0]["kind"], "browser");
     assert_eq!(items[0]["source_id"], "browser_source");
     assert_eq!(items[1]["kind"], "browser");
@@ -2412,7 +2569,11 @@ fn obs_browser_source_imports_as_live_browser_layer_and_preserves_unknown_plugin
     let scenes_doc: Value =
         serde_json::from_slice(&fs::read(&studio_scenes_path).expect("capture-scenes")).unwrap();
     let layers = scenes_doc["scenes"][0]["layers"].as_array().unwrap();
-    assert_eq!(layers.len(), 2, "both browser_source items must load as live studio layers: {layers:?}");
+    assert_eq!(
+        layers.len(),
+        2,
+        "both browser_source items must load as live studio layers: {layers:?}"
+    );
     assert_eq!(layers[0]["name"], "Remote Alert");
     assert_eq!(layers[0]["source"]["kind"], "browser");
     assert_eq!(layers[0]["width"], 640);
@@ -2447,7 +2608,10 @@ fn obs_browser_source_imports_as_live_browser_layer_and_preserves_unknown_plugin
     );
     let obs_doc: Value = serde_json::from_slice(&fs::read(&exported_obs).unwrap()).unwrap();
     let sources = obs_doc["sources"].as_array().unwrap();
-    let remote = sources.iter().find(|s| s["name"] == "Remote Alert").unwrap();
+    let remote = sources
+        .iter()
+        .find(|s| s["name"] == "Remote Alert")
+        .unwrap();
     assert_eq!(remote["id"], "browser_source");
     assert_eq!(remote["versioned_id"], "browser_source");
     assert_eq!(

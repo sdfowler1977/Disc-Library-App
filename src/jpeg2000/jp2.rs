@@ -539,10 +539,7 @@ pub fn decode_jp2_or_j2k_with_options(
                         let row = pal
                             .table
                             .get((idx.max(0) as usize).min(pal.num_entries.saturating_sub(1)));
-                        *dst = row
-                            .and_then(|r| r.get(pcol as usize))
-                            .copied()
-                            .unwrap_or(0);
+                        *dst = row.and_then(|r| r.get(pcol as usize)).copied().unwrap_or(0);
                     }
                     expanded.push(Component {
                         width: src.width,

@@ -105,9 +105,8 @@ fn stereo_fixture(root: &Path) -> PathBuf {
 /// Read a RIFF/WAVE file back into per-channel float samples, decoding both
 /// the 16-bit PCM the fixture uses and the IEEE float the product exports.
 fn read_wav(path: &Path) -> (u32, usize, Vec<Vec<f32>>) {
-    let bytes = fs::read(path).unwrap_or_else(|error| {
-        panic!("{} must be readable: {error}", path.display())
-    });
+    let bytes = fs::read(path)
+        .unwrap_or_else(|error| panic!("{} must be readable: {error}", path.display()));
     assert!(bytes.len() > 12, "{} carries a header", path.display());
     assert_eq!(&bytes[0..4], b"RIFF", "{} is a RIFF file", path.display());
     assert_eq!(&bytes[8..12], b"WAVE", "{} is a WAVE file", path.display());
@@ -191,8 +190,12 @@ fn goertzel_power(samples: &[f32], sample_rate: u32, frequency: f64) -> f64 {
 /// The samples of one channel between two times, in milliseconds.
 fn segment(samples: &[f32], start_ms: f64, end_ms: f64) -> Vec<f32> {
     let rate = f64::from(RATE);
-    let start = (start_ms * rate / 1000.0).round().clamp(0.0, samples.len() as f64) as usize;
-    let end = (end_ms * rate / 1000.0).round().clamp(start as f64, samples.len() as f64) as usize;
+    let start = (start_ms * rate / 1000.0)
+        .round()
+        .clamp(0.0, samples.len() as f64) as usize;
+    let end = (end_ms * rate / 1000.0)
+        .round()
+        .clamp(start as f64, samples.len() as f64) as usize;
     samples[start..end].to_vec()
 }
 
@@ -315,7 +318,8 @@ fn free_port() -> u16 {
 /// The sixteen-line settings file the served product reads; line index 9 is
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -337,7 +341,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -357,8 +363,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -368,8 +374,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -386,8 +396,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -411,7 +425,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -444,7 +461,10 @@ fn analyze_reports_the_multichannel_spectrum() {
     assert_eq!(answer["sample_rate"], json!(RATE));
     assert_eq!(answer["channels"], json!(2));
     assert_eq!(answer["frames"], json!(FRAMES));
-    assert!(approx(answer["duration_seconds"].as_f64().expect("a duration"), 1.0));
+    assert!(approx(
+        answer["duration_seconds"].as_f64().expect("a duration"),
+        1.0
+    ));
 
     let spectrogram = &answer["spectrogram"];
     assert_eq!(spectrogram["fft_size"], json!(2048));
@@ -454,22 +474,36 @@ fn analyze_reports_the_multichannel_spectrum() {
     assert!(spectrogram["frame_count"].as_u64().expect("a frame count") > 0);
     // 22050 Hz of Nyquist over 1024 bins resolves 21.533 Hz per bin.
     assert!(approx(
-        spectrogram["bin_resolution_hz"].as_f64().expect("a resolution"),
+        spectrogram["bin_resolution_hz"]
+            .as_f64()
+            .expect("a resolution"),
         22_050.0 / 1024.0
     ));
 
-    let reports = answer["channel_reports"].as_array().expect("two channel reports");
+    let reports = answer["channel_reports"]
+        .as_array()
+        .expect("two channel reports");
     assert_eq!(reports.len(), 2);
     for (index, report) in reports.iter().enumerate() {
         assert_eq!(report["channel"], json!(index));
         assert!(report["peak_dbfs"].as_f64().expect("a peak").is_finite());
         assert!(report["rms_dbfs"].as_f64().expect("an rms").is_finite());
-        assert!(report["integrated_lufs"].as_f64().expect("a lufs").is_finite());
-        assert!(report["true_peak_dbfs"].as_f64().expect("a true peak").is_finite());
+        assert!(report["integrated_lufs"]
+            .as_f64()
+            .expect("a lufs")
+            .is_finite());
+        assert!(report["true_peak_dbfs"]
+            .as_f64()
+            .expect("a true peak")
+            .is_finite());
     }
     // Each channel's loudest frequency is its own tone, within one bin.
-    let left_peak = reports[0]["peak_frequency_hz"].as_f64().expect("a peak frequency");
-    let right_peak = reports[1]["peak_frequency_hz"].as_f64().expect("a peak frequency");
+    let left_peak = reports[0]["peak_frequency_hz"]
+        .as_f64()
+        .expect("a peak frequency");
+    let right_peak = reports[1]["peak_frequency_hz"]
+        .as_f64()
+        .expect("a peak frequency");
     assert!(
         (left_peak - LEFT_HZ).abs() < 50.0,
         "the left channel peaks near 440 Hz, measured {left_peak}"
@@ -482,11 +516,19 @@ fn analyze_reports_the_multichannel_spectrum() {
     let left_db = reports[0]["peak_dbfs"].as_f64().expect("a peak");
     let right_db = reports[1]["peak_dbfs"].as_f64().expect("a peak");
     assert!(
-        between(left_db, 20.0 * LEFT_AMPLITUDE.log10() - 0.5, 20.0 * LEFT_AMPLITUDE.log10() + 0.5),
+        between(
+            left_db,
+            20.0 * LEFT_AMPLITUDE.log10() - 0.5,
+            20.0 * LEFT_AMPLITUDE.log10() + 0.5
+        ),
         "the left peak is near -6 dBFS, measured {left_db}"
     );
     assert!(
-        between(right_db, 20.0 * RIGHT_AMPLITUDE.log10() - 0.5, 20.0 * RIGHT_AMPLITUDE.log10() + 0.5),
+        between(
+            right_db,
+            20.0 * RIGHT_AMPLITUDE.log10() - 0.5,
+            20.0 * RIGHT_AMPLITUDE.log10() + 0.5
+        ),
         "the right peak is near -10.5 dBFS, measured {right_db}"
     );
 
@@ -544,8 +586,16 @@ fn attenuate_lowers_only_the_selected_band() {
     // The left channel's 440 Hz tone drops by the -20 dB gain inside the
     // selection's interior, well clear of the fade boundaries.
     let interior = (300.0, 700.0);
-    let before = goertzel_power(&segment(&fixture_left, interior.0, interior.1), RATE, LEFT_HZ);
-    let after = goertzel_power(&segment(&exported[0], interior.0, interior.1), RATE, LEFT_HZ);
+    let before = goertzel_power(
+        &segment(&fixture_left, interior.0, interior.1),
+        RATE,
+        LEFT_HZ,
+    );
+    let after = goertzel_power(
+        &segment(&exported[0], interior.0, interior.1),
+        RATE,
+        LEFT_HZ,
+    );
     assert!(before > 0.0, "the fixture carries the tone");
     let ratio = after / before;
     assert!(
@@ -553,16 +603,24 @@ fn attenuate_lowers_only_the_selected_band() {
         "the attenuated tone power is near 1 percent, measured {ratio}"
     );
     // The band RMS falls by the same amplitude gain.
-    let rms_ratio =
-        rms(&segment(&exported[0], interior.0, interior.1)) / rms(&segment(&fixture_left, interior.0, interior.1));
+    let rms_ratio = rms(&segment(&exported[0], interior.0, interior.1))
+        / rms(&segment(&fixture_left, interior.0, interior.1));
     assert!(
         between(rms_ratio, 0.05, 0.2),
         "the attenuated band amplitude is near 0.1, measured {rms_ratio}"
     );
 
     // The right channel is untouched: its 1000 Hz tone holds its level.
-    let right_before = goertzel_power(&segment(&fixture_right, interior.0, interior.1), RATE, RIGHT_HZ);
-    let right_after = goertzel_power(&segment(&exported[1], interior.0, interior.1), RATE, RIGHT_HZ);
+    let right_before = goertzel_power(
+        &segment(&fixture_right, interior.0, interior.1),
+        RATE,
+        RIGHT_HZ,
+    );
+    let right_after = goertzel_power(
+        &segment(&exported[1], interior.0, interior.1),
+        RATE,
+        RIGHT_HZ,
+    );
     let right_ratio = right_after / right_before;
     assert!(
         between(right_ratio, 0.8, 1.25),
@@ -631,8 +689,20 @@ fn remove_silences_the_selected_time_region() {
     // The tones outside the selection hold their levels on both channels.
     for (channel_index, tone) in [LEFT_HZ, RIGHT_HZ].into_iter().enumerate() {
         for outside in [(20.0, 350.0), (650.0, 980.0)] {
-            let before = goertzel_power(&segment(&[&fixture_left, &fixture_right][channel_index], outside.0, outside.1), RATE, tone);
-            let after = goertzel_power(&segment(&exported[channel_index], outside.0, outside.1), RATE, tone);
+            let before = goertzel_power(
+                &segment(
+                    &[&fixture_left, &fixture_right][channel_index],
+                    outside.0,
+                    outside.1,
+                ),
+                RATE,
+                tone,
+            );
+            let after = goertzel_power(
+                &segment(&exported[channel_index], outside.0, outside.1),
+                RATE,
+                tone,
+            );
             let ratio = after / before;
             assert!(
                 between(ratio, 0.8, 1.25),
@@ -677,7 +747,10 @@ fn heal_rebuilds_the_selected_band_from_its_edges() {
     );
     let right_held = goertzel_power(&segment(&fixture_right, 20.0, 980.0), RATE, RIGHT_HZ);
     let right_kept = goertzel_power(&segment(&exported_off_band[1], 20.0, 980.0), RATE, RIGHT_HZ);
-    assert!(between(right_kept / right_held, 0.9, 1.1), "the right channel is untouched");
+    assert!(
+        between(right_kept / right_held, 0.9, 1.1),
+        "the right channel is untouched"
+    );
 
     // Healing the tone's own band replaces its peak with the interpolated
     // neighbourhood: the tone drops but is not silenced, which is what
@@ -715,7 +788,11 @@ fn heal_rebuilds_the_selected_band_from_its_edges() {
     // source; the contract is the separation from what a removal leaves, so
     // the same band is removed on a reset session and the two measured.
     let healed_left_rms = rms(&segment(&exported_on_band[0], 20.0, 980.0));
-    spectral_request(root, &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)], &[]);
+    spectral_request(
+        root,
+        &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)],
+        &[],
+    );
     let removed = spectral_request(
         root,
         &[&format!(
@@ -761,12 +838,20 @@ fn undo_and_redo_move_the_edit_script() {
         )],
         &[],
     );
-    let status = spectral_request(root, &[&format!(r#"{{"action":"status","source":"{source}"}}"#)], &[]);
+    let status = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"status","source":"{source}"}}"#)],
+        &[],
+    );
     let session = &status["session"];
     assert_eq!(session["edits"].as_array().expect("the edits").len(), 1);
     assert_eq!(session["redo"].as_array().expect("the redo stack").len(), 0);
 
-    let undone = spectral_request(root, &[&format!(r#"{{"action":"undo","source":"{source}"}}"#)], &[]);
+    let undone = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"undo","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(undone["action"], json!("undo"));
     assert_eq!(undone["undone"]["kind"], json!("attenuate"));
     assert_eq!(undone["edits"], json!(0));
@@ -791,7 +876,11 @@ fn undo_and_redo_move_the_edit_script() {
         "undo restores the source level, measured {ratio}"
     );
 
-    let redone = spectral_request(root, &[&format!(r#"{{"action":"redo","source":"{source}"}}"#)], &[]);
+    let redone = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"redo","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(redone["action"], json!("redo"));
     assert_eq!(redone["redone"]["kind"], json!("attenuate"));
     assert_eq!(redone["edits"], json!(1));
@@ -815,7 +904,11 @@ fn undo_and_redo_move_the_edit_script() {
     );
 
     // An empty session refuses both directions.
-    spectral_request(root, &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)], &[]);
+    spectral_request(
+        root,
+        &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)],
+        &[],
+    );
     let empty_undo = cli_fails(
         root,
         &[
@@ -843,7 +936,9 @@ fn preview_returns_an_honest_receipt() {
 
     let receipt = spectral_request(
         root,
-        &[&format!(r#"{{"action":"preview","source":"{source}","hardware":false}}"#)],
+        &[&format!(
+            r#"{{"action":"preview","source":"{source}","hardware":false}}"#
+        )],
         &[],
     );
     assert_eq!(receipt["action"], json!("preview"));
@@ -862,7 +957,11 @@ fn preview_returns_an_honest_receipt() {
     // The loudest sample is the left tone at 0.5 full scale.
     let peak = receipt["peak_dbfs"].as_f64().expect("a peak");
     assert!(
-        between(peak, 20.0 * LEFT_AMPLITUDE.log10() - 0.5, 20.0 * LEFT_AMPLITUDE.log10() + 0.5),
+        between(
+            peak,
+            20.0 * LEFT_AMPLITUDE.log10() - 0.5,
+            20.0 * LEFT_AMPLITUDE.log10() + 0.5
+        ),
         "the preview peak is the fixture's, measured {peak}"
     );
     assert_eq!(receipt["edits"], json!(0));
@@ -896,7 +995,11 @@ fn export_streams_wav_and_reads_back() {
     let bytes_written = receipt["bytes_written"].as_u64().expect("a byte count");
     assert_eq!(bytes_written, (FRAMES * 2 * 4) as u64);
     let on_disk = fs::metadata(&output).expect("the export exists").len();
-    assert_eq!(on_disk, bytes_written + 44, "the file carries the header plus the streamed bytes");
+    assert_eq!(
+        on_disk,
+        bytes_written + 44,
+        "the file carries the header plus the streamed bytes"
+    );
 
     // The copy reads back as the fixture it claims to be.
     let (rate, channels, copied) = read_wav(&output);
@@ -904,7 +1007,11 @@ fn export_streams_wav_and_reads_back() {
     assert_eq!(channels, 2);
     let (fixture_left, fixture_right) = fixture_channels();
     for (index, tone) in [LEFT_HZ, RIGHT_HZ].into_iter().enumerate() {
-        let before = goertzel_power(&segment(&[&fixture_left, &fixture_right][index], 20.0, 980.0), RATE, tone);
+        let before = goertzel_power(
+            &segment(&[&fixture_left, &fixture_right][index], 20.0, 980.0),
+            RATE,
+            tone,
+        );
         let after = goertzel_power(&segment(&copied[index], 20.0, 980.0), RATE, tone);
         assert!(
             between(after / before, 0.9, 1.1),
@@ -945,7 +1052,12 @@ fn export_streams_wav_and_reads_back() {
     assert_eq!(flac_receipt["writer"], json!("media-program"));
     let flac_bytes = fs::read(&flac_output).expect("the FLAC export exists");
     assert_eq!(&flac_bytes[..4], b"fLaC", "the export is a FLAC stream");
-    assert_eq!(flac_receipt["bytes_written"].as_u64().expect("a byte count"), flac_bytes.len() as u64);
+    assert_eq!(
+        flac_receipt["bytes_written"]
+            .as_u64()
+            .expect("a byte count"),
+        flac_bytes.len() as u64
+    );
     // The product reads its own export back.
     let round_trip = spectral_request(
         root,
@@ -972,7 +1084,11 @@ fn status_and_reset_walk_the_session_lifecycle() {
     let source = fixture.display().to_string();
 
     // Before any edit, the status reports the decoded track and no session.
-    let fresh = spectral_request(root, &[&format!(r#"{{"action":"status","source":"{source}"}}"#)], &[]);
+    let fresh = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"status","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(fresh["action"], json!("status"));
     assert_eq!(fresh["session"], json!(Value::Null));
     assert_eq!(fresh["sample_rate"], json!(RATE));
@@ -997,10 +1113,20 @@ fn status_and_reset_walk_the_session_lifecycle() {
     assert_eq!(selection["high_hz"], json!(500.0));
     assert_eq!(selection["channel"], json!(0));
     let session_file = selected["session_file"].as_str().expect("a session file");
-    assert!(session_file.contains("spectral-editor"), "the session lives under its own folder: {session_file}");
-    assert!(Path::new(session_file).exists(), "the session file is written");
+    assert!(
+        session_file.contains("spectral-editor"),
+        "the session lives under its own folder: {session_file}"
+    );
+    assert!(
+        Path::new(session_file).exists(),
+        "the session file is written"
+    );
 
-    let with_session = spectral_request(root, &[&format!(r#"{{"action":"status","source":"{source}"}}"#)], &[]);
+    let with_session = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"status","source":"{source}"}}"#)],
+        &[],
+    );
     let session = &with_session["session"];
     assert!(session.is_object(), "the session is reported");
     assert_eq!(session["selection"]["start_ms"], json!(100.0));
@@ -1026,7 +1152,9 @@ fn status_and_reset_walk_the_session_lifecycle() {
         root,
         &[
             "--spectral-audio-editor",
-            &format!(r#"{{"action":"select","source":"{source}","start_ms":0,"end_ms":100,"channel":5}}"#),
+            &format!(
+                r#"{{"action":"select","source":"{source}","start_ms":0,"end_ms":100,"channel":5}}"#
+            ),
         ],
         &[],
     );
@@ -1036,13 +1164,28 @@ fn status_and_reset_walk_the_session_lifecycle() {
     );
 
     // Reset clears the session; a second reset has nothing left to clear.
-    let cleared = spectral_request(root, &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)], &[]);
+    let cleared = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(cleared["action"], json!("reset"));
     assert_eq!(cleared["cleared"], json!(true));
-    assert!(!Path::new(session_file).exists(), "the session file is removed");
-    let after_reset = spectral_request(root, &[&format!(r#"{{"action":"status","source":"{source}"}}"#)], &[]);
+    assert!(
+        !Path::new(session_file).exists(),
+        "the session file is removed"
+    );
+    let after_reset = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"status","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(after_reset["session"], json!(Value::Null));
-    let cleared_again = spectral_request(root, &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)], &[]);
+    let cleared_again = spectral_request(
+        root,
+        &[&format!(r#"{{"action":"reset","source":"{source}"}}"#)],
+        &[],
+    );
     assert_eq!(cleared_again["cleared"], json!(false));
 }
 
@@ -1076,13 +1219,19 @@ fn saved_defaults_and_environment_seed_the_settings() {
     // An explicit request field beats both.
     let explicit_run = spectral_request(
         root,
-        &[&format!(r#"{{"action":"analyze","source":"{source}","fft_size":8192}}"#)],
+        &[&format!(
+            r#"{{"action":"analyze","source":"{source}","fft_size":8192}}"#
+        )],
         &[],
     );
     assert_eq!(explicit_run["spectrogram"]["fft_size"], json!(8192));
 
     // The environment beats the saved setting and loses to a request field.
-    let env_run = spectral_request(root, &[&analyze()], &[("DISC_LIBRARY_SPECTRAL_AUDIO_EDITOR_FFT_SIZE", "1024")]);
+    let env_run = spectral_request(
+        root,
+        &[&analyze()],
+        &[("DISC_LIBRARY_SPECTRAL_AUDIO_EDITOR_FFT_SIZE", "1024")],
+    );
     assert_eq!(
         env_run["spectrogram"]["fft_size"],
         json!(1024),
@@ -1090,7 +1239,9 @@ fn saved_defaults_and_environment_seed_the_settings() {
     );
     let env_refused = spectral_request(
         root,
-        &[&format!(r#"{{"action":"analyze","source":"{source}","fft_size":2048}}"#)],
+        &[&format!(
+            r#"{{"action":"analyze","source":"{source}","fft_size":2048}}"#
+        )],
         &[("DISC_LIBRARY_SPECTRAL_AUDIO_EDITOR_FFT_SIZE", "1024")],
     );
     assert_eq!(
@@ -1120,9 +1271,19 @@ fn saved_defaults_and_environment_seed_the_settings() {
             "--settings-set must explain {rejected}: {error}"
         );
         let after = fs::read_to_string(&studio_json).expect("studio.json is readable");
-        assert_eq!(after, before, "the refused {rejected} does not poison studio.json");
+        assert_eq!(
+            after, before,
+            "the refused {rejected} does not poison studio.json"
+        );
     }
-    let power_of_two = cli_fails(root, &["--settings-set", r#"spectral_audio_editor={"fft_size":3000}"#], &[]);
+    let power_of_two = cli_fails(
+        root,
+        &[
+            "--settings-set",
+            r#"spectral_audio_editor={"fft_size":3000}"#,
+        ],
+        &[],
+    );
     assert!(
         power_of_two.contains("power of two"),
         "the non-power-of-two refusal names the rule: {power_of_two}"
@@ -1145,7 +1306,9 @@ fn saved_defaults_and_environment_seed_the_settings() {
         root,
         &[
             "--spectral-audio-editor",
-            &format!(r#"{{"action":"analyze","source":"{source}","fft_size":1024,"hop_size":2048}}"#),
+            &format!(
+                r#"{{"action":"analyze","source":"{source}","fft_size":1024,"hop_size":2048}}"#
+            ),
         ],
         &[],
     );
@@ -1238,8 +1401,17 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!([
-            "analyze", "select", "attenuate", "remove", "heal",
-            "undo", "redo", "preview", "export", "status", "reset",
+            "analyze",
+            "select",
+            "attenuate",
+            "remove",
+            "heal",
+            "undo",
+            "redo",
+            "preview",
+            "export",
+            "status",
+            "reset",
         ])
     );
     assert_eq!(
@@ -1248,17 +1420,27 @@ fn served_mcp_carries_the_operation() {
     );
     assert_eq!(schema["properties"]["fft_size"]["minimum"], json!(64));
     assert_eq!(schema["properties"]["hop_size"]["minimum"], json!(1));
-    assert_eq!(schema["properties"]["high_hz"]["exclusiveMinimum"], json!(0));
-    assert_eq!(schema["properties"]["spectrogram_columns"]["minimum"], json!(0));
-    assert!(schema["properties"]["spectrogram_columns"].get("maximum").is_none());
-    assert_eq!(schema["properties"]["spectrogram_rows"]["minimum"], json!(0));
-    assert!(schema["properties"]["spectrogram_rows"].get("maximum").is_none());
+    assert_eq!(
+        schema["properties"]["high_hz"]["exclusiveMinimum"],
+        json!(0)
+    );
+    assert_eq!(
+        schema["properties"]["spectrogram_columns"]["minimum"],
+        json!(0)
+    );
+    assert!(schema["properties"]["spectrogram_columns"]
+        .get("maximum")
+        .is_none());
+    assert_eq!(
+        schema["properties"]["spectrogram_rows"]["minimum"],
+        json!(0)
+    );
+    assert!(schema["properties"]["spectrogram_rows"]
+        .get("maximum")
+        .is_none());
 
     // Omitting the required `source` field is refused cleanly without breaking the server.
-    let missing_source = server.call(
-        "spectral_audio_editor",
-        json!({ "action": "analyze" }),
-    );
+    let missing_source = server.call("spectral_audio_editor", json!({ "action": "analyze" }));
     assert_eq!(missing_source["isError"], json!(true), "{missing_source}");
     assert!(missing_source.get("structuredContent").is_none());
 
@@ -1271,7 +1453,10 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(analyzed["isError"], json!(false), "{analyzed}");
     assert_eq!(analyzed["structuredContent"]["channels"], json!(2));
     assert_eq!(analyzed["structuredContent"]["frames"], json!(FRAMES));
-    assert_eq!(analyzed["structuredContent"]["spectrogram"]["fft_size"], json!(2048));
+    assert_eq!(
+        analyzed["structuredContent"]["spectrogram"]["fft_size"],
+        json!(2048)
+    );
 
     let full_res = server.call(
         "spectral_audio_editor",
@@ -1287,11 +1472,16 @@ fn served_mcp_carries_the_operation() {
     let full_spec = &full_res["structuredContent"]["spectrogram"];
     let frame_count = full_spec["frame_count"].as_u64().unwrap();
     let bin_count = full_spec["bin_count"].as_u64().unwrap();
-    assert!(frame_count > 128, "expected >128 frames at hop 256, got {frame_count}");
+    assert!(
+        frame_count > 128,
+        "expected >128 frames at hop 256, got {frame_count}"
+    );
     assert_eq!(bin_count, 1025);
     assert_eq!(full_spec["columns"], json!(frame_count));
     assert_eq!(full_spec["rows"], json!(bin_count));
-    let ch0_grid = full_spec["channels"][0]["magnitudes_db"].as_array().unwrap();
+    let ch0_grid = full_spec["channels"][0]["magnitudes_db"]
+        .as_array()
+        .unwrap();
     assert_eq!(ch0_grid.len() as u64, frame_count);
     assert_eq!(ch0_grid[0].as_array().unwrap().len() as u64, bin_count);
 
@@ -1427,7 +1617,10 @@ fn analyze_reports_true_silence_regions_and_spectrogram_magnitudes() {
         &[],
     );
     assert_eq!(
-        answer["silence_regions"].as_array().expect("silence_regions array").len(),
+        answer["silence_regions"]
+            .as_array()
+            .expect("silence_regions array")
+            .len(),
         0,
         "continuous audible tones must not be reported as silence: {}",
         answer["silence_regions"]
@@ -1435,7 +1628,10 @@ fn analyze_reports_true_silence_regions_and_spectrogram_magnitudes() {
     let spec = &answer["spectrogram"];
     let cols = spec["columns"].as_u64().expect("spectrogram columns") as usize;
     let rows = spec["rows"].as_u64().expect("spectrogram rows") as usize;
-    assert!(cols > 10 && rows > 16, "spectrogram grid dimensions {cols}x{rows}");
+    assert!(
+        cols > 10 && rows > 16,
+        "spectrogram grid dimensions {cols}x{rows}"
+    );
     let chs = spec["channels"].as_array().expect("spectrogram channels");
     assert_eq!(chs.len(), 2);
     let mid = cols / 2;
@@ -1506,7 +1702,11 @@ fn analyze_reports_true_silence_regions_and_spectrogram_magnitudes() {
         &[],
     );
     let regions = gapped["silence_regions"].as_array().unwrap();
-    assert_eq!(regions.len(), 1, "expected one 400 ms silent gap: {regions:?}");
+    assert_eq!(
+        regions.len(),
+        1,
+        "expected one 400 ms silent gap: {regions:?}"
+    );
     let start_ms = regions[0]["start_ms"].as_f64().unwrap();
     let end_ms = regions[0]["end_ms"].as_f64().unwrap();
     assert!((start_ms - 300.0).abs() < 5.0, "start_ms={start_ms}");
@@ -1616,8 +1816,14 @@ fn mono_cli_multicore_resolution_and_memory_budget_end_to_end() {
     assert_eq!(exported["streaming"], json!(true));
     assert_eq!(exported["wav_format"], json!("riff"));
     if host_cpus > 1 {
-        assert!(exported["compute"]["tasks"].as_u64().unwrap() > 1, "{exported}");
-        assert!(exported["compute"]["threads"].as_u64().unwrap() > 1, "{exported}");
+        assert!(
+            exported["compute"]["tasks"].as_u64().unwrap() > 1,
+            "{exported}"
+        );
+        assert!(
+            exported["compute"]["threads"].as_u64().unwrap() > 1,
+            "{exported}"
+        );
     }
     let (_, orig_ch, orig_samples) = read_wav(&mono_path);
     let (_, out_ch, out_samples) = read_wav(&out_wav);
@@ -1625,13 +1831,24 @@ fn mono_cli_multicore_resolution_and_memory_budget_end_to_end() {
     assert_eq!(out_ch, 1);
     let before = goertzel_power(&segment(&orig_samples[0], 500.0, 1300.0), RATE, 1500.0);
     let after = goertzel_power(&segment(&out_samples[0], 500.0, 1300.0), RATE, 1500.0);
-    assert!(after < before * 0.05, "mono CLI attenuation failed: {after} vs {before}");
+    assert!(
+        after < before * 0.05,
+        "mono CLI attenuation failed: {after} vs {before}"
+    );
 
     // 3. R16 memory budget enforcement through the real CLI: a tight Standard
     // ceiling refuses the uncapped analysis cleanly, and switching to YOLO lifts
     // software budget caps so the exact same command succeeds.
-    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"], &[]);
-    let _ = cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=65536"], &[]);
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.mode=standard"],
+        &[],
+    );
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=65536"],
+        &[],
+    );
     let refused = cli_fails(
         &data,
         &[

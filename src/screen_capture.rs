@@ -18,27 +18,27 @@
 //! crates/disc-os-ffi and the streaming plumbing in the existing capture
 //! pipeline.
 
-#[path = "capture/frame.rs"]
-pub mod frame;
-#[path = "settings.rs"]
-pub mod settings;
-#[path = "capture/analysis.rs"]
-pub mod analysis;
-#[path = "capture/config.rs"]
-pub mod config;
-#[path = "capture/automation.rs"]
-pub mod automation;
 #[path = "capture/ai.rs"]
 pub mod ai;
-#[path = "capture/upscale.rs"]
-pub mod upscale;
-#[path = "capture/replay.rs"]
-pub mod replay;
+#[path = "capture/analysis.rs"]
+pub mod analysis;
+#[path = "capture/automation.rs"]
+pub mod automation;
 #[path = "capture/basic.rs"]
 pub mod basic;
-#[path = "capture/studio.rs"]
-pub mod studio;
-#[path = "capture/engine.rs"]
-pub mod engine;
+#[path = "capture/config.rs"]
+pub mod config;
 #[path = "capture/e2e.rs"]
 pub mod e2e;
+#[path = "capture/engine.rs"]
+pub mod engine;
+#[path = "capture/frame.rs"]
+pub mod frame;
+#[path = "capture/replay.rs"]
+pub mod replay;
+#[path = "settings.rs"]
+pub mod settings;
+#[path = "capture/studio.rs"]
+pub mod studio;
+#[path = "capture/upscale.rs"]
+pub mod upscale;

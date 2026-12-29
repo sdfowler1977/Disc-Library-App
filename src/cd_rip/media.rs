@@ -384,7 +384,12 @@ impl ImageSegment {
     }
 
     /// Read `count` frames starting at `local_frame` inside this segment into `dest`.
-    fn read_local_frames(&mut self, local_frame: u64, count: u32, dest: &mut [u8]) -> Result<(), String> {
+    fn read_local_frames(
+        &mut self,
+        local_frame: u64,
+        count: u32,
+        dest: &mut [u8],
+    ) -> Result<(), String> {
         let wanted_bytes = checked_frame_bytes(u64::from(count), "disc image segment read")?;
         if dest.len() != wanted_bytes {
             return Err(format!(
@@ -403,12 +408,15 @@ impl ImageSegment {
             return Ok(());
         }
         let avail = (self.data_len - rel_byte_start).min(wanted_bytes as u64) as usize;
-        let seek_pos = self.data_offset.checked_add(rel_byte_start).ok_or_else(|| {
-            format!(
-                "cd_rip: seek position in {} overflows u64",
-                self.path.display()
-            )
-        })?;
+        let seek_pos = self
+            .data_offset
+            .checked_add(rel_byte_start)
+            .ok_or_else(|| {
+                format!(
+                    "cd_rip: seek position in {} overflows u64",
+                    self.path.display()
+                )
+            })?;
         self.file
             .seek(SeekFrom::Start(seek_pos))
             .map_err(|e| format!("Cannot seek in {}: {e}", self.path.display()))?;
@@ -457,7 +465,8 @@ fn inspect_wave_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
         file.read_exact(&mut chunk_hdr)
             .map_err(|e| format!("Cannot read WAVE chunk in {}: {e}", path.display()))?;
         let id = &chunk_hdr[0..4];
-        let size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+        let size =
+            u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
         let body = cursor + 8;
         if body.saturating_add(size) > file_len {
             return Err(format!(
@@ -479,7 +488,8 @@ fn inspect_wave_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
             let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
             let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
             let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
-            if audio_format != 1 || channels != 2 || sample_rate != 44_100 || bits_per_sample != 16 {
+            if audio_format != 1 || channels != 2 || sample_rate != 44_100 || bits_per_sample != 16
+            {
                 return Err(format!(
                     "the WAVE file {} must be 44100 Hz 16-bit stereo PCM for CD-DA (got format {audio_format}, {channels} ch, {sample_rate} Hz, {bits_per_sample}-bit)",
                     path.display()
@@ -499,7 +509,10 @@ fn inspect_wave_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
     }
 
     if !fmt_valid {
-        return Err(format!("the WAVE file {} is missing a fmt chunk", path.display()));
+        return Err(format!(
+            "the WAVE file {} is missing a fmt chunk",
+            path.display()
+        ));
     }
     data_span.ok_or_else(|| format!("the WAVE file {} is missing a data chunk", path.display()))
 }
@@ -550,7 +563,8 @@ fn inspect_aiff_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
         file.read_exact(&mut chunk_hdr)
             .map_err(|e| format!("Cannot read AIFF chunk in {}: {e}", path.display()))?;
         let id = &chunk_hdr[0..4];
-        let size = u32::from_be_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+        let size =
+            u32::from_be_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
         let body = cursor + 8;
         if body.saturating_add(size) > file_len {
             return Err(format!(
@@ -590,7 +604,8 @@ fn inspect_aiff_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
             let mut ssnd_hdr = [0u8; 8];
             file.read_exact(&mut ssnd_hdr)
                 .map_err(|e| format!("Cannot read AIFF SSND header of {}: {e}", path.display()))?;
-            let offset = u32::from_be_bytes([ssnd_hdr[0], ssnd_hdr[1], ssnd_hdr[2], ssnd_hdr[3]]) as u64;
+            let offset =
+                u32::from_be_bytes([ssnd_hdr[0], ssnd_hdr[1], ssnd_hdr[2], ssnd_hdr[3]]) as u64;
             let pcm_offset = body + 8 + offset;
             let pcm_len = size.saturating_sub(8 + offset);
             if pcm_len == 0 || pcm_len % 4 != 0 || pcm_offset + pcm_len > file_len {
@@ -605,7 +620,10 @@ fn inspect_aiff_cdda(file: &mut File, file_len: u64, path: &Path) -> Result<(u64
     }
 
     if !comm_valid {
-        return Err(format!("the AIFF file {} is missing a COMM chunk", path.display()));
+        return Err(format!(
+            "the AIFF file {} is missing a COMM chunk",
+            path.display()
+        ));
     }
     ssnd_span.ok_or_else(|| format!("the AIFF file {} is missing an SSND chunk", path.display()))
 }
@@ -642,12 +660,14 @@ impl ImageMedia {
         let base = cue_path.parent().unwrap_or_else(|| Path::new("."));
 
         let mut segments: Vec<ImageSegment> = Vec::new();
-        segments.try_reserve_exact(parsed.files.len()).map_err(|e| {
-            format!(
-                "cd_rip: cannot allocate image segment table for {}: {e}",
-                cue_path.display()
-            )
-        })?;
+        segments
+            .try_reserve_exact(parsed.files.len())
+            .map_err(|e| {
+                format!(
+                    "cd_rip: cannot allocate image segment table for {}: {e}",
+                    cue_path.display()
+                )
+            })?;
         let mut total_frames = 0u64;
         for cue_file in &parsed.files {
             let resolved = crate::disc_mastering::cdda::resolve_contained_cue_reference(
@@ -656,19 +676,25 @@ impl ImageMedia {
                 "FILE",
             )?;
             let segment = ImageSegment::open(resolved, cue_file.kind, total_frames)?;
-            total_frames = total_frames.checked_add(segment.frame_count).ok_or_else(|| {
-                format!(
-                    "cd_rip: total frame count of {} overflows u64",
-                    cue_path.display()
-                )
-            })?;
+            total_frames = total_frames
+                .checked_add(segment.frame_count)
+                .ok_or_else(|| {
+                    format!(
+                        "cd_rip: total frame count of {} overflows u64",
+                        cue_path.display()
+                    )
+                })?;
             segments.push(segment);
         }
 
         let cdt_path = match parsed.cdtext_file {
-            Some(name) => Some(crate::disc_mastering::cdda::resolve_contained_cue_reference(
-                base, &name, "CDTEXTFILE",
-            )?),
+            Some(name) => Some(
+                crate::disc_mastering::cdda::resolve_contained_cue_reference(
+                    base,
+                    &name,
+                    "CDTEXTFILE",
+                )?,
+            ),
             None => None,
         };
 
@@ -964,10 +990,12 @@ impl DriveMedia {
 
 impl CddaMedia for DriveMedia {
     fn toc(&mut self) -> Result<Toc, String> {
-        let header = self
-            .drive
-            .toc_header()
-            .map_err(|e| format!("Cannot read the table of contents of {}: {e}", self.device.display()))?;
+        let header = self.drive.toc_header().map_err(|e| {
+            format!(
+                "Cannot read the table of contents of {}: {e}",
+                self.device.display()
+            )
+        })?;
         if header.first_track == 0 || header.last_track < header.first_track {
             return Err(format!(
                 "{} reports no playable track range ({}..{})",
@@ -986,7 +1014,11 @@ impl CddaMedia for DriveMedia {
             })?;
             raw_entries.push((
                 entry.track,
-                msf_to_frame(entry.address.minute, entry.address.second, entry.address.frame),
+                msf_to_frame(
+                    entry.address.minute,
+                    entry.address.second,
+                    entry.address.frame,
+                ),
                 entry.is_audio(),
             ));
         }
@@ -1042,9 +1074,12 @@ impl CddaMedia for DriveMedia {
             ));
         }
         let address = checked_frame_to_msf(frame)?;
-        self.drive
-            .read_audio(address, frames, dest)
-            .map_err(|e| format!("cd_rip: cannot read the audio of {}: {e}", self.device.display()))?;
+        self.drive.read_audio(address, frames, dest).map_err(|e| {
+            format!(
+                "cd_rip: cannot read the audio of {}: {e}",
+                self.device.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -1274,9 +1309,9 @@ fn parse_cue(sheet: &str) -> Result<CueSheet, String> {
                     "cd_rip: the CUE sheet INDEX {index_num} is outside 00..=99"
                 ));
             }
-            let addr = parts
-                .next()
-                .ok_or_else(|| format!("the CUE sheet INDEX line is missing an address: {line:?}"))?;
+            let addr = parts.next().ok_or_else(|| {
+                format!("the CUE sheet INDEX line is missing an address: {line:?}")
+            })?;
             let track = current_track.ok_or_else(|| {
                 format!("the CUE sheet has an INDEX {index_num:02} before any track")
             })?;
@@ -1349,10 +1384,13 @@ fn strip_cue_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 fn split_cue_name(rest: &str) -> Result<(String, String), String> {
     let rest = rest.trim();
     let (name, kind) = if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped
-            .find('"')
-            .ok_or_else(|| format!("the CUE sheet names a file without a closing quote: {rest:?}"))?;
-        (stripped[..end].to_owned(), stripped[end + 1..].trim().to_owned())
+        let end = stripped.find('"').ok_or_else(|| {
+            format!("the CUE sheet names a file without a closing quote: {rest:?}")
+        })?;
+        (
+            stripped[..end].to_owned(),
+            stripped[end + 1..].trim().to_owned(),
+        )
     } else {
         let mut parts = rest.split_whitespace();
         let name = parts.next().unwrap_or_default().to_owned();
@@ -1377,19 +1415,23 @@ fn unquote(value: &str) -> &str {
 fn cue_msf_to_frame(value: &str) -> Result<u64, String> {
     let parts: Vec<&str> = value.trim().split(':').collect();
     if parts.len() != 3 {
-        return Err(format!("the CUE sheet holds the address {value:?}, which is not MM:SS:FF"));
+        return Err(format!(
+            "the CUE sheet holds the address {value:?}, which is not MM:SS:FF"
+        ));
     }
-    let minute: u64 = parts[0]
-        .parse()
-        .map_err(|_| format!("the CUE sheet holds the address {value:?}, whose minutes are not a number"))?;
-    let second: u64 = parts[1]
-        .parse()
-        .map_err(|_| format!("the CUE sheet holds the address {value:?}, whose seconds are not a number"))?;
-    let frame: u64 = parts[2]
-        .parse()
-        .map_err(|_| format!("the CUE sheet holds the address {value:?}, whose frames are not a number"))?;
+    let minute: u64 = parts[0].parse().map_err(|_| {
+        format!("the CUE sheet holds the address {value:?}, whose minutes are not a number")
+    })?;
+    let second: u64 = parts[1].parse().map_err(|_| {
+        format!("the CUE sheet holds the address {value:?}, whose seconds are not a number")
+    })?;
+    let frame: u64 = parts[2].parse().map_err(|_| {
+        format!("the CUE sheet holds the address {value:?}, whose frames are not a number")
+    })?;
     if second >= 60 || frame >= 75 {
-        return Err(format!("the CUE sheet holds the address {value:?}, which is out of range"));
+        return Err(format!(
+            "the CUE sheet holds the address {value:?}, which is out of range"
+        ));
     }
     minute
         .checked_mul(60 * 75)
@@ -1474,12 +1516,27 @@ FILE \"track02.bin\" MOTOROLA
         assert_eq!(parsed.files[0].kind, CueFileKind::Wave);
         assert_eq!(parsed.files[1].name, "track02.bin");
         assert_eq!(parsed.files[1].kind, CueFileKind::Motorola);
-        assert_eq!(parsed.tracks[0].index01(), CuePosition { file_index: 0, frame: 0 });
+        assert_eq!(
+            parsed.tracks[0].index01(),
+            CuePosition {
+                file_index: 0,
+                frame: 0
+            }
+        );
         assert_eq!(
             parsed.tracks[1].index00(),
-            Some(CuePosition { file_index: 0, frame: 375 })
+            Some(CuePosition {
+                file_index: 0,
+                frame: 375
+            })
         );
-        assert_eq!(parsed.tracks[1].index01(), CuePosition { file_index: 1, frame: 0 });
+        assert_eq!(
+            parsed.tracks[1].index01(),
+            CuePosition {
+                file_index: 1,
+                frame: 0
+            }
+        );
     }
 
     #[test]

@@ -33,8 +33,8 @@
 //! Pure policy and accounting: no rendering, no unsafe.
 
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static BUDGET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
@@ -384,9 +384,8 @@ pub fn measure_accelerators_from(
             disc_os_ffi::accel::MemoryBacking::Device
         ) {
             total = total.saturating_add(accelerator.device_bytes);
-            available = available.saturating_add(
-                accelerator.available_bytes.min(accelerator.device_bytes),
-            );
+            available =
+                available.saturating_add(accelerator.available_bytes.min(accelerator.device_bytes));
         }
     }
     capacity.accelerator_total = total;
@@ -525,7 +524,10 @@ impl BudgetPolicy {
         } else {
             share(self.mode, self.reserve, total)
         };
-        self.ceiling.bytes().unwrap_or(UNBOUNDED_CEILING).min(allowance)
+        self.ceiling
+            .bytes()
+            .unwrap_or(UNBOUNDED_CEILING)
+            .min(allowance)
     }
 
     /// Whether the ceiling in force bounds the resident system memory at all.
@@ -729,13 +731,17 @@ fn shared_config_cell() -> &'static Mutex<BudgetConfig> {
 
 /// The budget configuration the process is running under.
 pub fn shared_config() -> BudgetConfig {
-    *shared_config_cell().lock().unwrap_or_else(|e| e.into_inner())
+    *shared_config_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Replace the budget configuration the process runs under and return the
 /// configuration that was in force.
 pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
-    let mut cell = shared_config_cell().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cell = shared_config_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let previous = std::mem::replace(&mut *cell, config);
     SHARED_RESOURCE_MODE.store(encode_resource_mode(config.mode), Ordering::Release);
     disc_os_ffi::compute::set_shared_memory_mode(match config.mode {
@@ -835,7 +841,9 @@ pub fn capture_ring_budget(policy: &BudgetPolicy, default_budget: u64) -> u64 {
         Ceiling::Bytes(_) => policy.system_ceiling().max(1),
         Ceiling::Uncapped => match policy.mode {
             ResourceMode::Standard => default_budget.min(policy.system_ceiling()),
-            ResourceMode::Performance => default_budget.saturating_mul(2).min(policy.system_ceiling()),
+            ResourceMode::Performance => default_budget
+                .saturating_mul(2)
+                .min(policy.system_ceiling()),
             ResourceMode::Yolo => UNBOUNDED_CEILING,
         },
         Ceiling::Auto => {
@@ -928,11 +936,8 @@ pub fn cached_shared_status() -> BudgetStatus {
     let fresh_system = measure_system();
     let cached_accels = disc_os_ffi::accel::cached_accelerators();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    let merged = merged_cached_host_capacity(
-        ledger.capacity(),
-        fresh_system,
-        cached_accels.as_deref(),
-    );
+    let merged =
+        merged_cached_host_capacity(ledger.capacity(), fresh_system, cached_accels.as_deref());
     ledger.refresh_host_capacity(merged);
     ledger.status()
 }
@@ -1702,7 +1707,11 @@ impl HostMemoryLease {
     /// Atomically grow this live reservation by `additional_bytes` after
     /// verifying that `additional_bytes + unreserved_resident` fits within
     /// the remaining R16 headroom (lifted in YOLO mode).
-    pub fn expand(&mut self, additional_bytes: u64, unreserved_resident: u64) -> Result<(), String> {
+    pub fn expand(
+        &mut self,
+        additional_bytes: u64,
+        unreserved_resident: u64,
+    ) -> Result<(), String> {
         if additional_bytes == 0 {
             return Ok(());
         }
@@ -2041,7 +2050,6 @@ impl ResidencyLedger {
         });
         Ok(id)
     }
-
 }
 
 #[derive(Clone, Debug)]
@@ -2490,9 +2498,13 @@ impl ResidencyLedger {
     }
 
     fn evict_lru(&mut self) -> Option<String> {
-        let oldest = self.entries.iter().enumerate()
+        let oldest = self
+            .entries
+            .iter()
+            .enumerate()
             .filter(|(_, entry)| !entry.pinned)
-            .min_by_key(|(_, entry)| (entry.last_used, entry.order))?.0;
+            .min_by_key(|(_, entry)| (entry.last_used, entry.order))?
+            .0;
         Some(self.entries.remove(oldest).name)
     }
 
@@ -2593,8 +2605,10 @@ mod tests {
         for total in [1, 8, 32, 128, 1024] {
             for reserve in [0, 1, 2, 8, 64] {
                 let cap = capacity(total * GIB);
-                let standard = BudgetPolicy::with_reserve(ResourceMode::Standard, cap, reserve * GIB);
-                let performance = BudgetPolicy::with_reserve(ResourceMode::Performance, cap, reserve * GIB);
+                let standard =
+                    BudgetPolicy::with_reserve(ResourceMode::Standard, cap, reserve * GIB);
+                let performance =
+                    BudgetPolicy::with_reserve(ResourceMode::Performance, cap, reserve * GIB);
                 assert!(
                     performance.system_ceiling() >= standard.system_ceiling(),
                     "{total} GB reserve {reserve} GB: {} < {}",
@@ -2789,7 +2803,11 @@ mod tests {
 
     #[test]
     fn concurrent_reservations_cannot_reuse_the_same_available_memory() {
-        for mode in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo] {
+        for mode in [
+            ResourceMode::Standard,
+            ResourceMode::Performance,
+            ResourceMode::Yolo,
+        ] {
             let cap = MemoryCapacity::new(1000, 100, 0, 0, false);
             let policy = BudgetPolicy::with_reserve(mode, cap, 0);
             let mut ledger = ResidencyLedger::new(policy);
@@ -2914,9 +2932,7 @@ mod tests {
         let policy = BudgetPolicy::new(ResourceMode::Standard, unified);
         assert_eq!(policy.combined_ceiling(), 16 * GIB);
         let mut ledger = ResidencyLedger::new(policy);
-        assert!(ledger
-            .load("decode-engine", 10 * GIB, 0)
-            .is_ok());
+        assert!(ledger.load("decode-engine", 10 * GIB, 0).is_ok());
         // 10 GB system plus 8 GB accelerator is 18 GB over one 16 GB pool:
         // the load evicts what is there and counts the bytes once.
         let report = ledger.load("gpu-buffer", 0, 8 * GIB).unwrap();
@@ -2935,7 +2951,9 @@ mod tests {
         assert_eq!(ledger.resident_accelerator(), 8 * GIB);
         // A combined load still respects the single-pool ceiling.
         let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, unified));
-        let failure = ledger.load("whole-pipeline", 12 * GIB, 6 * GIB).unwrap_err();
+        let failure = ledger
+            .load("whole-pipeline", 12 * GIB, 6 * GIB)
+            .unwrap_err();
         assert_eq!(failure.binding, BudgetBinding::Unified);
         assert_eq!(failure.ceiling, 16 * GIB);
         assert_eq!(failure.resident, 0);
@@ -2943,7 +2961,10 @@ mod tests {
 
     #[test]
     fn ledger_enforces_standard_budget_and_evicts_least_recently_used() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
         assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
         assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
         // Exactly at the 16 GB ceiling.
@@ -2964,7 +2985,10 @@ mod tests {
 
     #[test]
     fn oversized_module_fails_atomically() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
         assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
         assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
         assert!(ledger.load("charlie", 1 * GIB, 0).is_ok());
@@ -2981,7 +3005,11 @@ mod tests {
         );
         // The failed attempt disturbed nothing.
         assert_eq!(ledger.resident_system(), 9 * GIB);
-        let names: Vec<String> = ledger.resident_modules().into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = ledger
+            .resident_modules()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
         assert_eq!(names, vec!["bravo".to_owned(), "charlie".to_owned()]);
         // The budget still works afterwards.
         assert!(ledger.load("small", 4 * GIB, 0).is_ok());
@@ -2990,7 +3018,10 @@ mod tests {
 
     #[test]
     fn performance_budget_admits_more_and_switching_back_enforces() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Performance, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Performance,
+            capacity(32 * GIB),
+        ));
         assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
         assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
         assert!(ledger.load("charlie", 8 * GIB, 0).is_ok());
@@ -3005,7 +3036,11 @@ mod tests {
         assert_eq!(mode.evicted, vec!["bravo".to_owned()]);
         assert_eq!(mode.resident_system, 16 * GIB);
         assert_eq!(mode.ceiling_system, 16 * GIB);
-        let names: Vec<String> = ledger.resident_modules().into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = ledger
+            .resident_modules()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
         assert_eq!(names, vec!["charlie".to_owned(), "delta".to_owned()]);
     }
 
@@ -3032,7 +3067,10 @@ mod tests {
 
     #[test]
     fn zero_footprint_module_loads() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
         let report = ledger.load("pure-computation", 0, 0).unwrap();
         assert_eq!(report.resident_system, 0);
         assert_eq!(report.resident_accelerator, 0);
@@ -3043,15 +3081,33 @@ mod tests {
 
     #[test]
     fn mode_parse_and_label() {
-        assert_eq!(ResourceMode::parse("standard"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse("STANDARD"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse("  performance "), Some(ResourceMode::Performance));
-        assert_eq!(ResourceMode::parse("PERFORMANCE"), Some(ResourceMode::Performance));
+        assert_eq!(
+            ResourceMode::parse("standard"),
+            Some(ResourceMode::Standard)
+        );
+        assert_eq!(
+            ResourceMode::parse("STANDARD"),
+            Some(ResourceMode::Standard)
+        );
+        assert_eq!(
+            ResourceMode::parse("  performance "),
+            Some(ResourceMode::Performance)
+        );
+        assert_eq!(
+            ResourceMode::parse("PERFORMANCE"),
+            Some(ResourceMode::Performance)
+        );
         assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse(""), None);
         assert_eq!(ResourceMode::parse("economy"), None);
-        assert_eq!(ResourceMode::parse_strict("standard"), Some(ResourceMode::Standard));
-        assert_eq!(ResourceMode::parse_strict("performance"), Some(ResourceMode::Performance));
+        assert_eq!(
+            ResourceMode::parse_strict("standard"),
+            Some(ResourceMode::Standard)
+        );
+        assert_eq!(
+            ResourceMode::parse_strict("performance"),
+            Some(ResourceMode::Performance)
+        );
         assert_eq!(ResourceMode::parse_strict("yolo"), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse_strict("YOLO"), None);
         assert_eq!(ResourceMode::parse_strict("Standard"), None);
@@ -3090,7 +3146,10 @@ mod tests {
 
     #[test]
     fn capacity_and_reserve_changes_enforce() {
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
         assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
         assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
         // A smaller measured system evicts down to the new half.
@@ -3099,7 +3158,10 @@ mod tests {
         assert_eq!(report.resident_system, 8 * GIB);
         assert_eq!(report.ceiling_system, 8 * GIB);
         // A larger reservation in Performance lowers the ceiling to Standard.
-        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Performance, capacity(32 * GIB)));
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Performance,
+            capacity(32 * GIB),
+        ));
         assert!(ledger.load("alpha", 20 * GIB, 0).is_ok());
         let report = ledger.set_reserve(20 * GIB);
         assert_eq!(report.ceiling_system, 16 * GIB);
@@ -3291,7 +3353,10 @@ mod tests {
         assert_eq!(parse_meminfo("MemAvailable: 1000 kB\n"), None);
         assert_eq!(parse_meminfo(""), None);
         // Malformed values mean unmeasured.
-        assert_eq!(parse_meminfo("MemTotal: abc kB\nMemAvailable: 5 kB\n"), None);
+        assert_eq!(
+            parse_meminfo("MemTotal: abc kB\nMemAvailable: 5 kB\n"),
+            None
+        );
         // Whitespace and extra fields are tolerated.
         assert_eq!(
             parse_meminfo("MemAvailable:512 kB\nMemTotal:1024 kB\nHugePages_Total: 0\n"),
@@ -3359,12 +3424,8 @@ mod tests {
         let host = MemoryCapacity::new(32 * GIB, 20 * GIB, 8 * GIB, 6 * GIB, false);
         // Even with an explicit 1-byte ceiling and 4 GiB reserve configured,
         // YOLO lifts all software memory ceilings and software reserve.
-        let yolo_policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Yolo,
-            host,
-            4 * GIB,
-            Ceiling::Bytes(1),
-        );
+        let yolo_policy =
+            BudgetPolicy::with_ceiling(ResourceMode::Yolo, host, 4 * GIB, Ceiling::Bytes(1));
         assert_eq!(yolo_policy.system_ceiling(), UNBOUNDED_CEILING);
         assert_eq!(yolo_policy.accelerator_ceiling(), UNBOUNDED_CEILING);
         assert_eq!(yolo_policy.combined_ceiling(), UNBOUNDED_CEILING);
@@ -3399,7 +3460,10 @@ mod tests {
         assert_eq!(yolo_limits.io_chunk_bytes, YOLO_DELIVERY_CHUNK_BYTES);
         assert_eq!(yolo_limits.replay_ring_bytes, UNBOUNDED_CEILING);
         assert_eq!(yolo_limits.parallel_encodes, host_cpu_cores());
-        assert_eq!(delivery_chunk_bytes(&yolo_policy, 1 << 20), YOLO_DELIVERY_CHUNK_BYTES);
+        assert_eq!(
+            delivery_chunk_bytes(&yolo_policy, 1 << 20),
+            YOLO_DELIVERY_CHUNK_BYTES
+        );
 
         // Explicit runtime compute.parallel_encodes override is honored without an artificial cap.
         let requested = host_cpu_cores().saturating_add(5);
@@ -3427,19 +3491,18 @@ mod tests {
         assert_eq!(back.mode, ResourceMode::Standard);
         assert_eq!(back.ceiling_system, 16 * GIB);
         assert_eq!(back.ceiling_accelerator, 4 * GIB);
-        assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
+        assert_eq!(
+            back.evicted,
+            vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]
+        );
         assert_eq!(ledger.resident_total(), 0);
     }
 
     #[test]
     fn ledger_host_delta_reservations_enforce_ceilings_atomically() {
         let cap = MemoryCapacity::new(2000, 1500, 0, 0, false);
-        let policy = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            cap,
-            0,
-            Ceiling::Bytes(1000),
-        );
+        let policy =
+            BudgetPolicy::with_ceiling(ResourceMode::Standard, cap, 0, Ceiling::Bytes(1000));
         let mut ledger = ResidencyLedger::new(policy);
         let id = ledger.reserve_dispatch(&policy, 600, None).unwrap();
         assert_eq!(ledger.dispatch_host_bytes(), 600);

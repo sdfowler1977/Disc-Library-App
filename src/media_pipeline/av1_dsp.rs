@@ -6,11 +6,10 @@
 #![allow(dead_code)]
 
 use disc_os_ffi::vulkan_video::av1::{
-    StdVideoAV1CDEF, StdVideoAV1LoopFilter, StdVideoAV1LoopFilterFlags,
-    StdVideoAV1LoopRestoration, StdVideoAV1Segmentation,
-    STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE, STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_SGRPROJ,
-    STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER, STD_VIDEO_AV1_INTERPOLATION_FILTER_BILINEAR,
-    STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP_SHARP,
+    StdVideoAV1CDEF, StdVideoAV1LoopFilter, StdVideoAV1LoopFilterFlags, StdVideoAV1LoopRestoration,
+    StdVideoAV1Segmentation, STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE,
+    STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_SGRPROJ, STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER,
+    STD_VIDEO_AV1_INTERPOLATION_FILTER_BILINEAR, STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP_SHARP,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP_SMOOTH,
 };
 
@@ -181,12 +180,8 @@ pub const TX_WIDTH: [usize; 19] = [
 pub const TX_HEIGHT: [usize; 19] = [
     4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16,
 ];
-pub const TX_WIDTH_LOG2: [usize; 19] = [
-    2, 3, 4, 5, 6, 2, 3, 3, 4, 4, 5, 5, 6, 2, 4, 3, 5, 4, 6,
-];
-pub const TX_HEIGHT_LOG2: [usize; 19] = [
-    2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4,
-];
+pub const TX_WIDTH_LOG2: [usize; 19] = [2, 3, 4, 5, 6, 2, 3, 3, 4, 4, 5, 5, 6, 2, 4, 3, 5, 4, 6];
+pub const TX_HEIGHT_LOG2: [usize; 19] = [2, 3, 4, 5, 6, 3, 2, 4, 3, 5, 4, 6, 5, 4, 2, 5, 3, 6, 4];
 pub const TX_SIZE_SQR: [usize; 19] = [
     TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_64X64, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_16X16,
     TX_16X16, TX_32X32, TX_32X32, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_16X16, TX_16X16,
@@ -201,19 +196,18 @@ pub const ADJUSTED_TX_SIZE: [usize; 19] = [
 ];
 pub const MAX_TX_SIZE_RECT: [usize; 22] = [
     TX_4X4, TX_4X8, TX_8X4, TX_8X8, TX_8X16, TX_16X8, TX_16X16, TX_16X32, TX_32X16, TX_32X32,
-    TX_32X64, TX_64X32, TX_64X64, TX_64X64, TX_64X64, TX_64X64, TX_4X16, TX_16X4, TX_8X32,
-    TX_32X8, TX_16X64, TX_64X16,
+    TX_32X64, TX_64X32, TX_64X64, TX_64X64, TX_64X64, TX_64X64, TX_4X16, TX_16X4, TX_8X32, TX_32X8,
+    TX_16X64, TX_64X16,
 ];
 pub const MAX_TX_DEPTH: [usize; 22] = [
     0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 2, 2, 3, 3, 4, 4,
 ];
 pub const SPLIT_TX_SIZE: [usize; 19] = [
-    TX_4X4, TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_16X16,
-    TX_16X16, TX_32X32, TX_32X32, TX_4X8, TX_8X4, TX_8X16, TX_16X8, TX_16X32, TX_32X16,
+    TX_4X4, TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_4X4, TX_4X4, TX_8X8, TX_8X8, TX_16X16, TX_16X16,
+    TX_32X32, TX_32X32, TX_4X8, TX_8X4, TX_8X16, TX_16X8, TX_16X32, TX_32X16,
 ];
-pub const TRANSFORM_ROW_SHIFT: [u32; 19] = [
-    0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
-];
+pub const TRANSFORM_ROW_SHIFT: [u32; 19] =
+    [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2];
 
 /// Find `TxSize` matching exact pixel `(w, h)`.
 #[inline]
@@ -282,9 +276,8 @@ pub const TX_CLASS_2D: usize = 0;
 pub const TX_CLASS_HORIZ: usize = 1;
 pub const TX_CLASS_VERT: usize = 2;
 
-pub const TX_TYPE_INTRA_INV_SET1: [u8; 7] = [
-    IDTX, DCT_DCT, V_DCT, H_DCT, ADST_ADST, ADST_DCT, DCT_ADST,
-];
+pub const TX_TYPE_INTRA_INV_SET1: [u8; 7] =
+    [IDTX, DCT_DCT, V_DCT, H_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
 pub const TX_TYPE_INTRA_INV_SET2: [u8; 5] = [IDTX, DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
 pub const TX_TYPE_INTER_INV_SET1: [u8; 16] = [
     IDTX,
@@ -574,11 +567,10 @@ pub fn floor_log2(x: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 const COS128_LOOKUP: [i32; 65] = [
-    4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857,
-    3822, 3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349, 3290, 3229, 3166, 3102,
-    3035, 2967, 2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359, 2276, 2191, 2106, 2019, 1931,
-    1842, 1751, 1660, 1567, 1474, 1380, 1285, 1189, 1092, 995, 897, 799, 700, 601, 501, 401, 301,
-    201, 101, 0,
+    4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822,
+    3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349, 3290, 3229, 3166, 3102, 3035, 2967,
+    2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359, 2276, 2191, 2106, 2019, 1931, 1842, 1751, 1660,
+    1567, 1474, 1380, 1285, 1189, 1092, 995, 897, 799, 700, 601, 501, 401, 301, 201, 101, 0,
 ];
 
 #[inline]
@@ -1034,7 +1026,11 @@ pub fn reconstruct_tx_block(
     let dq_min = -(1i32 << (7 + u32::from(bit_depth)));
 
     let rect_scale = log2_w.abs_diff(log2_h) == 1;
-    let row_shift = if lossless { 0 } else { TRANSFORM_ROW_SHIFT[tx_sz] };
+    let row_shift = if lossless {
+        0
+    } else {
+        TRANSFORM_ROW_SHIFT[tx_sz]
+    };
     let col_shift = if lossless { 0 } else { 4 };
     let row_clamp_r = u32::from(bit_depth) + 8;
     let col_clamp_r = (u32::from(bit_depth) + 6).max(16);
@@ -1153,9 +1149,9 @@ pub const MODE_TO_ANGLE: [i32; 13] = [0, 90, 180, 45, 135, 113, 157, 203, 67, 0,
 
 const DR_INTRA_DERIVATIVE: [i32; 90] = [
     0, 0, 0, 1023, 0, 0, 547, 0, 0, 372, 0, 0, 0, 0, 273, 0, 0, 215, 0, 0, 178, 0, 0, 151, 0, 0,
-    132, 0, 0, 116, 0, 0, 102, 0, 0, 0, 90, 0, 0, 80, 0, 0, 71, 0, 0, 64, 0, 0, 57, 0, 0, 51, 0,
-    0, 45, 0, 0, 0, 40, 0, 0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19, 0, 0, 15, 0, 0, 0, 0,
-    11, 0, 0, 7, 0, 0, 3, 0, 0,
+    132, 0, 0, 116, 0, 0, 102, 0, 0, 0, 90, 0, 0, 80, 0, 0, 71, 0, 0, 64, 0, 0, 57, 0, 0, 51, 0, 0,
+    45, 0, 0, 0, 40, 0, 0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19, 0, 0, 15, 0, 0, 0, 0, 11, 0,
+    0, 7, 0, 0, 3, 0, 0,
 ];
 
 const INTRA_FILTER_TAPS: [[[i32; 7]; 8]; 5] = [
@@ -1602,10 +1598,8 @@ pub fn predict_intra_plane(
             let wy = smooth_weights(h, r);
             for c in 0..w {
                 let wx = smooth_weights(w, c);
-                let p = wy * above[2 + c]
-                    + (256 - wy) * below
-                    + wx * left[2 + r]
-                    + (256 - wx) * right;
+                let p =
+                    wy * above[2 + c] + (256 - wy) * below + wx * left[2 + r] + (256 - wx) * right;
                 pred[r * w + c] = round2(p, 9) as u16;
             }
         }
@@ -1957,52 +1951,52 @@ pub fn apply_av1_loop_filter(
         .flags
         .get(StdVideoAV1LoopFilterFlags::LOOP_FILTER_DELTA_ENABLED);
 
-    let adaptive_strength = |row: usize, col: usize, plane: usize, pass: usize| -> (i32, i32, i32, i32) {
-        let idx = row * meta.mi_cols + col;
-        let segment = usize::from(meta.segment_ids[idx]);
-        let r_ref = usize::from(meta.ref_frames_0[idx]);
-        let mode = meta.y_modes[idx];
-        let mode_type = usize::from(
-            mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV,
-        );
-        let i = if plane == 0 { pass } else { plane + 1 };
-        let delta_lf = if delta_lf_multi {
-            i32::from(meta.delta_lfs[idx][i])
-        } else {
-            i32::from(meta.delta_lfs[idx][0])
-        };
-        let mut lvl = (delta_lf + i32::from(lf.loop_filter_level[i])).clamp(0, 63);
-        let feature = 1 + i; // SEG_LVL_ALT_LF_Y_V = 1
-        if seg_enabled && (seg.feature_enabled[segment] & (1u8 << feature)) != 0 {
-            lvl = (lvl + i32::from(seg.feature_data[segment][feature])).clamp(0, 63);
-        }
-        if lf_delta_en {
-            let n_shift = lvl >> 5;
-            if r_ref == 0 {
-                lvl += i32::from(lf.loop_filter_ref_deltas[0]) << n_shift;
+    let adaptive_strength =
+        |row: usize, col: usize, plane: usize, pass: usize| -> (i32, i32, i32, i32) {
+            let idx = row * meta.mi_cols + col;
+            let segment = usize::from(meta.segment_ids[idx]);
+            let r_ref = usize::from(meta.ref_frames_0[idx]);
+            let mode = meta.y_modes[idx];
+            let mode_type =
+                usize::from(mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV);
+            let i = if plane == 0 { pass } else { plane + 1 };
+            let delta_lf = if delta_lf_multi {
+                i32::from(meta.delta_lfs[idx][i])
             } else {
-                lvl += (i32::from(lf.loop_filter_ref_deltas[r_ref.min(7)]) << n_shift)
-                    + (i32::from(lf.loop_filter_mode_deltas[mode_type]) << n_shift);
+                i32::from(meta.delta_lfs[idx][0])
+            };
+            let mut lvl = (delta_lf + i32::from(lf.loop_filter_level[i])).clamp(0, 63);
+            let feature = 1 + i; // SEG_LVL_ALT_LF_Y_V = 1
+            if seg_enabled && (seg.feature_enabled[segment] & (1u8 << feature)) != 0 {
+                lvl = (lvl + i32::from(seg.feature_data[segment][feature])).clamp(0, 63);
             }
-            lvl = lvl.clamp(0, 63);
-        }
-        let sharp = i32::from(lf.loop_filter_sharpness);
-        let shift = if sharp > 4 {
-            2
-        } else if sharp > 0 {
-            1
-        } else {
-            0
+            if lf_delta_en {
+                let n_shift = lvl >> 5;
+                if r_ref == 0 {
+                    lvl += i32::from(lf.loop_filter_ref_deltas[0]) << n_shift;
+                } else {
+                    lvl += (i32::from(lf.loop_filter_ref_deltas[r_ref.min(7)]) << n_shift)
+                        + (i32::from(lf.loop_filter_mode_deltas[mode_type]) << n_shift);
+                }
+                lvl = lvl.clamp(0, 63);
+            }
+            let sharp = i32::from(lf.loop_filter_sharpness);
+            let shift = if sharp > 4 {
+                2
+            } else if sharp > 0 {
+                1
+            } else {
+                0
+            };
+            let limit = if sharp > 0 {
+                (lvl >> shift).clamp(1, 9 - sharp)
+            } else {
+                (lvl >> shift).max(1)
+            };
+            let blimit = 2 * (lvl + 2) + limit;
+            let thresh = lvl >> 4;
+            (lvl, limit, blimit, thresh)
         };
-        let limit = if sharp > 0 {
-            (lvl >> shift).clamp(1, 9 - sharp)
-        } else {
-            (lvl >> shift).max(1)
-        };
-        let blimit = 2 * (lvl + 2) + limit;
-        let thresh = lvl >> 4;
-        (lvl, limit, blimit, thresh)
-    };
 
     let num_planes = if mono_chrome { 1 } else { 3 };
     for plane in 0..num_planes {
@@ -2345,12 +2339,14 @@ pub fn try_vec_filled<T: Clone>(value: T, len: usize, label: &str) -> Result<Vec
 pub fn try_clone_planes(src: &[Vec<u16>; 3], label: &str) -> Result<[Vec<u16>; 3], String> {
     let mut out = [Vec::new(), Vec::new(), Vec::new()];
     for plane in 0..3 {
-        out[plane].try_reserve_exact(src[plane].len()).map_err(|_| {
-            format!(
-                "Memory allocation failed for {label} plane {plane} ({} samples)",
-                src[plane].len()
-            )
-        })?;
+        out[plane]
+            .try_reserve_exact(src[plane].len())
+            .map_err(|_| {
+                format!(
+                    "Memory allocation failed for {label} plane {plane} ({} samples)",
+                    src[plane].len()
+                )
+            })?;
         out[plane].extend_from_slice(&src[plane]);
     }
     Ok(out)
@@ -2413,7 +2409,11 @@ pub fn apply_av1_cdef(
                     let y_pri_raw = i32::from(cdef.cdef_y_pri_strength[idx]);
                     let y_sec_raw = {
                         let s = i32::from(cdef.cdef_y_sec_strength[idx]);
-                        if s == 3 { 4 } else { s }
+                        if s == 3 {
+                            4
+                        } else {
+                            s
+                        }
                     };
                     let uv_pri_raw = if mono_chrome {
                         0
@@ -2424,7 +2424,11 @@ pub fn apply_av1_cdef(
                         0
                     } else {
                         let s = i32::from(cdef.cdef_uv_sec_strength[idx]);
-                        if s == 3 { 4 } else { s }
+                        if s == 3 {
+                            4
+                        } else {
+                            s
+                        }
                     };
 
                     if y_pri_raw != 0 || y_sec_raw != 0 || uv_pri_raw != 0 || uv_sec_raw != 0 {
@@ -3004,7 +3008,11 @@ fn lr_sgrproj_box(
 
     let mut f = vec![0i32; bw * bh];
     for i in 0..bh {
-        let shift = if pass == 0 && (i & 1) != 0 { 4u32 } else { 5u32 };
+        let shift = if pass == 0 && (i & 1) != 0 {
+            4u32
+        } else {
+            5u32
+        };
         for j in 0..bw {
             let mut a = 0i64;
             let mut b = 0i64;
@@ -3012,7 +3020,11 @@ fn lr_sgrproj_box(
                 for dx in 0..3usize {
                     let weight = if pass == 0 {
                         if ((i + dy).wrapping_sub(1) & 1) != 0 {
-                            if dx == 1 { 6 } else { 5 }
+                            if dx == 1 {
+                                6
+                            } else {
+                                5
+                            }
                         } else {
                             0
                         }

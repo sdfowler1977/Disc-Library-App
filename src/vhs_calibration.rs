@@ -446,7 +446,14 @@ fn scan_edge(profile: &[f64], threshold: f64, cap: usize, from_bottom: bool) -> 
             break;
         }
     }
-    (lines, if lines > 0 { energy / lines as f64 } else { 0.0 })
+    (
+        lines,
+        if lines > 0 {
+            energy / lines as f64
+        } else {
+            0.0
+        },
+    )
 }
 
 /// Detect the head-switching band on the average energy profile of the
@@ -483,8 +490,7 @@ fn detect_border(profiles: &[Vec<f64>], settings: &Settings) -> BorderReport {
         return report;
     }
     let threshold = floor * settings.border_energy_ratio;
-    let (top_lines, top_energy) =
-        scan_edge(&profile, threshold, settings.border_max_lines, false);
+    let (top_lines, top_energy) = scan_edge(&profile, threshold, settings.border_max_lines, false);
     let (bottom_lines, bottom_energy) =
         scan_edge(&profile, threshold, settings.border_max_lines, true);
     report.top_lines = top_lines;
@@ -497,8 +503,8 @@ fn detect_border(profiles: &[Vec<f64>], settings: &Settings) -> BorderReport {
         let ratio = energy / report.floor;
         ((ratio - settings.border_energy_ratio) / settings.border_energy_ratio).clamp(0.0, 1.0)
     };
-    let top_kept =
-        top_lines >= settings.border_min_lines && confidence(report.top_energy) >= settings.border_min_confidence;
+    let top_kept = top_lines >= settings.border_min_lines
+        && confidence(report.top_energy) >= settings.border_min_confidence;
     let bottom_kept = bottom_lines >= settings.border_min_lines
         && confidence(report.bottom_energy) >= settings.border_min_confidence;
     if !top_kept && !bottom_kept {
@@ -583,11 +589,7 @@ fn banded<T: Send>(
 /// linear correction that restores them to the signal convention: the
 /// measured black maps onto the convention's black level and the measured
 /// white onto the convention's reference white.
-fn measure_levels(
-    pictures: &[Picture],
-    settings: &Settings,
-    workers: usize,
-) -> R<LevelReport> {
+fn measure_levels(pictures: &[Picture], settings: &Settings, workers: usize) -> R<LevelReport> {
     // Exact integer histograms commute across bands, so picture-banded and
     // row-banded execution (including single-picture input) yield identical
     // counts regardless of worker count.
@@ -855,8 +857,7 @@ fn measure_chroma_delay(
                 for y in 0..h {
                     let row = y * w;
                     for x in 0..w - 1 {
-                        grad[x] += (picture.luma[row + x + 1] as i32
-                            - picture.luma[row + x] as i32)
+                        grad[x] += (picture.luma[row + x + 1] as i32 - picture.luma[row + x] as i32)
                             .unsigned_abs() as u64;
                     }
                 }
@@ -893,8 +894,7 @@ fn measure_chroma_delay(
                 for y in first..last {
                     let row = y * w;
                     for x in 0..w - 1 {
-                        grad[x] += (picture.luma[row + x + 1] as i32
-                            - picture.luma[row + x] as i32)
+                        grad[x] += (picture.luma[row + x + 1] as i32 - picture.luma[row + x] as i32)
                             .unsigned_abs() as u64;
                     }
                 }
@@ -1123,9 +1123,7 @@ fn measure_with_workers(
     };
     let (phase_error_deg, phase_locked, phase_samples) = if settings.chroma_phase {
         match active_reference {
-            Some(reference) => {
-                measure_chroma_phase(active_pictures, reference, settings, workers)?
-            }
+            Some(reference) => measure_chroma_phase(active_pictures, reference, settings, workers)?,
             None => (0.0, false, 0),
         }
     } else {
@@ -1177,7 +1175,13 @@ fn verify_correction(
     let mut black: f64 = 0.0;
     for picture in corrected {
         let remeasured = measure_one(picture, settings, verify_reference)?;
-        drift = drift.max(remeasured.chroma.cb_drift.abs().max(remeasured.chroma.cr_drift.abs()));
+        drift = drift.max(
+            remeasured
+                .chroma
+                .cb_drift
+                .abs()
+                .max(remeasured.chroma.cr_drift.abs()),
+        );
         phase = phase.max(remeasured.chroma.phase_error_deg.abs());
         black = black.max((remeasured.levels.black_code - target_black).abs());
     }
@@ -1209,8 +1213,7 @@ pub fn crop_border(picture: &Picture, border: &BorderReport) -> R<Picture> {
     Ok(Picture {
         width: picture.width,
         height,
-        luma: picture.luma[top * picture.width..(picture.height - bottom) * picture.width]
-            .to_vec(),
+        luma: picture.luma[top * picture.width..(picture.height - bottom) * picture.width].to_vec(),
         cb: picture.cb[ctop * cw..(ch - cbottom) * cw].to_vec(),
         cr: picture.cr[ctop * cw..(ch - cbottom) * cw].to_vec(),
     })
@@ -1365,11 +1368,8 @@ fn load_media_capture(
     path: &str,
     size: Option<(usize, usize)>,
 ) -> R<(Vec<Picture>, crate::tape_media::LoadedMedia)> {
-    let media = crate::tape_media::load_media(
-        path,
-        size,
-        crate::tape_media::MediaFieldOrder::Unknown,
-    )?;
+    let media =
+        crate::tape_media::load_media(path, size, crate::tape_media::MediaFieldOrder::Unknown)?;
     let pictures: Vec<Picture> = media
         .frames
         .iter()
@@ -1394,9 +1394,7 @@ fn write_calibrated_output(
     media: &crate::tape_media::LoadedMedia,
 ) -> R<Vec<serde_json::Value>> {
     let out_path = std::path::Path::new(output);
-    let first = corrected
-        .first()
-        .ok_or("No calibrated pictures to write")?;
+    let first = corrected.first().ok_or("No calibrated pictures to write")?;
     let refs: Vec<(&[u8], &[u8], &[u8])> = corrected
         .iter()
         .map(|p| (p.luma.as_slice(), p.cb.as_slice(), p.cr.as_slice()))
@@ -1627,9 +1625,7 @@ pub fn run(args: &[String]) -> R<String> {
                 settings.levels = match value.trim().to_ascii_lowercase().as_str() {
                     "legal" => Levels::legal(setup),
                     "full" => Levels::full_range(setup),
-                    other => {
-                        return Err(format!("Use legal or full for --levels, got {other}"))
-                    }
+                    other => return Err(format!("Use legal or full for --levels, got {other}")),
                 };
             }
             "--setup" => {
@@ -1718,8 +1714,7 @@ pub fn run(args: &[String]) -> R<String> {
     let phase = if calibration.chroma.phase_locked {
         format!(
             "phase {:+.1} deg on {} samples",
-            calibration.chroma.phase_error_deg,
-            calibration.chroma.phase_samples
+            calibration.chroma.phase_error_deg, calibration.chroma.phase_samples
         )
     } else {
         "phase not locked".to_string()
@@ -1886,9 +1881,7 @@ fn parse_operation_options(
         if value.is_null() {
             return Err("crop_border must not be null".into());
         }
-        crop = value
-            .as_bool()
-            .ok_or("crop_border must be true or false")?;
+        crop = value.as_bool().ok_or("crop_border must be true or false")?;
     }
     settings.validate()?;
     Ok(ParsedCalibrationOptions {
@@ -2053,7 +2046,13 @@ mod tests {
 
     /// A tape picture with head-switching bands: the bars content with the
     /// given rows at each edge replaced by wide-band noise.
-    fn banded(width: usize, height: usize, top_lines: usize, bottom_lines: usize, seed: u64) -> Picture {
+    fn banded(
+        width: usize,
+        height: usize,
+        top_lines: usize,
+        bottom_lines: usize,
+        seed: u64,
+    ) -> Picture {
         let mut picture = Picture::new(width, height);
         picture.luma.clone_from(&bars_picture(width, height));
         for y in 0..top_lines {
@@ -2245,7 +2244,11 @@ mod tests {
                     (128.0, 8.0)
                 };
                 let n = (noise(y as u64 * width as u64 + x as u64) * 2.0 * spread) - spread;
-                let value = if spread > 0.0 { (base + n).round() } else { base };
+                let value = if spread > 0.0 {
+                    (base + n).round()
+                } else {
+                    base
+                };
                 picture.luma[y * width + x] = value.clamp(0.0, 255.0) as u8;
             }
         }
@@ -2354,8 +2357,7 @@ mod tests {
             picture.cb[i] = (128.0 + u * cos_p - v * sin_p).round().clamp(0.0, 255.0) as u8;
             picture.cr[i] = (128.0 + u * sin_p + v * cos_p).round().clamp(0.0, 255.0) as u8;
         }
-        let calibration =
-            measure_one(&picture, &Settings::default(), Some(&reference)).unwrap();
+        let calibration = measure_one(&picture, &Settings::default(), Some(&reference)).unwrap();
         assert!(calibration.chroma.phase_locked);
         assert!(calibration.chroma.phase_samples > 0);
         assert!((calibration.chroma.phase_error_deg - 12.0).abs() < 1.5);
@@ -2373,8 +2375,7 @@ mod tests {
             picture.cb[i] = (128.0 + u * cos_p - v * sin_p).round().clamp(0.0, 255.0) as u8;
             picture.cr[i] = (128.0 + u * sin_p + v * cos_p).round().clamp(0.0, 255.0) as u8;
         }
-        let calibration =
-            measure_one(&picture, &Settings::default(), Some(&reference)).unwrap();
+        let calibration = measure_one(&picture, &Settings::default(), Some(&reference)).unwrap();
         let corrected = apply(&picture, &calibration, false).unwrap();
         let again = measure_one(&corrected, &Settings::default(), Some(&reference)).unwrap();
         assert!(again.chroma.phase_locked);
@@ -2544,7 +2545,14 @@ mod tests {
         let err = run(&args).unwrap_err();
         assert!(err.contains("reference file"));
 
-        for path in [&raw_in, &raw_out, &cropped_out, &tape_in, &tape_out, &reference_in] {
+        for path in [
+            &raw_in,
+            &raw_out,
+            &cropped_out,
+            &tape_in,
+            &tape_out,
+            &reference_in,
+        ] {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -2604,8 +2612,14 @@ mod tests {
         let corrected = apply(&picture, &calibration, false).unwrap();
         let (drift, phase, black) = verify_correction(&[corrected], &settings, None).unwrap();
         assert!(drift < 2.0, "the corrected chroma still drifts by {drift}");
-        assert!(phase < 2.0, "the corrected chroma still carries {phase} deg of phase error");
-        assert!(black < 2.0, "the corrected black still sits {black} codes off target");
+        assert!(
+            phase < 2.0,
+            "the corrected chroma still carries {phase} deg of phase error"
+        );
+        assert!(
+            black < 2.0,
+            "the corrected black still sits {black} codes off target"
+        );
     }
 
     #[test]
@@ -2756,7 +2770,8 @@ mod tests {
             serial_one, parallel_one,
             "single-picture multicore calibration must match single-worker calibration bit-for-bit"
         );
-        let serial_applied = apply_with_workers(&single, &serial_one, true, 1).expect("serial apply");
+        let serial_applied =
+            apply_with_workers(&single, &serial_one, true, 1).expect("serial apply");
         let parallel_applied = apply(&single, &parallel_one, true).expect("parallel apply");
         assert_eq!(serial_applied.luma, parallel_applied.luma);
         assert_eq!(serial_applied.cb, parallel_applied.cb);

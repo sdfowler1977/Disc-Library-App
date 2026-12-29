@@ -645,7 +645,12 @@ pub struct ProtocolCounters {
 
 impl ProtocolCounters {
     /// The counters as one sample of `sequence` taken at `recorded_at_ms`.
-    pub fn to_sample(&self, sequence: u64, protocol: StreamProtocol, recorded_at_ms: u64) -> R<HealthSample> {
+    pub fn to_sample(
+        &self,
+        sequence: u64,
+        protocol: StreamProtocol,
+        recorded_at_ms: u64,
+    ) -> R<HealthSample> {
         self.to_sample_with_delivery(sequence, protocol, 0, 0, recorded_at_ms)
     }
 
@@ -710,7 +715,8 @@ impl ProtocolVerdict {
             *healthy = false;
         };
 
-        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
+        let is_local_only =
+            |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
 
         match protocol {
             StreamProtocol::Srt => {
@@ -896,7 +902,8 @@ impl ProtocolVerdict {
                     None => note(
                         &mut advisories,
                         &mut healthy,
-                        "RIST send-buffer depth was not measured; health cannot be confirmed".into(),
+                        "RIST send-buffer depth was not measured; health cannot be confirmed"
+                            .into(),
                     ),
                     _ => {}
                 }
@@ -944,8 +951,7 @@ impl ProtocolVerdict {
                 }
                 match sample.bitrate_kbps {
                     Some(bitrate_kbps)
-                        if bitrate_kbps > 0.0
-                            && bitrate_kbps < DEFAULT_LADDER_RUNGS[0] as f64 =>
+                        if bitrate_kbps > 0.0 && bitrate_kbps < DEFAULT_LADDER_RUNGS[0] as f64 =>
                     {
                         let rate_kind = if is_local_only(sample.measurement_sources.bitrate_kbps) {
                             "local transmit rate"
@@ -1231,8 +1237,7 @@ impl AbrThresholds {
         }
         if self.dropped_frames_step_up > self.dropped_frames_step_down {
             return Err(
-                "the dropped-frame step-up level must sit at or below its step-down level"
-                    .into(),
+                "the dropped-frame step-up level must sit at or below its step-down level".into(),
             );
         }
         Ok(())
@@ -1266,7 +1271,8 @@ impl AbrThresholds {
     /// only drive step-down when they are receiver-measured (or operator
     /// supplied), never when tagged as local-only estimates/proxies.
     pub fn breached_step_down(&self, sample: &HealthSample) -> Vec<String> {
-        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
+        let is_local_only =
+            |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
         let mut breached = Vec::new();
         if self.rtt_step_down_ms > 0.0 && !is_local_only(sample.measurement_sources.rtt_ms) {
             if let Some(rtt_ms) = sample.rtt_ms {
@@ -1327,7 +1333,8 @@ impl AbrThresholds {
     /// watched metric, or by a local-only estimate standing in for a watched
     /// receiver measurement.
     pub fn holds_step_up(&self, sample: &HealthSample) -> Option<String> {
-        let is_local_only = |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
+        let is_local_only =
+            |origin: Option<MetricOrigin>| origin == Some(MetricOrigin::LocalEstimate);
         if self.rtt_step_down_ms > 0.0 || self.rtt_step_up_ms > 0.0 {
             match sample.rtt_ms {
                 None => {
@@ -2005,12 +2012,9 @@ impl DestinationHealth {
 
     /// The verdict the destination's newest reading carries.
     pub fn verdict(&self) -> Option<ProtocolVerdict> {
-        self.ring.latest().map(|sample| {
-            ProtocolVerdict::read(
-                self.protocol,
-                sample,
-            )
-        })
+        self.ring
+            .latest()
+            .map(|sample| ProtocolVerdict::read(self.protocol, sample))
     }
 }
 
@@ -2128,7 +2132,9 @@ impl StreamHealthState {
         )?;
         let version = read_u32(object, "version")?;
         if version != 1 {
-            return Err(format!("the stream health state carries version {version}, expected 1"));
+            return Err(format!(
+                "the stream health state carries version {version}, expected 1"
+            ));
         }
         let ring_capacity = read_usize(object, "ring_capacity")?;
         let decision_capacity =
@@ -2200,8 +2206,8 @@ impl StreamHealthState {
 
     /// Read a document back from one line of JSON.
     pub fn from_text(text: &str) -> R<Self> {
-        let value: Value =
-            serde_json::from_str(text).map_err(|error| format!("the state is not valid JSON: {error}"))?;
+        let value: Value = serde_json::from_str(text)
+            .map_err(|error| format!("the state is not valid JSON: {error}"))?;
         Self::from_json(&value)
     }
 
@@ -2293,8 +2299,7 @@ fn read_destination(name: &str, entry: &serde_json::Map<String, Value>) -> R<Des
         .unwrap_or_default()
         .to_owned();
     let capacity = read_usize(entry, "ring_capacity")?;
-    let decision_capacity =
-        read_usize_or(entry, "decision_capacity", DEFAULT_DECISION_CAPACITY)?;
+    let decision_capacity = read_usize_or(entry, "decision_capacity", DEFAULT_DECISION_CAPACITY)?;
     let rungs_per_step = read_u32_or(entry, "rungs_per_step", DEFAULT_RUNGS_PER_STEP)?;
     let rungs: R<Vec<u32>> = entry
         .get("rungs")
@@ -2305,9 +2310,8 @@ fn read_destination(name: &str, entry: &serde_json::Map<String, Value>) -> R<Des
             let number = rung.as_u64().ok_or_else(|| {
                 format!("the destination '{name}' carries a rung that is not a whole number")
             })?;
-            u32::try_from(number).map_err(|_| {
-                format!("the destination '{name}' carries a rung that does not fit")
-            })
+            u32::try_from(number)
+                .map_err(|_| format!("the destination '{name}' carries a rung that does not fit"))
         })
         .collect();
     let rungs = rungs?;
@@ -2363,7 +2367,9 @@ fn read_destination(name: &str, entry: &serde_json::Map<String, Value>) -> R<Des
         let action = decision_obj
             .get("action")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("the destination '{name}' carries a decision without an action"))?;
+            .ok_or_else(|| {
+                format!("the destination '{name}' carries a decision without an action")
+            })?;
         destination.monitor.decisions.push(AbrDecision {
             sequence: read_u64(decision_obj, "sequence")?,
             action: LadderAction::parse(action)?,
@@ -2402,7 +2408,10 @@ fn is_secret_query_param(name: &str) -> bool {
     }
     // Non-secret transport configuration parameters whose spelling happens to
     // contain "key" (e.g., SRT encryption key length or keyframe interval).
-    if matches!(lower.as_str(), "pbkeylen" | "keyframe" | "keyint" | "keylen") {
+    if matches!(
+        lower.as_str(),
+        "pbkeylen" | "keyframe" | "keyint" | "keylen"
+    ) {
         return false;
     }
     const SECRET_TOKENS: [&str; 24] = [
@@ -2536,7 +2545,8 @@ pub fn redact_url(url: &str) -> String {
             let last_lower = last.to_ascii_lowercase();
             let is_endpoint_word = ENDPOINT_WORDS.contains(&last_lower.as_str());
             let follows_endpoint = segments.len() >= 2
-                && ENDPOINT_WORDS.contains(&segments[segments.len() - 2].to_ascii_lowercase().as_str());
+                && ENDPOINT_WORDS
+                    .contains(&segments[segments.len() - 2].to_ascii_lowercase().as_str());
             let looks_like_a_key = !is_endpoint_word
                 && (follows_endpoint
                     || (last.len() >= 6 && last.chars().any(|c| c.is_ascii_digit())));
@@ -2682,11 +2692,9 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
                     return Err("the bitrate ladder needs at least one rung".into());
                 }
             }
-            other => {
-                return Err(format!(
-                    "the rungs must be a list of whole numbers or a comma-separated text, got {other}"
-                ))
-            }
+            other => return Err(format!(
+                "the rungs must be a list of whole numbers or a comma-separated text, got {other}"
+            )),
         }
     }
     if let Some(step) = fields.get("rungs_per_step") {
@@ -2987,7 +2995,9 @@ pub fn operation_with_state(request: &Value, state: &mut StreamHealthState) -> R
             // repeated calls never alter live rung, counters, or decision history.
             let destination = require_destination(state, &destination_name)?;
             let count = read_usize_or(object, "window", destination.ring.len())?;
-            let samples = destination.ring.window(read_window(count, destination.ring.len()));
+            let samples = destination
+                .ring
+                .window(read_window(count, destination.ring.len()));
             let evaluation = destination.monitor.evaluate_window(&samples);
             let decision_values: Vec<Value> = evaluation
                 .decisions
@@ -3016,7 +3026,9 @@ pub fn operation_with_state(request: &Value, state: &mut StreamHealthState) -> R
         "window" => {
             let destination = require_destination(state, &destination_name)?;
             let count = read_usize_or(object, "window", destination.ring.len())?;
-            let samples = destination.ring.window(read_window(count, destination.ring.len()));
+            let samples = destination
+                .ring
+                .window(read_window(count, destination.ring.len()));
             let sample_values: Vec<Value> = samples.iter().map(|sample| sample.to_json()).collect();
             let response = json!({
                 "action": "window",
@@ -3140,14 +3152,11 @@ fn protocol_response(state: &StreamHealthState, destination_name: &str) -> R<Val
             StreamProtocol::Whip => "whip",
             StreamProtocol::Rist => "rist",
         };
-        protocols
-            .entry(wire)
-            .or_default()
-            .push(json!({
-                "destination": name,
-                "verdict": verdict.to_json(),
-                "sample": sample.to_json(),
-            }));
+        protocols.entry(wire).or_default().push(json!({
+            "destination": name,
+            "verdict": verdict.to_json(),
+            "sample": sample.to_json(),
+        }));
     }
     let report: Vec<Value> = protocols
         .into_iter()
@@ -3166,10 +3175,7 @@ fn protocol_response(state: &StreamHealthState, destination_name: &str) -> R<Val
     }))
 }
 
-fn require_destination<'a>(
-    state: &'a StreamHealthState,
-    name: &str,
-) -> R<&'a DestinationHealth> {
+fn require_destination<'a>(state: &'a StreamHealthState, name: &str) -> R<&'a DestinationHealth> {
     state
         .destinations
         .get(name)
@@ -3281,12 +3287,7 @@ fn read_f64(object: &Map<String, Value>, key: &str) -> R<f64> {
         Value::Number(number) => number
             .as_f64()
             .ok_or_else(|| format!("'{key}' must be a finite number"))?,
-        other => {
-            return Err(format!(
-                "'{key}' must be a number, got {}",
-                other
-            ))
-        }
+        other => return Err(format!("'{key}' must be a number, got {}", other)),
     };
     if !number.is_finite() {
         return Err(format!("'{key}' must be a finite number"));
@@ -3345,7 +3346,9 @@ fn read_usize_or(object: &Map<String, Value>, key: &str, fallback: usize) -> R<u
     match object.get(key) {
         None | Some(Value::Null) => Ok(fallback),
         Some(value) => {
-            let number = value.as_u64().ok_or_else(|| format!("'{key}' must be a whole number"))?;
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("'{key}' must be a whole number"))?;
             usize::try_from(number).map_err(|_| format!("'{key}' does not fit"))
         }
     }
@@ -3376,20 +3379,48 @@ mod tests {
         let mut ring = TelemetryRing::new(2);
         for sequence in 1..=5 {
             ring.push(
-                HealthSample::measured(sequence, StreamProtocol::Srt, 10.0, 1.0, 0.0, 1000.0, 0, 0.0, 0, 0, sequence)
-                    .unwrap(),
+                HealthSample::measured(
+                    sequence,
+                    StreamProtocol::Srt,
+                    10.0,
+                    1.0,
+                    0.0,
+                    1000.0,
+                    0,
+                    0.0,
+                    0,
+                    0,
+                    sequence,
+                )
+                .unwrap(),
             );
         }
         assert_eq!(ring.len(), 2);
         assert_eq!(ring.latest().unwrap().sequence, 5);
-        let held: Vec<u64> = ring.samples().iter().map(|sample| sample.sequence).collect();
+        let held: Vec<u64> = ring
+            .samples()
+            .iter()
+            .map(|sample| sample.sequence)
+            .collect();
         assert_eq!(held, vec![4, 5]);
 
         let mut uncapped = TelemetryRing::new(0);
         for sequence in 1..=5 {
             uncapped.push(
-                HealthSample::measured(sequence, StreamProtocol::Srt, 10.0, 1.0, 0.0, 1000.0, 0, 0.0, 0, 0, sequence)
-                    .unwrap(),
+                HealthSample::measured(
+                    sequence,
+                    StreamProtocol::Srt,
+                    10.0,
+                    1.0,
+                    0.0,
+                    1000.0,
+                    0,
+                    0.0,
+                    0,
+                    0,
+                    sequence,
+                )
+                .unwrap(),
             );
         }
         assert!(uncapped.is_uncapped());
@@ -3398,21 +3429,45 @@ mod tests {
 
     #[test]
     fn a_ladder_steps_down_at_once_and_steps_up_only_after_a_clean_run() {
-        let thresholds = AbrThresholds::new(
-            100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 3,
-        )
-        .unwrap();
+        let thresholds =
+            AbrThresholds::new(100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 3).unwrap();
         let mut monitor = AbrLadderMonitor::new(vec![1000, 2000, 3000], thresholds).unwrap();
         assert_eq!(monitor.rung(), 2);
         assert_eq!(monitor.kbps(), 3000);
 
-        let bad = HealthSample::measured(1, StreamProtocol::Srt, 150.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, 1).unwrap();
+        let bad = HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            150.0,
+            0.0,
+            0.0,
+            1000.0,
+            0,
+            0.0,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
         let decision = monitor.on_sample(&bad);
         assert_eq!(decision.action, LadderAction::SteppedDown);
         assert_eq!(monitor.rung(), 1);
         assert_eq!(decision.reasons.len(), 1);
 
-        let clean = HealthSample::measured(2, StreamProtocol::Srt, 10.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, 2).unwrap();
+        let clean = HealthSample::measured(
+            2,
+            StreamProtocol::Srt,
+            10.0,
+            0.0,
+            0.0,
+            1000.0,
+            0,
+            0.0,
+            0,
+            0,
+            2,
+        )
+        .unwrap();
         assert_eq!(monitor.on_sample(&clean).action, LadderAction::Unchanged);
         assert_eq!(monitor.on_sample(&clean).action, LadderAction::Unchanged);
         assert_eq!(monitor.rung(), 1);
@@ -3423,23 +3478,47 @@ mod tests {
 
     #[test]
     fn rungs_per_step_moves_multiple_rungs_and_decision_history_respects_capacity_and_yolo() {
-        let thresholds = AbrThresholds::new(
-            100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 2,
-        )
-        .unwrap();
+        let thresholds =
+            AbrThresholds::new(100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 2).unwrap();
         let mut monitor =
             AbrLadderMonitor::with_config(vec![400, 800, 1500, 3000, 6000], 2, thresholds, 3)
                 .unwrap();
         assert_eq!(monitor.rung(), 4);
         assert_eq!(monitor.rungs_per_step(), 2);
 
-        let bad = HealthSample::measured(1, StreamProtocol::Srt, 200.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, 1).unwrap();
+        let bad = HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            200.0,
+            0.0,
+            0.0,
+            1000.0,
+            0,
+            0.0,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
         let d1 = monitor.on_sample(&bad);
         assert_eq!(d1.action, LadderAction::SteppedDown);
         assert_eq!(monitor.rung(), 2, "steps down by 2 rungs (4 -> 2)");
         assert_eq!(monitor.kbps(), 1500);
 
-        let clean = HealthSample::measured(2, StreamProtocol::Srt, 20.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, 2).unwrap();
+        let clean = HealthSample::measured(
+            2,
+            StreamProtocol::Srt,
+            20.0,
+            0.0,
+            0.0,
+            1000.0,
+            0,
+            0.0,
+            0,
+            0,
+            2,
+        )
+        .unwrap();
         assert_eq!(monitor.on_sample(&clean).action, LadderAction::Unchanged);
         let d3 = monitor.on_sample(&clean);
         assert_eq!(d3.action, LadderAction::SteppedUp);
@@ -3447,7 +3526,20 @@ mod tests {
 
         // Push more samples; bounded decision_capacity=3 keeps only the newest 3.
         for seq in 4..=8 {
-            let s = HealthSample::measured(seq, StreamProtocol::Srt, 20.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, seq).unwrap();
+            let s = HealthSample::measured(
+                seq,
+                StreamProtocol::Srt,
+                20.0,
+                0.0,
+                0.0,
+                1000.0,
+                0,
+                0.0,
+                0,
+                0,
+                seq,
+            )
+            .unwrap();
             monitor.on_sample(&s);
         }
         assert_eq!(monitor.decisions().len(), 3);
@@ -3458,7 +3550,20 @@ mod tests {
             AbrLadderMonitor::with_config(vec![400, 800, 1500], 1, thresholds, 0).unwrap();
         assert!(yolo.is_decisions_uncapped());
         for seq in 1..=10 {
-            let s = HealthSample::measured(seq, StreamProtocol::Srt, 20.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, seq).unwrap();
+            let s = HealthSample::measured(
+                seq,
+                StreamProtocol::Srt,
+                20.0,
+                0.0,
+                0.0,
+                1000.0,
+                0,
+                0.0,
+                0,
+                0,
+                seq,
+            )
+            .unwrap();
             yolo.on_sample(&s);
         }
         assert_eq!(yolo.decisions().len(), 10);
@@ -3466,13 +3571,24 @@ mod tests {
 
     #[test]
     fn evaluate_window_is_side_effect_free_and_repeatable() {
-        let thresholds = AbrThresholds::new(
-            100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 2,
-        )
-        .unwrap();
+        let thresholds =
+            AbrThresholds::new(100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 2).unwrap();
         let mut monitor =
             AbrLadderMonitor::with_config(vec![400, 800, 1500, 3000], 1, thresholds, 10).unwrap();
-        let bad = HealthSample::measured(1, StreamProtocol::Srt, 200.0, 0.0, 0.0, 1000.0, 0, 0.0, 0, 0, 1).unwrap();
+        let bad = HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            200.0,
+            0.0,
+            0.0,
+            1000.0,
+            0,
+            0.0,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
         monitor.on_sample(&bad);
         assert_eq!(monitor.rung(), 2);
         assert_eq!(monitor.step_downs(), 1);
@@ -3490,7 +3606,20 @@ mod tests {
     fn missing_metrics_are_not_fabricated_as_zero_and_cannot_step_up_or_report_healthy() {
         let mut monitor =
             AbrLadderMonitor::new(vec![400, 800, 1500], AbrThresholds::default()).unwrap();
-        let bad = HealthSample::measured(1, StreamProtocol::Srt, 300.0, 5.0, 0.0, 1500.0, 0, 10.0, 0, 0, 1).unwrap();
+        let bad = HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            300.0,
+            5.0,
+            0.0,
+            1500.0,
+            0,
+            10.0,
+            0,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(monitor.on_sample(&bad).action, LadderAction::SteppedDown);
         assert_eq!(monitor.rung(), 1);
 
@@ -3513,7 +3642,10 @@ mod tests {
             let decision = monitor.on_sample(&partial);
             assert_eq!(decision.action, LadderAction::Unchanged);
             assert!(
-                decision.reasons.iter().any(|r| r.contains("was not measured")),
+                decision
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("was not measured")),
                 "missing metric must explain why step-up was held: {:?}",
                 decision.reasons
             );
@@ -3521,8 +3653,14 @@ mod tests {
         assert_eq!(monitor.rung(), 1, "partial sample must never step up");
 
         let verdict = ProtocolVerdict::read(StreamProtocol::Srt, &partial);
-        assert!(!verdict.healthy, "missing SRT metrics must never report healthy");
-        assert!(verdict.advisories.iter().any(|a| a.contains("was not measured")));
+        assert!(
+            !verdict.healthy,
+            "missing SRT metrics must never report healthy"
+        );
+        assert!(verdict
+            .advisories
+            .iter()
+            .any(|a| a.contains("was not measured")));
 
         // Completely empty sample must be refused.
         let err = HealthSample::new(
@@ -3544,18 +3682,62 @@ mod tests {
 
     #[test]
     fn percentage_fields_reject_values_above_100_and_query_secrets_are_redacted() {
-        assert!(HealthSample::measured(1, StreamProtocol::Srt, 10.0, 1.0, 100.1, 1000.0, 0, 10.0, 0, 0, 1).is_err());
-        assert!(HealthSample::measured(1, StreamProtocol::Srt, 10.0, 1.0, 0.0, 1000.0, 0, 101.0, 0, 0, 1).is_err());
+        assert!(HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            10.0,
+            1.0,
+            100.1,
+            1000.0,
+            0,
+            10.0,
+            0,
+            0,
+            1
+        )
+        .is_err());
+        assert!(HealthSample::measured(
+            1,
+            StreamProtocol::Srt,
+            10.0,
+            1.0,
+            0.0,
+            1000.0,
+            0,
+            101.0,
+            0,
+            0,
+            1
+        )
+        .is_err());
         assert!(AbrThresholds::new(100.0, 50.0, 0.0, 0.0, 105.0, 1.0, 0, 0, 0.0, 0.0, 1).is_err());
         assert!(AbrThresholds::new(100.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 120.0, 10.0, 1).is_err());
 
         for (raw, secret) in [
-            ("https://ingest.example/whip?stream_key=sk_live_999&mode=low", "sk_live_999"),
-            ("https://ingest.example/whip?access_token=at_topsecret_888", "at_topsecret_888"),
-            ("srt://ingest.example:9000?passphrase=srt_pass_777&latency=120", "srt_pass_777"),
-            ("srt://ingest.example:9000?streamid=#!::r=live/main,p=hidden_pw_555", "hidden_pw_555"),
-            ("rtmp://user:rawpass@ingest.example/live/secretstreamkey", "rawpass"),
-            ("rtmp://user:rawpass@ingest.example/live/secretstreamkey", "secretstreamkey"),
+            (
+                "https://ingest.example/whip?stream_key=sk_live_999&mode=low",
+                "sk_live_999",
+            ),
+            (
+                "https://ingest.example/whip?access_token=at_topsecret_888",
+                "at_topsecret_888",
+            ),
+            (
+                "srt://ingest.example:9000?passphrase=srt_pass_777&latency=120",
+                "srt_pass_777",
+            ),
+            (
+                "srt://ingest.example:9000?streamid=#!::r=live/main,p=hidden_pw_555",
+                "hidden_pw_555",
+            ),
+            (
+                "rtmp://user:rawpass@ingest.example/live/secretstreamkey",
+                "rawpass",
+            ),
+            (
+                "rtmp://user:rawpass@ingest.example/live/secretstreamkey",
+                "secretstreamkey",
+            ),
         ] {
             let clean = redact_url(raw);
             assert!(
@@ -3565,7 +3747,9 @@ mod tests {
             assert_eq!(redact_url(&clean), clean, "redact_url must be idempotent");
         }
         // Non-secret SRT query parameters are preserved.
-        let srt_clean = redact_url("srt://ingest.example:9000?mode=caller&latency=120&pbkeylen=16&passphrase=sec");
+        let srt_clean = redact_url(
+            "srt://ingest.example:9000?mode=caller&latency=120&pbkeylen=16&passphrase=sec",
+        );
         assert!(srt_clean.contains("mode=caller"));
         assert!(srt_clean.contains("latency=120"));
         assert!(srt_clean.contains("pbkeylen=16"));
@@ -3574,22 +3758,23 @@ mod tests {
 
     #[test]
     fn thresholds_refuse_a_step_up_level_above_its_step_down_level() {
-        let error = AbrThresholds::new(100.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 1)
-            .unwrap_err();
+        let error =
+            AbrThresholds::new(100.0, 150.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0, 1).unwrap_err();
         assert!(error.contains("step-up level"), "{error}");
     }
 
     #[test]
     fn a_state_survives_a_write_and_read_back() {
         let mut state = StreamHealthState::default();
-        state.watch(
-            "primary",
-            StreamProtocol::Rtmp,
-            "rtmp://ingest.example/live/key",
-            Some(vec![500, 1000]),
-            None,
-        )
-        .unwrap();
+        state
+            .watch(
+                "primary",
+                StreamProtocol::Rtmp,
+                "rtmp://ingest.example/live/key",
+                Some(vec![500, 1000]),
+                None,
+            )
+            .unwrap();
         state
             .destination_mut("primary")
             .unwrap()
@@ -3659,7 +3844,10 @@ mod tests {
         let reparsed = HealthSample::from_json(&sample.to_json()).unwrap();
         assert_eq!(reparsed, sample);
         let mut legacy_json = sample.to_json();
-        legacy_json.as_object_mut().unwrap().remove("measurement_sources");
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("measurement_sources");
         let legacy = HealthSample::from_json(&legacy_json).unwrap();
         assert!(legacy.measurement_sources.is_empty());
         assert_eq!(legacy.rtt_ms, Some(12.5));
@@ -3667,12 +3855,9 @@ mod tests {
 
         // 3. Local-estimate proxies for network metrics (RTT, jitter, loss) must NOT
         //    drive ABR step-downs OR confirm step-ups, and must NOT report healthy.
-        let thresholds = AbrThresholds::new(
-            200.0, 100.0, 50.0, 20.0, 3.0, 1.0, 30, 5, 80.0, 40.0, 2,
-        )
-        .unwrap();
-        let mut monitor =
-            AbrLadderMonitor::new(vec![400, 800, 1500, 3000], thresholds).unwrap();
+        let thresholds =
+            AbrThresholds::new(200.0, 100.0, 50.0, 20.0, 3.0, 1.0, 30, 5, 80.0, 40.0, 2).unwrap();
+        let mut monitor = AbrLadderMonitor::new(vec![400, 800, 1500, 3000], thresholds).unwrap();
         let local_proxy_high = HealthSample::with_sources(
             1,
             StreamProtocol::Rtmp,
@@ -3765,10 +3950,7 @@ mod tests {
         for _ in 0..4 {
             let held = monitor.on_sample(&local_clean);
             assert_eq!(held.action, LadderAction::Unchanged);
-            assert!(held
-                .reasons
-                .iter()
-                .any(|r| r.contains("local estimate")));
+            assert!(held.reasons.iter().any(|r| r.contains("local estimate")));
         }
         assert_eq!(monitor.rung(), 2);
 

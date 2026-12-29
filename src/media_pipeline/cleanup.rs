@@ -441,7 +441,8 @@ pub fn deblock_levels(luma: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// The pixel of one of the two chroma planes.
-fn chroma_at(out: &Cleaned, plane: usize, index: usize) -> u8 {    if plane == 0 {
+fn chroma_at(out: &Cleaned, plane: usize, index: usize) -> u8 {
+    if plane == 0 {
         out.cb[index]
     } else {
         out.cr[index]
@@ -595,7 +596,13 @@ fn block_sad(
         let at = (y + row) as i32;
         for column in 0..size {
             let left = sample(first, width, height, x as i32 + column as i32, at);
-            let right = sample(second, width, height, x as i32 + column as i32 + dx, at + dy);
+            let right = sample(
+                second,
+                width,
+                height,
+                x as i32 + column as i32 + dx,
+                at + dy,
+            );
             total += (left as i32 - right as i32).unsigned_abs() as i64;
         }
     }
@@ -694,8 +701,13 @@ fn block_satd(
             let at = (y + row) as i32;
             for column in 0..size {
                 let left = sample(first, width, height, x as i32 + column as i32, at);
-                let right =
-                    sample(second, width, height, x as i32 + column as i32 + dx, at + dy);
+                let right = sample(
+                    second,
+                    width,
+                    height,
+                    x as i32 + column as i32 + dx,
+                    at + dy,
+                );
                 differences[row * size + column] = left as i32 - right as i32;
             }
         }
@@ -829,7 +841,9 @@ pub fn measure_motion_with_workers(
     range: i32,
     workers: usize,
 ) -> MotionField {
-    measure_motion_with_cap(current, reference, width, height, block, range, workers, 11.0)
+    measure_motion_with_cap(
+        current, reference, width, height, block, range, workers, 11.0,
+    )
 }
 
 pub fn measure_motion_with_cap(
@@ -1080,10 +1094,11 @@ fn search_block(
         }
         dy += coarse;
     }
-    let (_, mut cx, mut cy) = *scored
-        .iter()
-        .min_by_key(|entry| entry.0)
-        .unwrap_or(&(i64::MAX, 0, 0));
+    let (_, mut cx, mut cy) =
+        *scored
+            .iter()
+            .min_by_key(|entry| entry.0)
+            .unwrap_or(&(i64::MAX, 0, 0));
     let refinements: &[(i32, i32)] = if range <= 2 {
         &[(1, 1)]
     } else {
@@ -1164,8 +1179,7 @@ fn search_block(
             sum_ref += i64::from(sample(reference, width, height, cx, at));
         }
     }
-    best.standing =
-        block_sad(current, reference, width, height, x, y, 0, 0, size) as f64 / samples;
+    best.standing = block_sad(current, reference, width, height, x, y, 0, 0, size) as f64 / samples;
     best.standing_dc = (sum_cur - sum_ref).abs() as f64 / samples;
     best
 }
@@ -1219,8 +1233,13 @@ fn sub_residual_and_dc(
     let mut sum_r = 0f64;
     for row in 0..size {
         for column in 0..size {
-            let left =
-                sample(current, width, height, (x + column) as i32, (y + row) as i32) as f64;
+            let left = sample(
+                current,
+                width,
+                height,
+                (x + column) as i32,
+                (y + row) as i32,
+            ) as f64;
             let right = sample(
                 reference,
                 width,
@@ -1313,8 +1332,8 @@ pub fn compensate_with_gate(
         let by_start = band * rows_per_band;
         let by_end = (by_start + rows_per_band).min(down);
         // 0 = skip, 1 = motion-gated blend, 2 = static zero-mean noise blend
-        let mut used = [0u8; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)
-            * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
+        let mut used =
+            [0u8; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
         for by in by_start..by_end {
             for bx in 0..across {
                 let motion = motions[by * across + bx];
@@ -1335,7 +1354,11 @@ pub fn compensate_with_gate(
                             motion.dy,
                             sub,
                         );
-                        if motion.dx == 0 && motion.dy == 0 && dc_diff <= 6.0 && mad <= static_sub_limit {
+                        if motion.dx == 0
+                            && motion.dy == 0
+                            && dc_diff <= 6.0
+                            && mad <= static_sub_limit
+                        {
                             2
                         } else if mad <= sub_limit {
                             1
@@ -1419,8 +1442,8 @@ unsafe fn blur_horizontal_row(
     let c0 = i32::from(*rowp);
     let r0 = i32::from(*rowp.add(1));
     let wr0 = (edge_thresh - (r0 - c0).abs()).max(0);
-    let e0 = (2 * edge_thresh * c0 + wr0 * r0 + edge_thresh + wr0 / 2)
-        / (2 * edge_thresh + wr0).max(1);
+    let e0 =
+        (2 * edge_thresh * c0 + wr0 * r0 + edge_thresh + wr0 / 2) / (2 * edge_thresh + wr0).max(1);
     *dst = (c0 + (((e0 - c0) * blend_q + 32768) >> 16)).clamp(0, 255) as u8;
     let mut x = 1usize;
     while x < last {
@@ -1500,9 +1523,23 @@ unsafe fn blur_band(
     }
     let mut ring = vec![0u8; width * 3];
     let rp = ring.as_mut_ptr();
-    blur_horizontal_row(src, width, y0.saturating_sub(1), rp.add(2 * width), blend_q, edge_thresh);
+    blur_horizontal_row(
+        src,
+        width,
+        y0.saturating_sub(1),
+        rp.add(2 * width),
+        blend_q,
+        edge_thresh,
+    );
     blur_horizontal_row(src, width, y0, rp, blend_q, edge_thresh);
-    blur_horizontal_row(src, width, (y0 + 1).min(height - 1), rp.add(width), blend_q, edge_thresh);
+    blur_horizontal_row(
+        src,
+        width,
+        (y0 + 1).min(height - 1),
+        rp.add(width),
+        blend_q,
+        edge_thresh,
+    );
     let mut idx = 0usize;
     let mut y = y0;
     while y < y1 {
@@ -1520,7 +1557,14 @@ unsafe fn blur_band(
         );
         if y + 1 < y1 {
             let next = (y + 2).min(height - 1);
-            blur_horizontal_row(src, width, next, rp.add(top_slot * width), blend_q, edge_thresh);
+            blur_horizontal_row(
+                src,
+                width,
+                next,
+                rp.add(top_slot * width),
+                blend_q,
+                edge_thresh,
+            );
         }
         idx += 1;
         y += 1;
@@ -1719,7 +1763,11 @@ fn measure_three_planes(
             let t = task - ld;
             let plane = t / cd;
             let by = t % cd;
-            let (cur, rf) = if plane == 0 { (cb, cb_ref) } else { (cr, cr_ref) };
+            let (cur, rf) = if plane == 0 {
+                (cb, cb_ref)
+            } else {
+                (cr, cr_ref)
+            };
             let mut scratch = MotionScratch::new(cblock);
             for bx in 0..ca {
                 let entry = search_block(
@@ -1851,8 +1899,8 @@ unsafe fn compensate_row(
     let motions: &[Motion] = &field.motion;
     let max_x = width.saturating_sub(1) as i32;
     let max_y = height.saturating_sub(1) as i32;
-    let mut used = [0u8;
-        (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
+    let mut used =
+        [0u8; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
     for bx in 0..across {
         let motion = motions[by * across + bx];
         let origin_x = bx * block;
@@ -1954,14 +2002,7 @@ fn compensate_three_planes(
         let (lptr, uptr, vptr, lref, uref, vref) = (lptr, uptr, vptr, lref, uref, vref);
         if task < ld {
             compensate_row(
-                lptr.0,
-                lref.0,
-                luma_field,
-                width,
-                height,
-                weight,
-                lptr.0,
-                task,
+                lptr.0, lref.0, luma_field, width, height, weight, lptr.0, task,
             );
         } else {
             let t = task - ld;
@@ -2064,9 +2105,15 @@ fn denoise(
         // ceiling 11.0, tight Gaussian pixel gate) so dark fast motion on CPU /
         // Fast SOTA / Blu-ray / Grain mode can never stamp mosaic blocks.
         let (weight, limit_cap) = if cleanup.denoise_temporal >= 4.0 {
-            ((cleanup.denoise_temporal / (1.5 + cleanup.denoise_temporal)).min(0.86), 18.0)
+            (
+                (cleanup.denoise_temporal / (1.5 + cleanup.denoise_temporal)).min(0.86),
+                18.0,
+            )
         } else {
-            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.55), 11.0)
+            (
+                (cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.55),
+                11.0,
+            )
         };
         let luma_field = measure_motion_with_cap(
             &luma,
@@ -2078,8 +2125,11 @@ fn denoise(
             0,
             limit_cap,
         );
-        let chroma_ok =
-            !cb.is_empty() && cb.len() == cr.len() && cw > 0 && ch > 0 && state.chroma.len() == 2 * cb.len();
+        let chroma_ok = !cb.is_empty()
+            && cb.len() == cr.len()
+            && cw > 0
+            && ch > 0
+            && state.chroma.len() == 2 * cb.len();
         if chroma_ok {
             let half = cb.len();
             // Share the luma-driven motion field with chroma so noisy 4:2:0
@@ -2102,7 +2152,14 @@ fn denoise(
                 &chroma_field,
             );
         } else {
-            compensate_in_place(&mut luma, &state.luma, &luma_field, width, height, weight as f32);
+            compensate_in_place(
+                &mut luma,
+                &state.luma,
+                &luma_field,
+                width,
+                height,
+                weight as f32,
+            );
         }
     }
     state.luma.clear();
@@ -2174,7 +2231,15 @@ fn spatial_blur_with_scratch(
                 let top = src.as_ptr().add(y.saturating_sub(1) * width);
                 let mid = src.as_ptr().add(y * width);
                 let bot = src.as_ptr().add((y + 1).min(height - 1) * width);
-                blur_vertical_row(top, mid, bot, width, dst_ptr.offset(y * width), blend_q, edge_thresh);
+                blur_vertical_row(
+                    top,
+                    mid,
+                    bot,
+                    width,
+                    dst_ptr.offset(y * width),
+                    blend_q,
+                    edge_thresh,
+                );
             }
         });
     }
@@ -2201,7 +2266,11 @@ fn deband(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
     }
     const ROWS: usize = 8;
     let l_tasks = if l_valid { height.div_ceil(ROWS) } else { 0 };
-    let c_tasks = if c_valid && c_amp > 0 { ch.div_ceil(ROWS) } else { 0 };
+    let c_tasks = if c_valid && c_amp > 0 {
+        ch.div_ceil(ROWS)
+    } else {
+        0
+    };
     let total = l_tasks + 2 * c_tasks;
     if total == 0 {
         return;
@@ -2391,7 +2460,8 @@ fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
             // it harsher.
             let spread = mx - mn;
             let scale = (1.0 - f64::from(spread) / 64.0).clamp(0.0, 1.0);
-            let delta = ((f64::from(detail) * strength * scale).round() as i32).clamp(-limit, limit);
+            let delta =
+                ((f64::from(detail) * strength * scale).round() as i32).clamp(-limit, limit);
             row[x] = (centre + delta).clamp(0, 255) as u8;
         }
     };
@@ -2418,8 +2488,8 @@ fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::h264_deblock::{extract_side_data, MbDeblockInfo};
+    use super::*;
 
     fn plane(width: usize, height: usize, value: u8) -> Vec<u8> {
         vec![value; width * height]
@@ -2527,7 +2597,10 @@ mod tests {
         }
         deblock_weak(&mut out, w, h, BLOCK_LEVELS[1], None);
         let step = i32::from(out.luma[32]) - i32::from(out.luma[31]);
-        assert!(step < 4, "the step across the boundary should be smaller: {step}");
+        assert!(
+            step < 4,
+            "the step across the boundary should be smaller: {step}"
+        );
         assert!(step >= 0, "the step should not be reversed: {step}");
     }
 
@@ -2590,7 +2663,15 @@ mod tests {
             ..Cleanup::default()
         };
         let chroma = plane(w / 2, h / 2, 128);
-        clean(&cleanup, &plane(w, h, 100), &chroma, &chroma, w, h, &mut state);
+        clean(
+            &cleanup,
+            &plane(w, h, 100),
+            &chroma,
+            &chroma,
+            w,
+            h,
+            &mut state,
+        );
         assert_eq!(state.luma.len(), w * h);
         assert_eq!(state.chroma.len(), 2 * (w / 2) * (h / 2));
     }
@@ -2875,7 +2956,8 @@ mod tests {
                                 "block {bx},{by} holds covered content and must be left out"
                             );
                             assert_eq!(
-                                compensated[y * w + x], current[y * w + x],
+                                compensated[y * w + x],
+                                current[y * w + x],
                                 "block {bx},{by} must keep what it arrived with"
                             );
                         } else {
@@ -2968,10 +3050,26 @@ mod tests {
     #[test]
     fn the_side_data_strength_follows_the_quantizer_map() {
         let blocks = vec![
-            MbDeblockInfo { is_intra: false, qp: 20, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 40, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 20,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 30,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 40,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 30,
+                ..MbDeblockInfo::default()
+            },
         ];
         let side = extract_side_data(32, 32, 16, 16, &blocks);
         let map = strength_map(&side);
@@ -2982,17 +3080,37 @@ mod tests {
         let fine = map.block_scale(0, 0);
         let median = map.block_scale(1, 0);
         let coarse = map.block_scale(0, 1);
-        assert!(fine < median, "a finely coded block must take a weaker deblocker");
-        assert!(median < coarse, "a coarsely coded block must take a stronger deblocker");
+        assert!(
+            fine < median,
+            "a finely coded block must take a weaker deblocker"
+        );
+        assert!(
+            median < coarse,
+            "a coarsely coded block must take a stronger deblocker"
+        );
         assert!((STRENGTH_FLOOR..=STRENGTH_CEILING).contains(&fine));
         assert!((STRENGTH_FLOOR..=STRENGTH_CEILING).contains(&coarse));
     }
 
     #[test]
     fn the_motion_of_a_block_attenuates_its_strength() {
-        let still = MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() };
-        let moving = MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (24, 0), ..MbDeblockInfo::default() };
-        let far = MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (200, 200), ..MbDeblockInfo::default() };
+        let still = MbDeblockInfo {
+            is_intra: false,
+            qp: 30,
+            ..MbDeblockInfo::default()
+        };
+        let moving = MbDeblockInfo {
+            is_intra: false,
+            qp: 30,
+            mv_l0: (24, 0),
+            ..MbDeblockInfo::default()
+        };
+        let far = MbDeblockInfo {
+            is_intra: false,
+            qp: 30,
+            mv_l0: (200, 200),
+            ..MbDeblockInfo::default()
+        };
         let side = extract_side_data(48, 16, 16, 16, &[still, moving, far]);
         let map = strength_map(&side);
         // All three blocks carry the same quantizer, so the quantizer map
@@ -3002,11 +3120,22 @@ mod tests {
         let moved = map.block_scale(1, 0);
         let far_moved = map.block_scale(2, 0);
         assert!(moved < base, "a moving block must take a weaker deblocker");
-        assert!(moved > STRENGTH_FLOOR, "six samples of motion must not reach the floor");
-        assert_eq!(far_moved, STRENGTH_FLOOR, "the attenuation must stop at the floor");
+        assert!(
+            moved > STRENGTH_FLOOR,
+            "six samples of motion must not reach the floor"
+        );
+        assert_eq!(
+            far_moved, STRENGTH_FLOOR,
+            "the attenuation must stop at the floor"
+        );
         // An intra block carries no motion to smear, so its strength follows
         // the quantizer map alone even when a stale vector sits in the field.
-        let intra = MbDeblockInfo { is_intra: true, qp: 30, mv_l0: (24, 0), ..MbDeblockInfo::default() };
+        let intra = MbDeblockInfo {
+            is_intra: true,
+            qp: 30,
+            mv_l0: (24, 0),
+            ..MbDeblockInfo::default()
+        };
         let side = extract_side_data(32, 16, 16, 16, &[still, intra]);
         let map = strength_map(&side);
         assert_eq!(map.block_scale(1, 0), map.block_scale(0, 0));
@@ -3034,7 +3163,11 @@ mod tests {
                     1 | 2 => 35,
                     _ => 50,
                 };
-                blocks.push(MbDeblockInfo { is_intra: false, qp, ..MbDeblockInfo::default() });
+                blocks.push(MbDeblockInfo {
+                    is_intra: false,
+                    qp,
+                    ..MbDeblockInfo::default()
+                });
             }
         }
         let side = extract_side_data(w, h, 16, 16, &blocks);
@@ -3043,8 +3176,16 @@ mod tests {
             ..Cleanup::default()
         };
         let mut state = TemporalState::default();
-        let out =
-            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut state, Some(&side));
+        let out = clean_with_side_data(
+            &cleanup,
+            &luma,
+            &chroma,
+            &chroma,
+            w,
+            h,
+            &mut state,
+            Some(&side),
+        );
 
         // The step inside the finely coded block is left alone: its weakened
         // deblocker no longer reaches it.
@@ -3054,8 +3195,16 @@ mod tests {
         assert_eq!(i32::from(out.luma[55]) - i32::from(out.luma[56]), 0);
         // Without the side data the finely coded block is filtered too.
         let mut plain_state = TemporalState::default();
-        let plain =
-            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut plain_state, None);
+        let plain = clean_with_side_data(
+            &cleanup,
+            &luma,
+            &chroma,
+            &chroma,
+            w,
+            h,
+            &mut plain_state,
+            None,
+        );
         assert_eq!(plain.luma[7], 102);
         assert_eq!(plain.luma[8], 102);
     }
@@ -3076,8 +3225,16 @@ mod tests {
         let mut plain_state = TemporalState::default();
         let mut none_state = TemporalState::default();
         let plain = clean(&cleanup, &luma, &chroma, &chroma, w, h, &mut plain_state);
-        let with_none =
-            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut none_state, None);
+        let with_none = clean_with_side_data(
+            &cleanup,
+            &luma,
+            &chroma,
+            &chroma,
+            w,
+            h,
+            &mut none_state,
+            None,
+        );
         assert_eq!(plain.luma, with_none.luma);
         assert_eq!(plain.cb, with_none.cb);
         assert_eq!(plain.cr, with_none.cr);
@@ -3144,7 +3301,11 @@ mod tests {
         }
         let light = spatial_blur(&edge, w, h, 0.4);
         assert_eq!(light[10 * w + 47], 20, "sharp edge left side must not blur");
-        assert_eq!(light[10 * w + 48], 140, "sharp edge right side must not blur");
+        assert_eq!(
+            light[10 * w + 48],
+            140,
+            "sharp edge right side must not blur"
+        );
 
         // Grain preset (denoise_temporal = 3.6) must also keep strict dark-scene protection.
         let grain_cleanup = Cleanup {
@@ -3169,4 +3330,3 @@ mod tests {
         }
     }
 }
-

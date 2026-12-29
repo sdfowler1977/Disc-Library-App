@@ -272,7 +272,10 @@ fn a_movie_can_be_reframed_with_a_chosen_output_size_and_a_chosen_cut() {
     assert_eq!(receipt["settings"]["tracking_speed"], 0.6);
     assert_eq!(receipt["settings"]["smoothing"], 0.3);
     assert_eq!(receipt["settings"]["safe_margin"], 0.1);
-    assert_eq!(receipt["settings"]["keyframes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        receipt["settings"]["keyframes"].as_array().unwrap().len(),
+        1
+    );
 
     let tracks = mp4::read_tracks(&output).expect("result tracks");
     let video = tracks.iter().find(|track| track.is_video()).expect("video");
@@ -313,8 +316,14 @@ fn two_sound_track_movie(work: &Path) -> PathBuf {
     for index in 0..frames {
         let luma = vec![40 + (index as u8) * 30; width * height];
         let chroma = vec![128; (width / 2) * (height / 2)];
-        let (picture, _) =
-            encoder.encode_yuv420p(&topology, &luma, &chroma, &chroma, index * 40_000, index == 0);
+        let (picture, _) = encoder.encode_yuv420p(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            index * 40_000,
+            index == 0,
+        );
         writer
             .write_video_sample(&picture.avcc_sample, picture.keyframe)
             .expect("picture");
@@ -430,10 +439,7 @@ impl Mcp {
         )
         .expect("the settings file is written");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
-        let port = listener
-            .local_addr()
-            .expect("the port is reported")
-            .port();
+        let port = listener.local_addr().expect("the port is reported").port();
         drop(listener);
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .arg("--serve")
@@ -443,9 +449,12 @@ impl Mcp {
             .stderr(Stdio::null())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         assert!(
             line.contains(&format!("127.0.0.1:{port}")),
             "the server serves on its own port: {line}"
@@ -458,7 +467,10 @@ impl Mcp {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!key.is_empty(), "the bearer key is written once the server is ready");
+        assert!(
+            !key.is_empty(),
+            "the bearer key is written once the server is ready"
+        );
         Mcp {
             port,
             key,
@@ -481,7 +493,9 @@ impl Mcp {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request is sent");
         stream
             .write_all(payload.as_bytes())
             .expect("the request body is sent");
@@ -535,14 +549,21 @@ fn the_operation_answers_over_the_rpc_surface() {
     );
     // The served schema is the one the engine is held to.
     assert_eq!(schema["properties"]["source"]["minLength"], json!(1));
-    assert_eq!(schema["properties"]["tracking_speed"]["maximum"], json!(1.0));
+    assert_eq!(
+        schema["properties"]["tracking_speed"]["maximum"],
+        json!(1.0)
+    );
     assert!(
-        schema["properties"]["output_width"].get("maximum").is_none(),
+        schema["properties"]["output_width"]
+            .get("maximum")
+            .is_none(),
         "output_width must not carry a hard dimension cap: {}",
         schema["properties"]["output_width"]
     );
     assert!(
-        schema["properties"]["output_height"].get("maximum").is_none(),
+        schema["properties"]["output_height"]
+            .get("maximum")
+            .is_none(),
         "output_height must not carry a hard dimension cap: {}",
         schema["properties"]["output_height"]
     );
@@ -606,7 +627,10 @@ fn the_operation_answers_over_the_rpc_surface() {
     assert_eq!(receipt["width"], 134);
     assert_eq!(receipt["height"], 240);
     let tracks = mp4::read_tracks(&output).expect("the finished file");
-    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .expect("the picture");
     assert_eq!((video.width, video.height), (134, 240));
 
     // The named form answers too, and the served schema is the one that
@@ -671,7 +695,8 @@ fn the_operation_is_a_setting_that_can_be_described_and_saved() {
         .output()
         .unwrap();
     assert!(described.status.success());
-    let rows: Value = serde_json::from_slice(&described.stdout).expect("the settings are described");
+    let rows: Value =
+        serde_json::from_slice(&described.stdout).expect("the settings are described");
     let row = rows
         .as_array()
         .expect("the settings are a list")
@@ -679,7 +704,10 @@ fn the_operation_is_a_setting_that_can_be_described_and_saved() {
         .find(|row| row["key"] == "auto_reframe")
         .expect("the operation is described as a setting");
     assert!(
-        row["label"].as_str().unwrap_or_default().contains("Reframe"),
+        row["label"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Reframe"),
         "the row names the operation: {row}"
     );
 
@@ -1056,7 +1084,10 @@ fn weighted_request(source: &Path, output: &Path, weights: &Value) -> Value {
         "tracking_speed": 1.0,
         "smoothing": 0.0,
     });
-    let extra = weights.as_object().expect("the weights are an object").clone();
+    let extra = weights
+        .as_object()
+        .expect("the weights are an object")
+        .clone();
     request
         .as_object_mut()
         .expect("the request is an object")
@@ -1108,7 +1139,9 @@ fn a_huge_cue_weight_reframes_the_same_movie_as_an_ordinary_weight() {
         let ordinary_share = ordinary_receipt["cue_weights"][key]
             .as_f64()
             .unwrap_or_default();
-        let huge_share = huge_receipt["cue_weights"][key].as_f64().unwrap_or_default();
+        let huge_share = huge_receipt["cue_weights"][key]
+            .as_f64()
+            .unwrap_or_default();
         assert!(
             ordinary_share.is_finite() && huge_share.is_finite(),
             "the shares must be numbers: {key}"
@@ -1153,8 +1186,7 @@ fn a_huge_cue_weight_reframes_the_same_movie_as_an_ordinary_weight() {
         "the written width must be the same"
     );
     assert_eq!(
-        ordinary_receipt["average_tightness"],
-        huge_receipt["average_tightness"],
+        ordinary_receipt["average_tightness"], huge_receipt["average_tightness"],
         "the cut must be as tight in both"
     );
 }
@@ -1184,14 +1216,23 @@ fn the_largest_cue_weight_the_product_accepts_cannot_overflow_the_cut() {
     assert_eq!(receipt["settings"]["motion_weight"], 1e308);
     for key in ["motion", "saliency", "person"] {
         let share = receipt["cue_weights"][key].as_f64().unwrap_or_default();
-        assert!(share.is_finite(), "the share of the {key} cue must be a number");
-        assert!((0.0..=1.0).contains(&share), "the share must lie inside a double");
+        assert!(
+            share.is_finite(),
+            "the share of the {key} cue must be a number"
+        );
+        assert!(
+            (0.0..=1.0).contains(&share),
+            "the share must lie inside a double"
+        );
     }
     assert_eq!(receipt["cue_weights"]["motion"], 1.0);
 
     // The movie is written and holds the shape that was asked for.
     let tracks = mp4::read_tracks(&output).expect("the finished file");
-    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .expect("the picture");
     assert_eq!((video.width, video.height), (134, 240));
     assert!(!video.sizes.is_empty(), "the movie must hold pictures");
     assert!(
@@ -1220,7 +1261,10 @@ fn an_unusable_cue_weight_is_refused_and_the_rest_carries_on() {
         )
         .output()
         .unwrap();
-    assert!(!refused.status.success(), "a negative weight must be refused");
+    assert!(
+        !refused.status.success(),
+        "a negative weight must be refused"
+    );
     let message = String::from_utf8_lossy(&refused.stderr);
     assert!(
         message.contains("motion_weight"),
@@ -1274,7 +1318,10 @@ fn an_unusable_cue_weight_is_refused_and_the_rest_carries_on() {
         .unwrap();
     assert!(fetched.status.success());
     let stored: Value = serde_json::from_slice(&fetched.stdout).expect("the setting is answered");
-    let stored = stored.get("value").and_then(Value::as_str).unwrap_or_default();
+    let stored = stored
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     assert!(
         stored.contains("2.5"),
         "the saved default must be left as it was: {stored}"
@@ -1337,7 +1384,10 @@ fn the_cue_weights_are_served_and_saved_the_same_way() {
         .unwrap_or_default()
         .is_finite());
     let tracks = mp4::read_tracks(&output).expect("the finished file");
-    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .expect("the picture");
     assert_eq!((video.width, video.height), (134, 240));
 
     // A weight that cannot be used is refused over the wire, and the server

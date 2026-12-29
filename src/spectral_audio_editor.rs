@@ -130,7 +130,10 @@ impl SpectralEditorSettings {
             ));
         }
         if !self.fade_ms.is_finite() || self.fade_ms < 0.0 {
-            return Err(format!("fade_ms {} must be a finite number of at least 0", self.fade_ms));
+            return Err(format!(
+                "fade_ms {} must be a finite number of at least 0",
+                self.fade_ms
+            ));
         }
         if self.history_limit == 0 {
             return Err("history_limit must hold at least one edit".to_string());
@@ -201,7 +204,10 @@ impl SpectralSelection {
             ));
         }
         if !self.low_hz.is_finite() || self.low_hz < 0.0 {
-            return Err(format!("low_hz {} must be a finite number of at least 0", self.low_hz));
+            return Err(format!(
+                "low_hz {} must be a finite number of at least 0",
+                self.low_hz
+            ));
         }
         let nyquist = f64::from(sample_rate) / 2.0;
         if self.low_hz >= nyquist {
@@ -246,7 +252,9 @@ impl SpectralSelection {
 
     /// The first sample of the selection.
     pub fn start_sample(&self, sample_rate: u32) -> usize {
-        (self.start_ms * f64::from(sample_rate) / 1000.0).round().max(0.0) as usize
+        (self.start_ms * f64::from(sample_rate) / 1000.0)
+            .round()
+            .max(0.0) as usize
     }
 
     /// The sample one past the last sample of the selection, clamped to the
@@ -679,14 +687,7 @@ impl Twiddles {
     }
 
     #[inline]
-    fn scalar_stage(
-        re: &mut [f64],
-        im: &mut [f64],
-        wr: &[f64],
-        wi: &[f64],
-        n: usize,
-        len: usize,
-    ) {
+    fn scalar_stage(re: &mut [f64], im: &mut [f64], wr: &[f64], wi: &[f64], n: usize, len: usize) {
         let half = len / 2;
         for start in (0..n).step_by(len) {
             for k in 0..half {
@@ -791,8 +792,14 @@ impl Twiddles {
             let im_ptr = im.as_mut_ptr();
             let mut i = 0usize;
             while i + 2 <= n {
-                _mm_storeu_pd(re_ptr.add(i), _mm_mul_pd(_mm_loadu_pd(re_ptr.add(i)), scale));
-                _mm_storeu_pd(im_ptr.add(i), _mm_mul_pd(_mm_loadu_pd(im_ptr.add(i)), scale));
+                _mm_storeu_pd(
+                    re_ptr.add(i),
+                    _mm_mul_pd(_mm_loadu_pd(re_ptr.add(i)), scale),
+                );
+                _mm_storeu_pd(
+                    im_ptr.add(i),
+                    _mm_mul_pd(_mm_loadu_pd(im_ptr.add(i)), scale),
+                );
                 i += 2;
             }
         }
@@ -1247,7 +1254,9 @@ fn compute_heal_anchors(
         for boundary in [start, end] {
             let offset = (boundary as isize + pad as isize - (n / 2) as isize)
                 .clamp(0, padded_len as isize - n as isize) as usize;
-            load_windowed_frame(samples, channels, channel, frames, pad, offset, window, &mut re, &mut im);
+            load_windowed_frame(
+                samples, channels, channel, frames, pad, offset, window, &mut re, &mut im,
+            );
             twiddles.fft(&mut re, &mut im, false);
             let mut mag = try_zeroed_vec(bins, 0.0f64, "spectral heal anchor magnitudes")?;
             for b in 0..bins {
@@ -1468,7 +1477,9 @@ pub fn render_edited(
         )?);
     }
 
-    let max_workers = topology.active_workers(frames.saturating_mul(channels)).max(1);
+    let max_workers = topology
+        .active_workers(frames.saturating_mul(channels))
+        .max(1);
     let strip_len = choose_render_strip_len(frames, channels, settings, max_workers);
     let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
     for ch in 0..channels {
@@ -1486,8 +1497,8 @@ pub fn render_edited(
     let mut peak = 0.0f32;
 
     for wave in tasks.chunks(wave_size) {
-        let wave_work_bytes = stft_strip_work_bytes(strip_len, settings.fft_size)
-            .saturating_mul(wave.len() as u64);
+        let wave_work_bytes =
+            stft_strip_work_bytes(strip_len, settings.fft_size).saturating_mul(wave.len() as u64);
         let _work_lease = reserve_budget("spectral_audio_editor:stft_work", wave_work_bytes)?;
         let (rendered_wave, receipt) = parallel_map(
             &topology,
@@ -1607,10 +1618,7 @@ pub const DEFAULT_SPECTROGRAM_ROWS: usize = 128;
 
 /// Analyse one track's spectrogram with the default serialized resolution.
 #[allow(dead_code)]
-pub fn analyze(
-    track: &Soundtrack,
-    settings: &SpectralEditorSettings,
-) -> R<SpectralAnalysis> {
+pub fn analyze(track: &Soundtrack, settings: &SpectralEditorSettings) -> R<SpectralAnalysis> {
     analyze_with_resolution(
         track,
         settings,
@@ -2016,7 +2024,9 @@ pub fn preview(rendered: &RenderedAudio, allow_hardware: bool) -> R<PreviewRecei
     let frames = rendered.frames;
     let channels = rendered.channels.len();
     const CHUNK_FRAMES: usize = 16_384;
-    let chunk_cap = CHUNK_FRAMES.min(frames.max(1)).saturating_mul(channels.max(1));
+    let chunk_cap = CHUNK_FRAMES
+        .min(frames.max(1))
+        .saturating_mul(channels.max(1));
     let chunk_bytes = (chunk_cap as u64).saturating_mul(2);
     let _chunk_lease = reserve_budget("spectral_audio_editor:preview_pcm_chunk", chunk_bytes)?;
     let mut pcm: Vec<i16> = Vec::new();
@@ -2065,11 +2075,7 @@ pub const MAX_RIFF_DATA_BYTES: u64 = u32::MAX as u64 - 36;
 /// 3306 RF64 (`RF64` + `ds64`) when the sample payload exceeds the 32-bit RIFF
 /// size range. Returns `(header_bytes, data_bytes, is_rf64)`.
 #[allow(dead_code)]
-pub fn build_wav_header(
-    sample_rate: u32,
-    channels: usize,
-    frames: u64,
-) -> R<(Vec<u8>, u64, bool)> {
+pub fn build_wav_header(sample_rate: u32, channels: usize, frames: u64) -> R<(Vec<u8>, u64, bool)> {
     build_wav_header_with_riff_limit(sample_rate, channels, frames, MAX_RIFF_DATA_BYTES)
 }
 
@@ -2090,8 +2096,9 @@ pub fn build_wav_header_with_riff_limit(
     }
     let channels_u16 = u16::try_from(channels)
         .map_err(|_| format!("WAV channel count {channels} exceeds 16-bit header range"))?;
-    let block_align = u16::try_from(u32::from(channels_u16) * 4)
-        .map_err(|_| format!("WAV block align for {channels} channels exceeds 16-bit header range"))?;
+    let block_align = u16::try_from(u32::from(channels_u16) * 4).map_err(|_| {
+        format!("WAV block align for {channels} channels exceeds 16-bit header range")
+    })?;
     let byte_rate_u64 = u64::from(sample_rate)
         .checked_mul(u64::from(block_align))
         .ok_or("WAV byte rate overflows 64-bit arithmetic")?;
@@ -2109,8 +2116,8 @@ pub fn build_wav_header_with_riff_limit(
     if data_bytes <= effective_limit {
         let riff_size = u32::try_from(36u64 + data_bytes)
             .map_err(|_| "RIFF chunk size exceeds 32-bit range")?;
-        let data_size_u32 = u32::try_from(data_bytes)
-            .map_err(|_| "RIFF data chunk size exceeds 32-bit range")?;
+        let data_size_u32 =
+            u32::try_from(data_bytes).map_err(|_| "RIFF data chunk size exceeds 32-bit range")?;
         let mut header = Vec::with_capacity(44);
         header.extend_from_slice(b"RIFF");
         header.extend_from_slice(&riff_size.to_le_bytes());
@@ -2231,8 +2238,7 @@ pub fn export(
                 video_decoded: program.video_decoded.clone(),
                 audio,
             };
-            write_media(path, &out_program, format_opt, bitrate_kbps)
-                .map_err(|e| e.to_string())?;
+            write_media(path, &out_program, format_opt, bitrate_kbps).map_err(|e| e.to_string())?;
             let bytes = fs::metadata(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .len();
@@ -2266,8 +2272,12 @@ fn write_wav_streaming_with_riff_limit(
 ) -> R<(u64, bool)> {
     let channels = rendered.channels.len();
     let frames = rendered.frames;
-    let (header, expected_data_bytes, is_rf64) =
-        build_wav_header_with_riff_limit(rendered.sample_rate, channels, frames as u64, riff_limit)?;
+    let (header, expected_data_bytes, is_rf64) = build_wav_header_with_riff_limit(
+        rendered.sample_rate,
+        channels,
+        frames as u64,
+        riff_limit,
+    )?;
     const CHUNK_FRAMES: usize = 1 << 16;
     let chunk_bytes = CHUNK_FRAMES
         .min(frames.max(1))
@@ -2280,9 +2290,8 @@ fn write_wav_streaming_with_riff_limit(
         .map_err(|e| format!("Could not allocate WAV streaming chunk: {e}"))?;
 
     let write_res = (|| -> R<u64> {
-        let mut writer = BufWriter::new(
-            File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
-        );
+        let mut writer =
+            BufWriter::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
         writer
             .write_all(&header)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2306,7 +2315,9 @@ fn write_wav_streaming_with_riff_limit(
             written += ((end - start) * channels * 4) as u64;
             start = end;
         }
-        writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+        writer
+            .flush()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if written != expected_data_bytes {
             return Err(format!(
                 "{}: WAV payload integrity mismatch (wrote {written} bytes, expected {expected_data_bytes})",
@@ -2361,7 +2372,9 @@ fn export_wav_streaming_direct(
     let twiddles = Twiddles::new(settings.fft_size);
     let (window, _) = stft_window(settings.fft_size, settings.hop_size);
     let topology = active_topology(false);
-    let max_workers = topology.active_workers(frames.saturating_mul(channels.max(1)).max(1)).max(1);
+    let max_workers = topology
+        .active_workers(frames.saturating_mul(channels.max(1)).max(1))
+        .max(1);
     let strip_len = choose_render_strip_len(frames, channels, settings, max_workers);
 
     let mut all_anchors = Vec::with_capacity(channels);
@@ -2390,9 +2403,7 @@ fn export_wav_streaming_direct(
     }
 
     let strips_per_wave = max_workers.div_ceil(channels.max(1)).max(1);
-    let max_chunk_bytes = strip_len
-        .saturating_mul(channels)
-        .saturating_mul(4);
+    let max_chunk_bytes = strip_len.saturating_mul(channels).saturating_mul(4);
     let _chunk_lease = reserve_budget("spectral_audio_editor:wav_chunk", max_chunk_bytes as u64)?;
     let mut interleave = Vec::new();
     interleave
@@ -2403,9 +2414,8 @@ fn export_wav_streaming_direct(
     let mut total_tasks = 0usize;
 
     let write_res = (|| -> R<u64> {
-        let mut writer = BufWriter::new(
-            File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
-        );
+        let mut writer =
+            BufWriter::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?);
         writer
             .write_all(&header)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2445,8 +2455,9 @@ fn export_wav_streaming_direct(
                 },
             );
             max_threads = max_threads.max(receipt.threads);
-            let mut ordered: Vec<Vec<Vec<f32>>> =
-                (0..strip_wave.len()).map(|_| vec![Vec::new(); channels]).collect();
+            let mut ordered: Vec<Vec<Vec<f32>>> = (0..strip_wave.len())
+                .map(|_| vec![Vec::new(); channels])
+                .collect();
             for item in results {
                 let (local_idx, ch, data) = item?;
                 ordered[local_idx][ch] = data;
@@ -2467,7 +2478,9 @@ fn export_wav_streaming_direct(
             }
         }
 
-        writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+        writer
+            .flush()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if written != expected_data_bytes {
             return Err(format!(
                 "{}: WAV payload integrity mismatch (wrote {written} bytes, expected {expected_data_bytes})",
@@ -2651,17 +2664,13 @@ fn decode_program_and_track(
     refuse_parent_dir_segments(source, "source")?;
     let program = read_media(source)?;
     let index = track_index.unwrap_or(0);
-    let track = program
-        .audio
-        .get(index)
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "{}: audio track {index} is past the last of the {} tracks",
-                source.display(),
-                program.audio.len()
-            )
-        })?;
+    let track = program.audio.get(index).cloned().ok_or_else(|| {
+        format!(
+            "{}: audio track {index} is past the last of the {} tracks",
+            source.display(),
+            program.audio.len()
+        )
+    })?;
     let total_samples: u64 = program
         .audio
         .iter()
@@ -2761,7 +2770,11 @@ pub fn operation(x: &Value) -> R<Value> {
         "select" => {
             let selection = selection_from_request(x)?;
             let mut session = ensure_session(&source, track_index.unwrap_or(0))?;
-            selection.validate(session.sample_rate, session.frames as usize, session.channels)?;
+            selection.validate(
+                session.sample_rate,
+                session.frames as usize,
+                session.channels,
+            )?;
             session.selection = Some(selection);
             session.save()?;
             Ok(json!({
@@ -2788,7 +2801,11 @@ pub fn operation(x: &Value) -> R<Value> {
                 _ => SpectralEditKind::Heal,
             };
             let mut session = ensure_session(&source, track_index.unwrap_or(0))?;
-            selection.validate(session.sample_rate, session.frames as usize, session.channels)?;
+            selection.validate(
+                session.sample_rate,
+                session.frames as usize,
+                session.channels,
+            )?;
             let edit = SpectralEdit { kind, selection };
             session.push_edit(edit, settings.history_limit);
             session.selection = Some(selection);
@@ -2881,8 +2898,14 @@ pub fn operation(x: &Value) -> R<Value> {
                     let session = session_for(&source, index, &track)?;
                     let rendered = render_edited(&session, &track, &settings)?;
                     let compute = rendered.compute;
-                    let receipt =
-                        export(&rendered, &output, format_opt, bitrate_kbps, &program, index)?;
+                    let receipt = export(
+                        &rendered,
+                        &output,
+                        format_opt,
+                        bitrate_kbps,
+                        &program,
+                        index,
+                    )?;
                     (receipt, compute, session.edits.len())
                 }
             };
@@ -3024,13 +3047,7 @@ pub fn operation_with_spectrogram(x: &Value) -> R<(Value, Option<SpectrogramSurf
         None => (track, 0, None),
     };
     let analysis = analyze_with_resolution(&display_track, &settings, Some(512), None)?;
-    let surface = SpectrogramSurface::from_analysis(
-        source_text,
-        index,
-        analysis,
-        selection,
-        edits,
-    );
+    let surface = SpectrogramSurface::from_analysis(source_text, index, analysis, selection, edits);
     Ok((receipt, Some(surface)))
 }
 
@@ -3378,10 +3395,12 @@ impl SpectrogramSurface {
 
         // Frequency axis ticks and subtle horizontal grid lines.
         let freq_ticks: Vec<f64> = if self.log_frequency {
-            [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0]
-                .into_iter()
-                .filter(|&hz| hz >= self.log_min_hz() * 0.99 && hz <= self.nyquist_hz * 1.01)
-                .collect()
+            [
+                20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+            ]
+            .into_iter()
+            .filter(|&hz| hz >= self.log_min_hz() * 0.99 && hz <= self.nyquist_hz * 1.01)
+            .collect()
         } else {
             let steps = 4usize;
             (0..=steps)
@@ -3414,7 +3433,15 @@ impl SpectrogramSurface {
                 } else {
                     format!("{hz:.0} Hz")
                 };
-                canvas.txt(bx + 4, (ty - 6).clamp(py, py + ph - 12), left_pad - 8, &label, 11, false, MUTED);
+                canvas.txt(
+                    bx + 4,
+                    (ty - 6).clamp(py, py + ph - 12),
+                    left_pad - 8,
+                    &label,
+                    11,
+                    false,
+                    MUTED,
+                );
                 last_label_y = ty;
             }
         }
@@ -3462,10 +3489,16 @@ impl SpectrogramSurface {
         // Selection overlay (live drag or committed selection).
         if let Some(sel) = self.selection {
             let sx0 = self.ms_to_x(sel.start_ms).clamp(px, px + pw);
-            let sx1 = self.ms_to_x(sel.end_ms).clamp(px, px + pw).max((sx0 + 2).min(px + pw));
+            let sx1 = self
+                .ms_to_x(sel.end_ms)
+                .clamp(px, px + pw)
+                .max((sx0 + 2).min(px + pw));
             let high_hz = sel.high_hz.unwrap_or(self.nyquist_hz);
             let sy0 = self.hz_to_y(high_hz).clamp(py, py + ph);
-            let sy1 = self.hz_to_y(sel.low_hz).clamp(py, py + ph).max((sy0 + 2).min(py + ph));
+            let sy1 = self
+                .hz_to_y(sel.low_hz)
+                .clamp(py, py + ph)
+                .max((sy0 + 2).min(py + ph));
 
             let rx0 = canvas.px(sx0).max(px0);
             let rx1 = canvas.px(sx1).min(px1);
@@ -3495,9 +3528,21 @@ impl SpectrogramSurface {
             );
             let badge_w = (badge.len() as i32 * 7 + 12).min(pw - 8);
             let badge_x = sx0.clamp(px + 4, (px + pw - badge_w - 4).max(px + 4));
-            let badge_y = if sy0 >= py + 22 { sy0 - 20 } else { (sy0 + 4).min(py + ph - 18) };
+            let badge_y = if sy0 >= py + 22 {
+                sy0 - 20
+            } else {
+                (sy0 + 4).min(py + ph - 18)
+            };
             canvas.panel(badge_x, badge_y, badge_w, 18, 3, 0x0b1622, CYAN);
-            canvas.txt(badge_x + 6, badge_y + 3, badge_w - 10, &badge, 11, true, WHITE);
+            canvas.txt(
+                badge_x + 6,
+                badge_y + 3,
+                badge_w - 10,
+                &badge,
+                11,
+                true,
+                WHITE,
+            );
         }
     }
 }
@@ -3506,9 +3551,7 @@ impl SpectrogramSurface {
 /// `spectral_audio_editor`, and the validation that enforces them, live in
 /// the library crate so the settings registry can reach them; the binary
 /// re-exports them so one name serves every caller.
-pub use disc_library::spectral_editor_defaults::{
-    validate_defaults, SAVED_DEFAULT_FIELDS,
-};
+pub use disc_library::spectral_editor_defaults::{validate_defaults, SAVED_DEFAULT_FIELDS};
 
 /// Validate the request's settings, selection and gain without loading media
 /// or running an action, so a rejected call can say exactly which value
@@ -3683,8 +3726,7 @@ mod tests {
         // The selected band loses 24 dB; measure the energy around 1 kHz in
         // the edited sound against the source over the same stretch.
         let source_energy = band_energy(&track.samples, rate, 800.0, 1200.0, 100.0, 400.0);
-        let edited_energy =
-            band_energy(&rendered.channels[0], rate, 800.0, 1200.0, 100.0, 400.0);
+        let edited_energy = band_energy(&rendered.channels[0], rate, 800.0, 1200.0, 100.0, 400.0);
         assert!(
             edited_energy < source_energy * 0.05,
             "the band lost too little: {edited_energy} vs {source_energy}"
@@ -3875,7 +3917,10 @@ mod tests {
         settings.hop_size = 0;
         assert!(settings.validate(48000).is_err());
         settings.hop_size = 2048;
-        assert!(settings.validate(48000).is_err(), "a hop past the transform leaves gaps");
+        assert!(
+            settings.validate(48000).is_err(),
+            "a hop past the transform leaves gaps"
+        );
         settings.hop_size = 1024;
         assert!(settings.validate(48000).is_ok());
     }
@@ -3924,7 +3969,9 @@ mod tests {
         // The session file resolves against the queue home, which the test
         // environment points at a scratch directory.
         session.save().unwrap();
-        let loaded = SpectralSession::load(&source, 0).unwrap().expect("a session");
+        let loaded = SpectralSession::load(&source, 0)
+            .unwrap()
+            .expect("a session");
         assert_eq!(loaded, session);
         SpectralSession::clear(&source, 0).unwrap();
         assert!(SpectralSession::load(&source, 0).unwrap().is_none());
@@ -4075,8 +4122,20 @@ mod tests {
         let silent = Soundtrack::new(rate, 2, vec![0.0f32; frames * 2]);
         let silent_analysis = analyze(&silent, &settings()).unwrap();
         assert_eq!(silent_analysis.silence_regions.len(), 1);
-        assert!(silent_analysis.silence_regions[0]["start_ms"].as_f64().unwrap() < 1.0);
-        assert!((silent_analysis.silence_regions[0]["end_ms"].as_f64().unwrap() - 1000.0).abs() < 1.0);
+        assert!(
+            silent_analysis.silence_regions[0]["start_ms"]
+                .as_f64()
+                .unwrap()
+                < 1.0
+        );
+        assert!(
+            (silent_analysis.silence_regions[0]["end_ms"]
+                .as_f64()
+                .unwrap()
+                - 1000.0)
+                .abs()
+                < 1.0
+        );
 
         // 3. Tone (0..300 ms) + 400 ms silence (300..700 ms) + tone (700..1000 ms).
         let mut gapped = tone(frames, rate, 440.0, 0.5);
@@ -4093,8 +4152,12 @@ mod tests {
             "expected exactly one interior silence region, got {:?}",
             gapped_analysis.silence_regions
         );
-        let start_ms = gapped_analysis.silence_regions[0]["start_ms"].as_f64().unwrap();
-        let end_ms = gapped_analysis.silence_regions[0]["end_ms"].as_f64().unwrap();
+        let start_ms = gapped_analysis.silence_regions[0]["start_ms"]
+            .as_f64()
+            .unwrap();
+        let end_ms = gapped_analysis.silence_regions[0]["end_ms"]
+            .as_f64()
+            .unwrap();
         assert!((start_ms - 300.0).abs() < 5.0, "gap start_ms={start_ms}");
         assert!((end_ms - 700.0).abs() < 5.0, "gap end_ms={end_ms}");
     }
@@ -4143,13 +4206,8 @@ mod tests {
         );
 
         // Render SpectrogramSurface onto a real Canvas and verify pointer drag selection.
-        let mut surface = SpectrogramSurface::from_analysis(
-            "stereo.wav".into(),
-            0,
-            analysis,
-            None,
-            0,
-        );
+        let mut surface =
+            SpectrogramSurface::from_analysis("stereo.wav".into(), 0, analysis, None, 0);
         let mut canvas = Canvas::new(960, 480);
         surface.draw(&mut canvas, 20, 20, 760, 300);
         let (_px, _py, pw, ph) = surface.plot_rect;
@@ -4394,7 +4452,8 @@ mod tests {
     fn wav_header_promotes_to_rf64_above_32bit_riff_boundary_and_round_trips() {
         // 1. Exact 32-bit RIFF boundary: 36 + data_bytes <= u32::MAX stays RIFF.
         let max_stereo_frames = MAX_RIFF_DATA_BYTES / 8;
-        let (riff_hdr, riff_data, is_rf64) = build_wav_header(48_000, 2, max_stereo_frames).unwrap();
+        let (riff_hdr, riff_data, is_rf64) =
+            build_wav_header(48_000, 2, max_stereo_frames).unwrap();
         assert!(!is_rf64);
         assert_eq!(riff_hdr.len(), 44);
         assert_eq!(&riff_hdr[0..4], b"RIFF");
@@ -4410,18 +4469,33 @@ mod tests {
         assert!(is_rf64);
         assert_eq!(rf64_hdr.len(), 80);
         assert_eq!(&rf64_hdr[0..4], b"RF64");
-        assert_eq!(u32::from_le_bytes(rf64_hdr[4..8].try_into().unwrap()), u32::MAX);
+        assert_eq!(
+            u32::from_le_bytes(rf64_hdr[4..8].try_into().unwrap()),
+            u32::MAX
+        );
         assert_eq!(&rf64_hdr[8..12], b"WAVE");
         assert_eq!(&rf64_hdr[12..16], b"ds64");
         assert_eq!(u32::from_le_bytes(rf64_hdr[16..20].try_into().unwrap()), 28);
-        assert_eq!(u64::from_le_bytes(rf64_hdr[20..28].try_into().unwrap()), 72 + rf64_data);
-        assert_eq!(u64::from_le_bytes(rf64_hdr[28..36].try_into().unwrap()), rf64_data);
-        assert_eq!(u64::from_le_bytes(rf64_hdr[36..44].try_into().unwrap()), rf64_frames);
+        assert_eq!(
+            u64::from_le_bytes(rf64_hdr[20..28].try_into().unwrap()),
+            72 + rf64_data
+        );
+        assert_eq!(
+            u64::from_le_bytes(rf64_hdr[28..36].try_into().unwrap()),
+            rf64_data
+        );
+        assert_eq!(
+            u64::from_le_bytes(rf64_hdr[36..44].try_into().unwrap()),
+            rf64_frames
+        );
         assert_eq!(u32::from_le_bytes(rf64_hdr[44..48].try_into().unwrap()), 0);
         assert_eq!(&rf64_hdr[48..52], b"fmt ");
         assert_eq!(u16::from_le_bytes(rf64_hdr[56..58].try_into().unwrap()), 3);
         assert_eq!(&rf64_hdr[72..76], b"data");
-        assert_eq!(u32::from_le_bytes(rf64_hdr[76..80].try_into().unwrap()), u32::MAX);
+        assert_eq!(
+            u32::from_le_bytes(rf64_hdr[76..80].try_into().unwrap()),
+            u32::MAX
+        );
 
         // 3. Overflowing fmt byte_rate is refused cleanly instead of wrapping.
         assert!(build_wav_header(u32::MAX, 4, 1024).is_err());

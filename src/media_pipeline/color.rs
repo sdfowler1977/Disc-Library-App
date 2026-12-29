@@ -84,13 +84,19 @@ pub fn yuv_planar_matrix_to_rgb16<T: Copy + Into<u16>>(
         (0usize, 0usize)
     } else {
         (
-            if subsampling_x { width.div_ceil(2) } else { width },
-            if subsampling_y { height.div_ceil(2) } else { height },
+            if subsampling_x {
+                width.div_ceil(2)
+            } else {
+                width
+            },
+            if subsampling_y {
+                height.div_ceil(2)
+            } else {
+                height
+            },
         )
     };
-    let chroma = cw
-        .checked_mul(ch)
-        .ok_or("YUV chroma dimensions overflow")?;
+    let chroma = cw.checked_mul(ch).ok_or("YUV chroma dimensions overflow")?;
     if y.len() < count || (!mono_chrome && (u.len() < chroma || v.len() < chroma)) {
         return Err("The picture does not hold the planes it needs".into());
     }

@@ -15,8 +15,8 @@
 
 use std::path::Path;
 
-use crate::audio_track_splitter::tags::TrackTags;
 use super::R;
+use crate::audio_track_splitter::tags::TrackTags;
 
 /// Where a fact about a recording came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,8 +141,8 @@ pub(super) fn from_tags(path: &Path, catalog_dir: Option<&Path>, tags: &TrackTag
 /// without loading full media payloads into memory.
 pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
     use crate::audio_track_splitter::stream::InputFormat;
-    use crate::media_pipeline::mp4;
     use crate::audio_track_splitter::tags::CoverImage;
+    use crate::media_pipeline::mp4;
 
     let Some(format) = super::detect_file_format(path) else {
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -189,13 +189,26 @@ pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
             if tags.title.is_none() {
                 tags.title = meta.title.filter(|t| !t.trim().is_empty());
             }
-            tags.cover = meta.attachments.into_iter().filter(|att| !att.data.is_empty()
-                && (att.mime_type.starts_with("image/") || att.file_name.to_ascii_lowercase().starts_with("cover")))
+            tags.cover = meta
+                .attachments
+                .into_iter()
+                .filter(|att| {
+                    !att.data.is_empty()
+                        && (att.mime_type.starts_with("image/")
+                            || att.file_name.to_ascii_lowercase().starts_with("cover"))
+                })
                 .min_by_key(|att| !att.file_name.to_ascii_lowercase().starts_with("cover."))
                 .map(|att| CoverImage {
                     mime: if att.mime_type.trim().is_empty() {
-                        if att.data.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" } else { "image/jpeg" }.into()
-                    } else { att.mime_type },
+                        if att.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        }
+                        .into()
+                    } else {
+                        att.mime_type
+                    },
                     data: att.data,
                 });
             tags
@@ -206,7 +219,10 @@ pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
 
 /// Follow declared block lengths. Large artwork, padding and sound chunks
 /// can precede the requested comments, even at the end of an AIFF file.
-fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFormat) -> R<TrackTags> {
+fn audio_tags(
+    path: &Path,
+    format: crate::audio_track_splitter::stream::InputFormat,
+) -> R<TrackTags> {
     use crate::audio_track_splitter::{audio_codecs::ogg, stream::InputFormat, tags};
     use crate::memory_budget::{self, AccountedVec};
     use std::io::{Read, Seek, SeekFrom};
@@ -243,7 +259,9 @@ fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFor
                 file.read_exact(&mut block).map_err(io)?;
                 let size = u64::from(u32::from_be_bytes(block) & 0x00ff_ffff);
                 if block[0] & 0x7f != 4 {
-                    if block[0] & 0x80 != 0 { break; }
+                    if block[0] & 0x80 != 0 {
+                        break;
+                    }
                     pos += 4 + size;
                     continue;
                 }
@@ -262,11 +280,15 @@ fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFor
             _ => {
                 let mut header = [0; 10];
                 file.read_exact(&mut header).map_err(io)?;
-                if &header[..3] != b"ID3" { break; }
+                if &header[..3] != b"ID3" {
+                    break;
+                }
                 if header[6..].iter().any(|b| b & 128 != 0) {
                     return Err("Invalid ID3 header length".into());
                 }
-                let size = header[6..].iter().fold(0u64, |n, b| (n << 7) | u64::from(*b));
+                let size = header[6..]
+                    .iter()
+                    .fold(0u64, |n, b| (n << 7) | u64::from(*b));
                 (0, 10 + size)
             }
         };
@@ -283,7 +305,8 @@ fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFor
             tags::parse_vorbis_comment(&data)
         } else {
             tags::parse_id3v2(&data)
-        }.unwrap_or_default());
+        }
+        .unwrap_or_default());
     }
     Ok(TrackTags::default())
 }
@@ -295,10 +318,12 @@ fn audio_tags(path: &Path, format: crate::audio_track_splitter::stream::InputFor
 /// sound track is not the name of the video, so it is not read.
 fn stream_title(path: &Path) -> Option<String> {
     use crate::audio_track_splitter::stream::InputFormat;
-    let named = |s: &str| !s.is_empty()
-        && !s.eq_ignore_ascii_case("video")
-        && !s.eq_ignore_ascii_case("picture")
-        && !crate::media_pipeline::mp4::is_generic_mp4_handler_name(s);
+    let named = |s: &str| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("video")
+            && !s.eq_ignore_ascii_case("picture")
+            && !crate::media_pipeline::mp4::is_generic_mp4_handler_name(s)
+    };
     match super::detect_file_format(path) {
         Some(InputFormat::Mkv) => {
             let meta = crate::media_pipeline::mkv::read_mkv_metadata(path).ok()?;
@@ -370,7 +395,10 @@ fn catalog_match(path: &Path, catalog_dir: &Path) -> R<(Option<String>, Option<S
     let fingerprint = crate::content_fingerprint::fingerprint(path, size).ok();
     let wanted = path.to_string_lossy();
     for entry in entries {
-        let entry_path = entry.get("path").and_then(|value| value.as_str()).unwrap_or_default();
+        let entry_path = entry
+            .get("path")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
         let entry_fingerprint = entry
             .get("fingerprint")
             .and_then(|value| value.as_str())

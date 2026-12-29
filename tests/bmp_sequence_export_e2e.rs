@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
-use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
+use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
 use disc_library::time_remap::{Colour, Picture};
 
 const WIDTH: u32 = 32;
@@ -201,12 +201,23 @@ struct Bitmap {
 fn read_bitmap(path: &Path) -> Bitmap {
     let bytes = fs::read(path).expect("the bitmap is read");
     assert!(bytes.len() > 54, "the bitmap carries a header");
-    assert_eq!(&bytes[0..2], b"BM", "the file starts with the bitmap signature");
+    assert_eq!(
+        &bytes[0..2],
+        b"BM",
+        "the file starts with the bitmap signature"
+    );
     let size = u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize;
-    assert_eq!(size, bytes.len(), "the file header names the size of the file");
+    assert_eq!(
+        size,
+        bytes.len(),
+        "the file header names the size of the file"
+    );
     let offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
     let header = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
-    assert!(header == 40 || header == 108, "the information header is known");
+    assert!(
+        header == 40 || header == 108,
+        "the information header is known"
+    );
     let width = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
     let raw_height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
     let bits = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
@@ -226,7 +237,11 @@ fn read_bitmap(path: &Path) -> Bitmap {
     };
     for row in 0..height as usize {
         // A bottom-up file holds the last row of the picture first.
-        let y = if top_down { row } else { height as usize - 1 - row };
+        let y = if top_down {
+            row
+        } else {
+            height as usize - 1 - row
+        };
         let start = offset + y * stride;
         for x in 0..width as usize {
             let pixel = &bytes[start + x * bytes_per_pixel..start + (x + 1) * bytes_per_pixel];
@@ -257,11 +272,7 @@ fn to_byte(sample: u16) -> u8 {
 fn fixture_colour(frame: usize, x: u32) -> (u8, u8, u8) {
     let picture = fixture_picture(frame);
     let colour = picture.pixels()[(x as usize) % WIDTH as usize];
-    (
-        to_byte(colour.r),
-        to_byte(colour.g),
-        to_byte(colour.b),
-    )
+    (to_byte(colour.r), to_byte(colour.g), to_byte(colour.b))
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +314,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -315,7 +328,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -388,8 +403,14 @@ fn the_export_writes_one_bitmap_a_frame() {
         assert_eq!(bitmap.width, WIDTH);
         assert_eq!(bitmap.height, HEIGHT);
         assert_eq!(bitmap.bits, 24);
-        assert!(!bitmap.top_down, "the default order writes the rows from the bottom up");
-        assert!(bitmap.alpha.is_none(), "a 24-bit bitmap carries no alpha plane");
+        assert!(
+            !bitmap.top_down,
+            "the default order writes the rows from the bottom up"
+        );
+        assert!(
+            bitmap.alpha.is_none(),
+            "a 24-bit bitmap carries no alpha plane"
+        );
         for x in 0..WIDTH {
             let expected = fixture_colour(index, x);
             let pixel = &bitmap.colour[(x as usize) * 3..(x as usize) * 3 + 3];
@@ -425,7 +446,9 @@ fn the_export_writes_a_thirty_two_bit_bitmap_with_its_alpha() {
     for (index, name) in files_in(&output).iter().enumerate() {
         let bitmap = read_bitmap(&output.join(name));
         assert_eq!(bitmap.bits, 32, "the file carries 32 bits a pixel");
-        let plane = bitmap.alpha.expect("a 32-bit bitmap carries an alpha plane");
+        let plane = bitmap
+            .alpha
+            .expect("a 32-bit bitmap carries an alpha plane");
         for x in 0..WIDTH {
             let expected = to_byte(fixture_alpha(index, x));
             assert_eq!(
@@ -459,7 +482,9 @@ fn the_export_writes_a_mezzanine_master_with_its_alpha() {
     for (index, name) in files_in(&output).iter().enumerate() {
         let bitmap = read_bitmap(&output.join(name));
         assert_eq!(bitmap.bits, 32, "the file carries 32 bits a pixel");
-        let plane = bitmap.alpha.expect("a 32-bit bitmap carries an alpha plane");
+        let plane = bitmap
+            .alpha
+            .expect("a 32-bit bitmap carries an alpha plane");
         for x in 0..WIDTH {
             assert_eq!(
                 plane[x as usize],
@@ -576,7 +601,11 @@ fn the_frame_range_and_the_frame_rate_are_chosen_by_the_caller() {
         }),
     );
     assert_eq!(answer["fps"], json!("12/1"));
-    assert_eq!(answer["frames"], json!(2), "the half rate sequence holds two frames");
+    assert_eq!(
+        answer["frames"],
+        json!(2),
+        "the half rate sequence holds two frames"
+    );
     let names = files_in(&output);
     assert_eq!(names.len(), 2);
 }
@@ -620,7 +649,11 @@ fn the_timeline_writes_the_pictures_of_its_cut() {
     assert_eq!(answer["frames"], json!(3), "the cut holds three pictures");
     assert_eq!(answer["timeline"], json!("Cut"));
     let names = files_in(&output);
-    assert_eq!(names.len(), 3, "the folder holds one bitmap a picture of the cut");
+    assert_eq!(
+        names.len(),
+        3,
+        "the folder holds one bitmap a picture of the cut"
+    );
     for (index, name) in names.iter().enumerate() {
         let bitmap = read_bitmap(&output.join(name));
         let expected = fixture_colour(index, 0);
@@ -650,7 +683,10 @@ fn the_settings_carry_the_shape_of_the_sequence() {
     // And the saved naming follows.
     let answer = cli_ok(&data, &["--settings-set", "bmp_sequence.prefix=still-"]);
     assert_eq!(answer["value"], json!("still-"));
-    let answer = cli_ok(&data, &["--settings-set", "bmp_sequence.row_order=top_down"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "bmp_sequence.row_order=top_down"],
+    );
     assert_eq!(answer["value"], json!("top_down"));
 
     let result = export(
@@ -660,11 +696,22 @@ fn the_settings_carry_the_shape_of_the_sequence() {
             "output": output.to_string_lossy(),
         }),
     );
-    assert_eq!(result["bit_depth"], json!(32), "the saved bit depth is used");
-    assert_eq!(result["row_order"], json!("top_down"), "the saved row order is used");
+    assert_eq!(
+        result["bit_depth"],
+        json!(32),
+        "the saved bit depth is used"
+    );
+    assert_eq!(
+        result["row_order"],
+        json!("top_down"),
+        "the saved row order is used"
+    );
     assert_eq!(result["first_file"], json!("still-0001.bmp"));
     let names = files_in(&output);
-    assert_eq!(names[0], "still-0001.bmp", "the saved prefix names the files");
+    assert_eq!(
+        names[0], "still-0001.bmp",
+        "the saved prefix names the files"
+    );
 }
 
 #[test]
@@ -806,7 +853,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -828,7 +876,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -848,7 +898,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -858,8 +909,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -876,8 +931,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -901,7 +960,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -952,7 +1014,10 @@ fn the_served_surface_writes_the_bitmap_sequence() {
         "overwrite",
         "workers",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
     assert_eq!(properties["bit_depth"]["enum"], json!([24, 32]));
     assert_eq!(
@@ -981,7 +1046,11 @@ fn the_served_surface_writes_the_bitmap_sequence() {
     });
     assert_eq!(result["frames"], json!(FRAMES as u64));
     assert_eq!(result["bit_depth"], json!(32));
-    assert_eq!(files_in(&output).len(), FRAMES, "the served export wrote its bitmaps");
+    assert_eq!(
+        files_in(&output).len(),
+        FRAMES,
+        "the served export wrote its bitmaps"
+    );
 
     let bitmap = read_bitmap(&output.join("frame0001.bmp"));
     assert_eq!(bitmap.bits, 32, "the served export wrote 32 bit bitmaps");

@@ -681,7 +681,9 @@ fn signal_for_light(settings: &PictureSettings, luminance: f64) -> f64 {
         }
         TransferFunction::HybridLogarithmic => {
             let gamma = display_gamma(settings.display_peak);
-            let scene = (luminance / settings.display_peak).clamp(0.0, 1.0).powf(1.0 / gamma);
+            let scene = (luminance / settings.display_peak)
+                .clamp(0.0, 1.0)
+                .powf(1.0 / gamma);
             settings.transfer.from_linear(scene)
         }
         _ => settings.transfer.from_linear(luminance / settings.white),
@@ -1097,22 +1099,35 @@ mod tests {
 
     #[test]
     fn chroma_matches_the_published_values() {
-        let matrix = ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Full).unwrap();
+        let matrix =
+            ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Full).unwrap();
         // The published matrix of the high definition range.
         let blue_scale = 1.0 / (2.0 * (1.0 - 0.0722));
         let red_scale = 1.0 / (2.0 * (1.0 - 0.2126));
         let red = matrix.rgb_to_luma_chroma([1.0, 0.0, 0.0]);
         assert!(close(red[0], 0.2126), "red luma {red:?}");
-        assert!(close(red[1], 0.5 - 0.2126 * blue_scale), "red blue chroma {red:?}");
+        assert!(
+            close(red[1], 0.5 - 0.2126 * blue_scale),
+            "red blue chroma {red:?}"
+        );
         assert!(close(red[2], 1.0), "red red chroma {red:?}");
         let green = matrix.rgb_to_luma_chroma([0.0, 1.0, 0.0]);
         assert!(close(green[0], 0.7152), "green luma {green:?}");
-        assert!(close(green[1], 0.5 - 0.7152 * blue_scale), "green blue chroma {green:?}");
-        assert!(close(green[2], 0.5 - 0.7152 * red_scale), "green red chroma {green:?}");
+        assert!(
+            close(green[1], 0.5 - 0.7152 * blue_scale),
+            "green blue chroma {green:?}"
+        );
+        assert!(
+            close(green[2], 0.5 - 0.7152 * red_scale),
+            "green red chroma {green:?}"
+        );
         let blue = matrix.rgb_to_luma_chroma([0.0, 0.0, 1.0]);
         assert!(close(blue[0], 0.0722), "blue luma {blue:?}");
         assert!(close(blue[1], 1.0), "blue blue chroma {blue:?}");
-        assert!(close(blue[2], 0.5 - 0.0722 * red_scale), "blue red chroma {blue:?}");
+        assert!(
+            close(blue[2], 0.5 - 0.0722 * red_scale),
+            "blue red chroma {blue:?}"
+        );
     }
 
     #[test]
@@ -1155,14 +1170,18 @@ mod tests {
             let matrix = ColorMatrix::for_space(space, SignalRange::Full).unwrap();
             let converted = matrix.rgb_to_luma_chroma([0.5, 0.5, 0.5]);
             assert!(close(converted[0], 0.5), "{space} luma {converted:?}");
-            assert!(close(converted[1], 0.5), "{space} blue chroma {converted:?}");
+            assert!(
+                close(converted[1], 0.5),
+                "{space} blue chroma {converted:?}"
+            );
             assert!(close(converted[2], 0.5), "{space} red chroma {converted:?}");
         }
     }
 
     #[test]
     fn the_studio_range_leaves_the_code_values_it_reserves() {
-        let matrix = ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Studio).unwrap();
+        let matrix =
+            ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Studio).unwrap();
         // Black sits at the black level and white at the white level.
         let black = matrix.rgb_to_luma_chroma([0.0, 0.0, 0.0]);
         assert!(close(black[0], 16.0 / 255.0), "black luma {black:?}");
@@ -1176,7 +1195,8 @@ mod tests {
 
     #[test]
     fn the_full_range_covers_the_whole_of_the_code_values() {
-        let matrix = ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Full).unwrap();
+        let matrix =
+            ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Full).unwrap();
         let black = matrix.rgb_to_luma_chroma([0.0, 0.0, 0.0]);
         assert!(close(black[0], 0.0), "black luma {black:?}");
         let white = matrix.rgb_to_luma_chroma([1.0, 1.0, 1.0]);
@@ -1245,7 +1265,10 @@ mod tests {
 
     #[test]
     fn the_names_carry_no_number_and_no_brand() {
-        assert_eq!(ColourSpace::StandardDefinition.label(), "standard definition");
+        assert_eq!(
+            ColourSpace::StandardDefinition.label(),
+            "standard definition"
+        );
         assert_eq!(ColourSpace::HighDefinition.label(), "high definition");
         assert_eq!(ColourSpace::WideGamut.label(), "wide gamut");
         assert_eq!(SignalRange::Studio.label(), "studio range");
@@ -1328,7 +1351,10 @@ mod tests {
             "the signal for a hundred candelas is {signal}"
         );
         let light = curve.to_linear(signal) * QUANTISER_PEAK;
-        assert!((light - 100.0).abs() < 1.0, "the light came back as {light}");
+        assert!(
+            (light - 100.0).abs() < 1.0,
+            "the light came back as {light}"
+        );
     }
 
     #[test]

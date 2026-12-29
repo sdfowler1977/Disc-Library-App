@@ -667,7 +667,11 @@ fn migrate_persisted_object(value: &Value) -> R<(Map<String, Value>, Vec<String>
     }
 
     // Upgrade legacy/missing schema marker to the current contract schema.
-    match out.get("schema").and_then(Value::as_str).map(str::to_string) {
+    match out
+        .get("schema")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
         None => {
             out.insert("schema".into(), json!(CONTRACT_SCHEMA));
             migrations.push(format!("upgraded_schema:none->{CONTRACT_SCHEMA}"));
@@ -787,7 +791,8 @@ fn positive_u32(object: &Map<String, Value>, key: &str, fallback: u32) -> R<u32>
 fn optional_u64(object: &Map<String, Value>, key: &str, fallback: u64) -> R<u64> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(fallback),
-        Some(value) => value.as_u64()
+        Some(value) => value
+            .as_u64()
             .ok_or_else(|| format!("A web page source {key} must be a nonnegative whole number")),
     }
 }
@@ -813,7 +818,12 @@ impl Rgba {
 
     /// Fully transparent black, the colour an untouched page starts from.
     pub const fn transparent() -> Self {
-        Self { r: 0, g: 0, b: 0, a: 0 }
+        Self {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        }
     }
 
     /// The same colour with its alpha scaled by the given share.
@@ -987,7 +997,11 @@ fn colour_component(text: &str) -> Option<f64> {
     let text = text.trim();
     let percent = text.ends_with('%');
     let number: f64 = text.trim_end_matches('%').trim().parse().ok()?;
-    Some(if percent { number / 100.0 } else { number / 255.0 })
+    Some(if percent {
+        number / 100.0
+    } else {
+        number / 255.0
+    })
 }
 
 fn split_arguments(text: &str) -> Vec<String> {
@@ -1232,9 +1246,7 @@ fn parse_length(text: &str, reference: f64) -> Option<f64> {
         LengthSpec::Px(v) => Some(v),
         LengthSpec::Percent(p) => Some(p / 100.0 * reference),
         LengthSpec::Vw(v) | LengthSpec::Vh(v) => Some(v / 100.0 * reference),
-        LengthSpec::Calc { px, pct, vw, vh } => {
-            Some(px + (pct + vw + vh) / 100.0 * reference)
-        }
+        LengthSpec::Calc { px, pct, vw, vh } => Some(px + (pct + vw + vh) / 100.0 * reference),
     }
 }
 
@@ -1353,11 +1365,58 @@ const RAW_TEXT_ELEMENTS: &[&str] = &["style", "script", "title", "textarea"];
 
 /// The elements a renderer lays out as blocks rather than as inline content.
 const BLOCK_ELEMENTS: &[&str] = &[
-    "html", "head", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl",
-    "dt", "dd", "section", "article", "header", "footer", "nav", "aside", "main", "figure",
-    "figcaption", "blockquote", "pre", "address", "hr", "form", "fieldset", "legend", "details",
-    "summary", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "video", "audio", "iframe",
-    "canvas", "svg", "object", "embed", "center", "hgroup", "menu",
+    "html",
+    "head",
+    "body",
+    "div",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "nav",
+    "aside",
+    "main",
+    "figure",
+    "figcaption",
+    "blockquote",
+    "pre",
+    "address",
+    "hr",
+    "form",
+    "fieldset",
+    "legend",
+    "details",
+    "summary",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "video",
+    "audio",
+    "iframe",
+    "canvas",
+    "svg",
+    "object",
+    "embed",
+    "center",
+    "hgroup",
+    "menu",
 ];
 
 fn is_block_element(name: &str) -> bool {
@@ -1397,7 +1456,9 @@ fn decode_entities(text: &str) -> String {
             "laquo" => Some('\u{ab}'),
             "raquo" => Some('\u{bb}'),
             _ => {
-                if let Some(digits) = reference.strip_prefix("#x").or_else(|| reference.strip_prefix("#X"))
+                if let Some(digits) = reference
+                    .strip_prefix("#x")
+                    .or_else(|| reference.strip_prefix("#X"))
                 {
                     u32::from_str_radix(digits.trim_end_matches(';'), 16)
                         .ok()
@@ -1527,7 +1588,11 @@ pub fn parse_html(input: &str) -> Document {
                     let end = index + offset;
                     (input[index..end].chars().collect::<String>(), end, true)
                 } else {
-                    (input[index..].chars().collect::<String>(), bytes.len(), false)
+                    (
+                        input[index..].chars().collect::<String>(),
+                        bytes.len(),
+                        false,
+                    )
                 };
             let decoded = decode_entities(&raw);
             if tag == "style" {
@@ -1707,19 +1772,80 @@ pub fn parse_html(input: &str) -> Document {
         if !is_block_element(&name)
             && !matches!(
                 name.as_str(),
-                "span" | "a" | "em" | "strong" | "b" | "i" | "u" | "small" | "code" | "br" | "img"
-                    | "sub" | "sup" | "mark" | "abbr" | "cite" | "q" | "s" | "strike" | "big"
-                    | "tt" | "var" | "kbd" | "samp" | "ins" | "del" | "label" | "button"
-                    | "select" | "option" | "textarea" | "input" | "output" | "time" | "data"
-                    | "bdi" | "bdo" | "wbr" | "ruby" | "rt" | "rp" | "caption" | "colgroup"
-                    | "col" | "source" | "track" | "meta" | "link" | "base"
-                    | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path"
-                    | "g" | "defs" | "lineargradient" | "radialgradient" | "stop" | "text"
-                    | "tspan" | "use" | "clippath" | "mask" | "symbol" | "view" | "desc"
+                "span"
+                    | "a"
+                    | "em"
+                    | "strong"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "small"
+                    | "code"
+                    | "br"
+                    | "img"
+                    | "sub"
+                    | "sup"
+                    | "mark"
+                    | "abbr"
+                    | "cite"
+                    | "q"
+                    | "s"
+                    | "strike"
+                    | "big"
+                    | "tt"
+                    | "var"
+                    | "kbd"
+                    | "samp"
+                    | "ins"
+                    | "del"
+                    | "label"
+                    | "button"
+                    | "select"
+                    | "option"
+                    | "textarea"
+                    | "input"
+                    | "output"
+                    | "time"
+                    | "data"
+                    | "bdi"
+                    | "bdo"
+                    | "wbr"
+                    | "ruby"
+                    | "rt"
+                    | "rp"
+                    | "caption"
+                    | "colgroup"
+                    | "col"
+                    | "source"
+                    | "track"
+                    | "meta"
+                    | "link"
+                    | "base"
+                    | "rect"
+                    | "circle"
+                    | "ellipse"
+                    | "line"
+                    | "polyline"
+                    | "polygon"
+                    | "path"
+                    | "g"
+                    | "defs"
+                    | "lineargradient"
+                    | "radialgradient"
+                    | "stop"
+                    | "text"
+                    | "tspan"
+                    | "use"
+                    | "clippath"
+                    | "mask"
+                    | "symbol"
+                    | "view"
+                    | "desc"
                     | "metadata"
-            ) {
-                unknown.push(name.clone());
-            }
+            )
+        {
+            unknown.push(name.clone());
+        }
         if is_void {
             // A void element holds no children, so it is linked to the element
             // that holds it straight away rather than opened on the stack.
@@ -1805,7 +1931,9 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
         if chunk.is_empty() {
             continue;
         }
-        let Some(separator) = chunk.find(':') else { continue };
+        let Some(separator) = chunk.find(':') else {
+            continue;
+        };
         let property = chunk[..separator].trim().to_ascii_lowercase();
         if property.is_empty() {
             continue;
@@ -1815,9 +1943,13 @@ fn parse_declarations(body: &str) -> Vec<Declaration> {
         let lowered = value.to_ascii_lowercase();
         if let Some(position) = lowered.find("!important") {
             important = true;
-            value = format!("{}{}", &value[..position], &value[position + "!important".len()..])
-                .trim()
-                .to_string();
+            value = format!(
+                "{}{}",
+                &value[..position],
+                &value[position + "!important".len()..]
+            )
+            .trim()
+            .to_string();
         }
         declarations.push(Declaration {
             property,
@@ -1894,10 +2026,26 @@ fn media_matches(condition: &str, width: f64) -> bool {
             let accepted_feature = match name {
                 "min-width" => width >= threshold,
                 "max-width" => width <= threshold,
-                "min-height" | "max-height" | "orientation" | "resolution" | "aspect-ratio"
-                | "device-aspect-ratio" | "color" | "min-color" | "max-color" | "scan"
-                | "min-monochrome" | "max-monochrome" | "grid" | "update" | "pointer"
-                | "hover" | "any-pointer" | "any-hover" | "display-mode" | "monochrome" => true,
+                "min-height"
+                | "max-height"
+                | "orientation"
+                | "resolution"
+                | "aspect-ratio"
+                | "device-aspect-ratio"
+                | "color"
+                | "min-color"
+                | "max-color"
+                | "scan"
+                | "min-monochrome"
+                | "max-monochrome"
+                | "grid"
+                | "update"
+                | "pointer"
+                | "hover"
+                | "any-pointer"
+                | "any-hover"
+                | "display-mode"
+                | "monochrome" => true,
                 _ => true,
             };
             accepted &= accepted_feature;
@@ -2349,7 +2497,10 @@ fn parse_simple_selector(text: &str) -> Option<Vec<SimpleSelector>> {
         }
         if index > start {
             out.push(SimpleSelector::Tag(
-                characters[start..index].iter().collect::<String>().to_ascii_lowercase(),
+                characters[start..index]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase(),
             ));
         }
     }
@@ -2367,7 +2518,9 @@ fn parse_simple_selector(text: &str) -> Option<Vec<SimpleSelector>> {
                 {
                     index += 1;
                 }
-                out.push(SimpleSelector::Id(characters[start..index].iter().collect()));
+                out.push(SimpleSelector::Id(
+                    characters[start..index].iter().collect(),
+                ));
             }
             '.' => {
                 index += 1;
@@ -2378,10 +2531,14 @@ fn parse_simple_selector(text: &str) -> Option<Vec<SimpleSelector>> {
                 {
                     index += 1;
                 }
-                out.push(SimpleSelector::Class(characters[start..index].iter().collect()));
+                out.push(SimpleSelector::Class(
+                    characters[start..index].iter().collect(),
+                ));
             }
             '[' => {
-                let close = characters[index..].iter().position(|character| *character == ']')?;
+                let close = characters[index..]
+                    .iter()
+                    .position(|character| *character == ']')?;
                 let body: String = characters[index + 1..index + close].iter().collect();
                 let (attribute, value) = match body.split_once('=') {
                     Some((attribute, value)) => (
@@ -2513,7 +2670,8 @@ pub fn selector_specificity(selector: &str) -> (u32, u32, u32) {
             _ => {
                 let start = index;
                 while index < characters.len()
-                    && (characters[index].is_alphanumeric() || matches!(characters[index], '-' | '_' | '\\'))
+                    && (characters[index].is_alphanumeric()
+                        || matches!(characters[index], '-' | '_' | '\\'))
                 {
                     index += 1;
                 }
@@ -2862,10 +3020,7 @@ fn cascade<'a>(
         cascade(
             child,
             &held,
-            ElementPosition {
-                index,
-                count,
-            },
+            ElementPosition { index, count },
             rules,
             keyframes,
             &style,
@@ -3032,7 +3187,10 @@ fn resolve_style(
 
     // Sort key: (important, origin [0=UA, 1=author, 2=inline], ids, classes, types, order)
     let mut matched: Vec<(bool, u8, u32, u32, u32, usize, Declaration)> = Vec::new();
-    for (index, declaration) in user_agent_style(&chain.element.name).into_iter().enumerate() {
+    for (index, declaration) in user_agent_style(&chain.element.name)
+        .into_iter()
+        .enumerate()
+    {
         matched.push((declaration.important, 0, 0, 0, 0, index, declaration));
     }
     for (order, rule) in rules.iter().enumerate() {
@@ -3078,9 +3236,10 @@ fn resolve_style(
     // First pass: capture custom properties (`--*`) so `var()` resolves across the rule set.
     for (_, _, _, _, _, _, declaration) in &matched {
         if declaration.property.starts_with("--") {
-            style
-                .custom_props
-                .insert(declaration.property.clone(), declaration.value.trim().to_string());
+            style.custom_props.insert(
+                declaration.property.clone(),
+                declaration.value.trim().to_string(),
+            );
         }
     }
     for (_, _, _, _, _, _, declaration) in matched {
@@ -3216,10 +3375,18 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                 style.padding = sides;
             }
         }
-        "padding-top" => style.padding[0] = parse_length(value, reference).unwrap_or(style.padding[0]),
-        "padding-right" => style.padding[1] = parse_length(value, reference).unwrap_or(style.padding[1]),
-        "padding-bottom" => style.padding[2] = parse_length(value, reference).unwrap_or(style.padding[2]),
-        "padding-left" => style.padding[3] = parse_length(value, reference).unwrap_or(style.padding[3]),
+        "padding-top" => {
+            style.padding[0] = parse_length(value, reference).unwrap_or(style.padding[0])
+        }
+        "padding-right" => {
+            style.padding[1] = parse_length(value, reference).unwrap_or(style.padding[1])
+        }
+        "padding-bottom" => {
+            style.padding[2] = parse_length(value, reference).unwrap_or(style.padding[2])
+        }
+        "padding-left" => {
+            style.padding[3] = parse_length(value, reference).unwrap_or(style.padding[3])
+        }
         "border" | "border-width" | "border-style" | "border-color" => {
             apply_border_shorthand(style, &declaration.property, value, reference);
         }
@@ -3242,12 +3409,21 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                 }
             }
         }
-        "border-top-width" => style.border_width[0] = parse_length(value, reference).unwrap_or(style.border_width[0]),
-        "border-right-width" => style.border_width[1] = parse_length(value, reference).unwrap_or(style.border_width[1]),
-        "border-bottom-width" => style.border_width[2] = parse_length(value, reference).unwrap_or(style.border_width[2]),
-        "border-left-width" => style.border_width[3] = parse_length(value, reference).unwrap_or(style.border_width[3]),
+        "border-top-width" => {
+            style.border_width[0] = parse_length(value, reference).unwrap_or(style.border_width[0])
+        }
+        "border-right-width" => {
+            style.border_width[1] = parse_length(value, reference).unwrap_or(style.border_width[1])
+        }
+        "border-bottom-width" => {
+            style.border_width[2] = parse_length(value, reference).unwrap_or(style.border_width[2])
+        }
+        "border-left-width" => {
+            style.border_width[3] = parse_length(value, reference).unwrap_or(style.border_width[3])
+        }
         "border-top-left-radius" | "border-radius" => {
-            if let Some(radius) = parse_length(value.split_whitespace().next().unwrap_or(""), reference)
+            if let Some(radius) =
+                parse_length(value.split_whitespace().next().unwrap_or(""), reference)
             {
                 style.border_radius = radius;
             }
@@ -3265,7 +3441,9 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                 }
             }
         }
-        "outline-width" => style.outline_width = parse_length(value, reference).unwrap_or(style.outline_width),
+        "outline-width" => {
+            style.outline_width = parse_length(value, reference).unwrap_or(style.outline_width)
+        }
         "outline-color" => {
             if let Some(c) = parse_color(value) {
                 style.outline_color = c;
@@ -3324,7 +3502,10 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
         "flex-flow" => {
             for tok in value.split_whitespace() {
                 let t = tok.to_ascii_lowercase();
-                if matches!(t.as_str(), "row" | "row-reverse" | "column" | "column-reverse") {
+                if matches!(
+                    t.as_str(),
+                    "row" | "row-reverse" | "column" | "column-reverse"
+                ) {
                     style.flex_direction = t;
                 } else if matches!(t.as_str(), "nowrap" | "wrap" | "wrap-reverse") {
                     style.flex_wrap = t;
@@ -3481,7 +3662,9 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
         }
         "vertical-align" => style.vertical_align = value.to_ascii_lowercase(),
         "text-align" => style.text_align = value.to_ascii_lowercase(),
-        "text-decoration" | "text-decoration-line" => style.text_decoration = value.to_ascii_lowercase(),
+        "text-decoration" | "text-decoration-line" => {
+            style.text_decoration = value.to_ascii_lowercase()
+        }
         "white-space" => style.white_space = value.to_ascii_lowercase(),
         "object-fit" => style.object_fit = value.to_ascii_lowercase(),
         "transform" => {
@@ -3528,8 +3711,17 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                     && !lower.ends_with("ms")
                     && !matches!(
                         lower.as_str(),
-                        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "infinite"
-                            | "alternate" | "reverse" | "normal" | "running" | "paused"
+                        "linear"
+                            | "ease"
+                            | "ease-in"
+                            | "ease-out"
+                            | "ease-in-out"
+                            | "infinite"
+                            | "alternate"
+                            | "reverse"
+                            | "normal"
+                            | "running"
+                            | "paused"
                     )
                     && tok.parse::<f64>().is_err()
                 {
@@ -3549,7 +3741,11 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
                     if let Some(h) = parse_length(lh, style.font_size) {
                         style.line_height = h;
                     }
-                } else if lower.ends_with("px") || lower.ends_with("pt") || lower.ends_with("em") || lower.ends_with("rem") {
+                } else if lower.ends_with("px")
+                    || lower.ends_with("pt")
+                    || lower.ends_with("em")
+                    || lower.ends_with("rem")
+                {
                     if let Some(size) = parse_length(tok, reference) {
                         style.font_size = size.max(1.0);
                     }
@@ -3778,8 +3974,8 @@ fn fixed_codes() -> (HuffmanCode, HuffmanCode) {
         };
     }
     let distance_lengths = vec![5u8; 30];
-    let literals = HuffmanCode::new(&literal_lengths)
-        .expect("the fixed literal code is always well formed");
+    let literals =
+        HuffmanCode::new(&literal_lengths).expect("the fixed literal code is always well formed");
     let distances =
         HuffmanCode::new(&distance_lengths).expect("the fixed distance code is well formed");
     (literals, distances)
@@ -3826,13 +4022,16 @@ fn image_workspace() -> usize {
 
 fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
     let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|e| format!("picture allocation: {e}"))?;
+    values
+        .try_reserve_exact(len)
+        .map_err(|e| format!("picture allocation: {e}"))?;
     values.resize(len, T::default());
     Ok(values)
 }
 
 fn image_size(count: usize, scratch: usize, available: usize) -> R<usize> {
-    count.checked_mul(std::mem::size_of::<Rgba>())
+    count
+        .checked_mul(std::mem::size_of::<Rgba>())
         .and_then(|n| n.checked_add(scratch))
         .filter(|&n| n <= available)
         .ok_or_else(|| "decoded picture exceeds the page memory budget".into())
@@ -3844,14 +4043,17 @@ fn inflate(zlib: &[u8], expected: usize) -> R<Vec<u8>> {
         return Err("a compressed stream is too short to inflate".to_string());
     }
     let (data, trailer) = zlib.split_at(zlib.len() - 4);
-    if data[0] & 15 != 8 || data[0] >> 4 > 7 || data[1] & 0x20 != 0
+    if data[0] & 15 != 8
+        || data[0] >> 4 > 7
+        || data[1] & 0x20 != 0
         || u16::from_be_bytes([data[0], data[1]]) % 31 != 0
     {
         return Err("a compressed stream does not carry a zlib header".to_string());
     }
     let mut reader = BitReader::new(data, 2);
     let mut out = Vec::new();
-    out.try_reserve_exact(expected).map_err(|e| format!("PNG scanlines: {e}"))?;
+    out.try_reserve_exact(expected)
+        .map_err(|e| format!("PNG scanlines: {e}"))?;
     loop {
         let final_block = reader.bits(1)? == 1;
         let kind = reader.bits(2)?;
@@ -3863,7 +4065,8 @@ fn inflate(zlib: &[u8], expected: usize) -> R<Vec<u8>> {
                 }
                 let length =
                     u16::from_le_bytes([data[reader.position], data[reader.position + 1]]) as usize;
-                let inverse = u16::from_le_bytes([data[reader.position + 2], data[reader.position + 3]]);
+                let inverse =
+                    u16::from_le_bytes([data[reader.position + 2], data[reader.position + 3]]);
                 if usize::from(!inverse) != length {
                     return Err("a stored block has a corrupt length".into());
                 }
@@ -3994,7 +4197,8 @@ fn inflate_block(
                         "a compressed stream names the distance symbol {distance_symbol}"
                     ));
                 }
-                let distance = DISTANCE_BASE[distance_index] + reader.bits(DISTANCE_EXTRA[distance_index])?;
+                let distance =
+                    DISTANCE_BASE[distance_index] + reader.bits(DISTANCE_EXTRA[distance_index])?;
                 let distance = usize::try_from(distance)
                     .map_err(|_| "a compressed stream names an impossible distance".to_string())?;
                 if distance > out.len() {
@@ -4004,9 +4208,9 @@ fn inflate_block(
                     return Err("PNG back-reference exceeds scanlines".into());
                 }
                 let start = out.len() - distance;
-                for offset in 0..usize::try_from(length).map_err(|_| {
-                    "a compressed stream names an impossible length".to_string()
-                })? {
+                for offset in 0..usize::try_from(length)
+                    .map_err(|_| "a compressed stream names an impossible length".to_string())?
+                {
                     let byte = out[start + offset];
                     out.push(byte);
                 }
@@ -4016,12 +4220,7 @@ fn inflate_block(
 }
 
 fn read_u32_be(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([
-        bytes[at],
-        bytes[at + 1],
-        bytes[at + 2],
-        bytes[at + 3],
-    ])
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 /// Undo the PNG signature, read its chunks, and turn its scanlines into one
@@ -4098,7 +4297,9 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
                 }
             }
             b"IDAT" => {
-                compressed.try_reserve(data.len()).map_err(|e| format!("PNG data: {e}"))?;
+                compressed
+                    .try_reserve(data.len())
+                    .map_err(|e| format!("PNG data: {e}"))?;
                 compressed.extend_from_slice(data);
             }
             _ => {}
@@ -4124,11 +4325,9 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         3 => 1,
         4 => 2,
         6 => 4,
-        other => {
-            return Err(format!(
-                "a PNG picture carries colour type {other} and this renderer carries 0, 2, 3, 4 and 6"
-            ))
-        }
+        other => return Err(format!(
+            "a PNG picture carries colour type {other} and this renderer carries 0, 2, 3, 4 and 6"
+        )),
     };
     if compressed.is_empty() {
         return Err("a PNG picture carries no image data".to_string());
@@ -4138,13 +4337,21 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         .checked_mul(bytes_per_pixel)
         .ok_or_else(|| "a PNG picture names an impossible stride".to_string())?;
     let row_length = stride.checked_add(1).ok_or("PNG row length overflow")?;
-    let expected = row_length.checked_mul(height as usize).ok_or("PNG scanline size overflow")?;
-    let count = (width as usize).checked_mul(height as usize).ok_or("PNG pixel count overflow")?;
-    let scratch = stride.checked_mul(2).and_then(|n| n.checked_add(expected))
+    let expected = row_length
+        .checked_mul(height as usize)
+        .ok_or("PNG scanline size overflow")?;
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("PNG pixel count overflow")?;
+    let scratch = stride
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(expected))
         .ok_or("PNG workspace overflow")?;
     let required = image_size(count, scratch, available)?;
     let _lease = crate::memory_budget::reserve_dispatch(
-        &crate::memory_budget::shared_system_policy(), required as u64, None,
+        &crate::memory_budget::shared_system_policy(),
+        required as u64,
+        None,
     )?;
     let raw = inflate(&compressed, expected)?;
     let mut previous = buffer::<u8>(stride)?;
@@ -4177,19 +4384,17 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
                     let left_distance = (paeth_left - left as i32).abs();
                     let up_distance = (paeth_left - up as i32).abs();
                     let corner_distance = (paeth_left - up_left as i32).abs();
-                    let predictor = if left_distance <= up_distance && left_distance <= corner_distance
-                    {
-                        left
-                    } else if up_distance <= corner_distance {
-                        up
-                    } else {
-                        up_left
-                    };
+                    let predictor =
+                        if left_distance <= up_distance && left_distance <= corner_distance {
+                            left
+                        } else if up_distance <= corner_distance {
+                            up
+                        } else {
+                            up_left
+                        };
                     current[index].wrapping_add(predictor as u8)
                 }
-                other => {
-                    return Err(format!("a PNG scanline carries the unknown filter {other}"))
-                }
+                other => return Err(format!("a PNG scanline carries the unknown filter {other}")),
             };
         }
         previous.clone_from_slice(&current);
@@ -4199,7 +4404,9 @@ fn png_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
                 0 => {
                     let gray = sample[0];
                     let alpha = match transparency {
-                        Some([_, _, _, transparent]) if gray == transparency.map_or(0, |t| t[0]) => {
+                        Some([_, _, _, transparent])
+                            if gray == transparency.map_or(0, |t| t[0]) =>
+                        {
                             transparent
                         }
                         _ => 255,
@@ -4268,7 +4475,9 @@ fn bmp_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         return Err("a bitmap names no pixels".to_string());
     }
     if planes != 1 {
-        return Err(format!("a bitmap holds {planes} planes and this renderer carries one"));
+        return Err(format!(
+            "a bitmap holds {planes} planes and this renderer carries one"
+        ));
     }
     if compression != 0 {
         return Err(format!(
@@ -4280,17 +4489,29 @@ fn bmp_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
             "a bitmap holds {bpp} bits per pixel and this renderer carries 24 and 32"
         ));
     }
-    let width = usize::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?;
-    let height = usize::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?;
+    let width =
+        usize::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?;
+    let height =
+        usize::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?;
     let bytes_per_pixel = (bpp as usize) / 8;
-    let stride = width.checked_mul(bytes_per_pixel)
-        .and_then(|n| n.checked_add(3)).ok_or("bitmap stride overflow")? & !3;
-    stride.checked_mul(height).and_then(|n| n.checked_add(data_offset))
-        .filter(|&end| end <= bytes.len()).ok_or("truncated or oversized bitmap")?;
-    let count = width.checked_mul(height).ok_or("bitmap pixel count overflow")?;
+    let stride = width
+        .checked_mul(bytes_per_pixel)
+        .and_then(|n| n.checked_add(3))
+        .ok_or("bitmap stride overflow")?
+        & !3;
+    stride
+        .checked_mul(height)
+        .and_then(|n| n.checked_add(data_offset))
+        .filter(|&end| end <= bytes.len())
+        .ok_or("truncated or oversized bitmap")?;
+    let count = width
+        .checked_mul(height)
+        .ok_or("bitmap pixel count overflow")?;
     let required = image_size(count, 0, available)?;
     let _lease = crate::memory_budget::reserve_dispatch(
-        &crate::memory_budget::shared_system_policy(), required as u64, None,
+        &crate::memory_budget::shared_system_policy(),
+        required as u64,
+        None,
     )?;
     let mut pixels = buffer::<Rgba>(count)?;
     for row in 0..height {
@@ -4310,8 +4531,10 @@ fn bmp_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         }
     }
     Ok(Picture {
-        width: u32::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?,
-        height: u32::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?,
+        width: u32::try_from(width)
+            .map_err(|_| "a bitmap names an impossible width".to_string())?,
+        height: u32::try_from(height)
+            .map_err(|_| "a bitmap names an impossible height".to_string())?,
         pixels,
     })
 }
@@ -4524,19 +4747,15 @@ fn has_parent_traversal(path: &Path) -> bool {
 }
 
 fn resolve_confined_local_child(base: &str, url: &str) -> R<PathBuf> {
-    let base_path = parse_local_path(base)?
-        .ok_or_else(|| "Expected a local document base".to_string())?;
-    let canonical_base = std::fs::canonicalize(&base_path).map_err(|error| {
-        format!(
-            "resolving local document {}: {error}",
-            base_path.display()
-        )
-    })?;
+    let base_path =
+        parse_local_path(base)?.ok_or_else(|| "Expected a local document base".to_string())?;
+    let canonical_base = std::fs::canonicalize(&base_path)
+        .map_err(|error| format!("resolving local document {}: {error}", base_path.display()))?;
     let doc_dir = canonical_base
         .parent()
         .ok_or_else(|| "Local document has no parent directory".to_string())?;
-    let target_path = parse_local_path(url)?
-        .ok_or_else(|| "Expected a local child resource".to_string())?;
+    let target_path =
+        parse_local_path(url)?.ok_or_else(|| "Expected a local child resource".to_string())?;
     if has_parent_traversal(&target_path) {
         return Err(
             "Blocked local page resource: parent directory traversal is not permitted".into(),
@@ -4550,17 +4769,14 @@ fn resolve_confined_local_child(base: &str, url: &str) -> R<PathBuf> {
     let canonical_target = match std::fs::canonicalize(&candidate) {
         Ok(resolved) => resolved,
         Err(error) => {
-            if std::fs::symlink_metadata(&candidate)
-                .is_ok_and(|meta| meta.file_type().is_symlink())
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
             {
                 return Err(
                     "Blocked local page resource: symlink escapes the document directory".into(),
                 );
             }
             if !candidate.starts_with(doc_dir) {
-                return Err(
-                    "Blocked local page resource outside the document directory".into(),
-                );
+                return Err("Blocked local page resource outside the document directory".into());
             }
             return Err(format!("reading {}: {error}", candidate.display()));
         }
@@ -4578,8 +4794,8 @@ fn resolve_confined_local_child(base: &str, url: &str) -> R<PathBuf> {
 
 fn read_local_file_bounded(path: &Path, max_bytes: Option<usize>) -> R<Vec<u8>> {
     use std::io::Read;
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("reading {}: {error}", path.display()))?;
     let metadata = file
         .metadata()
         .map_err(|error| format!("reading {}: {error}", path.display()))?;
@@ -5158,7 +5374,12 @@ fn paint_box(
                 box_node.rect.width,
                 width,
             ),
-            _ => Rect::new(box_node.rect.x, box_node.rect.y, width, box_node.rect.height),
+            _ => Rect::new(
+                box_node.rect.x,
+                box_node.rect.y,
+                width,
+                box_node.rect.height,
+            ),
         };
         fill_clipped(
             painter,
@@ -5169,10 +5390,7 @@ fn paint_box(
         );
     }
 
-    if !hidden
-        && box_node.style.outline_width > 0.0
-        && box_node.style.outline_style != "none"
-    {
+    if !hidden && box_node.style.outline_width > 0.0 && box_node.style.outline_style != "none" {
         let ow = box_node.style.outline_width;
         let oc = Paint::Solid(box_node.style.outline_color.to_color()).with_opacity(opacity);
         let r = box_node.rect;
@@ -5190,7 +5408,10 @@ fn paint_box(
         return;
     }
 
-    let child_clip = if matches!(box_node.style.overflow.as_str(), "hidden" | "clip" | "scroll") {
+    let child_clip = if matches!(
+        box_node.style.overflow.as_str(),
+        "hidden" | "clip" | "scroll"
+    ) {
         let pad_box = Rect::new(
             box_node.rect.x + box_node.style.border_width[3],
             box_node.rect.y + box_node.style.border_width[0],
@@ -5244,7 +5465,9 @@ fn paint_box(
     for (_, idx) in order {
         match &box_node.children[idx] {
             LayoutChild::Block(child) => {
-                paint_box(painter, font, fonts, child, pictures, base, opacity, child_clip);
+                paint_box(
+                    painter, font, fonts, child, pictures, base, opacity, child_clip,
+                );
             }
             LayoutChild::Inline(flow) => {
                 for line in &flow.lines {
@@ -5271,7 +5494,9 @@ fn paint_box(
                                 );
                                 let text_w = measure_text(active_font, text, style);
                                 let draw_w = match child_clip {
-                                    Some(c) => (c.right() - *x).max(0.0).min(box_node.content.width),
+                                    Some(c) => {
+                                        (c.right() - *x).max(0.0).min(box_node.content.width)
+                                    }
                                     None => box_node.content.width,
                                 };
                                 painter.draw_text(
@@ -5285,7 +5510,12 @@ fn paint_box(
                                     let uy = line.y + style.font_size.min(line.height - 1.0);
                                     fill_clipped(
                                         painter,
-                                        Rect::new(*x, uy, text_w, (style.font_size * 0.08).max(1.0)),
+                                        Rect::new(
+                                            *x,
+                                            uy,
+                                            text_w,
+                                            (style.font_size * 0.08).max(1.0),
+                                        ),
                                         0.0,
                                         &Paint::Solid(style.color.to_color()).with_opacity(opacity),
                                         child_clip,
@@ -5295,7 +5525,12 @@ fn paint_box(
                                     let sy = line.y + style.font_size * 0.5;
                                     fill_clipped(
                                         painter,
-                                        Rect::new(*x, sy, text_w, (style.font_size * 0.08).max(1.0)),
+                                        Rect::new(
+                                            *x,
+                                            sy,
+                                            text_w,
+                                            (style.font_size * 0.08).max(1.0),
+                                        ),
                                         0.0,
                                         &Paint::Solid(style.color.to_color()).with_opacity(opacity),
                                         child_clip,
@@ -5304,7 +5539,12 @@ fn paint_box(
                                 if style.text_decoration.contains("overline") {
                                     fill_clipped(
                                         painter,
-                                        Rect::new(*x, line.y, text_w, (style.font_size * 0.08).max(1.0)),
+                                        Rect::new(
+                                            *x,
+                                            line.y,
+                                            text_w,
+                                            (style.font_size * 0.08).max(1.0),
+                                        ),
                                         0.0,
                                         &Paint::Solid(style.color.to_color()).with_opacity(opacity),
                                         child_clip,
@@ -5317,14 +5557,7 @@ fn paint_box(
                                 width,
                                 height,
                             } => paint_picture_clipped(
-                                painter,
-                                picture,
-                                *x,
-                                line.y,
-                                *width,
-                                *height,
-                                opacity,
-                                child_clip,
+                                painter, picture, *x, line.y, *width, *height, opacity, child_clip,
                             ),
                         }
                     }
@@ -5737,7 +5970,11 @@ fn draw_page(
 fn parse_css_time_ms(token: &str) -> Option<f64> {
     let lower = token.trim().to_ascii_lowercase();
     if let Some(ms) = lower.strip_suffix("ms") {
-        return ms.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        return ms
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
     }
     if let Some(s) = lower.strip_suffix('s') {
         return s
@@ -5790,7 +6027,10 @@ fn eval_transition_easing(timing: &str, t: f64) -> f64 {
     if lower == "ease-in-out" {
         return eval_cubic_bezier(0.42, 0.0, 0.58, 1.0, t);
     }
-    if let Some(rest) = lower.strip_prefix("cubic-bezier(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(rest) = lower
+        .strip_prefix("cubic-bezier(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
         let nums: Vec<f64> = rest
             .split(',')
             .filter_map(|p| p.trim().parse::<f64>().ok())
@@ -5809,16 +6049,26 @@ fn lerp_f64(a: f64, b: f64, p: f64) -> f64 {
 
 fn lerp_rgba(a: Rgba, b: Rgba, p: f64) -> Rgba {
     Rgba::new(
-        lerp_f64(f64::from(a.r), f64::from(b.r), p).round().clamp(0.0, 255.0) as u8,
-        lerp_f64(f64::from(a.g), f64::from(b.g), p).round().clamp(0.0, 255.0) as u8,
-        lerp_f64(f64::from(a.b), f64::from(b.b), p).round().clamp(0.0, 255.0) as u8,
-        lerp_f64(f64::from(a.a), f64::from(b.a), p).round().clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.r), f64::from(b.r), p)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.g), f64::from(b.g), p)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.b), f64::from(b.b), p)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.a), f64::from(b.a), p)
+            .round()
+            .clamp(0.0, 255.0) as u8,
     )
 }
 
 fn lerp_length_spec(a: Option<LengthSpec>, b: Option<LengthSpec>, p: f64) -> Option<LengthSpec> {
     match (a, b) {
-        (Some(LengthSpec::Px(x)), Some(LengthSpec::Px(y))) => Some(LengthSpec::Px(lerp_f64(x, y, p))),
+        (Some(LengthSpec::Px(x)), Some(LengthSpec::Px(y))) => {
+            Some(LengthSpec::Px(lerp_f64(x, y, p)))
+        }
         (Some(LengthSpec::Percent(x)), Some(LengthSpec::Percent(y))) => {
             Some(LengthSpec::Percent(lerp_f64(x, y, p)))
         }
@@ -5851,7 +6101,10 @@ fn split_css_top_level_commas(input: &str) -> Vec<&str> {
 fn collect_styles_by_key(
     root: &Element,
     styles: &BTreeMap<usize, ComputedStyle>,
-) -> (BTreeMap<String, ComputedStyle>, BTreeMap<Vec<usize>, ComputedStyle>) {
+) -> (
+    BTreeMap<String, ComputedStyle>,
+    BTreeMap<Vec<usize>, ComputedStyle>,
+) {
     fn walk(
         el: &Element,
         path: &mut Vec<usize>,
@@ -6068,7 +6321,10 @@ fn draw_page_inner(
         parse_html(&String::from_utf8_lossy(bytes))
     };
 
-    let mut pre_script_snapshot: Option<(BTreeMap<String, ComputedStyle>, BTreeMap<Vec<usize>, ComputedStyle>)> = None;
+    let mut pre_script_snapshot: Option<(
+        BTreeMap<String, ComputedStyle>,
+        BTreeMap<Vec<usize>, ComputedStyle>,
+    )> = None;
     if !bare_picture {
         if request.javascript && request.js_time_advance_ms > 0 {
             let mut pre_rules = Vec::new();
@@ -6130,11 +6386,10 @@ fn draw_page_inner(
             .iter()
             .map(|href| resolve_reference(&base_url, href))
             .collect();
-        let fetched =
-            scheduler::run_batch(limits.max_workers, resolved_hrefs, move |resolved| {
-                let outcome = child_resource_with_limits(&base_url, &resolved, &sheet_limits);
-                (resolved, outcome)
-            });
+        let fetched = scheduler::run_batch(limits.max_workers, resolved_hrefs, move |resolved| {
+            let outcome = child_resource_with_limits(&base_url, &resolved, &sheet_limits);
+            (resolved, outcome)
+        });
         for (resolved, outcome) in fetched {
             match outcome {
                 Ok(sheet) => {
@@ -6303,7 +6558,10 @@ fn draw_page_inner(
             } else {
                 ResourceKind::Image
             };
-            if !wanted.iter().any(|(held, _, k)| *held == resolved && *k == kind) {
+            if !wanted
+                .iter()
+                .any(|(held, _, k)| *held == resolved && *k == kind)
+            {
                 wanted.push((resolved, element.name.clone(), kind));
             }
         }
@@ -6334,10 +6592,14 @@ fn draw_page_inner(
     let fetched_resources: Vec<(String, String, ResourceKind, R<Vec<u8>>)> = if !wanted.is_empty() {
         let base_url = request.url.clone();
         let res_limits = *limits;
-        scheduler::run_batch(limits.max_workers, wanted, move |(source, element, kind)| {
-            let loaded = child_resource_with_limits(&base_url, &source, &res_limits);
-            (source, element, kind, loaded)
-        })
+        scheduler::run_batch(
+            limits.max_workers,
+            wanted,
+            move |(source, element, kind)| {
+                let loaded = child_resource_with_limits(&base_url, &source, &res_limits);
+                (source, element, kind, loaded)
+            },
+        )
     } else {
         Vec::new()
     };
@@ -6389,32 +6651,33 @@ fn draw_page_inner(
                     warnings.push(format!("the sound {source} was not read: {error}"));
                 }
             },
-            ResourceKind::Image => match loaded.and_then(|bytes| picture_with_budget(&bytes, available))
-            {
-                Ok(picture) => {
-                    available = available
-                        .saturating_sub(picture.pixels.len() * std::mem::size_of::<Rgba>());
-                    let picture = Rc::new(picture);
-                    pictures.insert(source.clone(), Rc::clone(&picture));
-                    picture_reports.push(PictureReport {
-                        source: source.clone(),
-                        width: picture.width,
-                        height: picture.height,
-                        decoded: true,
-                        reason: String::new(),
-                    });
+            ResourceKind::Image => {
+                match loaded.and_then(|bytes| picture_with_budget(&bytes, available)) {
+                    Ok(picture) => {
+                        available = available
+                            .saturating_sub(picture.pixels.len() * std::mem::size_of::<Rgba>());
+                        let picture = Rc::new(picture);
+                        pictures.insert(source.clone(), Rc::clone(&picture));
+                        picture_reports.push(PictureReport {
+                            source: source.clone(),
+                            width: picture.width,
+                            height: picture.height,
+                            decoded: true,
+                            reason: String::new(),
+                        });
+                    }
+                    Err(error) => {
+                        picture_reports.push(PictureReport {
+                            source: source.clone(),
+                            width: 0,
+                            height: 0,
+                            decoded: false,
+                            reason: error.clone(),
+                        });
+                        warnings.push(format!("the picture {source} was not read: {error}"));
+                    }
                 }
-                Err(error) => {
-                    picture_reports.push(PictureReport {
-                        source: source.clone(),
-                        width: 0,
-                        height: 0,
-                        decoded: false,
-                        reason: error.clone(),
-                    });
-                    warnings.push(format!("the picture {source} was not read: {error}"));
-                }
-            },
+            }
             ResourceKind::Iframe => match loaded {
                 Ok(doc_bytes) => {
                     iframe_sources.insert(source, doc_bytes);
@@ -6527,7 +6790,11 @@ fn draw_page_inner(
                 "iframe" if depth < 4 => {
                     let iw = st
                         .and_then(|s| s.width)
-                        .or_else(|| element.attribute("width").and_then(|v| parse_length(v, 16.0)))
+                        .or_else(|| {
+                            element
+                                .attribute("width")
+                                .and_then(|v| parse_length(v, 16.0))
+                        })
                         .unwrap_or(300.0)
                         .round()
                         .clamp(1.0, width as f64) as u32;
@@ -6626,15 +6893,14 @@ fn draw_page_inner(
             base: &request.url,
             viewport,
         };
-        let root = layout::layout_element(body, viewport, &ctx, warnings).unwrap_or_else(|| {
-            LayoutBox {
+        let root =
+            layout::layout_element(body, viewport, &ctx, warnings).unwrap_or_else(|| LayoutBox {
                 rect: viewport,
                 content: viewport,
                 style: root_style.clone(),
                 children: Vec::new(),
                 picture: None,
-            }
-        });
+            });
         let boxes = count_boxes(&root);
         (root, boxes)
     };
@@ -6792,12 +7058,15 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
 /// The report the operation returns before it draws anything: what the source
 /// is, what it carries and what it does not.
 pub fn status() -> Value {
-    status_for_request(&WebPageRequest::default(), &NegotiatedContract {
-        schema: CONTRACT_SCHEMA.to_string(),
-        required_capabilities: Vec::new(),
-        migrated: false,
-        migrations_applied: Vec::new(),
-    })
+    status_for_request(
+        &WebPageRequest::default(),
+        &NegotiatedContract {
+            schema: CONTRACT_SCHEMA.to_string(),
+            required_capabilities: Vec::new(),
+            migrated: false,
+            migrations_applied: Vec::new(),
+        },
+    )
 }
 
 fn status_for_request(request: &WebPageRequest, contract: &NegotiatedContract) -> Value {
@@ -6867,11 +7136,7 @@ pub fn operation(value: &Value) -> R<Value> {
     let action = match object.get("action") {
         None => "status",
         Some(Value::String(text)) => text.trim(),
-        Some(other) => {
-            return Err(format!(
-                "The web page action must be text, found {other}"
-            ))
-        }
+        Some(other) => return Err(format!("The web page action must be text, found {other}")),
     };
     let contract = negotiate_contract(object)?;
     match action {
@@ -7066,9 +7331,10 @@ mod tests {
         let div = find(&document, "div");
         assert_eq!(div.attribute("id"), Some("a"));
         assert_eq!(div.attribute("class"), Some("b"));
-        assert!(div.children.iter().any(|child| {
-            matches!(child, Node::Text(text) if text == "hi")
-        }));
+        assert!(div
+            .children
+            .iter()
+            .any(|child| { matches!(child, Node::Text(text) if text == "hi") }));
     }
 
     #[test]
@@ -7112,7 +7378,10 @@ mod tests {
         assert_eq!(parse_color("red"), Some(Rgba::new(255, 0, 0, 255)));
         assert_eq!(parse_color("#ff0000"), Some(Rgba::new(255, 0, 0, 255)));
         assert_eq!(parse_color("#f00"), Some(Rgba::new(255, 0, 0, 255)));
-        assert_eq!(parse_color("rgb(255, 0, 0)"), Some(Rgba::new(255, 0, 0, 255)));
+        assert_eq!(
+            parse_color("rgb(255, 0, 0)"),
+            Some(Rgba::new(255, 0, 0, 255))
+        );
         assert_eq!(parse_color("not-a-colour"), None);
     }
 
@@ -7175,16 +7444,37 @@ mod tests {
     }
     #[test]
     fn compressed_scanline_limits_and_remote_boundaries() {
-        let compressed = &[120,156,99,248,207,192,240,31,0,5,0,1,255];
-        assert_eq!(inflate(compressed, 5).unwrap(), [0,255,0,0,255]);
+        let compressed = &[120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255];
+        assert_eq!(inflate(compressed, 5).unwrap(), [0, 255, 0, 0, 255]);
         assert!(inflate(compressed, 4).is_err());
-        assert!(inflate(&[120,156,237,193,1,13,0,0,0,194,160,247,79,109,15,7,20,0,0,0,240,110,16,0,0,1], 5).is_err());
-        assert!(inflate(&[120,1,1,6,0,249,255,0,0,0,0,0,0,0,6,0,1], 5).is_err());
+        assert!(inflate(
+            &[
+                120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 247, 79, 109, 15, 7, 20, 0, 0, 0,
+                240, 110, 16, 0, 0, 1
+            ],
+            5
+        )
+        .is_err());
+        assert!(inflate(
+            &[120, 1, 1, 6, 0, 249, 255, 0, 0, 0, 0, 0, 0, 0, 6, 0, 1],
+            5
+        )
+        .is_err());
         let base = "https://example.org/index.html";
-        for url in ["file:///etc/hosts","http://127.0.0.1","https://example.org:444/path"] {
-            assert!(child_resource(base,url).is_err());
+        for url in [
+            "file:///etc/hosts",
+            "http://127.0.0.1",
+            "https://example.org:444/path",
+        ] {
+            assert!(child_resource(base, url).is_err());
         }
-        for url in ["http://127.0.0.1","http://[::1]","http://[::ffff:127.0.0.1]","https://169.254.169.254","http://10.1.2.3"] {
+        for url in [
+            "http://127.0.0.1",
+            "http://[::1]",
+            "http://[::ffff:127.0.0.1]",
+            "https://169.254.169.254",
+            "http://10.1.2.3",
+        ] {
             assert!(load_resource(url).unwrap_err().contains("public network"));
         }
     }
@@ -7240,8 +7530,9 @@ mod tests {
             format!("file://localhost{}", secret.display()),
             format!("file://{}/%2e%2e/outside/secret.css", doc_dir.display()),
         ] {
-            let err = child_resource(base, &blocked)
-                .expect_err(&format!("expected outside local resource to fail: {blocked}"));
+            let err = child_resource(base, &blocked).expect_err(&format!(
+                "expected outside local resource to fail: {blocked}"
+            ));
             assert!(
                 err.contains("Blocked local page resource"),
                 "unexpected error for {blocked}: {err}"
@@ -7294,8 +7585,14 @@ mod tests {
         );
         assert_eq!(std_limits.max_input_bytes, Some(DEFAULT_MAX_INPUT_BYTES));
         assert_eq!(std_limits.max_refreshes, Some(DEFAULT_MAX_REFRESHES));
-        assert_eq!(std_limits.max_js_string_bytes, Some(DEFAULT_MAX_JS_STRING_BYTES));
-        assert_eq!(std_limits.max_js_iterable_items, Some(DEFAULT_MAX_JS_ITERABLE_ITEMS));
+        assert_eq!(
+            std_limits.max_js_string_bytes,
+            Some(DEFAULT_MAX_JS_STRING_BYTES)
+        );
+        assert_eq!(
+            std_limits.max_js_iterable_items,
+            Some(DEFAULT_MAX_JS_ITERABLE_ITEMS)
+        );
 
         let perf_limits = effective_resource_limits(
             &defaults,
@@ -7308,9 +7605,7 @@ mod tests {
         );
         assert!(perf_limits.max_input_bytes.unwrap() > std_limits.max_input_bytes.unwrap());
         assert_eq!(perf_limits.max_refreshes, Some(PERFORMANCE_MAX_REFRESHES));
-        assert!(
-            perf_limits.max_js_string_bytes.unwrap() > std_limits.max_js_string_bytes.unwrap()
-        );
+        assert!(perf_limits.max_js_string_bytes.unwrap() > std_limits.max_js_string_bytes.unwrap());
         assert!(
             perf_limits.max_js_iterable_items.unwrap() > std_limits.max_js_iterable_items.unwrap()
         );
@@ -7361,8 +7656,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            effective_resource_limits(&small_workers, &BudgetPolicy::new(ResourceMode::Standard, cap))
-                .max_workers,
+            effective_resource_limits(
+                &small_workers,
+                &BudgetPolicy::new(ResourceMode::Standard, cap)
+            )
+            .max_workers,
             Some(1)
         );
         let oversized_workers = WebPageRequest {

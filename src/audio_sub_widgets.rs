@@ -15,12 +15,12 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 
 use crate::audio_mastering::{
-    self, DownmixTarget, LowFrequencyRouting, LoudnessReport, MasteringReport, MasteringRequest,
+    self, DownmixTarget, LoudnessReport, LowFrequencyRouting, MasteringReport, MasteringRequest,
     Soundtrack,
 };
 use crate::design_widgets::{Declaration, WIDGET, WIDGET_CATALOG};
 use crate::disc::R;
-use crate::dvd_nav::{DiscNavigation, Navigator, NavStream, NavTitle};
+use crate::dvd_nav::{DiscNavigation, NavStream, NavTitle, Navigator};
 use crate::scene_chapters::{self, AudioReading, ChapterFacts, ChapterSettings, Chapters, Timing};
 use crate::scene_qc::Picture;
 
@@ -168,17 +168,14 @@ pub fn audio_mastering_declaration() -> &'static Declaration {
 /// Validate both shipped audio/subtitle widget declarations against the widget catalog.
 #[allow(dead_code)]
 pub fn validate_shipped_declarations() -> R<()> {
-    let sub = crate::design_widgets::parse(
-        SUBTITLES_CHAPTERS_SOURCE,
-        &WIDGET,
-        WIDGET_CATALOG,
-        "widget",
-    )?;
+    let sub =
+        crate::design_widgets::parse(SUBTITLES_CHAPTERS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")?;
     let _ = declared_commands(&sub);
     let _ = SUBTITLES_CHAPTERS_WIDGET_FILE;
     let _ = SUBTITLES_CHAPTERS_DATA_CONTRACT;
     let _ = SUBTITLES_CHAPTERS_COMMANDS;
-    let aud = crate::design_widgets::parse(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")?;
+    let aud =
+        crate::design_widgets::parse(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")?;
     let _ = declared_commands(&aud);
     let _ = AUDIO_MASTERING_WIDGET_FILE;
     let _ = AUDIO_MASTERING_DATA_CONTRACT;
@@ -194,7 +191,8 @@ pub fn subtitles_chapters_widget_view(
     timing: &Timing,
     subtitle_streams: Vec<NavStream>,
 ) -> R<Value> {
-    let mut surface = SubtitlesChaptersSurface::new(label, pictures, audio, timing, subtitle_streams)?;
+    let mut surface =
+        SubtitlesChaptersSurface::new(label, pictures, audio, timing, subtitle_streams)?;
     let geom = surface.geometry()?;
     let chapters = surface
         .chapter_rows()
@@ -329,7 +327,9 @@ fn f64_field(args: &Value, key: &str) -> R<f64> {
 /// Refuse a number that does not fit the field the engine reads it into.
 fn fit(name: &str, value: u64, maximum: u64) -> R<u64> {
     if value > maximum {
-        return Err(format!("The command arguments carry a {name} out of range."));
+        return Err(format!(
+            "The command arguments carry a {name} out of range."
+        ));
     }
     Ok(value)
 }
@@ -573,7 +573,10 @@ impl SubtitlesChaptersSurface {
 
     /// The subtitle rows, with the one in force marked.
     pub fn subtitle_rows(&self) -> Vec<SubtitleRow> {
-        let selected = self.navigator.selected_subtitle().map(|stream| stream.number);
+        let selected = self
+            .navigator
+            .selected_subtitle()
+            .map(|stream| stream.number);
         self.navigator
             .current_title()
             .map(|title| {
@@ -628,17 +631,11 @@ impl SubtitlesChaptersSurface {
             }
             "next_subtitle" => {
                 self.navigator.next_subtitle();
-                Ok(Some(format!(
-                    "{}.",
-                    subtitle_status(&self.navigator)
-                )))
+                Ok(Some(format!("{}.", subtitle_status(&self.navigator))))
             }
             "previous_subtitle" => {
                 self.navigator.previous_subtitle();
-                Ok(Some(format!(
-                    "{}.",
-                    subtitle_status(&self.navigator)
-                )))
+                Ok(Some(format!("{}.", subtitle_status(&self.navigator))))
             }
             "subtitles_off" => {
                 self.navigator.subtitles_off();
@@ -688,7 +685,9 @@ fn downmix_target(name: &str) -> R<DownmixTarget> {
         "stereo" => Ok(DownmixTarget::Stereo),
         "surround_five" => Ok(DownmixTarget::SurroundFive),
         "surround_seven" => Ok(DownmixTarget::SurroundSeven),
-        other => Err(format!("The arrangement {other:?} is not a mastering arrangement.")),
+        other => Err(format!(
+            "The arrangement {other:?} is not a mastering arrangement."
+        )),
     }
 }
 
@@ -698,7 +697,9 @@ fn low_frequency_routing(name: &str) -> R<LowFrequencyRouting> {
         "drop" => Ok(LowFrequencyRouting::Drop),
         "to_surround" => Ok(LowFrequencyRouting::ToSurround),
         "to_front" => Ok(LowFrequencyRouting::ToFront),
-        other => Err(format!("The routing {other:?} is not a low-frequency routing.")),
+        other => Err(format!(
+            "The routing {other:?} is not a low-frequency routing."
+        )),
     }
 }
 
@@ -858,7 +859,10 @@ impl AudioMasteringSurface {
         match &self.measurement {
             None => vec!["Nothing is measured yet.".to_owned()],
             Some(report) => vec![
-                format!("Integrated loudness: {}.", format_loudness(report.integrated)),
+                format!(
+                    "Integrated loudness: {}.",
+                    format_loudness(report.integrated)
+                ),
                 format!("True peak: {} dBTP.", format_number(report.max_true_peak)),
                 format!("Loudness range: {} LU.", format_loudness(report.range)),
                 format!("Measured over {} seconds.", format_number(report.seconds)),
@@ -877,10 +881,7 @@ impl AudioMasteringSurface {
                 "Peak ceiling: {} dBTP.",
                 format_number(self.request.peak_ceiling)
             ),
-            format!(
-                "Arrangement: {}.",
-                arrangement_label(self.request.target)
-            ),
+            format!("Arrangement: {}.", arrangement_label(self.request.target)),
             format!(
                 "Low frequency: {}.",
                 low_frequency_label(self.request.low_frequency)
@@ -923,10 +924,7 @@ impl AudioMasteringSurface {
         ));
         match &self.report {
             None => lines.push("Nothing is mastered yet.".to_owned()),
-            Some(report) => lines.push(format!(
-                "Applied gain: {} dB.",
-                format_number(report.gain)
-            )),
+            Some(report) => lines.push(format!("Applied gain: {} dB.", format_number(report.gain))),
         }
         lines
     }
@@ -978,7 +976,9 @@ impl AudioMasteringSurface {
             }
             "apply_mastering" => {
                 if let Some(prog) = &mut self.program {
-                    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+                    let topology = crate::media_pipeline::active_topology(
+                        crate::overrides::accelerators_enabled(),
+                    );
                     let req = &self.request;
                     let (results, _receipt) = crate::media_pipeline::compute::parallel_map(
                         &topology,
@@ -1098,10 +1098,7 @@ mod tests {
         pictures.extend(vec![solid(120); 40]);
         let mut levels = vec![500_000u32; 224];
         levels.extend(vec![0u32; 200]);
-        let audio = AudioReading {
-            levels,
-            note: None,
-        };
+        let audio = AudioReading { levels, note: None };
         (pictures, audio)
     }
 
@@ -1260,7 +1257,10 @@ mod tests {
         let tampered = serde_json::to_string(&document).expect("the document re-serializes");
         let error = design_widgets::parse(&tampered, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a tampered declaration must be refused");
-        assert!(error.contains("digest"), "the refusal must name the digest: {error}");
+        assert!(
+            error.contains("digest"),
+            "the refusal must name the digest: {error}"
+        );
 
         let mut document: Value =
             serde_json::from_str(AUDIO_MASTERING_SOURCE).expect("the declaration is JSON");
@@ -1268,7 +1268,10 @@ mod tests {
         let tampered = serde_json::to_string(&document).expect("the document re-serializes");
         let error = design_widgets::parse(&tampered, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a tampered declaration must be refused");
-        assert!(error.contains("digest"), "the refusal must name the digest: {error}");
+        assert!(
+            error.contains("digest"),
+            "the refusal must name the digest: {error}"
+        );
     }
 
     #[test]
@@ -1320,11 +1323,10 @@ mod tests {
             .run("name_chapters", None)
             .expect("name_chapters runs")
             .expect("the command carries a message");
-        assert!(
-            message.contains("as measured, without a peer"),
-            "{message}"
-        );
-        let document = surface.run("export_chapters", None).expect("export_chapters runs");
+        assert!(message.contains("as measured, without a peer"), "{message}");
+        let document = surface
+            .run("export_chapters", None)
+            .expect("export_chapters runs");
         let exported: Value = serde_json::from_str(&document.expect("the export is text"))
             .expect("the export is JSON");
         assert_eq!(exported["frames"], 154);
@@ -1332,7 +1334,9 @@ mod tests {
         assert_eq!(exported["trims"].as_array().map(Vec::len), Some(2));
         assert_eq!(exported["audio"]["available"], true);
 
-        let error = surface.run("not_a_command", None).expect_err("an unknown command is refused");
+        let error = surface
+            .run("not_a_command", None)
+            .expect_err("an unknown command is refused");
         assert!(error.contains("not_a_command"), "{error}");
     }
 
@@ -1347,7 +1351,9 @@ mod tests {
         assert_eq!(declared, expected);
 
         let mut surface = tone_surface();
-        surface.run("measure_loudness", None).expect("measure_loudness runs");
+        surface
+            .run("measure_loudness", None)
+            .expect("measure_loudness runs");
         surface
             .run(
                 "select_arrangement",
@@ -1367,10 +1373,17 @@ mod tests {
             )
             .expect("set_target_loudness runs");
         assert_eq!(surface.target().target, DownmixTarget::Mono);
-        assert_eq!(surface.target().low_frequency, LowFrequencyRouting::ToSurround);
+        assert_eq!(
+            surface.target().low_frequency,
+            LowFrequencyRouting::ToSurround
+        );
         assert_eq!(surface.target().target_loudness, -16.0);
-        surface.run("apply_mastering", None).expect("apply_mastering runs");
-        let document = surface.run("export_report", None).expect("export_report runs");
+        surface
+            .run("apply_mastering", None)
+            .expect("apply_mastering runs");
+        let document = surface
+            .run("export_report", None)
+            .expect("export_report runs");
         let exported: Value = serde_json::from_str(&document.expect("the export is text"))
             .expect("the export is JSON");
         assert_eq!(exported["kind"], "disc-library.mastering_report");
@@ -1432,11 +1445,11 @@ mod tests {
             .run("name_chapters", None)
             .expect("name_chapters runs")
             .expect("the command carries a receipt");
+        assert!(message.contains("as measured, without a peer"), "{message}");
         assert!(
-            message.contains("as measured, without a peer"),
+            message.starts_with("2 chapters over 154 frames"),
             "{message}"
         );
-        assert!(message.starts_with("2 chapters over 154 frames"), "{message}");
         for row in surface.chapter_rows() {
             assert_eq!(row.name, "Untitled");
         }
@@ -1463,7 +1476,9 @@ mod tests {
             .expect_err("an unknown stream is refused");
         assert!(error.contains("Unknown DVD subtitle stream 9"), "{error}");
 
-        surface.run("subtitles_off", None).expect("subtitles_off runs");
+        surface
+            .run("subtitles_off", None)
+            .expect("subtitles_off runs");
         assert!(!surface.subtitle_rows().iter().any(|row| row.selected));
     }
 
@@ -1482,7 +1497,9 @@ mod tests {
         assert_eq!(surface.measurement_lines()[0], "Nothing is measured yet.");
         assert_eq!(surface.result_lines()[0], "Nothing is mastered yet.");
 
-        surface.run("measure_loudness", None).expect("measure_loudness runs");
+        surface
+            .run("measure_loudness", None)
+            .expect("measure_loudness runs");
         let measurement = surface.measurement().expect("the measurement is taken");
         assert!(measurement.integrated.is_some());
         assert!(measurement.max_true_peak.is_finite());
@@ -1505,7 +1522,9 @@ mod tests {
             .expect("set_target_loudness runs");
         assert_eq!(surface.target_lines()[0], "Target loudness: -16.0 LUFS.");
 
-        surface.run("apply_mastering", None).expect("apply_mastering runs");
+        surface
+            .run("apply_mastering", None)
+            .expect("apply_mastering runs");
         assert_eq!(surface.soundtrack().channels, 1);
         let report = surface.report().expect("the report is produced");
         assert!(report.gain.is_finite());

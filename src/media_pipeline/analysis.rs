@@ -35,12 +35,7 @@ pub struct SignalStats {
 ///
 /// The picture before is given so the change from it can be measured. When
 /// there is no picture before, the change is zero.
-pub fn signal_stats(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
-    previous_y: Option<&[u8]>,
-) -> SignalStats {
+pub fn signal_stats(y: &[u8], cb: &[u8], cr: &[u8], previous_y: Option<&[u8]>) -> SignalStats {
     if y.is_empty() {
         return SignalStats::default();
     }
@@ -102,7 +97,13 @@ fn percentile(histogram: &[u32; 256], count: u64, share: u32) -> f64 {
 ///
 /// Each part of the source is averaged, so the result holds the brightness of
 /// the area it covers.
-pub fn gray_plane(y: &[u8], width: usize, height: usize, out_width: usize, out_height: usize) -> Vec<u8> {
+pub fn gray_plane(
+    y: &[u8],
+    width: usize,
+    height: usize,
+    out_width: usize,
+    out_height: usize,
+) -> Vec<u8> {
     let mut out = vec![0u8; out_width * out_height];
     if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
         return out;
@@ -309,7 +310,11 @@ pub fn stream_ordered_avc_frames_from(
         reordered
     };
     let mut decoder = super::hardware_decode::VideoDecoder::from_avcc(&video.avcc_record)?;
-    let start = if has_reorder { 0 } else { start.min(video.sizes.len()) };
+    let start = if has_reorder {
+        0
+    } else {
+        start.min(video.sizes.len())
+    };
     if !has_reorder {
         for index in start..video.sizes.len() {
             let sample = mp4::read_sample(file, video, index)?;
@@ -505,7 +510,8 @@ pub fn count_decoded_frames_with_progress(
                             let decoded = done.load(Ordering::Relaxed);
                             let us = if total > 0 {
                                 (u128::from(duration_us) * u128::from(decoded)
-                                    / u128::from(total as u64)) as u64
+                                    / u128::from(total as u64))
+                                    as u64
                             } else {
                                 0
                             };
@@ -636,7 +642,8 @@ pub fn audio_track_digests(path: &Path) -> R<Vec<String>> {
     let tracks = mp4::read_tracks(path)?;
     let mut out = Vec::new();
     for track in tracks.iter().filter(|t| t.is_audio()) {
-        let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
         let mut hasher = Sha256::new();
         for index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, index)?;
@@ -840,18 +847,12 @@ pub fn program_gray(
 /// held in memory to look at its last pictures. The reading starts at the
 /// last sequence header, because a picture cannot be decoded without the
 /// header that describes it.
-pub fn elementary_gray_tail(
-    path: &Path,
-    count: usize,
-    width: usize,
-    height: usize,
-) -> R<Vec<u8>> {
+pub fn elementary_gray_tail(path: &Path, count: usize, width: usize, height: usize) -> R<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let size = std::fs::metadata(path)
         .map_err(|e| format!("Cannot read the source: {e}"))?
         .len();
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     file.seek(SeekFrom::Start(size.saturating_sub(4 * 1024 * 1024)))
         .map_err(|e| format!("Cannot read the source: {e}"))?;
     let mut data = Vec::new();
@@ -996,13 +997,23 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let mp4_path = dir.join("av1_test.mp4");
 
-        let mut writer =
-            Mp4Writer::create(&mp4_path, w as u32, h as u32, 30, &MediaTags::default(), &[])
-                .expect("create av01 MP4");
+        let mut writer = Mp4Writer::create(
+            &mp4_path,
+            w as u32,
+            h as u32,
+            30,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("create av01 MP4");
         writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
-        writer.write_video_sample(&tu0, true).expect("write keyframe");
+        writer
+            .write_video_sample(&tu0, true)
+            .expect("write keyframe");
         writer.write_video_sample(&tu1, false).expect("write inter");
-        writer.write_video_sample(&tu2, false).expect("write show_existing");
+        writer
+            .write_video_sample(&tu2, false)
+            .expect("write show_existing");
         writer.finish().expect("finish av01 MP4");
 
         let track = decode_video(&mp4_path).expect("decode_video decodes av01 MP4");

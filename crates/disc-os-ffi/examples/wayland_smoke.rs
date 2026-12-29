@@ -58,7 +58,9 @@ unsafe extern "C" fn on_global(
     if interface.is_null() {
         return;
     }
-    let n = std::ffi::CStr::from_ptr(interface).to_string_lossy().into_owned();
+    let n = std::ffi::CStr::from_ptr(interface)
+        .to_string_lossy()
+        .into_owned();
     match n.as_str() {
         "wl_compositor" => s.compositor = (name, version),
         "wl_shm" => s.shm = (name, version),
@@ -157,7 +159,13 @@ unsafe extern "C" fn on_keymap(data: wl::P, _kb: wl::P, _format: u32, fd: i32, s
     s.keymap_bytes = if n > 0 { n as usize } else { 0 };
 }
 
-unsafe extern "C" fn on_kb_enter(data: wl::P, _kb: wl::P, _serial: u32, _surface: wl::P, _keys: *mut wl::WlArray) {
+unsafe extern "C" fn on_kb_enter(
+    data: wl::P,
+    _kb: wl::P,
+    _serial: u32,
+    _surface: wl::P,
+    _keys: *mut wl::WlArray,
+) {
     let s = &mut *(data as *mut Smoke);
     s.got_kb_enter = true;
 }
@@ -263,7 +271,12 @@ fn main() {
     let frac_iface = wl::interface_for_global("wp_fractional_scale_manager_v1").unwrap();
     let frac_mgr = bind(registry, frac_iface, smoke.frac.1.min(1), smoke.frac.0);
     let vp_iface = wl::interface_for_global("wp_viewporter").unwrap();
-    let viewporter = bind(registry, vp_iface, smoke.viewporter.1.min(1), smoke.viewporter.0);
+    let viewporter = bind(
+        registry,
+        vp_iface,
+        smoke.viewporter.1.min(1),
+        smoke.viewporter.0,
+    );
     assert!(
         !compositor.is_null()
             && !shm_obj.is_null()
@@ -374,7 +387,9 @@ fn main() {
         wl::WlArgument { i: w as i32 },
         wl::WlArgument { i: h as i32 },
         wl::WlArgument { i: stride },
-        wl::WlArgument { u: wl::WL_SHM_FORMAT_ARGB8888 },
+        wl::WlArgument {
+            u: wl::WL_SHM_FORMAT_ARGB8888,
+        },
     ];
     let buffer = wl::marshal(pool, 0, buf_iface, 1, 0, buf_args.as_mut_ptr());
     assert!(!buffer.is_null(), "create_buffer failed");
@@ -383,8 +398,7 @@ fn main() {
     assert!(!mapped.is_null(), "mmap failed");
     // SAFETY: mapped points at w*h pixels of shared memory for the buffer.
     unsafe {
-        std::slice::from_raw_parts_mut(mapped as *mut u32, (w * h) as usize)
-            .fill(0xFF33_6600);
+        std::slice::from_raw_parts_mut(mapped as *mut u32, (w * h) as usize).fill(0xFF33_6600);
     }
     wl::marshal(surface, 6, std::ptr::null(), 1, 0, std::ptr::null_mut());
     assert!(wl::roundtrip(display) >= 0, "initial commit failed");
@@ -411,7 +425,14 @@ fn main() {
     // 8. Keyboard and pointer from the seat.
     let kb_iface = wl::core_interface("keyboard").unwrap();
     let mut kb_args = [wl::WlArgument { n: 0 }];
-    let keyboard = wl::marshal(seat_obj, 1, kb_iface, smoke.seat.1.min(9), 0, kb_args.as_mut_ptr());
+    let keyboard = wl::marshal(
+        seat_obj,
+        1,
+        kb_iface,
+        smoke.seat.1.min(9),
+        0,
+        kb_args.as_mut_ptr(),
+    );
     assert!(!keyboard.is_null(), "get_keyboard failed");
     let kb_listener = wl::WlKeyboardListener {
         keymap: Some(on_keymap),
@@ -428,7 +449,14 @@ fn main() {
     );
     let ptr_iface = wl::core_interface("pointer").unwrap();
     let mut ptr_args = [wl::WlArgument { n: 0 }];
-    let pointer = wl::marshal(seat_obj, 0, ptr_iface, smoke.seat.1.min(9), 0, ptr_args.as_mut_ptr());
+    let pointer = wl::marshal(
+        seat_obj,
+        0,
+        ptr_iface,
+        smoke.seat.1.min(9),
+        0,
+        ptr_args.as_mut_ptr(),
+    );
     assert!(!pointer.is_null(), "get_pointer failed");
     let ptr_listener = wl::WlPointerListener {
         enter: Some(on_pointer_enter),
@@ -453,7 +481,10 @@ fn main() {
     for i in 0..6 {
         let f = wl::flush(display);
         let r = wl::roundtrip(display);
-        eprintln!("iter {i}: flush={f} roundtrip={r} error={}", wl::display_error(display));
+        eprintln!(
+            "iter {i}: flush={f} roundtrip={r} error={}",
+            wl::display_error(display)
+        );
         assert!(r >= 0, "presentation roundtrip failed");
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -511,10 +542,17 @@ fn main() {
     assert!(dpi >= 48_000 && dpi <= 384_000, "dpi out of range: {dpi}");
 
     // Cleanup.
-    wl::destroy_objects(display, &[
-        (frac_obj, 0), (toplevel, 0), (xdg_surface, 0), (surface, 0),
-        (buffer, 0), (pool, 1),
-    ]);
+    wl::destroy_objects(
+        display,
+        &[
+            (frac_obj, 0),
+            (toplevel, 0),
+            (xdg_surface, 0),
+            (surface, 0),
+            (buffer, 0),
+            (pool, 1),
+        ],
+    );
     assert!(wl::roundtrip(display) >= 0, "window destruction failed");
     wl::unmap_fd(mapped, size as usize);
     wl::close_fd(fd);

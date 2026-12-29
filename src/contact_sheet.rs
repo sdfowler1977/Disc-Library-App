@@ -296,7 +296,9 @@ fn parse_options(request: &Value) -> R<Options> {
     )?)?;
     let interval_seconds = field_float(request, "interval_seconds", 1.0)?;
     if !(interval_seconds > 0.0) {
-        return Err(format!("{OPERATION}: interval_seconds must be greater than zero"));
+        return Err(format!(
+            "{OPERATION}: interval_seconds must be greater than zero"
+        ));
     }
     let interval_ms = if interval_seconds > 1.0e15 {
         u64::MAX
@@ -318,7 +320,12 @@ fn parse_options(request: &Value) -> R<Options> {
         &["nearest", "bilinear", "box"],
         "bilinear",
     )?)?;
-    let fit = Fit::parse(&field_choice(request, "fit", &["contain", "stretch", "crop"], "contain")?)?;
+    let fit = Fit::parse(&field_choice(
+        request,
+        "fit",
+        &["contain", "stretch", "crop"],
+        "contain",
+    )?)?;
     let spacing = field_uint(request, "spacing", 8)?;
     let margin = field_uint(request, "margin", 8)?;
     let background = field_color(request, "background", 0x00_00_00)?;
@@ -389,7 +396,10 @@ fn frame_time_ms(header: &PrecisionHeader, frame: u64) -> u64 {
     if numerator == 0 {
         return 0;
     }
-    frame.saturating_mul(1000).saturating_mul(u64::from(denominator)) / u64::from(numerator)
+    frame
+        .saturating_mul(1000)
+        .saturating_mul(u64::from(denominator))
+        / u64::from(numerator)
 }
 
 /// The length of one frame in milliseconds, at least one.
@@ -422,8 +432,7 @@ fn frame_at_time(header: &PrecisionHeader, milliseconds: u64) -> usize {
     if numerator == 0 || denominator == 0 {
         return 0;
     }
-    let value = (u128::from(milliseconds) * u128::from(numerator)
-        + u128::from(denominator) * 500)
+    let value = (u128::from(milliseconds) * u128::from(numerator) + u128::from(denominator) * 500)
         / (u128::from(denominator) * 1000);
     value.min(u128::try_from(last).unwrap_or(u128::MAX)) as usize
 }
@@ -443,10 +452,7 @@ fn format_timestamp(milliseconds: u64) -> String {
 
 /// The frames the requested range holds, as inclusive first and last indices
 /// plus the resolved end time.
-fn resolve_range(
-    options: &Options,
-    header: &PrecisionHeader,
-) -> R<(usize, usize, u64, u64)> {
+fn resolve_range(options: &Options, header: &PrecisionHeader) -> R<(usize, usize, u64, u64)> {
     let last_frame = header.frame_count - 1;
     let duration_ms = frame_time_ms(header, last_frame as u64) + frame_duration_ms(header);
     if options.start_ms > 0 && options.start_ms >= duration_ms {
@@ -543,10 +549,9 @@ fn detect_picture(picture: &Picture) -> R<scene_qc::Picture> {
         for column in 0..width {
             let source_x = (column * source_width / width).min(source_width - 1);
             let colour = &pixels[source_y * source_width + source_x];
-            luma[row * width + column] = ((u32::from(colour.r) * 77
-                + u32::from(colour.g) * 150
-                + u32::from(colour.b) * 29)
-                >> 16) as u8;
+            luma[row * width + column] =
+                ((u32::from(colour.r) * 77 + u32::from(colour.g) * 150 + u32::from(colour.b) * 29)
+                    >> 16) as u8;
         }
     }
     let chroma_width = (width + 1) / 2;
@@ -610,11 +615,8 @@ fn scene_frames(
     let limit = wanted.clamp(2, span);
     let step = span.div_ceil(limit);
     let scan: Vec<usize> = (first..=last).step_by(step).collect();
-    let _lease = reserve_host_memory(
-        (header.width.max(1) * header.height.max(1) * 2) as u64,
-        0,
-    )
-    .map_err(|e| format!("{OPERATION}: scene scan: {e}"))?;
+    let _lease = reserve_host_memory((header.width.max(1) * header.height.max(1) * 2) as u64, 0)
+        .map_err(|e| format!("{OPERATION}: scene scan: {e}"))?;
     let mut reader = PrecisionVideoReader::open(&options.source, 2)
         .map_err(|e| format!("{OPERATION}: scene scan reader: {e}"))?;
     let mut settings = scene_qc::Settings::default();
@@ -648,8 +650,8 @@ fn chapter_frames(
     first: usize,
     last: usize,
 ) -> R<Vec<u64>> {
-    let chapters = read_chapters(&options.source)
-        .map_err(|e| format!("{OPERATION}: chapters: {e}"))?;
+    let chapters =
+        read_chapters(&options.source).map_err(|e| format!("{OPERATION}: chapters: {e}"))?;
     if chapters.is_empty() {
         return Err(format!("{OPERATION}: the source carries no chapters"));
     }
@@ -761,10 +763,9 @@ fn resample(picture: &Picture, dw: usize, dh: usize, filter: ScaleFilter) -> R<V
                 let sy0 = (y0.floor() as usize).min(sh - 1);
                 let sy1 = (y1.ceil() as usize).min(sh);
                 for column in 0..dw {
-                    let x0 =
-                        f64::from(column as u32) * f64::from(sw as u32) / f64::from(dw as u32);
-                    let x1 = f64::from(column as u32 + 1) * f64::from(sw as u32)
-                        / f64::from(dw as u32);
+                    let x0 = f64::from(column as u32) * f64::from(sw as u32) / f64::from(dw as u32);
+                    let x1 =
+                        f64::from(column as u32 + 1) * f64::from(sw as u32) / f64::from(dw as u32);
                     let sx0 = (x0.floor() as usize).min(sw - 1);
                     let sx1 = (x1.ceil() as usize).min(sw);
                     let mut sum_r = 0f64;
@@ -792,10 +793,13 @@ fn resample(picture: &Picture, dw: usize, dh: usize, filter: ScaleFilter) -> R<V
                     let (r, g, b) = if weight > 0.0 {
                         (sum_r / weight, sum_g / weight, sum_b / weight)
                     } else {
-                        let colour = &pixels
-                            [(y0.floor() as usize).min(sh - 1) * sw
-                                + (x0.floor() as usize).min(sw - 1)];
-                        (f64::from(colour.r), f64::from(colour.g), f64::from(colour.b))
+                        let colour = &pixels[(y0.floor() as usize).min(sh - 1) * sw
+                            + (x0.floor() as usize).min(sw - 1)];
+                        (
+                            f64::from(colour.r),
+                            f64::from(colour.g),
+                            f64::from(colour.b),
+                        )
                     };
                     out[row * dw + column] = pack(to8(r), to8(g), to8(b));
                 }
@@ -884,7 +888,20 @@ fn draw_label(
         0x00_10_10,
         0,
     );
-    ui_font::draw_text(cell, cell_w as i32, cell_h as i32, x, y, w, h, text, px, true, color, 0);
+    ui_font::draw_text(
+        cell,
+        cell_w as i32,
+        cell_h as i32,
+        x,
+        y,
+        w,
+        h,
+        text,
+        px,
+        true,
+        color,
+        0,
+    );
 }
 
 fn render_cell(
@@ -988,18 +1005,12 @@ fn encode_sheet(options: &Options, sheet_w: usize, sheet_h: usize, canvas: &[u32
             crate::webp::encode_lossless(&argb, sheet_w, sheet_h, false)
         }
         Format::Qoi => {
-            let mut encoder =
-                QoiEncoder::new(sheet_w, sheet_h, ChannelMode::Rgb, ColorSpace::Srgb);
+            let mut encoder = QoiEncoder::new(sheet_w, sheet_h, ChannelMode::Rgb, ColorSpace::Srgb);
             let mut row = Vec::with_capacity(sheet_w * 4);
             for scanline in canvas.chunks(sheet_w) {
                 row.clear();
                 for &pixel in scanline {
-                    row.extend([
-                        (pixel >> 16) as u8,
-                        (pixel >> 8) as u8,
-                        pixel as u8,
-                        255,
-                    ]);
+                    row.extend([(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8, 255]);
                 }
                 encoder.write_row(&row)?;
             }
@@ -1067,7 +1078,9 @@ fn sheet_name(
         .replace(['/', '\\'], "_");
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err(format!("{OPERATION}: the name pattern produces an empty name"));
+        return Err(format!(
+            "{OPERATION}: the name pattern produces an empty name"
+        ));
     }
     if Path::new(&name)
         .extension()
@@ -1119,9 +1132,8 @@ fn render_page(
         let y = (margin + row as u64 * step_y) as usize;
         for cell_row in 0..cell_h {
             let start = (y + cell_row) * sheet_w + x;
-            canvas[start..start + cell_w].copy_from_slice(
-                &cell[cell_row * cell_w..(cell_row + 1) * cell_w],
-            );
+            canvas[start..start + cell_w]
+                .copy_from_slice(&cell[cell_row * cell_w..(cell_row + 1) * cell_w]);
         }
     }
     let bytes = encode_sheet(options, sheet_w, sheet_h, &canvas)?;
@@ -1144,8 +1156,7 @@ fn worker_slot_bytes(
     let canvas_bytes = (sheet_w as u64)
         .saturating_mul(sheet_h as u64)
         .saturating_mul(4);
-    let source_pixels = (header.width.max(1) as u64)
-        .saturating_mul(header.height.max(1) as u64);
+    let source_pixels = (header.width.max(1) as u64).saturating_mul(header.height.max(1) as u64);
     let cell_bytes = (thumb_w as u64)
         .saturating_mul(thumb_h as u64)
         .saturating_mul(4);
@@ -1181,9 +1192,12 @@ fn plan_worker_batch(
         .resolve_workers(requested_workers as usize, pages)
         .max(1);
     let preferred = slot.saturating_mul(desired as u64);
-    let (lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
-        .map_err(|e| format!("{OPERATION}: {e}"))?;
-    let workers = ((granted / slot) as usize).clamp(1, desired).min(pages).max(1);
+    let (lease, granted) =
+        reserve_host_chunk(preferred, slot, slot, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    let workers = ((granted / slot) as usize)
+        .clamp(1, desired)
+        .min(pages)
+        .max(1);
     // Keep auto cooperative budgeting (0) only when neither the caller nor the
     // memory grant tightened the worker count below the topology target.
     let scheduled_workers = if requested_workers == 0 && workers == desired {
@@ -1224,13 +1238,8 @@ where
         } else {
             scheduled_workers.min(batch.len()).max(1)
         };
-        let (results, receipt) = compute::parallel_map_scheduled(
-            topology,
-            OPERATION,
-            batch_requested,
-            batch,
-            &render,
-        );
+        let (results, receipt) =
+            compute::parallel_map_scheduled(topology, OPERATION, batch_requested, batch, &render);
         max_threads = max_threads.max(receipt.threads);
         for result in results {
             on_result(result?)?;
@@ -1247,26 +1256,27 @@ fn export(request: &Value) -> R<Value> {
     let file_len = fs::metadata(&source)
         .map_err(|e| format!("{OPERATION}: cannot stat {}: {e}", source.display()))?
         .len();
-    let _file_lease = reserve_host_memory(file_len, 0)
-        .map_err(|e| format!("{OPERATION}: {e}"))?;
-    let header = probe_precision_header(&source)
-        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    let _file_lease = reserve_host_memory(file_len, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    let header = probe_precision_header(&source).map_err(|e| format!("{OPERATION}: {e}"))?;
     if header.frame_count == 0 {
-        return Err(format!("{OPERATION}: {} carries no frames", source.display()));
+        return Err(format!(
+            "{OPERATION}: {} carries no frames",
+            source.display()
+        ));
     }
     let reader_peak = (header.width.max(1) as u64)
         .saturating_mul(header.height.max(1) as u64)
         .saturating_mul(16)
         .saturating_add(file_len / 8)
         .saturating_add(1 << 20);
-    let reader_lease = reserve_host_memory(reader_peak, 0)
-        .map_err(|e| format!("{OPERATION}: reader: {e}"))?;
+    let reader_lease =
+        reserve_host_memory(reader_peak, 0).map_err(|e| format!("{OPERATION}: reader: {e}"))?;
 
     if options.thumbnail_height == 0 {
         options.thumbnail_height = ((u64::from(options.thumbnail_width)
             * u64::try_from(header.height).unwrap_or(1))
             / u64::try_from(header.width).unwrap_or(1))
-            .max(1) as u32;
+        .max(1) as u32;
     }
 
     let (first, last, start_ms, end_ms) = resolve_range(&options, &header)?;
@@ -1280,8 +1290,7 @@ fn export(request: &Value) -> R<Value> {
     };
 
     let chapters = if options.label_chapter || options.sampling == Sampling::Chapter {
-        let chapters = read_chapters(&source)
-            .map_err(|e| format!("{OPERATION}: chapters: {e}"))?;
+        let chapters = read_chapters(&source).map_err(|e| format!("{OPERATION}: chapters: {e}"))?;
         if chapters.is_empty() {
             return Err(format!("{OPERATION}: the source carries no chapters"));
         }
@@ -1298,12 +1307,10 @@ fn export(request: &Value) -> R<Value> {
     let pages = frames.len().div_ceil(per_page);
     let sheet_w = (u64::from(options.margin) * 2
         + u64::from(options.columns) * u64::from(options.thumbnail_width)
-        + u64::from(options.columns - 1) * u64::from(options.spacing))
-        as usize;
+        + u64::from(options.columns - 1) * u64::from(options.spacing)) as usize;
     let sheet_h = (u64::from(options.margin) * 2
         + u64::from(options.rows) * u64::from(options.thumbnail_height)
-        + u64::from(options.rows - 1) * u64::from(options.spacing))
-        as usize;
+        + u64::from(options.rows - 1) * u64::from(options.spacing)) as usize;
     if sheet_w > u32::MAX as usize || sheet_h > u32::MAX as usize {
         return Err(format!("{OPERATION}: the sheet is too large to encode"));
     }
@@ -1449,7 +1456,8 @@ mod tests {
         assert_eq!(name, "movie_sheet_02.png");
         let kept = sheet_name("review_{page}.jpg", "movie", 1, 3, "png").unwrap();
         assert_eq!(kept, "review_01.jpg");
-        let formatted = sheet_name("{name}_{page}_{pages}_{format}", "movie", 1, 3, "webp").unwrap();
+        let formatted =
+            sheet_name("{name}_{page}_{pages}_{format}", "movie", 1, 3, "webp").unwrap();
         assert_eq!(formatted, "movie_01_3_webp.webp");
     }
 

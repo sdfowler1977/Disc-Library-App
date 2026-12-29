@@ -161,8 +161,8 @@ impl RenderDelaySpec {
                 if self.frame_rate_num == 0 || self.frame_rate_den == 0 {
                     return None;
                 }
-                let numerator = u128::from(self.delay_ms)
-                    .checked_mul(u128::from(self.frame_rate_num))?;
+                let numerator =
+                    u128::from(self.delay_ms).checked_mul(u128::from(self.frame_rate_num))?;
                 let denominator = 1_000u128.checked_mul(u128::from(self.frame_rate_den))?;
                 let frames = numerator.div_ceil(denominator);
                 u64::try_from(frames).ok()
@@ -202,9 +202,9 @@ impl RenderDelaySpec {
         let per_source = frames
             .checked_mul(frame_bytes)
             .ok_or("The requested render delay overflows memory-budget accounting")?;
-        let total = per_source
-            .checked_mul(source_count as u64)
-            .ok_or("The requested render delay across sources overflows memory-budget accounting")?;
+        let total = per_source.checked_mul(source_count as u64).ok_or(
+            "The requested render delay across sources overflows memory-budget accounting",
+        )?;
         if policy.mode.is_yolo() || !policy.bounded() {
             return Ok(total);
         }
@@ -573,8 +573,7 @@ impl<T> RenderDelayBuffer<T> {
             } else {
                 self.queue.capacity()
             };
-            let cand_total =
-                Self::resident_bytes_for(cand_buffered, cand_cap).unwrap_or(u64::MAX);
+            let cand_total = Self::resident_bytes_for(cand_buffered, cand_cap).unwrap_or(u64::MAX);
             // Release down before testing admission if we emptied the queue,
             // otherwise try resizing directly to cand_total.
             match self.lease.resize("render_delay", cand_total, false) {
@@ -592,9 +591,8 @@ impl<T> RenderDelayBuffer<T> {
                         bytes,
                         payload: item,
                     });
-                    let live_total =
-                        Self::resident_bytes_for(cand_buffered, self.queue.capacity())
-                            .unwrap_or(u64::MAX);
+                    let live_total = Self::resident_bytes_for(cand_buffered, self.queue.capacity())
+                        .unwrap_or(u64::MAX);
                     match self.lease.resize("render_delay", live_total, false) {
                         Ok(()) => {
                             self.newest_pts = Some(pts_ms);
@@ -977,19 +975,19 @@ fn spec_from_object(source: &str, value: &Value) -> R<RenderDelaySpec> {
     // unless it says the delay is off.
     spec.enabled = true;
     if let Some(enabled) = map.get("enabled") {
-        spec.enabled = enabled
-            .as_bool()
-            .ok_or_else(|| format!("The render delay enabled flag for {source} must be true or false"))?;
+        spec.enabled = enabled.as_bool().ok_or_else(|| {
+            format!("The render delay enabled flag for {source} must be true or false")
+        })?;
     }
     if let Some(delay_ms) = map.get("delay_ms") {
-        spec.delay_ms = delay_ms
-            .as_u64()
-            .ok_or_else(|| format!("The render delay in milliseconds for {source} must be a whole number"))?;
+        spec.delay_ms = delay_ms.as_u64().ok_or_else(|| {
+            format!("The render delay in milliseconds for {source} must be a whole number")
+        })?;
     }
     if let Some(delay_frames) = map.get("delay_frames") {
-        spec.delay_frames = delay_frames
-            .as_u64()
-            .ok_or_else(|| format!("The render delay in frames for {source} must be a whole number"))?;
+        spec.delay_frames = delay_frames.as_u64().ok_or_else(|| {
+            format!("The render delay in frames for {source} must be a whole number")
+        })?;
     }
     if let Some(unit) = map.get("unit") {
         let raw = unit
@@ -998,17 +996,15 @@ fn spec_from_object(source: &str, value: &Value) -> R<RenderDelaySpec> {
         spec.unit = DelayUnit::parse(raw)?;
     }
     if let Some(num) = map.get("frame_rate_num") {
-        spec.frame_rate_num = u32::try_from(
-            num.as_u64()
-                .ok_or_else(|| format!("The frame rate numerator for {source} must be a whole number"))?,
-        )
+        spec.frame_rate_num = u32::try_from(num.as_u64().ok_or_else(|| {
+            format!("The frame rate numerator for {source} must be a whole number")
+        })?)
         .map_err(|_| format!("The frame rate numerator for {source} does not fit"))?;
     }
     if let Some(den) = map.get("frame_rate_den") {
-        spec.frame_rate_den = u32::try_from(
-            den.as_u64()
-                .ok_or_else(|| format!("The frame rate denominator for {source} must be a whole number"))?,
-        )
+        spec.frame_rate_den = u32::try_from(den.as_u64().ok_or_else(|| {
+            format!("The frame rate denominator for {source} must be a whole number")
+        })?)
         .map_err(|_| format!("The frame rate denominator for {source} does not fit"))?;
     }
     spec.validate()?;
@@ -1144,7 +1140,11 @@ impl RenderDelayRequest {
                         .ok_or("The render delay source must be text")?
                         .trim()
                         .to_owned();
-                    request.source = if source.is_empty() { None } else { Some(source) };
+                    request.source = if source.is_empty() {
+                        None
+                    } else {
+                        Some(source)
+                    };
                 }
                 "delay_ms" => {
                     request.delay_ms = Some(
@@ -1161,9 +1161,7 @@ impl RenderDelayRequest {
                     );
                 }
                 "unit" => {
-                    let raw = entry
-                        .as_str()
-                        .ok_or("The render delay unit must be text")?;
+                    let raw = entry.as_str().ok_or("The render delay unit must be text")?;
                     request.unit = Some(DelayUnit::parse(raw)?);
                 }
                 "enabled" => {
@@ -1174,20 +1172,20 @@ impl RenderDelayRequest {
                     );
                 }
                 "frame_rate_num" => {
-                    request.frame_rate_num = Some(u32::try_from(
-                        entry
-                            .as_u64()
-                            .ok_or("The render delay frame rate numerator must be a whole number")?,
-                    )
-                    .map_err(|_| "The render delay frame rate numerator does not fit")?);
+                    request.frame_rate_num = Some(
+                        u32::try_from(entry.as_u64().ok_or(
+                            "The render delay frame rate numerator must be a whole number",
+                        )?)
+                        .map_err(|_| "The render delay frame rate numerator does not fit")?,
+                    );
                 }
                 "frame_rate_den" => {
-                    request.frame_rate_den = Some(u32::try_from(
-                        entry
-                            .as_u64()
-                            .ok_or("The render delay frame rate denominator must be a whole number")?,
-                    )
-                    .map_err(|_| "The render delay frame rate denominator does not fit")?);
+                    request.frame_rate_den = Some(
+                        u32::try_from(entry.as_u64().ok_or(
+                            "The render delay frame rate denominator must be a whole number",
+                        )?)
+                        .map_err(|_| "The render delay frame rate denominator does not fit")?,
+                    );
                 }
                 other => {
                     return Err(format!(
@@ -1293,7 +1291,10 @@ mod tests {
         assert!(buffer.take_due(50).is_none());
         assert!(buffer.take_due(99).is_none());
         assert_eq!(buffer.take_due(100).map(|held| held.payload), Some("first"));
-        assert_eq!(buffer.take_due(150).map(|held| held.payload), Some("second"));
+        assert_eq!(
+            buffer.take_due(150).map(|held| held.payload),
+            Some("second")
+        );
         assert_eq!(buffer.take_due(200).map(|held| held.payload), Some("third"));
         assert_eq!(buffer.queued(), 0);
         assert_eq!(buffer.released_frames(), 3);
@@ -1329,7 +1330,10 @@ mod tests {
         buffer.set_spec(RenderDelaySpec::milliseconds(100));
         // The clock has passed both frames, so the newest one is the picture
         // that belongs on screen and the older one is stale.
-        assert_eq!(buffer.take_due(400).map(|held| held.payload), Some("second"));
+        assert_eq!(
+            buffer.take_due(400).map(|held| held.payload),
+            Some("second")
+        );
         assert_eq!(buffer.dropped_frames(), 1);
         assert_eq!(buffer.queued(), 0);
     }
@@ -1353,7 +1357,9 @@ mod tests {
         control.set("camera:0", RenderDelaySpec::milliseconds(120));
         assert_eq!(control.generation(), 1);
         assert_eq!(
-            control.spec("camera:0").map(|spec| spec.effective_delay_ms()),
+            control
+                .spec("camera:0")
+                .map(|spec| spec.effective_delay_ms()),
             Some(120)
         );
         assert!(control.clear("camera:0"));
@@ -1366,16 +1372,22 @@ mod tests {
         let mut control = RenderDelayControl::new();
         control.set_default(RenderDelaySpec::milliseconds(80));
         assert_eq!(
-            control.spec("camera:0").map(|spec| spec.effective_delay_ms()),
+            control
+                .spec("camera:0")
+                .map(|spec| spec.effective_delay_ms()),
             Some(80)
         );
         control.set("camera:0", RenderDelaySpec::milliseconds(200));
         assert_eq!(
-            control.spec("camera:0").map(|spec| spec.effective_delay_ms()),
+            control
+                .spec("camera:0")
+                .map(|spec| spec.effective_delay_ms()),
             Some(200)
         );
         assert_eq!(
-            control.spec("screen:0").map(|spec| spec.effective_delay_ms()),
+            control
+                .spec("screen:0")
+                .map(|spec| spec.effective_delay_ms()),
             Some(80)
         );
     }
@@ -1436,7 +1448,10 @@ mod tests {
             specs.get("camera:0").map(|spec| spec.effective_delay_ms()),
             Some(120)
         );
-        assert_eq!(specs.get("screen:0").map(|spec| spec.unit), Some(DelayUnit::Frames));
+        assert_eq!(
+            specs.get("screen:0").map(|spec| spec.unit),
+            Some(DelayUnit::Frames)
+        );
         assert!(validate_sources_json(r#"{"camera:0":{"delay_ms":"soon"}}"#).is_err());
         assert!(validate_sources_json(r#"{"camera:0":{"unknown":1}}"#).is_err());
         assert!(validate_sources_json("[]").is_err());
@@ -1478,7 +1493,8 @@ mod tests {
             buffer.buffered_bytes()
         );
         assert!(
-            buffer.reserved_bytes() <= 16 * 1024 && buffer.reserved_bytes() >= buffer.buffered_bytes(),
+            buffer.reserved_bytes() <= 16 * 1024
+                && buffer.reserved_bytes() >= buffer.buffered_bytes(),
             "ledger reservation {} must cover buffered {} within 16 KiB",
             buffer.reserved_bytes(),
             buffer.buffered_bytes()
@@ -1553,7 +1569,11 @@ mod tests {
         for step in 0..8u64 {
             assert_eq!(buffer.try_push(step * 40, 4096, step), Ok(true));
         }
-        assert_eq!(buffer.queued(), 8, "YOLO must not cap or evict queued frames");
+        assert_eq!(
+            buffer.queued(),
+            8,
+            "YOLO must not cap or evict queued frames"
+        );
         assert_eq!(buffer.budget_evicted_frames(), 0);
         assert_eq!(buffer.reserved_bytes(), 0);
 
@@ -1618,14 +1638,22 @@ mod tests {
         // 2000 frames at 10 MiB = 20 GiB: exceeds Standard (16 GiB), fits Performance (30 GiB), fits YOLO.
         let frame_bytes = 10 * (1 << 20);
         let spec = RenderDelaySpec::frames(2_000, 30, 1);
-        assert!(spec.validate_against_budget(frame_bytes, 1, &standard).is_err());
-        assert!(spec.validate_against_budget(frame_bytes, 1, &performance).is_ok());
+        assert!(spec
+            .validate_against_budget(frame_bytes, 1, &standard)
+            .is_err());
+        assert!(spec
+            .validate_against_budget(frame_bytes, 1, &performance)
+            .is_ok());
         assert!(spec.validate_against_budget(frame_bytes, 1, &yolo).is_ok());
 
         // 4000 frames at 10 MiB = 40 GiB: exceeds both Standard and Performance, fits YOLO.
         let huge = RenderDelaySpec::frames(4_000, 30, 1);
-        assert!(huge.validate_against_budget(frame_bytes, 1, &standard).is_err());
-        assert!(huge.validate_against_budget(frame_bytes, 1, &performance).is_err());
+        assert!(huge
+            .validate_against_budget(frame_bytes, 1, &standard)
+            .is_err());
+        assert!(huge
+            .validate_against_budget(frame_bytes, 1, &performance)
+            .is_err());
         assert!(huge.validate_against_budget(frame_bytes, 1, &yolo).is_ok());
     }
 }

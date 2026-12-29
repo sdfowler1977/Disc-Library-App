@@ -26,9 +26,7 @@ use std::process::{Child, ChildStderr, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-fn drain_stderr(
-    stderr: Option<ChildStderr>,
-) -> Option<thread::JoinHandle<Vec<u8>>> {
+fn drain_stderr(stderr: Option<ChildStderr>) -> Option<thread::JoinHandle<Vec<u8>>> {
     stderr.map(|mut pipe| {
         thread::spawn(move || {
             let mut drained = Vec::new();
@@ -82,7 +80,10 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
         .local_addr()
         .unwrap()
         .port();
-    let address = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let address = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let phrase = "local program connection";
     let mut receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
         .env("DISC_LIBRARY_DATA", &root)
@@ -117,7 +118,10 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert!(line.contains("/mcp"), "the server announces its MCP door: {line}");
+    assert!(
+        line.contains("/mcp"),
+        "the server announces its MCP door: {line}"
+    );
     let key = fs::read_to_string(root.join("server.key")).unwrap();
 
     let call = |name: &str, arguments: Value| -> Value {
@@ -140,9 +144,18 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
     // -- The settings registry drives the live ring ----------------------
     // A short retention window and a small byte budget make the rolling
     // behaviour observable, and prove the registry is wired to the ring.
-    let retention = call("settings_set", json!({"key":"replay.retention_seconds","value":"4"}));
-    assert_eq!(retention["isError"], false, "the retention window saves: {retention}");
-    let budget = call("settings_set", json!({"key":"replay.budget_bytes","value":"4194304"}));
+    let retention = call(
+        "settings_set",
+        json!({"key":"replay.retention_seconds","value":"4"}),
+    );
+    assert_eq!(
+        retention["isError"], false,
+        "the retention window saves: {retention}"
+    );
+    let budget = call(
+        "settings_set",
+        json!({"key":"replay.budget_bytes","value":"4194304"}),
+    );
     assert_eq!(budget["isError"], false, "the byte budget saves: {budget}");
     let ring: Value = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
     assert_eq!(
@@ -156,9 +169,15 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
     );
 
     // -- One real capture feeds the rolling ring -------------------------
-    let scene = call("scene_new", json!({"name":"Replay_scene","width":64,"height":64}));
+    let scene = call(
+        "scene_new",
+        json!({"name":"Replay_scene","width":64,"height":64}),
+    );
     assert_eq!(scene["isError"], false, "the scene is created: {scene}");
-    let source = call("source_switch", json!({"kind":"color","id":"color","layer":"Foreground"}));
+    let source = call(
+        "source_switch",
+        json!({"kind":"color","id":"color","layer":"Foreground"}),
+    );
     assert_eq!(source["isError"], false, "the source is live: {source}");
     let started = call("capture_start", json!({"name":"replay-capture"}));
     assert_eq!(started["isError"], false, "the capture starts: {started}");
@@ -173,7 +192,9 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
         String::from_utf8_lossy(&receiver_err)
     );
     let streamed: Value = serde_json::from_slice(&stream.stdout).unwrap();
-    let packets = streamed["packets"].as_array().expect("the feed carries packets");
+    let packets = streamed["packets"]
+        .as_array()
+        .expect("the feed carries packets");
     assert!(
         packets.iter().any(|p| p["kind"] == 0),
         "the feed carries a configuration packet: {streamed}"
@@ -218,16 +239,22 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
     );
     assert_eq!(mkv["isError"], false, "the MKV saves: {mkv}");
     let mkv_receipt = &mkv["structuredContent"];
-    assert_eq!(mkv_receipt["format"], "mkv", "the receipt names the container");
+    assert_eq!(
+        mkv_receipt["format"], "mkv",
+        "the receipt names the container"
+    );
     assert_eq!(
         mkv_receipt["starts_at_keyframe"], true,
         "the clip starts at a key frame: {mkv_receipt}"
     );
     assert_eq!(
-        mkv_receipt["output_directory"], out_dir.display().to_string(),
+        mkv_receipt["output_directory"],
+        out_dir.display().to_string(),
         "the clip honours the requested output directory"
     );
-    let video_count = mkv_receipt["video_packet_count"].as_u64().expect("video packets");
+    let video_count = mkv_receipt["video_packet_count"]
+        .as_u64()
+        .expect("video packets");
     assert!(video_count > 0, "the clip carries the captured program");
     let mkv_path = PathBuf::from(mkv_receipt["saved"].as_str().expect("a clip path"));
     assert!(mkv_path.exists(), "the MKV file exists");
@@ -262,7 +289,10 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
     );
     assert_eq!(mov["isError"], false, "the MOV saves: {mov}");
     let mov_receipt = &mov["structuredContent"];
-    assert_eq!(mov_receipt["format"], "mov", "the receipt names the container");
+    assert_eq!(
+        mov_receipt["format"], "mov",
+        "the receipt names the container"
+    );
     assert_eq!(
         mov_receipt["starts_at_keyframe"], true,
         "the clip starts at a key frame: {mov_receipt}"
@@ -287,8 +317,7 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
         .env("DISC_LIBRARY_DATA", &root)
         .args([
             "--video-filters",
-            &json!({"source": mov_path.display().to_string(), "output": decoded_path})
-                .to_string(),
+            &json!({"source": mov_path.display().to_string(), "output": decoded_path}).to_string(),
         ])
         .output()
         .unwrap();
@@ -319,7 +348,9 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
             "the soundtrack is encoded as AAC: {mkv_receipt}"
         );
         assert!(
-            mkv_receipt["audio_tracks"].as_array().is_some_and(|t| !t.is_empty()),
+            mkv_receipt["audio_tracks"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty()),
             "the receipt names the audio track: {mkv_receipt}"
         );
         assert!(
@@ -329,7 +360,9 @@ fn the_replay_buffer_and_instant_clip_saver_run_end_to_end() {
         // The clip's audio and video share one timeline: the receipt's
         // start and duration cover both, so A/V cannot drift apart.
         let start_ms = mkv_receipt["start_ms"].as_u64().expect("a clip start");
-        let duration_ms = mkv_receipt["duration_ms"].as_u64().expect("a clip duration");
+        let duration_ms = mkv_receipt["duration_ms"]
+            .as_u64()
+            .expect("a clip duration");
         assert!(
             duration_ms >= 1 && mkv_receipt["end_ms"].as_u64().unwrap_or(0) >= start_ms,
             "the A/V timeline is one continuous window: {mkv_receipt}"
@@ -379,7 +412,11 @@ fn read_ebml_vint_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> 
     if len > 8 || pos + len > data.len() {
         return None;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
     for &b in &data[pos + 1..pos + len] {
@@ -452,7 +489,9 @@ fn parse_mkv_timing(bytes: &[u8]) -> ParsedMkvTiming {
                             .map(|s| idata.saturating_add(s as usize).min(info.len()))
                             .unwrap_or(info.len());
                         match iid {
-                            0x2AD7_B1 => timestamp_scale = read_ebml_uint(&info[idata..iend]).max(1),
+                            0x2AD7_B1 => {
+                                timestamp_scale = read_ebml_uint(&info[idata..iend]).max(1)
+                            }
                             0x4489 => duration_raw = read_ebml_f64(&info[idata..iend]),
                             _ => {}
                         }
@@ -482,8 +521,12 @@ fn parse_mkv_timing(bytes: &[u8]) -> ParsedMkvTiming {
                                 let blk = &cluster[bdata..bend];
                                 if let Some((_, after_trk)) = read_ebml_vint_size(blk, 0) {
                                     if after_trk + 3 <= blk.len() {
-                                        let rel = i16::from_be_bytes([blk[after_trk], blk[after_trk + 1]]);
-                                        let rel_ms = (i128::from(rel) * i128::from(timestamp_scale))
+                                        let rel = i16::from_be_bytes([
+                                            blk[after_trk],
+                                            blk[after_trk + 1],
+                                        ]);
+                                        let rel_ms = (i128::from(rel)
+                                            * i128::from(timestamp_scale))
                                             / 1_000_000;
                                         let pts_ms =
                                             (i128::from(cluster_ts_ms) + rel_ms).max(0) as u64;
@@ -611,7 +654,10 @@ fn late_session_rolling_replay_mkv_starts_at_zero_end_to_end() {
         json!({"key":"replay.retention_seconds","value":"1"}),
     );
     assert_eq!(retention["isError"], false, "{retention}");
-    let scene = call("scene_new", json!({"name":"Late_session","width":64,"height":64}));
+    let scene = call(
+        "scene_new",
+        json!({"name":"Late_session","width":64,"height":64}),
+    );
     assert_eq!(scene["isError"], false, "{scene}");
     let source = call(
         "source_switch",
@@ -651,7 +697,10 @@ fn late_session_rolling_replay_mkv_starts_at_zero_end_to_end() {
             "output_dir": out_dir.display().to_string()
         }),
     );
-    assert_eq!(saved["isError"], false, "late-session MKV save failed: {saved}");
+    assert_eq!(
+        saved["isError"], false,
+        "late-session MKV save failed: {saved}"
+    );
     let receipt = &saved["structuredContent"];
     let clip_start_ms = receipt["start_ms"].as_u64().expect("start_ms");
     let clip_end_ms = receipt["end_ms"].as_u64().expect("end_ms");
@@ -780,7 +829,10 @@ fn short_audio_under_one_aac_frame_replay_save_end_to_end() {
 
     // 2) Brief live capture stopped immediately after first keyframe (minimal/short
     //    audio window) must save cleanly to MKV and MP4 without soundtrack errors.
-    let scene = call("scene_new", json!({"name":"Brief_clip","width":64,"height":64}));
+    let scene = call(
+        "scene_new",
+        json!({"name":"Brief_clip","width":64,"height":64}),
+    );
     assert_eq!(scene["isError"], false, "{scene}");
     let source = call(
         "source_switch",
@@ -836,7 +888,10 @@ fn replay_buffer_error_isolates_while_recording_and_srt_stream_continue_e2e() {
         .local_addr()
         .unwrap()
         .port();
-    let address = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let address = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let phrase = "replay isolation test link";
     let mut receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
         .env("DISC_LIBRARY_DATA", &root)
@@ -899,12 +954,21 @@ fn replay_buffer_error_isolates_while_recording_and_srt_stream_continue_e2e() {
 
     // Set an intentionally tiny replay budget (16 bytes) so every encoded H.264
     // packet is rejected by ReplayBuffer::push with PacketOverBudget.
-    let budget = call("settings_set", json!({"key":"replay.budget_bytes","value":"16"}));
-    assert_eq!(budget["isError"], false, "tiny replay budget saves: {budget}");
+    let budget = call(
+        "settings_set",
+        json!({"key":"replay.budget_bytes","value":"16"}),
+    );
+    assert_eq!(
+        budget["isError"], false,
+        "tiny replay budget saves: {budget}"
+    );
     let ring = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
     assert_eq!(ring["budget_bytes"], 16, "ring honors tiny budget: {ring}");
 
-    let scene = call("scene_new", json!({"name":"Replay_isolation","width":64,"height":64}));
+    let scene = call(
+        "scene_new",
+        json!({"name":"Replay_isolation","width":64,"height":64}),
+    );
     assert_eq!(scene["isError"], false, "{scene}");
     let source = call(
         "source_switch",
@@ -1048,16 +1112,25 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
         .iter()
         .find(|t| t["name"] == "tray_replay")
         .expect("tray_replay must be listed in tools/list");
-    assert_eq!(tray_tool["inputSchema"]["additionalProperties"], json!(false));
+    assert_eq!(
+        tray_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
 
     // 2. Start a real 64x64 Color capture and verify real packets flow into
     //    both the main ReplayBuffer and TrayReplayController.
     assert_eq!(
-        call("scene_new", json!({"name":"Tray_e2e","width":64,"height":64}))["isError"],
+        call(
+            "scene_new",
+            json!({"name":"Tray_e2e","width":64,"height":64})
+        )["isError"],
         false
     );
     assert_eq!(
-        call("source_switch", json!({"kind":"color","id":"color","layer":"Foreground"}))["isError"],
+        call(
+            "source_switch",
+            json!({"kind":"color","id":"color","layer":"Foreground"})
+        )["isError"],
         false
     );
     assert_eq!(
@@ -1083,7 +1156,10 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(tray_ready, "TrayReplayController must receive real capture packets over MCP");
+    assert!(
+        tray_ready,
+        "TrayReplayController must receive real capture packets over MCP"
+    );
 
     // 3. Any valid positive retention window (including < 30s) is honored verbatim;
     //    zero retention is refused cleanly; tray presets continue working.
@@ -1091,20 +1167,32 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
         "tray_replay",
         json!({"action": "set_retention", "retention_ms": 2500}),
     );
-    assert_eq!(short_ret["isError"], false, "short positive retention failed: {short_ret}");
+    assert_eq!(
+        short_ret["isError"], false,
+        "short positive retention failed: {short_ret}"
+    );
     assert_eq!(short_ret["structuredContent"]["retention_ms"], json!(2500));
     let zero_ret = call(
         "tray_replay",
         json!({"action": "set_retention", "retention_ms": 0}),
     );
-    assert_eq!(zero_ret["isError"], true, "zero retention must be refused: {zero_ret}");
+    assert_eq!(
+        zero_ret["isError"], true,
+        "zero retention must be refused: {zero_ret}"
+    );
 
     let keep = call(
         "tray_replay",
         json!({"action": "dispatch_menu", "menu_id": MENU_KEEP_MEDIUM}),
     );
-    assert_eq!(keep["isError"], false, "tray retention preset failed: {keep}");
-    assert_eq!(keep["structuredContent"]["retention_ms"], json!(KEEP_MEDIUM_MS));
+    assert_eq!(
+        keep["isError"], false,
+        "tray retention preset failed: {keep}"
+    );
+    assert_eq!(
+        keep["structuredContent"]["retention_ms"],
+        json!(KEEP_MEDIUM_MS)
+    );
 
     // 4. Existing replay_save (MP4 & MOV) continues working alongside tray replay
     //    and reports accounted snapshot_copy_bytes.
@@ -1120,7 +1208,10 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
                 "output_dir": out_dir.display().to_string()
             }),
         );
-        assert_eq!(saved["isError"], false, "replay_save {container} failed: {saved}");
+        assert_eq!(
+            saved["isError"], false,
+            "replay_save {container} failed: {saved}"
+        );
         assert!(
             saved["structuredContent"]["snapshot_copy_bytes"]
                 .as_u64()
@@ -1144,11 +1235,18 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
             "output_dir": dclip_dir.display().to_string()
         }),
     );
-    assert_eq!(tray_saved["isError"], false, "tray_replay save failed: {tray_saved}");
+    assert_eq!(
+        tray_saved["isError"], false,
+        "tray_replay save failed: {tray_saved}"
+    );
     let saved_info = &tray_saved["structuredContent"]["saved"];
     assert_eq!(saved_info["starts_at_keyframe"], json!(true));
     let dclip_path = PathBuf::from(saved_info["path"].as_str().expect("dclip path"));
-    let first_name = dclip_path.file_name().unwrap().to_string_lossy().into_owned();
+    let first_name = dclip_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert!(
         is_compliant_clip_filename(&first_name),
         "tray clip must use compliant unique name without sequence numbers: {first_name}"
@@ -1165,7 +1263,10 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
             "output_dir": root.join("does-not-exist").display().to_string()
         }),
     );
-    assert_eq!(bad["isError"], true, "missing output dir must fail cleanly: {bad}");
+    assert_eq!(
+        bad["isError"], true,
+        "missing output dir must fail cleanly: {bad}"
+    );
     assert_eq!(call("studio_status", json!({}))["isError"], false);
 
     // 7. Stopping capture transitions tray feed to stopped cleanly.
@@ -1223,7 +1324,10 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
         reply["result"].clone()
     };
     assert_eq!(
-        call2("capture_start", json!({"name":"tray-e2e-capture-session-two"}))["isError"],
+        call2(
+            "capture_start",
+            json!({"name":"tray-e2e-capture-session-two"})
+        )["isError"],
         false
     );
     thread::sleep(Duration::from_millis(600));
@@ -1234,14 +1338,24 @@ fn tray_replay_controller_mcp_end_to_end_with_real_capture_packets() {
             "output_dir": dclip_dir.display().to_string()
         }),
     );
-    assert_eq!(tray_saved2["isError"], false, "session 2 tray save failed: {tray_saved2}");
+    assert_eq!(
+        tray_saved2["isError"], false,
+        "session 2 tray save failed: {tray_saved2}"
+    );
     let dclip_path2 = PathBuf::from(
         tray_saved2["structuredContent"]["saved"]["path"]
             .as_str()
             .expect("session 2 dclip path"),
     );
-    assert_ne!(dclip_path2, dclip_path, "restarted session must not overwrite earlier clip");
-    let second_name = dclip_path2.file_name().unwrap().to_string_lossy().into_owned();
+    assert_ne!(
+        dclip_path2, dclip_path,
+        "restarted session must not overwrite earlier clip"
+    );
+    let second_name = dclip_path2
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert!(
         is_compliant_clip_filename(&second_name),
         "session 2 clip must use compliant unique name: {second_name}"
@@ -1278,9 +1392,15 @@ fn write_real_tone_mp4(path: &std::path::Path, freq_hz: f64, luma: u8) {
     let frames = 25usize; // 1.0 second
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut video = RealH264Encoder::new(width, height, fps, 256);
-    let mut writer =
-        Mp4Writer::create(path, width as u32, height as u32, fps, &MediaTags::default(), &[])
-            .expect("create tone MP4");
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create tone MP4");
     writer.set_video_config(video.avcc_record());
 
     let y = vec![luma; width * height];
@@ -1382,7 +1502,10 @@ fn ordinary_public_live_capture_and_replay_save_preserves_more_than_six_audio_tr
     BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert!(line.contains("/mcp"), "server must announce MCP door: {line}");
+    assert!(
+        line.contains("/mcp"),
+        "server must announce MCP door: {line}"
+    );
     let key = fs::read_to_string(root.join("server.key")).unwrap();
 
     let call = |name: &str, arguments: Value| -> Value {
@@ -1455,7 +1578,8 @@ fn ordinary_public_live_capture_and_replay_save_preserves_more_than_six_audio_tr
             }),
         );
         assert_eq!(
-            switched["isError"], false,
+            switched["isError"],
+            false,
             "attaching real media source {} failed: {switched}",
             idx + 1
         );
@@ -1475,7 +1599,11 @@ fn ordinary_public_live_capture_and_replay_save_preserves_more_than_six_audio_tr
             .as_str()
             .expect("recording output path"),
     );
-    assert!(rec_path.is_file(), "recording file must exist: {}", rec_path.display());
+    assert!(
+        rec_path.is_file(),
+        "recording file must exist: {}",
+        rec_path.display()
+    );
     let rec_tracks = read_tracks(&rec_path).expect("read multi-track recording MP4");
     let rec_audio_tracks: Vec<_> = rec_tracks.iter().filter(|t| t.is_audio()).collect();
     assert_eq!(
@@ -1662,7 +1790,10 @@ fn public_mkv_replay_save_preserves_existing_clip_and_leaves_no_staging_artifact
     let live_sentinel = b"EXISTING-LIVE-MKV-CLIP-PROTECTED";
     fs::write(&existing_live, live_sentinel).unwrap();
 
-    let scene = call("scene_new", json!({"name":"Atomic_MKV","width":64,"height":64}));
+    let scene = call(
+        "scene_new",
+        json!({"name":"Atomic_MKV","width":64,"height":64}),
+    );
     assert_eq!(scene["isError"], false, "{scene}");
     let source = call(
         "source_switch",

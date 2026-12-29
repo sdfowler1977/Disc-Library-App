@@ -200,7 +200,9 @@ fn folder(named: &str, what: &str) -> Result<PathBuf, String> {
         .unwrap_or_default();
     let configured = configured.trim();
     if configured.is_empty() {
-        return Err(format!("The library folder is not configured; name {what} or set disc.movie_folder"));
+        return Err(format!(
+            "The library folder is not configured; name {what} or set disc.movie_folder"
+        ));
     }
     Ok(PathBuf::from(configured))
 }

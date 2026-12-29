@@ -80,9 +80,17 @@ pub struct KeyStroke {
 /// Settings shared by platform registration and live dispatch. Explicit
 /// profile bindings take precedence over the matching setting only.
 pub const STUDIO_BINDINGS: &[&str] = &[
-    "start_record", "stop_record", "pause_record", "resume_record",
-    "toggle_record_pause", "start_stream", "stop_stream", "save_replay",
-    "studio_transition", "studio_status", "mute_master",
+    "start_record",
+    "stop_record",
+    "pause_record",
+    "resume_record",
+    "toggle_record_pause",
+    "start_stream",
+    "stop_stream",
+    "save_replay",
+    "studio_transition",
+    "studio_status",
+    "mute_master",
 ];
 
 impl KeyStroke {
@@ -113,9 +121,7 @@ impl KeyStroke {
         for token in &parts[..parts.len() - 1] {
             let token = token.trim();
             let modifier = Modifier::from_token(&token.to_ascii_lowercase()).ok_or_else(|| {
-                format!(
-                    "the key stroke {text:?} carries the unrecognized modifier {token:?}"
-                )
+                format!("the key stroke {text:?} carries the unrecognized modifier {token:?}")
             })?;
             if modifiers.contains(&modifier) {
                 return Err(format!(
@@ -199,14 +205,18 @@ pub enum ExpandedAction {
 impl ExpandedAction {
     pub fn to_json(&self) -> Value {
         match self {
-            Self::SwitchScene { scene } => Operation::SwitchScene { scene: scene.clone() }.to_json(),
+            Self::SwitchScene { scene } => Operation::SwitchScene {
+                scene: scene.clone(),
+            }
+            .to_json(),
             Self::ToggleSourceMute => Operation::ToggleSourceMute.to_json(),
             Self::FlushReplayBuffer => Operation::FlushReplayBuffer.to_json(),
             Self::ToggleRecording => Operation::ToggleRecording.to_json(),
             Self::ToggleStreaming => Operation::ToggleStreaming.to_json(),
-            Self::AddChapterMarker { label } => {
-                Operation::AddChapterMarker { label: label.clone() }.to_json()
+            Self::AddChapterMarker { label } => Operation::AddChapterMarker {
+                label: label.clone(),
             }
+            .to_json(),
             Self::SplitRecording => Operation::SplitRecording.to_json(),
         }
     }
@@ -232,14 +242,20 @@ impl Operation {
     /// Every action the vocabulary offers, with the arguments each one carries.
     pub fn catalog() -> Vec<Operation> {
         vec![
-            Operation::SwitchScene { scene: String::new() },
+            Operation::SwitchScene {
+                scene: String::new(),
+            },
             Operation::ToggleSourceMute,
             Operation::FlushReplayBuffer,
             Operation::ToggleRecording,
             Operation::ToggleStreaming,
-            Operation::AddChapterMarker { label: String::new() },
+            Operation::AddChapterMarker {
+                label: String::new(),
+            },
             Operation::SplitRecording,
-            Operation::RunMacro { name: String::new() },
+            Operation::RunMacro {
+                name: String::new(),
+            },
         ]
     }
 
@@ -524,18 +540,11 @@ impl SceneSwitcher {
         for rule in &ordered {
             validate_rule(rule)?;
             if ids.contains(&rule.id) {
-                return Err(format!(
-                    "the scene rule {:?} is defined twice",
-                    rule.id
-                ));
+                return Err(format!("the scene rule {:?} is defined twice", rule.id));
             }
             ids.push(rule.id.clone());
         }
-        ordered.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        ordered.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
         let states = vec![RuleState::armed(); ordered.len()];
         Ok(SceneSwitcher {
             rules: ordered,
@@ -563,19 +572,12 @@ impl SceneSwitcher {
         }
         let claimant = held.iter().position(|held| *held);
         let mut winner: Option<usize> = None;
-        for (index, (rule, state)) in self
-            .rules
-            .iter()
-            .zip(self.states.iter_mut())
-            .enumerate()
-        {
+        for (index, (rule, state)) in self.rules.iter().zip(self.states.iter_mut()).enumerate() {
             if held[index] {
                 state.false_since = None;
                 if Some(index) == claimant {
                     let since = state.true_since.get_or_insert(observation.now_ms);
-                    if state.armed
-                        && observation.now_ms.saturating_sub(*since) >= rule.hold_ms
-                    {
+                    if state.armed && observation.now_ms.saturating_sub(*since) >= rule.hold_ms {
                         winner = Some(index);
                     }
                 } else {
@@ -586,9 +588,7 @@ impl SceneSwitcher {
             } else {
                 state.true_since = None;
                 let since = state.false_since.get_or_insert(observation.now_ms);
-                if !state.armed
-                    && observation.now_ms.saturating_sub(*since) >= rule.release_ms
-                {
+                if !state.armed && observation.now_ms.saturating_sub(*since) >= rule.release_ms {
                     state.armed = true;
                 }
             }
@@ -629,10 +629,7 @@ impl Profile {
                 return Err("a bound key stroke carries no key".to_owned());
             }
             if strokes.contains(&binding.stroke) {
-                return Err(format!(
-                    "the key stroke {} is bound twice",
-                    binding.stroke
-                ));
+                return Err(format!("the key stroke {} is bound twice", binding.stroke));
             }
             strokes.push(binding.stroke.clone());
             if let Operation::RunMacro { name } = &binding.operation {
@@ -654,11 +651,7 @@ impl Profile {
             }
             names.push(macro_def.name.clone());
         }
-        let index: Vec<(&str, &Macro)> = self
-            .macros
-            .iter()
-            .map(|m| (m.name.as_str(), m))
-            .collect();
+        let index: Vec<(&str, &Macro)> = self.macros.iter().map(|m| (m.name.as_str(), m)).collect();
         for macro_def in &self.macros {
             check_macro_references(macro_def, &index, &mut Vec::new())?;
         }
@@ -825,10 +818,9 @@ impl Profile {
     /// format marker is refused rather than guessed at; unknown extra fields
     /// are ignored, so a newer file still loads.
     pub fn load(path: &Path) -> Result<Profile, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let document: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("parse the profile file: {e}"))?;
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let document: Value =
+            serde_json::from_str(&text).map_err(|e| format!("parse the profile file: {e}"))?;
         Self::from_json(&document)
     }
 }
@@ -919,27 +911,29 @@ fn string_field(value: &Value, field: &str) -> Result<String, String> {
         .get(field)
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| {
-            format!("the persisted field {field:?} is missing or not a string")
-        })
+        .ok_or_else(|| format!("the persisted field {field:?} is missing or not a string"))
 }
 
 fn u64_field(value: &Value, field: &str) -> Result<u64, String> {
-    value.get(field).and_then(Value::as_u64).ok_or_else(|| {
-        format!("the persisted field {field:?} is missing or not a whole number")
-    })
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("the persisted field {field:?} is missing or not a whole number"))
 }
 
 fn i64_field(value: &Value, field: &str) -> Result<i64, String> {
-    value.get(field).and_then(Value::as_i64).ok_or_else(|| {
-        format!("the persisted field {field:?} is missing or not a whole number")
-    })
+    value
+        .get(field)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("the persisted field {field:?} is missing or not a whole number"))
 }
 
 fn u32_field(value: &Value, field: &str) -> Result<u32, String> {
-    value.get(field).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
-        format!("the persisted field {field:?} is missing or not a whole number")
-    })
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("the persisted field {field:?} is missing or not a whole number"))
 }
 
 fn f64_field(value: &Value, field: &str) -> Result<f64, String> {
@@ -1017,7 +1011,9 @@ impl Engine {
             operation: binding.operation.clone(),
         };
         match &hit.operation {
-            Operation::RunMacro { name } => self.run_macro_inner(name, &mut Vec::new(), act, wait)?,
+            Operation::RunMacro { name } => {
+                self.run_macro_inner(name, &mut Vec::new(), act, wait)?
+            }
             operation => act(operation.clone()),
         }
         Ok(Some(hit))
@@ -1063,9 +1059,7 @@ impl Engine {
                 wait(step.delay_ms);
             }
             match &step.operation {
-                Operation::RunMacro { name } => {
-                    self.run_macro_inner(name, running, act, wait)?
-                }
+                Operation::RunMacro { name } => self.run_macro_inner(name, running, act, wait)?,
                 operation => act(operation.clone()),
             }
         }

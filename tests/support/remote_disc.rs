@@ -87,7 +87,7 @@ fn menu_pci_nav_pack() -> [u8; 2048] {
     // HLI status = 1 (new highlight info)
     pkt[0x60..0x62].copy_from_slice(&1u16.to_be_bytes());
     pkt[0x71] = 2; // 2 buttons
-    // Highlight color table 1 (selected = yellow/white, activated = red)
+                   // Highlight color table 1 (selected = yellow/white, activated = red)
     pkt[0x76..0x7A].copy_from_slice(&[0x22, 0x22, 0xFF, 0xFF]);
     pkt[0x7A..0x7E].copy_from_slice(&[0x44, 0x44, 0xFF, 0xFF]);
     // Highlight color table 2 (selected = cyan, activated = white)
@@ -224,7 +224,8 @@ fn patch_vts_pgc_playback_tables(
 ) {
     let pgcit_sector = u32::from_be_bytes(ifo[0xCC..0xD0].try_into().unwrap()) as usize;
     let pgcit_base = pgcit_sector * 2048;
-    let pgc_rel = u32::from_be_bytes(ifo[pgcit_base + 12..pgcit_base + 16].try_into().unwrap()) as usize;
+    let pgc_rel =
+        u32::from_be_bytes(ifo[pgcit_base + 12..pgcit_base + 16].try_into().unwrap()) as usize;
     let pgc_off = pgcit_base + pgc_rel;
 
     // Audio stream control table at pgc + 0x0C (mark all tracks available on sequential substreams).
@@ -276,12 +277,9 @@ pub fn disc_fixture(root: &Path) -> PathBuf {
     // Title 1 VOB: 3 chapters × 2 distinct interleaved angles = 6 cells with real video, audio & SPU.
     let mut vts1_vob = Vec::new();
     let mut vts1_cells = Vec::new();
-    let t1_audio = [
-        (0x80u8, Ac3Role::Main),
-        (0x81u8, Ac3Role::Commentary),
-    ];
+    let t1_audio = [(0x80u8, Ac3Role::Main), (0x81u8, Ac3Role::Commentary)];
     let t1_spu = [
-        (0x20u8, 6u16, 8u16, 1u8),  // English subtitle strip (white)
+        (0x20u8, 6u16, 8u16, 1u8),   // English subtitle strip (white)
         (0x21u8, 28u16, 28u16, 3u8), // French subtitle strip (cyan/white)
     ];
     let angle_lumas: [[&[u8]; 2]; 3] = [
@@ -740,7 +738,7 @@ fn build_bdmv_index_bytes() -> Vec<u8> {
     out[8..12].copy_from_slice(&40u32.to_be_bytes());
     let mut body = Vec::new();
     body.extend_from_slice(&0u32.to_be_bytes()); // length patched
-    // FirstPlay (object_type=1 -> playlist 0)
+                                                 // FirstPlay (object_type=1 -> playlist 0)
     let push_playlist_obj = |buf: &mut Vec<u8>, playlist_ref: u16| {
         buf.extend_from_slice(&[0x40, 0x00, 0x00, 0x00]); // object_type=1 (2 bits) + 30 bits
         buf.extend_from_slice(&[0x00, 0x00]); // playback_type=0 + 14 bits
@@ -984,10 +982,12 @@ pub fn lpcm_dts_dvd_fixture(root: &Path) -> PathBuf {
     let mut vts1_vob = build_cell_vob(&[60, 90, 120, 150], VideoAspect::Ratio16x9, &[], &[]);
     let mut lpcm_priv = vec![
         0xA0, // LPCM substream 0
-        0x01, 0x00, 0x04, // frame count + access unit ptr
-        0x00, // flags
+        0x01,
+        0x00,
+        0x04,                    // frame count + access unit ptr
+        0x00,                    // flags
         (2 << 6) | (1 << 4) | 1, // 24-bit (quant=2), 96 kHz (rate=1), 2 ch (ch-1=1)
-        0x80, // DRC
+        0x80,                    // DRC
     ];
     // 16 stereo 24-bit frames (8 pairs of 2 frames, 12 bytes per pair = 96 bytes)
     for _ in 0..8 {

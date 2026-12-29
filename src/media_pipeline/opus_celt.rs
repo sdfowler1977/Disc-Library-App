@@ -104,23 +104,47 @@ const TF_SELECT_TABLE: [[i32; 8]; 4] = [
 
 /// RFC 6716 Table 57: Static Allocation Table (`[11][21]`, 1/32 bit per MDCT bin).
 const BAND_ALLOCATION: [[i32; NB_EBANDS]; 11] = [
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [90, 80, 75, 69, 63, 56, 49, 40, 34, 29, 20, 18, 10, 0, 0, 0, 0, 0, 0, 0, 0],
-    [110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32, 26, 20, 12, 0, 0, 0, 0, 0, 0],
-    [118, 110, 103, 93, 86, 80, 75, 70, 65, 59, 53, 47, 40, 31, 23, 15, 4, 0, 0, 0, 0],
-    [126, 119, 112, 104, 95, 89, 83, 78, 72, 66, 60, 54, 47, 39, 32, 25, 17, 12, 1, 0, 0],
-    [134, 127, 120, 114, 103, 97, 91, 85, 78, 72, 66, 60, 54, 47, 41, 35, 29, 23, 16, 10, 1],
-    [144, 137, 130, 124, 113, 107, 101, 95, 88, 82, 76, 70, 64, 57, 51, 45, 39, 33, 26, 15, 1],
-    [152, 145, 138, 132, 123, 117, 111, 105, 98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1],
-    [162, 155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71, 65, 59, 53, 46, 30, 1],
-    [172, 165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45, 20],
-    [200, 200, 200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153, 148, 129, 104],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        90, 80, 75, 69, 63, 56, 49, 40, 34, 29, 20, 18, 10, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        110, 100, 90, 84, 78, 71, 65, 58, 51, 45, 39, 32, 26, 20, 12, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        118, 110, 103, 93, 86, 80, 75, 70, 65, 59, 53, 47, 40, 31, 23, 15, 4, 0, 0, 0, 0,
+    ],
+    [
+        126, 119, 112, 104, 95, 89, 83, 78, 72, 66, 60, 54, 47, 39, 32, 25, 17, 12, 1, 0, 0,
+    ],
+    [
+        134, 127, 120, 114, 103, 97, 91, 85, 78, 72, 66, 60, 54, 47, 41, 35, 29, 23, 16, 10, 1,
+    ],
+    [
+        144, 137, 130, 124, 113, 107, 101, 95, 88, 82, 76, 70, 64, 57, 51, 45, 39, 33, 26, 15, 1,
+    ],
+    [
+        152, 145, 138, 132, 123, 117, 111, 105, 98, 92, 86, 80, 74, 67, 61, 55, 49, 43, 36, 20, 1,
+    ],
+    [
+        162, 155, 148, 142, 133, 127, 121, 115, 108, 102, 96, 90, 84, 77, 71, 65, 59, 53, 46, 30, 1,
+    ],
+    [
+        172, 165, 158, 152, 143, 137, 131, 125, 118, 112, 106, 100, 94, 87, 81, 75, 69, 63, 56, 45,
+        20,
+    ],
+    [
+        200, 200, 200, 200, 200, 200, 200, 200, 198, 193, 188, 183, 178, 173, 168, 163, 158, 153,
+        148, 129, 104,
+    ],
 ];
 
 /// Pulse cache index table (`(LM + 1) * 21 + band`, `LM = -1..=3`).
 const CACHE_INDEX50: [i16; 105] = [
-    -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 41, 41, 41, 82, 82, 123, 164, 200, 222, 0, 0, 0,
-    0, 0, 0, 0, 0, 41, 41, 41, 41, 123, 123, 123, 164, 164, 240, 266, 283, 295, 41, 41, 41, 41, 41,
+    -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 41, 41, 41, 82, 82, 123, 164, 200, 222, 0, 0, 0, 0,
+    0, 0, 0, 0, 41, 41, 41, 41, 123, 123, 123, 164, 164, 240, 266, 283, 295, 41, 41, 41, 41, 41,
     41, 41, 41, 123, 123, 123, 123, 240, 240, 240, 266, 266, 305, 318, 328, 336, 123, 123, 123,
     123, 123, 123, 123, 123, 240, 240, 240, 240, 305, 305, 305, 318, 318, 343, 351, 358, 364, 240,
     240, 240, 240, 240, 240, 240, 240, 305, 305, 305, 305, 343, 343, 343, 351, 351, 370, 376, 382,
@@ -187,8 +211,7 @@ fn frac_mul16(a: i32, b: i32) -> i32 {
 fn bitexact_cos(x: i32) -> i32 {
     let tmp = (4096 + x * x) >> 13;
     let x2 = tmp;
-    let r = (32767 - x2)
-        + frac_mul16(x2, -7651 + frac_mul16(x2, 8277 + frac_mul16(-626, x2)));
+    let r = (32767 - x2) + frac_mul16(x2, -7651 + frac_mul16(x2, 8277 + frac_mul16(-626, x2)));
     1 + r
 }
 
@@ -198,8 +221,7 @@ fn bitexact_log2tan(mut isin: i32, mut icos: i32) -> i32 {
     let ls = ec_ilog(isin as u32);
     icos <<= 15 - lc;
     isin <<= 15 - ls;
-    ((ls - lc) << 11)
-        + frac_mul16(isin, frac_mul16(isin, -2597) + 7932)
+    ((ls - lc) << 11) + frac_mul16(isin, frac_mul16(isin, -2597) + 7932)
         - frac_mul16(icos, frac_mul16(icos, -2597) + 7932)
 }
 
@@ -380,9 +402,7 @@ impl RangeEncoder {
     fn enc_icdf(&mut self, s: usize, icdf: &[u8], ftb: u32) {
         let r = self.rng >> ftb;
         if s > 0 {
-            self.val = self
-                .val
-                .wrapping_add(self.rng - r * u32::from(icdf[s - 1]));
+            self.val = self.val.wrapping_add(self.rng - r * u32::from(icdf[s - 1]));
             self.rng = r * u32::from(icdf[s - 1] - icdf[s]);
         } else {
             self.rng -= r * u32::from(icdf[s]);
@@ -1086,7 +1106,11 @@ fn compute_allocation(
 
     total = total.max(0);
     let mut skip_start = start;
-    let skip_rsv = if total >= (1 << BITRES) { 1 << BITRES } else { 0 };
+    let skip_rsv = if total >= (1 << BITRES) {
+        1 << BITRES
+    } else {
+        0
+    };
     total -= skip_rsv;
 
     let mut intensity_rsv = 0i32;
@@ -1097,7 +1121,11 @@ fn compute_allocation(
             intensity_rsv = 0;
         } else {
             total -= intensity_rsv;
-            dual_stereo_rsv = if total >= (1 << BITRES) { 1 << BITRES } else { 0 };
+            dual_stereo_rsv = if total >= (1 << BITRES) {
+                1 << BITRES
+            } else {
+                0
+            };
             total -= dual_stereo_rsv;
         }
     }
@@ -1108,8 +1136,7 @@ fn compute_allocation(
         let w0 = (E_BANDS[j + 1] - E_BANDS[j]) as i32;
         thresh[j] = (c_i32 << BITRES).max((3 * w0 << lm << BITRES) >> 4);
         trim_offset[j] =
-            (c_i32 * w0 * (alloc_trim - 5 - lm) * (end - j - 1) as i32 * (1 << (lm + BITRES)))
-                >> 6;
+            (c_i32 * w0 * (alloc_trim - 5 - lm) * (end - j - 1) as i32 * (1 << (lm + BITRES))) >> 6;
         if (w0 << lm) == 1 {
             trim_offset[j] -= c_i32 << BITRES;
         }
@@ -1257,7 +1284,10 @@ fn compute_allocation(
     if intensity_rsv > 0 {
         if ec.is_encode() {
             *intensity = (*intensity).min(coded_bands);
-            ec.uint((*intensity - start) as u32, (coded_bands + 1 - start) as u32);
+            ec.uint(
+                (*intensity - start) as u32,
+                (coded_bands + 1 - start) as u32,
+            );
         } else {
             *intensity = start + ec.uint(0, (coded_bands + 1 - start) as u32) as usize;
         }
@@ -1301,7 +1331,8 @@ fn compute_allocation(
         if n > 1 {
             excess = (pulses[j] - cap[j]).max(0);
             pulses[j] -= excess;
-            let extra_dof = i32::from(channels == 2 && n > 2 && *dual_stereo == 0 && j < *intensity);
+            let extra_dof =
+                i32::from(channels == 2 && n > 2 && *dual_stereo == 0 && j < *intensity);
             let den = c_i32 * n + extra_dof;
             let nc_log_n = den * (LOG_N400[j] + log_m);
             let mut offset = (nc_log_n >> 1) - den * FINE_OFFSET;
@@ -1504,7 +1535,14 @@ fn renormalise_vector(x: &mut [f32], gain: f32) {
     }
 }
 
-fn alg_quant(x: &mut [f32], k: usize, spread: usize, b_blocks: usize, enc: &mut RangeEncoder, gain: f32) -> u32 {
+fn alg_quant(
+    x: &mut [f32],
+    k: usize,
+    spread: usize,
+    b_blocks: usize,
+    enc: &mut RangeEncoder,
+    gain: f32,
+) -> u32 {
     let n = x.len();
     exp_rotation(x, 1, b_blocks, k, spread);
 
@@ -1593,7 +1631,14 @@ fn alg_quant(x: &mut [f32], k: usize, spread: usize, b_blocks: usize, enc: &mut 
     extract_collapse_mask(&iy, b_blocks)
 }
 
-fn alg_unquant(x: &mut [f32], k: usize, spread: usize, b_blocks: usize, dec: &mut RangeDecoder<'_>, gain: f32) -> u32 {
+fn alg_unquant(
+    x: &mut [f32],
+    k: usize,
+    spread: usize,
+    b_blocks: usize,
+    dec: &mut RangeDecoder<'_>,
+    gain: f32,
+) -> u32 {
     let n = x.len();
     let mut iy = vec![0i32; n];
     decode_pulses(&mut iy, k, dec);
@@ -1764,7 +1809,8 @@ fn quant_band(
 
     // Decide whether a mono/sub-band exceeds 32-bit PVQ capacity and must split.
     let cache = pulse_cache_slice(band, lm);
-    let do_mono_split = !stereo && lm != -1 && b > i32::from(cache[cache[0] as usize]) + 12 && n0 > 2;
+    let do_mono_split =
+        !stereo && lm != -1 && b > i32::from(cache[cache[0] as usize]) + 12 && n0 > 2;
     if do_mono_split {
         split = true;
         lm -= 1;
@@ -1871,9 +1917,8 @@ fn quant_band(
                             fs = itheta + 1;
                             fl = (itheta * (itheta + 1)) >> 1;
                         } else {
-                            itheta = ((2 * (qn + 1) as u32
-                                - isqrt32(8 * (ft - fm - 1) + 1))
-                                >> 1) as i32;
+                            itheta = ((2 * (qn + 1) as u32 - isqrt32(8 * (ft - fm - 1) + 1)) >> 1)
+                                as i32;
                             fs = qn + 1 - itheta;
                             fl = ft as i32 - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
                         }
@@ -2013,7 +2058,11 @@ fn quant_band(
                 (&mut *x, y.as_deref_mut().unwrap())
             };
             let shift_cm = if stereo { 0 } else { b0 >> 1 };
-            let next_lo_x = if stereo { lowband_out.as_deref_mut() } else { None };
+            let next_lo_x = if stereo {
+                lowband_out.as_deref_mut()
+            } else {
+                None
+            };
             let mid_gain = if stereo { 1.0 } else { gain * mid };
             let side_gain = gain * side;
 
@@ -2210,7 +2259,9 @@ fn quant_all_bands(
         let mut remaining_bits = total_bits - tell - 1;
         let b = if i < coded_bands {
             let curr_balance = balance / 3i32.min((coded_bands - i) as i32);
-            (pulses[i] + curr_balance).min(remaining_bits + 1).clamp(0, 16383)
+            (pulses[i] + curr_balance)
+                .min(remaining_bits + 1)
+                .clamp(0, 16383)
         } else {
             0
         };
@@ -2444,7 +2495,11 @@ impl Fft480 {
     }
 
     fn fft96(&self, inp: &[Cpx], stride: usize, out: &mut [Cpx; 96], inverse: bool) {
-        let tw32 = if inverse { &self.tw32_inv } else { &self.tw32_fwd };
+        let tw32 = if inverse {
+            &self.tw32_inv
+        } else {
+            &self.tw32_fwd
+        };
         let tw3 = if inverse {
             &self.tw_3x32_inv
         } else {
@@ -2528,7 +2583,11 @@ impl Fft480 {
     }
 
     /// Forward RFC 6716 MDCT (`in_1080` = `[overlap(120), frame(960)]` -> `out_960`).
-    fn mdct_forward(&self, inp: &[f32; OPUS_FRAME_SAMPLES + OVERLAP], out: &mut [f32; OPUS_FRAME_SAMPLES]) {
+    fn mdct_forward(
+        &self,
+        inp: &[f32; OPUS_FRAME_SAMPLES + OVERLAP],
+        out: &mut [f32; OPUS_FRAME_SAMPLES],
+    ) {
         const N: usize = 1920;
         const N2: usize = 960;
         const N4: usize = 480;
@@ -2596,7 +2655,11 @@ impl Fft480 {
     }
 
     /// Inverse RFC 6716 MDCT (`in_960` -> `out_1080` with leading 120-sample overlap add).
-    fn mdct_backward(&self, inp: &[f32; OPUS_FRAME_SAMPLES], out: &mut [f32; OPUS_FRAME_SAMPLES + OVERLAP]) {
+    fn mdct_backward(
+        &self,
+        inp: &[f32; OPUS_FRAME_SAMPLES],
+        out: &mut [f32; OPUS_FRAME_SAMPLES + OVERLAP],
+    ) {
         const N: usize = 1920;
         const N2: usize = 960;
         const N4: usize = 480;
@@ -2720,7 +2783,10 @@ fn spreading_decision(norm_x: &[[f32; OPUS_FRAME_SAMPLES]; 2]) -> usize {
 }
 
 /// RFC 6716 §5.3.4.2 spectral-tilt + stereo-correlation allocation trim (`0..=10`).
-fn alloc_trim_analysis(norm_x: &[[f32; OPUS_FRAME_SAMPLES]; 2], band_log_e: &[f32; NB_EBANDS * 2]) -> i32 {
+fn alloc_trim_analysis(
+    norm_x: &[[f32; OPUS_FRAME_SAMPLES]; 2],
+    band_log_e: &[f32; NB_EBANDS * 2],
+) -> i32 {
     let m = 1usize << LM_20MS;
     let mut trim = 5i32;
     let mut corr_sum = 0.0f32;
@@ -2786,7 +2852,9 @@ fn compute_dynalloc_boosts(
             let width = (2 * ((E_BANDS[i + 1] - E_BANDS[i]) << LM_20MS)) as i32;
             let quanta = (width << BITRES).min((6 << BITRES).max(width));
             let steps = ((excess - 0.25).floor() as i32).clamp(1, 10);
-            let want = (steps * quanta).min(cap[i]).min(max_total_boost - used_boost);
+            let want = (steps * quanta)
+                .min(cap[i])
+                .min(max_total_boost - used_boost);
             let actual = (want / quanta) * quanta;
             if actual > 0 {
                 boosts[i] = actual;
@@ -2808,7 +2876,9 @@ pub fn opus_max_bitrate_kbps(channels: usize) -> u32 {
         OPUS_STEREO_MAX_BITRATE_KBPS
     } else {
         let (streams, _) = opus_multistream_layout(ch);
-        (streams as u32).saturating_mul(OPUS_STEREO_MAX_BITRATE_KBPS).min(2_304)
+        (streams as u32)
+            .saturating_mul(OPUS_STEREO_MAX_BITRATE_KBPS)
+            .min(2_304)
     }
 }
 
@@ -2897,7 +2967,8 @@ impl OpusCeltEncoder {
         }
 
         // Payload bytes per 20 ms frame (50 frames/sec): bitrate_kbps * 1000 / 8 / 50 = kbps * 2.5
-        let payload_bytes = (((u64::from(self.bitrate_kbps) * 1_000) / 8) / 50).clamp(40, 1275) as usize;
+        let payload_bytes =
+            (((u64::from(self.bitrate_kbps) * 1_000) / 8) / 50).clamp(40, 1275) as usize;
         let total_bits = (payload_bytes * 8) as i32;
 
         // 1. Pre-emphasis + overlap buffer -> Forward MDCT for Left and Right.
@@ -3011,8 +3082,8 @@ impl OpusCeltEncoder {
             let mut loop_logp = dynalloc_logp;
             let mut boost = 0i32;
             while tell_frac + ((loop_logp as i32) << BITRES) < dyn_total_bits && boost < cap[i] {
-                let want_more =
-                    boost + quanta <= desired_boosts[i] && (dyn_total_bits - quanta) > (tell_frac + (64 << BITRES));
+                let want_more = boost + quanta <= desired_boosts[i]
+                    && (dyn_total_bits - quanta) > (tell_frac + (64 << BITRES));
                 enc.enc_bit_logp(i32::from(want_more), loop_logp);
                 tell_frac = enc.tell_frac();
                 if !want_more {
@@ -3084,7 +3155,13 @@ impl OpusCeltEncoder {
         self.prev_coded_bands = coded_bands;
 
         // 11. Fine energy coding.
-        quant_fine_energy(&mut self.old_band_e, &mut energy_error, &fine_quant, &mut enc, 2);
+        quant_fine_energy(
+            &mut self.old_band_e,
+            &mut energy_error,
+            &fine_quant,
+            &mut enc,
+            2,
+        );
 
         // 12. PVQ spectral shape coding across all 21 Bark bands (0–20 kHz).
         {
@@ -3131,7 +3208,8 @@ impl OpusCeltEncoder {
     /// and receive zero or more 20 ms RFC 6716 Opus packets.
     pub fn push_i16_le(&mut self, bytes: &[u8]) -> R<Vec<Vec<u8>>> {
         for chunk in bytes.chunks_exact(2) {
-            self.pcm_queue.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            self.pcm_queue
+                .push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         let frame_samples = OPUS_FRAME_SAMPLES * 2;
         let mut packets = Vec::new();
@@ -3145,7 +3223,9 @@ impl OpusCeltEncoder {
 
 fn encode_opus_self_delimiting_len(out: &mut Vec<u8>, payload_len: usize) -> R<()> {
     if payload_len > 1275 {
-        return Err(format!("Opus subpacket payload {payload_len} exceeds 1275-byte RFC 6716 limit"));
+        return Err(format!(
+            "Opus subpacket payload {payload_len} exceeds 1275-byte RFC 6716 limit"
+        ));
     }
     if payload_len < 252 {
         out.push(payload_len as u8);
@@ -3159,7 +3239,9 @@ fn encode_opus_self_delimiting_len(out: &mut Vec<u8>, payload_len: usize) -> R<(
 }
 
 fn decode_opus_self_delimiting_len(data: &[u8]) -> R<(usize, usize)> {
-    let &b0 = data.first().ok_or("Truncated multistream Opus frame length")?;
+    let &b0 = data
+        .first()
+        .ok_or("Truncated multistream Opus frame length")?;
     if b0 < 252 {
         Ok((usize::from(b0), 1))
     } else {
@@ -3286,7 +3368,8 @@ impl OpusMultistreamEncoder {
     /// Streaming helper: feed arbitrary little-endian 48 kHz `channels`-ch `i16` PCM bytes.
     pub fn push_i16_le(&mut self, bytes: &[u8]) -> R<Vec<Vec<u8>>> {
         for chunk in bytes.chunks_exact(2) {
-            self.pcm_queue.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            self.pcm_queue
+                .push(i16::from_le_bytes([chunk[0], chunk[1]]));
         }
         let frame_samples = OPUS_FRAME_SAMPLES * self.channels;
         let mut packets = Vec::new();
@@ -3536,12 +3619,11 @@ impl OpusCeltDecoder {
         // Bit-exact allocation
         let total_bits_frac = total_bits << BITRES;
         let mut bits = total_bits_frac - dec.tell_frac() - 1;
-        let anti_collapse_rsv =
-            if is_transient && bits >= ((LM_20MS as i32 + 2) << BITRES) {
-                1 << BITRES
-            } else {
-                0
-            };
+        let anti_collapse_rsv = if is_transient && bits >= ((LM_20MS as i32 + 2) << BITRES) {
+            1 << BITRES
+        } else {
+            0
+        };
         bits -= anti_collapse_rsv;
 
         let mut intensity = 0usize;
@@ -3687,7 +3769,10 @@ mod tests {
         assert_eq!(dec.dec_bits(5), 0b10110);
         assert_eq!(ec_laplace_decode(&mut dec, 101 << 7, 73 << 6), -4);
         assert_eq!(dec.tell_frac(), enc_tell);
-        assert_eq!(dec.rng, enc_rng, "RFC 6716 §5.1 invariant: final rng must match");
+        assert_eq!(
+            dec.rng, enc_rng,
+            "RFC 6716 §5.1 invariant: final rng must match"
+        );
     }
 
     #[test]
@@ -3784,7 +3869,11 @@ mod tests {
             }
             let pkt = enc.encode_frame(&pcm).expect("encode_frame must succeed");
             assert_eq!(pkt[0], OPUS_TOC_CELT_FB_20MS_STEREO);
-            assert_eq!(pkt.len(), 321, "128 kbps 20ms frame = 1 TOC + 320 payload bytes");
+            assert_eq!(
+                pkt.len(),
+                321,
+                "128 kbps 20ms frame = 1 TOC + 320 payload bytes"
+            );
             let out = dec.decode_frame(&pkt).expect("decode_frame must succeed");
             assert_eq!(
                 enc.last_final_range(),

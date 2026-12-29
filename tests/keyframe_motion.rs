@@ -375,16 +375,8 @@ fn a_turn_takes_the_shorter_way_round() {
 #[test]
 fn a_straight_path_runs_from_one_point_to_the_next() {
     let mut path = SpatialPath::new(PathShape::Straight);
-    path.add_key(SpatialKey::new(
-        0.0,
-        [0.0, 0.0, 0.0],
-        Easing::Linear,
-    ));
-    path.add_key(SpatialKey::new(
-        1.0,
-        [10.0, 20.0, 30.0],
-        Easing::Linear,
-    ));
+    path.add_key(SpatialKey::new(0.0, [0.0, 0.0, 0.0], Easing::Linear));
+    path.add_key(SpatialKey::new(1.0, [10.0, 20.0, 30.0], Easing::Linear));
 
     assert_eq!(path.point_at(0.0), Some([0.0, 0.0, 0.0]));
     assert_eq!(path.point_at(1.0), Some([10.0, 20.0, 30.0]));
@@ -399,21 +391,9 @@ fn a_straight_path_runs_from_one_point_to_the_next() {
 #[test]
 fn a_smooth_path_passes_through_its_points() {
     let mut path = SpatialPath::new(PathShape::Smooth);
-    path.add_key(SpatialKey::new(
-        0.0,
-        [0.0, 0.0, 0.0],
-        Easing::Linear,
-    ));
-    path.add_key(SpatialKey::new(
-        1.0,
-        [10.0, 0.0, 0.0],
-        Easing::Linear,
-    ));
-    path.add_key(SpatialKey::new(
-        2.0,
-        [10.0, 10.0, 0.0],
-        Easing::Linear,
-    ));
+    path.add_key(SpatialKey::new(0.0, [0.0, 0.0, 0.0], Easing::Linear));
+    path.add_key(SpatialKey::new(1.0, [10.0, 0.0, 0.0], Easing::Linear));
+    path.add_key(SpatialKey::new(2.0, [10.0, 10.0, 0.0], Easing::Linear));
 
     // The curve passes through every point of the path.
     for (time, point) in [
@@ -445,16 +425,8 @@ fn a_smooth_path_passes_through_its_points() {
 #[test]
 fn a_path_drives_the_place_of_a_layer() {
     let mut path = SpatialPath::new(PathShape::Straight);
-    path.add_key(SpatialKey::new(
-        0.0,
-        [0.0, 0.0, 0.0],
-        Easing::Linear,
-    ));
-    path.add_key(SpatialKey::new(
-        2.0,
-        [100.0, 0.0, 0.0],
-        Easing::Linear,
-    ));
+    path.add_key(SpatialKey::new(0.0, [0.0, 0.0, 0.0], Easing::Linear));
+    path.add_key(SpatialKey::new(2.0, [100.0, 0.0, 0.0], Easing::Linear));
 
     let mut layer = Layer::new(Image16::new(4, 4));
     layer.path = Some(path);
@@ -658,9 +630,8 @@ fn a_smooth_picture_survives_a_warp_to_the_last_step() {
         for x in 1..64 {
             let read = i64::from(pixel(&destination, x, y)[0]);
             // Half a pixel along a ramp reads between the two neighbours.
-            let wanted = (i64::from(pixel(&source, x - 1, y)[0])
-                + i64::from(pixel(&source, x, y)[0]))
-                / 2;
+            let wanted =
+                (i64::from(pixel(&source, x - 1, y)[0]) + i64::from(pixel(&source, x, y)[0])) / 2;
             let difference = (read - wanted).abs();
             assert!(
                 difference <= 1,
@@ -670,7 +641,10 @@ fn a_smooth_picture_survives_a_warp_to_the_last_step() {
             brightest = brightest.max(pixel(&destination, x, y)[0]);
         }
     }
-    assert_eq!(largest, 1, "a half pixel move of a ramp loses no more than a step");
+    assert_eq!(
+        largest, 1,
+        "a half pixel move of a ramp loses no more than a step"
+    );
     assert!(
         brightest >= 65000,
         "the warp leaves the picture at {brightest}, and it must still hold the whole range"
@@ -939,9 +913,7 @@ fn a_camera_in_front_of_the_canvas_makes_the_further_layer_smaller() {
     let canvas = composition.render(0.0).expect("the canvas is drawn");
 
     // The layer twice as far from the camera covers half the width.
-    let near_width = (0..64)
-        .filter(|x| pixel(&canvas, *x, 32)[0] > 0)
-        .count();
+    let near_width = (0..64).filter(|x| pixel(&canvas, *x, 32)[0] > 0).count();
     let far_width = (0..64)
         .filter(|x| pixel(&canvas, *x, 32)[0] > 0 && *x >= 32)
         .count();
@@ -1068,7 +1040,13 @@ fn the_engine_names_nothing_outside_itself() {
             "the engine names {needle}, and it must name nothing outside itself"
         );
     }
-    for needle in ["unsafe fn", "unsafe impl", "unsafe trait", "unsafe {", "static mut"] {
+    for needle in [
+        "unsafe fn",
+        "unsafe impl",
+        "unsafe trait",
+        "unsafe {",
+        "static mut",
+    ] {
         assert!(
             !source.contains(needle),
             "the engine holds {needle}, and it must hold no unchecked memory"

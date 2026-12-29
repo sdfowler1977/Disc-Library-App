@@ -157,7 +157,14 @@ fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usiz
     check_samples(path, src, width, height, scale, false);
 }
 
-fn check_samples(path: &Path, src: &[u8], width: usize, height: usize, scale: usize, _device: bool) {
+fn check_samples(
+    path: &Path,
+    src: &[u8],
+    width: usize,
+    height: usize,
+    scale: usize,
+    _device: bool,
+) {
     let (out_w, out_h, got) = ppm(path);
     assert_eq!((out_w, out_h), (width * scale, height * scale));
     // These coordinates straddle both scheduler tile boundaries and frame edges.
@@ -321,11 +328,7 @@ impl Server {
     fn start(data: &Path) -> Self {
         Self::start_with_env(data, &[], &[])
     }
-    fn start_with_env(
-        data: &Path,
-        extra_env: &[(&str, &str)],
-        removed_env: &[&str],
-    ) -> Self {
+    fn start_with_env(data: &Path, extra_env: &[(&str, &str)], removed_env: &[&str]) -> Self {
         if !data.join("settings").exists() {
             fs::write(
                 data.join("settings"),
@@ -419,14 +422,24 @@ fn rpc_frame_and_failed_request_are_isolated() {
     let input = data.join("input.ppm");
     let src = frame(&input, 260, 259);
     let server = Server::start(&data);
-    let base_rows: Vec<_> = fs::read_to_string(data.join("settings")).unwrap().lines().take(16).map(str::to_owned).collect();
+    let base_rows: Vec<_> = fs::read_to_string(data.join("settings"))
+        .unwrap()
+        .lines()
+        .take(16)
+        .map(str::to_owned)
+        .collect();
     assert_eq!(base_rows.len(), 15);
     let select = server.call(
         "accelerator.select",
         json!({"accelerator":"cpu","tile":32,"halo":2,"budget_ms":16.667}),
     );
     assert_ne!(select["isError"], true, "{select}");
-    let after_rows: Vec<_> = fs::read_to_string(data.join("settings")).unwrap().lines().take(16).map(str::to_owned).collect();
+    let after_rows: Vec<_> = fs::read_to_string(data.join("settings"))
+        .unwrap()
+        .lines()
+        .take(16)
+        .map(str::to_owned)
+        .collect();
     assert_eq!(&after_rows[..15], base_rows.as_slice());
     assert_eq!(after_rows[15], "off");
     let probe = server.call("accelerator.probe", json!({}));
@@ -446,21 +459,30 @@ fn rpc_frame_and_failed_request_are_isolated() {
     assert_eq!(bench["structuredContent"]["backend"], "cpu");
     assert_eq!(bench["structuredContent"]["active_backend"], "cpu");
     assert_eq!(bench["structuredContent"]["device_tile_count"], 0);
-    assert_eq!(bench["structuredContent"]["cpu_tile_count"], bench["structuredContent"]["tiles"]);
+    assert_eq!(
+        bench["structuredContent"]["cpu_tile_count"],
+        bench["structuredContent"]["tiles"]
+    );
     assert_eq!(bench["structuredContent"]["width"], 520);
     assert_eq!(bench["structuredContent"]["height"], 518);
     check_frame(&out.join("frame.ppm"), &src, 260, 259, 2);
     let after = server.call("accelerator.probe", json!({}));
     assert_eq!(after["structuredContent"]["selected"], "cpu");
     assert_eq!(after["structuredContent"]["active_backend"], "cpu");
-    assert_eq!(after["structuredContent"]["cpu_tile_count"], bench["structuredContent"]["tiles"]);
+    assert_eq!(
+        after["structuredContent"]["cpu_tile_count"],
+        bench["structuredContent"]["tiles"]
+    );
     drop(server);
     let restarted = Server::start(&data);
     let persisted = restarted.call("accelerator.probe", json!({}));
     assert_eq!(persisted["structuredContent"]["tile"], 32);
     assert_eq!(persisted["structuredContent"]["halo"], 2);
     assert_eq!(persisted["structuredContent"]["active_backend"], "none");
-    let selection = restarted.call("accelerator.select", json!({"accelerator":"gpu","tile":48,"halo":3,"budget_ms":23.5}));
+    let selection = restarted.call(
+        "accelerator.select",
+        json!({"accelerator":"gpu","tile":48,"halo":3,"budget_ms":23.5}),
+    );
     assert_ne!(selection["isError"], true, "{selection}");
     drop(restarted);
     let final_server = Server::start(&data);
@@ -476,15 +498,30 @@ fn denoise_rpc_is_registered_and_invalid_input_is_scoped() {
     let data = data_dir();
     let server = Server::start(&data);
     let catalog = server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
-    assert!(catalog["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "denoise_grain.process"));
+    assert!(catalog["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "denoise_grain.process"));
     let result = server.request(json!({"jsonrpc":"2.0","id":2,"method":"denoise_grain.process","params":{"width":1,"height":1,"rgba":"11223344","mode":"off"}}));
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(result["result"]["rgba"], "11223344");
-    let mut pixels: Vec<u8> = (0..64).map(|i| ((i * 37 + (i / 4) * 11) % 256) as u8).collect();
+    let mut pixels: Vec<u8> = (0..64)
+        .map(|i| ((i * 37 + (i / 4) * 11) % 256) as u8)
+        .collect();
     let input_hex: String = pixels.iter().map(|byte| format!("{byte:02x}")).collect();
-    disc_library::denoise_grain::process_rgba(4, 4, &mut pixels, disc_library::denoise_grain::Mode::Remove).unwrap();
+    disc_library::denoise_grain::process_rgba(
+        4,
+        4,
+        &mut pixels,
+        disc_library::denoise_grain::Mode::Remove,
+    )
+    .unwrap();
     let expected_hex: String = pixels.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_ne!(expected_hex, input_hex, "remove mode did not change the noisy picture");
+    assert_ne!(
+        expected_hex, input_hex,
+        "remove mode did not change the noisy picture"
+    );
     let processed = server.request(json!({"jsonrpc":"2.0","id":4,"method":"denoise_grain.process","params":{"width":4,"height":4,"rgba":input_hex,"mode":"remove"}}));
     assert!(processed["error"].is_null(), "{processed}");
     assert_eq!(processed["result"]["rgba"], expected_hex);
@@ -597,8 +634,11 @@ fn unavailable_accelerators_use_identical_cpu_output() {
     let mut expected = Vec::new();
     for mode in ["cpu", "npu", "gpu", "dsp", "auto"] {
         // Availability depends on installed drivers, not on the host architecture.
-        let probe = Command::new(binary()).args(["--accelerator",mode,"--accel-probe"])
-            .env("DISC_LIBRARY_DATA", &data).output().unwrap();
+        let probe = Command::new(binary())
+            .args(["--accelerator", mode, "--accel-probe"])
+            .env("DISC_LIBRARY_DATA", &data)
+            .output()
+            .unwrap();
         assert!(probe.status.success());
         if serde_json::from_slice::<Value>(&probe.stdout).unwrap()["selected"] != "cpu" {
             // The hardware exercise below checks execution for these routes.
@@ -826,7 +866,14 @@ fn host_probe_and_execution_receipts_are_truthful() {
             }
             let operators = receipt["device_operators"].as_array().unwrap();
             assert_eq!(operators.len() as u64, used[0] + used[1] + used[3]);
-            check_samples(&out.join("frame.ppm"), &source, 35, 29, scale, backend != "cpu");
+            check_samples(
+                &out.join("frame.ppm"),
+                &source,
+                35,
+                29,
+                scale,
+                backend != "cpu",
+            );
         }
     }
 }
@@ -837,16 +884,35 @@ fn larger_scales_match_across_cli_and_rpc_with_exact_receipts() {
     let input = data.join("color.ppm");
     color_frame(&input, 13, 9);
     let server = Server::start(&data);
-    let select = server.call("accelerator.select", json!({"accelerator":"npu","tile":5,"halo":0}));
+    let select = server.call(
+        "accelerator.select",
+        json!({"accelerator":"npu","tile":5,"halo":0}),
+    );
     assert_ne!(select["isError"], true, "{select}");
     for scale in [3, 4, 7] {
         let cli_dir = data.join(format!("cli-{scale}"));
         let rpc_dir = data.join(format!("rpc-{scale}"));
-        let run = Command::new(binary()).env("DISC_LIBRARY_DATA", &data)
-            .args(["--accelerator","cpu","--accel-tile","192","--accel-bench"])
-            .arg(&input).arg("--out").arg(&cli_dir).arg("--scale").arg(scale.to_string())
-            .output().unwrap();
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let run = Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--accelerator",
+                "cpu",
+                "--accel-tile",
+                "192",
+                "--accel-bench",
+            ])
+            .arg(&input)
+            .arg("--out")
+            .arg(&cli_dir)
+            .arg("--scale")
+            .arg(scale.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
         let cli: Value = serde_json::from_slice(&run.stdout).unwrap();
         assert_eq!(cli["cpu_tile_count"], 3);
         let rpc = server.request(json!({"jsonrpc":"2.0","id":1,"method":"accelerator.bench",
@@ -857,40 +923,70 @@ fn larger_scales_match_across_cli_and_rpc_with_exact_receipts() {
         assert_eq!(receipt["tiles"], 3 * 3 * 2);
         assert_eq!(receipt["cpu_tile_count"], receipt["tiles"]);
         assert_eq!(receipt["device_tile_count"], 0);
-        assert!(receipt["fallback_reason"].as_str().unwrap().contains(&scale.to_string()));
+        assert!(receipt["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains(&scale.to_string()));
         assert_eq!(receipt["device_operators"], json!([]));
         let probe = server.call("accelerator.probe", json!({}));
-        for key in ["cpu_tile_count","device_tile_count","tiles","cpu_tiles","gpu_tiles","npu_tiles",
-                    "dsp_tiles","active_backend","fallback_reason","device_operators"] {
+        for key in [
+            "cpu_tile_count",
+            "device_tile_count",
+            "tiles",
+            "cpu_tiles",
+            "gpu_tiles",
+            "npu_tiles",
+            "dsp_tiles",
+            "active_backend",
+            "fallback_reason",
+            "device_operators",
+        ] {
             assert_eq!(probe["structuredContent"][key], receipt[key], "{key}");
         }
         let output = ppm(&rpc_dir.join("frame.ppm"));
-        assert_eq!((output.0,output.1), (13*scale,9*scale));
+        assert_eq!((output.0, output.1), (13 * scale, 9 * scale));
         assert_eq!(output, ppm(&cli_dir.join("frame.ppm")));
         assert!(output.2.windows(2).any(|pair| pair[0] != pair[1]));
     }
     for scale in [0, usize::MAX] {
-        let bad = server.call("accelerator.bench", json!({"input":input,"out":data.join("bad"),"scale":scale}));
-        assert_eq!(bad["isError"],true,"{bad}");
+        let bad = server.call(
+            "accelerator.bench",
+            json!({"input":input,"out":data.join("bad"),"scale":scale}),
+        );
+        assert_eq!(bad["isError"], true, "{bad}");
         assert!(!data.join("bad/frame.ppm").exists());
     }
-    assert_eq!(server.call("accelerator.probe",json!({}))["structuredContent"]["tiles"],18);
+    assert_eq!(
+        server.call("accelerator.probe", json!({}))["structuredContent"]["tiles"],
+        18
+    );
 }
 
 #[test]
 fn bad_stored_values_survive_unrelated_writes_and_can_be_repaired() {
     let data = data_dir();
-    let cli = |flag: &str, value: &str| Command::new(binary())
-        .env("DISC_LIBRARY_DATA", &data).args([flag,value]).output().unwrap();
+    let cli = |flag: &str, value: &str| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([flag, value])
+            .output()
+            .unwrap()
+    };
     let set = |pair: &str| {
-        let run = cli("--settings-set",pair);
-        assert!(run.status.success(), "{pair}: {}",String::from_utf8_lossy(&run.stderr));
+        let run = cli("--settings-set", pair);
+        assert!(
+            run.status.success(),
+            "{pair}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     };
     set("accelerator_tile=192");
     let path = data.join("settings");
     let mut saved = fs::read_to_string(&path).unwrap();
-    saved = saved.replace("adv.accelerator_tile=192","adv.accelerator_tile=broken");
-    saved.push_str("adv.accelerator_budget_ms=NaN\nadv.accelerator_halo=-4\nadv.denoise_grain_mode=missing\n");
+    saved = saved.replace("adv.accelerator_tile=192", "adv.accelerator_tile=broken");
+    saved.push_str(
+        "adv.accelerator_budget_ms=NaN\nadv.accelerator_halo=-4\nadv.denoise_grain_mode=missing\n",
+    );
     fs::write(&path, &saved).unwrap();
     let bad = cli("--settings-get", "accelerator_tile");
     assert!(!bad.status.success());
@@ -900,14 +996,24 @@ fn bad_stored_values_survive_unrelated_writes_and_can_be_repaired() {
     assert!(!status.status.success());
     assert!(String::from_utf8_lossy(&status.stderr).contains("id is required"));
     let run = cli("--render-queue", "run");
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    assert_eq!(serde_json::from_slice::<Value>(&run.stdout).unwrap()["jobs"], json!([]));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run.stdout).unwrap()["jobs"],
+        json!([])
+    );
     assert!(cli("--settings-get", "accelerator").status.success());
     assert!(cli("--settings-get", "render.workers").status.success());
     let studio = data.join("studio.json");
     let before = fs::read(&studio).ok();
     for invalid in ["NaN", "inf", "-inf"] {
-        let result = cli("--settings-set", &format!("cap.basic.min_area_fraction={invalid}"));
+        let result = cli(
+            "--settings-set",
+            &format!("cap.basic.min_area_fraction={invalid}"),
+        );
         assert!(!result.status.success());
         assert_eq!(fs::read(&studio).ok(), before);
     }
@@ -915,36 +1021,59 @@ fn bad_stored_values_survive_unrelated_writes_and_can_be_repaired() {
     for row in saved.lines().filter(|line| line.starts_with("adv.")) {
         assert!(after.lines().any(|line| line == row), "{row}");
     }
-    for (key, value) in [("accelerator_tile","192"),("accelerator_budget_ms","7.5"),
-                         ("accelerator_halo","0"),("denoise_grain.mode","preserve")] {
-        let bad = cli("--settings-get",key);
-        assert!(!bad.status.success(),"{key}");
-        assert!(String::from_utf8_lossy(&bad.stderr).contains(&key.replace('.',"_")));
+    for (key, value) in [
+        ("accelerator_tile", "192"),
+        ("accelerator_budget_ms", "7.5"),
+        ("accelerator_halo", "0"),
+        ("denoise_grain.mode", "preserve"),
+    ] {
+        let bad = cli("--settings-get", key);
+        assert!(!bad.status.success(), "{key}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(&key.replace('.', "_")));
         set(&format!("{key}={value}"));
     }
-    let fixed = cli("--settings-get","accelerator_tile");
+    let fixed = cli("--settings-get", "accelerator_tile");
     assert!(fixed.status.success());
-    assert_eq!(serde_json::from_slice::<Value>(&fixed.stdout).unwrap()["value"],192);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixed.stdout).unwrap()["value"],
+        192
+    );
 }
 
 #[test]
 fn rpc_device_schema_matches_measured_inventory() {
     let data = data_dir();
     let server = Server::start(&data);
-    let probe = server.call("accelerator.probe",json!({}));
+    let probe = server.call("accelerator.probe", json!({}));
     let devices = probe["structuredContent"]["devices"].as_array().unwrap();
-    assert!(devices.iter().any(|d| d["backend"] == "cpu" && d["available"] == true));
+    assert!(devices
+        .iter()
+        .any(|d| d["backend"] == "cpu" && d["available"] == true));
     for d in devices {
         assert!(d["id"].is_string() && d["backend"].is_string());
-        for key in ["dedicated_bytes","shared_bytes"] {
-            assert!(d.get(key).is_some_and(|value| value.is_null() || value.is_u64()));
+        for key in ["dedicated_bytes", "shared_bytes"] {
+            assert!(d
+                .get(key)
+                .is_some_and(|value| value.is_null() || value.is_u64()));
         }
     }
-    let ids: Vec<_> = devices.iter().filter(|d| d["available"] == true).map(|d| &d["id"]).collect();
+    let ids: Vec<_> = devices
+        .iter()
+        .filter(|d| d["available"] == true)
+        .map(|d| &d["id"])
+        .collect();
     let catalog = server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
-    for name in ["set_configuration","start_conversion","request_upscale"] {
-        let tool = catalog["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(tool["inputSchema"]["properties"]["device"]["enum"],json!(ids));
+    for name in ["set_configuration", "start_conversion", "request_upscale"] {
+        let tool = catalog["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["device"]["enum"],
+            json!(ids)
+        );
     }
     assert_eq!(
         server.call("set_configuration", json!({"device":"absent"}))["isError"],
@@ -1008,7 +1137,9 @@ fn backend_overrides_are_scoped_and_report_measured_output() {
     );
     assert_eq!(selected["structuredContent"]["requested"], "cpu");
     let inventory = server.call("accelerator.probe", json!({}))["structuredContent"]["devices"]
-        .as_array().cloned().unwrap();
+        .as_array()
+        .cloned()
+        .unwrap();
     let invalid = server.request(json!({"jsonrpc":"2.0","id":1,"method":"accelerator.bench",
         "params":{"backend":"invalid","input":input,"out":data.join("invalid")}}));
     assert!(invalid["error"].is_object(), "{invalid}");
@@ -1028,9 +1159,17 @@ fn backend_overrides_are_scoped_and_report_measured_output() {
     let cli_probe = Command::new(binary())
         .env("DISC_LIBRARY_DATA", &data)
         .args(["--accel-probe", "--backend", "cpu"])
-        .output().unwrap();
-    assert!(cli_probe.status.success(), "{}", String::from_utf8_lossy(&cli_probe.stderr));
-    assert_eq!(serde_json::from_slice::<Value>(&cli_probe.stdout).unwrap()["requested"], "cpu");
+        .output()
+        .unwrap();
+    assert!(
+        cli_probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_probe.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_probe.stdout).unwrap()["requested"],
+        "cpu"
+    );
     assert!(!cli("invalid", &data.join("bad"), 1).status.success());
     let conflict = server.request(json!({"jsonrpc":"2.0","id":3,"method":"accelerator.bench",
         "params":{"input":input,"out":data.join("conflict"),"backend":"cpu","accelerator":"gpu"}}));
@@ -1100,11 +1239,24 @@ fn backend_overrides_are_scoped_and_report_measured_output() {
                 }
                 for op in operators {
                     if let Some(id) = op["device_id"].as_str() {
-                        assert!(inventory.iter().any(|device| device["id"] == id && device["available"] == true), "{op}");
+                        assert!(
+                            inventory
+                                .iter()
+                                .any(|device| device["id"] == id && device["available"] == true),
+                            "{op}"
+                        );
                     } else {
                         assert_eq!(op["backend"], "gpu", "{op}");
                         assert!(!cfg!(windows), "{op}");
-                        assert!(inventory.iter().filter(|device| device["backend"] == "gpu" && device["available"] == true).count() > 1, "{op}");
+                        assert!(
+                            inventory
+                                .iter()
+                                .filter(|device| device["backend"] == "gpu"
+                                    && device["available"] == true)
+                                .count()
+                                > 1,
+                            "{op}"
+                        );
                     }
                     assert!(
                         op["max_pixel_error"]
@@ -1112,10 +1264,23 @@ fn backend_overrides_are_scoped_and_report_measured_output() {
                             .is_some_and(|error| error <= 1),
                         "{op}"
                     );
-                    assert!(op["elapsed_us"].as_f64().is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0), "{op}");
+                    assert!(
+                        op["elapsed_us"]
+                            .as_f64()
+                            .is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0),
+                        "{op}"
+                    );
                     if op["backend"] == "npu" {
                         assert_eq!(op["api"], "NPU", "{op}");
-                        assert_eq!(op["operators"], if scale == 1 { json!(["Conv2d"]) } else { json!(["Conv2d", "DepthToSpace"]) }, "{op}");
+                        assert_eq!(
+                            op["operators"],
+                            if scale == 1 {
+                                json!(["Conv2d"])
+                            } else {
+                                json!(["Conv2d", "DepthToSpace"])
+                            },
+                            "{op}"
+                        );
                     } else if op["backend"] == "gpu" && cfg!(windows) {
                         assert_eq!(op["api"], "GPU", "{op}");
                     }
@@ -1220,8 +1385,8 @@ fn qnn_log_level_defaults_to_error_unless_verbose_env_is_set() {
         "{}",
         String::from_utf8_lossy(&probe.stderr)
     );
-    let parsed: Value = serde_json::from_slice(&probe.stdout)
-        .expect("--accel-probe stdout must remain clean JSON");
+    let parsed: Value =
+        serde_json::from_slice(&probe.stdout).expect("--accel-probe stdout must remain clean JSON");
     assert!(parsed["selected"].is_string(), "{parsed}");
     let stderr = String::from_utf8_lossy(&probe.stderr);
     assert!(
@@ -1310,7 +1475,10 @@ fn piped_stderr_child_producing_over_92kb_diagnostics_does_not_deadlock() {
     let receipt: Value = serde_json::from_str(json_line).unwrap();
     assert_eq!(receipt["ok"], true);
     let emitted = receipt["bytes_emitted"].as_u64().unwrap() as usize;
-    assert!(emitted >= TARGET_BYTES, "emitted {emitted} < {TARGET_BYTES}");
+    assert!(
+        emitted >= TARGET_BYTES,
+        "emitted {emitted} < {TARGET_BYTES}"
+    );
     assert!(
         stderr_text.len() >= TARGET_BYTES,
         "drained stderr {} < {TARGET_BYTES}",
@@ -1333,7 +1501,10 @@ fn piped_stderr_child_producing_over_92kb_diagnostics_does_not_deadlock() {
     let server = Server::start_with_env(&data, &[(QNN_LOG_ENV, "verbose")], &[]);
     let probe = server.call("accelerator.probe", json!({}));
     assert_ne!(probe["isError"], true, "{probe}");
-    assert!(probe["structuredContent"]["selected"].is_string(), "{probe}");
+    assert!(
+        probe["structuredContent"]["selected"].is_string(),
+        "{probe}"
+    );
     let out = data.join("verbose-out");
     let bench = server.call(
         "accelerator.bench",
@@ -1776,7 +1947,10 @@ fn mcp_tools_call_settings_set_and_get_sync_enc_device_stores_and_config() {
     // 4. Reverse sync: set_configuration updates settings line 13 and self.cfg
     //    without rewriting studio.json, and MCP tools/call settings_get still
     //    syncs and returns the updated device immediately.
-    let set_auto_first = server.call("settings_set", json!({"key": "enc.device", "value": "auto"}));
+    let set_auto_first = server.call(
+        "settings_set",
+        json!({"key": "enc.device", "value": "auto"}),
+    );
     assert_eq!(set_auto_first["isError"], false, "{set_auto_first}");
     assert_eq!(read_studio_enc_device().as_deref(), Some("auto"));
     let via_cfg = server.call("set_configuration", json!({"device": "cpu"}));
@@ -1799,7 +1973,10 @@ fn mcp_tools_call_settings_set_and_get_sync_enc_device_stores_and_config() {
 
     // 5. Strict validation: bad or unavailable values return isError: true and
     //    do not mutate studio.json, settings line 13, or live configuration.
-    let set_auto = server.call("settings_set", json!({"key": "enc.device", "value": "auto"}));
+    let set_auto = server.call(
+        "settings_set",
+        json!({"key": "enc.device", "value": "auto"}),
+    );
     assert_eq!(set_auto["isError"], false, "{set_auto}");
     for invalid in [
         "",

@@ -53,8 +53,7 @@ impl QuantParams {
     pub fn reversible(nl: usize, bit_depth: u8, guard_bits: u8, rct_chroma_boost: bool) -> Self {
         let mut entries = Vec::with_capacity(1 + 3 * nl);
         let extra = if rct_chroma_boost { 1u8 } else { 0u8 };
-        let max_subband_exp =
-            (bit_depth as usize) + (extra as usize) + if nl > 0 { 2 } else { 0 };
+        let max_subband_exp = (bit_depth as usize) + (extra as usize) + if nl > 0 { 2 } else { 0 };
         let overflow = max_subband_exp.saturating_sub(31);
         let extra_headroom = usize::from(nl > 0 && max_subband_exp >= 30);
         let eff_guard = ((guard_bits as usize) + overflow + extra_headroom).min(7) as u8;

@@ -781,10 +781,9 @@ fn ebml_vint(buf: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize, b
 /// The writer leaves the segment length unknown until a clean stop patches it,
 /// so an unknown length names an interrupted recording.
 fn inspect_mkv_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<FileState, String> {
-    let summary =
-        disc_library::audio_track_splitter::mkv_audio::inspect_mkv_container_streaming(
-            path, cancel,
-        )?;
+    let summary = disc_library::audio_track_splitter::mkv_audio::inspect_mkv_container_streaming(
+        path, cancel,
+    )?;
     let tracks = summary
         .tracks
         .into_iter()
@@ -1311,7 +1310,10 @@ fn verify_flv_playable_with_cancel(
 ) -> Result<MediaPlayability, String> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     if cancel.load(Ordering::Acquire) {
-        return Err(format!("{}: FLV playability check cancelled", path.display()));
+        return Err(format!(
+            "{}: FLV playability check cancelled",
+            path.display()
+        ));
     }
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file_len = file
@@ -1334,7 +1336,10 @@ fn verify_flv_playable_with_cancel(
         .checked_add(4)
         .ok_or_else(|| format!("{}: FLV header offset overflow", path.display()))?;
     if data_offset < 9 || pos > file_len {
-        return Err(format!("{}: invalid FLV header data offset", path.display()));
+        return Err(format!(
+            "{}: invalid FLV header data offset",
+            path.display()
+        ));
     }
 
     let mut packet_buf = FlvPacketBuffer::new();
@@ -1370,16 +1375,17 @@ fn verify_flv_playable_with_cancel(
     let mut last_video_ts_ms: u64 = 0;
     let mut last_media_ts_ms: u64 = 0;
 
-    let check_dims = |video_dims: &mut Option<(usize, usize)>, w: usize, h: usize| -> Result<(), String> {
-        if w == 0 || h == 0 {
-            return Err("FLV video sample decoded to an empty picture".into());
-        }
-        if video_dims.is_some_and(|prev| prev != (w, h)) {
-            return Err("FLV picture dimensions change within source".into());
-        }
-        *video_dims = Some((w, h));
-        Ok(())
-    };
+    let check_dims =
+        |video_dims: &mut Option<(usize, usize)>, w: usize, h: usize| -> Result<(), String> {
+            if w == 0 || h == 0 {
+                return Err("FLV video sample decoded to an empty picture".into());
+            }
+            if video_dims.is_some_and(|prev| prev != (w, h)) {
+                return Err("FLV picture dimensions change within source".into());
+            }
+            *video_dims = Some((w, h));
+            Ok(())
+        };
 
     let flush_hevc_gop = |hvcc: &Option<Vec<u8>>,
                           hevc_gop: &mut Vec<Vec<u8>>,
@@ -1440,9 +1446,12 @@ fn verify_flv_playable_with_cancel(
             .ok_or_else(|| "FLV HEVC GOP byte count overflow".to_owned())?;
         hevc_gop_lease.resize("flv-hevc-gop", next_bytes, false)?;
         let mut owned = Vec::new();
-        owned
-            .try_reserve_exact(sample.len())
-            .map_err(|e| format!("Could not allocate FLV HEVC sample ({} bytes): {e}", sample.len()))?;
+        owned.try_reserve_exact(sample.len()).map_err(|e| {
+            format!(
+                "Could not allocate FLV HEVC sample ({} bytes): {e}",
+                sample.len()
+            )
+        })?;
         owned.extend_from_slice(sample);
         hevc_gop.push(owned);
         *hevc_gop_bytes = next_bytes;
@@ -1452,7 +1461,10 @@ fn verify_flv_playable_with_cancel(
     let mut tag_hdr = [0u8; 11];
     while pos < file_len {
         if cancel.load(Ordering::Acquire) {
-            return Err(format!("{}: FLV playability check cancelled", path.display()));
+            return Err(format!(
+                "{}: FLV playability check cancelled",
+                path.display()
+            ));
         }
         let body_off = pos
             .checked_add(11)
@@ -1468,14 +1480,13 @@ fn verify_flv_playable_with_cancel(
             .map_err(|_| "Truncated FLV tag header".to_owned())?;
         let tag_type = tag_hdr[0];
         if !matches!(tag_type, 8 | 9 | 18) {
-            return Err(format!("Unsupported or invalid FLV tag type 0x{tag_type:02x}"));
+            return Err(format!(
+                "Unsupported or invalid FLV tag type 0x{tag_type:02x}"
+            ));
         }
         let body_len = u64::from(u32::from_be_bytes([0, tag_hdr[1], tag_hdr[2], tag_hdr[3]]));
         let ts_ms = u64::from(u32::from_be_bytes([
-            tag_hdr[7],
-            tag_hdr[4],
-            tag_hdr[5],
-            tag_hdr[6],
+            tag_hdr[7], tag_hdr[4], tag_hdr[5], tag_hdr[6],
         ]));
         let body_end = body_off
             .checked_add(body_len)
@@ -1521,7 +1532,9 @@ fn verify_flv_playable_with_cancel(
                                         .ok_or("FLV AVC sample precedes decoder configuration")?;
                                     let pic = dec.decode_avcc_sample(&payload[5..])?;
                                     if pic.y.is_empty() {
-                                        return Err("FLV AVC sample decoded to an empty picture".into());
+                                        return Err(
+                                            "FLV AVC sample decoded to an empty picture".into()
+                                        );
                                     }
                                     check_dims(&mut video_dims, pic.width, pic.height)?;
                                     video_frames = video_frames
@@ -1580,9 +1593,9 @@ fn verify_flv_playable_with_cancel(
                                         .map_err(|_| "FLV HEVC config size overflow".to_owned())?;
                                     hvcc_lease.resize("flv-hevc-config", cfg_len, false)?;
                                     let mut owned = Vec::new();
-                                    owned
-                                        .try_reserve_exact(cfg.len())
-                                        .map_err(|e| format!("Could not allocate FLV HEVC config: {e}"))?;
+                                    owned.try_reserve_exact(cfg.len()).map_err(|e| {
+                                        format!("Could not allocate FLV HEVC config: {e}")
+                                    })?;
                                     owned.extend_from_slice(cfg);
                                     hvcc = Some(owned);
                                 }
@@ -1738,10 +1751,8 @@ fn verify_flv_playable_with_cancel(
                                     })?,
                                 );
                             }
-                            let pics = av1_decoder
-                                .as_mut()
-                                .unwrap()
-                                .decode_temporal_unit(sample)?;
+                            let pics =
+                                av1_decoder.as_mut().unwrap().decode_temporal_unit(sample)?;
                             if pics.is_empty() {
                                 return Err("FLV AV1 sample decoded to no pictures".into());
                             }
@@ -1994,7 +2005,10 @@ fn verify_mkv_playable_with_cancel(
     cancel: &AtomicBool,
 ) -> Result<MediaPlayability, String> {
     if cancel.load(Ordering::Acquire) {
-        return Err(format!("{}: Matroska playability check cancelled", path.display()));
+        return Err(format!(
+            "{}: Matroska playability check cancelled",
+            path.display()
+        ));
     }
     let head = read_head(path, 64)?;
     if head.len() < 4 || head[..4] != [0x1a, 0x45, 0xdf, 0xa3] {
@@ -2054,11 +2068,9 @@ fn verify_mkv_playable_with_cancel(
                         && !track.packets.is_empty()
                         && !track.codec_private.is_empty()
                     {
-                        if let Ok(cfg) =
-                            disc_library::mezzanine_codecs::validate_ffv1_config_record(
-                                &track.codec_private,
-                            )
-                        {
+                        if let Ok(cfg) = disc_library::mezzanine_codecs::validate_ffv1_config_record(
+                            &track.codec_private,
+                        ) {
                             if let Ok(mut f) = fs::File::open(path) {
                                 if let Ok(pkt) =
                                     disc_library::media_pipeline::mkv::read_mkv_video_packet_budgeted(
@@ -2108,11 +2120,15 @@ fn verify_mkv_playable_with_cancel(
 
     // Audio-only Matroska: stream packets directly from disk through the active
     // R16 memory budget with fallible allocations and cancellation.
-    let audio =
-        disc_library::audio_track_splitter::mkv_audio::verify_mkv_audio_playable_streaming(
-            path, cancel,
+    let audio = disc_library::audio_track_splitter::mkv_audio::verify_mkv_audio_playable_streaming(
+        path, cancel,
+    )
+    .map_err(|e| {
+        format!(
+            "{}: the Matroska audio track is not playable: {e}",
+            path.display()
         )
-        .map_err(|e| format!("{}: the Matroska audio track is not playable: {e}", path.display()))?;
+    })?;
     Ok(MediaPlayability {
         duration_ms: audio.duration_ms,
         video_frames: 0,
@@ -2187,8 +2203,7 @@ fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
 fn restore_mkv_segment_size(path: &Path, size_pos: u64, original: &[u8]) {
     use std::io::Seek;
     if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
-        if file.seek(std::io::SeekFrom::Start(size_pos)).is_ok()
-            && file.write_all(original).is_ok()
+        if file.seek(std::io::SeekFrom::Start(size_pos)).is_ok() && file.write_all(original).is_ok()
         {
             let _ = file.sync_all();
         }
@@ -2439,7 +2454,9 @@ fn recover(path_str: &str) -> Result<Value, String> {
 
 fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, String> {
     if cancel.load(Ordering::Acquire) {
-        return Err(format!("recording_recovery_prompt: recovery cancelled for {path_str}"));
+        return Err(format!(
+            "recording_recovery_prompt: recovery cancelled for {path_str}"
+        ));
     }
     let path = Path::new(path_str);
     let metadata = fs::metadata(path)
@@ -2550,7 +2567,8 @@ fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, Str
                     let verified = recovered && verified && after.finalized;
                     let mut tracks = after.tracks;
                     for track in &mut tracks {
-                        if track.kind == "video" && track.samples == 0 && pre_play.video_frames > 0 {
+                        if track.kind == "video" && track.samples == 0 && pre_play.video_frames > 0
+                        {
                             track.samples = pre_play.video_frames;
                             track.duration_ms = duration_ms;
                         } else if track.kind == "audio"
@@ -2616,7 +2634,9 @@ fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, Str
                     let (recovered, verified, verified_play, note) = match backup {
                         Some((dur_pos, original_bytes)) => {
                             match verify_recovered_with_cancel(path, "flv", cancel) {
-                                Ok(play) => (true, true, play, "flv keeps its own real format".to_owned()),
+                                Ok(play) => {
+                                    (true, true, play, "flv keeps its own real format".to_owned())
+                                }
                                 Err(reason) => {
                                     restore_flv_duration(path, dur_pos, &original_bytes);
                                     if cancel.load(Ordering::Acquire) {
@@ -2704,8 +2724,8 @@ fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, Str
         }
     };
     let mut value = result;
-    let verified = value["recovered"].as_bool() == Some(true)
-        && value["verified"].as_bool() == Some(true);
+    let verified =
+        value["recovered"].as_bool() == Some(true) && value["verified"].as_bool() == Some(true);
     value["journal_cleared"] = json!(verified && note_recording_stop(path));
     Ok(value)
 }
@@ -3231,10 +3251,16 @@ mod tests {
         assert_eq!(unrec_resp["verified"], false, "{unrec_resp}");
         assert_eq!(unrec_resp["journal_cleared"], false, "{unrec_resp}");
         let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap();
-        assert_eq!(entries.len(), 1, "journal must keep unrecovered entry: {entries:?}");
+        assert_eq!(
+            entries.len(),
+            1,
+            "journal must keep unrecovered entry: {entries:?}"
+        );
         assert_eq!(list().unwrap()["count"], 1);
         operation(&json!({"action": "keep_partial", "path": unrecoverable})).unwrap();
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
 
         // 2. An append-only TS recording where recover makes no verified change must also keep its journal entry.
         let ts = data.path.join("clip.ts");
@@ -3248,7 +3274,12 @@ mod tests {
         assert_eq!(ts_resp["recovered"], false, "{ts_resp}");
         assert_eq!(ts_resp["verified"], false, "{ts_resp}");
         assert_eq!(ts_resp["journal_cleared"], false, "{ts_resp}");
-        assert_eq!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(), 1);
+        assert_eq!(
+            read_entries(JOURNAL_FILE, JournalEntry::from_json)
+                .unwrap()
+                .len(),
+            1
+        );
         operation(&json!({"action": "keep_partial", "path": ts})).unwrap();
 
         // 3. Default RecordingContainer::Mp4 retains video and audio samples on interruption and recovers cleanly.
@@ -3286,7 +3317,9 @@ mod tests {
         assert_eq!(rec["verified"], true, "{rec}");
         assert_eq!(rec["journal_cleared"], true, "{rec}");
         assert_eq!(rec["state"], "finalized", "{rec}");
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
         assert_eq!(list().unwrap()["count"], 0);
         let bytes = fs::read(&default_mp4).unwrap();
         assert!(!bytes.windows(4).any(|w| w == b"moof"));
@@ -3323,12 +3356,16 @@ mod tests {
             "unplayable MKV must not be mutated on disk"
         );
         assert_eq!(
-            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            read_entries(JOURNAL_FILE, JournalEntry::from_json)
+                .unwrap()
+                .len(),
             1,
             "journal must retain unplayable header-only MKV"
         );
         operation(&json!({"action": "keep_partial", "path": header_only})).unwrap();
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
 
         // 2. Corrupt MKV with unknown-size Segment, declared track, and garbage SimpleBlock payload.
         let corrupt = data.path.join("corrupt_block.mkv");
@@ -3355,12 +3392,16 @@ mod tests {
             "corrupt unplayable MKV must keep its original bytes"
         );
         assert_eq!(
-            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            read_entries(JOURNAL_FILE, JournalEntry::from_json)
+                .unwrap()
+                .len(),
             1,
             "journal must retain corrupt unplayable MKV"
         );
         operation(&json!({"action": "keep_partial", "path": corrupt})).unwrap();
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
 
         // 3. Real interrupted playable MKV recording (flushed cluster before abrupt drop) recovers,
         //    verifies decoded media, and clears journal.
@@ -3396,7 +3437,9 @@ mod tests {
         assert_eq!(rec["journal_cleared"], true, "{rec}");
         assert_eq!(rec["state"], "finalized", "{rec}");
         assert!(inspect_mkv(&real_mkv).unwrap().finalized);
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
         assert_eq!(list().unwrap()["count"], 0);
         let decoded = disc_library::preview_media_io::read_source_frame(
             &real_mkv,
@@ -3542,9 +3585,7 @@ mod tests {
                     raw[off..off + 2].copy_from_slice(&l.to_le_bytes());
                     raw[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
                 }
-                writer
-                    .write_block(1, (b as u64) * 100, true, &raw)
-                    .unwrap();
+                writer.write_block(1, (b as u64) * 100, true, &raw).unwrap();
             }
             // Drop without finish() so the Segment length remains unknown.
         }
@@ -3762,7 +3803,12 @@ mod tests {
         let missing_cfg = data.path.join("missing_avcc.flv");
         let mut missing_cfg_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
         push_tag(&mut missing_cfg_bytes, 18, 0, metadata_zero);
-        push_tag(&mut missing_cfg_bytes, 9, 0x01020304, &[0x17, 1, 0, 0, 0, 1]);
+        push_tag(
+            &mut missing_cfg_bytes,
+            9,
+            0x01020304,
+            &[0x17, 1, 0, 0, 0, 1],
+        );
         fs::write(&missing_cfg, &missing_cfg_bytes).unwrap();
         let owner = Recording::start(&missing_cfg, "flv");
         drop(owner);
@@ -3784,13 +3830,17 @@ mod tests {
             "undecodable FLV without decoder config must not be mutated on disk"
         );
         assert_eq!(
-            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            read_entries(JOURNAL_FILE, JournalEntry::from_json)
+                .unwrap()
+                .len(),
             1,
             "journal must retain undecodable FLV"
         );
         assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
         operation(&json!({"action": "keep_partial", "path": missing_cfg})).unwrap();
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
 
         // 2. Corrupt FLV with valid avcC sequence header + garbage AVC payload.
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -3812,7 +3862,9 @@ mod tests {
             &mut corrupt_avc_bytes,
             9,
             100,
-            &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe],
+            &[
+                0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe,
+            ],
         );
         fs::write(&corrupt_avc, &corrupt_avc_bytes).unwrap();
         let owner = Recording::start(&corrupt_avc, "flv");
@@ -3842,7 +3894,9 @@ mod tests {
             &mut corrupt_second_bytes,
             9,
             40,
-            &[0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x41, 0xde, 0xad, 0xbe],
+            &[
+                0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x41, 0xde, 0xad, 0xbe,
+            ],
         );
         fs::write(&corrupt_second, &corrupt_second_bytes).unwrap();
         let owner = Recording::start(&corrupt_second, "flv");
@@ -3871,7 +3925,9 @@ mod tests {
         assert_eq!(trunc_resp["journal_cleared"], false, "{trunc_resp}");
         assert_eq!(fs::read(&truncated_tail).unwrap(), truncated_bytes);
         operation(&json!({"action": "keep_partial", "path": truncated_tail})).unwrap();
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
 
         // 5. Real interrupted playable FLV recording (real H.264 + AAC written by open_container
         //    and dropped without finish()) verifies cancellation, recovers cleanly, verifies full
@@ -3902,8 +3958,7 @@ mod tests {
         let real_before = fs::read(&real_flv).unwrap();
 
         // Cooperative cancellation must leave the file untouched and leak zero leases.
-        let cancelled =
-            recover_with_cancel(real_flv.to_str().unwrap(), &AtomicBool::new(true));
+        let cancelled = recover_with_cancel(real_flv.to_str().unwrap(), &AtomicBool::new(true));
         assert!(cancelled.is_err(), "cancelled FLV recovery must return Err");
         assert_eq!(fs::read(&real_flv).unwrap(), real_before);
         assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
@@ -3917,7 +3972,9 @@ mod tests {
         assert_eq!(rec["video_track"], true, "{rec}");
         assert_eq!(rec["audio_tracks"], 1, "{rec}");
         assert!(inspect_flv(&real_flv).unwrap().finalized);
-        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
         assert_eq!(list().unwrap()["count"], 0);
         assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
 

@@ -241,7 +241,9 @@ pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
         loop {
             sock.read_exact(&mut reply).ok()?;
             if reply[0] == 1 {
-                return Some(u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]));
+                return Some(u32::from_le_bytes([
+                    reply[8], reply[9], reply[10], reply[11],
+                ]));
             }
             if reply[0] == 0 {
                 return None;
@@ -639,15 +641,7 @@ trap - EXIT INT TERM HUP
                 let mut client_list = Vec::with_capacity(8);
                 client_list.extend_from_slice(&client_primary.to_le_bytes());
                 client_list.extend_from_slice(&client_nopid.to_le_bytes());
-                change_property_bytes(
-                    &mut batch,
-                    root,
-                    atom_client_list,
-                    33,
-                    32,
-                    2,
-                    &client_list,
-                );
+                change_property_bytes(&mut batch, root, atom_client_list, 33, 32, 2, &client_list);
 
                 // Map backdrop, primary client, and no-PID client.
                 for win in [backdrop, client_primary, client_nopid] {
@@ -928,8 +922,7 @@ fn read_picture(path: &Path) -> Picture {
     let mut idat_bytes = 0usize;
     let mut cursor = 8usize;
     while cursor + 12 <= bytes.len() {
-        let chunk_len =
-            u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let chunk_len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
         let kind = &bytes[cursor + 4..cursor + 8];
         if kind == b"IDAT" {
             idat_bytes += chunk_len;
@@ -968,7 +961,11 @@ fn the_game_capture_operation_enumerates_the_real_windows() {
     let data = Scratch::new("game-capture-targets");
     let report = require_live_targets(&data);
     let targets = report["targets"].as_array().expect("the target list");
-    assert_eq!(report["count"], json!(targets.len()), "the count is the list");
+    assert_eq!(
+        report["count"],
+        json!(targets.len()),
+        "the count is the list"
+    );
     assert!(
         report.get("available").is_none(),
         "the enumeration reports the windows and leaves availability to the status report: {report}"
@@ -1373,8 +1370,14 @@ fn the_capture_follows_the_requested_route_and_cursor() {
     .ok();
     let plain = read_picture(&cursorless);
     let drawn = read_picture(&with_cursor);
-    assert_eq!(plain.width, drawn.width, "the cursor does not resize the picture");
-    assert_eq!(plain.height, drawn.height, "the cursor does not resize the picture");
+    assert_eq!(
+        plain.width, drawn.width,
+        "the cursor does not resize the picture"
+    );
+    assert_eq!(
+        plain.height, drawn.height,
+        "the cursor does not resize the picture"
+    );
 }
 
 #[test]
@@ -1421,7 +1424,11 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
     let report = data
         .run(json!({"action": "status", "target": "no-window-carries-this-name"}))
         .ok();
-    assert_eq!(report["available"], json!(false), "nothing is being followed");
+    assert_eq!(
+        report["available"],
+        json!(false),
+        "nothing is being followed"
+    );
     let reason = report["reason"].as_str().expect("the reason").to_owned();
     assert!(
         reason.contains("no-window-carries-this-name"),
@@ -1476,7 +1483,8 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
         "another operation still runs: {}",
         String::from_utf8_lossy(&other.stderr)
     );
-    let other_json: Value = serde_json::from_slice(&other.stdout).expect("per_app_audio status json");
+    let other_json: Value =
+        serde_json::from_slice(&other.stdout).expect("per_app_audio status json");
     assert_eq!(other_json["status"], json!("idle"));
 }
 
@@ -1507,13 +1515,37 @@ fn the_game_capture_settings_are_configured_at_runtime() {
 
     let report = data.run(json!({"action": "status"})).ok();
     let preferences = &report["preferences"];
-    assert_eq!(preferences["method"], json!("window"), "the saved route is used");
+    assert_eq!(
+        preferences["method"],
+        json!("window"),
+        "the saved route is used"
+    );
     assert_eq!(report["method"], json!("window"), "the engine follows it");
-    assert_eq!(preferences["cursor"], json!(true), "the saved cursor is used");
-    assert_eq!(preferences["fallback"], json!(false), "the saved fallback is used");
-    assert_eq!(preferences["follow"], json!(false), "the saved follow is used");
-    assert_eq!(preferences["poll_ms"], json!(66), "the saved interval is used");
-    assert_eq!(preferences["target"], json!(fragment), "the saved window is used");
+    assert_eq!(
+        preferences["cursor"],
+        json!(true),
+        "the saved cursor is used"
+    );
+    assert_eq!(
+        preferences["fallback"],
+        json!(false),
+        "the saved fallback is used"
+    );
+    assert_eq!(
+        preferences["follow"],
+        json!(false),
+        "the saved follow is used"
+    );
+    assert_eq!(
+        preferences["poll_ms"],
+        json!(66),
+        "the saved interval is used"
+    );
+    assert_eq!(
+        preferences["target"],
+        json!(fragment),
+        "the saved window is used"
+    );
 
     let captured_out = data.path().join("from-saved-settings.png");
     let captured = data
@@ -1551,7 +1583,11 @@ fn the_game_capture_settings_are_configured_at_runtime() {
                 "arguments": {"kind": "game_capture"}
             }),
         );
-        assert_eq!(added["isError"], json!(false), "source_switch adds game_capture layer: {added}");
+        assert_eq!(
+            added["isError"],
+            json!(false),
+            "source_switch adds game_capture layer: {added}"
+        );
         let refused_start = server.rpc(
             "tools/call",
             json!({
@@ -1639,9 +1675,7 @@ fn the_game_capture_settings_are_configured_at_runtime() {
 fn the_request_surface_is_strict_about_actions_and_fields() {
     let data = Scratch::new("game-capture-strict");
 
-    let unknown_action = data
-        .run(json!({"action": "replay", "target": "x"}))
-        .error();
+    let unknown_action = data.run(json!({"action": "replay", "target": "x"})).error();
     assert!(
         unknown_action.contains("Unknown game_capture action"),
         "an undeclared action is refused: {unknown_action}"
@@ -1674,7 +1708,8 @@ fn the_request_surface_is_strict_about_actions_and_fields() {
 // ---------------------------------------------------------------------------
 
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -1722,8 +1757,7 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream =
-            TcpStream::connect(("127.0.0.1", self.port)).expect("the server answers");
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server answers");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -1875,7 +1909,9 @@ fn the_served_surface_carries_the_game_capture_tool() {
     }
 
     let listed = server.call(json!({"action": "list_targets"}));
-    let targets = listed["targets"].as_array().expect("the served target list");
+    let targets = listed["targets"]
+        .as_array()
+        .expect("the served target list");
     assert_eq!(listed["count"], json!(targets.len()));
     assert_eq!(
         listed["targets"], live["targets"],
@@ -1906,8 +1942,14 @@ fn the_served_surface_carries_the_game_capture_tool() {
         "the served capture names the window it followed"
     );
     let picture = read_picture(&output);
-    assert_eq!(picture.width, expected_w, "the served capture is the followed window");
-    assert_eq!(picture.height, expected_h, "the served capture is the followed window");
+    assert_eq!(
+        picture.width, expected_w,
+        "the served capture is the followed window"
+    );
+    assert_eq!(
+        picture.height, expected_h,
+        "the served capture is the followed window"
+    );
     assert_carries_detail(&picture);
 
     // An undeclared field is refused before the operation runs, and the next

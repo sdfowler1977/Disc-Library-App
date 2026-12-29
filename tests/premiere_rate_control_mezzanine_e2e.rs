@@ -50,7 +50,11 @@ impl Drop for Scratch {
     }
 }
 
-fn make_mixed_complexity_sequence(w: usize, h: usize, count: usize) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+fn make_mixed_complexity_sequence(
+    w: usize,
+    h: usize,
+    count: usize,
+) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let cw = w / 2;
     let ch = h / 2;
     let mut frames = Vec::with_capacity(count);
@@ -70,7 +74,8 @@ fn make_mixed_complexity_sequence(w: usize, h: usize, count: usize) -> Vec<(Vec<
             let shift = (i * 19) % 251;
             for r in 0..h {
                 for c in 0..w {
-                    let pattern = (((r.wrapping_mul(17) ^ c.wrapping_mul(31)) + shift * 7) & 0xFF) as u8;
+                    let pattern =
+                        (((r.wrapping_mul(17) ^ c.wrapping_mul(31)) + shift * 7) & 0xFF) as u8;
                     y[r * w + c] = pattern;
                 }
             }
@@ -117,7 +122,8 @@ fn true_crf_adapts_qp_to_scene_and_motion_complexity_unlike_fixed_cqp() {
 
     // True CRF adapts QP upward on high-motion complex frames vs calm static frames.
     let calm_avg: f64 = crf_qps[1..7].iter().map(|&q| f64::from(q)).sum::<f64>() / 6.0;
-    let high_motion_avg: f64 = crf_qps[9..].iter().map(|&q| f64::from(q)).sum::<f64>() / (crf_qps.len() - 9) as f64;
+    let high_motion_avg: f64 =
+        crf_qps[9..].iter().map(|&q| f64::from(q)).sum::<f64>() / (crf_qps.len() - 9) as f64;
     assert!(
         high_motion_avg > calm_avg + 1.5,
         "True CRF must raise QP on high-motion complex frames vs calm frames (calm={calm_avg:.2}, high={high_motion_avg:.2}, qps={crf_qps:?})"
@@ -149,8 +155,16 @@ fn real_vbr_two_pass_pass1_analysis_and_global_allocation_respect_target_and_max
     }
     assert_eq!(stats.len(), 24);
     // High-motion half must measure substantially higher complexity than calm half.
-    let calm_c: f64 = stats[1..10].iter().map(|s| s.combined_complexity).sum::<f64>() / 9.0;
-    let busy_c: f64 = stats[13..24].iter().map(|s| s.combined_complexity).sum::<f64>() / 11.0;
+    let calm_c: f64 = stats[1..10]
+        .iter()
+        .map(|s| s.combined_complexity)
+        .sum::<f64>()
+        / 9.0;
+    let busy_c: f64 = stats[13..24]
+        .iter()
+        .map(|s| s.combined_complexity)
+        .sum::<f64>()
+        / 11.0;
     assert!(
         busy_c > calm_c * 1.5,
         "Pass-1 analyzer must distinguish complex motion from calm frames (calm={calm_c:.2}, busy={busy_c:.2})"
@@ -158,11 +172,27 @@ fn real_vbr_two_pass_pass1_analysis_and_global_allocation_respect_target_and_max
 
     let target_kbps = 2_000u32;
     let max_kbps = 3_000u32;
-    let plan = solve_two_pass_plan(&stats, 30.0, target_kbps, Some(max_kbps), Some(3_000), 10, 46);
+    let plan = solve_two_pass_plan(
+        &stats,
+        30.0,
+        target_kbps,
+        Some(max_kbps),
+        Some(3_000),
+        10,
+        46,
+    );
     assert_eq!(plan.len(), 24);
 
-    let calm_bits: f64 = plan[1..10].iter().map(|p| p.target_bits as f64).sum::<f64>() / 9.0;
-    let busy_bits: f64 = plan[13..24].iter().map(|p| p.target_bits as f64).sum::<f64>() / 11.0;
+    let calm_bits: f64 = plan[1..10]
+        .iter()
+        .map(|p| p.target_bits as f64)
+        .sum::<f64>()
+        / 9.0;
+    let busy_bits: f64 = plan[13..24]
+        .iter()
+        .map(|p| p.target_bits as f64)
+        .sum::<f64>()
+        / 11.0;
     assert!(
         busy_bits > calm_bits * 1.25,
         "Global 2-pass bit allocator must allocate more bits to complex scenes (calm={calm_bits:.0}, busy={busy_bits:.0})"
@@ -215,8 +245,13 @@ fn prores_422_and_ffv1_mezzanine_codecs_round_trip_and_cli_accepts_new_rate_cont
     // 2. FFV1 v3 RFC 9043 bit-exact lossless round-trip.
     let mut ffv1 = Ffv1Encoder::new(w, h);
     let ffv1_frame = ffv1.encode_yuv420p(&y, &u, &v);
-    let (fy, fu, fv) = decode_ffv1_frame(&ffv1.codec_private, &ffv1_frame, w, h).expect("decode FFV1");
-    assert_eq!((fy, fu, fv), (y, u, v), "FFV1 v3 must be 100% bit-exact lossless");
+    let (fy, fu, fv) =
+        decode_ffv1_frame(&ffv1.codec_private, &ffv1_frame, w, h).expect("decode FFV1");
+    assert_eq!(
+        (fy, fu, fv),
+        (y, u, v),
+        "FFV1 v3 must be 100% bit-exact lossless"
+    );
 
     // 3. Settings CLI accepts crf, vbr_1pass, vbr_2pass, two_pass, prores_hq, prores_422, ffv1, h264_intra.
     let scratch = Scratch::new("cli-settings");

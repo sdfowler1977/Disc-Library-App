@@ -16,7 +16,12 @@ type R<T> = Result<T, String>;
 
 /// Processing policy shared by the UI, command line, and frame API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Off, Remove, Preserve, Synthesize }
+pub enum Mode {
+    Off,
+    Remove,
+    Preserve,
+    Synthesize,
+}
 
 impl Mode {
     pub fn parse(value: &str) -> R<Self> {
@@ -29,7 +34,12 @@ impl Mode {
         }
     }
     pub fn label(self) -> &'static str {
-        match self { Self::Off => "off", Self::Remove => "remove", Self::Preserve => "preserve", Self::Synthesize => "synthesize" }
+        match self {
+            Self::Off => "off",
+            Self::Remove => "remove",
+            Self::Preserve => "preserve",
+            Self::Synthesize => "synthesize",
+        }
     }
 }
 
@@ -43,31 +53,58 @@ pub fn process_rgba(width: usize, height: usize, rgba: &mut [u8], mode: Mode) ->
     process_interleaved(width, height, rgba, 4, mode)
 }
 
-fn process_interleaved(width: usize, height: usize, pixels: &mut [u8], stride: usize, mode: Mode) -> R<()> {
-    let count = width.checked_mul(height).ok_or("Image dimensions overflow")?;
-    let expected = count.checked_mul(stride).ok_or("Image buffer size overflow")?;
+fn process_interleaved(
+    width: usize,
+    height: usize,
+    pixels: &mut [u8],
+    stride: usize,
+    mode: Mode,
+) -> R<()> {
+    let count = width
+        .checked_mul(height)
+        .ok_or("Image dimensions overflow")?;
+    let expected = count
+        .checked_mul(stride)
+        .ok_or("Image buffer size overflow")?;
     if width == 0 || height == 0 || pixels.len() != expected {
-        return Err(format!("Expected {width}x{height} image with {expected} bytes, received {}", pixels.len()));
+        return Err(format!(
+            "Expected {width}x{height} image with {expected} bytes, received {}",
+            pixels.len()
+        ));
     }
-    if mode == Mode::Off { return Ok(()); }
+    if mode == Mode::Off {
+        return Ok(());
+    }
     let mut frame = YuvFrame::new(width, height);
     for (index, pixel) in pixels.chunks_exact(stride).enumerate() {
-        frame.luma[index] = ((77u32 * pixel[0] as u32 + 150u32 * pixel[1] as u32 + 29u32 * pixel[2] as u32 + 128) >> 8) as u8;
+        frame.luma[index] =
+            ((77u32 * pixel[0] as u32 + 150u32 * pixel[1] as u32 + 29u32 * pixel[2] as u32 + 128)
+                >> 8) as u8;
     }
     frame.cb.fill(128);
     frame.cr.fill(128);
     let filtered = denoise(&frame, None, &DenoiseSettings::default())?;
     let result = match mode {
         Mode::Remove => filtered,
-        Mode::Preserve | Mode::Synthesize => apply_grain(&filtered, &frame, &GrainSettings {
-            policy: if mode == Mode::Preserve { GrainPolicy::Preserve } else { GrainPolicy::Synthesize },
-            ..GrainSettings::default()
-        })?,
+        Mode::Preserve | Mode::Synthesize => apply_grain(
+            &filtered,
+            &frame,
+            &GrainSettings {
+                policy: if mode == Mode::Preserve {
+                    GrainPolicy::Preserve
+                } else {
+                    GrainPolicy::Synthesize
+                },
+                ..GrainSettings::default()
+            },
+        )?,
         Mode::Off => unreachable!(),
     };
     for (index, pixel) in pixels.chunks_exact_mut(stride).enumerate() {
         let delta = result.luma[index] as i16 - frame.luma[index] as i16;
-        for channel in &mut pixel[..3] { *channel = (*channel as i16 + delta).clamp(0, 255) as u8; }
+        for channel in &mut pixel[..3] {
+            *channel = (*channel as i16 + delta).clamp(0, 255) as u8;
+        }
     }
     Ok(())
 }
@@ -301,7 +338,9 @@ impl Default for ChromaBleedSettings {
 impl ChromaBleedSettings {
     fn validate(&self) -> R<()> {
         if self.luma_gate <= 0.0 || !self.luma_gate.is_finite() {
-            return Err("denoise_grain: the chroma luma gate must be a positive finite number".into());
+            return Err(
+                "denoise_grain: the chroma luma gate must be a positive finite number".into(),
+            );
         }
         Ok(())
     }
@@ -340,7 +379,9 @@ impl Default for MosquitoSettings {
 impl MosquitoSettings {
     fn validate(&self) -> R<()> {
         if self.edge_threshold <= 0.0 || !self.edge_threshold.is_finite() {
-            return Err("denoise_grain: the edge threshold must be a positive finite number".into());
+            return Err(
+                "denoise_grain: the edge threshold must be a positive finite number".into(),
+            );
         }
         if self.ring_width == 0 {
             return Err("denoise_grain: the ring width must be at least one pixel".into());
@@ -474,9 +515,27 @@ pub fn denoise(
         cb: spatial_cb.clone(),
         cr: spatial_cr.clone(),
     };
-    blend_planes(&mut out.luma, &spatial_luma, &temporal_luma, &quality_luma, settings.temporal_strength);
-    blend_planes(&mut out.cb, &spatial_cb, &temporal_cb, &quality_cb, settings.temporal_strength);
-    blend_planes(&mut out.cr, &spatial_cr, &temporal_cr, &quality_cr, settings.temporal_strength);
+    blend_planes(
+        &mut out.luma,
+        &spatial_luma,
+        &temporal_luma,
+        &quality_luma,
+        settings.temporal_strength,
+    );
+    blend_planes(
+        &mut out.cb,
+        &spatial_cb,
+        &temporal_cb,
+        &quality_cb,
+        settings.temporal_strength,
+    );
+    blend_planes(
+        &mut out.cr,
+        &spatial_cr,
+        &temporal_cr,
+        &quality_cr,
+        settings.temporal_strength,
+    );
     Ok(out)
 }
 
@@ -637,7 +696,8 @@ fn chroma_bleed_pass(plane: &[u8], frame: &YuvFrame, settings: &ChromaBleedSetti
         .map(|i| luma_at_chroma(frame, i % cw, i / cw))
         .collect();
     let mut out = vec![0u8; plane.len()];
-    let mut window: Vec<f64> = Vec::with_capacity((2 * settings.radius + 1) * (2 * settings.radius + 1));
+    let mut window: Vec<f64> =
+        Vec::with_capacity((2 * settings.radius + 1) * (2 * settings.radius + 1));
     let ring = settings.radius as i64;
     let last_x = cw as i64 - 1;
     let last_y = ch as i64 - 1;
@@ -883,7 +943,8 @@ pub fn apply_grain(
                     let visibility = grain_visibility(denoised.luma[index]);
                     let noise = grain_noise(settings.seed, x, y, denoised.width);
                     out.luma[index] = round_clamp(
-                        denoised.luma[index] as f64 + visibility * settings.strength * amplitude * noise,
+                        denoised.luma[index] as f64
+                            + visibility * settings.strength * amplitude * noise,
                     );
                 }
             }
@@ -949,7 +1010,13 @@ mod tests {
     /// A picture at one level with deterministic noise of the given
     /// amplitude on the luma plane; the offset gives every caller its own
     /// noise draw.
-    fn grainy_frame(width: usize, height: usize, base: u8, amplitude: f64, offset: usize) -> YuvFrame {
+    fn grainy_frame(
+        width: usize,
+        height: usize,
+        base: u8,
+        amplitude: f64,
+        offset: usize,
+    ) -> YuvFrame {
         let mut frame = YuvFrame::solid(width, height, base, 128, 128);
         for (index, sample) in frame.luma.iter_mut().enumerate() {
             let noise = test_noise(index + offset * 4096, amplitude);
@@ -964,7 +1031,10 @@ mod tests {
 
     fn variance_of(plane: &[u8]) -> f64 {
         let mean = mean_of(plane);
-        plane.iter().map(|&v| (v as f64 - mean) * (v as f64 - mean)).sum::<f64>()
+        plane
+            .iter()
+            .map(|&v| (v as f64 - mean) * (v as f64 - mean))
+            .sum::<f64>()
             / plane.len() as f64
     }
 
@@ -1132,7 +1202,11 @@ mod tests {
         let out = denoise(&current, Some(&previous), &DenoiseSettings::default()).unwrap();
         for y in 9..15 {
             for x in 13..19 {
-                assert_eq!(out.luma[y * 32 + x], 220, "the object interior moved at {x},{y}");
+                assert_eq!(
+                    out.luma[y * 32 + x],
+                    220,
+                    "the object interior moved at {x},{y}"
+                );
             }
         }
         // The object edge stands.
@@ -1140,8 +1214,12 @@ mod tests {
             assert!(out.luma[y * 32 + 12] >= 200);
         }
         // The background noise dropped.
-        let before: Vec<u8> = (0..24).flat_map(|y| current.luma[y * 32..y * 32 + 10].to_vec()).collect();
-        let after: Vec<u8> = (0..24).flat_map(|y| out.luma[y * 32..y * 32 + 10].to_vec()).collect();
+        let before: Vec<u8> = (0..24)
+            .flat_map(|y| current.luma[y * 32..y * 32 + 10].to_vec())
+            .collect();
+        let after: Vec<u8> = (0..24)
+            .flat_map(|y| out.luma[y * 32..y * 32 + 10].to_vec())
+            .collect();
         assert!(
             variance_of(&after) < variance_of(&before),
             "the background variance went from {} to {}",
@@ -1440,7 +1518,10 @@ mod tests {
         let before = ring_energy(&frame);
         let after = ring_energy(&out);
         assert!(before > 400.0, "the fixture rings at {before}");
-        assert!(after < 0.65 * before, "the ringing energy went from {before} to {after}");
+        assert!(
+            after < 0.65 * before,
+            "the ringing energy went from {before} to {after}"
+        );
         for x in 0..16 {
             for y in 11..14 {
                 assert_eq!(out.luma[y * 16 + x], frame.luma[y * 16 + x]);

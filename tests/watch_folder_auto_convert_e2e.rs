@@ -277,8 +277,8 @@ fn write_video_ts(folder: &Path) {
         sectors.extend_from_slice(&sector(0xe0, chunk));
     }
     let mut spu = vec![
-        0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0, 28, 0,
-        31, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
+        0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0, 28, 0, 31,
+        0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
     ];
     let size = spu.len() as u16;
     spu[..2].copy_from_slice(&size.to_be_bytes());
@@ -338,8 +338,14 @@ fn assert_mp4_delivers(scratch: &Scratch, path: &Path, label: &str) {
     let readback = scratch.out().join(format!("{label}-readback.mp4"));
     let (frames, width, height) = scratch.readback(path, &readback);
     assert_eq!(frames, 4, "the {label} delivery lost frames: {path:?}");
-    assert_eq!(width, 64, "the {label} delivery changed the picture: {path:?}");
-    assert_eq!(height, 48, "the {label} delivery changed the picture: {path:?}");
+    assert_eq!(
+        width, 64,
+        "the {label} delivery changed the picture: {path:?}"
+    );
+    assert_eq!(
+        height, 48,
+        "the {label} delivery changed the picture: {path:?}"
+    );
 }
 
 /// The delivered audio file is a real ISO base media container.
@@ -486,7 +492,8 @@ impl LiveServer {
     fn ok(&self, name: &str, arguments: Value) -> Value {
         let result = self.rpc(name, arguments);
         assert_ne!(
-            result["isError"], json!(true),
+            result["isError"],
+            json!(true),
             "{name} was refused: {result}"
         );
         result["structuredContent"].clone()
@@ -495,7 +502,8 @@ impl LiveServer {
     fn refused(&self, name: &str, arguments: Value) -> String {
         let result = self.rpc(name, arguments);
         assert_eq!(
-            result["isError"], json!(true),
+            result["isError"],
+            json!(true),
             "{name} was accepted: {result}"
         );
         result["content"][0]["text"]
@@ -560,14 +568,16 @@ fn write_surround_wav(path: &Path) {
     file.write_all(&1u16.to_le_bytes()).unwrap();
     file.write_all(&channels.to_le_bytes()).unwrap();
     file.write_all(&44_100u32.to_le_bytes()).unwrap();
-    file.write_all(&(44_100 * u32::from(channels) * 2).to_le_bytes()).unwrap();
+    file.write_all(&(44_100 * u32::from(channels) * 2).to_le_bytes())
+        .unwrap();
     file.write_all(&(channels * 2).to_le_bytes()).unwrap();
     file.write_all(&16u16.to_le_bytes()).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&data_bytes.to_le_bytes()).unwrap();
     for frame in 0..frames {
         for channel in 0..channels {
-            let sample = (((frame as usize * (usize::from(channel) + 1) * 37) % 1024) as i32 - 512) * 32;
+            let sample =
+                (((frame as usize * (usize::from(channel) + 1) * 37) % 1024) as i32 - 512) * 32;
             file.write_all(&(sample as i16).to_le_bytes()).unwrap();
         }
     }
@@ -575,10 +585,18 @@ fn write_surround_wav(path: &Path) {
 
 fn delivered_aac_layout(path: &Path) -> (u16, u32) {
     let bytes = fs::read(path).unwrap();
-    let entry = bytes.windows(4).position(|w| w == b"mp4a").expect("AAC sample entry");
+    let entry = bytes
+        .windows(4)
+        .position(|w| w == b"mp4a")
+        .expect("AAC sample entry");
     (
         u16::from_be_bytes([bytes[entry + 20], bytes[entry + 21]]),
-        u32::from_be_bytes([bytes[entry + 28], bytes[entry + 29], bytes[entry + 30], bytes[entry + 31]]) >> 16,
+        u32::from_be_bytes([
+            bytes[entry + 28],
+            bytes[entry + 29],
+            bytes[entry + 30],
+            bytes[entry + 31],
+        ]) >> 16,
     )
 }
 
@@ -666,7 +684,11 @@ fn video_and_audio_watch_folders_convert_end_to_end() {
     assert!(scratch.inbox().join("tone.wav").is_file());
 
     let status = scratch.action("status", &body);
-    assert_eq!(status["counts"]["completed"], json!(2), "the status: {status}");
+    assert_eq!(
+        status["counts"]["completed"],
+        json!(2),
+        "the status: {status}"
+    );
     assert_eq!(status["counts"]["queued"], json!(0), "the status: {status}");
     assert_eq!(status["delivery_profile"], json!("archival-master"));
     assert_eq!(
@@ -714,7 +736,9 @@ fn duplicate_content_converts_once() {
     assert_eq!(scanned["scan"]["seen"], json!(2), "the scan: {scanned}");
     let enqueued = scanned["scan"]["enqueued"].as_array().expect("enqueued");
     assert_eq!(enqueued.len(), 1, "the scan: {scanned}");
-    let duplicates = scanned["scan"]["duplicates"].as_array().expect("duplicates");
+    let duplicates = scanned["scan"]["duplicates"]
+        .as_array()
+        .expect("duplicates");
     assert_eq!(duplicates.len(), 1, "the scan: {scanned}");
     assert_eq!(scanned["counts"]["queued"], json!(1));
 
@@ -726,7 +750,11 @@ fn duplicate_content_converts_once() {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "mp4"))
         .collect();
-    assert_eq!(delivered.len(), 1, "the duplicate converted twice: {delivered:?}");
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the duplicate converted twice: {delivered:?}"
+    );
     assert_mp4_delivers(&scratch, &delivered[0], "duplicate");
 }
 
@@ -785,7 +813,13 @@ fn partial_files_wait_and_renames_repoint_queued_jobs() {
         .as_str()
         .expect("the job source")
         .ends_with("renamed.m2v"));
-    assert_eq!(jobs[0]["summary"].as_str().expect("the summary").contains("#1"), true);
+    assert_eq!(
+        jobs[0]["summary"]
+            .as_str()
+            .expect("the summary")
+            .contains("#1"),
+        true
+    );
 
     let run = scratch.action("run", &body);
     assert_eq!(run["counts"]["completed"], json!(1), "the run: {run}");
@@ -809,17 +843,18 @@ fn settle_window_holds_fresh_files_until_they_stand_still() {
     assert_eq!(settling.len(), 1, "the scan: {held}");
     assert_eq!(held["scan"]["finished"], json!(0));
     assert_eq!(
-        held["scan"]["enqueued"]
-            .as_array()
-            .expect("enqueued")
-            .len(),
+        held["scan"]["enqueued"].as_array().expect("enqueued").len(),
         0,
         "the scan: {held}"
     );
 
     std::thread::sleep(Duration::from_millis(2_200));
     let released = scratch.action("scan", &body);
-    assert_eq!(released["scan"]["finished"], json!(1), "the scan: {released}");
+    assert_eq!(
+        released["scan"]["finished"],
+        json!(1),
+        "the scan: {released}"
+    );
     assert_eq!(
         released["scan"]["enqueued"]
             .as_array()
@@ -891,7 +926,8 @@ fn resource_mode_changes_workers_but_not_output_quality() {
         assert_eq!(status["resource_mode"], json!(label), "the {mode} status");
         assert_eq!(status["workers"], json!(workers), "the {mode} status");
         assert_eq!(
-            status["delivery_profile"], json!("archival-master"),
+            status["delivery_profile"],
+            json!("archival-master"),
             "the mode must not touch the delivery profile: {status}"
         );
         statuses.push((scratch, output));
@@ -909,13 +945,11 @@ fn resource_mode_changes_workers_but_not_output_quality() {
         drop(scratch);
     }
     assert_eq!(
-        delivered[0],
-        delivered[1],
+        delivered[0], delivered[1],
         "the standard and yolo deliveries differ"
     );
     assert_eq!(
-        delivered[1],
-        delivered[2],
+        delivered[1], delivered[2],
         "the performance and yolo deliveries differ"
     );
 }
@@ -1067,7 +1101,10 @@ fn invalid_input_is_rejected_by_name() {
     );
 
     scratch.cli_refusal(
-        &["--watch-folder-auto-convert", &json!({"action": "status"}).to_string()],
+        &[
+            "--watch-folder-auto-convert",
+            &json!({"action": "status"}).to_string(),
+        ],
         "needs \"folders\" or a saved disc.watch_folder",
     );
 
@@ -1196,8 +1233,10 @@ fn cli_and_served_mcp_return_matching_results() {
     // Both entrypoints refuse an unknown action by the same name.
     let mut refused_request = mcp_body.clone();
     refused_request.insert("action".into(), json!("frobnicate"));
-    let mcp_refusal =
-        server.refused("watch_folder_auto_convert", Value::Object(refused_request.clone()));
+    let mcp_refusal = server.refused(
+        "watch_folder_auto_convert",
+        Value::Object(refused_request.clone()),
+    );
     assert!(
         mcp_refusal.contains("frobnicate"),
         "the refusal does not name the action: {mcp_refusal}"
@@ -1301,7 +1340,11 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
         .expect("the document")
         .remove("content_digest");
     let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_string(&document).expect("re-serialize").as_bytes());
+    hasher.update(
+        serde_json::to_string(&document)
+            .expect("re-serialize")
+            .as_bytes(),
+    );
     let recomputed = format!(
         "sha256:{}",
         hasher
@@ -1327,7 +1370,10 @@ fn nested_delivery_and_parallel_requests_have_one_owner() {
         let other = scope.spawn(|| server.ok("watch_folder_auto_convert", body.clone()));
         let first = server.ok("watch_folder_auto_convert", body.clone());
         let second = other.join().unwrap();
-        assert_eq!(first["jobs"].as_array().unwrap().len()+second["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            first["jobs"].as_array().unwrap().len() + second["jobs"].as_array().unwrap().len(),
+            1
+        );
     });
     assert_audio_delivers(&s.inbox.join("converted/music.m4a"));
     assert_eq!(s.action("run", &body)["jobs"], json!([]));
@@ -1337,17 +1383,19 @@ fn nested_delivery_and_parallel_requests_have_one_owner() {
 #[test]
 fn full_identity_and_configurable_traversal() {
     let s = Scratch::new("identity");
-    let deep = (0..68).fold(s.inbox.clone(), |p,_| p.join("d"));
+    let deep = (0..68).fold(s.inbox.clone(), |p, _| p.join("d"));
     fs::create_dir_all(&deep).unwrap();
     write_tone_wav(&deep.join("first.wav"));
     let mut bytes = fs::read(deep.join("first.wav")).unwrap();
     let pcm = bytes[44..].to_vec();
-    for _ in 0..15 { bytes.extend_from_slice(&pcm); }
+    for _ in 0..15 {
+        bytes.extend_from_slice(&pcm);
+    }
     let len = bytes.len() as u32;
-    bytes[4..8].copy_from_slice(&(len-8).to_le_bytes());
-    bytes[40..44].copy_from_slice(&(len-44).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(len - 44).to_le_bytes());
     fs::write(deep.join("first.wav"), &bytes).unwrap();
-    bytes[len as usize/2] ^= 1;
+    bytes[len as usize / 2] ^= 1;
     fs::write(deep.join("second.wav"), bytes).unwrap();
     let mut request = s.body();
     request["include_subfolders"] = json!(true);
@@ -1355,10 +1403,16 @@ fn full_identity_and_configurable_traversal() {
     request["workers"] = json!(1);
     request["max_attempts"] = json!(1);
     assert_eq!(s.action("status", &request)["workers"], 1);
-    assert_eq!(s.action("scan", &request)["scan"]["unreadable"].as_array().unwrap().len(),1);
+    assert_eq!(
+        s.action("scan", &request)["scan"]["unreadable"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     request["scan_depth"] = json!(0);
-    assert_eq!(s.action("scan", &request)["counts"]["queued"],2);
-    assert_eq!(s.action("status", &request)["max_attempts"],1);
+    assert_eq!(s.action("scan", &request)["counts"]["queued"], 2);
+    assert_eq!(s.action("status", &request)["max_attempts"], 1);
 }
 
 #[cfg(unix)]
@@ -1369,8 +1423,11 @@ fn linked_disc_entries_are_refused() {
     write_video_ts(&dvd);
     std::os::unix::fs::symlink(&s.out, dvd.join("VIDEO_TS/link")).unwrap();
     let scan = s.action("scan", &s.body());
-    assert_eq!(scan["counts"]["queued"],0);
-    assert!(scan["scan"]["unreadable"][0]["error"].as_str().unwrap().contains("symbolic link"));
+    assert_eq!(scan["counts"]["queued"], 0);
+    assert!(scan["scan"]["unreadable"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("symbolic link"));
 }
 
 #[test]
@@ -1388,19 +1445,24 @@ fn running_cancel_prevents_publication_and_move() {
         loop {
             if let Ok(bytes) = fs::read(&checkpoint) {
                 let queue: Value = serde_json::from_slice(&bytes).unwrap();
-                if queue["jobs"][0]["state"] == "running" { break; }
+                if queue["jobs"][0]["state"] == "running" {
+                    break;
+                }
             }
             assert!(!running.is_finished(), "worker never observed running");
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut cancel = request.clone();
         cancel["action"] = json!("cancel");
-        assert_eq!(server.ok("watch_folder_auto_convert",cancel)["cancelled"],json!([1]));
-        assert_eq!(running.join().unwrap()["jobs"][0]["state"],"cancelled");
+        assert_eq!(
+            server.ok("watch_folder_auto_convert", cancel)["cancelled"],
+            json!([1])
+        );
+        assert_eq!(running.join().unwrap()["jobs"][0]["state"], "cancelled");
     });
     assert!(input.exists());
     assert!(!s.out.join("music.m4a").exists());
-    assert_eq!(s.action("scan", &request)["counts"]["queued"],0);
+    assert_eq!(s.action("scan", &request)["counts"]["queued"], 0);
 }
 
 /// A DVD folder whose outer directory is already older than the settle window
@@ -1453,7 +1515,10 @@ fn nested_dvd_folder_waits_for_active_vob_writes_before_converting() {
     std::thread::sleep(Duration::from_millis(settle_ms + 150));
     let ready_scan = scratch.action("scan", &body);
     assert!(
-        ready_scan["scan"]["settling"].as_array().unwrap().is_empty(),
+        ready_scan["scan"]["settling"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "settled DVD folder should release: {ready_scan}"
     );
     assert_eq!(ready_scan["counts"]["queued"], json!(1), "{ready_scan}");
@@ -1485,7 +1550,11 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
     let mut child = ChildGuard(
         scratch
             .command()
-            .args(["--watch-folder-auto-convert", "watch", &watch_body.to_string()])
+            .args([
+                "--watch-folder-auto-convert",
+                "watch",
+                &watch_body.to_string(),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1495,7 +1564,9 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
 
     let mut next_event = || -> Value {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).expect("read streamed watch line");
+        let n = reader
+            .read_line(&mut line)
+            .expect("read streamed watch line");
         assert!(n > 0, "indefinite watch closed stdout unexpectedly");
         serde_json::from_str(line.trim())
             .unwrap_or_else(|err| panic!("invalid JSONL event {line:?}: {err}"))
@@ -1514,7 +1585,11 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
             break ev;
         }
     };
-    assert_eq!(video_event["job"]["state"], json!("completed"), "{video_event}");
+    assert_eq!(
+        video_event["job"]["state"],
+        json!("completed"),
+        "{video_event}"
+    );
     assert_mp4_delivers(&scratch, &scratch.out().join("clip.mp4"), "indef-video");
 
     // While the indefinite watch is still running, both CLI and MCP status
@@ -1547,7 +1622,11 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
             break ev;
         }
     };
-    assert_eq!(audio_event["job"]["state"], json!("completed"), "{audio_event}");
+    assert_eq!(
+        audio_event["job"]["state"],
+        json!("completed"),
+        "{audio_event}"
+    );
     assert_audio_delivers(&scratch.out().join("tone.m4a"));
 
     // Interrupt the indefinite watch process and verify clean lock release and
@@ -1568,7 +1647,11 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
         .iter()
         .filter(|ev| ev["event"] == json!("job"))
         .collect();
-    assert_eq!(job_events.len(), 2, "both jobs must be persisted: {log_lines:?}");
+    assert_eq!(
+        job_events.len(),
+        2,
+        "both jobs must be persisted: {log_lines:?}"
+    );
     let scan_events: Vec<&Value> = log_lines
         .iter()
         .filter(|ev| ev["event"] == json!("scan"))
@@ -1632,16 +1715,26 @@ fn indefinite_watch_stops_cleanly_via_cli_and_mcp_stop_action_and_mcp_cancellati
     assert_eq!(cli_stop["active"], json!(false), "{cli_stop}");
 
     let status = child.wait().expect("wait for stopped CLI watch");
-    assert!(status.success(), "stopped CLI watch should exit cleanly: {status}");
+    assert!(
+        status.success(),
+        "stopped CLI watch should exit cleanly: {status}"
+    );
     let mut tail = String::new();
     reader.read_to_string(&mut tail).unwrap();
     let stopped_summary: Value = serde_json::from_str(tail.trim()).unwrap();
-    assert_eq!(stopped_summary["event"], json!("watch_stopped"), "{stopped_summary}");
+    assert_eq!(
+        stopped_summary["event"],
+        json!("watch_stopped"),
+        "{stopped_summary}"
+    );
     assert_eq!(stopped_summary["stopped"], json!(true), "{stopped_summary}");
 
     // 2. MCP indefinite watch converts a real audio file and stops cleanly via MCP `stop` action.
     let mut mcp_watch_req = scratch.body().as_object().unwrap().clone();
-    mcp_watch_req.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_watch_req.insert(
+        "folders".into(),
+        json!(scratch.inbox().display().to_string()),
+    );
     mcp_watch_req.insert("poll_ms".into(), json!(20));
     mcp_watch_req.insert("action".into(), json!("watch"));
     let mcp_status_req = {
@@ -1722,7 +1815,10 @@ fn indefinite_watch_stops_cleanly_via_cli_and_mcp_stop_action_and_mcp_cancellati
             "notifications/cancelled",
             json!({"requestId": 9001, "reason": "stop indefinite watch"}),
         );
-        assert_eq!(code, 202, "notifications/cancelled must return 202 Accepted");
+        assert_eq!(
+            code, 202,
+            "notifications/cancelled must return 202 Accepted"
+        );
         let res = watch_handle.join().unwrap();
         assert!(
             cancel_started.elapsed() < Duration::from_secs(5),
@@ -1737,7 +1833,11 @@ fn indefinite_watch_stops_cleanly_via_cli_and_mcp_stop_action_and_mcp_cancellati
     assert_eq!(structured["cancelled"], json!(true), "{structured}");
 
     let final_status = server.ok("watch_folder_auto_convert", mcp_status_req);
-    assert_eq!(final_status["watch"]["active"], json!(false), "{final_status}");
+    assert_eq!(
+        final_status["watch"]["active"],
+        json!(false),
+        "{final_status}"
+    );
 }
 
 /// Retry backoff floor, ceiling, and growth preserve defaults (250 ms, 30,000 ms,
@@ -1771,14 +1871,29 @@ fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_def
         );
     }
     scratch.cli_refusal(
-        &["--settings-set", "watch_folder_auto_convert.backoff_growth=0.5"],
+        &[
+            "--settings-set",
+            "watch_folder_auto_convert.backoff_growth=0.5",
+        ],
         "at least 1.0",
     );
 
     let from_settings = scratch.action("status", &scratch.body());
-    assert_eq!(from_settings["backoff_floor_ms"], json!(80), "{from_settings}");
-    assert_eq!(from_settings["backoff_ceiling_ms"], json!(120), "{from_settings}");
-    assert_eq!(from_settings["backoff_growth"], json!(1.5), "{from_settings}");
+    assert_eq!(
+        from_settings["backoff_floor_ms"],
+        json!(80),
+        "{from_settings}"
+    );
+    assert_eq!(
+        from_settings["backoff_ceiling_ms"],
+        json!(120),
+        "{from_settings}"
+    );
+    assert_eq!(
+        from_settings["backoff_growth"],
+        json!(1.5),
+        "{from_settings}"
+    );
 
     let mut mcp_req = scratch.body().as_object().unwrap().clone();
     mcp_req["folders"] = json!(scratch.inbox().display().to_string());
@@ -1793,7 +1908,11 @@ fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_def
     bad_ceiling["backoff_floor_ms"] = json!(500);
     bad_ceiling["backoff_ceiling_ms"] = json!(100);
     scratch.cli_refusal(
-        &["--watch-folder-auto-convert", "status", &bad_ceiling.to_string()],
+        &[
+            "--watch-folder-auto-convert",
+            "status",
+            &bad_ceiling.to_string(),
+        ],
         "backoff_ceiling_ms",
     );
     let mut bad_mcp = mcp_req.clone();
@@ -1819,7 +1938,11 @@ fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_def
         }
     };
 
-    fs::write(scratch.inbox().join("corrupt.wav"), b"not a valid wav payload").unwrap();
+    fs::write(
+        scratch.inbox().join("corrupt.wav"),
+        b"not a valid wav payload",
+    )
+    .unwrap();
     let mut run_body = scratch.body();
     run_body["max_attempts"] = json!(3);
 
@@ -1867,8 +1990,16 @@ fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_def
     gated_body["backoff_growth"] = json!(1.5);
 
     let gated_first = scratch.action("run", &gated_body);
-    assert_eq!(gated_first["jobs"].as_array().unwrap().len(), 1, "{gated_first}");
-    assert_eq!(gated_first["jobs"][0]["state"], json!("queued"), "{gated_first}");
+    assert_eq!(
+        gated_first["jobs"].as_array().unwrap().len(),
+        1,
+        "{gated_first}"
+    );
+    assert_eq!(
+        gated_first["jobs"][0]["state"],
+        json!("queued"),
+        "{gated_first}"
+    );
     assert_eq!(
         gated_first["jobs"][0]["retry_delay_ms"],
         json!(7_500),
@@ -1954,7 +2085,10 @@ fn exclusive_watch_ownership_enforced_across_processes_and_mcp() {
 
     // 3. Attempting an MCP watch on the same queue while Process 1 owns it -> MUST be refused.
     let mut mcp_watch = watch_body.as_object().unwrap().clone();
-    mcp_watch.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_watch.insert(
+        "folders".into(),
+        json!(scratch.inbox().display().to_string()),
+    );
     mcp_watch.insert("action".into(), json!("watch"));
     let mcp_refusal = server.refused("watch_folder_auto_convert", Value::Object(mcp_watch));
     assert!(
@@ -1994,16 +2128,31 @@ fn exclusive_watch_ownership_enforced_across_processes_and_mcp() {
 
     let mut proc1 = child1.0.take().unwrap();
     let exit1 = proc1.wait().expect("wait for watcher 1");
-    assert!(exit1.success(), "watcher 1 must exit cleanly on stop: {exit1}");
+    assert!(
+        exit1.success(),
+        "watcher 1 must exit cleanly on stop: {exit1}"
+    );
     let mut tail = String::new();
     reader1.read_to_string(&mut tail).unwrap();
     let final_event: Value = serde_json::from_str(tail.trim()).unwrap();
-    assert_eq!(final_event["event"], json!("watch_stopped"), "{final_event}");
+    assert_eq!(
+        final_event["event"],
+        json!("watch_stopped"),
+        "{final_event}"
+    );
     assert_eq!(final_event["stopped"], json!(true), "{final_event}");
-    assert_eq!(final_event["totals"]["completed"], json!(1), "{final_event}");
+    assert_eq!(
+        final_event["totals"]["completed"],
+        json!(1),
+        "{final_event}"
+    );
 
     let after_status = scratch.action("status", &scratch.body());
-    assert_eq!(after_status["watch"]["active"], json!(false), "{after_status}");
+    assert_eq!(
+        after_status["watch"]["active"],
+        json!(false),
+        "{after_status}"
+    );
 
     // 6. After Process 1 stops, a fresh Process 3 can acquire watch ownership and stop cleanly.
     let mut child3 = ChildGuard(Some(
@@ -2074,19 +2223,33 @@ fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_dur
     assert_eq!(scan1["scan"]["hashed"], json!(2), "{scan1}");
     assert_eq!(scan1["scan"]["cached"], json!(0), "{scan1}");
     assert_eq!(scan1["scan"]["reconciled"], json!(0), "{scan1}");
-    assert_eq!(scan1["scan"]["enqueued"].as_array().unwrap().len(), 2, "{scan1}");
+    assert_eq!(
+        scan1["scan"]["enqueued"].as_array().unwrap().len(),
+        2,
+        "{scan1}"
+    );
 
     // Scan 2 (separate CLI process) and Scan 3 (MCP): both reuse cached fingerprints without rehashing.
     let scan2 = scratch.action("scan", &scratch.body());
     assert_eq!(scan2["scan"]["hashed"], json!(0), "{scan2}");
     assert_eq!(scan2["scan"]["cached"], json!(2), "{scan2}");
     assert_eq!(scan2["scan"]["reconciled"], json!(0), "{scan2}");
-    assert_eq!(scan2["scan"]["duplicates"].as_array().unwrap().len(), 2, "{scan2}");
+    assert_eq!(
+        scan2["scan"]["duplicates"].as_array().unwrap().len(),
+        2,
+        "{scan2}"
+    );
 
     let mut mcp_scan_req = scratch.body().as_object().unwrap().clone();
-    mcp_scan_req.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_scan_req.insert(
+        "folders".into(),
+        json!(scratch.inbox().display().to_string()),
+    );
     mcp_scan_req.insert("action".into(), json!("scan"));
-    let mcp_scan = server.ok("watch_folder_auto_convert", Value::Object(mcp_scan_req.clone()));
+    let mcp_scan = server.ok(
+        "watch_folder_auto_convert",
+        Value::Object(mcp_scan_req.clone()),
+    );
     assert_eq!(mcp_scan["scan"]["hashed"], json!(0), "{mcp_scan}");
     assert_eq!(mcp_scan["scan"]["cached"], json!(2), "{mcp_scan}");
     assert_eq!(mcp_scan["scan"]["reconciled"], json!(0), "{mcp_scan}");
@@ -2097,10 +2260,21 @@ fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_dur
     updated_video.extend_from_slice(&[0u8; 64]);
     fs::write(&clip_path, &updated_video).unwrap();
     let scan_after_edit = scratch.action("scan", &scratch.body());
-    assert_eq!(scan_after_edit["scan"]["hashed"], json!(1), "{scan_after_edit}");
-    assert_eq!(scan_after_edit["scan"]["cached"], json!(1), "{scan_after_edit}");
     assert_eq!(
-        scan_after_edit["scan"]["enqueued"].as_array().unwrap().len(),
+        scan_after_edit["scan"]["hashed"],
+        json!(1),
+        "{scan_after_edit}"
+    );
+    assert_eq!(
+        scan_after_edit["scan"]["cached"],
+        json!(1),
+        "{scan_after_edit}"
+    );
+    assert_eq!(
+        scan_after_edit["scan"]["enqueued"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "modified file must enqueue a new job: {scan_after_edit}"
     );
@@ -2120,18 +2294,38 @@ fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_dur
         String::from_utf8_lossy(&set_out.stderr)
     );
     let cli_status = scratch.action("status", &scratch.body());
-    assert_eq!(cli_status["reconcile_interval_ms"], json!(60), "{cli_status}");
+    assert_eq!(
+        cli_status["reconcile_interval_ms"],
+        json!(60),
+        "{cli_status}"
+    );
     let mut mcp_status_req = mcp_scan_req.clone();
     mcp_status_req.insert("action".into(), json!("status"));
     let mcp_status = server.ok("watch_folder_auto_convert", Value::Object(mcp_status_req));
-    assert_eq!(mcp_status["reconcile_interval_ms"], json!(60), "{mcp_status}");
+    assert_eq!(
+        mcp_status["reconcile_interval_ms"],
+        json!(60),
+        "{mcp_status}"
+    );
 
     // Wait past the 60ms reconciliation interval -> both settled entries reconcile.
     std::thread::sleep(Duration::from_millis(85));
     let reconciled_scan = scratch.action("scan", &scratch.body());
-    assert_eq!(reconciled_scan["scan"]["hashed"], json!(2), "{reconciled_scan}");
-    assert_eq!(reconciled_scan["scan"]["reconciled"], json!(2), "{reconciled_scan}");
-    assert_eq!(reconciled_scan["scan"]["cached"], json!(0), "{reconciled_scan}");
+    assert_eq!(
+        reconciled_scan["scan"]["hashed"],
+        json!(2),
+        "{reconciled_scan}"
+    );
+    assert_eq!(
+        reconciled_scan["scan"]["reconciled"],
+        json!(2),
+        "{reconciled_scan}"
+    );
+    assert_eq!(
+        reconciled_scan["scan"]["cached"],
+        json!(0),
+        "{reconciled_scan}"
+    );
 
     // Setting reconcile_interval_ms=0 disables periodic time-based reconciliation.
     let mut meta_only = scratch.body();
@@ -2148,7 +2342,11 @@ fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_dur
     let cancel_server = LiveServer::start(cancel_scratch.data_dir().to_path_buf());
     let chunk = vec![0x42u8; 8 * 1024 * 1024];
     for idx in 0..6 {
-        fs::write(cancel_scratch.inbox().join(format!("bulk-{idx}.mp4")), &chunk).unwrap();
+        fs::write(
+            cancel_scratch.inbox().join(format!("bulk-{idx}.mp4")),
+            &chunk,
+        )
+        .unwrap();
     }
     let mut mcp_watch = cancel_scratch.body().as_object().unwrap().clone();
     mcp_watch.insert(
@@ -2256,7 +2454,10 @@ fn hidden_files_and_folders_are_excluded_until_unhidden() {
         "CLI scan must skip all hidden entries: {scan_cli}"
     );
     assert_eq!(
-        scan_cli["scan"]["enqueued"].as_array().expect("enqueued").len(),
+        scan_cli["scan"]["enqueued"]
+            .as_array()
+            .expect("enqueued")
+            .len(),
         1,
         "only visible.wav should enqueue: {scan_cli}"
     );
@@ -2271,12 +2472,18 @@ fn hidden_files_and_folders_are_excluded_until_unhidden() {
     mcp_req.insert("action".into(), json!("scan"));
     let scan_mcp = server.ok("watch_folder_auto_convert", Value::Object(mcp_req));
     assert_eq!(
-        scan_mcp["scan"]["partial"].as_array().expect("partial").len(),
+        scan_mcp["scan"]["partial"]
+            .as_array()
+            .expect("partial")
+            .len(),
         expected_hidden_count,
         "MCP scan must skip all hidden entries: {scan_mcp}"
     );
     assert_eq!(
-        scan_mcp["scan"]["enqueued"].as_array().expect("enqueued").len(),
+        scan_mcp["scan"]["enqueued"]
+            .as_array()
+            .expect("enqueued")
+            .len(),
         0,
         "visible.wav is already queued and hidden entries stay excluded: {scan_mcp}"
     );
@@ -2293,12 +2500,18 @@ fn hidden_files_and_folders_are_excluded_until_unhidden() {
     );
     #[cfg(windows)]
     {
-        assert!(win_hidden_clip.exists(), "Windows-hidden clip must remain untouched");
+        assert!(
+            win_hidden_clip.exists(),
+            "Windows-hidden clip must remain untouched"
+        );
         assert!(
             win_hidden_dir.join("inside_hidden_dir.wav").exists(),
             "file inside Windows-hidden dir must remain untouched"
         );
-        assert!(win_hidden_dvd.exists(), "Windows-hidden DVD folder must remain untouched");
+        assert!(
+            win_hidden_dvd.exists(),
+            "Windows-hidden DVD folder must remain untouched"
+        );
         assert!(
             !scratch.out().join("hidden_clip.mp4").exists(),
             "Windows-hidden clip must not be converted"
@@ -2320,13 +2533,24 @@ fn hidden_files_and_folders_are_excluded_until_unhidden() {
         let run_second = scratch.action("run", &body);
         assert_eq!(run_second["counts"]["completed"], json!(4), "{run_second}");
         assert_eq!(
-            run_second["scan"]["partial"].as_array().expect("partial").len(),
+            run_second["scan"]["partial"]
+                .as_array()
+                .expect("partial")
+                .len(),
             2,
             "only the two dot-hidden entries should remain skipped: {run_second}"
         );
-        assert_mp4_delivers(&scratch, &scratch.out().join("hidden_clip.mp4"), "unhidden clip");
+        assert_mp4_delivers(
+            &scratch,
+            &scratch.out().join("hidden_clip.mp4"),
+            "unhidden clip",
+        );
         assert_audio_delivers(&scratch.out().join("inside_hidden_dir.m4a"));
-        assert_mp4_delivers(&scratch, &scratch.out().join("HIDDEN_DVD.mp4"), "unhidden dvd");
+        assert_mp4_delivers(
+            &scratch,
+            &scratch.out().join("HIDDEN_DVD.mp4"),
+            "unhidden dvd",
+        );
     }
 }
 
@@ -2393,7 +2617,10 @@ fn decode_delivered_m4a(path: &Path) -> (u16, u32, Vec<f32>) {
 
 fn channel_rms(interleaved: &[f32], channels: usize, ch: usize) -> f64 {
     let total_frames = interleaved.len() / channels;
-    assert!(total_frames > 2048, "decoded audio too short: {total_frames}");
+    assert!(
+        total_frames > 2048,
+        "decoded audio too short: {total_frames}"
+    );
     // Skip encoder/decoder priming at the edges and measure the steady interior.
     let start = total_frames / 4;
     let end = (total_frames * 3) / 4;

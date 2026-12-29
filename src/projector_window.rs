@@ -1143,12 +1143,12 @@ mod platform {
         }
 
         pub fn present(&mut self, picture: &ProjectorPicture) -> R<()> {
-            let fitted = if picture.width as i32 != self.width || picture.height as i32 != self.height
-            {
-                picture.resized(self.width as u32, self.height as u32)?
-            } else {
-                picture.clone()
-            };
+            let fitted =
+                if picture.width as i32 != self.width || picture.height as i32 != self.height {
+                    picture.resized(self.width as u32, self.height as u32)?
+                } else {
+                    picture.clone()
+                };
             let pixels = win::dib_pixels(self.pixels, self.width, self.height);
             let workers = super::projector_worker_count(self.height.max(0) as usize, pixels.len());
             if workers <= 1 {
@@ -1303,8 +1303,14 @@ mod window_unit_tests {
         assert_eq!((x, y), (-1920, -120));
 
         // Identical coordinates emit no spurious geometry change.
-        let (moved, resize) =
-            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((-1920, -120)), Some((640, 360)));
+        let (moved, resize) = apply_win32_move_resize(
+            &mut x,
+            &mut y,
+            640,
+            360,
+            Some((-1920, -120)),
+            Some((640, 360)),
+        );
         assert!(!moved);
         assert_eq!(resize, None);
 
@@ -1342,8 +1348,12 @@ mod window_unit_tests {
             height: sh,
             rgba,
         };
-        let single = pic.resized_with_workers(512, 384, 1).expect("single-worker resize");
-        let multi = pic.resized_with_workers(512, 384, 4).expect("4-worker resize");
+        let single = pic
+            .resized_with_workers(512, 384, 1)
+            .expect("single-worker resize");
+        let multi = pic
+            .resized_with_workers(512, 384, 4)
+            .expect("4-worker resize");
         let auto = pic.resized(512, 384).expect("auto multicore resize");
         assert_eq!(single, multi);
         assert_eq!(single, auto);

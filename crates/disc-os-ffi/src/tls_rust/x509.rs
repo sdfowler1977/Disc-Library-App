@@ -239,8 +239,14 @@ pub(crate) fn decode_pem_blocks(pem: &str, label: &str) -> Vec<Vec<u8>> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PublicKey {
-    Rsa { n: Vec<u8>, e: Vec<u8> },
-    Ec { curve: EcCurve, uncompressed: Vec<u8> },
+    Rsa {
+        n: Vec<u8>,
+        e: Vec<u8>,
+    },
+    Ec {
+        curve: EcCurve,
+        uncompressed: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -338,7 +344,11 @@ fn parse_sig_alg(seq: &mut DerReader<'_>) -> Result<CertSigAlg, String> {
                     }
                 }
             }
-            Ok(CertSigAlg::RsaPss { hash, mgf, salt_len })
+            Ok(CertSigAlg::RsaPss {
+                hash,
+                mgf,
+                salt_len,
+            })
         }
         _ => Ok(CertSigAlg::Unsupported),
     }
@@ -409,7 +419,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 fn parse_asn1_time(tlv: DerTlv<'_>) -> Result<i64, String> {
     let s = std::str::from_utf8(tlv.value).map_err(|_| "Non-UTF8 ASN.1 time")?;
     let parse_two = |slice: &str| -> Result<i64, String> {
-        slice.parse::<i64>().map_err(|_| "Invalid ASN.1 time digits".to_string())
+        slice
+            .parse::<i64>()
+            .map_err(|_| "Invalid ASN.1 time digits".to_string())
     };
     let (year, rest) = match tlv.tag {
         0x17 => {
@@ -613,12 +625,35 @@ fn verify_cert_signature(child: &Certificate, issuer: &Certificate) -> Result<()
         (CertSigAlg::RsaPkcs1(hash), PublicKey::Rsa { n, e }) => {
             rsa_pkcs1_verify(n, e, *hash, &child.tbs_der, &child.sig_bytes)
         }
-        (CertSigAlg::RsaPss { hash, mgf, salt_len }, PublicKey::Rsa { n, e }) => {
-            rsa_pss_verify(n, e, *hash, *mgf, Some(*salt_len), &child.tbs_der, &child.sig_bytes)
-        }
-        (CertSigAlg::Ecdsa(hash), PublicKey::Ec { curve, uncompressed }) => {
-            ecdsa_verify_der(*curve, uncompressed, *hash, &child.tbs_der, &child.sig_bytes)
-        }
+        (
+            CertSigAlg::RsaPss {
+                hash,
+                mgf,
+                salt_len,
+            },
+            PublicKey::Rsa { n, e },
+        ) => rsa_pss_verify(
+            n,
+            e,
+            *hash,
+            *mgf,
+            Some(*salt_len),
+            &child.tbs_der,
+            &child.sig_bytes,
+        ),
+        (
+            CertSigAlg::Ecdsa(hash),
+            PublicKey::Ec {
+                curve,
+                uncompressed,
+            },
+        ) => ecdsa_verify_der(
+            *curve,
+            uncompressed,
+            *hash,
+            &child.tbs_der,
+            &child.sig_bytes,
+        ),
         _ => Err("Certificate signature algorithm does not match issuer public key".into()),
     }
 }
@@ -652,7 +687,10 @@ fn hostname_matches(cert: &Certificate, host: &str) -> bool {
         return cert.san_ips.iter().any(|&cand| cand == ip);
     }
     if !cert.san_dns.is_empty() {
-        return cert.san_dns.iter().any(|pat| dns_pattern_matches(pat, clean));
+        return cert
+            .san_dns
+            .iter()
+            .any(|pat| dns_pattern_matches(pat, clean));
     }
     cert.subject_cn
         .as_deref()
@@ -815,10 +853,7 @@ fn verify_chain_recursive(
 /// Strictly verify the peer's X.509 certificate chain against the OS trust store
 /// (or `SSL_CERT_FILE`/`SSL_CERT_DIR`), checking validity window, EKU, hostname/IP
 /// matching, CA constraints, and cryptographic signatures along the chain.
-pub(crate) fn verify_server_chain(
-    chain_der: &[Vec<u8>],
-    host: &str,
-) -> Result<PublicKey, String> {
+pub(crate) fn verify_server_chain(chain_der: &[Vec<u8>], host: &str) -> Result<PublicKey, String> {
     if chain_der.is_empty() {
         return Err("The peer certificate is not trusted".into());
     }
@@ -890,7 +925,14 @@ pub(crate) fn parse_pkcs8_rsa_private_key_pem(pem: &str) -> Result<RsaPrivateKey
     let dp = rsa.read_int_bytes()?.to_vec();
     let dq = rsa.read_int_bytes()?.to_vec();
     let qinv = rsa.read_int_bytes()?.to_vec();
-    Ok(RsaPrivateKeyCrt { n, p, q, dp, dq, qinv })
+    Ok(RsaPrivateKeyCrt {
+        n,
+        p,
+        q,
+        dp,
+        dq,
+        qinv,
+    })
 }
 
 #[cfg(test)]
@@ -909,9 +951,17 @@ mod tests {
 
     #[test]
     fn asn1_time_conversion_matches_unix_epoch() {
-        let t1 = DerTlv { tag: 0x17, value: b"700101000000Z", full: &[] };
+        let t1 = DerTlv {
+            tag: 0x17,
+            value: b"700101000000Z",
+            full: &[],
+        };
         assert_eq!(parse_asn1_time(t1).unwrap(), 0);
-        let t2 = DerTlv { tag: 0x18, value: b"20261219161956Z", full: &[] };
+        let t2 = DerTlv {
+            tag: 0x18,
+            value: b"20261219161956Z",
+            full: &[],
+        };
         let ts = parse_asn1_time(t2).unwrap();
         assert!(ts > 1_790_000_000 && ts < 1_800_000_000, "{ts}");
     }

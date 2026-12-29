@@ -174,7 +174,10 @@ impl TrafficCipher {
 
     fn encrypt_record(&mut self, content_type: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
         let seq = self.seq;
-        self.seq = self.seq.checked_add(1).ok_or("TLS record sequence overflow")?;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or("TLS record sequence overflow")?;
         if self.is_tls13 {
             let mut inner = Vec::with_capacity(payload.len() + 1);
             inner.extend_from_slice(payload);
@@ -258,7 +261,10 @@ impl TrafficCipher {
         body: &[u8],
     ) -> Result<(u8, Vec<u8>), String> {
         let seq = self.seq;
-        self.seq = self.seq.checked_add(1).ok_or("TLS record sequence overflow")?;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or("TLS record sequence overflow")?;
         if self.is_tls13 {
             if outer_type != CT_APP_DATA || body.len() < 17 {
                 return Err("Malformed encrypted TLS 1.3 record".into());
@@ -323,7 +329,12 @@ impl TrafficCipher {
     }
 }
 
-fn write_plain_record<W: Write>(w: &mut W, content_type: u8, ver: [u8; 2], payload: &[u8]) -> io::Result<()> {
+fn write_plain_record<W: Write>(
+    w: &mut W,
+    content_type: u8,
+    ver: [u8; 2],
+    payload: &[u8],
+) -> io::Result<()> {
     let mut rec = Vec::with_capacity(5 + payload.len());
     rec.push(content_type);
     rec.extend_from_slice(&ver);
@@ -377,13 +388,37 @@ fn verify_tls_signature(
 ) -> Result<(), String> {
     match (scheme, pubkey) {
         (SIG_RSA_PSS_RSAE_SHA256 | SIG_RSA_PSS_PSS_SHA256, PublicKey::Rsa { n, e }) => {
-            rsa_pss_verify(n, e, HashAlg::Sha256, HashAlg::Sha256, Some(32), message, sig)
+            rsa_pss_verify(
+                n,
+                e,
+                HashAlg::Sha256,
+                HashAlg::Sha256,
+                Some(32),
+                message,
+                sig,
+            )
         }
         (SIG_RSA_PSS_RSAE_SHA384 | SIG_RSA_PSS_PSS_SHA384, PublicKey::Rsa { n, e }) => {
-            rsa_pss_verify(n, e, HashAlg::Sha384, HashAlg::Sha384, Some(48), message, sig)
+            rsa_pss_verify(
+                n,
+                e,
+                HashAlg::Sha384,
+                HashAlg::Sha384,
+                Some(48),
+                message,
+                sig,
+            )
         }
         (SIG_RSA_PSS_RSAE_SHA512 | SIG_RSA_PSS_PSS_SHA512, PublicKey::Rsa { n, e }) => {
-            rsa_pss_verify(n, e, HashAlg::Sha512, HashAlg::Sha512, Some(64), message, sig)
+            rsa_pss_verify(
+                n,
+                e,
+                HashAlg::Sha512,
+                HashAlg::Sha512,
+                Some(64),
+                message,
+                sig,
+            )
         }
         (SIG_RSA_PKCS1_SHA256, PublicKey::Rsa { n, e }) => {
             rsa_pkcs1_verify(n, e, HashAlg::Sha256, message, sig)
@@ -394,12 +429,20 @@ fn verify_tls_signature(
         (SIG_RSA_PKCS1_SHA512, PublicKey::Rsa { n, e }) => {
             rsa_pkcs1_verify(n, e, HashAlg::Sha512, message, sig)
         }
-        (SIG_ECDSA_SECP256R1_SHA256, PublicKey::Ec { curve: EcCurve::P256, uncompressed }) => {
-            ecdsa_verify_der(EcCurve::P256, uncompressed, HashAlg::Sha256, message, sig)
-        }
-        (SIG_ECDSA_SECP384R1_SHA384, PublicKey::Ec { curve: EcCurve::P384, uncompressed }) => {
-            ecdsa_verify_der(EcCurve::P384, uncompressed, HashAlg::Sha384, message, sig)
-        }
+        (
+            SIG_ECDSA_SECP256R1_SHA256,
+            PublicKey::Ec {
+                curve: EcCurve::P256,
+                uncompressed,
+            },
+        ) => ecdsa_verify_der(EcCurve::P256, uncompressed, HashAlg::Sha256, message, sig),
+        (
+            SIG_ECDSA_SECP384R1_SHA384,
+            PublicKey::Ec {
+                curve: EcCurve::P384,
+                uncompressed,
+            },
+        ) => ecdsa_verify_der(EcCurve::P384, uncompressed, HashAlg::Sha384, message, sig),
         _ => Err(format!("Unsupported TLS signature scheme 0x{scheme:04x}")),
     }
 }
@@ -775,8 +818,8 @@ impl<S: Read + Write> TlsConn<S> {
             transcript.extend_from_slice(&sh_raw);
         }
 
-        let spec = suite_spec(sh.cipher_suite)
-            .ok_or("Server selected unsupported TLS cipher suite")?;
+        let spec =
+            suite_spec(sh.cipher_suite).ok_or("Server selected unsupported TLS cipher suite")?;
         self.spec = spec;
 
         if sh.selected_version == 0x0304 && spec.is_tls13 {
@@ -957,7 +1000,8 @@ impl<S: Read + Write> TlsConn<S> {
         }
         let server_pub = &ske_body[4..params_end];
         let scheme = u16::from_be_bytes([ske_body[params_end], ske_body[params_end + 1]]);
-        let sig_len = u16::from_be_bytes([ske_body[params_end + 2], ske_body[params_end + 3]]) as usize;
+        let sig_len =
+            u16::from_be_bytes([ske_body[params_end + 2], ske_body[params_end + 3]]) as usize;
         if params_end + 4 + sig_len != ske_body.len() {
             return Err("Invalid TLS 1.2 ServerKeyExchange signature length".into());
         }
@@ -1062,7 +1106,13 @@ impl<S: Read + Write> TlsConn<S> {
             seq: 0,
         });
         let th_client = spec.hash.digest(&transcript);
-        let c_verify = tls12_prf(spec.hash, &master_secret, b"client finished", &th_client, 12);
+        let c_verify = tls12_prf(
+            spec.hash,
+            &master_secret,
+            b"client finished",
+            &th_client,
+            12,
+        );
         let c_fin = wrap_handshake(HS_FINISHED, &c_verify);
         self.send_handshake_msg(&c_fin)?;
         let _ = self.stream.flush();
@@ -1097,7 +1147,13 @@ impl<S: Read + Write> TlsConn<S> {
             return Err("Expected TLS 1.2 server Finished".into());
         }
         let th_server = spec.hash.digest(&transcript);
-        let expected_sf = tls12_prf(spec.hash, &master_secret, b"server finished", &th_server, 12);
+        let expected_sf = tls12_prf(
+            spec.hash,
+            &master_secret,
+            b"server finished",
+            &th_server,
+            12,
+        );
         if !ct_eq(&sf_body, &expected_sf) {
             return Err("TLS 1.2 server Finished verification failed".into());
         }
@@ -1136,8 +1192,10 @@ impl<S: Read + Write> TlsConn<S> {
                         &[],
                         self.spec.hash.output_len(),
                     );
-                    self.read_cipher =
-                        Some(TrafficCipher::from_tls13_secret(self.spec, &self.server_app_secret));
+                    self.read_cipher = Some(TrafficCipher::from_tls13_secret(
+                        self.spec,
+                        &self.server_app_secret,
+                    ));
                     if req == 1 {
                         let ku = wrap_handshake(HS_KEY_UPDATE, &[0]);
                         self.send_handshake_msg(&ku)
@@ -1261,9 +1319,8 @@ fn parse_tls13_certificate(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if pos + 3 > body.len() {
         return Err("Truncated TLS 1.3 Certificate list".into());
     }
-    let list_len = ((body[pos] as usize) << 16)
-        | ((body[pos + 1] as usize) << 8)
-        | (body[pos + 2] as usize);
+    let list_len =
+        ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | (body[pos + 2] as usize);
     pos += 3;
     if pos + list_len > body.len() {
         return Err("Truncated TLS 1.3 Certificate entries".into());

@@ -216,7 +216,12 @@ pub(crate) fn play_item(
 }
 
 /// Build one chapter mark of a fixture playlist.
-pub(crate) fn chapter_mark(mark_type: u8, play_item_ref: u16, time: u32, entry_es_pid: u16) -> Vec<u8> {
+pub(crate) fn chapter_mark(
+    mark_type: u8,
+    play_item_ref: u16,
+    time: u32,
+    entry_es_pid: u16,
+) -> Vec<u8> {
     let mut out = Bytes::new();
     out.u8(0);
     out.u8(mark_type);
@@ -385,7 +390,10 @@ fn clip_index_bytes() -> Vec<u8> {
 }
 
 /// Build a whole fixture clip information file.
-pub(crate) fn clip_info_bytes(streams: &[(u16, u8, &str)], marks: &[(u8, u16, u32, u32)]) -> Vec<u8> {
+pub(crate) fn clip_info_bytes(
+    streams: &[(u16, u8, &str)],
+    marks: &[(u8, u16, u32, u32)],
+) -> Vec<u8> {
     let mut sequence = Bytes::new();
     sequence.u8(0);
     sequence.u8(1);
@@ -548,8 +556,7 @@ fn transport_packet_with_adaptation(
     packet[7] = ((clock_base >> 17) & 0xff) as u8;
     packet[8] = ((clock_base >> 9) & 0xff) as u8;
     packet[9] = ((clock_base >> 1) & 0xff) as u8;
-    packet[10] = (((clock_base & 0x01) as u8) << 7)
-        | (((clock_extension >> 2) & 0x7f) as u8);
+    packet[10] = (((clock_base & 0x01) as u8) << 7) | (((clock_extension >> 2) & 0x7f) as u8);
     packet[11] = (((clock_extension & 0x02) as u8) << 6) | ((clock_extension & 0x01) as u8);
     packet[12..12 + payload.len()].copy_from_slice(payload);
     packet
@@ -580,7 +587,11 @@ fn pes_packet(stream_id: u8, presentation_time: Option<u64>, payload: &[u8]) -> 
     out.u8(stream_id);
     out.u16((3 + optional.len() + payload.len()) as u16);
     out.u8(0x80);
-    out.u8(if presentation_time.is_some() { 0x80 } else { 0x00 });
+    out.u8(if presentation_time.is_some() {
+        0x80
+    } else {
+        0x00
+    });
     out.u8(optional.len() as u8);
     out.bytes(&optional);
     out.bytes(payload);
@@ -1038,7 +1049,9 @@ fn demuxer_finds_the_picture_sound_and_subtitle_streams() {
 
 #[test]
 fn demuxer_joins_a_unit_that_is_split_over_several_packets() {
-    let picture: Vec<u8> = (0..200u16).map(|value| (b'a' + (value % 26) as u8)).collect();
+    let picture: Vec<u8> = (0..200u16)
+        .map(|value| (b'a' + (value % 26) as u8))
+        .collect();
     let unit = pes_packet(0xe0, Some(90_000), &picture);
     let mut stream = Vec::new();
     stream.extend_from_slice(&transport_unit(&transport_packet(
@@ -1181,5 +1194,8 @@ fn the_kinds_of_stream_are_named_by_their_coding() {
     assert_eq!(classify_stream_type(0x1b, None), StreamKind::Video);
     assert_eq!(classify_stream_type(0x81, None), StreamKind::Audio);
     assert_eq!(classify_stream_type(0x06, None), StreamKind::Data);
-    assert_eq!(classify_stream_type(0x06, Some("PGS")), StreamKind::Subtitles);
+    assert_eq!(
+        classify_stream_type(0x06, Some("PGS")),
+        StreamKind::Subtitles
+    );
 }

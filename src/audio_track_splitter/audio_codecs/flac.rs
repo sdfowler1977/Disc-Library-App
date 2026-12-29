@@ -114,9 +114,9 @@ impl Md5 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         const S: [u32; 64] = [
-            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14,
-            20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
-            16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+            5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
         ];
         const K: [u32; 64] = [
             0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -313,11 +313,7 @@ impl<'a> BitReader<'a> {
         }
         let sign_bit = 1u64 << (bits - 1);
         if (raw & sign_bit) != 0 {
-            let ext = if bits >= 64 {
-                0
-            } else {
-                !((1u64 << bits) - 1)
-            };
+            let ext = if bits >= 64 { 0 } else { !((1u64 << bits) - 1) };
             Ok((raw | ext) as i64)
         } else {
             Ok(raw as i64)
@@ -743,7 +739,10 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
         ));
     }
     if track.sample_rate == 0 || track.sample_rate > 655_350 {
-        return Err(format!("Unsupported FLAC sample rate {}", track.sample_rate));
+        return Err(format!(
+            "Unsupported FLAC sample rate {}",
+            track.sample_rate
+        ));
     }
     let total_frames = track.frames();
     let channels = track.channels;
@@ -885,10 +884,7 @@ pub fn encode_flac_with_comments_and_picture(
 /// `STREAMINFO`, `SEEKTABLE`, `PICTURE`, `CUESHEET`, `APPLICATION`, `PADDING`,
 /// and every raw FLAC audio frame (and its MD5 signature) are preserved
 /// byte-for-byte. Writes an empty vendor string (zero provenance).
-pub fn patch_flac_comments(
-    bytes: &[u8],
-    comments: &[(String, String)],
-) -> Result<Vec<u8>, String> {
+pub fn patch_flac_comments(bytes: &[u8], comments: &[(String, String)]) -> Result<Vec<u8>, String> {
     patch_flac_comments_and_picture(bytes, comments, None)
 }
 
@@ -1087,7 +1083,11 @@ fn decode_residuals(
     Ok(out)
 }
 
-fn decode_subframe(br: &mut BitReader<'_>, block_size: usize, mut bps: u8) -> Result<Vec<i64>, String> {
+fn decode_subframe(
+    br: &mut BitReader<'_>,
+    block_size: usize,
+    mut bps: u8,
+) -> Result<Vec<i64>, String> {
     let pad = br.read_bits(1)?;
     if pad != 0 {
         return Err("Invalid FLAC subframe padding bit".into());
@@ -1318,13 +1318,15 @@ fn parse_vorbis_comments(body: &[u8], language: &mut [u8; 3], name: &mut String)
     if pos + 4 > body.len() {
         return;
     }
-    let count = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    let count =
+        u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
     pos += 4;
     for _ in 0..count {
         if pos + 4 > body.len() {
             break;
         }
-        let len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+        let len =
+            u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
         if pos + len > body.len() {
             break;
@@ -1542,8 +1544,7 @@ pub fn stream_flac_file(
             .map_err(|e| format!("Read FLAC metadata header: {e}"))?;
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
-        let length =
-            (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
+        let length = (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
         if block_type == 0 {
             let mut body = vec![0u8; length];
             file.read_exact(&mut body)

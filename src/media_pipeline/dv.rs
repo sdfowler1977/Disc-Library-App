@@ -39,9 +39,9 @@ const DV_AUDIO_SHUFFLE_625: [[usize; 9]; 12] = [
 ];
 
 const DV_ZIGZAG_88: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 const DV_ZIGZAG_248: [usize; 64] = [
@@ -271,8 +271,9 @@ fn dv_idct_tables() -> &'static DvIdctTables {
                 } else {
                     1.0
                 };
-                cos8[x][u] =
-                    0.5 * alpha * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
+                cos8[x][u] = 0.5
+                    * alpha
+                    * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
             }
         }
         let mut cos4 = [[0.0f64; 4]; 4];
@@ -722,9 +723,13 @@ pub fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f3
     let af_size = usize::from(pack[1] & 0x3F);
     let samples_per_ch = min_samples + af_size;
     let track_count = if quant == 1 {
-        let has_second = (half..num_seqs)
-            .any(|seq| frame[seq * DV_SEQ_BYTES + 6 * DV_DIF_SIZE + 3] == 0x50);
-        if has_second { 2 } else { 1 }
+        let has_second =
+            (half..num_seqs).any(|seq| frame[seq * DV_SEQ_BYTES + 6 * DV_DIF_SIZE + 3] == 0x50);
+        if has_second {
+            2
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -923,17 +928,18 @@ pub fn decode_dv_frame_video(frame: &[u8]) -> R<DecodedDvFrame> {
                     (x << 2, y)
                 };
 
-                let put_8x8 = |plane: &mut [u8], stride: usize, px: usize, py: usize, b: &[u8; 64]| {
-                    for r in 0..8 {
-                        let dy = py + r;
-                        if dy >= height {
-                            continue;
+                let put_8x8 =
+                    |plane: &mut [u8], stride: usize, px: usize, py: usize, b: &[u8; 64]| {
+                        for r in 0..8 {
+                            let dy = py + r;
+                            if dy >= height {
+                                continue;
+                            }
+                            let dst = dy * stride + px;
+                            let len = 8.min(stride.saturating_sub(px));
+                            plane[dst..dst + len].copy_from_slice(&b[r * 8..r * 8 + len]);
                         }
-                        let dst = dy * stride + px;
-                        let len = 8.min(stride.saturating_sub(px));
-                        plane[dst..dst + len].copy_from_slice(&b[r * 8..r * 8 + len]);
-                    }
-                };
+                    };
 
                 let y_blocks: [[u8; 64]; 4] = std::array::from_fn(|idx| {
                     if blocks[idx].dct_mode == 0 {

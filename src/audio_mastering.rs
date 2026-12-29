@@ -383,7 +383,8 @@ impl Section {
     }
 
     pub(crate) fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;
@@ -776,10 +777,7 @@ fn spread(values: &[f64]) -> Option<f64> {
 /// Empirical-CDF percentile of a sorted series (matching EBU Tech 3342 / libebur128:
 /// smallest entry at which cumulative count >= fraction * len).
 fn percentile(sorted: &[f64], fraction: f64) -> f64 {
-    let idx = (fraction * sorted.len() as f64)
-        .ceil()
-        .max(1.0) as usize
-        - 1;
+    let idx = (fraction * sorted.len() as f64).ceil().max(1.0) as usize - 1;
     sorted[idx.min(sorted.len() - 1)]
 }
 
@@ -1140,7 +1138,10 @@ fn fold_matrix(
                                 | ChannelRole::RightSurroundBack
                         ),
                         LowFrequencyRouting::ToFront => {
-                            matches!(destination.role(channel), ChannelRole::Left | ChannelRole::Right)
+                            matches!(
+                                destination.role(channel),
+                                ChannelRole::Left | ChannelRole::Right
+                            )
                         }
                         LowFrequencyRouting::Drop => false,
                     };
@@ -1215,18 +1216,14 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
     let phases = interpolation_phases();
     let topology = active_topology();
 
-    let (scaled_and_peaks, _) = parallel_map(
-        &topology,
-        "audio-limit-detect",
-        &channels,
-        |&index| {
+    let (scaled_and_peaks, _) =
+        parallel_map(&topology, "audio-limit-detect", &channels, |&index| {
             let channel: Vec<f64> = (0..frames)
                 .map(|f| f64::from(track.samples[f * track.channels + index]) * linear)
                 .collect();
             let peaks = channel_true_peaks(&channel, &phases);
             (channel, peaks)
-        },
-    );
+        });
 
     let mut linked_peaks = vec![0.0f64; frames];
     let mut max_peak = 0.0f64;
@@ -1258,20 +1255,15 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
     let release = one_pole(LIMITER_RELEASE_MS, rate);
 
     let gains1 = compute_linked_gains(&linked_peaks, guard_ceiling, lookahead, attack, release);
-    let (pass1, _) = parallel_map(
-        &topology,
-        "audio-limit",
-        &channels,
-        |&index| {
-            let out: Vec<f64> = raw_channels[index]
-                .iter()
-                .zip(gains1.iter())
-                .map(|(&v, &g)| v * g)
-                .collect();
-            let peaks = channel_true_peaks(&out, &phases);
-            (out, peaks)
-        },
-    );
+    let (pass1, _) = parallel_map(&topology, "audio-limit", &channels, |&index| {
+        let out: Vec<f64> = raw_channels[index]
+            .iter()
+            .zip(gains1.iter())
+            .map(|(&v, &g)| v * g)
+            .collect();
+        let peaks = channel_true_peaks(&out, &phases);
+        (out, peaks)
+    });
 
     let mut post_linked = vec![0.0f64; frames];
     let mut post_max = 0.0f64;
@@ -1289,25 +1281,19 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
     let mut final_channels: Vec<Vec<f64>> = pass1.into_iter().map(|(c, _)| c).collect();
 
     if post_max > ceiling * 0.995 {
-        let gains2 =
-            compute_linked_gains(&post_linked, guard_ceiling, lookahead, attack, release);
-        let (pass2, _) = parallel_map(
-            &topology,
-            "audio-limit-refine",
-            &channels,
-            |&index| {
-                let out: Vec<f64> = final_channels[index]
-                    .iter()
-                    .zip(gains2.iter())
-                    .map(|(&v, &g)| v * g)
-                    .collect();
-                let pk = channel_true_peaks(&out, &phases)
-                    .iter()
-                    .copied()
-                    .fold(0.0f64, f64::max);
-                (out, pk)
-            },
-        );
+        let gains2 = compute_linked_gains(&post_linked, guard_ceiling, lookahead, attack, release);
+        let (pass2, _) = parallel_map(&topology, "audio-limit-refine", &channels, |&index| {
+            let out: Vec<f64> = final_channels[index]
+                .iter()
+                .zip(gains2.iter())
+                .map(|(&v, &g)| v * g)
+                .collect();
+            let pk = channel_true_peaks(&out, &phases)
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max);
+            (out, pk)
+        });
         post_max = pass2.iter().map(|(_, pk)| *pk).fold(0.0f64, f64::max);
         final_channels = pass2.into_iter().map(|(c, _)| c).collect();
     }
@@ -1472,7 +1458,14 @@ impl SpeechFrontEnd {
         let presence = (settings.presence_frequency > 0.0
             && settings.presence_frequency < rate / 2.0
             && settings.presence_gain != 0.0)
-            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+            .then(|| {
+                Section::peaking(
+                    settings.presence_frequency,
+                    1.0,
+                    settings.presence_gain,
+                    rate,
+                )
+            });
         Self {
             rumble,
             hum,
@@ -1507,7 +1500,14 @@ impl SpeechFrontEnd {
         let presence = (settings.presence_frequency > 0.0
             && settings.presence_frequency < nyquist
             && settings.presence_gain != 0.0)
-            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+            .then(|| {
+                Section::peaking(
+                    settings.presence_frequency,
+                    1.0,
+                    settings.presence_gain,
+                    rate,
+                )
+            });
         Ok(Self {
             rumble,
             hum,
@@ -1821,12 +1821,12 @@ pub fn mix(tracks: &[AudioTrack], indices: &[usize], request: &MixRequest) -> R<
         let smoothing = if wanted < ducking { attack } else { release };
         ducking += smoothing * (wanted - ducking);
         for channel in 0..channels {
-            let mut sample = f64::from(main_track.soundtrack.samples[frame * channels + channel])
-                * main_gain;
+            let mut sample =
+                f64::from(main_track.soundtrack.samples[frame * channels + channel]) * main_gain;
             for (secondary, length) in &secondaries {
                 if frame < *length {
-                    sample += f64::from(secondary[frame * channels + channel]) * secondary_gain
-                        * ducking;
+                    sample +=
+                        f64::from(secondary[frame * channels + channel]) * secondary_gain * ducking;
                 }
             }
             samples[frame * channels + channel] = sample as f32;
@@ -2032,7 +2032,14 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
         let need_bytes = take_frames * frame_bytes;
         take(&mut file, &mut buf[..need_bytes])?;
         bytes_read += need_bytes as u64;
-        decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
+        decode_samples_into(
+            &buf[..need_bytes],
+            channels,
+            bits,
+            code,
+            stride,
+            &mut samples,
+        );
         remaining -= take_frames;
     }
     Ok((Soundtrack::new(rate, channels, samples), bytes_read))
@@ -2076,16 +2083,11 @@ fn decode_samples_into(
                     };
                     value as f32 / 8388608.0
                 }
-                (1, 32) => i32::from_le_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                ]) as f32
-                    / 2147483648.0,
-                (3, 32) => {
-                    f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+                (1, 32) => {
+                    i32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]) as f32
+                        / 2147483648.0
                 }
+                (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
                 (3, 64) => f64::from_le_bytes([
                     body[at],
                     body[at + 1],
@@ -2161,13 +2163,10 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
                     };
                     value as f32 / 8388608.0
                 }
-                (1, 32) => i32::from_le_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                ]) as f32
-                    / 2147483648.0,
+                (1, 32) => {
+                    i32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]) as f32
+                        / 2147483648.0
+                }
                 (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
                 (3, 64) => f64::from_le_bytes([
                     body[at],
@@ -2236,16 +2235,18 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
         for channel in 0..track.channels {
             let value = track.samples[frame * track.channels + channel].clamp(-1.0, 1.0);
             match format {
-                WaveFormat::Pcm16 => out
-                    .extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes()),
+                WaveFormat::Pcm16 => {
+                    out.extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes())
+                }
                 WaveFormat::Pcm24 => {
                     let value = (value * 8388607.0).round() as i32;
                     out.push((value & 0xff) as u8);
                     out.push(((value >> 8) & 0xff) as u8);
                     out.push(((value >> 16) & 0xff) as u8);
                 }
-                WaveFormat::Pcm32 => out
-                    .extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes()),
+                WaveFormat::Pcm32 => {
+                    out.extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes())
+                }
                 WaveFormat::Float32 => out.extend_from_slice(&value.to_le_bytes()),
             }
         }
@@ -2265,9 +2266,7 @@ mod tests {
     fn tone(seconds: f64, frequency: f64, amplitude: f64) -> Vec<f32> {
         let count = (RATE as f64 * seconds).round() as usize;
         (0..count)
-            .map(|i| {
-                (amplitude * (TWO_PI * frequency * i as f64 / RATE as f64).sin()) as f32
-            })
+            .map(|i| (amplitude * (TWO_PI * frequency * i as f64 / RATE as f64).sin()) as f32)
             .collect()
     }
 
@@ -2390,7 +2389,10 @@ mod tests {
         assert_eq!(five.weight(2), 1.0);
         assert!((five.weight(4) - SURROUND_WEIGHT).abs() < 1e-12);
         assert_eq!(five.weight(3), 0.0);
-        assert_eq!(ChannelLayout::from_channels(6), Some(ChannelLayout::surround_five()));
+        assert_eq!(
+            ChannelLayout::from_channels(6),
+            Some(ChannelLayout::surround_five())
+        );
         assert_eq!(ChannelLayout::from_channels(9), None);
     }
 
@@ -2407,12 +2409,16 @@ mod tests {
     #[test]
     fn a_known_tone_measures_at_the_published_loudness() {
         let one = tone(3.0, 1000.0, 1.0);
-        let mono = measure(&track(vec![one.clone()])).integrated.expect("measured");
+        let mono = measure(&track(vec![one.clone()]))
+            .integrated
+            .expect("measured");
         assert!(
             (mono - (-3.04575)).abs() < 1e-3,
             "a 0 dBFS 1 kHz tone in mono measures {mono}"
         );
-        let stereo = measure(&track(vec![one.clone(), one])).integrated.expect("measured");
+        let stereo = measure(&track(vec![one.clone(), one]))
+            .integrated
+            .expect("measured");
         assert!(
             (stereo - (-0.03545)).abs() < 1e-3,
             "the same tone in stereo measures {stereo}"
@@ -2428,8 +2434,12 @@ mod tests {
     #[test]
     fn stereo_measures_three_decibels_above_mono() {
         let one = tone(3.0, 1000.0, 1.0);
-        let mono = measure(&track(vec![one.clone()])).integrated.expect("measured");
-        let stereo = measure(&track(vec![one.clone(), one])).integrated.expect("measured");
+        let mono = measure(&track(vec![one.clone()]))
+            .integrated
+            .expect("measured");
+        let stereo = measure(&track(vec![one.clone(), one]))
+            .integrated
+            .expect("measured");
         // Two identical fronts carry twice the energy, which is three
         // decibels, and the measurement says so.
         assert!((stereo - mono - 3.0103).abs() < 0.01);
@@ -2539,7 +2549,14 @@ mod tests {
         let centre = tone(0.1, 1000.0, 1.0);
         let zero = vec![0.0f32; left.len()];
         // 5.1: L R C LFE Ls Rs, with only the fronts and the centre active.
-        let source = track(vec![left.clone(), zero.clone(), centre.clone(), zero.clone(), zero.clone(), zero]);
+        let source = track(vec![
+            left.clone(),
+            zero.clone(),
+            centre.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero,
+        ]);
         let folded = downmix(&source, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
         assert_eq!(folded.channels, 2);
         for frame in 0..folded.frames() {
@@ -2571,7 +2588,11 @@ mod tests {
             back.clone(),
             zero,
         ]);
-        let folded = downmix(&source, DownmixTarget::SurroundFive, LowFrequencyRouting::Drop);
+        let folded = downmix(
+            &source,
+            DownmixTarget::SurroundFive,
+            LowFrequencyRouting::Drop,
+        );
         assert_eq!(folded.channels, 6);
         for frame in 0..folded.frames() {
             // The back left lands in the surround left at minus three
@@ -2638,7 +2659,11 @@ mod tests {
         }
         // Routed to the surrounds, and a stereo target has none, so it goes
         // nowhere rather than into the fronts.
-        let nowhere = downmix(&source, DownmixTarget::Stereo, LowFrequencyRouting::ToSurround);
+        let nowhere = downmix(
+            &source,
+            DownmixTarget::Stereo,
+            LowFrequencyRouting::ToSurround,
+        );
         assert!(nowhere.samples.iter().all(|value| value.abs() < 1e-6));
     }
 
@@ -2654,7 +2679,11 @@ mod tests {
             zero.clone(),
             sig.clone(),
         ]);
-        let folded_50 = downmix(&five_zero_rs, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        let folded_50 = downmix(
+            &five_zero_rs,
+            DownmixTarget::Stereo,
+            LowFrequencyRouting::Drop,
+        );
         let l_max = folded_50
             .channel(0)
             .iter()
@@ -2679,11 +2708,18 @@ mod tests {
             zero.clone(),
             zero.clone(),
         ]);
-        let folded_bc = downmix(&six_one_bc, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        let folded_bc = downmix(
+            &six_one_bc,
+            DownmixTarget::Stereo,
+            LowFrequencyRouting::Drop,
+        );
         for f in 0..folded_bc.frames() {
             let l = folded_bc.samples[f * 2];
             let r = folded_bc.samples[f * 2 + 1];
-            assert!((l - r).abs() < 1e-6, "6.1 BackCenter asymmetric at {f}: L={l}, R={r}");
+            assert!(
+                (l - r).abs() < 1e-6,
+                "6.1 BackCenter asymmetric at {f}: L={l}, R={r}"
+            );
             assert!((f64::from(l) - 0.5 * f64::from(sig[f])).abs() < 1e-5);
         }
 
@@ -2697,7 +2733,11 @@ mod tests {
             zero.clone(),
             sig.clone(),
         ]);
-        let folded_rs = downmix(&six_one_rs, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        let folded_rs = downmix(
+            &six_one_rs,
+            DownmixTarget::Stereo,
+            LowFrequencyRouting::Drop,
+        );
         assert!(folded_rs.channel(0).iter().all(|v| v.abs() < 1e-6));
         let r_rs = folded_rs
             .channel(1)
@@ -2907,7 +2947,10 @@ mod tests {
         let loud_after = rms_of(&cleaned[RATE as usize..2 * RATE as usize]);
         let quiet_before = rms_of(&signal[3 * RATE as usize..]);
         let quiet_after = rms_of(&cleaned[5 * RATE as usize..]);
-        assert!((loud_after - 0.3536).abs() < 0.02, "loud measures {loud_after}");
+        assert!(
+            (loud_after - 0.3536).abs() < 0.02,
+            "loud measures {loud_after}"
+        );
         assert!(
             quiet_after < quiet_before * 0.1,
             "quiet measures {quiet_after} against {quiet_before}"
@@ -2945,8 +2988,7 @@ mod tests {
         ] {
             let signal: Vec<f32> = (0..RATE as usize)
                 .map(|i| {
-                    (amplitude
-                        * (TWO_PI * frequency * i as f64 / RATE as f64 + phase).sin()) as f32
+                    (amplitude * (TWO_PI * frequency * i as f64 / RATE as f64 + phase).sin()) as f32
                 })
                 .collect();
             let mut copy = signal.clone();
@@ -2998,12 +3040,7 @@ mod tests {
         // The peaks stay under the ceiling and the limiter never had to act.
         assert!(!report.limited);
         assert!(report.after.max_true_peak < -1.0);
-        assert!(
-            finished
-                .samples
-                .iter()
-                .all(|value| value.abs() <= 1.0)
-        );
+        assert!(finished.samples.iter().all(|value| value.abs() <= 1.0));
     }
 
     #[test]
@@ -3023,12 +3060,7 @@ mod tests {
         assert!(report.after.sample_peak <= 0.0);
         assert!(report.after.max_true_peak < 5.5);
         assert!(report.after.max_true_peak > -12.0);
-        assert!(
-            finished
-                .samples
-                .iter()
-                .all(|value| value.abs() <= 1.0)
-        );
+        assert!(finished.samples.iter().all(|value| value.abs() <= 1.0));
     }
 
     #[test]
@@ -3077,7 +3109,10 @@ mod tests {
         assert_eq!(finished.channels, 2);
         assert_eq!(finished.frames(), source.frames());
         let after = report.after.integrated.expect("measured after");
-        assert!((after - (-23.0)).abs() < 0.5, "the finished pass measures {after}");
+        assert!(
+            (after - (-23.0)).abs() < 0.5,
+            "the finished pass measures {after}"
+        );
     }
 
     #[test]
@@ -3165,10 +3200,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let script = format!(
-                "#!/bin/sh\nprintf started > '{}'\nexit 1\n",
-                mark.display()
-            );
+            let script = format!("#!/bin/sh\nprintf started > '{}'\nexit 1\n", mark.display());
             std::fs::write(path, script).expect("decoy");
             let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
             permissions.set_mode(0o755);
@@ -3176,8 +3208,10 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let script =
-                format!("@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n", mark.display());
+            let script = format!(
+                "@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n",
+                mark.display()
+            );
             std::fs::write(path.with_extension("bat"), script).expect("decoy");
         }
         #[cfg(not(any(unix, windows)))]
@@ -3237,10 +3271,7 @@ mod tests {
             .status()
             .expect("child");
         assert!(status.success(), "the mastering did not finish");
-        assert!(
-            !mark.exists(),
-            "the mastering started an external program"
-        );
+        assert!(!mark.exists(), "the mastering started an external program");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

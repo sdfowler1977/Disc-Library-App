@@ -483,8 +483,8 @@ fn region_banding_score(plane: &[u8], width: usize, x0: usize, y0: usize, size: 
     let mean_step = f64::from(contour_total) / contours as f64;
     let level = f64::from(level_total) / (size * size) as f64;
     let just_noticeable = BAND_FLOOR_STEP + BAND_WEBER_STEP * level;
-    let visibility = ((mean_step / just_noticeable - 1.0) / (BAND_FULL_VISIBILITY - 1.0))
-        .clamp(0.0, 1.0);
+    let visibility =
+        ((mean_step / just_noticeable - 1.0) / (BAND_FULL_VISIBILITY - 1.0)).clamp(0.0, 1.0);
     share * visibility
 }
 
@@ -514,8 +514,7 @@ pub fn banding_score(y: &[u8], width: usize, height: usize) -> f64 {
     let mut plane_width = width;
     let mut plane_height = height;
     for scale in 1..BAND_SCALES {
-        let (next, next_width, next_height) =
-            area_average(&plane, plane_width, plane_height, 2);
+        let (next, next_width, next_height) = area_average(&plane, plane_width, plane_height, 2);
         if next_width < 2 || next_height < 2 {
             break;
         }
@@ -532,13 +531,8 @@ pub fn banding_score(y: &[u8], width: usize, height: usize) -> f64 {
                     continue;
                 }
                 let at = row * columns + column;
-                strongest[at] = strongest[at].max(region_banding_score(
-                    &plane,
-                    plane_width,
-                    x0,
-                    y0,
-                    size,
-                ));
+                strongest[at] =
+                    strongest[at].max(region_banding_score(&plane, plane_width, x0, y0, size));
             }
         }
     }
@@ -680,9 +674,7 @@ fn summed_area(plane: &[f64], width: usize, height: usize) -> Vec<f64> {
 /// The sum of the rectangle whose corners are `(x0, y0)` and `(x1, y1)`, both
 /// included.
 fn rectangle_sum(table: &[f64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
-    table[(y1 + 1) * stride + x1 + 1]
-        - table[y0 * stride + x1 + 1]
-        - table[(y1 + 1) * stride + x0]
+    table[(y1 + 1) * stride + x1 + 1] - table[y0 * stride + x1 + 1] - table[(y1 + 1) * stride + x0]
         + table[y0 * stride + x0]
 }
 
@@ -710,9 +702,7 @@ fn plane_similarity(
     let radius = PERCEPTUAL_WINDOW / 2;
     let first = (SSIM_K1 * dynamic_range) * (SSIM_K1 * dynamic_range);
     let second = (SSIM_K2 * dynamic_range) * (SSIM_K2 * dynamic_range);
-    let squares = |plane: &[f64]| -> Vec<f64> {
-        plane.iter().map(|value| value * value).collect()
-    };
+    let squares = |plane: &[f64]| -> Vec<f64> { plane.iter().map(|value| value * value).collect() };
     let cross: Vec<f64> = reference
         .iter()
         .zip(test.iter())
@@ -732,14 +722,15 @@ fn plane_similarity(
             let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as f64;
             let mean_reference = rectangle_sum(&reference_sum, stride, x0, y0, x1, y1) / count;
             let mean_test = rectangle_sum(&test_sum, stride, x0, y0, x1, y1) / count;
-            let variance_reference =
-                rectangle_sum(&reference_square, stride, x0, y0, x1, y1) / count
-                    - mean_reference * mean_reference;
+            let variance_reference = rectangle_sum(&reference_square, stride, x0, y0, x1, y1)
+                / count
+                - mean_reference * mean_reference;
             let variance_test =
                 rectangle_sum(&test_square, stride, x0, y0, x1, y1) / count - mean_test * mean_test;
-            let covariance =
-                rectangle_sum(&cross_sum, stride, x0, y0, x1, y1) / count - mean_reference * mean_test;
-            let numerator = (2.0 * mean_reference * mean_test + first) * (2.0 * covariance + second);
+            let covariance = rectangle_sum(&cross_sum, stride, x0, y0, x1, y1) / count
+                - mean_reference * mean_test;
+            let numerator =
+                (2.0 * mean_reference * mean_test + first) * (2.0 * covariance + second);
             let denominator = (mean_reference * mean_reference + mean_test * mean_test + first)
                 * (variance_reference + variance_test + second);
             total += numerator / denominator;
@@ -779,7 +770,8 @@ fn average_planes(planes: &[Vec<f64>; 3], width: usize, height: usize) -> [Vec<f
         for row in 0..new_height {
             for column in 0..new_width {
                 let at = row * 2 * width + column * 2;
-                let total = source[at] + source[at + 1] + source[at + width] + source[at + width + 1];
+                let total =
+                    source[at] + source[at + 1] + source[at + width] + source[at + width + 1];
                 average.push(total / 4.0);
             }
         }
@@ -826,13 +818,14 @@ fn perceptual_score(
                 OPPONENT_RANGE
             };
             level_structural += XYB_PLANE_WEIGHTS[plane]
-                * (1.0 - plane_similarity(
-                    &reference_planes[plane],
-                    &test_planes[plane],
-                    level_width,
-                    level_height,
-                    dynamic_range,
-                ));
+                * (1.0
+                    - plane_similarity(
+                        &reference_planes[plane],
+                        &test_planes[plane],
+                        level_width,
+                        level_height,
+                        dynamic_range,
+                    ));
             let reference_energy =
                 high_pass_energy(&reference_planes[plane], level_width, level_height);
             let test_energy = high_pass_energy(&test_planes[plane], level_width, level_height);
@@ -972,7 +965,8 @@ pub fn busy_scene(width: usize, height: usize, frame: usize) -> SceneFrame {
     for py in 0..height {
         for px in 0..width {
             // A moving diagonal ramp gives the motion search real work.
-            let base = 40 + ((px + shift) * 120 / width.max(1)) + ((py + shift / 2) * 60 / height.max(1));
+            let base =
+                40 + ((px + shift) * 120 / width.max(1)) + ((py + shift / 2) * 60 / height.max(1));
             // A field of small shapes that move with the frame.
             let cell_x = (px + shift) / 5;
             let cell_y = (py + shift / 2) / 5;
@@ -1067,14 +1061,9 @@ pub fn encode_scene_to_mp4(
         let frame = scene(width, height, index);
         source.push(frame.clone());
         let pts = (index as u64 * 1_000_000) / u64::from(fps);
-        for (compressed, _) in encoder.encode_picture(
-            &topology,
-            &frame.y,
-            &frame.u,
-            &frame.v,
-            pts,
-            index == 0,
-        ) {
+        for (compressed, _) in
+            encoder.encode_picture(&topology, &frame.y, &frame.u, &frame.v, pts, index == 0)
+        {
             writer.write_video_sample_at(
                 &compressed.avcc_sample,
                 compressed.keyframe,
@@ -1130,8 +1119,8 @@ pub fn encode_scene_to_mp4(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::h264::RateControlMode;
+    use super::*;
 
     #[test]
     fn a_picture_against_itself_is_perfect() {
@@ -1162,7 +1151,8 @@ mod tests {
                 let left = blurred[py * 64 + px.saturating_sub(1)];
                 let right = blurred[py * 64 + (px + 1).min(63)];
                 let here = blurred[py * 64 + px];
-                blurred[py * 64 + px] = ((u16::from(left) + u16::from(here) + u16::from(right)) / 3) as u8;
+                blurred[py * 64 + px] =
+                    ((u16::from(left) + u16::from(here) + u16::from(right)) / 3) as u8;
             }
         }
         let soft_frame = SceneFrame {
@@ -1203,7 +1193,8 @@ mod tests {
             for column in 0..width {
                 let across = column as f64 / (width.max(1) - 1) as f64;
                 let down = row as f64 / (height.max(1) - 1) as f64;
-                plane[row * width + column] = (first + (last - first) * (across + down) / 2.0) as u8;
+                plane[row * width + column] =
+                    (first + (last - first) * (across + down) / 2.0) as u8;
             }
         }
         plane
@@ -1268,7 +1259,10 @@ mod tests {
             dark_score > bright_score + 0.1,
             "a dark gradient banded at {dark_score:.3} against {bright_score:.3} bright"
         );
-        assert!(dark_score > 0.2, "the dark gradient scored only {dark_score:.3}");
+        assert!(
+            dark_score > 0.2,
+            "the dark gradient scored only {dark_score:.3}"
+        );
     }
 
     #[test]
@@ -1309,7 +1303,6 @@ mod tests {
         let flat = vec![100u8; 64 * 64];
         assert!(blocking_index(&flat, 64, 64) < 0.01);
     }
-
 
     /// The gate the busy scene has to clear.
     ///
@@ -1370,7 +1363,8 @@ mod tests {
 
     #[test]
     fn the_busy_scene_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join(format!("disc-quality-busy-gate-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("disc-quality-busy-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("busy.mp4");
@@ -1396,7 +1390,8 @@ mod tests {
 
     #[test]
     fn the_dark_scene_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join(format!("disc-quality-dark-gate-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("disc-quality-dark-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("dark.mp4");
@@ -1449,7 +1444,8 @@ mod tests {
 
     #[test]
     fn a_file_with_pictures_that_wait_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join(format!("disc-quality-busy-waiting-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("disc-quality-busy-waiting-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("busy-waiting.mp4");
@@ -1470,7 +1466,9 @@ mod tests {
             run.report.perceptual_p01,
             run.report.mean_perceptual
         );
-        busy_gate().check(&run.report, "busy with pictures that wait").expect("busy gate");
+        busy_gate()
+            .check(&run.report, "busy with pictures that wait")
+            .expect("busy gate");
 
         // The file says when each picture is shown, so the pictures come back
         // in the order they were meant to be seen.
@@ -1487,14 +1485,8 @@ mod tests {
 
     /// The packed colour of one picture of a scene.
     fn colour_of(scene: &SceneFrame, width: usize, height: usize) -> Vec<u8> {
-        crate::media_pipeline::color::yuv420p_to_rgb24(
-            &scene.y,
-            &scene.u,
-            &scene.v,
-            width,
-            height,
-        )
-        .expect("colour")
+        crate::media_pipeline::color::yuv420p_to_rgb24(&scene.y, &scene.u, &scene.v, width, height)
+            .expect("colour")
     }
 
     /// Take `passes` three-sample averages over a packed colour picture, which
@@ -1510,8 +1502,7 @@ mod tests {
                         let left = current[(row * width + column.saturating_sub(1)) * 3 + channel];
                         let right =
                             current[(row * width + (column + 1).min(width - 1)) * 3 + channel];
-                        let total =
-                            u16::from(left) + u16::from(current[at]) + u16::from(right);
+                        let total = u16::from(left) + u16::from(current[at]) + u16::from(right);
                         next[at] = (total / 3) as u8;
                     }
                 }
@@ -1579,7 +1570,8 @@ mod tests {
         let grey = reference
             .chunks_exact(3)
             .flat_map(|pixel| {
-                let luma = (u32::from(pixel[0]) * 299 + u32::from(pixel[1]) * 587
+                let luma = (u32::from(pixel[0]) * 299
+                    + u32::from(pixel[1]) * 587
                     + u32::from(pixel[2]) * 114)
                     / 1000;
                 [luma as u8, luma as u8, luma as u8]
@@ -1637,8 +1629,8 @@ mod tests {
             config.rate_control = RateControlMode::Cqp { qp };
             config.qp_min = qp;
             config.qp_max = qp;
-            let run = encode_scene_to_mp4(&busy_scene, 6, width, height, config, &target)
-                .expect("run");
+            let run =
+                encode_scene_to_mp4(&busy_scene, 6, width, height, config, &target).expect("run");
             assert_eq!(run.decoded.len(), 6);
             eprintln!(
                 "{name} qp={qp} mean_psnr={:.2} p01_ssim={:.4} perceptual_p01={:.2} mean_perceptual={:.2} banding_p99={:.3}",

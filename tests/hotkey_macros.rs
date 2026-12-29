@@ -9,8 +9,8 @@
 mod hotkey_macros;
 
 use hotkey_macros::{
-    Binding, Engine, FORMAT_MARKER, KeyEvent, KeyStroke, Macro, MacroStep, Modifier, Operation,
-    Profile, RuleTrigger, SceneObservation, SceneRule,
+    Binding, Engine, KeyEvent, KeyStroke, Macro, MacroStep, Modifier, Operation, Profile,
+    RuleTrigger, SceneObservation, SceneRule, FORMAT_MARKER,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -113,7 +113,10 @@ fn key_strokes_normalize_modifiers_and_case_fold_keys() {
     );
 
     // The constructor sorts and deduplicates the modifier set.
-    let built = KeyStroke::new(&[Modifier::Super, Modifier::Control, Modifier::Control], "F9");
+    let built = KeyStroke::new(
+        &[Modifier::Super, Modifier::Control, Modifier::Control],
+        "F9",
+    );
     assert_eq!(built.to_string(), "control+super+f9");
     assert_eq!(built.modifiers(), &[Modifier::Control, Modifier::Super]);
     assert_eq!(built.key(), "f9");
@@ -201,10 +204,7 @@ fn a_hotkey_can_be_rebound_and_removed() {
         (hit.is_some(), ops)
     };
 
-    assert_eq!(
-        fires(&eng, "f5"),
-        (true, vec![Operation::ToggleRecording])
-    );
+    assert_eq!(fires(&eng, "f5"), (true, vec![Operation::ToggleRecording]));
 
     // Rebinding the same stroke replaces the operation.
     profile.bindings[0].operation = Operation::ToggleStreaming;
@@ -436,7 +436,10 @@ fn profiles_refuse_inconsistent_configurations() {
             "r",
             1,
             "S",
-            RuleTrigger::ScheduledWindow { start: 0, end: 1440 },
+            RuleTrigger::ScheduledWindow {
+                start: 0,
+                end: 1440,
+            },
             0,
             0,
         )],
@@ -696,7 +699,14 @@ fn audio_thresholds_latch_between_their_two_levels() {
 
 #[test]
 fn idle_rules_fire_once_the_idle_timer_passes() {
-    let r = rule("r", 1, "Away", RuleTrigger::IdleAtLeast { millis: 5000 }, 0, 0);
+    let r = rule(
+        "r",
+        1,
+        "Away",
+        RuleTrigger::IdleAtLeast { millis: 5000 },
+        0,
+        0,
+    );
     let mut eng = engine(Profile {
         rules: vec![r],
         ..Default::default()
@@ -869,7 +879,12 @@ fn profiles_round_trip_through_the_persisted_file() {
     // The atomic part file is consumed by the rename; none is left behind.
     let mut leftovers = 0;
     for entry in fs::read_dir(temp.path()).unwrap() {
-        if entry.unwrap().file_name().to_string_lossy().contains(".part") {
+        if entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".part")
+        {
             leftovers += 1;
         }
     }
@@ -897,19 +912,8 @@ fn assert_no_identity_keys(value: &Value) {
             for (key, item) in map {
                 let lower = key.to_lowercase();
                 for token in [
-                    "user",
-                    "host",
-                    "machine",
-                    "author",
-                    "creator",
-                    "owner",
-                    "path",
-                    "home",
-                    "date",
-                    "stamp",
-                    "serial",
-                    "uuid",
-                    "time",
+                    "user", "host", "machine", "author", "creator", "owner", "path", "home",
+                    "date", "stamp", "serial", "uuid", "time",
                 ] {
                     assert!(
                         !lower.contains(token),
@@ -931,7 +935,14 @@ fn assert_no_identity_keys(value: &Value) {
 #[test]
 fn a_newer_file_with_unknown_fields_still_loads() {
     let profile = Profile {
-        rules: vec![rule("r", 1, "S", RuleTrigger::IdleAtLeast { millis: 1000 }, 0, 0)],
+        rules: vec![rule(
+            "r",
+            1,
+            "S",
+            RuleTrigger::IdleAtLeast { millis: 1000 },
+            0,
+            0,
+        )],
         ..Default::default()
     };
     let temp = TempDir::new("forward");
@@ -993,7 +1004,11 @@ fn saving_a_different_profile_replaces_the_stored_one_wholesale() {
     assert_eq!(Profile::load(&path).unwrap(), other);
     for entry in fs::read_dir(temp.path()).unwrap() {
         assert!(
-            !entry.unwrap().file_name().to_string_lossy().contains(".part"),
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".part"),
             "a part file survived the rename"
         );
     }

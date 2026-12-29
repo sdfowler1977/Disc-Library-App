@@ -79,8 +79,7 @@ pub fn read_volume_label(image: &Path) -> R<String> {
 
 /// Reads one image's ISO9660 primary volume descriptor sector.
 fn read_pvd_sector(image: &Path) -> R<[u8; 2048]> {
-    let mut file =
-        File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
+    let mut file = File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
     file.seek(SeekFrom::Start(PVD_OFFSET))
         .map_err(|e| format!("Seek {}: {e}", image.display()))?;
     let mut sector = [0u8; 2048];
@@ -208,8 +207,7 @@ pub fn playback_tags(tags: &MediaTags) -> Vec<PlaybackTag> {
 /// state the same fingerprint and an image that differs anywhere states a
 /// different one.
 pub fn image_fingerprint(image: &Path) -> R<String> {
-    let mut file =
-        File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
+    let mut file = File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
@@ -496,9 +494,7 @@ fn strip_pressing_tokens(words: &mut Vec<String>) {
             words.pop();
             continue;
         }
-        if core.starts_with('D')
-            && core.len() > 1
-            && core[1..].bytes().all(|b| b.is_ascii_digit())
+        if core.starts_with('D') && core.len() > 1 && core[1..].bytes().all(|b| b.is_ascii_digit())
         {
             words.pop();
             continue;
@@ -1014,7 +1010,11 @@ impl DiscIdentity {
             })
             .collect();
         let duration = (feature.duration_ms > 0).then_some(feature.duration_ms);
-        Ok((Some(feature.title_number), duration, self.chapter_titles(&inputs)))
+        Ok((
+            Some(feature.title_number),
+            duration,
+            self.chapter_titles(&inputs),
+        ))
     }
 
     /// The playback-only metadata the disc contributes to an output
@@ -1055,7 +1055,8 @@ mod tests {
     /// A unique scratch directory, named so that concurrent test runs
     /// never share one.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-identity-{}-{}", name, crate::queue::id()));
+        let dir =
+            std::env::temp_dir().join(format!("disc-identity-{}-{}", name, crate::queue::id()));
         fs::create_dir_all(&dir).expect("create scratch");
         dir
     }
@@ -1475,9 +1476,18 @@ mod tests {
     #[test]
     fn unnamed_chapters_draw_numbered_labels() {
         let chapters = vec![
-            ChapterInput { name: None, start_ms: None },
-            ChapterInput { name: None, start_ms: None },
-            ChapterInput { name: None, start_ms: None },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
         ];
         let map = chapter_map("The Show - S02E05", &chapters);
         assert_eq!(map.feature, "The Show - S02E05");
@@ -1495,7 +1505,10 @@ mod tests {
                 name: Some("  The   Pilot ".into()),
                 start_ms: None,
             },
-            ChapterInput { name: None, start_ms: None },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
         ];
         let map = chapter_map("Show", &chapters);
         let labels: Vec<&str> = map.chapters.iter().map(|c| c.label.as_str()).collect();
@@ -1547,8 +1560,14 @@ mod tests {
                 name: Some("Chapter 02".into()),
                 start_ms: None,
             },
-            ChapterInput { name: None, start_ms: None },
-            ChapterInput { name: None, start_ms: None },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
+            ChapterInput {
+                name: None,
+                start_ms: None,
+            },
         ];
         let map = chapter_map("Show", &chapters);
         let labels: Vec<&str> = map.chapters.iter().map(|c| c.label.as_str()).collect();
@@ -1864,11 +1883,7 @@ mod tests {
             ifo::build_vmg_ifo(&[spec.clone()], &[]),
         )
         .expect("write VMG IFO");
-        fs::write(
-            video_ts.join("VTS_01_0.IFO"),
-            ifo::build_vts_ifo(&spec),
-        )
-        .expect("write VTS IFO");
+        fs::write(video_ts.join("VTS_01_0.IFO"), ifo::build_vts_ifo(&spec)).expect("write VTS IFO");
 
         let identity = read_disc_identity(&dir, "THE SHOW S02E05 PILOT").expect("identity");
         let tags = identity.container_tags();
@@ -1894,7 +1909,11 @@ mod tests {
         fs::write(&blank_path, &blank).unwrap();
         let meta = read_volume_metadata(&blank_path).expect("blank iso metadata");
         assert_eq!(meta.label, "PLAIN_DISC");
-        assert!(meta.provenance.is_empty(), "blank ISO must report no provenance: {:?}", meta.provenance);
+        assert!(
+            meta.provenance.is_empty(),
+            "blank ISO must report no provenance: {:?}",
+            meta.provenance
+        );
 
         let partial_path = dir.join("partial.iso");
         let mut partial = blank.clone();
@@ -1906,11 +1925,13 @@ mod tests {
         let meta = read_volume_metadata(&partial_path).expect("partial iso metadata");
         assert_eq!(meta.provenance, vec!["publisher", "application"]);
 
-        assert!(provenance_keys(&[
-            pair("publisher", ""),
-            pair("preparer", "   "),
-            pair("application", "RealApp"),
-        ]) == vec!["application"]);
+        assert!(
+            provenance_keys(&[
+                pair("publisher", ""),
+                pair("preparer", "   "),
+                pair("application", "RealApp"),
+            ]) == vec!["application"]
+        );
         remove(&dir);
     }
 }

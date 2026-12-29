@@ -238,9 +238,9 @@ const BASE_LEVELS: [i32; 64] = {
 
 /// The order the coefficients are read in.
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 /// The cosine table of the transform.
@@ -266,11 +266,7 @@ fn forward_dct(block: &[u16], cos: &[[f64; 8]; 8]) -> [f64; 64] {
             for x in 0..8 {
                 sum += block[y * 8 + x] as f64 * cos[u][x];
             }
-            rows[y * 8 + u] = if u == 0 {
-                sum * FRAC_1_SQRT_2
-            } else {
-                sum
-            };
+            rows[y * 8 + u] = if u == 0 { sum * FRAC_1_SQRT_2 } else { sum };
         }
     }
     let mut out = [0.0f64; 64];
@@ -766,8 +762,8 @@ impl DnxhrEncoder {
             return None;
         }
         let shift = self.books.level_shift;
-        let exact = (((target as i64) << shift) - bias as i64 - (scale as i64 >> 1))
-            / (2 * scale as i64);
+        let exact =
+            (((target as i64) << shift) - bias as i64 - (scale as i64 >> 1)) / (2 * scale as i64);
         if exact < 1 {
             return None;
         }
@@ -807,10 +803,7 @@ impl DnxhrEncoder {
     /// so the top bit of the field carries the direction.
     fn write_difference(&self, writer: &mut BitWriter, difference: i32) {
         if difference == 0 {
-            writer.put(
-                self.books.dc_codes[0] as u32,
-                self.books.dc_bits[0] as u32,
-            );
+            writer.put(self.books.dc_codes[0] as u32, self.books.dc_bits[0] as u32);
             return;
         }
         let magnitude = difference.unsigned_abs() as u64;

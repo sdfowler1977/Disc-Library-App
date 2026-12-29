@@ -1,11 +1,8 @@
 //! Thin Win32 window, GDI text and native shell picker. No web view or GUI framework.
 #![allow(non_snake_case)]
 use disc_os_ffi::platform_win as ffi;
-use std::{
-    path::PathBuf,
-    sync::atomic::Ordering,
-};
 pub use disc_os_ffi::platform_win::{Msg, Rect, H, QUIT};
+use std::{path::PathBuf, sync::atomic::Ordering};
 
 pub fn wide(s: &str) -> Vec<u16> {
     ffi::wide(s)
@@ -126,13 +123,8 @@ pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
     }
     let sw = ffi::system_metric(0).max(1) as u32;
     let sh = ffi::system_metric(1).max(1) as u32;
-    let (cw, ch) = crate::layout_scaling::fit_gui_window(
-        target_w.max(1),
-        target_h.max(1),
-        sw,
-        sh,
-        margin,
-    );
+    let (cw, ch) =
+        crate::layout_scaling::fit_gui_window(target_w.max(1), target_h.max(1), sw, sh, margin);
     ffi::set_window_size(win, cw.max(1) as i32, ch.max(1) as i32, 0xcf0000);
 }
 pub fn focus_window(win: H) {
@@ -278,9 +270,10 @@ impl Canvas {
         {
             let ht = self.px(size).max(9);
             let weight = if bold { 620 } else { 400 };
-            let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
-                ffi::create_font(-ht, weight, &wide("Segoe UI"))
-            });
+            let font = *self
+                .fonts
+                .entry((ht, weight))
+                .or_insert_with(|| ffi::create_font(-ht, weight, &wide("Segoe UI")));
             let prev = ffi::select_object(self.dc, font);
             ffi::set_text_color(self.dc, color.swap_bytes() >> 8);
             let mut r = Rect {
@@ -298,11 +291,17 @@ impl Canvas {
     pub fn text_size(&mut self, s: &str, w: i32, size: i32, bold: bool) -> (i32, i32) {
         let ht = self.px(size).max(9);
         let weight = if bold { 620 } else { 400 };
-        let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
-            ffi::create_font(-ht, weight, &wide("Segoe UI"))
-        });
+        let font = *self
+            .fonts
+            .entry((ht, weight))
+            .or_insert_with(|| ffi::create_font(-ht, weight, &wide("Segoe UI")));
         let prev = ffi::select_object(self.dc, font);
-        let mut r = Rect { l: 0, t: 0, r: 0, b: 0 };
+        let mut r = Rect {
+            l: 0,
+            t: 0,
+            r: 0,
+            b: 0,
+        };
         let sample = if s.is_empty() { "|" } else { s };
         ffi::draw_text(self.dc, &wide(sample), &mut r, 0x0400 | 32 | 2048);
         ffi::select_object(self.dc, prev);
@@ -315,39 +314,92 @@ impl Canvas {
     }
 }
 
-#[allow(dead_code)] pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }
+#[allow(dead_code)]
+pub struct DvdWindow {
+    pub hwnd: H,
+    pub screen: H,
+    pub scale: f32,
+}
 impl DvdWindow {
-    pub fn create(title:&str, hidden:bool)->Result<Self,String>{
+    pub fn create(title: &str, hidden: bool) -> Result<Self, String> {
         {
             ffi::set_per_monitor_dpi_aware();
-            let inst=ffi::module_handle();
-            let name=wide("DiscLibraryRemote");
-            ffi::register_class(&name, ffi::dvd_window_proc(), inst, ffi::load_app_icon(inst), ffi::load_cursor_id(32512));
-            let sw=ffi::system_metric(0);
-            let sh=ffi::system_metric(1);
-            let scale=(ffi::dpi_for_system() as f32/96.).min(sw as f32/900.).min(sh as f32/740.);
-            let px=|x:i32|(x as f32*scale).round() as i32;
-            let style=0x02ca0000; // WS_CLIPCHILDREN, caption, minimize and close
-            let mut r=Rect{l:0,t:0,r:px(760),b:px(612)};
-            ffi::adjust_window_rect(&mut r,style);
-            let (w,h)=(r.r-r.l,r.b-r.t);
-            QUIT.store(false,Ordering::Relaxed);
-            let hwnd=ffi::create_window(&name,&wide(title),style,
-                (sw-w)/2,(sh-h)/2,w,h,0,inst);
-            if hwnd==0 { return Err("Could not open DVD controls".into()); }
-            ffi::dwm_set_u32(hwnd,20,1);
-            ffi::dwm_set_u32(hwnd,35,0x170e08);
-            let screen=ffi::create_window(&wide("STATIC"),&wide(""),
-                0x56000004,px(20),px(58),px(720),px(405),hwnd,inst);
-            if screen==0 {ffi::destroy_window(hwnd);return Err("Could not open DVD picture".into());}
-            if !hidden {ffi::show_window(hwnd,1);ffi::set_foreground_window(hwnd);ffi::set_focus(hwnd);}
-            Ok(Self{hwnd,screen,scale})
+            let inst = ffi::module_handle();
+            let name = wide("DiscLibraryRemote");
+            ffi::register_class(
+                &name,
+                ffi::dvd_window_proc(),
+                inst,
+                ffi::load_app_icon(inst),
+                ffi::load_cursor_id(32512),
+            );
+            let sw = ffi::system_metric(0);
+            let sh = ffi::system_metric(1);
+            let scale = (ffi::dpi_for_system() as f32 / 96.)
+                .min(sw as f32 / 900.)
+                .min(sh as f32 / 740.);
+            let px = |x: i32| (x as f32 * scale).round() as i32;
+            let style = 0x02ca0000; // WS_CLIPCHILDREN, caption, minimize and close
+            let mut r = Rect {
+                l: 0,
+                t: 0,
+                r: px(760),
+                b: px(612),
+            };
+            ffi::adjust_window_rect(&mut r, style);
+            let (w, h) = (r.r - r.l, r.b - r.t);
+            QUIT.store(false, Ordering::Relaxed);
+            let hwnd = ffi::create_window(
+                &name,
+                &wide(title),
+                style,
+                (sw - w) / 2,
+                (sh - h) / 2,
+                w,
+                h,
+                0,
+                inst,
+            );
+            if hwnd == 0 {
+                return Err("Could not open DVD controls".into());
+            }
+            ffi::dwm_set_u32(hwnd, 20, 1);
+            ffi::dwm_set_u32(hwnd, 35, 0x170e08);
+            let screen = ffi::create_window(
+                &wide("STATIC"),
+                &wide(""),
+                0x56000004,
+                px(20),
+                px(58),
+                px(720),
+                px(405),
+                hwnd,
+                inst,
+            );
+            if screen == 0 {
+                ffi::destroy_window(hwnd);
+                return Err("Could not open DVD picture".into());
+            }
+            if !hidden {
+                ffi::show_window(hwnd, 1);
+                ffi::set_foreground_window(hwnd);
+                ffi::set_focus(hwnd);
+            }
+            Ok(Self {
+                hwnd,
+                screen,
+                scale,
+            })
         }
     }
-    pub fn focus(&self){ffi::set_focus(self.hwnd);}
+    pub fn focus(&self) {
+        ffi::set_focus(self.hwnd);
+    }
 }
 impl Drop for DvdWindow {
-    fn drop(&mut self){ffi::destroy_window(self.hwnd);}
+    fn drop(&mut self) {
+        ffi::destroy_window(self.hwnd);
+    }
 }
 
 pub fn peek_message(m: &mut Msg) -> bool {

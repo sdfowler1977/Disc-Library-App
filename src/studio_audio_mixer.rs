@@ -66,7 +66,9 @@ pub struct ApplicationInput {
     pub isolated: bool,
 }
 
-fn route_enabled() -> bool { true }
+fn route_enabled() -> bool {
+    true
+}
 
 impl ApplicationInput {
     pub fn target(&self) -> serde_json::Value {
@@ -90,22 +92,35 @@ impl ApplicationInput {
 
 /// Shared by persisted settings, the live desk and the recording worker.
 pub fn application_inputs(text: &str) -> Result<Vec<ApplicationInput>, String> {
-    let inputs: Vec<ApplicationInput> = serde_json::from_str(text)
-        .map_err(|e| format!("capture.app_audio_inputs expects an array of labelled inputs: {e}"))?;
+    let inputs: Vec<ApplicationInput> = serde_json::from_str(text).map_err(|e| {
+        format!("capture.app_audio_inputs expects an array of labelled inputs: {e}")
+    })?;
     let mut names = std::collections::BTreeSet::new();
-    names.extend(["program mix".to_owned(), "microphone".to_owned(), "vod clean".to_owned()]);
+    names.extend([
+        "program mix".to_owned(),
+        "microphone".to_owned(),
+        "vod clean".to_owned(),
+    ]);
     for (i, input) in inputs.iter().enumerate() {
         let error = |cause: &str| format!("capture.app_audio_inputs[{i}]: {cause}");
         let name = input.label.trim();
-        if name.is_empty() || input.label.chars().any(char::is_control)
+        if name.is_empty()
+            || input.label.chars().any(char::is_control)
             || !names.insert(name.to_lowercase())
         {
-            return Err(error("label must be unique, nonempty and contain no control characters"));
+            return Err(error(
+                "label must be unique, nonempty and contain no control characters",
+            ));
         }
-        if usize::from(input.pid.is_some()) + usize::from(input.window.is_some())
-            + usize::from(input.executable.is_some()) != 1 || input.pid == Some(0)
+        if usize::from(input.pid.is_some())
+            + usize::from(input.window.is_some())
+            + usize::from(input.executable.is_some())
+            != 1
+            || input.pid == Some(0)
         {
-            return Err(error("choose exactly one positive pid, window or executable"));
+            return Err(error(
+                "choose exactly one positive pid, window or executable",
+            ));
         }
         if let Some(window) = &input.window {
             let mut parts = window.rsplitn(3, ':');
@@ -117,19 +132,30 @@ pub fn application_inputs(text: &str) -> Result<Vec<ApplicationInput>, String> {
                 "executable" => executable,
                 _ => "",
             };
-            if window.contains('\0') || title.is_none()
+            if window.contains('\0')
+                || title.is_none()
                 || (title.unwrap_or_default().trim().is_empty() && fallback.trim().is_empty())
             {
                 return Err(error("window must have the form title:class:executable"));
             }
         }
-        if input.executable.as_deref().is_some_and(|s| s.trim().is_empty() || s.contains('\0')) {
+        if input
+            .executable
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.contains('\0'))
+        {
             return Err(error("executable must be nonempty and contain no NUL"));
         }
-        if !matches!(input.mode.as_deref(), None | Some("include_tree" | "single_pid" | "exclude_from_system_mix")) {
+        if !matches!(
+            input.mode.as_deref(),
+            None | Some("include_tree" | "single_pid" | "exclude_from_system_mix")
+        ) {
             return Err(error("invalid process mode"));
         }
-        if !matches!(input.match_priority.as_deref(), None | Some("class" | "executable" | "title")) {
+        if !matches!(
+            input.match_priority.as_deref(),
+            None | Some("class" | "executable" | "title")
+        ) {
             return Err(error("invalid match_priority"));
         }
         if !input.gain_db.is_finite() || !(10f32.powf(input.gain_db as f32 / 20.0)).is_finite() {

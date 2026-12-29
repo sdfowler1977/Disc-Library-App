@@ -101,7 +101,10 @@ fn media_output_with_tags(
     }
     let path = field(x, "output")?;
     let expected = if clip.frames.is_empty() { "wav" } else { "mp4" };
-    if !Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case(expected)) {
+    if !Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
+    {
         return Err(format!("Media output must be a {expected} file"));
     }
     let src = first_source_path(x).ok_or("Missing source_path")?;
@@ -124,7 +127,11 @@ fn media_output_with_tags(
 }
 
 /// The frame a media time falls on.
-pub(crate) fn position(time: crate::timeline_edl::Rational, rate: u32, den: u32) -> Result<usize, String> {
+pub(crate) fn position(
+    time: crate::timeline_edl::Rational,
+    rate: u32,
+    den: u32,
+) -> Result<usize, String> {
     if time.is_negative() || rate == 0 || den == 0 {
         return Err("Invalid media time".into());
     }
@@ -195,7 +202,8 @@ fn request_time(
     if !seconds.is_finite() || seconds < 0.0 || seconds > 1e12 {
         return Err(format!("Invalid {key}"));
     }
-    let exact = crate::timeline_edl::Rational::new((seconds * 1_000_000.0).round() as i64, 1_000_000);
+    let exact =
+        crate::timeline_edl::Rational::new((seconds * 1_000_000.0).round() as i64, 1_000_000);
     Ok(base.seconds_of_index(base.media_index(exact)))
 }
 
@@ -224,9 +232,7 @@ fn sequence_timeline(
 
 /// The options a nested cut resolves with: the request first, then the
 /// environment, then the saved settings, then the built-in defaults.
-fn nested_options(
-    x: &Value,
-) -> Result<disc_library::nested_sequences::FlattenOptions, String> {
+fn nested_options(x: &Value) -> Result<disc_library::nested_sequences::FlattenOptions, String> {
     use disc_library::nested_sequences::FlattenOptions;
     let defaults = FlattenOptions::default();
     let registry = crate::engine_cli::runtime_settings()?;
@@ -243,7 +249,12 @@ fn nested_options(
             "nested_sequences.carry_effects",
             defaults.carry_effects,
         )?,
-        mix_audio: nested_flag(x, &registry, "nested_sequences.mix_audio", defaults.mix_audio)?,
+        mix_audio: nested_flag(
+            x,
+            &registry,
+            "nested_sequences.mix_audio",
+            defaults.mix_audio,
+        )?,
         follow_source_length: nested_flag(
             x,
             &registry,
@@ -290,19 +301,16 @@ fn write_preview(path: &Path, clip: &crate::footage::Clip) -> Result<(), String>
     {
         return Err("The preview must be a png file".into());
     }
-    let frame = clip.frames.first().ok_or("The cut holds no picture to preview")?;
+    let frame = clip
+        .frames
+        .first()
+        .ok_or("The cut holds no picture to preview")?;
     let pixels: Vec<u32> = frame
         .chunks_exact(3)
-        .map(|pixel| {
-            (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2])
-        })
+        .map(|pixel| (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]))
         .collect();
-    let bytes = crate::snapshot_png::encode(
-        clip.width as usize,
-        clip.height as usize,
-        &pixels,
-        &[],
-    );
+    let bytes =
+        crate::snapshot_png::encode(clip.width as usize, clip.height as usize, &pixels, &[]);
     std::fs::write(path, bytes)
         .map_err(|e| format!("The preview cannot be written to {}: {e}", path.display()))
 }
@@ -314,7 +322,8 @@ fn source(x: &Value) -> Result<Soundtrack, String> {
         .ok_or("Missing source_path")?;
     crate::footage::read(Path::new(path))?
         .audio
-        .into_iter().next()
+        .into_iter()
+        .next()
         .ok_or_else(|| "Source contains no sound".into())
 }
 fn output(x: &Value, track: &Soundtrack) -> Result<Value, String> {
@@ -322,7 +331,10 @@ fn output(x: &Value, track: &Soundtrack) -> Result<Value, String> {
         return Err("Edit produced no frames".into());
     }
     let path = field(x, "output")?;
-    if !Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav")) {
+    if !Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+    {
         return Err("Sound output must be a WAV file".into());
     }
     let source_path = x
@@ -398,7 +410,9 @@ fn mix_sound(
     for dest_index in 0..tracks {
         let occurrence = audio[..dest_index]
             .iter()
-            .filter(|a| a.language == audio[dest_index].language && a.name == audio[dest_index].name)
+            .filter(|a| {
+                a.language == audio[dest_index].language && a.name == audio[dest_index].name
+            })
             .count();
         let dest = &mut audio[dest_index];
         let source = media
@@ -442,7 +456,8 @@ fn mix_sound(
                         }
                     }
                     dest.samples.truncate((ap + crossing) * channels);
-                    dest.samples.extend_from_slice(&samples[crossing * channels..]);
+                    dest.samples
+                        .extend_from_slice(&samples[crossing * channels..]);
                 }
                 Overlap::Mix => {
                     for index in 0..shared {
@@ -454,7 +469,8 @@ fn mix_sound(
                         }
                     }
                     dest.samples.truncate((ap + crossing) * channels);
-                    dest.samples.extend_from_slice(&samples[shared * channels..]);
+                    dest.samples
+                        .extend_from_slice(&samples[shared * channels..]);
                 }
             }
             continue;
@@ -697,7 +713,12 @@ fn copy_spans(x: &Value, spans: &[Value]) -> Result<Option<Value>, String> {
     }
     for (track, ranges) in audio {
         let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(&track.name, track.language, track.sample_rate, track.channels)
+            AudioTrackSpec::ac3(
+                &track.name,
+                track.language,
+                track.sample_rate,
+                track.channels,
+            )
         } else {
             AudioTrackSpec::aac(
                 &track.name,
@@ -805,8 +826,7 @@ fn render_cut(
     let clips: usize;
 
     if render_video {
-        let (ref_width, ref_height, ref_fps) =
-            video_reference.ok_or("EDL has no media track")?;
+        let (ref_width, ref_height, ref_fps) = video_reference.ok_or("EDL has no media track")?;
         out_width = ref_width;
         out_height = ref_height;
         out_fps = ref_fps;
@@ -828,10 +848,7 @@ fn render_cut(
 
             for clip in &track.clips {
                 let media = sources.get(&clip.reel).ok_or("Missing reel")?;
-                if media.width != ref_width
-                    || media.height != ref_height
-                    || media.fps != ref_fps
-                {
+                if media.width != ref_width || media.height != ref_height || media.fps != ref_fps {
                     return Err("Reel picture formats differ".into());
                 }
                 if !media.frames.is_empty() {
@@ -855,12 +872,8 @@ fn render_cut(
                             &media.frames[start..start + overlap],
                             overlap,
                         )?;
-                        track_frames.extend(
-                            media.frames[start + overlap..end]
-                                .iter()
-                                .cloned()
-                                .map(Some),
-                        );
+                        track_frames
+                            .extend(media.frames[start + overlap..end].iter().cloned().map(Some));
                         track_cursor = track_cursor
                             .checked_add(end - start - overlap)
                             .ok_or("EDL output overflow")?;
@@ -904,9 +917,7 @@ fn render_cut(
             for (place, len) in cross_track_dissolves {
                 let mut overlap = 0usize;
                 while overlap < len
-                    && composite
-                        .get(place + overlap)
-                        .is_some_and(Option::is_some)
+                    && composite.get(place + overlap).is_some_and(Option::is_some)
                     && track_frames
                         .get(place + overlap)
                         .is_some_and(Option::is_some)
@@ -1205,8 +1216,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             receipt["curves"] = json!(flat.curves.len());
             receipt["clips"] = json!(clips);
             receipt["reels"] = json!(sources.len());
-            receipt["text"] =
-                json!(flat.timeline.to_edl_text().map_err(|e| e.to_string())?);
+            receipt["text"] = json!(flat.timeline.to_edl_text().map_err(|e| e.to_string())?);
             receipt["xml"] = json!(flat.timeline.to_xml().map_err(|e| e.to_string())?);
             Ok(receipt)
         }
@@ -1284,7 +1294,9 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                                 Ok(())
                             }
                             "gain" | "normalize" => {
-                                if media.audio.is_empty() { return Err("Source has no audio".into()); }
+                                if media.audio.is_empty() {
+                                    return Err("Source has no audio".into());
+                                }
                                 let level = if action.command == "gain" {
                                     let v: f32 =
                                         arg("level")?.parse().map_err(|_| "Invalid level")?;
@@ -1293,7 +1305,11 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                                     }
                                     v
                                 } else {
-                                    let peak = media.audio.iter().flat_map(|t| t.samples.iter()).fold(0.0_f32, |p, s| p.max(s.abs()));
+                                    let peak = media
+                                        .audio
+                                        .iter()
+                                        .flat_map(|t| t.samples.iter())
+                                        .fold(0.0_f32, |p, s| p.max(s.abs()));
                                     if peak > 0.0 {
                                         1.0 / peak
                                     } else {
@@ -1344,81 +1360,87 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             .ok_or_else(|| format!("Missing {key}"))
                     };
                     for track in tracks.iter_mut() {
-                    match action.command.as_str() {
-                        "trim" => {
-                            let start: u64 =
-                                arg("start_ms")?.parse().map_err(|_| "Invalid start_ms")?;
-                            let end: u64 = arg("end_ms")?.parse().map_err(|_| "Invalid end_ms")?;
-                            let a = usize::try_from(
-                                u128::from(start) * u128::from(track.sample_rate) / 1000,
-                            )
-                            .map_err(|_| "Range overflow")?;
-                            let b = usize::try_from(
-                                u128::from(end) * u128::from(track.sample_rate) / 1000,
-                            )
-                            .map_err(|_| "Range overflow")?;
-                            *track = cut(&track, a, b)?;
-                            Ok(())
-                        }
-                        "gain" => {
-                            let level: f32 = arg("level")?.parse().map_err(|_| "Invalid level")?;
-                            if !level.is_finite() || level < 0.0 {
-                                return Err("Invalid level".into());
+                        match action.command.as_str() {
+                            "trim" => {
+                                let start: u64 =
+                                    arg("start_ms")?.parse().map_err(|_| "Invalid start_ms")?;
+                                let end: u64 =
+                                    arg("end_ms")?.parse().map_err(|_| "Invalid end_ms")?;
+                                let a = usize::try_from(
+                                    u128::from(start) * u128::from(track.sample_rate) / 1000,
+                                )
+                                .map_err(|_| "Range overflow")?;
+                                let b = usize::try_from(
+                                    u128::from(end) * u128::from(track.sample_rate) / 1000,
+                                )
+                                .map_err(|_| "Range overflow")?;
+                                *track = cut(&track, a, b)?;
+                                Ok(())
                             }
-                            for sample in &mut track.samples {
-                                *sample = (*sample * level).clamp(-1.0, 1.0);
-                            }
-                            Ok(())
-                        }
-                        "normalize" => {
-                            let peak = track.samples.iter().fold(0.0_f32, |v, s| v.max(s.abs()));
-                            if peak > 0.0 {
+                            "gain" => {
+                                let level: f32 =
+                                    arg("level")?.parse().map_err(|_| "Invalid level")?;
+                                if !level.is_finite() || level < 0.0 {
+                                    return Err("Invalid level".into());
+                                }
                                 for sample in &mut track.samples {
-                                    *sample /= peak;
+                                    *sample = (*sample * level).clamp(-1.0, 1.0);
                                 }
+                                Ok(())
                             }
-                            Ok(())
-                        }
-                        "reverse" => {
-                            let channels = track.channels;
-                            for channel in 0..channels {
-                                let count = track.frames();
-                                for i in 0..count / 2 {
-                                    track.samples.swap(
-                                        i * channels + channel,
-                                        (count - 1 - i) * channels + channel,
-                                    );
+                            "normalize" => {
+                                let peak =
+                                    track.samples.iter().fold(0.0_f32, |v, s| v.max(s.abs()));
+                                if peak > 0.0 {
+                                    for sample in &mut track.samples {
+                                        *sample /= peak;
+                                    }
                                 }
+                                Ok(())
                             }
-                            Ok(())
-                        }
-                        "silence" => {
-                            let start: u64 =
-                                arg("start_ms")?.parse().map_err(|_| "Invalid start_ms")?;
-                            let end: u64 = arg("end_ms")?.parse().map_err(|_| "Invalid end_ms")?;
-                            let a = usize::try_from(
-                                u128::from(start) * u128::from(track.sample_rate) / 1000,
-                            )
-                            .map_err(|_| "Range overflow")?;
-                            let b = usize::try_from(
-                                u128::from(end) * u128::from(track.sample_rate) / 1000,
-                            )
-                            .map_err(|_| "Range overflow")?;
-                            if a >= b || b > track.frames() {
-                                return Err("Invalid silence range".into());
+                            "reverse" => {
+                                let channels = track.channels;
+                                for channel in 0..channels {
+                                    let count = track.frames();
+                                    for i in 0..count / 2 {
+                                        track.samples.swap(
+                                            i * channels + channel,
+                                            (count - 1 - i) * channels + channel,
+                                        );
+                                    }
+                                }
+                                Ok(())
                             }
-                            let channels = track.channels;
-                            track.samples[a * channels..b * channels].fill(0.0);
-                            Ok(())
-                        }
-                        _ => Err(format!("Unsupported action {}", action.command)),
-                    }?
+                            "silence" => {
+                                let start: u64 =
+                                    arg("start_ms")?.parse().map_err(|_| "Invalid start_ms")?;
+                                let end: u64 =
+                                    arg("end_ms")?.parse().map_err(|_| "Invalid end_ms")?;
+                                let a = usize::try_from(
+                                    u128::from(start) * u128::from(track.sample_rate) / 1000,
+                                )
+                                .map_err(|_| "Range overflow")?;
+                                let b = usize::try_from(
+                                    u128::from(end) * u128::from(track.sample_rate) / 1000,
+                                )
+                                .map_err(|_| "Range overflow")?;
+                                if a >= b || b > track.frames() {
+                                    return Err("Invalid silence range".into());
+                                }
+                                let channels = track.channels;
+                                track.samples[a * channels..b * channels].fill(0.0);
+                                Ok(())
+                            }
+                            _ => Err(format!("Unsupported action {}", action.command)),
+                        }?
                     }
                     Ok(())
                 }
             }
             let playbook = Playbook::parse(field(x, "text")?).map_err(|e| e.to_string())?;
-            if media.audio.is_empty() { return Err("No captured audio".into()); }
+            if media.audio.is_empty() {
+                return Err("No captured audio".into());
+            }
             let executor = Executor(Mutex::new(media.audio));
             let report = crate::capture_playbooks::run(&playbook, &VariableTable::new(), &executor)
                 .map_err(|e| e.to_string())?;
@@ -1432,10 +1454,16 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 .0
                 .into_inner()
                 .map_err(|_| "Capture lock poisoned")?;
-            let mut receipt = media_output(x, &crate::footage::Clip {
-                width: media.width, height: media.height, fps: media.fps,
-                frames: media.frames, audio: tracks,
-            })?;
+            let mut receipt = media_output(
+                x,
+                &crate::footage::Clip {
+                    width: media.width,
+                    height: media.height,
+                    fps: media.fps,
+                    frames: media.frames,
+                    audio: tracks,
+                },
+            )?;
             receipt["actions_run"] = json!(report.actions_run);
             receipt["triggers_fired"] = json!(report.triggers_fired);
             Ok(receipt)
@@ -1465,9 +1493,13 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             if actions.is_empty() {
                 return Err("Unbound stroke".into());
             }
-            if media.audio.is_empty() { return Err("Source has no sound to mute".into()); }
+            if media.audio.is_empty() {
+                return Err("Source has no sound to mute".into());
+            }
             if muted {
-                for audio in &mut media.audio { audio.samples.fill(0.0); }
+                for audio in &mut media.audio {
+                    audio.samples.fill(0.0);
+                }
             }
             let mut receipt = media_output(x, &media)?;
             receipt["dispatched"] = actions[0].clone();
@@ -1541,7 +1573,9 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .ok_or("Missing spans")?;
                     let mut frames = Vec::new();
                     let mut audio = media.audio.clone();
-                    for track in &mut audio { track.samples.clear(); }
+                    for track in &mut audio {
+                        track.samples.clear();
+                    }
                     for span in spans {
                         let start = usize::try_from(
                             span.get("start")
@@ -1728,31 +1762,48 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                     probe_content,
                 )?;
                 files.sort();
-                if files.is_empty() { return Err("No supported media in source folder".into()); }
+                if files.is_empty() {
+                    return Err("No supported media in source folder".into());
+                }
                 let destination = Path::new(field(x, "output")?);
-                if !destination.is_dir() { return Err("Batch output must be a folder".into()); }
+                if !destination.is_dir() {
+                    return Err("Batch output must be a folder".into());
+                }
                 let mut results = Vec::with_capacity(files.len());
                 for file in files {
                     let mut item = x.clone();
-                    item.as_object_mut().ok_or("Invalid batch input")?.remove("source_folder");
+                    item.as_object_mut()
+                        .ok_or("Invalid batch input")?
+                        .remove("source_folder");
                     item["source_path"] = json!(file);
                     results.push(operation(name, &item)?);
                 }
                 let default_catalog = crate::queue::home().join("recordings.json");
-                let catalog_path = x.get("catalog_path").and_then(Value::as_str)
-                    .map(Path::new).unwrap_or(&default_catalog);
+                let catalog_path = x
+                    .get("catalog_path")
+                    .and_then(Value::as_str)
+                    .map(Path::new)
+                    .unwrap_or(&default_catalog);
                 let catalog = crate::media_organizer::MediaCatalog::load(catalog_path)?;
-                let duplicates: Vec<Value> = catalog.duplicate_groups().iter().map(|group| json!({
-                    "title":group.keeper().tags.title,
-                    "keeper":group.keeper().file_name,
-                    "copies":group.entries.iter().map(|entry| json!({
-                        "file":entry.file_name,
-                        "size_bytes":entry.facts.map(|f| f.size_bytes),
-                        "height":entry.facts.and_then(|f| f.height),
-                        "audio_channels":entry.facts.and_then(|f| f.audio_channels)
-                    })).collect::<Vec<_>>()
-                })).collect();
-                return Ok(json!({"files":results,"count":results.len(),"duplicate_groups":duplicates,"catalog_entries":catalog.len()}));
+                let duplicates: Vec<Value> = catalog
+                    .duplicate_groups()
+                    .iter()
+                    .map(|group| {
+                        json!({
+                            "title":group.keeper().tags.title,
+                            "keeper":group.keeper().file_name,
+                            "copies":group.entries.iter().map(|entry| json!({
+                                "file":entry.file_name,
+                                "size_bytes":entry.facts.map(|f| f.size_bytes),
+                                "height":entry.facts.and_then(|f| f.height),
+                                "audio_channels":entry.facts.and_then(|f| f.audio_channels)
+                            })).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                return Ok(
+                    json!({"files":results,"count":results.len(),"duplicate_groups":duplicates,"catalog_entries":catalog.len()}),
+                );
             }
             let media = media_source(x)?;
             let path = x
@@ -1783,7 +1834,9 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                     return Err("Invalid recording name".into());
                 }
                 if destination.join(&name).exists() {
-                    let original = Path::new(path).file_stem().and_then(|s| s.to_str())
+                    let original = Path::new(path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
                         .ok_or("Invalid source name")?;
                     if original.contains(['/', '\\']) || original.chars().any(char::is_control) {
                         return Err("Invalid source name".into());
@@ -1841,7 +1894,9 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .len(),
                     height: u32::try_from(media.height).ok().filter(|v| *v > 0),
                     bitrate_kbps: None,
-                    video_codec: if media.frames.is_empty() { None } else {
+                    video_codec: if media.frames.is_empty() {
+                        None
+                    } else {
                         Some(crate::media_organizer::VideoCodec::H264)
                     },
                     audio_channels: media

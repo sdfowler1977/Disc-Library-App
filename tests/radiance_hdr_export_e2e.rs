@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use disc_library::hdr_color::{ColourSpace, TransferFunction, QUANTISER_PEAK};
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
-use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
+use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
 use disc_library::preview_media_io::{read_source_frame, FrameSelector};
 use disc_library::radiance_hdr::{
     decode, encode_frame, format_primaries_header, primaries_close, primaries_name,
@@ -238,10 +238,9 @@ fn assert_matches_light(
 
 /// The largest channel value anywhere in a decoded picture.
 fn brightest(decoded: &DecodedHdr) -> f64 {
-    decoded
-        .pixels
-        .iter()
-        .fold(0.0f64, |peak, pixel| peak.max(pixel[0]).max(pixel[1]).max(pixel[2]))
+    decoded.pixels.iter().fold(0.0f64, |peak, pixel| {
+        peak.max(pixel[0]).max(pixel[1]).max(pixel[2])
+    })
 }
 
 /// Read one exported file and assert its header text carries the magic, the
@@ -280,20 +279,23 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
         combined(&output)
     );
     let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
-    serde_json::from_str(text.trim()).unwrap_or_else(|e| {
-        panic!("the command {args:?} answers with JSON: {e}: {text}")
-    })
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -317,7 +319,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -339,7 +342,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -370,8 +375,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -471,12 +480,16 @@ fn the_cli_exports_a_pq_sequence_that_reaches_past_the_sdr_range() {
     assert_eq!(answer["verified"], json!(true));
     assert!(answer["max_round_trip_error"].as_f64().is_some());
 
-    let files = answer["files"].as_array().expect("the file list is an array");
+    let files = answer["files"]
+        .as_array()
+        .expect("the file list is an array");
     assert_eq!(files.len(), FRAMES as usize);
     for (index, name) in files.iter().enumerate() {
         assert_eq!(*name, json!(format!("frame{index:04}.hdr")));
         assert!(
-            output_dir.join(name.as_str().expect("the name is text")).is_file(),
+            output_dir
+                .join(name.as_str().expect("the name is text"))
+                .is_file(),
             "{name} exists on disk"
         );
     }
@@ -486,7 +499,10 @@ fn the_cli_exports_a_pq_sequence_that_reaches_past_the_sdr_range() {
     for index in 0..FRAMES as u64 {
         let decoded = read_exported(&output_dir.join(format!("frame{index:04}.hdr")));
         assert!(decoded.rle, "frame {index} carries run-length encoding");
-        assert!(decoded.top_down, "frame {index} declares top-down row order");
+        assert!(
+            decoded.top_down,
+            "frame {index} declares top-down row order"
+        );
         assert_eq!(
             decoded.primaries.as_ref().and_then(primaries_name),
             Some("bt2020"),
@@ -645,7 +661,8 @@ fn the_compression_choice_round_trips_both_ways() {
     {
         for channel in 0..3 {
             assert!(
-                (rle_pixel[channel] - none_pixel[channel]).abs() <= f64::max(1e-32, rle_pixel[channel].abs() / 128.0),
+                (rle_pixel[channel] - none_pixel[channel]).abs()
+                    <= f64::max(1e-32, rle_pixel[channel].abs() / 128.0),
                 "pixel {index} channel {channel} agrees between the two forms"
             );
         }
@@ -722,7 +739,10 @@ fn the_row_order_choice_flips_the_stored_rows() {
         }
     }
     assert!(mirrored, "the bottom-up file mirrors the top-down file");
-    assert!(differs, "the mirror is visible: the picture is not symmetric");
+    assert!(
+        differs,
+        "the mirror is visible: the picture is not symmetric"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +767,10 @@ fn the_exposure_setting_scales_the_light_and_records_it() {
     );
     assert_eq!(answer["exposure"], json!(0.5));
     let dim = read_exported(&root.join("dim").join("frame0000.hdr"));
-    assert!((dim.exposure - 0.5).abs() < 1e-9, "the header records the exposure");
+    assert!(
+        (dim.exposure - 0.5).abs() < 1e-9,
+        "the header records the exposure"
+    );
     let (_, _, light_half) = expected_light(&source, 0, 0.5);
     assert_matches_light(&dim, WIDTH, HEIGHT, &light_half, true);
 
@@ -799,7 +822,9 @@ fn the_frame_range_and_numbering_name_the_exported_files() {
     assert_eq!(answer["frames"], json!(2));
     assert_eq!(answer["start_frame"], json!(1));
     assert_eq!(answer["end_frame"], json!(2));
-    let files = answer["files"].as_array().expect("the file list is an array");
+    let files = answer["files"]
+        .as_array()
+        .expect("the file list is an array");
     assert_eq!(
         files,
         &vec![json!("shot007.hdr"), json!("shot008.hdr")],
@@ -874,9 +899,7 @@ fn the_frame_rate_setting_retimes_the_sequence() {
     let mut repeats = true;
     for pixel in 0..columns * HEIGHT as usize {
         for channel in 0..3 {
-            if (fast_zero.pixels[pixel][channel] - fast_one.pixels[pixel][channel]).abs()
-                > 1e-9
-            {
+            if (fast_zero.pixels[pixel][channel] - fast_one.pixels[pixel][channel]).abs() > 1e-9 {
                 repeats = false;
             }
         }
@@ -906,7 +929,10 @@ fn the_settings_surface_influences_the_export_without_a_request_override() {
     );
     assert_eq!(answer["key"], json!("radiance_hdr_export.compression"));
     assert_eq!(answer["value"], json!("none"));
-    let answer = cli_ok(&data, &["--settings-set", "radiance_hdr_export.exposure=2.0"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "radiance_hdr_export.exposure=2.0"],
+    );
     assert_eq!(answer["key"], json!("radiance_hdr_export.exposure"));
     assert_eq!(answer["value"], json!(2.0));
 
@@ -921,7 +947,10 @@ fn the_settings_surface_influences_the_export_without_a_request_override() {
     assert_eq!(answer["compression"], json!("none"));
     assert_eq!(answer["exposure"], json!(2.0));
     let decoded = read_exported(&output_dir.join("frame0000.hdr"));
-    assert!(!decoded.rle, "the saved setting removed the run-length encoding");
+    assert!(
+        !decoded.rle,
+        "the saved setting removed the run-length encoding"
+    );
     assert!(
         (decoded.exposure - 2.0).abs() < 1e-9,
         "the saved setting doubled the exposure"
@@ -962,7 +991,9 @@ fn the_settings_surface_influences_the_export_without_a_request_override() {
             "compression": "rle",
         }),
     );
-    let files = answer["files"].as_array().expect("the file list is an array");
+    let files = answer["files"]
+        .as_array()
+        .expect("the file list is an array");
     assert_eq!(
         files,
         &vec![
@@ -1031,18 +1062,12 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
         );
     }
     assert_eq!(properties["overwrite"]["type"], json!("boolean"));
-    assert_eq!(
-        properties["compression"]["enum"],
-        json!(["rle", "none"])
-    );
+    assert_eq!(properties["compression"]["enum"], json!(["rle", "none"]));
     assert_eq!(
         properties["row_order"]["enum"],
         json!(["top_down", "bottom_up"])
     );
-    assert_eq!(
-        properties["background"]["enum"],
-        json!(["black", "white"])
-    );
+    assert_eq!(properties["background"]["enum"], json!(["black", "white"]));
 
     let answer = server.call(
         "radiance_hdr_export",
@@ -1057,12 +1082,15 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
         .iter()
         .filter_map(|part| part["text"].as_str())
         .collect::<String>();
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["frames"], json!(FRAMES));
     assert_eq!(result["verified"], json!(true));
     assert_eq!(result["hdr"], json!(true));
-    assert!(output_dir.join("frame0000.hdr").is_file(), "the served export wrote its sequence");
+    assert!(
+        output_dir.join("frame0000.hdr").is_file(),
+        "the served export wrote its sequence"
+    );
     let decoded = read_exported(&output_dir.join("frame0000.hdr"));
     let (_, _, light) = expected_light(&source, 0, 1.0);
     assert_matches_light(&decoded, WIDTH, HEIGHT, &light, true);
@@ -1137,7 +1165,11 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
             "compression": "lz4",
         }),
     );
-    assert_eq!(bad["isError"], json!(true), "the bad request is refused: {bad}");
+    assert_eq!(
+        bad["isError"],
+        json!(true),
+        "the bad request is refused: {bad}"
+    );
     let message = bad["content"]
         .as_array()
         .expect("the refusal carries content")
@@ -1149,7 +1181,10 @@ fn the_served_surface_exports_the_sequence_and_refuses_bad_requests() {
         "the refusal names the field: {message}"
     );
     let alive = server.call("list_jobs", json!({}));
-    assert!(alive.get("isError").is_none_or(|error| error == false), "the server survives");
+    assert!(
+        alive.get("isError").is_none_or(|error| error == false),
+        "the server survives"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,7 +1275,10 @@ fn an_exported_hdr_file_reads_back_as_a_source() {
         0,
     )
     .expect("the exported HDR file reads as a source");
-    assert_eq!(lifted.color.transfer, "pq", "the reader recognises the PQ carrier");
+    assert_eq!(
+        lifted.color.transfer, "pq",
+        "the reader recognises the PQ carrier"
+    );
     assert!(lifted.color.hdr, "the reader marks the source as HDR");
     assert!(
         brightest(&first) > 1.0,
@@ -1319,7 +1357,10 @@ fn the_codec_round_trips_light_values_in_both_compressions() {
             text.contains(&format!("FORMAT={RADIANCE_FORMAT_RGBE}\n")),
             "the stream names the standard Radiance RGBE format: {text:?}"
         );
-        assert!(text.contains("EXPOSURE=2.5\n"), "the stream records its exposure: {text:?}");
+        assert!(
+            text.contains("EXPOSURE=2.5\n"),
+            "the stream records its exposure: {text:?}"
+        );
         assert!(
             text.ends_with(&marker),
             "the stream terminates its header with a blank line before resolution: {text:?}"
@@ -1358,9 +1399,20 @@ fn the_codec_round_trips_light_values_in_both_compressions() {
     tiny[0] = [0.0, 0.0, 0.0];
     let encoded = encode_frame(&tiny, 2, 2, true, 1.0, true);
     let decoded = decode(&encoded).expect("the tiny stream decodes");
-    assert!(!decoded.rle, "widths below 8 use uncompressed scanlines per Radiance spec");
-    assert_eq!(decoded.pixels[1], [0.0, 0.0, 0.0], "the sub-threshold pixel is black");
-    assert_eq!(decoded.pixels[0], [0.0, 0.0, 0.0], "the black pixel stays black");
+    assert!(
+        !decoded.rle,
+        "widths below 8 use uncompressed scanlines per Radiance spec"
+    );
+    assert_eq!(
+        decoded.pixels[1],
+        [0.0, 0.0, 0.0],
+        "the sub-threshold pixel is black"
+    );
+    assert_eq!(
+        decoded.pixels[0],
+        [0.0, 0.0, 0.0],
+        "the black pixel stays black"
+    );
 
     // A refusal: a stream without the magic is not a Radiance file.
     let error = decode(b"#?NOT-RADIANCE\n\n-Y 2 +X 2\n").unwrap_err();
@@ -1447,7 +1499,10 @@ fn parse_radiance_spec_independent(bytes: &[u8]) -> (u32, u32, Option<[f64; 8]>,
             && (bytes[pos + 2] & 0x80) == 0
         {
             let scan_w = ((bytes[pos + 2] as usize) << 8) | (bytes[pos + 3] as usize);
-            assert_eq!(scan_w, w, "adaptive RLE header encodes exact scanline width");
+            assert_eq!(
+                scan_w, w,
+                "adaptive RLE header encodes exact scanline width"
+            );
             pos += 4;
             for c in 0..4 {
                 let mut col = 0;
@@ -1492,7 +1547,11 @@ fn parse_radiance_spec_independent(bytes: &[u8]) -> (u32, u32, Option<[f64; 8]>,
             }
         }
     }
-    assert_eq!(pos, bytes.len(), "scanlines consume the entire payload cleanly");
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "scanlines consume the entire payload cleanly"
+    );
     (width, height, primaries, pixels)
 }
 
@@ -1519,9 +1578,14 @@ fn exported_files_conform_to_independent_radiance_spec_parser_with_primaries() {
     let (w, h, primaries, pixels) = parse_radiance_spec_independent(&pq_bytes);
     assert_eq!((w, h), (WIDTH, HEIGHT));
     let prim = primaries.expect("BT.2020 PQ export must carry PRIMARIES header");
-    let expected_bt2020 = [0.7080, 0.2920, 0.1700, 0.7970, 0.1310, 0.0460, 0.3127, 0.3290];
+    let expected_bt2020 = [
+        0.7080, 0.2920, 0.1700, 0.7970, 0.1310, 0.0460, 0.3127, 0.3290,
+    ];
     for (actual, expected) in prim.iter().zip(expected_bt2020.iter()) {
-        assert!((actual - expected).abs() < 1e-4, "{prim:?} vs {expected_bt2020:?}");
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{prim:?} vs {expected_bt2020:?}"
+        );
     }
     let (_, _, expected) = expected_light(&pq_source, 0, 1.0);
     for (idx, (act, exp)) in pixels.iter().zip(expected.iter()).enumerate() {
@@ -1554,9 +1618,14 @@ fn exported_files_conform_to_independent_radiance_spec_parser_with_primaries() {
     let (w, h, primaries, _) = parse_radiance_spec_independent(&sdr_bytes);
     assert_eq!((w, h), (WIDTH, HEIGHT));
     let prim = primaries.expect("BT.709 export must carry PRIMARIES header");
-    let expected_bt709 = [0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290];
+    let expected_bt709 = [
+        0.6400, 0.3300, 0.3000, 0.6000, 0.1500, 0.0600, 0.3127, 0.3290,
+    ];
     for (actual, expected) in prim.iter().zip(expected_bt709.iter()) {
-        assert!((actual - expected).abs() < 1e-4, "{prim:?} vs {expected_bt709:?}");
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{prim:?} vs {expected_bt709:?}"
+        );
     }
 }
 
@@ -1864,7 +1933,10 @@ fn existing_output_files_are_refused_by_default_and_replaced_with_explicit_overw
 
     // Persisted setting radiance_hdr_export.overwrite=true enables overwrite
     // when the request omits the field, and setting it back to false refuses again.
-    let saved_true = cli_ok(&data, &["--settings-set", "radiance_hdr_export.overwrite=true"]);
+    let saved_true = cli_ok(
+        &data,
+        &["--settings-set", "radiance_hdr_export.overwrite=true"],
+    );
     assert_eq!(saved_true["value"], json!(true));
     let from_setting = export(
         &data,
@@ -1878,7 +1950,10 @@ fn existing_output_files_are_refused_by_default_and_replaced_with_explicit_overw
     let decoded_dim = read_exported(&out_dir.join("frame0000.hdr"));
     assert!((decoded_dim.exposure - 0.5).abs() < 1e-9);
 
-    let saved_false = cli_ok(&data, &["--settings-set", "radiance_hdr_export.overwrite=false"]);
+    let saved_false = cli_ok(
+        &data,
+        &["--settings-set", "radiance_hdr_export.overwrite=false"],
+    );
     assert_eq!(saved_false["value"], json!(false));
     let err = cli_fails(
         &data,
@@ -1930,7 +2005,9 @@ fn saved_number_start_above_u32_max_matches_direct_operation_request() {
             format!("frame{}.hdr", large_start + 1),
         ])
     );
-    assert!(from_settings_dir.join(format!("frame{large_start}.hdr")).is_file());
+    assert!(from_settings_dir
+        .join(format!("frame{large_start}.hdr"))
+        .is_file());
 
     // Direct request with the same value above u32::MAX matches identically.
     let direct_dir = root.join("direct");

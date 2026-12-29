@@ -425,7 +425,10 @@ fn the_progressive_stream_is_read_back_by_the_products_own_reader() {
 
     let bytes = fs::read(output.join("frame0001.jpg")).expect("the picture is written");
     let header = frame_header(&bytes);
-    assert_eq!(header.marker, 0xC2, "the picture names a progressive stream");
+    assert_eq!(
+        header.marker, 0xC2,
+        "the picture names a progressive stream"
+    );
     assert_eq!(header.components[0], (1, 1, 1));
     assert_eq!(header.components[1], (2, 1, 1));
     assert_eq!(header.components[2], (3, 1, 1));
@@ -495,7 +498,9 @@ fn the_quality_moves_the_written_size() {
     let root = scratch.path();
     let data = scratch.data();
     let source = root.join("source.mov");
-    let pictures = (0..FRAMES).map(|_| gradient_picture()).collect::<Vec<Picture>>();
+    let pictures = (0..FRAMES)
+        .map(|_| gradient_picture())
+        .collect::<Vec<Picture>>();
     write_uncompressed_rgba(&source, &pictures);
 
     let mut sizes = Vec::new();
@@ -603,8 +608,8 @@ fn the_reader_takes_back_every_stream_the_encoder_writes() {
                 restart_interval: 0,
                 color_range: JpegColorRange::Full,
             };
-            let plain_bytes =
-                encode(&rgb, WIDTH as usize, HEIGHT as usize, &plain).expect("the picture is encoded");
+            let plain_bytes = encode(&rgb, WIDTH as usize, HEIGHT as usize, &plain)
+                .expect("the picture is encoded");
             let plain_frame =
                 decode_jpeg_bytes(&plain_bytes, 0).expect("the plain picture decodes");
             assert_eq!(plain_frame.width, WIDTH);
@@ -735,7 +740,10 @@ fn the_written_sequence_comes_back_as_a_source() {
     let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
     let receipt: Value = serde_json::from_str(text.trim()).expect("the answer is JSON");
     assert!(
-        receipt["frames"].as_u64().expect("the receipt counts frames") > 0,
+        receipt["frames"]
+            .as_u64()
+            .expect("the receipt counts frames")
+            > 0,
         "the movie holds frames: {receipt}"
     );
     assert!(movie.exists(), "the movie is written");
@@ -764,7 +772,9 @@ fn the_sequence_runs_at_the_rate_the_caller_names() {
     // 12 frame a second sequence.
     assert_eq!(answer["frames"], json!(2));
     assert_eq!(
-        fs::read_dir(&output).expect("the output folder is there").count(),
+        fs::read_dir(&output)
+            .expect("the output folder is there")
+            .count(),
         2,
         "the sequence holds two pictures"
     );
@@ -827,7 +837,10 @@ fn saved_sequence_fields_and_explicit_overrides_reach_the_exporter() {
     assert_eq!(result["fps"], 48);
     assert_eq!(result["mode"], "progressive");
     assert_eq!(result["quality"], 63);
-    assert_eq!(result["subsampling"], "420", "the request overrules the setting");
+    assert_eq!(
+        result["subsampling"], "420",
+        "the request overrules the setting"
+    );
     assert_eq!(result["color_range"], "limited");
     assert_eq!(
         written_names(&output),
@@ -1104,9 +1117,18 @@ fn the_served_surface_writes_the_sequence() {
             "the {field} field is published"
         );
     }
-    assert_eq!(properties["mode"]["enum"], json!(["baseline", "progressive"]));
-    assert_eq!(properties["subsampling"]["enum"], json!(["444", "422", "420"]));
-    assert_eq!(properties["color_range"]["enum"], json!(["full", "limited"]));
+    assert_eq!(
+        properties["mode"]["enum"],
+        json!(["baseline", "progressive"])
+    );
+    assert_eq!(
+        properties["subsampling"]["enum"],
+        json!(["444", "422", "420"])
+    );
+    assert_eq!(
+        properties["color_range"]["enum"],
+        json!(["full", "limited"])
+    );
     assert_eq!(properties["start_number"]["maximum"], u32::MAX);
     assert_eq!(properties["digits"]["minimum"], 1);
 

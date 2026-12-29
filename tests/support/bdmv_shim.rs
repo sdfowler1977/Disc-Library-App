@@ -118,7 +118,10 @@ impl<'a> Bits<'a> {
                 self.bit
             ));
         }
-        let end = self.byte_pos().checked_add(count).ok_or("byte offset overflow")?;
+        let end = self
+            .byte_pos()
+            .checked_add(count)
+            .ok_or("byte offset overflow")?;
         if end > self.data.len() {
             return Err(format!(
                 "need {count} bytes at byte {}, only {} bytes left",
@@ -225,7 +228,8 @@ impl BdmvRoot {
         if !path.is_file() {
             return Ok(None);
         }
-        let bytes = fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let bytes =
+            fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         parse_title_index(&bytes).map(Some)
     }
 }
@@ -241,7 +245,8 @@ fn holds_disc_folders(path: &Path) -> bool {
 
 /// The files of one folder that carry the given extension.
 fn listed(dir: &Path, extension: &str) -> Result<Vec<PathBuf>, String> {
-    let entries = fs::read_dir(dir).map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
@@ -315,12 +320,17 @@ pub fn parse_title_index(bytes: &[u8]) -> Result<TitleIndex, String> {
         return Err("a title index needs at least forty bytes".into());
     }
     if &bytes[0..4] != b"INDX" {
-        return Err(format!("not a title index: {:?}", String::from_utf8_lossy(&bytes[0..4])));
+        return Err(format!(
+            "not a title index: {:?}",
+            String::from_utf8_lossy(&bytes[0..4])
+        ));
     }
     let version = String::from_utf8_lossy(&bytes[4..8]).into_owned();
     let index_start = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if index_start >= bytes.len() {
-        return Err(format!("title index starts at {index_start}, past the end of the data"));
+        return Err(format!(
+            "title index starts at {index_start}, past the end of the data"
+        ));
     }
     let mut bits = Bits::new(bytes);
     bits.seek_byte(index_start)?;
@@ -645,7 +655,9 @@ pub fn parse_playlist(bytes: &[u8]) -> Result<MoviePlaylist, String> {
     bits.skip(15)?;
 
     if list_pos >= bytes.len() {
-        return Err(format!("playlist starts at {list_pos}, past the end of the data"));
+        return Err(format!(
+            "playlist starts at {list_pos}, past the end of the data"
+        ));
     }
     bits.seek_byte(list_pos)?;
     let _list_length = bits.read_u32()?;
@@ -691,7 +703,9 @@ fn read_play_item(bits: &mut Bits<'_>) -> Result<PlayItem, String> {
         return Err(format!("play item at byte {start} claims {length} bytes"));
     }
     if bits.bits_left() / 8 < length {
-        return Err(format!("play item at byte {start} runs past the end of the data"));
+        return Err(format!(
+            "play item at byte {start} runs past the end of the data"
+        ));
     }
     let clip_id = bits.read_text(5)?;
     let codec_id = bits.read_text(4)?;
@@ -948,7 +962,9 @@ fn read_sub_play_item(bits: &mut Bits<'_>) -> Result<SubPlayItem, String> {
     let length = bits.read_u16()? as usize;
     let start = bits.byte_pos();
     if length < 24 {
-        return Err(format!("sub play item at byte {start} claims {length} bytes"));
+        return Err(format!(
+            "sub play item at byte {start} claims {length} bytes"
+        ));
     }
     if bits.bits_left() / 8 < length {
         return Err(format!(
@@ -1165,9 +1181,7 @@ impl ClipInfo {
             .map(|stc| stc.presentation_end)
             .max();
         match (start, end) {
-            (Some(first), Some(last)) if last > first => {
-                u64::from(last - first) / CLIP_TIME_BASE
-            }
+            (Some(first), Some(last)) if last > first => u64::from(last - first) / CLIP_TIME_BASE,
             _ => 0,
         }
     }
@@ -1795,14 +1809,17 @@ impl TransportStreamDemuxer {
         for program in &clip.programs {
             for stream in &program.streams {
                 let kind = classify_coding_type(stream.coding_type);
-                let entry = self.streams.entry(stream.pid).or_insert_with(|| ElementaryStream {
-                    pid: stream.pid,
-                    kind,
-                    stream_type: stream.coding_type,
-                    packets: 0,
-                    payload_bytes: 0,
-                    units: Vec::new(),
-                });
+                let entry = self
+                    .streams
+                    .entry(stream.pid)
+                    .or_insert_with(|| ElementaryStream {
+                        pid: stream.pid,
+                        kind,
+                        stream_type: stream.coding_type,
+                        packets: 0,
+                        payload_bytes: 0,
+                        units: Vec::new(),
+                    });
                 if entry.kind == StreamKind::Unknown {
                     entry.kind = kind;
                 }
@@ -1926,8 +1943,7 @@ impl TransportStreamDemuxer {
             if buffer.len() < 3 {
                 break;
             }
-            let length =
-                ((u16::from(buffer[1] & 0x0f) << 8) | u16::from(buffer[2])) as usize + 3;
+            let length = ((u16::from(buffer[1] & 0x0f) << 8) | u16::from(buffer[2])) as usize + 3;
             if length < 8 || buffer.len() < length {
                 break;
             }
@@ -1996,13 +2012,14 @@ impl TransportStreamDemuxer {
         if entries.len() < 4 {
             return;
         }
-        let program_info_length = (u16::from(entries[2] & 0x0f) << 8 | u16::from(entries[3])) as usize;
+        let program_info_length =
+            (u16::from(entries[2] & 0x0f) << 8 | u16::from(entries[3])) as usize;
         let mut at = 4usize + program_info_length;
         while at + 5 <= entries.len() {
             let stream_type = entries[at];
             let pid = (u16::from(entries[at + 1] & 0x1f) << 8) | u16::from(entries[at + 2]);
-            let info_length = (u16::from(entries[at + 3] & 0x0f) << 8 | u16::from(entries[at + 4]))
-                as usize;
+            let info_length =
+                (u16::from(entries[at + 3] & 0x0f) << 8 | u16::from(entries[at + 4])) as usize;
             at += 5;
             let end = (at + info_length).min(entries.len());
             let registration = read_registration(&entries[at..end]);
@@ -2060,7 +2077,9 @@ fn read_registration(descriptors: &[u8]) -> Option<String> {
                 name.iter()
                     .map(|&byte| byte as char)
                     .collect::<String>()
-                    .trim_end_matches(|character: char| character == '\0' || character.is_whitespace())
+                    .trim_end_matches(|character: char| {
+                        character == '\0' || character.is_whitespace()
+                    })
                     .to_string(),
             );
         }

@@ -366,7 +366,14 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
         let active_template = template
             .as_deref()
             .unwrap_or_else(|| default_name_template(artist));
-        let name = render_name(CONTEXT, active_template, segment.index, title, artist, album)?;
+        let name = render_name(
+            CONTEXT,
+            active_template,
+            segment.index,
+            title,
+            artist,
+            album,
+        )?;
         let file_name = sanitize_name(&name);
         if names.insert(file_name.clone(), segment.index).is_some() {
             return Err(format!(
@@ -407,44 +414,38 @@ pub fn split(request: &AutotagRequest) -> R<Value> {
         let cursor = AtomicUsize::new(0);
         let plans_ref = &plans;
         let pcm_ref = &pcm;
-        let worker_outputs: Vec<Vec<(usize, R<(PathBuf, usize)>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                            if idx >= plans_ref.len() {
-                                break;
-                            }
-                            let plan = &plans_ref[idx];
-                            let outcome = render_segment(
-                                pcm_ref,
-                                &plan.segment,
-                                out_format,
-                                &plan.tags,
-                                picture,
-                            )
-                            .and_then(|bytes| {
-                                let len = bytes.len();
-                                let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
-                                Ok((tmp, len))
-                            });
-                            local.push((idx, outcome));
+        let worker_outputs: Vec<Vec<(usize, R<(PathBuf, usize)>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= plans_ref.len() {
+                            break;
                         }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| vec![(0, Err(format!("{CONTEXT}: worker thread panicked")))])
+                        let plan = &plans_ref[idx];
+                        let outcome =
+                            render_segment(pcm_ref, &plan.segment, out_format, &plan.tags, picture)
+                                .and_then(|bytes| {
+                                    let len = bytes.len();
+                                    let tmp = stage_sibling_temp(&plan.file_path, &bytes)?;
+                                    Ok((tmp, len))
+                                });
+                        local.push((idx, outcome));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        vec![(0, Err(format!("{CONTEXT}: worker thread panicked")))]
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
         let mut ordered: Vec<Option<(PathBuf, usize)>> = vec![None; plans.len()];
         let mut staged = StagedFiles::new(plans.len());
         let mut first_error: Option<String> = None;
@@ -672,7 +673,14 @@ pub fn wishlist(request: &AutotagRequest) -> R<Value> {
         let active_template = template
             .as_deref()
             .unwrap_or_else(|| default_name_template(&artist));
-        let rendered_name = render_name(CONTEXT, active_template, segment.index, &title, &artist, album)?;
+        let rendered_name = render_name(
+            CONTEXT,
+            active_template,
+            segment.index,
+            &title,
+            &artist,
+            album,
+        )?;
         let file_stem = sanitize_name(&rendered_name);
         let full_name = format!("{file_stem}.{}", out_format.extension());
         if seen.insert(full_name.clone(), segment.index).is_some() {
@@ -1003,8 +1011,8 @@ fn capture_files(capture: &Capture) -> R<Vec<PathBuf>> {
             let entries = std::fs::read_dir(path)
                 .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
             for entry in entries {
-                let entry = entry
-                    .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+                let entry =
+                    entry.map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
                 let entry_path = entry.path();
                 if !entry_path.is_file() {
                     continue;
@@ -1034,10 +1042,7 @@ fn segments_of_file(
 }
 
 /// The segments a capture folder holds: one per file.
-fn segments_of_folder(
-    path: &Path,
-    manifest: Option<&CaptureManifest>,
-) -> R<Vec<Segment>> {
+fn segments_of_folder(path: &Path, manifest: Option<&CaptureManifest>) -> R<Vec<Segment>> {
     let files = capture_files(&Capture::Folder(path.to_path_buf()))?;
     let mut segments = Vec::with_capacity(files.len());
     for (index, file) in files.iter().enumerate() {
@@ -1135,8 +1140,8 @@ fn split_source(
     request: &AutotagRequest,
     manifest: Option<&CaptureManifest>,
 ) -> R<(Vec<Segment>, PcmTrack, InputFormat, Option<String>)> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let format = detect_format(&bytes).ok_or_else(|| {
         format!(
             "{CONTEXT}: {} is not an audio file this build reads",
@@ -1323,10 +1328,7 @@ fn track_tags(segment: &Segment, request: &AutotagRequest, write_tags: bool) -> 
     }
     TrackTags {
         title: segment.title.clone(),
-        artist: segment
-            .artist
-            .clone()
-            .or_else(|| request.artist.clone()),
+        artist: segment.artist.clone().or_else(|| request.artist.clone()),
         album: segment.album.clone().or_else(|| request.album.clone()),
         track_number: segment.track_number.or(Some(segment.index as u16)),
         genre: segment.genre.clone().or_else(|| request.genre.clone()),
@@ -1419,10 +1421,7 @@ fn render_segment(
     let start_index = (start as usize) * channels;
     let end_index = ((end as usize) * channels).min(pcm.samples.len());
     if start_index >= end_index {
-        return Err(format!(
-            "{CONTEXT}: track {} holds no audio",
-            segment.index
-        ));
+        return Err(format!("{CONTEXT}: track {} holds no audio", segment.index));
     }
     let mut track = PcmTrack::new(
         pcm.sample_rate,
@@ -1480,11 +1479,12 @@ fn render_matched_track(
         return Ok((bytes, picture.is_some()));
     }
 
-    let source_path = plan
-        .segment
-        .path
-        .as_deref()
-        .ok_or_else(|| format!("{CONTEXT}: matched track {} has no source file", plan.segment.index))?;
+    let source_path = plan.segment.path.as_deref().ok_or_else(|| {
+        format!(
+            "{CONTEXT}: matched track {} has no source file",
+            plan.segment.index
+        )
+    })?;
     let bytes = std::fs::read(source_path)
         .map_err(|error| format!("Cannot read {}: {error}", source_path.display()))?;
     let existing = read_input_tags(plan.source_format, &bytes);
@@ -1538,12 +1538,7 @@ fn render_matched_track(
         if plan.out_format == OutputFormat::Wav {
             return Ok((bytes, false));
         }
-        let written = write_tags_into(
-            plan.source_format,
-            &bytes,
-            &tags,
-            effective_cover.as_ref(),
-        )?;
+        let written = write_tags_into(plan.source_format, &bytes, &tags, effective_cover.as_ref())?;
         let carried_cover = effective_cover.is_some()
             || (matches!(plan.source_format, InputFormat::Flac | InputFormat::Mp4)
                 && had_existing_cover);
@@ -1551,13 +1546,8 @@ fn render_matched_track(
     }
 
     let pcm = decode_input(plan.source_format, &bytes, source_path)?;
-    let written = render_output_with_cover(
-        plan.out_format,
-        &pcm,
-        &tags,
-        0,
-        effective_cover.as_ref(),
-    )?;
+    let written =
+        render_output_with_cover(plan.out_format, &pcm, &tags, 0, effective_cover.as_ref())?;
     Ok((written, effective_cover.is_some()))
 }
 

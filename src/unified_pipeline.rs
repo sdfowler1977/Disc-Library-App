@@ -15,9 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::audio_mastering::{
-    self, DownmixTarget, MasteringReport, MasteringRequest, Soundtrack,
-};
+use crate::audio_mastering::{self, DownmixTarget, MasteringReport, MasteringRequest, Soundtrack};
 use crate::crash_safe_mp4::{Recorder, Sample, Summary, Track};
 use crate::delivery_profiles::{DeliveryPlan, PlaybackProfile};
 use crate::disc::R;
@@ -26,9 +24,6 @@ use crate::hdr_dynamic_meta;
 use crate::hw_encoder_tuning::{
     self, EncoderPlatform, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
 };
-use crate::memory_budget::{self, ResidencyLedger, ResourceMode};
-use crate::quality_guard;
-use crate::recipe_history;
 use crate::media_pipeline::aac;
 use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
@@ -42,6 +37,9 @@ use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::quality;
 use crate::media_pipeline::source::{self, SourceKind};
 use crate::media_pipeline::types::MemoryPolicy;
+use crate::memory_budget::{self, ResidencyLedger, ResourceMode};
+use crate::quality_guard;
+use crate::recipe_history;
 use crate::upscale_rust::{self, Route};
 
 /// The stage a run is in.
@@ -275,8 +273,12 @@ pub struct RecipeHistoryOutcome {
 /// state the crash-safe writer keeps it in, so the part that was written can
 /// still be recovered.
 pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
-    if !request.output.extension().and_then(|s| s.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")) {
+    if !request
+        .output
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+    {
         return Err("Delivery output requires MP4".into());
     }
     report(follower, Stage::Probe, 0, 0, "Reading the source");
@@ -284,13 +286,15 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let kind = source::detect(&request.source)?;
     let fallback = match kind {
         SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => false,
-        SourceKind::Mp4 => mp4::read_tracks(&request.source)?.iter()
+        SourceKind::Mp4 => mp4::read_tracks(&request.source)?
+            .iter()
             .find(|track| track.is_video())
             .is_some_and(|track| track.codec != "avc1"),
         _ => true,
     };
     let allow_encoded = request.soundtrack == SoundtrackSource::Auto
-        && !request.audio_adjustment_explicit && request.loudness == -23.0;
+        && !request.audio_adjustment_explicit
+        && request.loudness == -23.0;
     let runtime_reg = crate::engine_cli::runtime_settings().ok();
     let preferred_langs = parse_preferred_language_codes(
         runtime_reg
@@ -316,10 +320,14 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let clip = if fallback {
         match crate::footage::read(&request.source) {
             Ok(clip) => Some(clip),
-            Err(error) if kind == SourceKind::Matroska && allow_encoded
-                && error.contains("Unsupported AAC ") => {
-                preserved_matroska = crate::legacy_footage::matroska_compressed_audio(&request.source)?
-                    .ok_or(error)?;
+            Err(error)
+                if kind == SourceKind::Matroska
+                    && allow_encoded
+                    && error.contains("Unsupported AAC ") =>
+            {
+                preserved_matroska =
+                    crate::legacy_footage::matroska_compressed_audio(&request.source)?
+                        .ok_or(error)?;
                 preserved_matroska.sort_by_key(|track| {
                     language_rank(&track.spec.language_iso639_2, &preferred_langs)
                 });
@@ -330,7 +338,9 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             }
             Err(error) => return Err(error),
         }
-    } else { None };
+    } else {
+        None
+    };
     let mut preserved = Vec::new();
     let mut soundtracks = match (&request.soundtrack, &clip) {
         (SoundtrackSource::None, _) => Vec::new(),
@@ -340,21 +350,36 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
             tracks
         }
-        (SoundtrackSource::FromSource, Some(_)) => return Err("The source has no soundtrack to deliver".into()),
+        (SoundtrackSource::FromSource, Some(_)) => {
+            return Err("The source has no soundtrack to deliver".into())
+        }
         (SoundtrackSource::Auto, Some(_)) => Vec::new(),
         (_, None) => match read_soundtracks(request, kind, &preferred_langs) {
             Ok(tracks) => tracks,
-            Err(error) if kind == SourceKind::Mp4
-                && allow_encoded
-                && error.contains("Unsupported AAC ") => {
-                preserved = mp4::read_tracks(&request.source)?.into_iter()
-                    .filter(|track| track.handler == *b"soun").collect();
-                if preserved.is_empty() || preserved.iter().any(|track| track.codec != "mp4a"
-                    || track.sample_rate == 0 || track.sample_rate != track.timescale
-                    || crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_err()
-                    || track.sample_durations.contains(&0)
-                    || track.sample_durations.len() != track.sizes.len()
-                    || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
+            Err(error)
+                if kind == SourceKind::Mp4
+                    && allow_encoded
+                    && error.contains("Unsupported AAC ") =>
+            {
+                preserved = mp4::read_tracks(&request.source)?
+                    .into_iter()
+                    .filter(|track| track.handler == *b"soun")
+                    .collect();
+                if preserved.is_empty()
+                    || preserved.iter().any(|track| {
+                        track.codec != "mp4a"
+                            || track.sample_rate == 0
+                            || track.sample_rate != track.timescale
+                            || crate::media_pipeline::aac_lc::validate_aac_lc_config(
+                                track.aac_config(),
+                            )
+                            .is_err()
+                            || track.sample_durations.contains(&0)
+                            || track.sample_durations.len() != track.sizes.len()
+                            || track.media_start
+                                >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()
+                    })
+                {
                     return Err(error);
                 }
                 preserved.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
@@ -369,9 +394,16 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     if !multi_lang_audio && soundtracks.len() > 1 {
         soundtracks.truncate(1);
     }
-    let channels = soundtracks.first().map(|t| t.channels as u32)
+    let channels = soundtracks
+        .first()
+        .map(|t| t.channels as u32)
         .or_else(|| preserved.first().map(|t| u32::from(t.channels)))
-        .or_else(|| preserved_matroska.first().map(|t| u32::from(t.spec.channels))).unwrap_or(0);
+        .or_else(|| {
+            preserved_matroska
+                .first()
+                .map(|t| u32::from(t.spec.channels))
+        })
+        .unwrap_or(0);
 
     report(follower, Stage::Plan, 0, 0, "Choosing the delivery");
     let plan = request.profile.select(&source, channels)?;
@@ -379,7 +411,13 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let measured_peak = measured_content_peak(&request.source, kind, &source);
     let colour = colour_settings(request.profile, &source, measured_peak);
 
-    report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
+    report(
+        follower,
+        Stage::Budget,
+        0,
+        0,
+        "Fitting the run into the budget",
+    );
     crate::engine_cli::sync_memory_budget_settings()?;
     crate::engine_cli::sync_hardware_decode_settings()?;
     let policy = memory_budget::policy_for(request.resources);
@@ -396,15 +434,29 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     };
 
     report(follower, Stage::Pictures, 0, 0, "Opening the container");
-    let mut delivery = Delivery::open(request, &source, &plan, &soundtracks, &preserved,
-        &preserved_matroska, colour, follower)?;
+    let mut delivery = Delivery::open(
+        request,
+        &source,
+        &plan,
+        &soundtracks,
+        &preserved,
+        &preserved_matroska,
+        colour,
+        follower,
+    )?;
 
     // Prepare every soundtrack before picture delivery so each durable GOP
     // fragment carries synchronized audio packets alongside its pictures. A
     // crash or kill mid-delivery therefore preserves both video and audio.
     let mut mastering = None;
     for (index, track) in soundtracks.iter().enumerate() {
-        report(follower, Stage::Soundtrack, 0, 0, "Mastering the soundtrack");
+        report(
+            follower,
+            Stage::Soundtrack,
+            0,
+            0,
+            "Mastering the soundtrack",
+        );
         let (mastered, measured) = match master_soundtrack(track, request, &plan) {
             Ok((mastered, measured)) => (mastered, Some(measured)),
             Err(error) if error == "The soundtrack is too quiet to measure" => {
@@ -582,8 +634,12 @@ impl Delivery {
             request.sharpen,
         )?;
         let fps = picture_rate(plan);
-        let encoder =
-            RealH264Encoder::new(plan.width as usize, plan.height as usize, fps, plan.video_kbps);
+        let encoder = RealH264Encoder::new(
+            plan.width as usize,
+            plan.height as usize,
+            fps,
+            plan.video_kbps,
+        );
         let mut tracks = vec![Track::picture(
             plan.width,
             plan.height,
@@ -592,13 +648,18 @@ impl Delivery {
             &encoder.avcc_record(),
         )];
         if let Some(source_track) = preserved_matroska.first() {
-            if preserved_matroska.iter().any(|track| track.video_delay_ms != source_track.video_delay_ms) {
+            if preserved_matroska
+                .iter()
+                .any(|track| track.video_delay_ms != source_track.video_delay_ms)
+            {
                 return Err("Matroska tracks disagree about picture timing".into());
             }
             tracks[0].start_delay_ms = source_track.video_delay_ms;
         } else if !preserved.is_empty() {
-            tracks[0].start_delay_ms = mp4::read_tracks(&request.source)?.iter()
-                .find(|track| track.is_video()).map_or(0, |track| track.start_delay_ms);
+            tracks[0].start_delay_ms = mp4::read_tracks(&request.source)?
+                .iter()
+                .find(|track| track.is_video())
+                .map_or(0, |track| track.start_delay_ms);
         }
         for soundtrack in soundtracks {
             let config = plan.audio.encoder_config();
@@ -619,20 +680,34 @@ impl Delivery {
         }
         for source_track in preserved {
             let esds = aac_config(&source_track.audio_specific_config, 0);
-            let mut audio_track = Track::sound(*b"mp4a", source_track.sample_rate,
-                source_track.channels, source_track.language, &esds);
+            let mut audio_track = Track::sound(
+                *b"mp4a",
+                source_track.sample_rate,
+                source_track.channels,
+                source_track.language,
+                &esds,
+            );
             audio_track.name = source_track.name.clone();
             audio_track.media_start = source_track.media_start;
             audio_track.start_delay_ms = source_track.start_delay_ms;
             tracks.push(audio_track);
         }
         for source_track in preserved_matroska {
-            let mut audio_track = Track::sound(*b"mp4a", source_track.spec.sample_rate,
-                source_track.spec.channels, source_track.spec.language_iso639_2,
-                &aac_config(match &source_track.spec.codec {
-                    mp4::AudioCodec::Aac { audio_specific_config } => audio_specific_config,
-                    _ => return Err("Matroska source soundtrack is not AAC".into()),
-                }, 0));
+            let mut audio_track = Track::sound(
+                *b"mp4a",
+                source_track.spec.sample_rate,
+                source_track.spec.channels,
+                source_track.spec.language_iso639_2,
+                &aac_config(
+                    match &source_track.spec.codec {
+                        mp4::AudioCodec::Aac {
+                            audio_specific_config,
+                        } => audio_specific_config,
+                        _ => return Err("Matroska source soundtrack is not AAC".into()),
+                    },
+                    0,
+                ),
+            );
             audio_track.name = source_track.spec.name.clone();
             audio_track.media_start = source_track.media_start;
             tracks.push(audio_track);
@@ -692,15 +767,31 @@ impl Delivery {
     }
 
     /// Deliver every picture of the source into the container.
-    fn deliver_pictures(&mut self, follower: &mut dyn Follower, clip: Option<&crate::footage::Clip>) -> R<()> {
+    fn deliver_pictures(
+        &mut self,
+        follower: &mut dyn Follower,
+        clip: Option<&crate::footage::Clip>,
+    ) -> R<()> {
         if let Some(clip) = clip {
             if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
                 return Err("The source has no decodable pictures".into());
             }
             for frame in &clip.frames {
                 let (y, u, v) = color::rgb24_to_yuv420p(frame, clip.width, clip.height)?;
-                self.deliver_one(&Picture { width: clip.width, height: clip.height, y, u, v })?;
-                report(follower, Stage::Pictures, self.pictures, clip.frames.len() as u64, "Delivering the pictures");
+                self.deliver_one(&Picture {
+                    width: clip.width,
+                    height: clip.height,
+                    y,
+                    u,
+                    v,
+                })?;
+                report(
+                    follower,
+                    Stage::Pictures,
+                    self.pictures,
+                    clip.frames.len() as u64,
+                    "Delivering the pictures",
+                );
             }
             self.route = self.engine.route();
             self.engine_report = self.engine.describe();
@@ -799,12 +890,8 @@ impl Delivery {
                     .iter()
                     .map(|value| f32::from(*value) / 255.0)
                     .collect();
-                let converted = hdr_color::convert_picture(
-                    &samples,
-                    *from,
-                    *to,
-                    ToneMapper::Bt2390,
-                )?;
+                let converted =
+                    hdr_color::convert_picture(&samples, *from, *to, ToneMapper::Bt2390)?;
                 converted
                     .iter()
                     .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
@@ -853,7 +940,11 @@ impl Delivery {
         let samples: Vec<i16> = track
             .samples
             .iter()
-            .map(|value| (f64::from(*value) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+            .map(|value| {
+                (f64::from(*value) * 32767.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16
+            })
             .collect();
         let pcm = if track.sample_rate == config.sample_rate {
             samples
@@ -962,7 +1053,8 @@ impl Delivery {
                                 composition_offset: 0,
                             },
                         )?;
-                        track.delivered_ticks = track.delivered_ticks.saturating_add(u64::from(duration));
+                        track.delivered_ticks =
+                            track.delivered_ticks.saturating_add(u64::from(duration));
                         self.audio_bytes += data.len() as u64;
                     }
                     InterleavedAudioSource::Mp4Track(mp4_track) => {
@@ -985,7 +1077,8 @@ impl Delivery {
                                 composition_offset: 0,
                             },
                         )?;
-                        track.delivered_ticks = track.delivered_ticks.saturating_add(u64::from(duration));
+                        track.delivered_ticks =
+                            track.delivered_ticks.saturating_add(u64::from(duration));
                         self.audio_bytes += data.len() as u64;
                     }
                 }
@@ -1239,7 +1332,13 @@ fn measured_content_peak(source: &Path, kind: SourceKind, profile: &Profile) -> 
     // ten, so the lift is exact.
     let code_values: Vec<Vec<u16>> = pictures
         .iter()
-        .map(|picture| picture.y.iter().map(|&sample| (sample as u16) * 257).collect())
+        .map(|picture| {
+            picture
+                .y
+                .iter()
+                .map(|&sample| (sample as u16) * 257)
+                .collect()
+        })
         .collect();
     let samples: Vec<hdr_dynamic_meta::FrameSamples<'_>> = pictures
         .iter()
@@ -1270,10 +1369,14 @@ fn colour_settings(
     let source_space = source_space(source)?;
     let source_transfer = source_transfer(source)?;
     let (target_space, target_transfer) = match profile {
-        PlaybackProfile::HomeTheater4kHdr | PlaybackProfile::EightKReady => {
-            (ColourSpace::WideGamut, TransferFunction::PerceptualQuantiser)
-        }
-        _ => (ColourSpace::HighDefinition, TransferFunction::HighDefinition),
+        PlaybackProfile::HomeTheater4kHdr | PlaybackProfile::EightKReady => (
+            ColourSpace::WideGamut,
+            TransferFunction::PerceptualQuantiser,
+        ),
+        _ => (
+            ColourSpace::HighDefinition,
+            TransferFunction::HighDefinition,
+        ),
     };
     if source_space == target_space && source_transfer == target_transfer {
         return None;
@@ -1316,11 +1419,7 @@ fn delivery_target() -> quality_guard::Target {
 /// The delivery is read back with the product's own decoder and measured
 /// against the source at the geometry the delivery carries, so the answer is
 /// about the file that was written and not about the run that wrote it.
-fn measure_delivery(
-    source: &Path,
-    kind: SourceKind,
-    output: &Path,
-) -> R<QualityGuardReport> {
+fn measure_delivery(source: &Path, kind: SourceKind, output: &Path) -> R<QualityGuardReport> {
     let reference = source_pictures(source, kind, MEASURED_PICTURES)
         .ok_or("The delivery cannot be measured: the source carries no pictures")?;
     let delivered = analysis::decode_video(output)?;
@@ -1339,13 +1438,7 @@ fn measure_delivery(
             let source_chroma_width = (picture.width + 1) / 2;
             let source_chroma_height = (picture.height + 1) / 2;
             quality::SceneFrame {
-                y: analysis::gray_plane(
-                    &picture.y,
-                    picture.width,
-                    picture.height,
-                    width,
-                    height,
-                ),
+                y: analysis::gray_plane(&picture.y, picture.width, picture.height, width, height),
                 u: analysis::gray_plane(
                     &picture.u,
                     source_chroma_width,
@@ -1384,7 +1477,11 @@ fn measure_delivery(
         measurement,
         target,
         meets: verdict.meets,
-        shortfalls: verdict.shortfalls.iter().map(|shortfall| shortfall.name()).collect(),
+        shortfalls: verdict
+            .shortfalls
+            .iter()
+            .map(|shortfall| shortfall.name())
+            .collect(),
     })
 }
 
@@ -1410,7 +1507,10 @@ fn source_fingerprint(source: &Path) -> Option<u64> {
     let head = FINGERPRINT_WINDOW.min(length as usize);
     let mut content = Vec::with_capacity(head + FINGERPRINT_WINDOW + 8);
     content.extend_from_slice(&length.to_be_bytes());
-    file.by_ref().take(head as u64).read_to_end(&mut content).ok()?;
+    file.by_ref()
+        .take(head as u64)
+        .read_to_end(&mut content)
+        .ok()?;
     if length > head as u64 {
         file.seek(std::io::SeekFrom::End(-(FINGERPRINT_WINDOW as i64)))
             .ok()?;
@@ -1501,7 +1601,8 @@ fn source_transfer(source: &Profile) -> Option<TransferFunction> {
     let transfer = source.colour.transfer.as_deref()?;
     if transfer.eq_ignore_ascii_case("pq") || transfer.eq_ignore_ascii_case("smpte2084") {
         Some(TransferFunction::PerceptualQuantiser)
-    } else if transfer.eq_ignore_ascii_case("hlg") || transfer.eq_ignore_ascii_case("arib-std-b67") {
+    } else if transfer.eq_ignore_ascii_case("hlg") || transfer.eq_ignore_ascii_case("arib-std-b67")
+    {
         Some(TransferFunction::HybridLogarithmic)
     } else if transfer.eq_ignore_ascii_case("bt709") || transfer.eq_ignore_ascii_case("bt470bg") {
         Some(TransferFunction::HighDefinition)
@@ -1604,12 +1705,18 @@ fn read_soundtracks(
                         if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
                             continue;
                         }
-                        streams.entry(id).or_default().extend_from_slice(&chunk.data);
+                        streams
+                            .entry(id)
+                            .or_default()
+                            .extend_from_slice(&chunk.data);
                     }
                 }
                 if streams.is_empty() {
-                    return if request.soundtrack == SoundtrackSource::Auto { Ok(Vec::new()) }
-                        else { Err("The source has no soundtrack to deliver".into()) };
+                    return if request.soundtrack == SoundtrackSource::Auto {
+                        Ok(Vec::new())
+                    } else {
+                        Err("The source has no soundtrack to deliver".into())
+                    };
                 }
                 let mut tracks = Vec::new();
                 for (id, bytes) in streams {
@@ -1631,8 +1738,13 @@ fn read_soundtracks(
             SourceKind::Mp4 => {
                 let mut tracks = Vec::new();
                 let mut file = std::fs::File::open(&request.source).map_err(|e| e.to_string())?;
-                for track in mp4::read_tracks(&request.source)?.iter().filter(|t| t.handler == *b"soun") {
-                    let samples = (0..track.sizes.len()).map(|i| mp4::read_sample(&mut file, track, i)).collect::<R<Vec<_>>>()?;
+                for track in mp4::read_tracks(&request.source)?
+                    .iter()
+                    .filter(|t| t.handler == *b"soun")
+                {
+                    let samples = (0..track.sizes.len())
+                        .map(|i| mp4::read_sample(&mut file, track, i))
+                        .collect::<R<Vec<_>>>()?;
                     let mut sound = if track.codec == "mp4a" {
                         let (rate, channels) =
                             crate::media_pipeline::aac_lc::validate_aac_lc_config(
@@ -1653,15 +1765,21 @@ fn read_soundtracks(
                     } else if track.is_ac3 {
                         dolby_track(&samples.concat())?
                     } else {
-                        return Err(format!("Unsupported source soundtrack codec: {}", track.codec));
+                        return Err(format!(
+                            "Unsupported source soundtrack codec: {}",
+                            track.codec
+                        ));
                     };
                     sound.language = track.language;
                     sound.name = track.name.clone();
                     tracks.push(sound);
                 }
                 if tracks.is_empty() {
-                    return if request.soundtrack == SoundtrackSource::Auto { Ok(Vec::new()) }
-                        else { Err("The source has no soundtrack to deliver".into()) };
+                    return if request.soundtrack == SoundtrackSource::Auto {
+                        Ok(Vec::new())
+                    } else {
+                        Err("The source has no soundtrack to deliver".into())
+                    };
                 }
                 tracks.sort_by_key(|track| language_rank(&track.language, preferred_langs));
                 Ok(tracks)
@@ -1887,14 +2005,13 @@ mod tests {
     fn write_source_movie(path: &Path, width: u32, height: u32, fps: u32, pictures: usize) {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 3_000);
-        let mut writer =
-            Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).expect("create");
+        let mut writer = Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[])
+            .expect("create");
         writer.set_video_config(encoder.avcc_record());
         for index in 0..pictures {
             let (y, u, v) = moving_picture(width as usize, height as usize, index);
             let pts = index as u64 * 1_000_000 / u64::from(fps.max(1));
-            let (frame, _receipt) =
-                encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
+            let (frame, _receipt) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
             writer
                 .write_video_sample(&frame.avcc_sample, frame.keyframe)
                 .expect("write");
@@ -1913,8 +2030,8 @@ mod tests {
     ) {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 3_000);
-        let mut writer =
-            Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).expect("create");
+        let mut writer = Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[])
+            .expect("create");
         writer.set_video_config(encoder.avcc_record());
         let sound = writer.add_audio(AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
         writer.set_audio_frame_samples(sound, 1_536);
@@ -1980,7 +2097,10 @@ mod tests {
             run(&request, &mut follower).expect("the run finishes")
         };
 
-        assert_eq!(report.pictures, 6, "every picture of the source is delivered");
+        assert_eq!(
+            report.pictures, 6,
+            "every picture of the source is delivered"
+        );
         assert!(report.video_bytes > 0, "the picture track holds bytes");
         assert!(output.exists(), "the delivered file is there");
         let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
@@ -1991,19 +2111,37 @@ mod tests {
             6,
             "the delivered picture track holds every picture"
         );
-        assert_eq!(report.container.tracks.len(), 1, "the container holds one track");
+        assert_eq!(
+            report.container.tracks.len(),
+            1,
+            "the container holds one track"
+        );
         assert_eq!(
             report.container.tracks[0].samples, 6,
             "the container counts every picture"
         );
-        assert!(report.metadata_clean, "the file carries nothing about its author");
+        assert!(
+            report.metadata_clean,
+            "the file carries nothing about its author"
+        );
         assert!(
             report.resident_system <= report.ceiling_system,
             "the run stayed under the ceiling"
         );
-        assert_eq!(seen.first(), Some(&Stage::Probe), "the run reads the source first");
-        assert_eq!(seen.last(), Some(&Stage::Verify), "the run checks the file last");
-        assert!(seen.contains(&Stage::Pictures), "the pictures are delivered");
+        assert_eq!(
+            seen.first(),
+            Some(&Stage::Probe),
+            "the run reads the source first"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&Stage::Verify),
+            "the run checks the file last"
+        );
+        assert!(
+            seen.contains(&Stage::Pictures),
+            "the pictures are delivered"
+        );
         assert!(
             seen.contains(&Stage::Budget),
             "the run is fitted into the budget"
@@ -2029,8 +2167,15 @@ mod tests {
         let measured = report.mastering.expect("the soundtrack was measured");
         assert!(measured.gain > 0.0, "the quiet tone was brought up");
         let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
-        assert_eq!(tracks.len(), 2, "the delivery carries a picture and a sound track");
-        let sound = tracks.iter().find(|t| !t.is_video()).expect("a sound track");
+        assert_eq!(
+            tracks.len(),
+            2,
+            "the delivery carries a picture and a sound track"
+        );
+        let sound = tracks
+            .iter()
+            .find(|t| !t.is_video())
+            .expect("a sound track");
         assert_eq!(sound.codec, "mp4a", "the sound track is coded as AAC");
         assert!(!sound.sizes.is_empty(), "the sound track holds samples");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2050,7 +2195,11 @@ mod tests {
         assert!(report.audio_bytes > 0, "the sound track holds bytes");
         assert!(report.mastering.is_some(), "the soundtrack was measured");
         let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
-        assert_eq!(tracks.len(), 2, "the delivery carries a picture and a sound track");
+        assert_eq!(
+            tracks.len(),
+            2,
+            "the delivery carries a picture and a sound track"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2065,12 +2214,24 @@ mod tests {
         let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
 
         assert_eq!(report.plan.profile, PlaybackProfile::Portable);
-        assert_eq!(report.plan.height, 720, "the portable profile caps at 720 lines");
+        assert_eq!(
+            report.plan.height, 720,
+            "the portable profile caps at 720 lines"
+        );
         assert_eq!(report.plan.width, 900, "the picture keeps its shape");
-        assert!(report.plan.video_kbps > 0, "the plan carries a picture rate");
+        assert!(
+            report.plan.video_kbps > 0,
+            "the plan carries a picture rate"
+        );
         let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
-        assert_eq!(tracks[0].width, 900, "the delivered picture is the planned one");
-        assert_eq!(tracks[0].height, 720, "the delivered picture is the planned one");
+        assert_eq!(
+            tracks[0].width, 900,
+            "the delivered picture is the planned one"
+        );
+        assert_eq!(
+            tracks[0].height, 720,
+            "the delivered picture is the planned one"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2092,7 +2253,10 @@ mod tests {
         let output = dir.join("delivered.mp4");
         std::fs::write(&source, b"not a program at all").expect("write");
         let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
-        assert!(run(&request, &mut |_: &Progress| {}).is_err(), "the run is refused");
+        assert!(
+            run(&request, &mut |_: &Progress| {}).is_err(),
+            "the run is refused"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2154,12 +2318,8 @@ mod tests {
             pixel_aspect: None,
             interlaced: false,
         };
-        let measured = colour_settings(
-            PlaybackProfile::LivingRoom1080p,
-            &source,
-            Some(400.0),
-        )
-        .expect("a source that carries another curve is converted");
+        let measured = colour_settings(PlaybackProfile::LivingRoom1080p, &source, Some(400.0))
+            .expect("a source that carries another curve is converted");
         assert_eq!(
             measured.0.content_peak, 400.0,
             "the light the source really holds is the content peak"
@@ -2168,12 +2328,8 @@ mod tests {
             measured.0.display_peak, 1_000.0,
             "the display keeps the peak of the curve"
         );
-        let above = colour_settings(
-            PlaybackProfile::LivingRoom1080p,
-            &source,
-            Some(4_000.0),
-        )
-        .expect("a source that carries another curve is converted");
+        let above = colour_settings(PlaybackProfile::LivingRoom1080p, &source, Some(4_000.0))
+            .expect("a source that carries another curve is converted");
         assert_eq!(
             above.0.content_peak, 1_000.0,
             "a measured peak above the curve is held at the curve"
@@ -2207,8 +2363,14 @@ mod tests {
         assert_eq!(profile.height, 128, "the source is measured");
         let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
         let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
-        assert_eq!(report.plan.width, 160, "the archival profile keeps the picture");
-        assert_eq!(report.plan.height, 128, "the archival profile keeps the picture");
+        assert_eq!(
+            report.plan.width, 160,
+            "the archival profile keeps the picture"
+        );
+        assert_eq!(
+            report.plan.height, 128,
+            "the archival profile keeps the picture"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2218,7 +2380,10 @@ mod tests {
         let written = dir.join("named.mp4");
         std::fs::write(&written, b"Disc Library wrote this").expect("write");
         let error = scan_forbidden(&written).expect_err("the file is refused");
-        assert!(error.contains("Disc Library"), "the refusal names what it found");
+        assert!(
+            error.contains("Disc Library"),
+            "the refusal names what it found"
+        );
 
         let clean = dir.join("clean.mp4");
         std::fs::write(&clean, b"just some bytes").expect("write");
@@ -2230,9 +2395,8 @@ mod tests {
     fn the_sound_descriptor_describes_the_track() {
         let descriptor = aac_config(&[0x11, 0x90], 128_000);
         assert_eq!(&descriptor[4..8], b"esds", "the box names itself");
-        let size =
-            u32::from_be_bytes([descriptor[0], descriptor[1], descriptor[2], descriptor[3]])
-                as usize;
+        let size = u32::from_be_bytes([descriptor[0], descriptor[1], descriptor[2], descriptor[3]])
+            as usize;
         assert_eq!(size, descriptor.len(), "the box says how long it is");
         assert_eq!(descriptor[8], 0, "the box carries no version");
     }
@@ -2240,10 +2404,7 @@ mod tests {
     #[test]
     fn a_picture_route_names_itself() {
         assert_eq!(PictureRoute::Software.label(), "software");
-        assert_eq!(
-            PictureRoute::Backend("program".into()).label(),
-            "backend"
-        );
+        assert_eq!(PictureRoute::Backend("program".into()).label(), "backend");
         assert_eq!(PictureRoute::Weights(PathBuf::from("w")).label(), "weights");
     }
 
@@ -2273,7 +2434,10 @@ mod tests {
         assert_eq!(request.soundtrack, SoundtrackSource::Auto);
         assert_eq!(request.resources, ResourceMode::Standard);
         assert_eq!(request.quality, RateStep::Standard);
-        assert!(!request.hardware, "the run does not ask for the hardware encoder");
+        assert!(
+            !request.hardware,
+            "the run does not ask for the hardware encoder"
+        );
     }
 
     #[test]
@@ -2289,7 +2453,10 @@ mod tests {
         })
         .expect("the run finishes");
         assert!(!notes.is_empty(), "the run reports what it does");
-        assert!(notes[0].starts_with("probe"), "the first report is the probe");
+        assert!(
+            notes[0].starts_with("probe"),
+            "the first report is the probe"
+        );
         assert_eq!(report.pictures, 3, "every picture is delivered");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2335,7 +2502,10 @@ impl Intermediate {
 impl Drop for Intermediate {
     fn drop(&mut self) {
         for extension in ["mpg", "ppm"].into_iter().chain(
-            disc_library::audio_codecs::FORMAT_CHOICES.iter().copied().filter(|ext| *ext != "auto")
+            disc_library::audio_codecs::FORMAT_CHOICES
+                .iter()
+                .copied()
+                .filter(|ext| *ext != "auto"),
         ) {
             let _ = std::fs::remove_file(self.path(extension));
         }
@@ -2343,25 +2513,40 @@ impl Drop for Intermediate {
     }
 }
 
-pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) -> R<serde_json::Value> {
+pub(crate) fn studio(
+    source: &Path,
+    output: &Path,
+    steps: &serde_json::Value,
+) -> R<serde_json::Value> {
     let plan = crate::planner::media_steps(steps)?;
-    if plan.is_empty() { return Err("Select at least one media operation".into()); }
-    if !source.is_file() { return Err("A media source file is required".into()); }
+    if plan.is_empty() {
+        return Err("Select at least one media operation".into());
+    }
+    if !source.is_file() {
+        return Err("A media source file is required".into());
+    }
     let output_extension = output.extension().and_then(|s| s.to_str()).unwrap_or("");
     if let Some(("live_voice_chain", options)) = plan.last() {
         disc_library::audio_codecs::AudioFormat::resolve_output(
-            output, options.get("format").and_then(serde_json::Value::as_str),
+            output,
+            options.get("format").and_then(serde_json::Value::as_str),
         )?;
-    } else if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
+    } else if !output_extension.eq_ignore_ascii_case("mp4")
+        && !output_extension.eq_ignore_ascii_case("wav")
+    {
         return Err("Media delivery requires an MP4 or WAV output".into());
     }
-    if output.try_exists().map_err(|e| e.to_string())? { return Err("Media output already exists".into()); }
+    if output.try_exists().map_err(|e| e.to_string())? {
+        return Err("Media output already exists".into());
+    }
     let mut current = source.to_owned();
     let mut previous = None;
     let mut results = Vec::with_capacity(plan.len());
     let count = plan.len();
     for (i, (name, mut options)) in plan.into_iter().enumerate() {
-        let temporary = (i+1 < count).then(|| Intermediate::new(output)).transpose()?;
+        let temporary = (i + 1 < count)
+            .then(|| Intermediate::new(output))
+            .transpose()?;
         let mut extension = match current.extension().and_then(|s| s.to_str()) {
             Some(s) if s.eq_ignore_ascii_case("wav") || s.eq_ignore_ascii_case("ac3") => "wav",
             Some(s) if s.eq_ignore_ascii_case("ppm") => "ppm",
@@ -2369,47 +2554,68 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
         };
         if name == "live_voice_chain" && temporary.is_some() {
             use disc_library::audio_codecs::AudioFormat;
-            let format = options.get("format").and_then(serde_json::Value::as_str).unwrap_or("auto");
+            let format = options
+                .get("format")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("auto");
             extension = match AudioFormat::parse_option(format)? {
                 Some(format) => format.extension(),
-                None if AudioFormat::from_path(&current).is_some_and(|f| !f.supports_video()
-                    && !f.supports_multi_track()) => "wav",
+                None if AudioFormat::from_path(&current)
+                    .is_some_and(|f| !f.supports_video() && !f.supports_multi_track()) =>
+                {
+                    "wav"
+                }
                 None => "mp4",
             };
             options.insert("format".into(), serde_json::json!(extension));
         }
-        let target = temporary.as_ref().map_or_else(|| output.to_owned(), |f| f.path(extension));
+        let target = temporary
+            .as_ref()
+            .map_or_else(|| output.to_owned(), |f| f.path(extension));
         if name == "media_organizer" {
-            options.entry("tag_source").or_insert_with(|| serde_json::json!(source));
+            options
+                .entry("tag_source")
+                .or_insert_with(|| serde_json::json!(source));
         }
         options.insert("source".into(), serde_json::json!(current));
         options.insert("output".into(), serde_json::json!(target));
-        let result = crate::engine_cli::operation(name, &serde_json::Value::Object(options).to_string())
-            .map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
-        let bytes = target.metadata().map_err(|e| format!("{name} output: {e}"))?.len();
-        if bytes == 0 { return Err(format!("{name} produced no media")); }
+        let result =
+            crate::engine_cli::operation(name, &serde_json::Value::Object(options).to_string())
+                .map_err(|e| format!("Step {} ({name}): {e}", i + 1))?;
+        let bytes = target
+            .metadata()
+            .map_err(|e| format!("{name} output: {e}"))?
+            .len();
+        if bytes == 0 {
+            return Err(format!("{name} produced no media"));
+        }
         // A requested extraction or downmix intentionally changes track
         // count. Preserve the MP4 integrity check for full-program delivery.
-        let verify_tracks = name != "live_voice_chain" || (
-            disc_library::audio_codecs::AudioFormat::from_path(&target)
+        let verify_tracks = name != "live_voice_chain"
+            || (disc_library::audio_codecs::AudioFormat::from_path(&target)
                 == Some(disc_library::audio_codecs::AudioFormat::Mp4)
-            && disc_library::audio_codecs::AudioFormat::from_path(&current)
-                == Some(disc_library::audio_codecs::AudioFormat::Mp4)
-            && !result["detail"]["track_selection"].is_number()
-            && result["detail"]["downmix"] != true
-        );
+                && disc_library::audio_codecs::AudioFormat::from_path(&current)
+                    == Some(disc_library::audio_codecs::AudioFormat::Mp4)
+                && !result["detail"]["track_selection"].is_number()
+                && result["detail"]["downmix"] != true);
         if verify_tracks && extension == "mp4" && source::detect(&current)? == SourceKind::Mp4 {
             let delivered = mp4::read_tracks(&target)?;
             let source_tracks = mp4::read_tracks(&current)?;
-            let source_audio: Vec<_> = source_tracks.iter().filter(|t| t.handler == *b"soun").collect();
+            let source_audio: Vec<_> = source_tracks
+                .iter()
+                .filter(|t| t.handler == *b"soun")
+                .collect();
             let output_audio: Vec<_> = delivered.iter().filter(|t| t.handler == *b"soun").collect();
             if output_audio.len() < source_audio.len() {
                 return Err(format!("{name} removed a soundtrack track"));
             }
             let mut matched = vec![false; output_audio.len()];
             for before in source_audio {
-                if let Some((index, _)) = output_audio.iter().enumerate()
-                    .find(|(index, after)| !matched[*index] && before.language == after.language && before.name == after.name) {
+                if let Some((index, _)) = output_audio.iter().enumerate().find(|(index, after)| {
+                    !matched[*index]
+                        && before.language == after.language
+                        && before.name == after.name
+                }) {
                     matched[index] = true;
                 } else {
                     return Err(format!("{name} removed a soundtrack label"));

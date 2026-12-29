@@ -18,12 +18,13 @@
 //! still opens.
 #![allow(non_snake_case)]
 
-#[path = "x11_platform.rs"]
-pub(crate) mod x11;
 #[path = "wayland_platform.rs"]
 pub mod wayland;
+#[path = "x11_platform.rs"]
+pub(crate) mod x11;
 
 use disc_os_ffi::platform_linux as ffi;
+pub use disc_os_ffi::platform_linux::H;
 use disc_os_ffi::platform_linux::P;
 use disc_os_ffi::wayland_client as wl;
 use std::{
@@ -31,7 +32,6 @@ use std::{
     ptr::null_mut,
     sync::{atomic::AtomicBool, OnceLock},
 };
-pub use disc_os_ffi::platform_linux::H;
 
 /// The window system a backend talks to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,16 +49,16 @@ fn resolve_backend() -> Backend {
         .or_else(|| {
             let mut ex = crate::overrides::ExtraSettings::default();
             if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
-                if let Ok(s) = std::fs::read_to_string(
-                    crate::overrides::default_data_dir().join("settings"),
-                ) {
+                if let Ok(s) =
+                    std::fs::read_to_string(crate::overrides::default_data_dir().join("settings"))
+                {
                     ex.load_from_lines(s.lines().skip(16));
                 }
             }
-            let path = crate::overrides::resolve_data_dir(&ex).value.join("studio.json");
-            if std::fs::symlink_metadata(&path)
-                .is_ok_and(|meta| meta.file_type().is_symlink())
-            {
+            let path = crate::overrides::resolve_data_dir(&ex)
+                .value
+                .join("studio.json");
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
                 return None;
             }
             let text = std::fs::read_to_string(&path).ok()?;
@@ -153,7 +153,10 @@ pub(crate) fn pump_gtk() {}
 pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
     let d = modal_display()?;
     let sc = ffi::safe_XDefaultScreen(d);
-    let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
+    let (sw, sh) = (
+        ffi::safe_XDisplayWidth(d, sc),
+        ffi::safe_XDisplayHeight(d, sc),
+    );
     let (w, h) = (640i32, 440i32);
     let win = ffi::safe_XCreateSimpleWindow(
         d,
@@ -223,7 +226,9 @@ pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
             stroke_rect(&mut canvas.buf, w, h, 12, 82, w - 24, 290, 0x002A_3B54);
 
             let start = page * visible_rows;
-            for (idx, (label, _, is_dir)) in entries.iter().skip(start).take(visible_rows).enumerate() {
+            for (idx, (label, _, is_dir)) in
+                entries.iter().skip(start).take(visible_rows).enumerate()
+            {
                 let abs = start + idx;
                 let ry = 86 + idx as i32 * 28;
                 if abs == selected {
@@ -352,7 +357,10 @@ pub fn confirm(_: H, msg: &str) -> bool {
         return false;
     };
     let sc = ffi::safe_XDefaultScreen(d);
-    let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
+    let (sw, sh) = (
+        ffi::safe_XDisplayWidth(d, sc),
+        ffi::safe_XDisplayHeight(d, sc),
+    );
     let (w, h) = (480i32, 176i32);
     let win = ffi::safe_XCreateSimpleWindow(
         d,
@@ -464,12 +472,19 @@ pub fn start(hidden: bool) -> H {
         .0
 }
 pub fn start_scaled(hidden: bool, target_w: u32, target_h: u32, margin: u32) -> H {
-    { create("Disc Library", hidden, false, Some((target_w, target_h, margin))) }
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1)
-        })
-        .0
+    {
+        create(
+            "Disc Library",
+            hidden,
+            false,
+            Some((target_w, target_h, margin)),
+        )
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1)
+    })
+    .0
 }
 pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
     match backend() {
@@ -492,7 +507,11 @@ impl DvdWindow {
             Backend::X11 => x11::create_video_child(hwnd, scale),
             Backend::Wayland => 0,
         };
-        Ok(Self { hwnd, screen, scale })
+        Ok(Self {
+            hwnd,
+            screen,
+            scale,
+        })
     }
     pub fn focus(&self) { /* The child is a non-focusable video drawable. */
     }
@@ -575,9 +594,7 @@ pub fn test_key_chord(
 ) {
     match backend() {
         Backend::X11 => x11::test_key_chord(hwnd, wp, pressed, ctrl, shift, alt, super_key),
-        Backend::Wayland => {
-            wayland::test_key_chord(hwnd, wp, pressed, ctrl, shift, alt, super_key)
-        }
+        Backend::Wayland => wayland::test_key_chord(hwnd, wp, pressed, ctrl, shift, alt, super_key),
     }
 }
 pub fn PeekMessageW(m: &mut Msg, hwnd: H, min: u32, max: u32, removal: u32) -> i32 {
@@ -859,14 +876,7 @@ pub fn test_set_window_focused(focused: bool) {
 }
 
 #[doc(hidden)]
-pub fn test_global_hotkey(
-    hwnd: H,
-    wp: usize,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    super_key: bool,
-) {
+pub fn test_global_hotkey(hwnd: H, wp: usize, ctrl: bool, shift: bool, alt: bool, super_key: bool) {
     match backend() {
         Backend::X11 => x11::test_global_hotkey(hwnd, wp, ctrl, shift, alt, super_key),
         Backend::Wayland => wayland::test_global_hotkey(hwnd, wp, ctrl, shift, alt, super_key),

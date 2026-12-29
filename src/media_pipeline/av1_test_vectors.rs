@@ -845,7 +845,11 @@ pub const GOP_VECTORS: &[GopVector] = &[
         exact_inter_uv: false,
         inter_fnv_u: &[0x37b1dfbcb32e52c6, 0x898372cb014c3bc9, 0x7565d0dae78ced20],
         inter_fnv_v: &[0x6656dbd6b9a6b945, 0xe1b054930995bf6b, 0x80de93bf5140952b],
-        inter_y_block8_means: &[B8_AOM_GOP_128X96_F1, B8_AOM_GOP_128X96_F2, B8_AOM_GOP_128X96_F3],
+        inter_y_block8_means: &[
+            B8_AOM_GOP_128X96_F1,
+            B8_AOM_GOP_128X96_F2,
+            B8_AOM_GOP_128X96_F3,
+        ],
         max_block8_mae: 0.90,
     },
     GopVector {
@@ -860,7 +864,11 @@ pub const GOP_VECTORS: &[GopVector] = &[
         exact_inter_uv: true,
         inter_fnv_u: &[0xe9e2a886d0c5dd4c, 0xa18a816c09c867a1, 0xae7b86b68de45511],
         inter_fnv_v: &[0x54d7e77f62a4c06e, 0xa10074289987c192, 0xaaddad43c9725d77],
-        inter_y_block8_means: &[B8_SVT_GOP_128X96_F1, B8_SVT_GOP_128X96_F2, B8_SVT_GOP_128X96_F3],
+        inter_y_block8_means: &[
+            B8_SVT_GOP_128X96_F1,
+            B8_SVT_GOP_128X96_F2,
+            B8_SVT_GOP_128X96_F3,
+        ],
         max_block8_mae: 0.02,
     },
 ];

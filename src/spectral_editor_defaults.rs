@@ -15,8 +15,7 @@ use serde_json::{Map, Value};
 /// `bitrate_kbps`, `hardware`) belong to individual invocations and are
 /// refused by both persistence validation and runtime default loading
 /// through this shared allowlist.
-pub const SAVED_DEFAULT_FIELDS: &[&str] =
-    &["fft_size", "hop_size", "fade_ms", "history_limit"];
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &["fft_size", "hop_size", "fade_ms", "history_limit"];
 
 /// Validate one saved operation document against this operation's saved
 /// defaults allowlist and value bounds.
@@ -50,7 +49,9 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
     if let Some(value) = values.get("hop_size") {
         let hop_size = parse_usize(value, "hop_size")?;
         if hop_size == 0 {
-            return Err("spectral_audio_editor: hop_size must hold at least one sample".to_string());
+            return Err(
+                "spectral_audio_editor: hop_size must hold at least one sample".to_string(),
+            );
         }
     }
     if let Some(value) = values.get("fade_ms") {
@@ -65,7 +66,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
         let history_limit = parse_usize(value, "history_limit")?;
         if history_limit == 0 {
             return Err(
-                "spectral_audio_editor: history_limit must hold at least one edit".to_string()
+                "spectral_audio_editor: history_limit must hold at least one edit".to_string(),
             );
         }
     }
@@ -99,7 +100,9 @@ fn parse_usize(value: &Value, key: &str) -> Result<usize, String> {
         Value::String(text) => text.trim().parse::<usize>().map_err(|_| {
             format!("spectral_audio_editor: {key} must be a whole number, got {text:?}")
         }),
-        other => Err(format!("spectral_audio_editor: {key} must be a whole number, got {other}")),
+        other => Err(format!(
+            "spectral_audio_editor: {key} must be a whole number, got {other}"
+        )),
     }
 }
 
@@ -108,10 +111,13 @@ fn parse_f64(value: &Value, key: &str) -> Result<f64, String> {
         Value::Number(number) => number
             .as_f64()
             .ok_or_else(|| format!("spectral_audio_editor: {key} must be a number")),
-        Value::String(text) => text.trim().parse::<f64>().map_err(|_| {
-            format!("spectral_audio_editor: {key} must be a number, got {text:?}")
-        }),
-        other => Err(format!("spectral_audio_editor: {key} must be a number, got {other}")),
+        Value::String(text) => text
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("spectral_audio_editor: {key} must be a number, got {text:?}")),
+        other => Err(format!(
+            "spectral_audio_editor: {key} must be a number, got {other}"
+        )),
     }
 }
 

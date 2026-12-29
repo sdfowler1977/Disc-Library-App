@@ -215,7 +215,11 @@ impl BitWriter {
         if length == 0 {
             return;
         }
-        let mask = if length >= 32 { u32::MAX } else { (1u32 << length) - 1 };
+        let mask = if length >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << length) - 1
+        };
         // The bits sit at the top of the buffer, so the first bit written is
         // the first bit of the byte that leaves.
         let bits = (u64::from(value & mask)) << (64 - length);
@@ -306,11 +310,7 @@ fn forward_dct(input: &[u8; 64], table: &[[f64; 8]; 8]) -> [f32; 64] {
 fn cosine_table() -> [[f64; 8]; 8] {
     let mut table = [[0f64; 8]; 8];
     for (u, row) in table.iter_mut().enumerate() {
-        let scale = if u == 0 {
-            1.0 / 2f64.sqrt()
-        } else {
-            1.0
-        };
+        let scale = if u == 0 { 1.0 / 2f64.sqrt() } else { 1.0 };
         for (x, value) in row.iter_mut().enumerate() {
             *value = scale * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
         }
@@ -319,7 +319,12 @@ fn cosine_table() -> [[f64; 8]; 8] {
 }
 
 /// The luma and chrominance planes of the picture.
-fn to_planes(rgb: &[u8], width: usize, height: usize, range: JpegColorRange) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+fn to_planes(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    range: JpegColorRange,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let count = width * height;
     let mut luma = Vec::with_capacity(count);
     let mut blue = Vec::with_capacity(count);
@@ -430,11 +435,7 @@ fn build_components(
     {
         // The luma plane carries the frame's factors; the chrominance planes
         // carry one sample against a group of luma samples.
-        let (h, v) = if index == 0 {
-            (max_h, max_v)
-        } else {
-            (1, 1)
-        };
+        let (h, v) = if index == 0 { (max_h, max_v) } else { (1, 1) };
         let (samples, sample_w, sample_h) = if index == 0 {
             (plane, plane_w, plane_h)
         } else {
@@ -528,8 +529,7 @@ impl<'a> ScanWriter<'a> {
     /// Write the restart marker that starts a new interval.
     fn restart(&mut self) {
         self.writer.pad();
-        self.writer
-            .write_marker(0xD0 + self.restart_index);
+        self.writer.write_marker(0xD0 + self.restart_index);
         self.restart_index = (self.restart_index + 1) % 8;
         self.predictors = [0; 3];
     }
@@ -566,8 +566,7 @@ impl<'a> ScanWriter<'a> {
                 run -= 16;
             }
             let (size, bits) = encode_value(value);
-            self.ac_tables[table]
-                .encode(&mut self.writer, (run << 4) | size);
+            self.ac_tables[table].encode(&mut self.writer, (run << 4) | size);
             self.writer.write_bits(bits, u32::from(size));
             run = 0;
         }
@@ -793,9 +792,8 @@ fn write_baseline_scan(
                 let table = component.quant;
                 for dv in 0..component.v {
                     for dh in 0..component.h {
-                        let block = (my * component.v + dv) * component.blocks_w
-                            + mx * component.h
-                            + dh;
+                        let block =
+                            (my * component.v + dv) * component.blocks_w + mx * component.h + dh;
                         let values = coefficients.of(index);
                         scan.write_difference(index, i32::from(values[block][0]), table);
                         scan.write_coefficients(&values[block], table, 1, 63);
@@ -828,9 +826,8 @@ fn write_progressive_scans(
                 let table = component.quant;
                 for dv in 0..component.v {
                     for dh in 0..component.h {
-                        let block = (my * component.v + dv) * component.blocks_w
-                            + mx * component.h
-                            + dh;
+                        let block =
+                            (my * component.v + dv) * component.blocks_w + mx * component.h + dh;
                         let values = coefficients.of(index);
                         scan.write_difference(index, i32::from(values[block][0]), table);
                     }
@@ -928,7 +925,10 @@ mod tests {
         };
         let bytes = encode(&rgb, 32, 32, &config).expect("encode");
         assert!(bytes.windows(2).any(|pair| pair == [0xFF, 0xC2]));
-        let scans = bytes.windows(2).filter(|pair| *pair == [0xFF, 0xDA]).count();
+        let scans = bytes
+            .windows(2)
+            .filter(|pair| *pair == [0xFF, 0xDA])
+            .count();
         assert_eq!(scans, 1 + 3 * AC_BANDS.len());
     }
 
@@ -1004,13 +1004,23 @@ mod tests {
             for (width, height) in [(65535, 1), (1, 65535)] {
                 let rgb = vec![128; width * height * 3];
                 let bytes = encode(&rgb, width, height, &config).expect("maximum dimension");
-                let marker = if mode == JpegMode::Baseline { 0xC0 } else { 0xC2 };
+                let marker = if mode == JpegMode::Baseline {
+                    0xC0
+                } else {
+                    0xC2
+                };
                 let frame = bytes
                     .windows(2)
                     .position(|pair| pair == [0xFF, marker])
                     .expect("frame header");
-                assert_eq!(u16::from_be_bytes([bytes[frame + 5], bytes[frame + 6]]), height as u16);
-                assert_eq!(u16::from_be_bytes([bytes[frame + 7], bytes[frame + 8]]), width as u16);
+                assert_eq!(
+                    u16::from_be_bytes([bytes[frame + 5], bytes[frame + 6]]),
+                    height as u16
+                );
+                assert_eq!(
+                    u16::from_be_bytes([bytes[frame + 7], bytes[frame + 8]]),
+                    width as u16
+                );
             }
         }
     }

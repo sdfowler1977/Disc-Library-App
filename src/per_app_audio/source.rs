@@ -563,14 +563,14 @@ impl AppStream {
                     Ok(Command::Refresh) => active = None,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                let next =
-                    match Selection::current(&selector, mode, active.as_ref().map(|s| s.pid)) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            break;
-                        }
-                    };
+                let next = match Selection::current(&selector, mode, active.as_ref().map(|s| s.pid))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                };
                 if next == active {
                     continue;
                 }
@@ -810,7 +810,10 @@ mod tests {
             } else {
                 assert!(queue_limit(&policy, 1024, 48_000, 2).is_err());
                 assert_eq!(queue_limit(&policy, 65536, 48_000, 2).unwrap(), Some(4096));
-                assert_eq!(queue_limit(&policy, 131_072, 96_000, 6).unwrap(), Some(8190));
+                assert_eq!(
+                    queue_limit(&policy, 131_072, 96_000, 6).unwrap(),
+                    Some(8190)
+                );
             }
         }
     }
@@ -840,7 +843,10 @@ mod tests {
         assert!(parse_capture_format(&json!({"channels": 0})).is_err());
         assert!(parse_capture_format(&json!({"channels": 65})).is_err());
         assert!(parse_capture_format(&json!({"channel_layout": "surround_9_9"})).is_err());
-        assert!(parse_capture_format(&json!({"channels": 2, "channel_layout": "surround_5_1"})).is_err());
+        assert!(
+            parse_capture_format(&json!({"channels": 2, "channel_layout": "surround_5_1"}))
+                .is_err()
+        );
         assert!(parse_capture_format(&json!({"channel_map": ["INVALID"]})).is_err());
     }
 }

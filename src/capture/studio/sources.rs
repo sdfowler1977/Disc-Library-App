@@ -20,8 +20,8 @@ use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, 
 
 use super::super::frame::{Frame, R};
 use super::super::upscale;
-use super::stream::{RistStreamSource, SrtStreamSource};
 use super::encoder::PacketKind;
+use super::stream::{RistStreamSource, SrtStreamSource};
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use crate::web_page::{PageAudio, WebPageRequest};
@@ -262,11 +262,17 @@ pub fn list_sources() -> Vec<SourceInfo> {
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
     /// Media sources can skip the time spent off air without emitting a backlog.
-    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+    fn take_audio_since(
+        &mut self,
+        _start_ms: u64,
+        end_ms: u64,
+    ) -> R<Option<super::super::analysis::AudioChunk>> {
         self.take_audio(end_ms)
     }
 
-    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
+    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        Ok(None)
+    }
 
     /// The picture this source shows at the given presentation time.
     ///
@@ -466,7 +472,11 @@ impl FrameSource for DelayedFrameSource {
         })
     }
 
-    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+    fn take_audio_since(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> R<Option<super::super::analysis::AudioChunk>> {
         self.inner.take_audio_since(start_ms, end_ms)
     }
 
@@ -490,8 +500,15 @@ pub struct SrtFrameSource {
 impl SrtFrameSource {
     pub fn new(input: SrtStreamSource) -> Self {
         let generation = input.generation();
-        Self { input, decoder: None, picture: None, generation,
-            local_ms: 0, origin: None, audio: std::collections::VecDeque::new() }
+        Self {
+            input,
+            decoder: None,
+            picture: None,
+            generation,
+            local_ms: 0,
+            origin: None,
+            audio: std::collections::VecDeque::new(),
+        }
     }
 }
 
@@ -517,20 +534,42 @@ impl FrameSource for SrtFrameSource {
                     self.decoder = Some(BaselineH264Decoder::from_avcc(&packet.bytes)?);
                 }
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => {
-                    let decoder = self.decoder.as_mut().ok_or("live video has no decoder configuration")?;
+                    let decoder = self
+                        .decoder
+                        .as_mut()
+                        .ok_or("live video has no decoder configuration")?;
                     let decoded = decoder.decode_avcc_sample(&packet.bytes)?;
-                    let rgb = yuv420p_to_rgb24(&decoded.y, &decoded.u, &decoded.v,
-                        decoded.width, decoded.height)?;
-                    self.picture = Some(Frame::from_bgra(decoded.width as u32, decoded.height as u32,
-                        pts, upscale::rgb24_to_bgra(&rgb))?);
+                    let rgb = yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?;
+                    self.picture = Some(Frame::from_bgra(
+                        decoded.width as u32,
+                        decoded.height as u32,
+                        pts,
+                        upscale::rgb24_to_bgra(&rgb),
+                    )?);
                 }
                 PacketKind::Audio => {
-                    if packet.bytes.len() % 4 != 0 { return Err("SRT audio packet is not stereo PCM16".into()); }
-                    let samples = packet.bytes.chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
-                    self.audio.push_back((pts, super::super::analysis::AudioChunk {
-                        sample_rate: 48_000, channels: 2, samples,
-                    }));
+                    if packet.bytes.len() % 4 != 0 {
+                        return Err("SRT audio packet is not stereo PCM16".into());
+                    }
+                    let samples = packet
+                        .bytes
+                        .chunks_exact(2)
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    self.audio.push_back((
+                        pts,
+                        super::super::analysis::AudioChunk {
+                            sample_rate: 48_000,
+                            channels: 2,
+                            samples,
+                        },
+                    ));
                 }
             }
         }
@@ -542,8 +581,11 @@ impl FrameSource for SrtFrameSource {
         let mut mixed = None::<super::super::analysis::AudioChunk>;
         while self.audio.front().is_some_and(|(pts, _)| *pts <= pts_ms) {
             let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
-            if let Some(existing) = &mut mixed { existing.samples.extend(chunk.samples); }
-            else { mixed = Some(chunk); }
+            if let Some(existing) = &mut mixed {
+                existing.samples.extend(chunk.samples);
+            } else {
+                mixed = Some(chunk);
+            }
         }
         Ok(mixed)
     }
@@ -699,7 +741,12 @@ pub struct ColorSource {
 
 impl FrameSource for ColorSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        Ok(Some(Frame::solid(self.color, self.width, self.height, self.pts_ms)))
+        Ok(Some(Frame::solid(
+            self.color,
+            self.width,
+            self.height,
+            self.pts_ms,
+        )))
     }
 }
 
@@ -707,7 +754,9 @@ impl FrameSource for ColorSource {
 /// a page's sound must never stall the mix on a rate the studio does not hold.
 fn stereo_48k_pcm(audio: &PageAudio) -> Vec<i16> {
     let channels = audio.channels;
-    if channels == 0 || audio.sample_rate == 0 { return Vec::new(); }
+    if channels == 0 || audio.sample_rate == 0 {
+        return Vec::new();
+    }
     let frames = audio.samples.len() / channels;
     if channels == 0 || frames == 0 {
         return Vec::new();
@@ -943,7 +992,11 @@ impl NetworkStreamFrameSource {
                                 disc_library::stream_ingest::StreamProtocol::Rtsp => bytes,
                                 _ => {
                                     let extracted = disc_library::stream_ingest::extract_h264_annex_b_from_mpegts(&bytes);
-                                    if extracted.is_empty() { bytes } else { extracted }
+                                    if extracted.is_empty() {
+                                        bytes
+                                    } else {
+                                        extracted
+                                    }
                                 }
                             };
                             if !annex_b.is_empty() {
@@ -978,11 +1031,12 @@ impl FrameSource for NetworkStreamFrameSource {
                     }
                 }
                 if let Some(dec) = self.decoder.as_mut() {
-                    let sei_triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(
-                        &packed.avcc_sample,
-                        4,
-                        false,
-                    );
+                    let sei_triplets =
+                        crate::captions_operation::extract_length_prefixed_sei_triplets(
+                            &packed.avcc_sample,
+                            4,
+                            false,
+                        );
                     if !sei_triplets.is_empty() {
                         crate::caption_burn_in::ingest_active_live_sei_triplets(
                             &sei_triplets,
@@ -1041,12 +1095,7 @@ impl SourceRegistry {
         self.register(id, Box::new(RistFrameSource::new(source)));
     }
 
-    pub fn register_network_stream(
-        &mut self,
-        id: &str,
-        url: &str,
-        stop: Arc<AtomicBool>,
-    ) -> R<()> {
+    pub fn register_network_stream(&mut self, id: &str, url: &str, stop: Arc<AtomicBool>) -> R<()> {
         let source = NetworkStreamFrameSource::connect(url, stop)?;
         self.register(id, Box::new(source));
         Ok(())
@@ -1118,7 +1167,8 @@ impl SourceRegistry {
         height: u32,
         stop: Arc<AtomicBool>,
     ) -> R<()> {
-        let source = super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
+        let source =
+            super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
         self.register(id, Box::new(source));
         Ok(())
     }
@@ -1323,7 +1373,9 @@ mod tests {
             "camera:0",
             Box::new(MockFrameSource::new("camera", timed_frames())),
         );
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
@@ -1347,16 +1399,22 @@ mod tests {
             "the source must take the delay"
         );
         // The first picture is not due before the clock has passed the delay.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert!(source.read_frame_at(40).unwrap().is_none());
         // It is due once the clock reaches it.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(100).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
         );
         // The next picture follows one delay behind.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(140).unwrap().unwrap().pixel(0, 0),
             [0, 255, 0, 255]
@@ -1383,13 +1441,17 @@ mod tests {
         );
         assert!(registry.set_render_delay("camera:0", &RenderDelaySpec::milliseconds(100)));
         // The other source is untouched.
-        let source = registry.get_mut("screen:0").expect("the source is registered");
+        let source = registry
+            .get_mut("screen:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
         );
         // The delayed source holds its picture back.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert!(source.read_frame_at(40).unwrap().is_none());
         assert_eq!(registry.render_delay_reports().len(), 1);
         assert!(!registry.set_render_delay("camera:9", &RenderDelaySpec::milliseconds(10)));
@@ -1408,7 +1470,9 @@ mod tests {
             }),
         );
         assert!(registry.set_render_delay("color:blue", &RenderDelaySpec::milliseconds(120)));
-        let source = registry.get_mut("color:blue").expect("color source registered");
+        let source = registry
+            .get_mut("color:blue")
+            .expect("color source registered");
         assert!(source.read_frame_at(0).unwrap().is_none());
         assert!(source.read_frame_at(40).unwrap().is_none());
         assert!(source.read_frame_at(80).unwrap().is_none());
@@ -1428,7 +1492,8 @@ mod tests {
     }
 
     #[test]
-    fn source_kind_names_round_trip() {        for kind in [
+    fn source_kind_names_round_trip() {
+        for kind in [
             SourceKind::Screen,
             SourceKind::Window,
             SourceKind::GameCapture,
@@ -1487,16 +1552,17 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         tx.send(annex_b).unwrap();
-        let mut src = NetworkStreamFrameSource::from_annex_b_receiver(
-            rx,
-            Arc::new(AtomicBool::new(false)),
-        );
+        let mut src =
+            NetworkStreamFrameSource::from_annex_b_receiver(rx, Arc::new(AtomicBool::new(false)));
         let frame = src
             .read_frame()
             .expect("NetworkStreamFrameSource decode must succeed")
             .expect("must yield decoded Studio BGRA frame");
         assert_eq!((frame.width, frame.height), (64, 64));
-        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        assert!(
+            frame.pixel(32, 32)[0] > 140,
+            "decoded bright gray BGRA pixel"
+        );
     }
 
     #[test]
@@ -1632,7 +1698,10 @@ mod tests {
         }
         let frame = decoded_frame.expect("RistFrameSource must yield decoded BGRA frame");
         assert_eq!((frame.width, frame.height), (64, 64));
-        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        assert!(
+            frame.pixel(32, 32)[0] > 140,
+            "decoded bright gray BGRA pixel"
+        );
         let audio = frame_source
             .take_audio(100)
             .expect("take RIST audio")
@@ -1713,21 +1782,35 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn web_page_refresh_survives_failure_and_recovers() {
-    let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
-    let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
+    let path = std::env::temp_dir().join(format!("page-refresh-{}.html", std::process::id()));
+    let write = |color: &str| {
+        std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
+    };
     write("red");
     let clock = Arc::new(AtomicU64::new(0));
-    let mut source = WebPageFrameSource::open(WebPageRequest {
-        url:path.display().to_string(), width:8, height:8, refresh_ms:1, ..Default::default()
-    },clock.clone()).unwrap();
+    let mut source = WebPageFrameSource::open(
+        WebPageRequest {
+            url: path.display().to_string(),
+            width: 8,
+            height: 8,
+            refresh_ms: 1,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
     let first = source.picture.clone();
-    for (color,changed) in [("",false),("blue",true)] {
-        if changed { write(color); } else { std::fs::write(&path,b"broken").unwrap(); }
+    for (color, changed) in [("", false), ("blue", true)] {
+        if changed {
+            write(color);
+        } else {
+            std::fs::write(&path, b"broken").unwrap();
+        }
         source.rendered_at = Instant::now() - Duration::from_secs(1);
-        clock.store(42,Ordering::Relaxed);
+        clock.store(42, Ordering::Relaxed);
         let frame = source.read_frame().unwrap().unwrap();
-        assert_eq!(frame.pts_ms,42);
-        assert_eq!(frame.bgra,first.bgra);
+        assert_eq!(frame.pts_ms, 42);
+        assert_eq!(frame.bgra, first.bgra);
         assert!(source.pending.is_some());
         let start = Instant::now();
         while source.pending.is_some() {
@@ -1735,7 +1818,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
             thread::sleep(Duration::from_millis(1));
             source.read_frame().unwrap();
         }
-        assert_eq!(source.picture.bgra != first.bgra,changed);
+        assert_eq!(source.picture.bgra != first.bgra, changed);
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1743,10 +1826,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
 #[cfg(test)]
 #[test]
 fn web_page_fps_controls_studio_refresh_cadence() {
-    let path = std::env::temp_dir().join(format!(
-        "page-fps-cadence-{}.html",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("page-fps-cadence-{}.html", std::process::id()));
     let write = |color: &str| {
         std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
     };
@@ -2000,7 +2080,11 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
     std::fs::write(dir.join("icon1.bmp"), make_bmp(255, 0, 0)).unwrap();
     std::fs::write(dir.join("icon2.bmp"), make_bmp(0, 255, 0)).unwrap();
     std::fs::write(dir.join("bg.bmp"), make_bmp(0, 0, 255)).unwrap();
-    std::fs::write(dir.join("child.css"), "html, body { margin: 0; background: #ffff00; }").unwrap();
+    std::fs::write(
+        dir.join("child.css"),
+        "html, body { margin: 0; background: #ffff00; }",
+    )
+    .unwrap();
     std::fs::write(
         dir.join("frame.html"),
         "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"child.css\"></head>\
@@ -2053,7 +2137,9 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
         };
         std::fs::write(
             dir.join("theme.css"),
-            format!("@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"),
+            format!(
+                "@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"
+            ),
         )
         .unwrap();
         std::fs::write(dir.join("icon1.bmp"), make_bmp(r, g, b)).unwrap();

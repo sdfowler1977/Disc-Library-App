@@ -83,7 +83,7 @@ mod container_input;
 
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
-use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
+use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
 use disc_library::time_remap::{Colour, Picture};
 
 const WIDTH: u32 = 64;
@@ -276,7 +276,10 @@ struct Decoded {
 
 impl Decoded {
     fn alpha_at(&self, index: usize) -> Option<u16> {
-        self.alpha.as_ref().and_then(|plane| plane.get(index)).copied()
+        self.alpha
+            .as_ref()
+            .and_then(|plane| plane.get(index))
+            .copied()
     }
 }
 
@@ -327,7 +330,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -339,7 +344,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -403,7 +410,11 @@ fn prores_4444_round_trips_the_alpha_channel() {
     assert_eq!(exported_frames.len(), FRAMES);
     for (index, frame) in exported_frames.iter().enumerate() {
         let source_frame = &source_frames[index];
-        assert_eq!(frame.alpha.is_some(), true, "frame {index} keeps its alpha plane");
+        assert_eq!(
+            frame.alpha.is_some(),
+            true,
+            "frame {index} keeps its alpha plane"
+        );
         for pixel in 0..(WIDTH as usize * HEIGHT as usize) {
             let expected = source_frame.alpha_at(pixel).expect("the fixture has alpha");
             let actual = frame.alpha_at(pixel).expect("the export has alpha");
@@ -446,7 +457,10 @@ fn the_uncompressed_export_round_trips_the_alpha_channel() {
         for pixel in 0..(WIDTH as usize * HEIGHT as usize) {
             let expected = fixture_alpha(index, pixel as u32 % WIDTH);
             let actual = frame.alpha_at(pixel).expect("the export has alpha");
-            assert_eq!(actual, expected, "frame {index} pixel {pixel} keeps its alpha");
+            assert_eq!(
+                actual, expected,
+                "frame {index} pixel {pixel} keeps its alpha"
+            );
         }
     }
 }
@@ -475,7 +489,10 @@ fn the_matroska_container_carries_the_alpha_channel() {
     assert!(output.exists(), "the export wrote its movie");
 
     let (exported_alpha, exported_frames) = read_movie(&output);
-    assert!(exported_alpha, "the Matroska export carries an alpha channel");
+    assert!(
+        exported_alpha,
+        "the Matroska export carries an alpha channel"
+    );
     assert_eq!(exported_frames.len(), FRAMES);
     for (index, frame) in exported_frames.iter().enumerate() {
         assert!(frame.alpha.is_some(), "frame {index} keeps its alpha plane");
@@ -631,16 +648,19 @@ fn an_opaque_source_exports_unchanged() {
     // A source with no alpha channel at all: an uncompressed RGB movie.
     let opaque = root.join("opaque.mov");
     {
-        let mut writer =
-            Mp4Writer::create(&opaque, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
-                .expect("the opaque writer starts");
+        let mut writer = Mp4Writer::create(&opaque, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+            .expect("the opaque writer starts");
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
         for frame in 0..FRAMES {
             let picture = fixture_picture(frame);
             let mut sample = Vec::new();
             for (index, colour) in picture.pixels().iter().enumerate() {
-                let alpha = picture.alpha().and_then(|plane| plane.get(index)).copied().unwrap_or(65_535);
+                let alpha = picture
+                    .alpha()
+                    .and_then(|plane| plane.get(index))
+                    .copied()
+                    .unwrap_or(65_535);
                 sample.extend_from_slice(&alpha.to_be_bytes());
                 sample.extend_from_slice(&colour.r.to_be_bytes());
                 sample.extend_from_slice(&colour.g.to_be_bytes());
@@ -685,7 +705,13 @@ fn the_settings_registry_carries_the_operation() {
     let output = root.join("out.mov");
 
     // The saved setting supplies the format when the request leaves it out.
-    let answer = cli_ok(&data, &["--settings-set", "alpha_channel_export.format=uncompressed_rgba"]);
+    let answer = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "alpha_channel_export.format=uncompressed_rgba",
+        ],
+    );
     assert_eq!(answer["key"], json!("alpha_channel_export.format"));
     assert_eq!(answer["value"], json!("uncompressed_rgba"));
 
@@ -702,10 +728,16 @@ fn the_settings_registry_carries_the_operation() {
     assert!(output.exists(), "the export wrote its movie");
 
     // The container and the alpha handling are runtime settings too.
-    let answer = cli_ok(&data, &["--settings-set", "alpha_channel_export.container=mkv"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "alpha_channel_export.container=mkv"],
+    );
     assert_eq!(answer["key"], json!("alpha_channel_export.container"));
     assert_eq!(answer["value"], json!("mkv"));
-    let answer = cli_ok(&data, &["--settings-set", "alpha_channel_export.alpha=discard"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "alpha_channel_export.alpha=discard"],
+    );
     assert_eq!(answer["key"], json!("alpha_channel_export.alpha"));
     assert_eq!(answer["value"], json!("discard"));
 
@@ -764,7 +796,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -786,7 +819,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -806,7 +841,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -816,8 +852,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -834,8 +874,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -859,7 +903,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -900,7 +947,10 @@ fn the_served_surface_exports_the_alpha_channel() {
         "source_alpha",
         "background",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
     assert_eq!(
         properties["format"]["enum"],

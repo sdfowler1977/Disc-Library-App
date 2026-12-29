@@ -70,9 +70,7 @@ struct Noise {
 
 impl Noise {
     fn new(seed: u64) -> Noise {
-        Noise {
-            state: seed | 1,
-        }
+        Noise { state: seed | 1 }
     }
 
     fn unit(&mut self) -> f64 {
@@ -121,7 +119,8 @@ fn copies(shifts: &[(f64, f64)], sigma: f64) -> Vec<Plane> {
         .iter()
         .enumerate()
         .map(|(index, (shift_x, shift_y))| {
-            let mut noise = Noise::new(0x9E37_79B9_7F4A_7C15 ^ ((index as u64 + 1) * 0x100_0000_01B3));
+            let mut noise =
+                Noise::new(0x9E37_79B9_7F4A_7C15 ^ ((index as u64 + 1) * 0x100_0000_01B3));
             let shift_x = *shift_x;
             let shift_y = *shift_y;
             let luma = luma(WIDTH, HEIGHT, |x, y| {
@@ -151,7 +150,8 @@ fn shifts() -> [(f64, f64); 8] {
 fn copies_with_walking_object(sigma: f64) -> Vec<Plane> {
     (0..8)
         .map(|index| {
-            let mut noise = Noise::new(0x9E37_79B9_7F4A_7C15 ^ ((index as u64 + 11) * 0x100_0000_01B3));
+            let mut noise =
+                Noise::new(0x9E37_79B9_7F4A_7C15 ^ ((index as u64 + 11) * 0x100_0000_01B3));
             let object_x = 20.0 + index as f64;
             let luma = luma(WIDTH, HEIGHT, |x, y| {
                 scene_with_object(x as f64, y as f64, object_x) + sigma * noise.sample()
@@ -212,8 +212,10 @@ fn the_registration_reads_the_sub_pixel_offset_of_every_copy() {
 fn a_reconstruction_holds_a_higher_fidelity_than_any_single_copy() {
     let frames = copies(&shifts(), 4.0);
     let truth = truth_plane();
-    let reconstruction = reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
-    let reached = psnr_db(&reconstruction.plane, &truth).expect("the planes have the same geometry");
+    let reconstruction =
+        reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
+    let reached =
+        psnr_db(&reconstruction.plane, &truth).expect("the planes have the same geometry");
 
     let mut best_single = f64::NEG_INFINITY;
     for (index, frame) in frames.iter().enumerate() {
@@ -252,7 +254,8 @@ fn a_reconstruction_holds_a_higher_fidelity_than_any_single_copy() {
 #[test]
 fn a_reconstruction_holds_a_sharper_edge_than_any_single_copy() {
     let frames = copies(&shifts(), 4.0);
-    let reconstruction = reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
+    let reconstruction =
+        reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
     let rebuilt_column = strongest_edge_column(&reconstruction.plane);
     let rebuilt = edge_sharpness_at(&reconstruction.plane, rebuilt_column);
 
@@ -389,8 +392,7 @@ fn a_moving_object_leaves_no_ghost_behind_it() {
         assert!(
             inside,
             "the reconstruction left a bright pixel at {}, {} that the anchor did not have",
-            x,
-            y
+            x, y
         );
     }
 
@@ -400,7 +402,8 @@ fn a_moving_object_leaves_no_ghost_behind_it() {
         let mut count = 0usize;
         for y in 0..plane.height {
             for x in 0..plane.width {
-                let inside = x >= 20 && x < 20 + OBJECT as usize && y >= 30 && y < 30 + OBJECT as usize;
+                let inside =
+                    x >= 20 && x < 20 + OBJECT as usize && y >= 30 && y < 30 + OBJECT as usize;
                 if inside {
                     continue;
                 }
@@ -444,7 +447,8 @@ fn a_moving_object_leaves_no_ghost_behind_it() {
 #[test]
 fn a_reconstruction_stays_inside_the_range_its_sources_carry() {
     let frames = copies(&shifts(), 4.0);
-    let reconstruction = reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
+    let reconstruction =
+        reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
     assert_eq!(
         reconstruction.fidelity.envelope_violations, 0,
         "the reconstruction left the range of its sources at {} pixels",
@@ -473,15 +477,18 @@ fn a_reconstruction_stays_inside_the_range_its_sources_carry() {
 #[test]
 fn the_fidelity_of_a_reconstruction_is_measured_against_its_anchor() {
     let frames = copies(&shifts(), 4.0);
-    let reconstruction = reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
-    let fidelity = compare(&reconstruction.plane, &frames[0]).expect("the planes have the same geometry");
+    let reconstruction =
+        reconstruct(&frames, &Settings::default()).expect("the copies reconstruct");
+    let fidelity =
+        compare(&reconstruction.plane, &frames[0]).expect("the planes have the same geometry");
     assert_eq!(fidelity.pixels, WIDTH * HEIGHT);
     assert!(fidelity.psnr_db.is_finite());
     assert!(fidelity.mean_abs_diff >= 0.0);
     assert!(fidelity.max_abs_diff as f64 >= fidelity.mean_abs_diff);
     assert!(fidelity.changed_pixels <= fidelity.pixels);
 
-    let map = diff_map(&reconstruction.plane, &frames[0]).expect("the planes have the same geometry");
+    let map =
+        diff_map(&reconstruction.plane, &frames[0]).expect("the planes have the same geometry");
     assert_eq!(map.len(), WIDTH * HEIGHT);
     let largest = map.iter().copied().max().expect("the map carries samples");
     assert_eq!(largest, fidelity.max_abs_diff);

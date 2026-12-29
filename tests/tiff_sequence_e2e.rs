@@ -97,9 +97,8 @@ fn source_channel(frame: usize, x: u32, y: u32, channel: usize) -> u16 {
 /// a colour conversion measures the conversion and nothing else. The sample
 /// carries the alpha sample first, which is what the `b64a` fourcc means.
 fn write_source(path: &Path) {
-    let mut writer =
-        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
-            .expect("the writer starts");
+    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+        .expect("the writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     for frame in 0..FRAMES {
@@ -181,7 +180,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -193,7 +194,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -227,7 +230,8 @@ fn free_port() -> u16 {
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
     fs::create_dir_all(data).expect("the data folder exists");
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -246,9 +250,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -268,7 +275,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(180)))
             .expect("the read timeout is set");
@@ -278,8 +286,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -297,7 +309,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -351,11 +366,18 @@ fn an_eight_bit_sequence_reads_back_pixel_for_pixel() {
 
     for frame in 0..FRAMES {
         let path = scratch.path().join(format!("frame_{frame:03}.tif"));
-        assert!(path.is_file(), "frame {frame} was written to {}", path.display());
+        assert!(
+            path.is_file(),
+            "frame {frame} was written to {}",
+            path.display()
+        );
         let picture = read_back(&path);
         assert_eq!(picture.width, WIDTH, "frame {frame} keeps its width");
         assert_eq!(picture.height, HEIGHT, "frame {frame} keeps its height");
-        assert_eq!(picture.extra_samples_alpha, true, "frame {frame} carries an alpha sample");
+        assert_eq!(
+            picture.extra_samples_alpha, true,
+            "frame {frame} carries an alpha sample"
+        );
         assert_eq!(picture.samples_per_pixel, 4);
         assert_eq!(picture.bits_per_sample, 8);
         assert_eq!(picture.compression, disc_library::tiff::Compression::None);
@@ -409,10 +431,16 @@ fn the_container_controls_survive_a_read_back() {
         let picture = read_back(&path);
         assert_eq!(picture.width, WIDTH, "frame {frame} keeps its width");
         assert_eq!(picture.height, HEIGHT, "frame {frame} keeps its height");
-        assert_eq!(picture.extra_samples_alpha, true, "frame {frame} carries an alpha sample");
+        assert_eq!(
+            picture.extra_samples_alpha, true,
+            "frame {frame} carries an alpha sample"
+        );
         assert_eq!(picture.big_tiff, true, "frame {frame} is a BigTIFF");
         assert_eq!(picture.planar, true, "frame {frame} stores separate planes");
-        assert_eq!(picture.predictor, true, "frame {frame} carries the predictor tag");
+        assert_eq!(
+            picture.predictor, true,
+            "frame {frame} carries the predictor tag"
+        );
         assert_eq!(picture.compression, disc_library::tiff::Compression::Lzw);
         assert_eq!(picture.bits_per_sample, 16);
         assert_eq!(
@@ -441,7 +469,11 @@ fn the_frame_range_selects_the_frames_it_names() {
             "step": 2,
         }),
     );
-    assert_eq!(answer["frames"], json!(2), "the range yields frames 1 and 3");
+    assert_eq!(
+        answer["frames"],
+        json!(2),
+        "the range yields frames 1 and 3"
+    );
     let indices: Vec<u64> = answer["files"]
         .as_array()
         .expect("the receipt lists the files")
@@ -472,7 +504,11 @@ fn the_frame_range_selects_the_frames_it_names() {
             "overwrite": true,
         }),
     );
-    assert_eq!(ceiling["frames"], json!(2), "the ceiling stops the run early");
+    assert_eq!(
+        ceiling["frames"],
+        json!(2),
+        "the ceiling stops the run early"
+    );
 
     let from_the_end = export(
         &data,
@@ -482,7 +518,11 @@ fn the_frame_range_selects_the_frames_it_names() {
             "start": -2,
         }),
     );
-    assert_eq!(from_the_end["frames"], json!(2), "a negative start counts back");
+    assert_eq!(
+        from_the_end["frames"],
+        json!(2),
+        "a negative start counts back"
+    );
     let indices: Vec<u64> = from_the_end["files"]
         .as_array()
         .expect("the receipt lists the files")
@@ -592,7 +632,10 @@ fn the_operation_refuses_a_field_and_a_value_it_does_not_know() {
 
     let refusal = cli_fails(
         &data,
-        &["--tiff-sequence-export", &json!({"source": source_text, "colour": "red"}).to_string()],
+        &[
+            "--tiff-sequence-export",
+            &json!({"source": source_text, "colour": "red"}).to_string(),
+        ],
     );
     assert!(refusal.contains("colour"), "{refusal}");
 
@@ -607,7 +650,10 @@ fn the_operation_refuses_a_field_and_a_value_it_does_not_know() {
 
     let refusal = cli_fails(
         &data,
-        &["--tiff-sequence-export", &json!({"output": "d"}).to_string()],
+        &[
+            "--tiff-sequence-export",
+            &json!({"output": "d"}).to_string(),
+        ],
     );
     assert!(refusal.contains("source"), "{refusal}");
 
@@ -682,7 +728,9 @@ fn the_workers_never_oversubscribe_the_measured_topology() {
             "workers": 512,
         }),
     );
-    let workers = answer["workers"].as_u64().expect("the receipt names the workers");
+    let workers = answer["workers"]
+        .as_u64()
+        .expect("the receipt names the workers");
     assert!(
         workers <= measured as u64,
         "the export used {workers} workers on a {measured}-core host"
@@ -770,9 +818,8 @@ fn the_operation_is_served_over_rpc() {
 /// Write a real 16-bit RGBA movie whose pixels explicitly span black (0),
 /// mid-gray (32768), and white (65535) alongside gradients.
 fn write_tonal_source(path: &Path) {
-    let mut writer =
-        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
-            .expect("the writer starts");
+    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+        .expect("the writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     let mut sample = Vec::with_capacity(WIDTH as usize * HEIGHT as usize * 8);
@@ -868,9 +915,17 @@ fn signed_samples_preserve_tonal_values_and_sample_format_tag() {
 
         match bits {
             8 => {
-                assert_eq!(picture.samples[0] as i8, i8::MIN, "8-bit signed black is -128");
+                assert_eq!(
+                    picture.samples[0] as i8,
+                    i8::MIN,
+                    "8-bit signed black is -128"
+                );
                 assert_eq!(picture.samples[1] as i8, 0i8, "8-bit signed mid-gray is 0");
-                assert_eq!(picture.samples[2] as i8, i8::MAX, "8-bit signed white is +127");
+                assert_eq!(
+                    picture.samples[2] as i8,
+                    i8::MAX,
+                    "8-bit signed white is +127"
+                );
             }
             16 => {
                 assert_eq!(
@@ -945,7 +1000,10 @@ fn declared_bit_depths_pack_1bit_and_encode_64bit_int_and_float_accurately() {
     assert_eq!(answer1["bit_depth"], json!(1));
     let pic1 = read_back(&scratch.path().join("onebit_00.tif"));
     assert_eq!(pic1.bits_per_sample, 1);
-    assert_eq!(pic1.samples.len(), (HEIGHT as usize) * (WIDTH as usize).div_ceil(8));
+    assert_eq!(
+        pic1.samples.len(),
+        (HEIGHT as usize) * (WIDTH as usize).div_ceil(8)
+    );
     // Pixel (0,0)=black(0), (1,0)=mid 32768(1), (2,0)=white(1) -> MSB bits 0,1,1...
     assert_eq!((pic1.samples[0] >> 7) & 1, 0, "1-bit black is bit 0");
     assert_eq!((pic1.samples[0] >> 6) & 1, 1, "1-bit mid 32768 is bit 1");
@@ -967,7 +1025,10 @@ fn declared_bit_depths_pack_1bit_and_encode_64bit_int_and_float_accurately() {
         }),
     );
     let pic64u = read_back(&scratch.path().join("u64_00.tif"));
-    assert_eq!(u64::from_le_bytes(pic64u.samples[0..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(pic64u.samples[0..8].try_into().unwrap()),
+        0
+    );
     assert_eq!(
         u64::from_le_bytes(pic64u.samples[16..24].try_into().unwrap()),
         u64::MAX
@@ -999,16 +1060,34 @@ fn declared_bit_depths_pack_1bit_and_encode_64bit_int_and_float_accurately() {
         assert_eq!(pic.predictor_tag, 3);
         match bits {
             16 => {
-                assert_eq!(u16::from_le_bytes(pic.samples[0..2].try_into().unwrap()), 0x0000);
-                assert_eq!(u16::from_le_bytes(pic.samples[4..6].try_into().unwrap()), 0x3C00);
+                assert_eq!(
+                    u16::from_le_bytes(pic.samples[0..2].try_into().unwrap()),
+                    0x0000
+                );
+                assert_eq!(
+                    u16::from_le_bytes(pic.samples[4..6].try_into().unwrap()),
+                    0x3C00
+                );
             }
             32 => {
-                assert_eq!(f32::from_le_bytes(pic.samples[0..4].try_into().unwrap()), 0.0);
-                assert_eq!(f32::from_le_bytes(pic.samples[8..12].try_into().unwrap()), 1.0);
+                assert_eq!(
+                    f32::from_le_bytes(pic.samples[0..4].try_into().unwrap()),
+                    0.0
+                );
+                assert_eq!(
+                    f32::from_le_bytes(pic.samples[8..12].try_into().unwrap()),
+                    1.0
+                );
             }
             64 => {
-                assert_eq!(f64::from_le_bytes(pic.samples[0..8].try_into().unwrap()), 0.0);
-                assert_eq!(f64::from_le_bytes(pic.samples[16..24].try_into().unwrap()), 1.0);
+                assert_eq!(
+                    f64::from_le_bytes(pic.samples[0..8].try_into().unwrap()),
+                    0.0
+                );
+                assert_eq!(
+                    f64::from_le_bytes(pic.samples[16..24].try_into().unwrap()),
+                    1.0
+                );
             }
             _ => unreachable!(),
         }
@@ -1151,7 +1230,10 @@ fn resolution_units_match_tiff_tag_296() {
         }),
     );
     assert_eq!(def["resolution_unit"], json!(2));
-    assert_eq!(read_back(&scratch.path().join("def_00.tif")).resolution_unit, Some(2));
+    assert_eq!(
+        read_back(&scratch.path().join("def_00.tif")).resolution_unit,
+        Some(2)
+    );
 
     // Explicit units 1 (none), 2 (inches), and 3 (centimetres).
     for unit in [1u16, 2, 3] {
@@ -1187,7 +1269,10 @@ fn resolution_units_match_tiff_tag_296() {
                 .to_string(),
             ],
         );
-        assert!(err.contains("resolution_unit") || err.contains("resolution unit"), "{err}");
+        assert!(
+            err.contains("resolution_unit") || err.contains("resolution unit"),
+            "{err}"
+        );
     }
 }
 
@@ -1277,7 +1362,10 @@ fn settings_cli_rejects_invalid_tiff_values_and_applies_resolution_settings() {
     assert_eq!(pic.resolution_unit, Some(3));
     assert!((pic.resolution_x.unwrap() - 300.0).abs() < 1e-3);
     assert!((pic.resolution_y.unwrap() - 200.0).abs() < 1e-3);
-    assert_eq!(pic.compression, disc_library::tiff::Compression::DeflateLegacy);
+    assert_eq!(
+        pic.compression,
+        disc_library::tiff::Compression::DeflateLegacy
+    );
 }
 
 #[test]
@@ -1302,7 +1390,10 @@ fn mixed_per_channel_bits_and_sample_formats_export_and_verify_e2e() {
     assert_eq!(rgb565["verified"], json!(true));
     let pic565 = read_back(&scratch.path().join("rgb565_00.tif"));
     assert_eq!(pic565.bits_per_sample_per_channel, vec![5, 6, 5]);
-    assert_eq!(pic565.to_rgba16().unwrap().len(), (WIDTH * HEIGHT * 4) as usize);
+    assert_eq!(
+        pic565.to_rgba16().unwrap().len(),
+        (WIDTH * HEIGHT * 4) as usize
+    );
 
     // Mixed per-channel bit widths AND sample formats: 32-bit float RGB + 16-bit unsigned alpha.
     let mixed_rgba = export(

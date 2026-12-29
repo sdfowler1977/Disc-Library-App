@@ -347,28 +347,19 @@ impl Frame {
     /// A Gray8 frame from its samples.
     pub fn gray8(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
         let spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
-        Frame::new(
-            spec.clone(),
-            vec![Plane::new(spec.planes()[0], samples)?],
-        )
+        Frame::new(spec.clone(), vec![Plane::new(spec.planes()[0], samples)?])
     }
 
     /// An Rgb24 frame from its samples.
     pub fn rgb24(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
         let spec = FrameSpec::new(FrameFormat::Rgb24, width, height)?;
-        Frame::new(
-            spec.clone(),
-            vec![Plane::new(spec.planes()[0], samples)?],
-        )
+        Frame::new(spec.clone(), vec![Plane::new(spec.planes()[0], samples)?])
     }
 
     /// An Rgba8 frame from its samples.
     pub fn rgba8(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
         let spec = FrameSpec::new(FrameFormat::Rgba8, width, height)?;
-        Frame::new(
-            spec.clone(),
-            vec![Plane::new(spec.planes()[0], samples)?],
-        )
+        Frame::new(spec.clone(), vec![Plane::new(spec.planes()[0], samples)?])
     }
 
     /// A Yuv420 frame from its three plane samples.
@@ -674,7 +665,8 @@ impl FrameRing {
                 ..
             } => Ok(frame),
             RingSlot {
-                state: SlotState::Free, ..
+                state: SlotState::Free,
+                ..
             } => Err(RingError::NotHeld { held }),
             _ => Err(RingError::NotLive { held }),
         }
@@ -712,9 +704,8 @@ impl FrameRing {
     /// Resolve a reference to a slot index, refusing unknown slots and
     /// stale generations.
     fn resolve(&self, held: SlotRef) -> Result<usize, RingError> {
-        let index = usize::try_from(held.slot).map_err(|_| RingError::UnknownSlot {
-            index: held.slot,
-        })?;
+        let index =
+            usize::try_from(held.slot).map_err(|_| RingError::UnknownSlot { index: held.slot })?;
         let slot = self
             .slots
             .get(index)
@@ -986,11 +977,13 @@ fn source_window(
     let x0 = ((u64::from(rect.x) * sw) / tw)
         .saturating_sub(radius + 1)
         .min(sw);
-    let x1 = (((u64::from(rect.x) + u64::from(rect.width)) * sw + tw - 1) / tw + radius + 1).min(sw);
+    let x1 =
+        (((u64::from(rect.x) + u64::from(rect.width)) * sw + tw - 1) / tw + radius + 1).min(sw);
     let y0 = ((u64::from(rect.y) * sh) / th)
         .saturating_sub(radius + 1)
         .min(sh);
-    let y1 = (((u64::from(rect.y) + u64::from(rect.height)) * sh + th - 1) / th + radius + 1).min(sh);
+    let y1 =
+        (((u64::from(rect.y) + u64::from(rect.height)) * sh + th - 1) / th + radius + 1).min(sh);
     if x1 <= x0 || y1 <= y0 {
         None
     } else {
@@ -1052,7 +1045,10 @@ impl KernelDispatch {
         let mut total: u64 = 0;
         for (index, layout) in target.planes().iter().enumerate() {
             let rect = map_plane_rect(self.region, layout, plane0).ok_or_else(|| {
-                format!("dispatch {} maps to an empty rect on plane {index}", self.id)
+                format!(
+                    "dispatch {} maps to an empty rect on plane {index}",
+                    self.id
+                )
             })?;
             let output_bytes = rect
                 .area()
@@ -1062,7 +1058,10 @@ impl KernelDispatch {
                 .plane(index)
                 .ok_or_else(|| format!("the input carries no plane {index}"))?;
             let window = source_window(&rect, layout, source_plane, radius).ok_or_else(|| {
-                format!("dispatch {} reads an empty source window on plane {index}", self.id)
+                format!(
+                    "dispatch {} reads an empty source window on plane {index}",
+                    self.id
+                )
             })?;
             let source_bytes = window
                 .area()
@@ -1213,12 +1212,13 @@ impl DispatchBudget {
         input: &FrameSpec,
         target: &FrameSpec,
     ) -> Result<Admission, DispatchError> {
-        let resident = dispatch
-            .resident_bytes(input, target)
-            .map_err(|reason| DispatchError::Invalid {
-                dispatch: dispatch.id,
-                reason,
-            })?;
+        let resident =
+            dispatch
+                .resident_bytes(input, target)
+                .map_err(|reason| DispatchError::Invalid {
+                    dispatch: dispatch.id,
+                    reason,
+                })?;
         let total = self
             .admitted_bytes
             .checked_add(resident)
@@ -1316,9 +1316,7 @@ impl ComputeGraph {
     pub fn geometry(&self, input: &FrameSpec) -> R<Vec<FrameSpec>> {
         self.stages
             .iter()
-            .map(|stage| {
-                FrameSpec::new(input.format(), stage.target_width, stage.target_height)
-            })
+            .map(|stage| FrameSpec::new(input.format(), stage.target_width, stage.target_height))
             .collect()
     }
 }
@@ -1776,9 +1774,7 @@ fn execute_bound(
                 }
             };
             let expected_tile_out = tile_pixels.saturating_mul(scale * scale);
-            if tile_out.len() != expected_tile_out
-                || tile_out.iter().any(|v| !v.is_finite())
-            {
+            if tile_out.len() != expected_tile_out || tile_out.iter().any(|v| !v.is_finite()) {
                 tile_error = Some(format!(
                     "device returned invalid tile output ({} samples, expected {expected_tile_out})",
                     tile_out.len()
@@ -1919,7 +1915,11 @@ impl NpuGraphBinding {
 
     /// A one-line truthful summary for logs.
     pub fn describe(&self) -> String {
-        let vector = self.nodes.first().map(|node| node.vector_bytes).unwrap_or(0);
+        let vector = self
+            .nodes
+            .first()
+            .map(|node| node.vector_bytes)
+            .unwrap_or(0);
         format!(
             "{} binding for graph {}: {} node(s) at {}-byte vectors",
             Engine::Npu.label(),
@@ -2049,9 +2049,9 @@ impl GraphBinding {
     fn launch(&self, kernel: KernelKind) -> R<disc_os_ffi::compute::KernelLaunch> {
         use disc_os_ffi::compute::KernelLaunch;
         match self {
-            Self::Graphics { threads, stages: 1, .. } if *threads > 0 => {
-                Ok(KernelLaunch::Driver { threads: *threads })
-            }
+            Self::Graphics {
+                threads, stages: 1, ..
+            } if *threads > 0 => Ok(KernelLaunch::Driver { threads: *threads }),
             Self::Gpu(plan) if plan.passes.len() == 1 && plan.passes[0].kernel == kernel => {
                 Ok(KernelLaunch::SystemGraphics)
             }
@@ -2145,7 +2145,11 @@ impl std::fmt::Display for BindingError {
                 engine.label()
             ),
             BindingError::WorkgroupUnmeasured { engine } => {
-                write!(f, "the {} workgroup limits were never measured", engine.label())
+                write!(
+                    f,
+                    "the {} workgroup limits were never measured",
+                    engine.label()
+                )
             }
             BindingError::InvalidTile { width, height } => {
                 write!(f, "a tile needs at least one pixel, got {width}x{height}")
@@ -2279,16 +2283,12 @@ pub fn bind(
                         kernel: stage.kernel,
                         thread_group_x: group_x,
                         thread_group_y: group_y,
-                        dispatch_count: u64::from(stage.target_width)
-                            .div_ceil(u64::from(group_x))
+                        dispatch_count: u64::from(stage.target_width).div_ceil(u64::from(group_x))
                             * u64::from(stage.target_height).div_ceil(u64::from(group_y)),
                     }
                 })
                 .collect();
-            Ok(GraphBinding::Gpu(GpuGraphBinding {
-                graph_id,
-                passes,
-            }))
+            Ok(GraphBinding::Gpu(GpuGraphBinding { graph_id, passes }))
         }
         Engine::Vulkan => {
             if capability.engine != engine {
@@ -2706,8 +2706,8 @@ fn parse_positive_u32_field(
             if raw == 0 {
                 return Err(format!("{key} must be at least 1"));
             }
-            let val = u32::try_from(raw)
-                .map_err(|_| format!("{key} exceeds 32-bit pixel geometry"))?;
+            let val =
+                u32::try_from(raw).map_err(|_| format!("{key} exceeds 32-bit pixel geometry"))?;
             Ok(Some(val))
         }
         Some(_) => Err(format!("{key} must be a positive integer")),
@@ -2735,14 +2735,14 @@ pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<
         }
     }
     if let Some(width) = parse_positive_u32_field(map, "width")? {
-        width
-            .checked_mul(2)
-            .ok_or_else(|| "the target picture width overflows 32-bit pixel geometry".to_string())?;
+        width.checked_mul(2).ok_or_else(|| {
+            "the target picture width overflows 32-bit pixel geometry".to_string()
+        })?;
     }
     if let Some(height) = parse_positive_u32_field(map, "height")? {
-        height
-            .checked_mul(2)
-            .ok_or_else(|| "the target picture height overflows 32-bit pixel geometry".to_string())?;
+        height.checked_mul(2).ok_or_else(|| {
+            "the target picture height overflows 32-bit pixel geometry".to_string()
+        })?;
     }
     match parse_text_field(map, "kernel")? {
         None | Some("lanczos3" | "nearest" | "bilinear" | "bicubic") => {}
@@ -3194,7 +3194,10 @@ mod tests {
         assert_eq!((yuv[0].width, yuv[0].height, yuv[0].channels), (7, 5, 1));
         assert_eq!((yuv[1].width, yuv[1].height, yuv[1].channels), (4, 3, 1));
         assert_eq!((yuv[2].width, yuv[2].height, yuv[2].channels), (4, 3, 1));
-        assert_eq!(yuv[0].bytes() + yuv[1].bytes() + yuv[2].bytes(), 35 + 12 + 12);
+        assert_eq!(
+            yuv[0].bytes() + yuv[1].bytes() + yuv[2].bytes(),
+            35 + 12 + 12
+        );
     }
 
     #[test]
@@ -3210,7 +3213,10 @@ mod tests {
         let policy = standard_policy();
         assert_eq!(
             FrameRing::new(&policy, FrameFormat::Gray8, 0, 4, 2).unwrap_err(),
-            RingError::ZeroExtent { width: 0, height: 4 }
+            RingError::ZeroExtent {
+                width: 0,
+                height: 4
+            }
         );
         assert!(FrameRing::new(&policy, FrameFormat::Gray8, 9000, 4, 2).is_ok());
         assert!(matches!(
@@ -3258,9 +3264,21 @@ mod tests {
         assert_eq!(ring.in_flight(), 0);
 
         let first = ring.acquire().unwrap();
-        assert_eq!(first, SlotRef { slot: 0, generation: 1 });
+        assert_eq!(
+            first,
+            SlotRef {
+                slot: 0,
+                generation: 1
+            }
+        );
         let second = ring.acquire().unwrap();
-        assert_eq!(second, SlotRef { slot: 1, generation: 2 });
+        assert_eq!(
+            second,
+            SlotRef {
+                slot: 1,
+                generation: 2
+            }
+        );
         assert_eq!(ring.in_flight(), 2);
         assert_eq!(ring.acquire().unwrap_err(), RingError::Full);
 
@@ -3270,7 +3288,10 @@ mod tests {
         assert_eq!(ring.read(first).unwrap().planes()[0].samples(), &[7; 16]);
         let taken = ring.take(first).unwrap();
         assert_eq!(taken.planes()[0].samples(), &[7; 16]);
-        assert_eq!(ring.read(first).unwrap_err(), RingError::NotLive { held: first });
+        assert_eq!(
+            ring.read(first).unwrap_err(),
+            RingError::NotLive { held: first }
+        );
         ring.release(first).unwrap();
         ring.release(second).unwrap();
         assert_eq!(ring.in_flight(), 0);
@@ -3278,13 +3299,22 @@ mod tests {
         // The freed slots come back in release order, each at a new
         // generation, so the old references are stale.
         let reused = ring.acquire().unwrap();
-        assert_eq!(reused, SlotRef { slot: 0, generation: 3 });
+        assert_eq!(
+            reused,
+            SlotRef {
+                slot: 0,
+                generation: 3
+            }
+        );
         assert_eq!(
             ring.write(first, Frame::gray8(4, 4, vec![0; 16]).unwrap())
                 .unwrap_err(),
             RingError::Stale {
                 held: first,
-                current: SlotRef { slot: 0, generation: 3 }
+                current: SlotRef {
+                    slot: 0,
+                    generation: 3
+                }
             }
         );
         ring.release(reused).unwrap();
@@ -3298,15 +3328,20 @@ mod tests {
         // Reserved: no frame yet.
         assert_eq!(ring.read(held).unwrap_err(), RingError::NotLive { held });
         assert_eq!(ring.take(held).unwrap_err(), RingError::NotLive { held });
-        ring.write(held, Frame::gray8(4, 4, vec![0; 16]).unwrap()).unwrap();
+        ring.write(held, Frame::gray8(4, 4, vec![0; 16]).unwrap())
+            .unwrap();
         ring.release(held).unwrap();
         // Free: released.
         assert_eq!(ring.release(held).unwrap_err(), RingError::NotHeld { held });
         assert_eq!(ring.read(held).unwrap_err(), RingError::NotHeld { held });
         // An unknown slot index.
-        let stranger = SlotRef { slot: 9, generation: 1 };
+        let stranger = SlotRef {
+            slot: 9,
+            generation: 1,
+        };
         assert_eq!(
-            ring.write(stranger, Frame::gray8(4, 4, vec![0; 16]).unwrap()).unwrap_err(),
+            ring.write(stranger, Frame::gray8(4, 4, vec![0; 16]).unwrap())
+                .unwrap_err(),
             RingError::UnknownSlot { index: 9 }
         );
     }
@@ -3428,7 +3463,11 @@ mod tests {
         assert!((constant - 1.0).abs() < 1e-12);
 
         let linear_values = [-1.0, 0.0, 1.0, 2.0];
-        let linear: f64 = taps.iter().zip(linear_values).map(|(t, v)| t.weight * v).sum();
+        let linear: f64 = taps
+            .iter()
+            .zip(linear_values)
+            .map(|(t, v)| t.weight * v)
+            .sum();
         assert!((linear - 0.25).abs() < 1e-12);
 
         let quadratic_values = [1.0, 0.0, 1.0, 4.0];
@@ -3506,9 +3545,20 @@ mod tests {
             let dispatch = KernelDispatch::new(
                 1,
                 kind,
-                SlotRef { slot: 0, generation: 1 },
-                SlotRef { slot: 1, generation: 1 },
-                TileRect { x: 0, y: 0, width: 8, height: 6 },
+                SlotRef {
+                    slot: 0,
+                    generation: 1,
+                },
+                SlotRef {
+                    slot: 1,
+                    generation: 1,
+                },
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 6,
+                },
             )
             .unwrap();
             let out = ReferenceExecutor::new(1)
@@ -3522,9 +3572,20 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 4, height: 3 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 3,
+            },
         )
         .unwrap();
         let out = ReferenceExecutor::new(1)
@@ -3540,9 +3601,20 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Bilinear,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 8, height: 1 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 1,
+            },
         )
         .unwrap();
         let out = ReferenceExecutor::new(1)
@@ -3563,18 +3635,26 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Nearest,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 8, height: 1 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 1,
+            },
         )
         .unwrap();
         let out = ReferenceExecutor::new(1)
             .execute(&source, &[dispatch], &target)
             .unwrap();
-        assert_eq!(
-            out.planes()[0].samples(),
-            &[10, 10, 20, 20, 30, 30, 40, 40]
-        );
+        assert_eq!(out.planes()[0].samples(), &[10, 10, 20, 20, 30, 30, 40, 40]);
     }
 
     #[test]
@@ -3596,9 +3676,20 @@ mod tests {
             let dispatch = KernelDispatch::new(
                 1,
                 kind,
-                SlotRef { slot: 0, generation: 1 },
-                SlotRef { slot: 1, generation: 1 },
-                TileRect { x: 0, y: 0, width: 4, height: 3 },
+                SlotRef {
+                    slot: 0,
+                    generation: 1,
+                },
+                SlotRef {
+                    slot: 1,
+                    generation: 1,
+                },
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 3,
+                },
             )
             .unwrap();
             let out = ReferenceExecutor::new(1)
@@ -3620,9 +3711,20 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Lanczos3,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 1 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 1,
+            },
         )
         .unwrap();
         let out = ReferenceExecutor::new(1)
@@ -3637,8 +3739,14 @@ mod tests {
     fn the_executor_refuses_an_incomplete_dispatch_set() {
         let source = ramp_gray8(8, 6);
         let target = FrameSpec::new(FrameFormat::Gray8, 8, 6).unwrap();
-        let input = SlotRef { slot: 0, generation: 1 };
-        let output = SlotRef { slot: 1, generation: 1 };
+        let input = SlotRef {
+            slot: 0,
+            generation: 1,
+        };
+        let output = SlotRef {
+            slot: 1,
+            generation: 1,
+        };
 
         assert!(ReferenceExecutor::new(1)
             .execute(&source, &[], &target)
@@ -3647,18 +3755,70 @@ mod tests {
 
         // A gap: the set covers 42 of 48 pixels.
         let gapped = [
-            KernelDispatch::new(1, KernelKind::Bilinear, input, output, TileRect { x: 0, y: 0, width: 4, height: 6 }).unwrap(),
-            KernelDispatch::new(2, KernelKind::Bilinear, input, output, TileRect { x: 4, y: 0, width: 3, height: 6 }).unwrap(),
+            KernelDispatch::new(
+                1,
+                KernelKind::Bilinear,
+                input,
+                output,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 6,
+                },
+            )
+            .unwrap(),
+            KernelDispatch::new(
+                2,
+                KernelKind::Bilinear,
+                input,
+                output,
+                TileRect {
+                    x: 4,
+                    y: 0,
+                    width: 3,
+                    height: 6,
+                },
+            )
+            .unwrap(),
         ];
-        let error = ReferenceExecutor::new(1).execute(&source, &gapped, &target).unwrap_err();
+        let error = ReferenceExecutor::new(1)
+            .execute(&source, &gapped, &target)
+            .unwrap_err();
         assert!(error.contains("covers 42 of 48"), "{error}");
 
         // An overlap.
         let overlapping = [
-            KernelDispatch::new(1, KernelKind::Bilinear, input, output, TileRect { x: 0, y: 0, width: 5, height: 6 }).unwrap(),
-            KernelDispatch::new(2, KernelKind::Bilinear, input, output, TileRect { x: 4, y: 0, width: 4, height: 6 }).unwrap(),
+            KernelDispatch::new(
+                1,
+                KernelKind::Bilinear,
+                input,
+                output,
+                TileRect {
+                    x: 0,
+                    y: 0,
+                    width: 5,
+                    height: 6,
+                },
+            )
+            .unwrap(),
+            KernelDispatch::new(
+                2,
+                KernelKind::Bilinear,
+                input,
+                output,
+                TileRect {
+                    x: 4,
+                    y: 0,
+                    width: 4,
+                    height: 6,
+                },
+            )
+            .unwrap(),
         ];
-        let error = ReferenceExecutor::new(1).execute(&source, &overlapping, &target).unwrap_err();
+        let error = ReferenceExecutor::new(1)
+            .execute(&source, &overlapping, &target)
+            .unwrap_err();
         assert!(error.contains("overlap"), "{error}");
 
         // A region beyond the frame.
@@ -3667,10 +3827,17 @@ mod tests {
             KernelKind::Bilinear,
             input,
             output,
-            TileRect { x: 2, y: 0, width: 8, height: 6 },
+            TileRect {
+                x: 2,
+                y: 0,
+                width: 8,
+                height: 6,
+            },
         )
         .unwrap()];
-        let error = ReferenceExecutor::new(1).execute(&source, &beyond, &target).unwrap_err();
+        let error = ReferenceExecutor::new(1)
+            .execute(&source, &beyond, &target)
+            .unwrap_err();
         assert!(error.contains("extends beyond"), "{error}");
 
         // A plane-count mismatch.
@@ -3680,7 +3847,12 @@ mod tests {
             KernelKind::Bilinear,
             input,
             output,
-            TileRect { x: 0, y: 0, width: 8, height: 6 },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 6,
+            },
         )
         .unwrap()];
         let error = ReferenceExecutor::new(1)
@@ -3694,7 +3866,12 @@ mod tests {
             KernelKind::Bilinear,
             input,
             output,
-            TileRect { x: 0, y: 0, width: 0, height: 6 }
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 6
+            }
         )
         .is_err());
     }
@@ -3703,15 +3880,26 @@ mod tests {
     fn tiled_execution_equals_whole_frame_execution() {
         let source = ramp_gray8(8, 6);
         let target = FrameSpec::new(FrameFormat::Gray8, 16, 12).unwrap();
-        let input = SlotRef { slot: 0, generation: 1 };
-        let output = SlotRef { slot: 1, generation: 1 };
+        let input = SlotRef {
+            slot: 0,
+            generation: 1,
+        };
+        let output = SlotRef {
+            slot: 1,
+            generation: 1,
+        };
 
         let whole = [KernelDispatch::new(
             1,
             KernelKind::Bicubic,
             input,
             output,
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap()];
         let whole_out = ReferenceExecutor::new(1)
@@ -3725,14 +3913,8 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, region)| {
-                KernelDispatch::new(
-                    index as u64 + 1,
-                    KernelKind::Bicubic,
-                    input,
-                    output,
-                    region,
-                )
-                .unwrap()
+                KernelDispatch::new(index as u64 + 1, KernelKind::Bicubic, input, output, region)
+                    .unwrap()
             })
             .collect();
         let tiled_out = ReferenceExecutor::new(2)
@@ -3748,7 +3930,12 @@ mod tests {
                     KernelKind::Bicubic,
                     input,
                     output,
-                    TileRect { x: 0, y: row, width: 16, height: 1 },
+                    TileRect {
+                        x: 0,
+                        y: row,
+                        width: 16,
+                        height: 1,
+                    },
                 )
                 .unwrap()
             })
@@ -3766,9 +3953,20 @@ mod tests {
         let dispatch = [KernelDispatch::new(
             1,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 200 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 200,
+            },
         )
         .unwrap()];
         let baseline = ReferenceExecutor::new(1)
@@ -3795,14 +3993,32 @@ mod tests {
             .collect();
         let chroma_u = vec![100u8; 12];
         let chroma_v = vec![150u8; 12];
-        let source = Frame::yuv420(width, height, luma.clone(), chroma_u.clone(), chroma_v.clone()).unwrap();
+        let source = Frame::yuv420(
+            width,
+            height,
+            luma.clone(),
+            chroma_u.clone(),
+            chroma_v.clone(),
+        )
+        .unwrap();
         let target = FrameSpec::new(FrameFormat::Yuv420, 16, 12).unwrap();
         let dispatch = [KernelDispatch::new(
             1,
             KernelKind::Bilinear,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap()];
         let out = ReferenceExecutor::new(1)
@@ -3846,7 +4062,12 @@ mod tests {
             KernelKind::Bilinear,
             input_slot,
             output_slot,
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
         let target = target_ring.spec().clone();
@@ -3887,9 +4108,17 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Bilinear,
-            SlotRef { slot: 0, generation: 1 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
             output_slot,
-            TileRect { x: 0, y: 0, width: 7680, height: 4320 },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 7680,
+                height: 4320,
+            },
         )
         .unwrap();
         let target = ring.spec().clone();
@@ -3909,7 +4138,10 @@ mod tests {
         // rounds to 184.
         let pixel = delivered.planes()[0].samples()[2160 * 7680 + 3840];
         assert_eq!(pixel, 184);
-        assert!(delivered.planes()[0].samples().iter().any(|&value| value != 0));
+        assert!(delivered.planes()[0]
+            .samples()
+            .iter()
+            .any(|&value| value != 0));
     }
 
     // -----------------------------------------------------------------------
@@ -3923,9 +4155,20 @@ mod tests {
         let dispatch = KernelDispatch::new(
             1,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
         // The source window clamps to the 8x6 source and the destination
@@ -3937,15 +4180,28 @@ mod tests {
         let yuv_dispatch = KernelDispatch::new(
             2,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
         // Luma 240 plus two chroma planes of 12 source and 48 destination
         // bytes each: 240 + 60 + 60.
         assert_eq!(
-            yuv_dispatch.resident_bytes(&yuv_input, &yuv_target).unwrap(),
+            yuv_dispatch
+                .resident_bytes(&yuv_input, &yuv_target)
+                .unwrap(),
             360
         );
     }
@@ -3966,25 +4222,58 @@ mod tests {
         let first = KernelDispatch::new(
             1,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
         let second = KernelDispatch::new(
             2,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
         let third = KernelDispatch::new(
             3,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 1 },
-            SlotRef { slot: 1, generation: 1 },
-            TileRect { x: 0, y: 0, width: 16, height: 12 },
+            SlotRef {
+                slot: 0,
+                generation: 1,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 1,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 12,
+            },
         )
         .unwrap();
 
@@ -4232,26 +4521,42 @@ mod tests {
 
     #[test]
     fn submission_uses_the_bound_geometry_and_kernel() {
-        let driver = GraphBinding::Graphics { graph_id: 0, stages: 1, threads: 128 };
+        let driver = GraphBinding::Graphics {
+            graph_id: 0,
+            stages: 1,
+            threads: 128,
+        };
         assert_eq!(
             driver.launch(KernelKind::Nearest).unwrap(),
             disc_os_ffi::compute::KernelLaunch::Driver { threads: 128 },
         );
         let graph = ComputeGraph::new(vec![GraphStage {
-            kernel: KernelKind::Bilinear, target_width: 16, target_height: 16,
-        }]).unwrap();
-        let plan = bind(Engine::Gpu, 0, &graph,
+            kernel: KernelKind::Bilinear,
+            target_width: 16,
+            target_height: 16,
+        }])
+        .unwrap();
+        let plan = bind(
+            Engine::Gpu,
+            0,
+            &graph,
             &EngineCapability::gpu((1024, 1024, 64), 4096),
-            TileShape::new(8, 8).unwrap()).unwrap();
+            TileShape::new(8, 8).unwrap(),
+        )
+        .unwrap();
         assert!(plan.launch(KernelKind::Nearest).is_err());
-        assert_eq!(plan.launch(KernelKind::Bilinear).unwrap(),
-            disc_os_ffi::compute::KernelLaunch::SystemGraphics);
+        assert_eq!(
+            plan.launch(KernelKind::Bilinear).unwrap(),
+            disc_os_ffi::compute::KernelLaunch::SystemGraphics
+        );
     }
 
     #[test]
     fn the_gpu_binding_sizes_its_thread_groups() {
-        let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap()])
-            .unwrap();
+        let graph = ComputeGraph::new(vec![
+            GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap()
+        ])
+        .unwrap();
         let capability = EngineCapability::gpu((1024, 1024, 1), 8 << 30);
         let tile = TileShape::new(128, 128).unwrap();
         let binding = bind(Engine::Gpu, 3, &graph, &capability, tile).unwrap();
@@ -4301,40 +4606,75 @@ mod tests {
 
     #[test]
     fn an_ineligible_engine_is_refused() {
-        let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
-            .unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()]).unwrap();
         let tile = TileShape::new(32, 32).unwrap();
 
         assert_eq!(
             bind(Engine::Cpu, 1, &graph, &EngineCapability::cpu(), tile).unwrap_err(),
-            BindingError::NotAnAccelerator { engine: Engine::Cpu }
+            BindingError::NotAnAccelerator {
+                engine: Engine::Cpu
+            }
         );
 
         let npu = EngineCapability::npu(1024);
         assert_eq!(
-            bind(Engine::Npu, 1, &graph, &npu.clone().with_present(false), tile).unwrap_err(),
-            BindingError::NotEligible { engine: Engine::Npu }
+            bind(
+                Engine::Npu,
+                1,
+                &graph,
+                &npu.clone().with_present(false),
+                tile
+            )
+            .unwrap_err(),
+            BindingError::NotEligible {
+                engine: Engine::Npu
+            }
         );
         assert_eq!(
             bind(Engine::Npu, 1, &graph, &npu.with_enabled(false), tile).unwrap_err(),
-            BindingError::NotEligible { engine: Engine::Npu }
+            BindingError::NotEligible {
+                engine: Engine::Npu
+            }
         );
         assert_eq!(
             bind(Engine::Npu, 1, &graph, &EngineCapability::npu(0), tile).unwrap_err(),
-            BindingError::VectorLengthUnmeasured { engine: Engine::Npu }
+            BindingError::VectorLengthUnmeasured {
+                engine: Engine::Npu
+            }
         );
         assert_eq!(
             bind(Engine::Npu, 1, &graph, &EngineCapability::npu(300), tile).unwrap_err(),
-            BindingError::VectorLengthInvalid { engine: Engine::Npu, bytes: 300 }
+            BindingError::VectorLengthInvalid {
+                engine: Engine::Npu,
+                bytes: 300
+            }
         );
         assert_eq!(
-            bind(Engine::Vulkan, 1, &graph, &EngineCapability::vulkan((0, 0, 0), 0), tile).unwrap_err(),
-            BindingError::WorkgroupUnmeasured { engine: Engine::Vulkan }
+            bind(
+                Engine::Vulkan,
+                1,
+                &graph,
+                &EngineCapability::vulkan((0, 0, 0), 0),
+                tile
+            )
+            .unwrap_err(),
+            BindingError::WorkgroupUnmeasured {
+                engine: Engine::Vulkan
+            }
         );
         assert_eq!(
-            bind(Engine::Gpu, 1, &graph, &EngineCapability::gpu((1024, 0, 1), 0), tile)
-                .unwrap_err(),
-            BindingError::WorkgroupUnmeasured { engine: Engine::Gpu }
+            bind(
+                Engine::Gpu,
+                1,
+                &graph,
+                &EngineCapability::gpu((1024, 0, 1), 0),
+                tile
+            )
+            .unwrap_err(),
+            BindingError::WorkgroupUnmeasured {
+                engine: Engine::Gpu
+            }
         );
         assert_eq!(
             bind(
@@ -4351,9 +4691,21 @@ mod tests {
             }
         );
         assert_eq!(
-            bind(Engine::Vulkan, 1, &graph, &EngineCapability::vulkan((256, 256, 1), 0), TileShape { width: 0, height: 8 })
-                .unwrap_err(),
-            BindingError::InvalidTile { width: 0, height: 8 }
+            bind(
+                Engine::Vulkan,
+                1,
+                &graph,
+                &EngineCapability::vulkan((256, 256, 1), 0),
+                TileShape {
+                    width: 0,
+                    height: 8
+                }
+            )
+            .unwrap_err(),
+            BindingError::InvalidTile {
+                width: 0,
+                height: 8
+            }
         );
     }
 
@@ -4474,8 +4826,14 @@ mod tests {
                     KernelDispatch::new(
                         idx as u64,
                         kernel,
-                        SlotRef { slot: 0, generation: 0 },
-                        SlotRef { slot: 1, generation: 0 },
+                        SlotRef {
+                            slot: 0,
+                            generation: 0,
+                        },
+                        SlotRef {
+                            slot: 1,
+                            generation: 0,
+                        },
                         rect,
                     )
                     .unwrap()
@@ -4499,13 +4857,16 @@ mod tests {
                 |binding, k, pixels, w, h, scale| {
                     let engine = binding.engine();
                     let launch = binding.launch(k).unwrap();
-                    assert_eq!(launch, if cfg!(windows) {
-                        disc_os_ffi::compute::KernelLaunch::SystemGraphics
-                    } else {
-                        disc_os_ffi::compute::KernelLaunch::Driver {
-                            threads: disc_os_ffi::compute::RESAMPLE_THREADS,
+                    assert_eq!(
+                        launch,
+                        if cfg!(windows) {
+                            disc_os_ffi::compute::KernelLaunch::SystemGraphics
+                        } else {
+                            disc_os_ffi::compute::KernelLaunch::Driver {
+                                threads: disc_os_ffi::compute::RESAMPLE_THREADS,
+                            }
                         }
-                    });
+                    );
                     // Verify input is normalized to [0.0, 1.0], never raw 0..255.
                     assert!(pixels.iter().all(|&p| (0.0..=1.0).contains(&p)));
                     calls.push((engine, k));
@@ -4553,9 +4914,20 @@ mod tests {
         let dispatches = vec![KernelDispatch::new(
             0,
             KernelKind::Nearest,
-            SlotRef { slot: 0, generation: 0 },
-            SlotRef { slot: 1, generation: 0 },
-            TileRect { x: 0, y: 0, width: 16, height: 16 },
+            SlotRef {
+                slot: 0,
+                generation: 0,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 0,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
         )
         .unwrap()];
         let reference = ReferenceExecutor::new(1)
@@ -4607,15 +4979,25 @@ mod tests {
         let source = ramp_gray8(8, 8);
         let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
         let tile = TileShape::new(16, 16).unwrap();
-        let graph =
-            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bilinear, 16, 16).unwrap()])
-                .unwrap();
+        let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bilinear, 16, 16).unwrap()])
+            .unwrap();
         let dispatches = vec![KernelDispatch::new(
             0,
             KernelKind::Bilinear,
-            SlotRef { slot: 0, generation: 0 },
-            SlotRef { slot: 1, generation: 0 },
-            TileRect { x: 0, y: 0, width: 16, height: 16 },
+            SlotRef {
+                slot: 0,
+                generation: 0,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 0,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
         )
         .unwrap()];
         let reference = ReferenceExecutor::new(1)
@@ -4698,9 +5080,20 @@ mod tests {
         let dispatches = vec![KernelDispatch::new(
             0,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 0 },
-            SlotRef { slot: 1, generation: 0 },
-            TileRect { x: 0, y: 0, width: 8, height: 8 },
+            SlotRef {
+                slot: 0,
+                generation: 0,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 0,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
         )
         .unwrap()];
         let reference = ReferenceExecutor::new(1)
@@ -4748,9 +5141,20 @@ mod tests {
         let dispatches = vec![KernelDispatch::new(
             0,
             KernelKind::Bicubic,
-            SlotRef { slot: 0, generation: 0 },
-            SlotRef { slot: 1, generation: 0 },
-            TileRect { x: 0, y: 0, width: 8, height: 8 },
+            SlotRef {
+                slot: 0,
+                generation: 0,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 0,
+            },
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
         )
         .unwrap()];
         let reference = ReferenceExecutor::new(1)
@@ -4960,7 +5364,10 @@ mod tests {
         ));
         let yolo_ring = FrameRing::new(&yolo_policy, FrameFormat::Rgba8, 16_384, 16_384, 40)
             .expect("YOLO lifts software ring ceiling");
-        assert_eq!(yolo_ring.budget().ceiling, crate::memory_budget::UNBOUNDED_CEILING);
+        assert_eq!(
+            yolo_ring.budget().ceiling,
+            crate::memory_budget::UNBOUNDED_CEILING
+        );
 
         // Truthful allocation-failure recovery: an impossibly large frame returns Err without aborting.
         let impossible = FrameSpec::new(FrameFormat::Gray8, 1_000_000, 1_000_000).unwrap();
@@ -4971,7 +5378,10 @@ mod tests {
     #[test]
     fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
         let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
-        assert!(null_action.contains("action must be a string"), "{null_action}");
+        assert!(
+            null_action.contains("action must be a string"),
+            "{null_action}"
+        );
 
         let ok_empty = serde_json::Map::new();
         validate_defaults(&ok_empty).expect("empty defaults are valid");

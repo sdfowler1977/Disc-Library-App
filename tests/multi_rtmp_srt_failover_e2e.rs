@@ -130,15 +130,15 @@ fn cli_err(data: &Path, request: Value) -> String {
         String::from_utf8_lossy(&output.stdout)
     );
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(!stderr.trim().is_empty(), "the refusal names the problem: {request}");
+    assert!(
+        !stderr.trim().is_empty(),
+        "the refusal names the problem: {request}"
+    );
     stderr
 }
 
 fn cli_args_err(data: &Path, args: &[&str]) -> String {
-    let output = command(data)
-        .args(args)
-        .output()
-        .expect("the product runs");
+    let output = command(data).args(args).output().expect("the product runs");
     assert!(
         !output.status.success(),
         "the CLI refused the arguments: {args:?}\nstdout:\n{}",
@@ -167,13 +167,15 @@ fn post(port: u16, key: &str, body: Value) -> Value {
             .as_bytes(),
         )
         .expect("the request is written");
-    stream.shutdown(std::net::Shutdown::Write).expect("the request is complete");
-    let mut raw = Vec::new();
     stream
-        .read_to_end(&mut raw)
-        .expect("the response is read");
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the request is complete");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("the response is read");
     let raw = String::from_utf8_lossy(&raw).to_string();
-    let (_, body) = raw.split_once("\r\n\r\n").expect("the response carries headers");
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .expect("the response carries headers");
     serde_json::from_str(body).unwrap_or_else(|e| panic!("the response is JSON: {e}\n{raw}"))
 }
 
@@ -195,10 +197,7 @@ impl Server {
             "method": method,
             "params": params,
         }));
-        assert!(
-            response["error"].is_null(),
-            "the RPC succeeded: {response}"
-        );
+        assert!(response["error"].is_null(), "the RPC succeeded: {response}");
         response["result"].clone()
     }
 
@@ -342,10 +341,7 @@ fn spawn_rtmp_fake_dropping_after(max_video_messages: usize) -> RtmpFake {
     spawn_rtmp_fake_with_limit(listener, Some(max_video_messages))
 }
 
-fn spawn_rtmp_fake_with_limit(
-    listener: TcpListener,
-    drop_after_video: Option<usize>,
-) -> RtmpFake {
+fn spawn_rtmp_fake_with_limit(listener: TcpListener, drop_after_video: Option<usize>) -> RtmpFake {
     let port = listener.local_addr().expect("the address is read").port();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -420,8 +416,15 @@ fn write_real_mp4_fixture(
     let mut aac = AacPcmStream::new(AacEncoder::new(48_000, 2, 128));
     let asc = aac.audio_specific_config();
 
-    let mut writer = Mp4Writer::create(&path, width as u32, height as u32, fps, &MediaTags::default(), &[])
-        .expect("real MP4 fixture writer creates");
+    let mut writer = Mp4Writer::create(
+        &path,
+        width as u32,
+        height as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("real MP4 fixture writer creates");
     writer.set_video_config(enc.avcc_record());
     let audio_track = writer.add_audio(AudioTrackSpec::aac("Program", *b"und", 48_000, 2, asc));
 
@@ -604,9 +607,8 @@ fn serve_rtmp_connection(
         }
         match hdr.msg_type {
             0x01 if payload.len() >= 4 => {
-                chunk_size =
-                    (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                        & 0x7FFF_FFFF) as usize;
+                chunk_size = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    & 0x7FFF_FFFF) as usize;
             }
             0x14 => {
                 let tokens = decode_amf0_strings(&payload);
@@ -650,8 +652,8 @@ fn serve_rtmp_connection(
                             ("level", amf0_str("status")),
                             ("code", amf0_str("NetStream.Publish.Start")),
                         ]));
-                        let _ = stream
-                            .write_all(&rtmp_chunk(5, 0x14, assigned_stream_id, 128, &reply));
+                        let _ =
+                            stream.write_all(&rtmp_chunk(5, 0x14, assigned_stream_id, 128, &reply));
                     }
                     _ => {}
                 }
@@ -800,7 +802,6 @@ fn spawn_rtmp_fake_on(port: u16) -> RtmpFake {
     spawn_rtmp_fake(listener)
 }
 
-
 // ---------------------------------------------------------------------------
 // The compiled SRT listener and the loopback WHIP server
 // ---------------------------------------------------------------------------
@@ -808,7 +809,11 @@ fn spawn_rtmp_fake_on(port: u16) -> RtmpFake {
 /// Spawn the compiled `disc-library --transport-srt` `live-receive` listener
 /// on an ephemeral UDP port. It collects the announced number of live packets
 /// and exits zero when the sender delivers all of them.
-fn spawn_srt_binary_listener(data: &Path, passphrase: &str, expected_packets: usize) -> (u16, Child) {
+fn spawn_srt_binary_listener(
+    data: &Path,
+    passphrase: &str,
+    expected_packets: usize,
+) -> (u16, Child) {
     let socket = UdpSocket::bind("127.0.0.1:0").expect("reserve UDP port");
     let port = socket.local_addr().expect("the address is read").port();
     drop(socket);
@@ -912,11 +917,7 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
             format!("rtmp://127.0.0.1:{}/live", rtmp_a.port),
             main_key,
         ),
-        (
-            "srt-out",
-            format!("srt://127.0.0.1:{srt_port}"),
-            srt_key,
-        ),
+        ("srt-out", format!("srt://127.0.0.1:{srt_port}"), srt_key),
         (
             "whip-out",
             format!("whip://127.0.0.1:{whip_port}/ingest"),
@@ -937,11 +938,14 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         );
         assert_eq!(added["action"], "add");
         assert_eq!(added["target"]["id"], id);
-        assert_eq!(added["target"]["protocol"], match id {
-            "main" => "rtmp",
-            "srt-out" => "srt",
-            _ => "whip",
-        });
+        assert_eq!(
+            added["target"]["protocol"],
+            match id {
+                "main" => "rtmp",
+                "srt-out" => "srt",
+                _ => "whip",
+            }
+        );
     }
     let added = cli_ok(
         data,
@@ -957,17 +961,23 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
             "height": 180,
         }),
     );
-    assert_eq!(added["target"]["backup_url"], format!("rtmp://127.0.0.1:{}/live", rtmp_b.port));
+    assert_eq!(
+        added["target"]["backup_url"],
+        format!("rtmp://127.0.0.1:{}/live", rtmp_b.port)
+    );
     assert_eq!(added["target"]["has_backup_stream_key"], true);
     assert_eq!(
         added["target"]["backup_stream_key_ref"],
         "secret:streaming_outputs/fail-over.backup"
     );
-    assert_eq!(added["target"]["failover_policy"], json!({
-        "promote_after_failures": 1,
-        "failback": "auto",
-        "hold_ms": 5000,
-    }));
+    assert_eq!(
+        added["target"]["failover_policy"],
+        json!({
+            "promote_after_failures": 1,
+            "failback": "auto",
+            "hold_ms": 5000,
+        })
+    );
     assert_eq!(added["target"]["failover"]["active"], "primary");
     assert_eq!(added["target"]["failover"]["failovers"], 0);
 
@@ -985,7 +995,10 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
             "source": real_media.to_string_lossy(),
         }),
     );
-    assert_eq!(fanout["published"], 12, "every destination took every frame");
+    assert_eq!(
+        fanout["published"], 12,
+        "every destination took every frame"
+    );
     assert_eq!(fanout["coverage_percent"], 100.0);
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1013,7 +1026,10 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         let enc_id = t["encoder_instance_id"]
             .as_u64()
             .expect("encoder_instance_id reported");
-        assert!(enc_id >= 1, "{id} must report positive encoder_instance_id: {t}");
+        assert!(
+            enc_id >= 1,
+            "{id} must report positive encoder_instance_id: {t}"
+        );
         let applied_br = t["applied_bitrate_kbps"]
             .as_u64()
             .expect("applied_bitrate_kbps reported");
@@ -1052,8 +1068,16 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         .expect("encoder_instance_id reported");
     for id in ["main", "whip-out", "fail-over"] {
         let t = target_by_id(&fanout, id);
-        assert_eq!(t["encoder_instance_id"], json!(shared_enc_id), "{id} shares encoder");
-        assert_eq!(t["shared_encoder"], json!(true), "{id} reports shared_encoder");
+        assert_eq!(
+            t["encoder_instance_id"],
+            json!(shared_enc_id),
+            "{id} shares encoder"
+        );
+        assert_eq!(
+            t["shared_encoder"],
+            json!(true),
+            "{id} reports shared_encoder"
+        );
     }
     assert_eq!(
         fanout["encoder_sharing"]["actual_encoders_opened"],
@@ -1167,7 +1191,10 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         capture_a.peers
     );
     let first_video = &capture_a.video_messages[0];
-    assert_eq!(first_video.stream_id, 7, "media rides the assigned stream id");
+    assert_eq!(
+        first_video.stream_id, 7,
+        "media rides the assigned stream id"
+    );
     assert_eq!(
         &first_video.payload[..5],
         &[0x17, 0x00, 0x00, 0x00, 0x00],
@@ -1204,7 +1231,9 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
 
     // The SRT listener received the second destination's program: decoder
     // configuration, three video pictures and both audio tracks.
-    let srt_output = srt_child.wait_with_output().expect("the listener is waited");
+    let srt_output = srt_child
+        .wait_with_output()
+        .expect("the listener is waited");
     assert!(
         srt_output.status.success(),
         "the SRT listener completed: {}\n{}",
@@ -1216,16 +1245,17 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
     let srt_packets = srt_report["packets"]
         .as_array()
         .expect("the listener reports the packets");
-    assert_eq!(srt_packets.len(), 12, "the SRT destination received every packet");
+    assert_eq!(
+        srt_packets.len(),
+        12,
+        "the SRT destination received every packet"
+    );
     let srt_video: Vec<&Value> = srt_packets
         .iter()
         .filter(|p| p["kind"] == json!(1) || p["kind"] == json!(2))
         .collect();
     assert_eq!(srt_video.len(), 3, "three H.264 pictures reached SRT");
-    let srt_audio_t0 = srt_packets
-        .iter()
-        .filter(|p| p["kind"] == json!(3))
-        .count();
+    let srt_audio_t0 = srt_packets.iter().filter(|p| p["kind"] == json!(3)).count();
     let srt_audio_t1 = srt_packets
         .iter()
         .filter(|p| p["kind"] == json!(0x81))
@@ -1235,14 +1265,21 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
     use base64::Engine as _;
     // The decoder configuration record: one AVCC header describing the
     // stream exactly as the H.264 encoder wrote it.
-    let srt_config: Vec<&Value> = srt_packets.iter().filter(|p| p["kind"] == json!(0)).collect();
+    let srt_config: Vec<&Value> = srt_packets
+        .iter()
+        .filter(|p| p["kind"] == json!(0))
+        .collect();
     assert_eq!(
         srt_config.len(),
         1,
         "the SRT destination received the configuration record"
     );
     let cfg = base64::engine::general_purpose::STANDARD
-        .decode(srt_config[0]["payload_base64"].as_str().expect("config payload"))
+        .decode(
+            srt_config[0]["payload_base64"]
+                .as_str()
+                .expect("config payload"),
+        )
         .expect("config payload decodes");
     assert!(cfg.len() >= 11, "the AVCC record carries its SPS and PPS");
     assert_eq!(cfg[0], 1, "AVCC configuration version 1");
@@ -1261,7 +1298,11 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
     // The pictures: Annex-B start codes, and the first keyframe packet
     // carries the IDR NAL alongside its parameter sets.
     let srt_first_video = base64::engine::general_purpose::STANDARD
-        .decode(srt_video[0]["payload_base64"].as_str().expect("video payload"))
+        .decode(
+            srt_video[0]["payload_base64"]
+                .as_str()
+                .expect("video payload"),
+        )
         .expect("video payload decodes");
     assert_eq!(
         &srt_first_video[..4],
@@ -1277,7 +1318,9 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
 
     // The WHIP ingest received the third destination's program and the
     // fan-out's clean shutdown deleted the session.
-    let whip_capture = whip_server.join().expect("the WHIP server thread is not poisoned");
+    let whip_capture = whip_server
+        .join()
+        .expect("the WHIP server thread is not poisoned");
     assert!(whip_capture.video_rtp_packets.len() >= 3);
     assert!(whip_capture.deleted, "WHIP DELETE ran on shutdown");
     assert_eq!(whip_capture.offer_auth, format!("Bearer {whip_key}"));
@@ -1313,12 +1356,24 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
         failover_status["backup_stream_key_ref"],
         "secret:streaming_outputs/fail-over.backup"
     );
-    assert_eq!(failover_status["failover_policy"]["promote_after_failures"], 1);
+    assert_eq!(
+        failover_status["failover_policy"]["promote_after_failures"],
+        1
+    );
     let sharing = &status["encoder_sharing"];
     assert_eq!(sharing["destinations"], 4);
-    assert_eq!(sharing["encoders"], 1, "one shared encoder serves the whole program");
+    assert_eq!(
+        sharing["encoders"], 1,
+        "one shared encoder serves the whole program"
+    );
     assert_eq!(sharing["saved_encoders"], 3);
-    assert_eq!(sharing["groups"][0]["members"].as_array().expect("members").len(), 4);
+    assert_eq!(
+        sharing["groups"][0]["members"]
+            .as_array()
+            .expect("members")
+            .len(),
+        4
+    );
 
     // The operator commands: status, then a manual failback.
     let reported = cli_ok(data, json!({"action": "failover", "id": "fail-over"}));
@@ -1405,7 +1460,10 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
         data,
         json!({"action": "failover", "id": "ghost", "command": "status"}),
     );
-    assert!(unknown_id.contains("no destination named 'ghost'"), "{unknown_id}");
+    assert!(
+        unknown_id.contains("no destination named 'ghost'"),
+        "{unknown_id}"
+    );
     let unknown_field = cli_err(
         data,
         json!({"action": "failover", "id": "guarded", "command": "status", "bogus": true}),
@@ -1482,8 +1540,14 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
             "hold_ms": 86_400_000,
         }),
     );
-    assert_eq!(uncapped_add["target"]["failover_policy"]["promote_after_failures"], 250);
-    assert_eq!(uncapped_add["target"]["failover_policy"]["hold_ms"], 86_400_000);
+    assert_eq!(
+        uncapped_add["target"]["failover_policy"]["promote_after_failures"],
+        250
+    );
+    assert_eq!(
+        uncapped_add["target"]["failover_policy"]["hold_ms"],
+        86_400_000
+    );
     let uncapped_update = cli_ok(
         data,
         json!({
@@ -1705,7 +1769,10 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
             "height": 180,
         }),
     );
-    assert_eq!(added["target"]["failover_policy"]["promote_after_failures"], 2);
+    assert_eq!(
+        added["target"]["failover_policy"]["promote_after_failures"],
+        2
+    );
     assert_eq!(added["target"]["failover_policy"]["failback"], "manual");
 
     let real_media = write_real_mp4_fixture(data, "threshold_real.mp4", 320, 180, 4);
@@ -1720,7 +1787,9 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     );
     assert_eq!(fanout["published"], 3, "only the companion delivered");
     assert_eq!(fanout["coverage_percent"], 50.0);
-    let refused = fanout["refused"].as_array().expect("the refusal is reported");
+    let refused = fanout["refused"]
+        .as_array()
+        .expect("the refusal is reported");
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["id"], "gate");
     let gate = target_by_id(&fanout, "gate");
@@ -1796,11 +1865,14 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     assert_eq!(gate["failover"]["failovers"], 2);
 
     let status = cli_ok(data, json!({"action": "status", "id": "gate"}));
-    assert_eq!(status["target"]["failover_policy"], json!({
-        "promote_after_failures": 2,
-        "failback": "manual",
-        "hold_ms": 5000,
-    }));
+    assert_eq!(
+        status["target"]["failover_policy"],
+        json!({
+            "promote_after_failures": 2,
+            "failback": "manual",
+            "hold_ms": 5000,
+        })
+    );
     assert_eq!(status["target"]["failover"]["active"], "backup");
     assert_eq!(status["target"]["failover"]["failovers"], 2);
     assert_eq!(status["target"]["failover"]["failbacks"], 1);
@@ -2034,7 +2106,10 @@ fn the_operations_widget_carries_the_failover_contract() {
     let doc: Value = serde_json::from_str(&text).expect("the declaration is JSON");
 
     // The stored digest still matches the declaration.
-    let mut body = doc.as_object().expect("the declaration is an object").clone();
+    let mut body = doc
+        .as_object()
+        .expect("the declaration is an object")
+        .clone();
     let stored = body
         .remove("content_digest")
         .and_then(|value| value.as_str().map(str::to_string))
@@ -2055,7 +2130,9 @@ fn the_operations_widget_carries_the_failover_contract() {
 
     // The widget's action list matches the operation's own list exactly and
     // in order, failover included.
-    let actions = control["actions"].as_array().expect("the control lists actions");
+    let actions = control["actions"]
+        .as_array()
+        .expect("the control lists actions");
     assert_eq!(actions.len(), streaming_outputs::ACTIONS.len());
     for (index, action) in actions.iter().enumerate() {
         assert_eq!(
@@ -2084,7 +2161,10 @@ fn the_operations_widget_carries_the_failover_contract() {
         "max_frames:uint",
         "yolo:bool",
     ] {
-        assert!(fields.contains(&field), "the widget declares '{field}': {fields:?}");
+        assert!(
+            fields.contains(&field),
+            "the widget declares '{field}': {fields:?}"
+        );
     }
     let command_field = format!(
         "command:choice:{}",
@@ -2192,8 +2272,14 @@ fn sole_destination_persists_refusal_count_and_reaches_promotion_threshold_on_re
         json!(1),
         "primary_failures must persist even when 0 frames published: {status_after_first}"
     );
-    assert_eq!(status_after_first["target"]["failover"]["active"], json!("primary"));
-    assert_eq!(status_after_first["target"]["failover"]["failovers"], json!(0));
+    assert_eq!(
+        status_after_first["target"]["failover"]["active"],
+        json!("primary")
+    );
+    assert_eq!(
+        status_after_first["target"]["failover"]["failovers"],
+        json!(0)
+    );
 
     // Fan-out #2: loads persisted `primary_failures = 1`, primary refuses a
     // second time -> reaches threshold 2 -> promotes to backup and streams all
@@ -2376,7 +2462,11 @@ fn established_rtmp_destination_fails_over_to_backup_mid_stream_on_real_media() 
             .is_some_and(|ev| ev.starts_with("failed over:")),
         "mid-stream failover event must be reported: {target}"
     );
-    assert_eq!(fanout["published"], json!(24), "all 24 frames delivered across failover");
+    assert_eq!(
+        fanout["published"],
+        json!(24),
+        "all 24 frames delivered across failover"
+    );
 
     let cap_primary = rtmp_primary.stop_and_join();
     assert_eq!(cap_primary.published_key, primary_key);
@@ -2456,7 +2546,10 @@ fn encoder_sharing_opens_one_encoder_per_matching_group_and_honors_runtime_failo
                 "bitrate_kbps": br,
             }),
         );
-        assert_eq!(added["target"]["failover_policy"]["promote_after_failures"], 100);
+        assert_eq!(
+            added["target"]["failover_policy"]["promote_after_failures"],
+            100
+        );
         assert_eq!(added["target"]["failover_policy"]["hold_ms"], 7_200_000);
         assert_eq!(added["target"]["failover_policy"]["failback"], "manual");
     }
@@ -2533,7 +2626,9 @@ impl LoopbackSrtCapture {
 }
 
 fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
-    use disc_library::transport_srt::{FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig};
+    use disc_library::transport_srt::{
+        FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig,
+    };
     let probe = UdpSocket::bind("127.0.0.1:0").expect("reserve loopback udp port");
     let addr = probe.local_addr().expect("loopback udp addr");
     let port = addr.port();
@@ -2554,7 +2649,8 @@ fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
         .expect("srt config");
         let opts = SocketOptions::new(PeerRole::Listener, addr, 0x51A7_0001, 0x51A7_0002);
         let mut link = SocketLink::bind(opts, cfg).expect("srt listener bind");
-        link.handshake(Duration::from_secs(60)).expect("srt handshake");
+        link.handshake(Duration::from_secs(60))
+            .expect("srt handshake");
         link.negotiate_passphrase(&pass, Duration::from_secs(60))
             .expect("srt passphrase");
         let mut packets = Vec::new();
@@ -2579,7 +2675,10 @@ fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while UdpSocket::bind(addr).is_ok() {
-        assert!(Instant::now() < deadline, "loopback SRT listener did not bind {addr}");
+        assert!(
+            Instant::now() < deadline,
+            "loopback SRT listener did not bind {addr}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
 
@@ -2688,7 +2787,9 @@ fn established_srt_destination_fails_over_to_backup_mid_stream_on_real_media() {
         backup_packets.len()
     );
     assert!(
-        backup_packets.iter().any(|(kind, _, payload)| *kind == 0 && payload.len() >= 11 && payload[0] == 1),
+        backup_packets
+            .iter()
+            .any(|(kind, _, payload)| *kind == 0 && payload.len() >= 11 && payload[0] == 1),
         "backup SRT stream opens with valid AVCC config packet"
     );
     assert!(
@@ -2967,7 +3068,11 @@ fn adaptive_bitrate_detach_reports_actual_opened_encoders_on_real_media() {
 
     assert_eq!(stable_a["bitrate_adapted"], json!(false));
     assert_eq!(stable_b["bitrate_adapted"], json!(false));
-    assert_eq!(adapt_c["bitrate_adapted"], json!(true), "adapt-c must step down: {fanout}");
+    assert_eq!(
+        adapt_c["bitrate_adapted"],
+        json!(true),
+        "adapt-c must step down: {fanout}"
+    );
     assert!(
         adapt_c["applied_bitrate_kbps"].as_u64().unwrap_or(2000) < 2000,
         "adapt-c bitrate must step down below 2000 kbps: {adapt_c}"

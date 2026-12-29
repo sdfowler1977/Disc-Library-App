@@ -67,10 +67,7 @@ pub fn reject_existing_output(path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            Err(format!(
-                "The output already exists: {}",
-                path.display()
-            ))
+            Err(format!("The output already exists: {}", path.display()))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Cannot inspect {}: {error}", path.display())),
@@ -189,8 +186,7 @@ where
     let result = (|| -> Result<(), String> {
         let mut file = File::create(&staging)
             .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
-        write(&mut file)
-            .map_err(|error| format!("Cannot write {}: {error}", staging.display()))?;
+        write(&mut file).map_err(|error| format!("Cannot write {}: {error}", staging.display()))?;
         file.flush()
             .map_err(|error| format!("Cannot flush {}: {error}", staging.display()))?;
         file.sync_all()
@@ -261,7 +257,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("iso-archive-out-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("iso-archive-out-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch directory is created");
         dir
     }
@@ -282,9 +279,12 @@ mod tests {
         let dir = scratch("unique");
         let path = dir.join("disc.bin");
         std::fs::write(&path, b"old").expect("the file is written");
-        let chosen = resolve_output_path(&path, OverwritePolicy::Unique)
-            .expect("a free name is found");
-        assert_eq!(chosen.file_name().and_then(|name| name.to_str()), Some("disc-1.bin"));
+        let chosen =
+            resolve_output_path(&path, OverwritePolicy::Unique).expect("a free name is found");
+        assert_eq!(
+            chosen.file_name().and_then(|name| name.to_str()),
+            Some("disc-1.bin")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -296,8 +296,8 @@ mod tests {
         let link = dir.join("link.bin");
         std::fs::write(&target, b"old").expect("the file is written");
         std::os::unix::fs::symlink(&target, &link).expect("the link is created");
-        let error = resolve_output_path(&link, OverwritePolicy::Replace)
-            .expect_err("a link is refused");
+        let error =
+            resolve_output_path(&link, OverwritePolicy::Replace).expect_err("a link is refused");
         assert!(error.contains("link"));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -307,7 +307,10 @@ mod tests {
         let dir = scratch("atomic");
         let path = dir.join("disc.bin");
         write_bytes(&path, b"payload").expect("the file is written");
-        assert_eq!(std::fs::read(&path).expect("the file reads back"), b"payload");
+        assert_eq!(
+            std::fs::read(&path).expect("the file reads back"),
+            b"payload"
+        );
         assert!(!staging_path(&path).exists(), "the staging file is gone");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -315,8 +318,7 @@ mod tests {
     #[test]
     fn a_name_that_reaches_out_of_the_destination_is_refused() {
         let dir = scratch("traversal");
-        let error = resolve_destination(&dir, "../escape.txt")
-            .expect_err("a traversal is refused");
+        let error = resolve_destination(&dir, "../escape.txt").expect_err("a traversal is refused");
         assert!(error.contains("reaches out"));
         std::fs::remove_dir_all(&dir).ok();
     }

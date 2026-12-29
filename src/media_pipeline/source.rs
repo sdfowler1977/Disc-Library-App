@@ -227,7 +227,8 @@ pub(super) fn probe_transport_detail(path: &Path) -> R<(Info, u64, u64)> {
         head(path, 16 * 1024 * 1024)?
     };
     let tracks = demux_prefix(&probe_bytes)?;
-    let is_video = |codec: Codec| matches!(codec, Codec::Video | Codec::H264 | Codec::Hevc | Codec::Vc1);
+    let is_video =
+        |codec: Codec| matches!(codec, Codec::Video | Codec::H264 | Codec::Hevc | Codec::Vc1);
     let is_sub = |codec: Codec| matches!(codec, Codec::Pgs);
     let audio_count = tracks
         .iter()
@@ -446,9 +447,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
     let tracks = super::mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
     let audio = tracks.iter().find(|t| t.is_audio());
-    let (width, height) = video
-        .map(|t| (t.width, t.height))
-        .unwrap_or((0, 0));
+    let (width, height) = video.map(|t| (t.width, t.height)).unwrap_or((0, 0));
     let fps = video
         .map(|t| {
             if t.sample_delta == 0 || t.timescale == 0 {

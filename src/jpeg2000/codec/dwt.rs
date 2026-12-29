@@ -505,7 +505,9 @@ mod tests {
         let mut scratch = Vec::new();
         for n in 1..=33 {
             for x0 in [0usize, 1, 2, 3, 7] {
-                let orig: Vec<i64> = (0..n).map(|i| ((i * 73 + x0 * 19) % 500) as i64 - 250).collect();
+                let orig: Vec<i64> = (0..n)
+                    .map(|i| ((i * 73 + x0 * 19) % 500) as i64 - 250)
+                    .collect();
                 let mut buf = orig.clone();
                 forward_53_1d(&mut buf, x0, &mut scratch);
                 inverse_53_1d(&mut buf, x0, &mut scratch);
@@ -519,12 +521,17 @@ mod tests {
         let mut scratch = Vec::new();
         for n in 1..=33 {
             for x0 in [0usize, 1, 5] {
-                let orig: Vec<f64> = (0..n).map(|i| ((i * 37 + x0 * 11) % 256) as f64 - 128.0).collect();
+                let orig: Vec<f64> = (0..n)
+                    .map(|i| ((i * 37 + x0 * 11) % 256) as f64 - 128.0)
+                    .collect();
                 let mut buf = orig.clone();
                 forward_97_1d(&mut buf, x0, &mut scratch);
                 inverse_97_1d(&mut buf, x0, &mut scratch);
                 for (a, b) in buf.iter().zip(orig.iter()) {
-                    assert!((a - b).abs() < 1e-9, "9/7 1D mismatch n={n} x0={x0}: {a} vs {b}");
+                    assert!(
+                        (a - b).abs() < 1e-9,
+                        "9/7 1D mismatch n={n} x0={x0}: {a} vs {b}"
+                    );
                 }
             }
         }

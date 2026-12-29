@@ -146,7 +146,10 @@ fn read_picture(path: &Path) -> (usize, usize, Vec<u8>) {
     let width = field(&mut cursor);
     let height = field(&mut cursor);
     let maximum = field(&mut cursor);
-    assert_eq!(maximum, 255, "the fixture is written at eight bits a channel");
+    assert_eq!(
+        maximum, 255,
+        "the fixture is written at eight bits a channel"
+    );
     cursor += 1;
     let pixels = bytes[cursor..].to_vec();
     assert_eq!(pixels.len(), width * height * 3);
@@ -564,7 +567,10 @@ fn the_settings_registry_carries_the_overlay_knobs() {
     // A knob the user sets in the registry reaches the job that runs next.
     let saved = cli(
         dir.path(),
-        &["--settings-set", "timecode_slate.timecode_position=top_right"],
+        &[
+            "--settings-set",
+            "timecode_slate.timecode_position=top_right",
+        ],
     );
     assert_eq!(saved["key"], "timecode_slate.timecode_position");
     assert_eq!(saved["value"], "top_right");
@@ -587,10 +593,7 @@ fn the_settings_registry_carries_the_overlay_knobs() {
     // The gate that turns the burn-in on belongs to each job, so a saved
     // default may not carry it.
     let output = process(dir.path())
-        .args([
-            "--settings-set",
-            r#"timecode_slate={"burn_in":true}"#,
-        ])
+        .args(["--settings-set", r#"timecode_slate={"burn_in":true}"#])
         .output()
         .unwrap();
     assert_eq!(
@@ -644,7 +647,14 @@ fn the_operation_is_served_over_rpc() {
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(
         props["codec"]["enum"],
-        json!(["auto", "h264", "prores", "prores_4444", "prores_4444_xq", "png"]),
+        json!([
+            "auto",
+            "h264",
+            "prores",
+            "prores_4444",
+            "prores_4444_xq",
+            "png"
+        ]),
         "strict RPC schema must advertise codec choices: {props}"
     );
     assert_eq!(
@@ -839,7 +849,10 @@ fn real_video_burn_publishes_playable_output_with_burned_timecode() {
         ],
     );
     let source_frames = made["frames"].as_u64().unwrap();
-    assert!(source_frames >= 8, "expected multi-frame source video: {made}");
+    assert!(
+        source_frames >= 8,
+        "expected multi-frame source video: {made}"
+    );
     assert!(source_mp4.is_file());
 
     let burned_mp4 = dir.join("burned.mp4");
@@ -973,7 +986,10 @@ fn invalid_and_skipped_drop_frame_timecodes_are_refused() {
             "start_timecode": "00:00:00:25",
         }),
     );
-    assert!(err.contains("outside 0..25"), "out-of-range frame must be refused: {err}");
+    assert!(
+        err.contains("outside 0..25"),
+        "out-of-range frame must be refused: {err}"
+    );
 
     // Semicolon separator when drop_frame is disabled must be refused.
     let err = refused(
@@ -990,7 +1006,10 @@ fn invalid_and_skipped_drop_frame_timecodes_are_refused() {
             "start_timecode": "00:01:00;02",
         }),
     );
-    assert!(err.contains("drop-frame separator"), "unexpected semicolon must be refused: {err}");
+    assert!(
+        err.contains("drop-frame separator"),
+        "unexpected semicolon must be refused: {err}"
+    );
 
     // Valid drop-frame start_timecode succeeds and preserves exact reading with ';'.
     let df_out = dir.join("valid_df.ppm");
@@ -1091,7 +1110,10 @@ fn high_bit_depth_precision_is_preserved_through_burn_slate_guides_and_video() {
     );
     assert_eq!(r_png["bit_depth"], 16);
     let png_bytes = fs::read(&out16_png).unwrap();
-    assert_eq!(png_bytes[24], 16, "burned 16-bit PNG IHDR must declare depth 16");
+    assert_eq!(
+        png_bytes[24], 16,
+        "burned 16-bit PNG IHDR must declare depth 16"
+    );
 
     // 2. High-bit-depth standalone slate and guides (output_depth: 16).
     let slate16 = dir.join("slate16.png");
@@ -1125,8 +1147,14 @@ fn high_bit_depth_precision_is_preserved_through_burn_slate_guides_and_video() {
     );
     assert_eq!(r_guides["bit_depth"], 16);
     let g_bytes = fs::read(&guides16).unwrap();
-    assert_eq!(g_bytes[24], 16, "16-bit guides PNG IHDR must declare depth 16");
-    assert_eq!(g_bytes[25], 6, "16-bit guides PNG must carry RGBA transparency");
+    assert_eq!(
+        g_bytes[24], 16,
+        "16-bit guides PNG IHDR must declare depth 16"
+    );
+    assert_eq!(
+        g_bytes[25], 6,
+        "16-bit guides PNG must carry RGBA transparency"
+    );
 
     // 3. 10-bit ProRes MOV video burn preserves high bit depth in .mov and refuses silent 8-bit .mp4 narrowing.
     let src10_mov = dir.join("source10.mov");
@@ -1202,7 +1230,10 @@ fn high_bit_depth_precision_is_preserved_through_burn_slate_guides_and_video() {
         ],
     );
     let (_, _, max16, _) = read_ppm_any_depth(&extracted16);
-    assert_eq!(max16, 65535, "10-bit burned MOV must decode back at 16-bit depth");
+    assert_eq!(
+        max16, 65535,
+        "10-bit burned MOV must decode back at 16-bit depth"
+    );
 }
 
 #[test]
@@ -1223,7 +1254,10 @@ fn oversubscribed_dimensions_fail_truthfully_under_memory_budget() {
         err.contains("memory") || err.contains("allocate") || err.contains("overflow"),
         "oversized picture must fail with a truthful memory error: {err}"
     );
-    assert!(!out.exists(), "failed allocation must not leave an output file");
+    assert!(
+        !out.exists(),
+        "failed allocation must not leave an output file"
+    );
 }
 
 #[test]
@@ -1259,9 +1293,17 @@ fn corners_guide_renders_right_edge_flush_to_safe_area_boundary() {
         [px[off], px[off + 1], px[off + 2]]
     };
     assert_eq!(at(32, 18), [0, 255, 0], "top-left corner must be lit");
-    assert_eq!(at(287, 18), [0, 255, 0], "top-right corner must sit flush at right edge 287");
+    assert_eq!(
+        at(287, 18),
+        [0, 255, 0],
+        "top-right corner must sit flush at right edge 287"
+    );
     assert_eq!(at(32, 161), [0, 255, 0], "bottom-left corner must be lit");
-    assert_eq!(at(287, 161), [0, 255, 0], "bottom-right corner must sit flush at right edge 287");
+    assert_eq!(
+        at(287, 161),
+        [0, 255, 0],
+        "bottom-right corner must sit flush at right edge 287"
+    );
     // Outside right edge must remain backdrop.
     assert_eq!(at(288, 18), [40, 60, 80]);
 }
@@ -1523,7 +1565,9 @@ fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_overri
     for i in 0..total_video_frames {
         let pts_us = i * 33_367;
         let (sample, _) = h264_enc.encode_yuv420p(&topology, &y, &u, &v, pts_us, i == 0);
-        writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
     }
 
     // Generate ~200ms of real 440 Hz stereo PCM and encode as AAC-LC samples.
@@ -1534,9 +1578,14 @@ fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_overri
         pcm.push(s);
     }
     let aac_frames = aac_enc.encode_pcm(&pcm, 0);
-    assert!(!aac_frames.is_empty(), "AAC encoder must produce real packets");
+    assert!(
+        !aac_frames.is_empty(),
+        "AAC encoder must produce real packets"
+    );
     for frame in &aac_frames {
-        writer.write_audio_sample_with_duration(a_idx, &frame.data, 1024).unwrap();
+        writer
+            .write_audio_sample_with_duration(a_idx, &frame.data, 1024)
+            .unwrap();
     }
     writer.finish().unwrap();
 
@@ -1565,7 +1614,8 @@ fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_overri
     assert_eq!(receipt["last_timecode"], "00:01:00;07");
     assert_eq!(receipt["audio_tracks"], 1);
     assert!(report_json.is_file(), "JSON report must be written");
-    let report_val: Value = serde_json::from_str(&fs::read_to_string(&report_json).unwrap()).unwrap();
+    let report_val: Value =
+        serde_json::from_str(&fs::read_to_string(&report_json).unwrap()).unwrap();
     assert_eq!(report_val["last_timecode"], "00:01:00;07");
 
     // Verify published MP4 carries intact AAC samples delayed by the 2-frame slate (~66ms).
@@ -1703,7 +1753,10 @@ fn real_vfr_mp4_preserves_media_clock_frame_durations_audio_sync_and_distinct_ti
     let out_tracks = mp4::read_tracks(&burned_vfr).unwrap();
     let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
     let out_audio = out_tracks.iter().find(|t| t.is_audio()).unwrap();
-    assert_eq!(out_video.timescale, 1000, "source media timescale must be preserved");
+    assert_eq!(
+        out_video.timescale, 1000,
+        "source media timescale must be preserved"
+    );
     assert_eq!(
         out_video.sample_durations, vfr_durations,
         "every VFR frame duration must be preserved verbatim"
@@ -1745,7 +1798,10 @@ fn real_vfr_mp4_preserves_media_clock_frame_durations_audio_sync_and_distinct_ti
     let sl_video = slate_tracks.iter().find(|t| t.is_video()).unwrap();
     let sl_audio = slate_tracks.iter().find(|t| t.is_audio()).unwrap();
     assert_eq!(sl_video.timescale, 1000);
-    assert_eq!(sl_video.sample_durations, vec![100, 100, 100, 200, 100, 200]);
+    assert_eq!(
+        sl_video.sample_durations,
+        vec![100, 100, 100, 200, 100, 200]
+    );
     assert_eq!(sl_video.duration_ticks, 800);
     assert_eq!(
         sl_audio.start_delay_ms, 200,
@@ -2117,7 +2173,10 @@ fn missing_or_unwritable_descriptive_report_never_blocks_media_execution() {
             .is_some_and(|e| e.contains("does not exist") || e.contains("inaccessible")),
         "descriptive report failure must be reported separately: {video_receipt}"
     );
-    assert!(!missing_dir.exists(), "missing report parent must not be created implicitly");
+    assert!(
+        !missing_dir.exists(),
+        "missing report parent must not be created implicitly"
+    );
     assert!(!missing_report.exists());
 
     // 2. Missing report parent on still burn, slate, and guides also produces media cleanly.
@@ -2268,7 +2327,10 @@ fn dotted_settings_and_saved_defaults_refuse_malformed_and_redirect_values() {
         "timecode_slate.quality=52",
         "timecode_slate.quality=-1",
     ] {
-        let out = process(dir.path()).args(["--settings-set", bad]).output().unwrap();
+        let out = process(dir.path())
+            .args(["--settings-set", bad])
+            .output()
+            .unwrap();
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -2284,7 +2346,10 @@ fn dotted_settings_and_saved_defaults_refuse_malformed_and_redirect_values() {
         r#"timecode_slate={"report":"/tmp/r.json"}"#,
         r#"timecode_slate={"action":"burn"}"#,
     ] {
-        let out = process(dir.path()).args(["--settings-set", bad_json]).output().unwrap();
+        let out = process(dir.path())
+            .args(["--settings-set", bad_json])
+            .output()
+            .unwrap();
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -2392,18 +2457,16 @@ fn video_encoding_controls_remove_bitrate_floor_and_configure_codec_rate_control
             for row in 0..h {
                 for col in 0..w {
                     let wave = ((col.wrapping_add(frame * 2) * 5 + row * 3) & 0x7F) as u8;
-                    let checker = if ((col / 8) + (row / 8)) % 2 == 0 { 24 } else { 0 };
+                    let checker = if ((col / 8) + (row / 8)) % 2 == 0 {
+                        24
+                    } else {
+                        0
+                    };
                     y[row * w + col] = 32u8.saturating_add(wave).saturating_add(checker);
                 }
             }
-            let (sample, _) = enc.encode_yuv420p(
-                &topo,
-                &y,
-                &u,
-                &v,
-                (frame as u64) * 40_000,
-                frame == 0,
-            );
+            let (sample, _) =
+                enc.encode_yuv420p(&topo, &y, &u, &v, (frame as u64) * 40_000, frame == 0);
             writer
                 .write_video_sample(&sample.avcc_sample, sample.keyframe)
                 .unwrap();
@@ -2655,41 +2718,40 @@ fn video_encoding_controls_remove_bitrate_floor_and_configure_codec_rate_control
 
     // Mismatched container / depth refusals.
     let bad_prores_mp4 = dir.join("bad_prores.mp4");
-    assert!(
-        refused(
-            dir.path(),
-            json!({
-                "action": "burn",
-                "burn_in": true,
-                "source": src_mp4.to_string_lossy(),
-                "output": bad_prores_mp4.to_string_lossy(),
-                "codec": "prores",
-            }),
-        )
-        .contains(".mov")
-    );
+    assert!(refused(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": bad_prores_mp4.to_string_lossy(),
+            "codec": "prores",
+        }),
+    )
+    .contains(".mov"));
     assert!(!bad_prores_mp4.exists());
 
     let bad_h264_16 = dir.join("bad_h264_16.mov");
-    assert!(
-        refused(
-            dir.path(),
-            json!({
-                "action": "burn",
-                "burn_in": true,
-                "source": src_mp4.to_string_lossy(),
-                "output": bad_h264_16.to_string_lossy(),
-                "codec": "h264",
-                "output_depth": "16",
-            }),
-        )
-        .contains("8-bit")
-    );
+    assert!(refused(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": bad_h264_16.to_string_lossy(),
+            "codec": "h264",
+            "output_depth": "16",
+        }),
+    )
+    .contains("8-bit"));
     assert!(!bad_h264_16.exists());
 
     // 5. Dotted settings flow into CLI and MCP RPC runs, and explicit request
     // parameters override saved settings cleanly.
-    cli(dir.path(), &["--settings-set", "timecode_slate.rate_control=crf"]);
+    cli(
+        dir.path(),
+        &["--settings-set", "timecode_slate.rate_control=crf"],
+    );
     cli(dir.path(), &["--settings-set", "timecode_slate.quality=30"]);
     cli(dir.path(), &["--settings-set", "timecode_slate.gop=3"]);
 

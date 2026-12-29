@@ -50,8 +50,7 @@ pub fn portal_cursor_mode(capture_cursor: bool) -> u32 {
 /// Returns `true` when the active desktop environment advertises Wayland.
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var("XDG_SESSION_TYPE")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,7 +225,16 @@ pub mod dbus {
         signature: &str,
         body: &[u8],
     ) -> Vec<u8> {
-        build_method_call_with_fds(serial, destination, path, interface, member, signature, body, 0)
+        build_method_call_with_fds(
+            serial,
+            destination,
+            path,
+            interface,
+            member,
+            signature,
+            body,
+            0,
+        )
     }
 
     /// Build a complete little-endian D-Bus v1 `METHOD_CALL` frame carrying
@@ -296,14 +304,9 @@ pub mod dbus {
         out.push_str("file://");
         for b in raw.as_bytes() {
             match *b {
-                b'A'..=b'Z'
-                | b'a'..=b'z'
-                | b'0'..=b'9'
-                | b'/'
-                | b'-'
-                | b'_'
-                | b'.'
-                | b'~' => out.push(*b as char),
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char)
+                }
                 other => out.push_str(&format!("%{other:02X}")),
             }
         }
@@ -399,7 +402,10 @@ pub mod dbus {
                 .pos
                 .checked_add(len)
                 .ok_or("D-Bus string length overflow")?;
-            let bytes = self.data.get(self.pos..end).ok_or("D-Bus EOF reading string")?;
+            let bytes = self
+                .data
+                .get(self.pos..end)
+                .ok_or("D-Bus EOF reading string")?;
             self.pos = end + 1; // skip NUL terminator
             if self.pos > self.data.len() {
                 return Err("D-Bus missing string NUL terminator".into());
@@ -697,9 +703,7 @@ pub mod dbus {
     /// Format a unique D-Bus sender name (e.g. `:1.42`) into the portal request
     /// object path component (`1_42`) per XDG Desktop Portal specification.
     pub fn portal_request_path(sender_unique_name: &str, token: &str) -> String {
-        let clean = sender_unique_name
-            .trim_start_matches(':')
-            .replace('.', "_");
+        let clean = sender_unique_name.trim_start_matches(':').replace('.', "_");
         format!("/org/freedesktop/portal/desktop/request/{clean}/{token}")
     }
 }
@@ -865,7 +869,8 @@ pub mod spa {
 
         while cursor + 16 <= end {
             let key = u32::from_le_bytes(pod[cursor..cursor + 4].try_into().ok()?);
-            let val_size = u32::from_le_bytes(pod[cursor + 8..cursor + 12].try_into().ok()?) as usize;
+            let val_size =
+                u32::from_le_bytes(pod[cursor + 8..cursor + 12].try_into().ok()?) as usize;
             let val_type = u32::from_le_bytes(pod[cursor + 12..cursor + 16].try_into().ok()?);
             let val_start = cursor + 16;
             let val_end = val_start.checked_add(val_size)?;
@@ -911,7 +916,11 @@ pub mod spa {
         src: &[u8],
     ) -> Option<Vec<u8>> {
         let min_stride = width.checked_mul(4)?;
-        let eff_stride = if stride >= min_stride { stride } else { min_stride };
+        let eff_stride = if stride >= min_stride {
+            stride
+        } else {
+            min_stride
+        };
         let needed = eff_stride.checked_mul(height)?;
         if src.len() < needed || width == 0 || height == 0 {
             return None;
@@ -1057,7 +1066,11 @@ pub mod wl_wire {
     }
 
     pub fn encode_display_get_registry(registry_id: u32) -> Vec<u8> {
-        encode_msg(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, &registry_id.to_ne_bytes())
+        encode_msg(
+            WL_DISPLAY_ID,
+            WL_DISPLAY_GET_REGISTRY,
+            &registry_id.to_ne_bytes(),
+        )
     }
 
     pub fn encode_display_sync(callback_id: u32) -> Vec<u8> {
@@ -1294,14 +1307,7 @@ mod linux_impl {
         fn geteuid() -> u32;
         fn memfd_create(name: *const c_char, flags: u32) -> c_int;
         fn ftruncate(fd: c_int, length: i64) -> c_int;
-        fn mmap(
-            addr: P,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: i64,
-        ) -> P;
+        fn mmap(addr: P, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> P;
         fn munmap(addr: P, len: usize) -> c_int;
     }
 
@@ -1341,14 +1347,7 @@ mod linux_impl {
         if fds.is_empty() {
             let mut off = 0usize;
             while off < bytes.len() {
-                let n = unsafe {
-                    send(
-                        sock,
-                        bytes.as_ptr().add(off).cast(),
-                        bytes.len() - off,
-                        0,
-                    )
-                };
+                let n = unsafe { send(sock, bytes.as_ptr().add(off).cast(), bytes.len() - off, 0) };
                 if n <= 0 {
                     return Err("Unix socket write failed".into());
                 }
@@ -1372,11 +1371,7 @@ mod linux_impl {
             (*chdr).cmsg_len = cmsg_len;
             (*chdr).cmsg_level = SOL_SOCKET;
             (*chdr).cmsg_type = SCM_RIGHTS;
-            std::ptr::copy_nonoverlapping(
-                fds.as_ptr().cast::<u8>(),
-                base.add(hdr_size),
-                data_size,
-            );
+            std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), base.add(hdr_size), data_size);
         }
         let msg = MsgHdr {
             msg_name: null_mut(),
@@ -1460,9 +1455,11 @@ mod linux_impl {
 
     impl DbusClient {
         fn connect_session() -> R<Self> {
-            let addr_str = std::env::var("DBUS_SESSION_BUS_ADDRESS").or_else(|_| {
-                std::env::var("XDG_RUNTIME_DIR").map(|d| format!("unix:path={d}/bus"))
-            }).map_err(|_| "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset".to_string())?;
+            let addr_str = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .or_else(|_| std::env::var("XDG_RUNTIME_DIR").map(|d| format!("unix:path={d}/bus")))
+                .map_err(|_| {
+                    "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset".to_string()
+                })?;
             let parsed = dbus::parse_bus_address(&addr_str)?;
             // SAFETY: create Unix domain stream socket.
             let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
@@ -1696,7 +1693,9 @@ mod linux_impl {
                     unsafe { close(fd) };
                 }
             }
-            Err(format!("D-Bus {iface}.{member} timed out waiting for reply"))
+            Err(format!(
+                "D-Bus {iface}.{member} timed out waiting for reply"
+            ))
         }
 
         fn send_all_with_fd(&self, bytes: &[u8], attach_fd: RawFd) -> R<()> {
@@ -1780,10 +1779,15 @@ mod linux_impl {
                     unsafe { close(fd) };
                 }
             }
-            Err(format!("D-Bus {iface}.{member} timed out waiting for reply"))
+            Err(format!(
+                "D-Bus {iface}.{member} timed out waiting for reply"
+            ))
         }
 
-        fn wait_portal_response(&mut self, request_path: &str) -> R<dbus::PortalScreenCastResponse> {
+        fn wait_portal_response(
+            &mut self,
+            request_path: &str,
+        ) -> R<dbus::PortalScreenCastResponse> {
             for _ in 0..256 {
                 let (msg, fds) = self.read_message()?;
                 for fd in fds {
@@ -1834,9 +1838,8 @@ mod linux_impl {
         let pid = std::process::id();
         // Subscribe to org.freedesktop.portal.Request.Response signals.
         let mut match_body = Writer::new();
-        match_body.string(
-            "type='signal',interface='org.freedesktop.portal.Request',member='Response'",
-        );
+        match_body
+            .string("type='signal',interface='org.freedesktop.portal.Request',member='Response'");
         let _ = dbus.call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -1859,7 +1862,14 @@ mod linux_impl {
             ("handle_token", VarVal::Str(&cs_tok)),
             ("session_handle_token", VarVal::Str(&sess_tok)),
         ]);
-        let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "CreateSession", "a{sv}", &cs_body.buf)?;
+        let _ = dbus.call(
+            PORTAL_DEST,
+            PORTAL_PATH,
+            SC_IFACE,
+            "CreateSession",
+            "a{sv}",
+            &cs_body.buf,
+        )?;
         let cs_resp = dbus.wait_portal_response(&cs_req_path)?;
         let session_handle = cs_resp
             .session_handle
@@ -1874,9 +1884,19 @@ mod linux_impl {
             ("handle_token", VarVal::Str(&ss_tok)),
             ("types", VarVal::U32(3)),
             ("multiple", VarVal::Bool(false)),
-            ("cursor_mode", VarVal::U32(super::portal_cursor_mode(capture_cursor))),
+            (
+                "cursor_mode",
+                VarVal::U32(super::portal_cursor_mode(capture_cursor)),
+            ),
         ]);
-        let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "SelectSources", "oa{sv}", &ss_body.buf)?;
+        let _ = dbus.call(
+            PORTAL_DEST,
+            PORTAL_PATH,
+            SC_IFACE,
+            "SelectSources",
+            "oa{sv}",
+            &ss_body.buf,
+        )?;
         let _ = dbus.wait_portal_response(&ss_req_path)?;
 
         // 3. Start
@@ -1886,7 +1906,14 @@ mod linux_impl {
         st_body.string(&session_handle);
         st_body.string(""); // parent_window
         st_body.vardict(&[("handle_token", VarVal::Str(&st_tok))]);
-        let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "Start", "osa{sv}", &st_body.buf)?;
+        let _ = dbus.call(
+            PORTAL_DEST,
+            PORTAL_PATH,
+            SC_IFACE,
+            "Start",
+            "osa{sv}",
+            &st_body.buf,
+        )?;
         let st_resp = dbus.wait_portal_response(&st_req_path)?;
         let node = st_resp
             .streams
@@ -2055,10 +2082,10 @@ mod linux_impl {
                 }
             }
 
-            let (shm_name, shm_ver) = shm_global
-                .ok_or("Wayland compositor did not advertise wl_shm")?;
-            let (out_name, out_ver) = output_global
-                .ok_or("Wayland compositor did not advertise wl_output")?;
+            let (shm_name, shm_ver) =
+                shm_global.ok_or("Wayland compositor did not advertise wl_shm")?;
+            let (out_name, out_ver) =
+                output_global.ok_or("Wayland compositor did not advertise wl_output")?;
             let (sc_name, sc_ver) = sc_global
                 .ok_or("Wayland compositor does not advertise zwlr_screencopy_manager_v1")?;
 
@@ -2067,7 +2094,13 @@ mod linux_impl {
             client.manager_id = client.alloc_id();
             send_msg_with_fds(
                 client.fd.0,
-                &wl_wire::encode_registry_bind(registry_id, shm_name, "wl_shm", shm_ver, client.shm_id),
+                &wl_wire::encode_registry_bind(
+                    registry_id,
+                    shm_name,
+                    "wl_shm",
+                    shm_ver,
+                    client.shm_id,
+                ),
                 &[],
             )?;
             send_msg_with_fds(
@@ -2347,7 +2380,10 @@ mod linux_impl {
             let take_fds = (n_fds as usize).min(self.rx_fds.len());
             let fds: Vec<RawFd> = self.rx_fds.drain(..take_fds).collect();
 
-            if id == pw_wire::PW_ID_CORE && opcode == pw_wire::PW_CORE_EVENT_PING && payload.len() >= 40 {
+            if id == pw_wire::PW_ID_CORE
+                && opcode == pw_wire::PW_CORE_EVENT_PING
+                && payload.len() >= 40
+            {
                 let ping_id = i32::from_ne_bytes(payload[16..20].try_into().unwrap_or([0; 4]));
                 let ping_seq = i32::from_ne_bytes(payload[32..36].try_into().unwrap_or([0; 4]));
                 let pong = pw_wire::encode_core_pong(self.alloc_seq(), ping_id, ping_seq);
@@ -2360,9 +2396,8 @@ mod linux_impl {
                 let stride = (fmt.width as usize).saturating_mul(4);
                 let total_bytes = stride.saturating_mul(fmt.height as usize);
                 if total_bytes > 0 && total_bytes <= 256 * 1024 * 1024 {
-                    let mapped = unsafe {
-                        mmap(null_mut(), total_bytes, PROT_READ, MAP_SHARED, mem_fd, 0)
-                    };
+                    let mapped =
+                        unsafe { mmap(null_mut(), total_bytes, PROT_READ, MAP_SHARED, mem_fd, 0) };
                     if mapped != MAP_FAILED && !mapped.is_null() {
                         let slice =
                             unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes) };
@@ -2373,7 +2408,8 @@ mod linux_impl {
                             stride,
                             slice,
                         ) {
-                            self.latest_frame = Some((fmt.width as usize, fmt.height as usize, bgra));
+                            self.latest_frame =
+                                Some((fmt.width as usize, fmt.height as usize, bgra));
                         }
                         unsafe { munmap(mapped, total_bytes) };
                     }
@@ -2593,8 +2629,7 @@ mod tests {
                 full[p + 3] = 255;
             }
         }
-        let (cw, ch, cropped) =
-            spa::crop_bgra_frame(4, 4, &full, CaptureRect::new(2, 2, 2, 2));
+        let (cw, ch, cropped) = spa::crop_bgra_frame(4, 4, &full, CaptureRect::new(2, 2, 2, 2));
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(&cropped[0..4], &[20, 20, 200, 255]);
         assert_eq!(&cropped[12..16], &[30, 30, 200, 255]);
@@ -2610,7 +2645,10 @@ mod tests {
         let bind = wl_wire::encode_registry_bind(2, 7, "zwlr_screencopy_manager_v1", 3, 5);
         assert_eq!(bind.len() % 4, 0);
         let (bobj, bop, bsize) = wl_wire::decode_header(bind[..8].try_into().unwrap());
-        assert_eq!((bobj, bop, bsize), (2, wl_wire::WL_REGISTRY_BIND, bind.len()));
+        assert_eq!(
+            (bobj, bop, bsize),
+            (2, wl_wire::WL_REGISTRY_BIND, bind.len())
+        );
         let mut off = 12;
         assert_eq!(
             wl_wire::read_string(&bind, &mut off).as_deref(),
@@ -2628,14 +2666,15 @@ mod tests {
         // PipeWire native 16-byte packet header + SPA struct pod framing
         let hello = pw_wire::encode_core_hello(1);
         assert_eq!(hello.len() % 8, 0);
-        let (pid, pop, psize, pseq, nfds) =
-            pw_wire::decode_header(hello[..16].try_into().unwrap());
-        assert_eq!((pid, pop, pseq, nfds), (0, pw_wire::PW_CORE_METHOD_HELLO, 1, 0));
+        let (pid, pop, psize, pseq, nfds) = pw_wire::decode_header(hello[..16].try_into().unwrap());
+        assert_eq!(
+            (pid, pop, pseq, nfds),
+            (0, pw_wire::PW_CORE_METHOD_HELLO, 1, 0)
+        );
         assert_eq!(16 + psize, hello.len());
 
         let sync_pkt = pw_wire::encode_core_sync(3, 0, 9);
-        let (sid, sop, ssize, sseq, _) =
-            pw_wire::decode_header(sync_pkt[..16].try_into().unwrap());
+        let (sid, sop, ssize, sseq, _) = pw_wire::decode_header(sync_pkt[..16].try_into().unwrap());
         assert_eq!((sid, sop, sseq), (0, pw_wire::PW_CORE_METHOD_SYNC, 3));
         assert_eq!(16 + ssize, sync_pkt.len());
 

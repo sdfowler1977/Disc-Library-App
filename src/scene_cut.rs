@@ -315,13 +315,7 @@ fn type_name(value: &Value) -> &'static str {
 
 /// Reads one whole-number field, checks it against its range, and reports
 /// the field by name when the request carries the wrong shape.
-fn field_u64(
-    fields: &Map<String, Value>,
-    name: &str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> R<u64> {
+fn field_u64(fields: &Map<String, Value>, name: &str, default: u64, min: u64, max: u64) -> R<u64> {
     match fields.get(name) {
         None | Some(Value::Null) => Ok(default),
         Some(value) => {
@@ -465,13 +459,7 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
             0,
             i64::MAX as u64,
         )?,
-        black_threshold: field_u64(
-            fields,
-            "black_threshold",
-            DEFAULT_BLACK_THRESHOLD,
-            0,
-            255,
-        )?,
+        black_threshold: field_u64(fields, "black_threshold", DEFAULT_BLACK_THRESHOLD, 0, 255)?,
         black_spread: field_u64(fields, "black_spread", DEFAULT_BLACK_SPREAD, 0, 255)?,
         black_min_frames: field_u64(
             fields,
@@ -480,13 +468,7 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
             0,
             i64::MAX as u64,
         )?,
-        freeze_threshold: field_u64(
-            fields,
-            "freeze_threshold",
-            DEFAULT_FREEZE_THRESHOLD,
-            0,
-            255,
-        )?,
+        freeze_threshold: field_u64(fields, "freeze_threshold", DEFAULT_FREEZE_THRESHOLD, 0, 255)?,
         freeze_min_frames: field_u64(
             fields,
             "freeze_min_frames",
@@ -962,13 +944,10 @@ impl Probed {
     /// reordering.
     fn needs_reorder(&self) -> bool {
         match self {
-            Self::Mp4 { tracks, .. } => tracks
-                .iter()
-                .find(|t| t.is_video())
-                .is_some_and(|v| {
-                    matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1")
-                        && v.composition_offsets.iter().any(|&o| o != 0)
-                }),
+            Self::Mp4 { tracks, .. } => tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
+                matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1")
+                    && v.composition_offsets.iter().any(|&o| o != 0)
+            }),
             Self::Matroska { .. } => true,
             Self::Legacy { .. } => false,
         }
@@ -980,9 +959,11 @@ impl Probed {
     fn resident_bytes(&self) -> u64 {
         match self {
             Self::Mp4 { .. } => 0,
-            Self::Matroska { packets, .. } => {
-                packets.packets.iter().map(|packet| packet.len() as u64).sum()
-            }
+            Self::Matroska { packets, .. } => packets
+                .packets
+                .iter()
+                .map(|packet| packet.len() as u64)
+                .sum(),
             Self::Legacy { clip, timing } => {
                 let plane = (timing.width as u64)
                     .saturating_mul(timing.height as u64)
@@ -1119,12 +1100,15 @@ fn reserve_scan_budget(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         ledger.refresh_host_capacity(fresh);
-        ledger.load(&name, total, 0).map(|_| ()).map_err(|failure| {
-            format!(
+        ledger
+            .load(&name, total, 0)
+            .map(|_| ())
+            .map_err(|failure| {
+                format!(
                 "The scan needs {total} bytes of resident memory and the memory budget allows {}",
                 failure.ceiling
             )
-        })?;
+            })?;
         ledger.pin(&name);
     }
     Ok(BudgetLease(name))
@@ -1478,10 +1462,7 @@ struct UnitResult {
 /// Reduces a sequence of decoded pictures inside one unit into its `UnitResult`,
 /// computing intra-unit `PairMetric`s immediately and keeping only the first
 /// and last luma planes for boundary-pair measurement.
-fn measure_unit_pictures<F>(
-    settings: &Settings,
-    decode_into: F,
-) -> R<Option<UnitResult>>
+fn measure_unit_pictures<F>(settings: &Settings, decode_into: F) -> R<Option<UnitResult>>
 where
     F: FnOnce(&mut dyn FnMut(DecodedPicture) -> R<()>) -> R<()>,
 {
@@ -1584,9 +1565,7 @@ fn decode_intra_mp4_sample_luma(
                 .collect();
             Ok((luma, decoded.width, decoded.height))
         }
-        "jpeg" | "mjpa" | "mjpg" | "png " => {
-            crate::color_scopes::decode_still_luma8(path, sample)
-        }
+        "jpeg" | "mjpa" | "mjpg" | "png " => crate::color_scopes::decode_still_luma8(path, sample),
         other => Err(format!(
             "The MP4 video codec {other} is not decodable by the scene-cut scan"
         )),
@@ -1625,13 +1604,7 @@ fn decode_mp4_range(
                     emit(picture)?;
                 } else {
                     let display_tick = decode_tick
-                        + i64::from(
-                            video
-                                .composition_offsets
-                                .get(index)
-                                .copied()
-                                .unwrap_or(0),
-                        );
+                        + i64::from(video.composition_offsets.get(index).copied().unwrap_or(0));
                     decode_tick += i64::from(
                         video
                             .sample_durations
@@ -1786,7 +1759,8 @@ fn decode_matroska_range(
             };
             let mut window = ReorderWindow::new();
             for index in range {
-                let (y, width, height) = decoder.decode_avcc_sample_luma(&packets.packets[index])?;
+                let (y, width, height) =
+                    decoder.decode_avcc_sample_luma(&packets.packets[index])?;
                 check_dimensions(width, height, timing)?;
                 let picture = picture_of_luma(y, width, height, bins);
                 let key = i64::try_from(display_of[index]).unwrap_or(i64::MAX);
@@ -1998,7 +1972,8 @@ where
 {
     let capacity = workers.saturating_mul(2).max(2);
     let (task_tx, task_rx) = mpsc::sync_channel::<PairTask>(capacity);
-    let (done_tx, done_rx) = mpsc::sync_channel::<(u64, PairMetric, FrameStat, FrameStat)>(capacity);
+    let (done_tx, done_rx) =
+        mpsc::sync_channel::<(u64, PairMetric, FrameStat, FrameStat)>(capacity);
     let block_size = usize::try_from(settings.block_size).unwrap_or(usize::MAX);
     let block_delta = settings.block_delta;
 
@@ -2078,9 +2053,9 @@ where
                         prev_stat: first.stat,
                         curr_stat: picture.stat,
                     };
-                    task_tx
-                        .send(task)
-                        .map_err(|_| "The pair workers stopped before the scan finished".to_owned())?;
+                    task_tx.send(task).map_err(|_| {
+                        "The pair workers stopped before the scan finished".to_owned()
+                    })?;
                 }
                 previous = Some(picture);
                 Ok(())
@@ -2152,10 +2127,9 @@ fn run_scan(probed: Probed, settings: &Settings) -> R<Scan> {
     };
 
     let (unit_count, max_unit_frames) = match &plan {
-        Plan::Mp4(u) | Plan::Matroska(u) | Plan::Legacy(u) => (
-            u.len(),
-            u.iter().map(|r| r.len() as u64).max().unwrap_or(0),
-        ),
+        Plan::Mp4(u) | Plan::Matroska(u) | Plan::Legacy(u) => {
+            (u.len(), u.iter().map(|r| r.len() as u64).max().unwrap_or(0))
+        }
     };
     let in_flight_result_frames = if unit_count > 1 && workers > 1 {
         let max_units_live = (workers.min(unit_count) as u64).saturating_mul(2);
@@ -2449,10 +2423,9 @@ struct StreamingDetector {
 
 impl StreamingDetector {
     fn new(timing: SourceTiming, settings: &Settings, planned_frames: u64) -> Self {
-        let window_size = usize::try_from(
-            settings.adaptive_window.max(MIN_ADAPTIVE_HISTORY as u64),
-        )
-        .unwrap_or(usize::MAX);
+        let window_size =
+            usize::try_from(settings.adaptive_window.max(MIN_ADAPTIVE_HISTORY as u64))
+                .unwrap_or(usize::MAX);
         let initial_cap = window_size
             .min(usize::try_from(planned_frames).unwrap_or(usize::MAX))
             .min(4096);
@@ -2535,15 +2508,12 @@ impl StreamingDetector {
             && self.delta_window.len() >= MIN_ADAPTIVE_HISTORY
             && self.block_window.len() >= MIN_ADAPTIVE_HISTORY;
         let candidate = speaks && {
-            let (hist_mean, hist_spread) =
-                mean_and_spread(self.histogram_window.make_contiguous());
-            let (delta_mean, delta_spread) =
-                mean_and_spread(self.delta_window.make_contiguous());
-            let (block_mean, block_spread) =
-                mean_and_spread(self.block_window.make_contiguous());
+            let (hist_mean, hist_spread) = mean_and_spread(self.histogram_window.make_contiguous());
+            let (delta_mean, delta_spread) = mean_and_spread(self.delta_window.make_contiguous());
+            let (block_mean, block_spread) = mean_and_spread(self.block_window.make_contiguous());
             let scale = |spread: u64| -> u64 {
-                ((u128::from(spread) * u128::from(self.margin)) / 100)
-                    .min(u128::from(u64::MAX)) as u64
+                ((u128::from(spread) * u128::from(self.margin)) / 100).min(u128::from(u64::MAX))
+                    as u64
             };
             let hist_threshold = hist_mean.saturating_add(scale(hist_spread));
             let delta_threshold = delta_mean.saturating_add(scale(delta_spread));
@@ -2767,9 +2737,8 @@ fn escape_xml(text: &str) -> String {
 /// The chapter list as a Matroska chapter document: one chapter atom per
 /// chapter, carrying its start and end timecodes and its label.
 fn chapters_xml(chapters: &[Chapter], fps: Rational) -> String {
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Chapters>\n  <EditionEntry>\n",
-    );
+    let mut out =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Chapters>\n  <EditionEntry>\n");
     for chapter in chapters {
         let last = chapter.end.saturating_sub(1);
         out.push_str("    <ChapterAtom>\n");
@@ -3401,12 +3370,8 @@ fn push_f32_pcm_to_aac_writer(
         .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
         .collect();
     if enc_rate != src_rate {
-        pcm_i16 = crate::media_pipeline::aac::resample_pcm_i16(
-            &pcm_i16,
-            channels,
-            src_rate,
-            enc_rate,
-        );
+        pcm_i16 =
+            crate::media_pipeline::aac::resample_pcm_i16(&pcm_i16, channels, src_rate, enc_rate);
     }
     for sample in stream.push(&pcm_i16) {
         writer.set_audio_frame_samples(track_id, sample.samples_per_channel as u32);
@@ -3476,10 +3441,8 @@ fn inspect_mp4_audio_plans<'a>(
     tracks: &'a [Mp4Track],
     bitrate_kbps: u32,
 ) -> R<Vec<Mp4AudioPlan<'a>>> {
-    let mut sound_tracks: Vec<&Mp4Track> = tracks
-        .iter()
-        .filter(|t| &t.handler == b"soun")
-        .collect();
+    let mut sound_tracks: Vec<&Mp4Track> =
+        tracks.iter().filter(|t| &t.handler == b"soun").collect();
     sound_tracks.sort_by_key(|track| {
         let english = track.language.eq_ignore_ascii_case(b"eng");
         match (english, track.enabled) {
@@ -3496,8 +3459,7 @@ fn inspect_mp4_audio_plans<'a>(
                 crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
             (rate, usize::from(ch))
         } else if track.codec == "alac" {
-            let dec =
-                disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)?;
+            let dec = disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)?;
             (dec.sample_rate(), dec.channels())
         } else {
             (track.sample_rate.max(1), usize::from(track.channels.max(1)))
@@ -3589,13 +3551,9 @@ fn stream_write_mp4_audio_slice(
         let first_pkt = (start_sample / 1024).saturating_sub(1);
         let last_pkt = end_sample.div_ceil(1024).min(plan.track.sizes.len());
         let mut file = fs::File::open(source).map_err(|e| e.to_string())?;
-        let mut dec =
-            crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(ch, plan.src_rate)?;
-        let enc = crate::media_pipeline::aac::AacEncoder::new(
-            plan.enc_rate,
-            ch as u16,
-            bitrate_kbps / 8,
-        );
+        let mut dec = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(ch, plan.src_rate)?;
+        let enc =
+            crate::media_pipeline::aac::AacEncoder::new(plan.enc_rate, ch as u16, bitrate_kbps / 8);
         let mut stream = crate::media_pipeline::aac::AacPcmStream::new(enc);
         let mut pkt_pcm: Vec<f32> = Vec::with_capacity(1024 * ch);
         for pkt_idx in first_pkt..last_pkt {
@@ -3653,11 +3611,8 @@ fn stream_write_mp4_audio_slice(
         let target_byte_lo = (start_sample as u64).saturating_mul(frame_bytes as u64);
         let target_byte_hi = (end_sample as u64).saturating_mul(frame_bytes as u64);
         let mut file = fs::File::open(source).map_err(|e| e.to_string())?;
-        let enc = crate::media_pipeline::aac::AacEncoder::new(
-            plan.enc_rate,
-            ch as u16,
-            bitrate_kbps / 8,
-        );
+        let enc =
+            crate::media_pipeline::aac::AacEncoder::new(plan.enc_rate, ch as u16, bitrate_kbps / 8);
         let mut stream = crate::media_pipeline::aac::AacPcmStream::new(enc);
         let cap = (65_536 / frame_bytes).max(1) * frame_bytes;
         let mut raw_buf = vec![0u8; cap];
@@ -3892,16 +3847,12 @@ impl<'a> SegmentStreamSink<'a> {
                     plan.index, plan.start
                 ));
             }
-            let staging_file = plan
-                .staging_file
-                .borrow_mut()
-                .take()
-                .ok_or_else(|| {
-                    format!(
-                        "The scene_cut staging handle for {} was already consumed",
-                        plan.name
-                    )
-                })?;
+            let staging_file = plan.staging_file.borrow_mut().take().ok_or_else(|| {
+                format!(
+                    "The scene_cut staging handle for {} was already consumed",
+                    plan.name
+                )
+            })?;
             let encoder = crate::media_pipeline::h264::RealH264Encoder::new(
                 self.width,
                 self.height,
@@ -3935,9 +3886,7 @@ impl<'a> SegmentStreamSink<'a> {
         let mut finish_now = false;
         if let Some(ref mut active) = self.active {
             let plan = self.plans[active.plan_pos];
-            let pts = (u128::from(active.local_frame)
-                * 1_000_000
-                * u128::from(self.fps_pair.1)
+            let pts = (u128::from(active.local_frame) * 1_000_000 * u128::from(self.fps_pair.1)
                 / u128::from(self.fps_pair.0)) as u64;
             let (sample, _) = active.encoder.encode_yuv420p(
                 &self.topology,
@@ -4086,10 +4035,23 @@ fn reencode_mp4_plans_streaming(
     let encoder_frames: u64 = 4;
     let rgb_scratch = if matches!(
         video.codec.as_str(),
-        "v210" | "V210" | "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" | "b64a" | "jpeg"
-            | "mjpa" | "mjpg" | "png "
+        "v210"
+            | "V210"
+            | "P016"
+            | "p016"
+            | "Y216"
+            | "y216"
+            | "Y416"
+            | "y416"
+            | "b64a"
+            | "jpeg"
+            | "mjpa"
+            | "mjpg"
+            | "png "
     ) {
-        (width as u64).saturating_mul(height as u64).saturating_mul(3)
+        (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(3)
     } else {
         0
     };
@@ -4107,16 +4069,7 @@ fn reencode_mp4_plans_streaming(
                            end: usize|
      -> R<()> {
         for (ap, &tid) in audio_plans.iter().zip(ids.iter()) {
-            stream_write_mp4_audio_slice(
-                source,
-                ap,
-                bitrate_kbps,
-                start,
-                end,
-                fps,
-                writer,
-                tid,
-            )?;
+            stream_write_mp4_audio_slice(source, ap, bitrate_kbps, start, end, fps, writer, tid)?;
         }
         Ok(())
     };
@@ -4158,13 +4111,7 @@ fn reencode_mp4_plans_streaming(
                     }
                 } else {
                     let display_tick = decode_tick
-                        + i64::from(
-                            video
-                                .composition_offsets
-                                .get(index)
-                                .copied()
-                                .unwrap_or(0),
-                        );
+                        + i64::from(video.composition_offsets.get(index).copied().unwrap_or(0));
                     decode_tick += i64::from(
                         video
                             .sample_durations
@@ -4395,15 +4342,7 @@ fn reencode_matroska_plans_streaming(
                            end: usize|
      -> R<()> {
         for (sound, &tid) in audio_tracks.iter().zip(ids.iter()) {
-            write_soundtrack_slice_to_writer(
-                sound,
-                start,
-                end,
-                fps,
-                bitrate_kbps,
-                writer,
-                tid,
-            )?;
+            write_soundtrack_slice_to_writer(sound, start, end, fps, bitrate_kbps, writer, tid)?;
         }
         Ok(())
     };
@@ -4565,15 +4504,7 @@ fn reencode_legacy_plans_budgeted(
                            end: usize|
      -> R<()> {
         for (sound, &tid) in clip.audio.iter().zip(ids.iter()) {
-            write_soundtrack_slice_to_writer(
-                sound,
-                start,
-                end,
-                fps,
-                bitrate_kbps,
-                writer,
-                tid,
-            )?;
+            write_soundtrack_slice_to_writer(sound, start, end, fps, bitrate_kbps, writer, tid)?;
         }
         Ok(())
     };
@@ -4641,7 +4572,10 @@ fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
         || video.composition_offsets.iter().any(|&o| o != 0)
         || video.timescale == 0
         || video.sample_delta == 0
-        || video.sample_durations.iter().any(|&d| d != video.sample_delta)
+        || video
+            .sample_durations
+            .iter()
+            .any(|&d| d != video.sample_delta)
         || start >= end
         || end > video.sizes.len()
     {
@@ -4672,7 +4606,10 @@ fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
                     .is_err())
             || sound.sample_delta == 0
             || sound.timescale == 0
-            || sound.sample_durations.iter().any(|&d| d != sound.sample_delta)
+            || sound
+                .sample_durations
+                .iter()
+                .any(|&d| d != sound.sample_delta)
         {
             return Ok(false);
         }
@@ -4711,16 +4648,12 @@ fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
 
     let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
     let fps = (video.timescale / video.sample_delta).max(1);
-    let staging_file = plan
-        .staging_file
-        .borrow_mut()
-        .take()
-        .ok_or_else(|| {
-            format!(
-                "The scene_cut staging handle for {} was already consumed",
-                plan.name
-            )
-        })?;
+    let staging_file = plan.staging_file.borrow_mut().take().ok_or_else(|| {
+        format!(
+            "The scene_cut staging handle for {} was already consumed",
+            plan.name
+        )
+    })?;
     let mut writer = Mp4Writer::create_with_file(
         &plan.staging,
         staging_file,
@@ -4731,11 +4664,7 @@ fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
         chapters,
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
-    let sample_fourcc: [u8; 4] = video
-        .codec
-        .as_bytes()
-        .try_into()
-        .unwrap_or(*b"avc1");
+    let sample_fourcc: [u8; 4] = video.codec.as_bytes().try_into().unwrap_or(*b"avc1");
     let config_fourcc = if matches!(video.codec.as_str(), "hvc1" | "hev1") {
         *b"hvcC"
     } else {
@@ -4751,7 +4680,12 @@ fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
     }
     for (track, range) in audio_plans {
         let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(&track.name, track.language, track.sample_rate, track.channels)
+            AudioTrackSpec::ac3(
+                &track.name,
+                track.language,
+                track.sample_rate,
+                track.channels,
+            )
         } else {
             AudioTrackSpec::aac(
                 &track.name,

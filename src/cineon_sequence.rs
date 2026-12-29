@@ -207,9 +207,9 @@ fn parse_reel_sources_value(value: &Value) -> R<BTreeMap<String, PathBuf>> {
         Value::Array(rows) => {
             let mut reels = BTreeMap::new();
             for (index, row) in rows.iter().enumerate() {
-                let obj = row
-                    .as_object()
-                    .ok_or_else(|| format!("sources[{index}] must be an object with reel and path"))?;
+                let obj = row.as_object().ok_or_else(|| {
+                    format!("sources[{index}] must be an object with reel and path")
+                })?;
                 let reel = obj
                     .get("reel")
                     .and_then(Value::as_str)
@@ -226,7 +226,10 @@ fn parse_reel_sources_value(value: &Value) -> R<BTreeMap<String, PathBuf>> {
             }
             Ok(reels)
         }
-        _ => Err("sources must be an object mapping reel names to paths, or an array of {reel, path}".into()),
+        _ => Err(
+            "sources must be an object mapping reel names to paths, or an array of {reel, path}"
+                .into(),
+        ),
     }
 }
 
@@ -439,11 +442,7 @@ fn plan_outputs(
     let mut seen: HashSet<String> = HashSet::with_capacity(take);
     for step_idx in 0..take {
         let source_frame = first
-            .checked_add(
-                step_idx
-                    .checked_mul(step)
-                    .ok_or("frame index overflow")?,
-            )
+            .checked_add(step_idx.checked_mul(step).ok_or("frame index overflow")?)
             .ok_or("frame index overflow")?;
         if source_frame >= available {
             break;
@@ -567,15 +566,12 @@ fn list_folder_stills(folder: &Path) -> R<Vec<PathBuf>> {
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
             path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| {
-                        matches!(
-                            e.to_ascii_lowercase().as_str(),
-                            "png" | "jpg" | "jpeg" | "bmp" | "ppm"
-                        )
-                    })
+                && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "bmp" | "ppm"
+                    )
+                })
         })
         .collect();
     paths.sort();
@@ -851,7 +847,8 @@ fn encode_cineon(
     if width == 0 || height == 0 {
         return Err("the picture carries no pixels".into());
     }
-    let expected_total = encoded_frame_bytes(width as usize, height as usize, options.bit_depth)? as usize;
+    let expected_total =
+        encoded_frame_bytes(width as usize, height as usize, options.bit_depth)? as usize;
     let mut buffer = header(
         width,
         height,
@@ -1214,7 +1211,10 @@ pub fn read(path: &Path) -> R<CineonFile> {
         .map_err(|e| format!("{OPERATION}: probe {}: {e}", path.display()))?;
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if data.len() < HEADER_SIZE {
-        return Err(format!("{} is too short to be a Cineon file", path.display()));
+        return Err(format!(
+            "{} is too short to be a Cineon file",
+            path.display()
+        ));
     }
     let magic_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let big_endian = if magic_be == MAGIC {
@@ -1317,10 +1317,7 @@ pub fn read(path: &Path) -> R<CineonFile> {
         .checked_mul(stored_height as usize)
         .ok_or("picture body size overflow")?;
     if required_bytes > body.len() {
-        return Err(format!(
-            "{} runs its picture past its end",
-            path.display()
-        ));
+        return Err(format!("{} runs its picture past its end", path.display()));
     }
     let mut stored = Vec::new();
     stored
@@ -1337,8 +1334,13 @@ pub fn read(path: &Path) -> R<CineonFile> {
             &mut stored,
         )?;
     }
-    let (width, height, samples) =
-        recover_orientation(&stored, stored_width, stored_height, element_count, orientation);
+    let (width, height, samples) = recover_orientation(
+        &stored,
+        stored_width,
+        stored_height,
+        element_count,
+        orientation,
+    );
     let industry = GENERIC_HEADER_SIZE as usize;
     Ok(CineonFile {
         version,
@@ -1526,7 +1528,12 @@ fn export_folder(request: &Value, folder: &Path, options: &Options) -> R<ExportS
         .map(|(idx, _)| fs::metadata(&paths[*idx]).map(|m| m.len()).unwrap_or(0))
         .max()
         .unwrap_or(0);
-    let base_slot = slot_bytes(width as usize, height as usize, options.bit_depth, options.orientation)?;
+    let base_slot = slot_bytes(
+        width as usize,
+        height as usize,
+        options.bit_depth,
+        options.orientation,
+    )?;
     let slot = base_slot
         .checked_add(max_still_len.saturating_mul(2))
         .ok_or("working size overflow")?;
@@ -1885,7 +1892,11 @@ fn export_timeline(request: &Value, options: &Options) -> R<ExportSummary> {
                 let items: Vec<(usize, PathBuf, PathBuf)> = batch_slice
                     .iter()
                     .map(|(timeline_frame, _, reel_frame, out_path)| {
-                        (*timeline_frame, paths[*reel_frame].clone(), out_path.clone())
+                        (
+                            *timeline_frame,
+                            paths[*reel_frame].clone(),
+                            out_path.clone(),
+                        )
                     })
                     .collect();
                 let (encoded, receipt) =

@@ -75,8 +75,11 @@ extern "system" {
     /// Writes one buffered message to an open output port.
     fn midiOutLongMsg(port: HmidiOut, header: *mut MidiHeader, size: SystemUint) -> ResultCode;
     /// Prepares a buffer for a buffered message.
-    fn midiOutPrepareHeader(port: HmidiOut, header: *mut MidiHeader, size: SystemUint)
-        -> ResultCode;
+    fn midiOutPrepareHeader(
+        port: HmidiOut,
+        header: *mut MidiHeader,
+        size: SystemUint,
+    ) -> ResultCode;
     /// Releases a prepared buffer.
     fn midiOutUnprepareHeader(
         port: HmidiOut,
@@ -228,7 +231,8 @@ fn ports(direction: Direction) -> Vec<MidiPort> {
                 let mut caps = MaybeUninit::<MidiInCaps>::zeroed();
                 let size = std::mem::size_of::<MidiInCaps>() as SystemUint;
                 // SAFETY: `caps` is a live, correctly sized `MIDIINCAPSA` allocation.
-                let result = unsafe { midiInGetDevCapsA(index as PointerSized, caps.as_mut_ptr(), size) };
+                let result =
+                    unsafe { midiInGetDevCapsA(index as PointerSized, caps.as_mut_ptr(), size) };
                 if result != 0 {
                     continue;
                 }
@@ -240,7 +244,8 @@ fn ports(direction: Direction) -> Vec<MidiPort> {
                 let mut caps = MaybeUninit::<MidiOutCaps>::zeroed();
                 let size = std::mem::size_of::<MidiOutCaps>() as SystemUint;
                 // SAFETY: `caps` is a live, correctly sized `MIDIOUTCAPSA` allocation.
-                let result = unsafe { midiOutGetDevCapsA(index as PointerSized, caps.as_mut_ptr(), size) };
+                let result =
+                    unsafe { midiOutGetDevCapsA(index as PointerSized, caps.as_mut_ptr(), size) };
                 if result != 0 {
                     continue;
                 }
@@ -455,8 +460,16 @@ impl Output {
             let len = short_message_len(status);
             let available = (bytes.len() - at).min(len);
             let b0 = bytes[at] as u32;
-            let b1 = if available >= 2 { bytes[at + 1] as u32 } else { 0 };
-            let b2 = if available >= 3 { bytes[at + 2] as u32 } else { 0 };
+            let b1 = if available >= 2 {
+                bytes[at + 1] as u32
+            } else {
+                0
+            };
+            let b2 = if available >= 3 {
+                bytes[at + 2] as u32
+            } else {
+                0
+            };
             let packed = b0 | (b1 << 8) | (b2 << 16);
             // SAFETY: the handle is open and `packed` encodes a valid short MIDI frame.
             let result = unsafe { midiOutShortMsg(self.handle, packed) };
@@ -684,17 +697,29 @@ mod tests {
                 dw_reserved: [0; 8],
             }));
             let min_packed = offset_of!(MidiHeader, offset) as SystemUint;
-            let reject = unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed - 1) };
-            assert_eq!(reject, 11, "expected MMSYSERR_INVALPARAM below packed offsetof(dwOffset)");
-            let accept_min = unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed) };
-            assert_eq!(accept_min, 0, "expected packed offsetof(dwOffset) to prepare cleanly");
+            let reject =
+                unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed - 1) };
+            assert_eq!(
+                reject, 11,
+                "expected MMSYSERR_INVALPARAM below packed offsetof(dwOffset)"
+            );
+            let accept_min =
+                unsafe { midiOutPrepareHeader(out.handle, &mut probe_hdr.0, min_packed) };
+            assert_eq!(
+                accept_min, 0,
+                "expected packed offsetof(dwOffset) to prepare cleanly"
+            );
             assert_eq!(
                 unsafe { midiOutUnprepareHeader(out.handle, &mut probe_hdr.0, min_packed) },
                 0
             );
             // Concatenated short messages (All Notes Off + Note Off) and a harmless
             // Universal Non-Realtime Identity Request SysEx frame.
-            assert_eq!(out.write(&[0xB0, 123, 0, 0x80, 60, 0]).expect("short write"), 6);
+            assert_eq!(
+                out.write(&[0xB0, 123, 0, 0x80, 60, 0])
+                    .expect("short write"),
+                6
+            );
             assert_eq!(
                 out.write(&[0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7])
                     .expect("buffered sysex write"),

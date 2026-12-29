@@ -7,13 +7,20 @@
 //! can consume GPU textures directly instead of forcing a GPU-to-CPU staging readback.
 use std::{
     path::PathBuf,
-    sync::{atomic::{AtomicBool, AtomicU64}, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc,
+    },
     thread::JoinHandle,
     time::Instant,
 };
 pub type R<T> = Result<T, String>;
 #[derive(Clone, Debug)]
-pub struct CaptureSource { pub id: String, pub label: String, pub hwnd: isize }
+pub struct CaptureSource {
+    pub id: String,
+    pub label: String,
+    pub hwnd: isize,
+}
 pub struct CaptureHandle {
     pub stop: Arc<AtomicBool>,
     pub started: Instant,
@@ -22,7 +29,12 @@ pub struct CaptureHandle {
     pub worker: Option<JoinHandle<R<CaptureSummary>>>,
 }
 #[derive(Clone, Debug)]
-pub struct CaptureSummary { pub output: PathBuf, pub frames: u64, pub duration_ms: u64, pub backend: String }
+pub struct CaptureSummary {
+    pub output: PathBuf,
+    pub frames: u64,
+    pub duration_ms: u64,
+    pub backend: String,
+}
 
 use std::ffi::c_void;
 
@@ -293,7 +305,12 @@ impl WaveFormatExtensible {
 }
 
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT `{00000003-0000-0010-8000-00aa00389b71}`
-const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = G(0x0000_0003, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = G(
+    0x0000_0003,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+);
 
 /// Inspect a WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` buffer returned by
 /// `IAudioClient::GetMixFormat`, extracting `(channels, sample_rate, bits, is_float, channel_mask)`.
@@ -316,7 +333,13 @@ unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
     } else {
         (format_tag == 3, 0u32)
     };
-    (channels.max(1), samples_per_sec, bits_per_sample, is_float, channel_mask)
+    (
+        channels.max(1),
+        samples_per_sec,
+        bits_per_sample,
+        is_float,
+        channel_mask,
+    )
 }
 
 /// Decode one WASAPI capture packet of `frames` frames across all native
@@ -581,7 +604,15 @@ extern "system" {
     fn SelectObject(dc: H, obj: H) -> H;
     fn DeleteObject(obj: H) -> i32;
     fn BitBlt(dst: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, rop: u32) -> i32;
-    fn GetDIBits(dc: H, bmp: H, start: u32, lines: u32, bits: P, bmi: *mut BitmapInfoHeader, usage: u32) -> i32;
+    fn GetDIBits(
+        dc: H,
+        bmp: H,
+        start: u32,
+        lines: u32,
+        bits: P,
+        bmi: *mut BitmapInfoHeader,
+        usage: u32,
+    ) -> i32;
 }
 #[link(name = "d3d11")]
 extern "system" {
@@ -730,7 +761,9 @@ unsafe extern "system" fn enum_win_cb(hwnd: H, lparam: isize) -> i32 {
     if len <= 0 {
         return 1;
     }
-    let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+    let title = String::from_utf16_lossy(&buf[..len as usize])
+        .trim()
+        .to_string();
     if title.is_empty() || title == "Program Manager" {
         return 1;
     }
@@ -802,17 +835,23 @@ fn winrt_factory(class: &str, iid: &G) -> R<Com> {
     let mut hstring: P = nil();
     // SAFETY: wide is a NUL-terminated UTF-16 buffer, length excludes the NUL, and
     // hstring.0 is a valid out pointer for the new HSTRING handle.
-    ck(unsafe { WindowsCreateString(wide.as_ptr(), class.len() as u32, &mut hstring) }, "WindowsCreateString")?;
+    ck(
+        unsafe { WindowsCreateString(wide.as_ptr(), class.len() as u32, &mut hstring) },
+        "WindowsCreateString",
+    )?;
     let mut factory = Com::default();
     // SAFETY: hstring is a live HSTRING, iid points at a live GUID and factory.0 is a
     // valid out pointer for the activation factory interface.
-    let mut hr = unsafe { RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0) };
+    let mut hr =
+        unsafe { RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0) };
     if hr == CO_E_NOTINITIALIZED {
         // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) are valid CoInitializeEx
         // arguments; the call only initialises the current thread's apartment.
         unsafe { CoInitializeEx(nil(), 0) };
         // SAFETY: identical arguments to the attempt above, retried after the apartment exists.
-        hr = unsafe { RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0) };
+        hr = unsafe {
+            RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0)
+        };
     }
     // SAFETY: hstring was created by WindowsCreateString and is not referenced afterwards.
     unsafe { WindowsDeleteString(hstring) };
@@ -873,7 +912,11 @@ pub fn enumerate_displays() -> R<Vec<DisplayInfo>> {
 
 /// The display at `index` in enumerate_displays() order (0 = primary).
 pub fn display_at(index: usize) -> Option<DisplayInfo> {
-    enum_displays_raw().ok()?.into_iter().nth(index).map(|rd| rd.info)
+    enum_displays_raw()
+        .ok()?
+        .into_iter()
+        .nth(index)
+        .map(|rd| rd.info)
 }
 
 fn enum_displays_raw() -> R<Vec<RawDisplay>> {
@@ -918,7 +961,10 @@ fn enum_displays_raw() -> R<Vec<RawDisplay>> {
             let my_output_idx = output_idx;
             output_idx += 1;
             let mut odesc = DxgiOutputDesc::default();
-            ck(vcall!(output, 7, *mut DxgiOutputDesc => &mut odesc), "IDXGIOutput::GetDesc")?;
+            ck(
+                vcall!(output, 7, *mut DxgiOutputDesc => &mut odesc),
+                "IDXGIOutput::GetDesc",
+            )?;
             if odesc.attached == 0 {
                 continue;
             }
@@ -945,9 +991,9 @@ fn enum_displays_raw() -> R<Vec<RawDisplay>> {
     // The default capture target — the display whose desktop coordinates contain the
     // virtual-screen origin, else the first attached output — sorts first. list_sources
     // and the negative-hwnd display encoding both key off this order.
-    let primary_pos = out
-        .iter()
-        .position(|rd| rd.info.left <= 0 && 0 < rd.info.right && rd.info.top <= 0 && 0 < rd.info.bottom);
+    let primary_pos = out.iter().position(|rd| {
+        rd.info.left <= 0 && 0 < rd.info.right && rd.info.top <= 0 && 0 < rd.info.bottom
+    });
     let target = primary_pos.unwrap_or(0);
     if target > 0 {
         let d = out.remove(target);
@@ -971,7 +1017,11 @@ pub fn list_sources() -> Vec<CaptureSource> {
             } else {
                 format!("Display {} ({}x{}) — DXGI", i + 1, d.width(), d.height())
             };
-            list.push(CaptureSource { id: format!("monitor:{i}"), label, hwnd });
+            list.push(CaptureSource {
+                id: format!("monitor:{i}"),
+                label,
+                hwnd,
+            });
         }
     }
     if list.is_empty() {
@@ -1053,7 +1103,9 @@ impl DxgiDuplicator {
     /// Open the display at `index` in enumerate_displays() order (0 = primary).
     pub fn open_at(index: usize) -> R<Self> {
         let displays = enum_displays_raw()?;
-        let RawDisplay { adapter, output, .. } = displays
+        let RawDisplay {
+            adapter, output, ..
+        } = displays
             .into_iter()
             .nth(index)
             .ok_or_else(|| format!("display index {index} out of range"))?;
@@ -1111,7 +1163,13 @@ impl DxgiDuplicator {
 
     /// Acquire the next desktop frame via IDXGIOutputDuplication::AcquireNextFrame.
     /// Returns Ok(true) if a new frame was copied into bgra_out, Ok(false) on timeout (screen unchanged).
-    pub fn acquire_bgra(&mut self, timeout_ms: u32, dst_w: usize, dst_h: usize, bgra_out: &mut [u8]) -> R<bool> {
+    pub fn acquire_bgra(
+        &mut self,
+        timeout_ms: u32,
+        dst_w: usize,
+        dst_h: usize,
+        bgra_out: &mut [u8],
+    ) -> R<bool> {
         self.acquire_crop_bgra(timeout_ms, 0, 0, dst_w, dst_h, bgra_out)
     }
 
@@ -1321,7 +1379,8 @@ fn try_apply_wgc_cursor_capture(session: &Com, capture_cursor: bool) -> bool {
         0,
         *const G => &IID_GRAPHICS_CAPTURE_SESSION2,
         *mut P => &mut session2.0
-    ) < 0 || session2.0.is_null()
+    ) < 0
+        || session2.0.is_null()
     {
         return false;
     }
@@ -1339,7 +1398,8 @@ fn try_apply_wgc_cursor_capture(session: &Com, capture_cursor: bool) -> bool {
 /// True when the OS supports Windows Graphics Capture.
 impl WgcSession {
     pub fn is_supported() -> bool {
-        let statics = match winrt_factory(WGC_SESSION_CLASS, &IID_GRAPHICS_CAPTURE_SESSION_STATICS) {
+        let statics = match winrt_factory(WGC_SESSION_CLASS, &IID_GRAPHICS_CAPTURE_SESSION_STATICS)
+        {
             Ok(s) => s,
             Err(_) => return false,
         };
@@ -1378,7 +1438,11 @@ impl WgcSession {
             }
             Some(idx) => {
                 let displays = enum_displays_raw()?;
-                let RawDisplay { adapter: adp, output: _out, info } = displays
+                let RawDisplay {
+                    adapter: adp,
+                    output: _out,
+                    info,
+                } = displays
                     .into_iter()
                     .nth(idx)
                     .ok_or_else(|| format!("display index {idx} out of range"))?;
@@ -1393,7 +1457,10 @@ impl WgcSession {
         // IGraphicsCaptureItem inherits IInspectable (6 slots), so get_Size sits at slot 7
         // and returns a WinRT SizeInt32 describing the capture region in physical pixels.
         let mut size = SizeI32::default();
-        ck(vcall!(item, 7, *mut SizeI32 => &mut size), "IGraphicsCaptureItem::get_Size")?;
+        ck(
+            vcall!(item, 7, *mut SizeI32 => &mut size),
+            "IGraphicsCaptureItem::get_Size",
+        )?;
         let pw = ((size.width.max(2) as usize) + 1) & !1;
         let ph = ((size.height.max(2) as usize) + 1) & !1;
         let (dev, ctx) = match adapter {
@@ -1401,26 +1468,32 @@ impl WgcSession {
             None => create_device(None)?,
         };
         let winrt_dev = create_winrt_d3d_device(&dev)?;
-        let pool_size = SizeI32 { width: pw as i32, height: ph as i32 };
+        let pool_size = SizeI32 {
+            width: pw as i32,
+            height: ph as i32,
+        };
         let mut pool = Com::default();
         // Prefer IDirect3D11CaptureFramePoolStatics2::CreateFreeThreaded (slot 6) so WGC works
         // on MTA worker threads, CLI, and headless tests without requiring a UI DispatcherQueue.
-        let free_threaded_ok = match winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS2) {
-            Ok(statics2) => {
-                vcall!(
-                    statics2,
-                    6,
-                    P => winrt_dev.0,
-                    i32 => WGC_PIXEL_FORMAT_BGRA,
-                    i32 => WGC_POOL_BUFFERS,
-                    SizeI32 => pool_size,
-                    *mut P => &mut pool.0
-                ) >= 0 && !pool.0.is_null()
-            }
-            Err(_) => false,
-        };
+        let free_threaded_ok =
+            match winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS2) {
+                Ok(statics2) => {
+                    vcall!(
+                        statics2,
+                        6,
+                        P => winrt_dev.0,
+                        i32 => WGC_PIXEL_FORMAT_BGRA,
+                        i32 => WGC_POOL_BUFFERS,
+                        SizeI32 => pool_size,
+                        *mut P => &mut pool.0
+                    ) >= 0
+                        && !pool.0.is_null()
+                }
+                Err(_) => false,
+            };
         if !free_threaded_ok {
-            let pool_statics = winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS)?;
+            let pool_statics =
+                winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS)?;
             ck(
                 vcall!(
                     pool_statics,
@@ -1531,7 +1604,10 @@ impl WgcSession {
         let mut surface = Com::default();
         // IDirect3D11CaptureFrame inherits IInspectable (6 slots): get_Surface=6,
         // get_SystemRelativeTime=7, get_ContentSize=8.
-        ck(vcall!(frame, 6, *mut P => &mut surface.0), "Direct3D11CaptureFrame::get_Surface")?;
+        ck(
+            vcall!(frame, 6, *mut P => &mut surface.0),
+            "Direct3D11CaptureFrame::get_Surface",
+        )?;
         let mut access = Com::default();
         // IDirect3DSurface wraps a DXGI/D3D11 texture exposed through IDirect3DDxgiInterfaceAccess
         // (inherits IUnknown: 3 slots, GetInterface is slot 3).
@@ -1559,8 +1635,16 @@ impl WgcSession {
         let _ = vcall!(frame, 8, *mut SizeI32 => &mut content);
         let mut tdesc = D3D11Texture2DDesc::default();
         vcall_void!(texture, 10, *mut D3D11Texture2DDesc => &mut tdesc);
-        let content_width = if content.width > 0 { content.width as u32 } else { tdesc.width };
-        let content_height = if content.height > 0 { content.height as u32 } else { tdesc.height };
+        let content_width = if content.width > 0 {
+            content.width as u32
+        } else {
+            tdesc.width
+        };
+        let content_height = if content.height > 0 {
+            content.height as u32
+        } else {
+            tdesc.height
+        };
         Ok(Some(WgcFrameLease {
             frame,
             texture,
@@ -1713,7 +1797,9 @@ fn close_iclosable(c: &Com) {
         return;
     }
     let mut closable = Com::default();
-    if vcall!(c, 0, *const G => &IID_ICLOSABLE, *mut P => &mut closable.0) >= 0 && !closable.0.is_null() {
+    if vcall!(c, 0, *const G => &IID_ICLOSABLE, *mut P => &mut closable.0) >= 0
+        && !closable.0.is_null()
+    {
         let _ = vcall!(closable, 6);
     }
 }
@@ -1842,13 +1928,8 @@ struct PropVariantBlob {
     p_blob_data: *mut u8,
 }
 
-type ActivateAudioInterfaceAsyncFn = unsafe extern "system" fn(
-    *const u16,
-    *const G,
-    *mut PropVariantBlob,
-    P,
-    *mut P,
-) -> i32;
+type ActivateAudioInterfaceAsyncFn =
+    unsafe extern "system" fn(*const u16, *const G, *mut PropVariantBlob, P, *mut P) -> i32;
 
 fn load_activate_audio_interface_async() -> R<ActivateAudioInterfaceAsyncFn> {
     static FN: std::sync::OnceLock<Result<ActivateAudioInterfaceAsyncFn, String>> =
@@ -1918,8 +1999,7 @@ unsafe extern "system" fn handler_query_interface(this: P, riid: *const G, ppv: 
         || guid_eq(iid, &IID_IAGILE_OBJECT)
     {
         let obj = &*(this as *const ProcessLoopbackHandler);
-        obj.refs
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        obj.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *ppv = this;
         0
     } else {
@@ -1930,16 +2010,12 @@ unsafe extern "system" fn handler_query_interface(this: P, riid: *const G, ppv: 
 
 unsafe extern "system" fn handler_add_ref(this: P) -> u32 {
     let obj = &*(this as *const ProcessLoopbackHandler);
-    obj.refs
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        + 1
+    obj.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 unsafe extern "system" fn handler_release(this: P) -> u32 {
     let obj = &*(this as *const ProcessLoopbackHandler);
-    let prev = obj
-        .refs
-        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    let prev = obj.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         drop(Box::from_raw(this as *mut ProcessLoopbackHandler));
@@ -1966,8 +2042,7 @@ unsafe extern "system" fn handler_activate_completed(this: P, operation: P) -> i
             let punk_vtbl = *(activated as *const *const P);
             let qi: unsafe extern "system" fn(P, *const G, *mut P) -> i32 =
                 std::mem::transmute(*punk_vtbl.add(0));
-            let rel: unsafe extern "system" fn(P) -> u32 =
-                std::mem::transmute(*punk_vtbl.add(2));
+            let rel: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*punk_vtbl.add(2));
             let mut client: P = nil();
             let qi_hr = qi(activated, &IID_IAUDIO_CLIENT, &mut client);
             rel(activated);
@@ -2059,13 +2134,15 @@ fn default_channel_mask(channels: u16) -> u32 {
 fn default_render_mix_format() -> Option<(u16, u32, u16, bool, u32)> {
     let enumerator = co_create_mmdevice_enumerator().ok()?;
     let mut device = Com::default();
-    if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0
+    if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0)
+        < 0
         || device.0.is_null()
     {
         return None;
     }
     let mut client = Com::default();
-    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0
+    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
+        < 0
         || client.0.is_null()
     {
         return None;
@@ -2195,8 +2272,12 @@ impl WasapiLoopback {
         let mut initialized = None;
         let mut last_hr = E_FAIL;
         'outer: for (ch, rate, mask) in candidates {
-            let Some(block_align) = ch.checked_mul(4) else { continue };
-            let Some(avg_bytes) = rate.checked_mul(u32::from(block_align)) else { continue };
+            let Some(block_align) = ch.checked_mul(4) else {
+                continue;
+            };
+            let Some(avg_bytes) = rate.checked_mul(u32::from(block_align)) else {
+                continue;
+            };
             let ext = WaveFormatExtensible {
                 format: WaveFormatEx {
                     format_tag: 0xFFFE,
@@ -2470,15 +2551,24 @@ impl WasapiLoopback {
     /// Unlike a polling read with no pending packet, a device failure ends capture.
     pub fn try_read_native_f32(&self) -> R<Vec<f32>> {
         ensure_com_initialized();
-        if !matches!((self.is_float, self.bits), (true, 32) | (false, 16 | 24 | 32)) {
-            return Err(format!("Unsupported loopback sample format ({} bits)", self.bits));
+        if !matches!(
+            (self.is_float, self.bits),
+            (true, 32) | (false, 16 | 24 | 32)
+        ) {
+            return Err(format!(
+                "Unsupported loopback sample format ({} bits)",
+                self.bits
+            ));
         }
         let mut native_src: Vec<f32> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
         loop {
             let mut pkt_len = 0u32;
-            ck(vcall!(self.capture, 5, *mut u32 => &mut pkt_len), "Loopback packet query")?;
+            ck(
+                vcall!(self.capture, 5, *mut u32 => &mut pkt_len),
+                "Loopback packet query",
+            )?;
             if pkt_len == 0 {
                 break;
             }
@@ -2532,7 +2622,10 @@ impl WasapiLoopback {
                     &mut native_src,
                 );
             }
-            ck(vcall!(self.capture, 4, u32 => num_frames), "Loopback buffer release")?;
+            ck(
+                vcall!(self.capture, 4, u32 => num_frames),
+                "Loopback buffer release",
+            )?;
         }
         Ok(native_src)
     }
@@ -2617,7 +2710,10 @@ impl WasapiLoopback {
     }
 
     /// Drain available WASAPI loopback audio and return stereo 16-bit PCM resampled to 48 kHz.
-    pub fn read_stereo_48k_pcm(&self, resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>) -> Vec<u8> {
+    pub fn read_stereo_48k_pcm(
+        &self,
+        resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>,
+    ) -> Vec<u8> {
         let native_src = self.drain_native_i16();
         if native_src.is_empty() {
             return Vec::new();
@@ -2697,7 +2793,9 @@ fn com_device_name(device: &Com, variant: &mut PropVariant) -> String {
         return String::new();
     }
     // IPropertyStore::GetValue is vtable slot 5 (GetCount is 3, GetAt is 4).
-    if vcall!(store, 5, *const PropertyKey => &PKEY_DEVICE_FRIENDLY_NAME, *mut PropVariant => variant) < 0 {
+    if vcall!(store, 5, *const PropertyKey => &PKEY_DEVICE_FRIENDLY_NAME, *mut PropVariant => variant)
+        < 0
+    {
         return String::new();
     }
     if variant.vt == VT_LPWSTR || variant.vt == VT_BSTR {
@@ -2711,7 +2809,8 @@ fn com_device_name(device: &Com, variant: &mut PropVariant) -> String {
 /// from a resolved WASAPI endpoint via `IAudioClient::GetMixFormat`.
 fn com_device_mix_format(device: &Com) -> Option<(u16, u32, u16, u32)> {
     let mut client = Com::default();
-    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0) < 0
+    if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
+        < 0
         || client.0.is_null()
     {
         return None;
@@ -2736,7 +2835,8 @@ pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
         .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
     let default_id = {
         let mut device = Com::default();
-        if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0) < 0
+        if vcall!(enumerator, 4, u32 => EDATAFLOW_RENDER, u32 => EROLE_CONSOLE, *mut P => &mut device.0)
+            < 0
             || device.0.is_null()
         {
             String::new()
@@ -2771,7 +2871,11 @@ pub fn wasapi_render_devices() -> R<Vec<WasapiRenderDevice>> {
         let friendly = com_device_name(&device, &mut variant);
         // SAFETY: the variant owns any payload GetValue allocated.
         unsafe { PropVariantClear(&mut variant) };
-        let name = if friendly.is_empty() { id.clone() } else { friendly };
+        let name = if friendly.is_empty() {
+            id.clone()
+        } else {
+            friendly
+        };
         let (channels, sample_rate, bits_per_sample, channel_mask) =
             com_device_mix_format(&device).unwrap_or((0, 0, 0, 0));
         devices.push(WasapiRenderDevice {
@@ -2869,7 +2973,8 @@ pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
         }
         for s_idx in 0..session_count {
             let mut ctrl = Com::default();
-            if vcall!(session_enum, 4, i32 => s_idx, *mut P => &mut ctrl.0) < 0 || ctrl.0.is_null() {
+            if vcall!(session_enum, 4, i32 => s_idx, *mut P => &mut ctrl.0) < 0 || ctrl.0.is_null()
+            {
                 continue;
             }
             let mut ctrl2 = Com::default();
@@ -2879,7 +2984,8 @@ pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
                 continue;
             }
             let mut state: u32 = 0;
-            if vcall!(ctrl2, 3, *mut u32 => &mut state) < 0 || state == AUDIO_SESSION_STATE_EXPIRED {
+            if vcall!(ctrl2, 3, *mut u32 => &mut state) < 0 || state == AUDIO_SESSION_STATE_EXPIRED
+            {
                 continue;
             }
             // IsSystemSoundsSession is vtable slot 15; S_OK (0) means system sounds, not an app.
@@ -2892,21 +2998,20 @@ pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
                 continue;
             }
             let mut display_ptr: P = nil();
-            let display_name = if vcall!(ctrl2, 4, *mut P => &mut display_ptr) >= 0
-                && !display_ptr.is_null()
-            {
-                let text = wide_view(display_ptr as *mut u16);
-                // SAFETY: GetDisplayName allocates via CoTaskMemAlloc.
-                unsafe { CoTaskMemFree(display_ptr as *mut u16) };
-                let trimmed = text.trim();
-                if trimmed.is_empty() || trimmed.starts_with('@') {
-                    String::new()
+            let display_name =
+                if vcall!(ctrl2, 4, *mut P => &mut display_ptr) >= 0 && !display_ptr.is_null() {
+                    let text = wide_view(display_ptr as *mut u16);
+                    // SAFETY: GetDisplayName allocates via CoTaskMemAlloc.
+                    unsafe { CoTaskMemFree(display_ptr as *mut u16) };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('@') {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    }
                 } else {
-                    trimmed.to_string()
-                }
-            } else {
-                String::new()
-            };
+                    String::new()
+                };
             let exe = windows_process_exe_name(pid).unwrap_or_default();
             let application = if !exe.is_empty() {
                 exe.clone()
@@ -2915,12 +3020,12 @@ pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
             } else {
                 format!("pid-{pid}")
             };
-            let name = if !display_name.is_empty() && !display_name.eq_ignore_ascii_case(&application)
-            {
-                format!("{display_name} ({application}, PID {pid})")
-            } else {
-                format!("{application} (PID {pid})")
-            };
+            let name =
+                if !display_name.is_empty() && !display_name.eq_ignore_ascii_case(&application) {
+                    format!("{display_name} ({application}, PID {pid})")
+                } else {
+                    format!("{application} (PID {pid})")
+                };
             let active = state == AUDIO_SESSION_STATE_ACTIVE;
             let candidate = WasapiApplicationSession {
                 process_id: pid,
@@ -3261,7 +3366,9 @@ pub fn enumerate_audio_processes() -> Vec<AudioProcessInfo> {
         if n <= 0 {
             return 1;
         }
-        let title = String::from_utf16_lossy(&buf[..n as usize]).trim().to_owned();
+        let title = String::from_utf16_lossy(&buf[..n as usize])
+            .trim()
+            .to_owned();
         if title.is_empty() {
             return 1;
         }
@@ -3272,7 +3379,11 @@ pub fn enumerate_audio_processes() -> Vec<AudioProcessInfo> {
         }
         let out = &mut *(p as *mut Vec<AudioProcessInfo>);
         if !out.iter().any(|existing| existing.pid == pid) {
-            out.push(AudioProcessInfo { pid, title, hwnd: w });
+            out.push(AudioProcessInfo {
+                pid,
+                title,
+                hwnd: w,
+            });
         }
         1
     }
@@ -3684,12 +3795,8 @@ pub fn composite_cursor_on_bgra(
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         let mut bits: *mut u32 = std::ptr::null_mut();
-        let dib = crate::platform_win::create_top_down_dib_32(
-            screen_dc,
-            pw as i32,
-            ph as i32,
-            &mut bits,
-        );
+        let dib =
+            crate::platform_win::create_top_down_dib_32(screen_dc, pw as i32, ph as i32, &mut bits);
         if mem_dc == 0 || dib == 0 || bits.is_null() {
             if dib != 0 {
                 DeleteObject(dib);
@@ -3759,7 +3866,8 @@ fn capture_gdi_window_or_display(
         );
     }
     let _ = crate::capture_devices::set_dpi_awareness();
-    let (dc_target, sx, sy, origin_x, origin_y, use_window_dc) = match display_index_for_hwnd(hwnd) {
+    let (dc_target, sx, sy, origin_x, origin_y, use_window_dc) = match display_index_for_hwnd(hwnd)
+    {
         Some(idx) => {
             let (l, t) = display_at(idx).map(|d| (d.left, d.top)).unwrap_or((0, 0));
             (0, l, t, l, t, false)
@@ -3776,7 +3884,11 @@ fn capture_gdi_window_or_display(
     unsafe {
         let src_dc = if use_window_dc {
             let wdc = GetWindowDC(dc_target);
-            if wdc != 0 { wdc } else { GetDC(dc_target) }
+            if wdc != 0 {
+                wdc
+            } else {
+                GetDC(dc_target)
+            }
         } else {
             GetDC(dc_target)
         };
@@ -3854,7 +3966,9 @@ fn capture_gdi_window_or_display(
     Ok(())
 }
 
-fn find_display_for_rect(rect: crate::capture_devices::CaptureRect) -> Option<(usize, DisplayInfo)> {
+fn find_display_for_rect(
+    rect: crate::capture_devices::CaptureRect,
+) -> Option<(usize, DisplayInfo)> {
     let displays = enumerate_displays().ok()?;
     let mut best: Option<(u64, usize, DisplayInfo)> = None;
     for (idx, d) in displays.into_iter().enumerate() {
@@ -3966,15 +4080,26 @@ pub fn capture_window_bgra_with_options(
             |m| match m {
                 M::Wgc => capture_wgc_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
                 M::DxgiDwm => capture_dxgi_dwm_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
-                M::PrintWindow => {
-                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, true, options.capture_cursor)
-                }
-                M::BitBlt => {
-                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, false, options.capture_cursor)
-                }
-                M::Auto | M::X11XImage | M::X11Composite | M::WaylandPipeWire => {
-                    Err(format!("Method '{}' is not a native Windows capture backend", m.as_str()))
-                }
+                M::PrintWindow => capture_gdi_window_or_display(
+                    hwnd,
+                    w,
+                    h,
+                    out_bgra,
+                    true,
+                    options.capture_cursor,
+                ),
+                M::BitBlt => capture_gdi_window_or_display(
+                    hwnd,
+                    w,
+                    h,
+                    out_bgra,
+                    false,
+                    options.capture_cursor,
+                ),
+                M::Auto | M::X11XImage | M::X11Composite | M::WaylandPipeWire => Err(format!(
+                    "Method '{}' is not a native Windows capture backend",
+                    m.as_str()
+                )),
             },
         )?;
     Ok((method_used, fallback_reason))
@@ -3990,7 +4115,10 @@ pub fn capture_region_bgra_with_options(
     let w = (rect.width as usize) & !1;
     let h = (rect.height as usize) & !1;
     if w < 2 || h < 2 {
-        return Err(format!("Capture region {}x{} is too small", rect.width, rect.height));
+        return Err(format!(
+            "Capture region {}x{} is too small",
+            rect.width, rect.height
+        ));
     }
 
     let try_wgc_region = || -> R<(usize, usize, Vec<u8>)> {
@@ -4005,10 +4133,14 @@ pub fn capture_region_bgra_with_options(
         // WGC captures a single monitor; multi-monitor spans must fall back to virtual-screen BitBlt.
         let covers_all = rect.x >= d_rect.x
             && rect.y >= d_rect.y
-            && i64::from(rect.x) + i64::from(w as u32) <= i64::from(d_rect.x) + i64::from(d_rect.width)
-            && i64::from(rect.y) + i64::from(h as u32) <= i64::from(d_rect.y) + i64::from(d_rect.height);
+            && i64::from(rect.x) + i64::from(w as u32)
+                <= i64::from(d_rect.x) + i64::from(d_rect.width)
+            && i64::from(rect.y) + i64::from(h as u32)
+                <= i64::from(d_rect.y) + i64::from(d_rect.height);
         if !covers_all {
-            return Err("Region spans multiple monitors; WGC captures one monitor at a time".into());
+            return Err(
+                "Region spans multiple monitors; WGC captures one monitor at a time".into(),
+            );
         }
         let hwnd = if idx == 0 { 0 } else { -(idx as H) };
         let mut session = WgcSession::open_with_cursor(hwnd, options.capture_cursor)?;
@@ -4035,10 +4167,14 @@ pub fn capture_region_bgra_with_options(
         );
         let covers_all = rect.x >= d_rect.x
             && rect.y >= d_rect.y
-            && i64::from(rect.x) + i64::from(w as u32) <= i64::from(d_rect.x) + i64::from(d_rect.width)
-            && i64::from(rect.y) + i64::from(h as u32) <= i64::from(d_rect.y) + i64::from(d_rect.height);
+            && i64::from(rect.x) + i64::from(w as u32)
+                <= i64::from(d_rect.x) + i64::from(d_rect.width)
+            && i64::from(rect.y) + i64::from(h as u32)
+                <= i64::from(d_rect.y) + i64::from(d_rect.height);
         if !covers_all {
-            return Err("Region spans multiple monitors; DXGI captures one output at a time".into());
+            return Err(
+                "Region spans multiple monitors; DXGI captures one output at a time".into(),
+            );
         }
         let mut dup = DxgiDuplicator::open_at(idx)?;
         let mut bgra = vec![0u8; w * h * 4];
@@ -4110,9 +4246,13 @@ pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()
 }
 
 /// Join a capture worker thread.
-pub fn join_worker(worker: Option<std::thread::JoinHandle<R<CaptureSummary>>>) -> R<CaptureSummary> {
+pub fn join_worker(
+    worker: Option<std::thread::JoinHandle<R<CaptureSummary>>>,
+) -> R<CaptureSummary> {
     match worker {
-        Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
+        Some(j) => j
+            .join()
+            .map_err(|_| "Capture worker panicked".to_string())?,
         None => Err("Capture already stopped".into()),
     }
 }
@@ -4161,7 +4301,10 @@ impl Mp4SinkWriter {
     pub fn create() -> R<Self> {
         let mut attr = Com::default();
         // SAFETY: attr.0 is a valid out pointer for the new attributes object.
-        ck(unsafe { MFCreateAttributes(&mut attr.0, 4) }, "MFCreateAttributes")?;
+        ck(
+            unsafe { MFCreateAttributes(&mut attr.0, 4) },
+            "MFCreateAttributes",
+        )?;
         Ok(Self {
             attr,
             writer: Com::default(),
@@ -4217,7 +4360,9 @@ impl Mp4SinkWriter {
         let wide = wide_path(out);
         // SAFETY: wide is a NUL-terminated UTF-16 path, attr is a live attributes object, and writer is a valid out pointer.
         ck(
-            unsafe { MFCreateSinkWriterFromURL(wide.as_ptr(), nil(), self.attr.0, &mut self.writer.0) },
+            unsafe {
+                MFCreateSinkWriterFromURL(wide.as_ptr(), nil(), self.attr.0, &mut self.writer.0)
+            },
             "MFCreateSinkWriterFromURL",
         )
     }
@@ -4284,11 +4429,17 @@ impl Mp4SinkWriter {
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if matches!(settings.codec, EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra) {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra
+        ) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;
-        ck(vcall!(self.writer, 3, P => v_out.0, *mut u32 => &mut v_stream), "AddStream v")?;
+        ck(
+            vcall!(self.writer, 3, P => v_out.0, *mut u32 => &mut v_stream),
+            "AddStream v",
+        )?;
         self.v_stream = v_stream;
         let v_in = Self::media_type("MFCreateMediaType v_in")?;
         set_guid(&v_in, MAJOR, VID)?;
@@ -4297,7 +4448,10 @@ impl Mp4SinkWriter {
         set_pair(&v_in, SIZE, settings.width, settings.height)?;
         set_pair(&v_in, RATE, settings.fps, 1)?;
         set_pair(&v_in, PAR, 1, 1)?;
-        ck(vcall!(self.writer, 4, u32 => v_stream, P => v_in.0, P => nil()), "SetInputMediaType v")
+        ck(
+            vcall!(self.writer, 4, u32 => v_stream, P => v_in.0, P => nil()),
+            "SetInputMediaType v",
+        )
     }
     /// Add one output stream per audio track and set the PCM input type each
     /// takes.
@@ -4324,7 +4478,11 @@ impl Mp4SinkWriter {
                 EncodeAudioCodec::Pcm => track.bits_per_sample,
             };
             set_u32(&a_out, BITS, bits)?;
-            set_u32(&a_out, BYTES, u32::try_from(track.bytes_per_second()).unwrap_or(u32::MAX))?;
+            set_u32(
+                &a_out,
+                BYTES,
+                u32::try_from(track.bytes_per_second()).unwrap_or(u32::MAX),
+            )?;
             let mut a_stream = 0u32;
             ck(
                 vcall!(self.writer, 3, P => a_out.0, *mut u32 => &mut a_stream),
@@ -4355,21 +4513,39 @@ impl Mp4SinkWriter {
     fn sample_from_bytes(data: &[u8], ts: i64, dur: i64, tag: &str) -> R<Com> {
         let mut buf = Com::default();
         // SAFETY: buf.0 is a valid out pointer for the new memory buffer.
-        ck(unsafe { MFCreateMemoryBuffer(data.len() as u32, &mut buf.0) }, &format!("MFCreateMemoryBuffer {tag}"))?;
+        ck(
+            unsafe { MFCreateMemoryBuffer(data.len() as u32, &mut buf.0) },
+            &format!("MFCreateMemoryBuffer {tag}"),
+        )?;
         let mut raw: P = nil();
         let mut max_len = 0u32;
         let mut cur_len = 0u32;
-        ck(vcall!(buf, 3, *mut P => &mut raw, *mut u32 => &mut max_len, *mut u32 => &mut cur_len), &format!("Lock {tag}"))?;
+        ck(
+            vcall!(buf, 3, *mut P => &mut raw, *mut u32 => &mut max_len, *mut u32 => &mut cur_len),
+            &format!("Lock {tag}"),
+        )?;
         // SAFETY: Lock returned a buffer of at least data.len() writable bytes (max_len), and it does not overlap data.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), raw as *mut u8, data.len()) };
         let _ = vcall!(buf, 4);
-        ck(vcall!(buf, 6, u32 => data.len() as u32), &format!("SetCurrentLength {tag}"))?;
+        ck(
+            vcall!(buf, 6, u32 => data.len() as u32),
+            &format!("SetCurrentLength {tag}"),
+        )?;
         let mut sample = Com::default();
         // SAFETY: sample.0 is a valid out pointer for the new sample object.
-        ck(unsafe { MFCreateSample(&mut sample.0) }, &format!("MFCreateSample {tag}"))?;
+        ck(
+            unsafe { MFCreateSample(&mut sample.0) },
+            &format!("MFCreateSample {tag}"),
+        )?;
         ck(vcall!(sample, 42, P => buf.0), &format!("AddBuffer {tag}"))?;
-        ck(vcall!(sample, 36, i64 => ts), &format!("SetSampleTime {tag}"))?;
-        ck(vcall!(sample, 38, i64 => dur), &format!("SetSampleDuration {tag}"))?;
+        ck(
+            vcall!(sample, 36, i64 => ts),
+            &format!("SetSampleTime {tag}"),
+        )?;
+        ck(
+            vcall!(sample, 38, i64 => dur),
+            &format!("SetSampleDuration {tag}"),
+        )?;
         Ok(sample)
     }
     /// Write one picture to the video stream.
@@ -4378,7 +4554,10 @@ impl Mp4SinkWriter {
     /// a ten bit stream carries one sixteen bit word per sample.
     pub fn write_video(&self, picture: &[u8], ts: i64, dur: i64) -> R<()> {
         let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
-        ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
+        ck(
+            vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0),
+            "WriteSample v",
+        )
     }
     /// Zero-copy GPU video frame write: wraps an NV12/P010 `ID3D11Texture2D*`
     /// directly via `MFCreateDXGISurfaceBuffer` and submits it to the hardware
@@ -4396,17 +4575,28 @@ impl Mp4SinkWriter {
             "MFCreateDXGISurfaceBuffer(SinkWriter)",
         )?;
         let mut buf2d = Com::default();
-        if vcall!(buf, 0, *const G => &IID_IMF2DBUFFER, *mut P => &mut buf2d.0) >= 0 && !buf2d.0.is_null() {
+        if vcall!(buf, 0, *const G => &IID_IMF2DBUFFER, *mut P => &mut buf2d.0) >= 0
+            && !buf2d.0.is_null()
+        {
             let mut contig: u32 = 0;
             if vcall!(buf2d, 7, *mut u32 => &mut contig) >= 0 && contig > 0 {
                 let _ = vcall!(buf, 6, u32 => contig);
             }
         }
         let mut sample = Com::default();
-        ck(MFCreateSample(&mut sample.0), "MFCreateSample DXGI SinkWriter")?;
+        ck(
+            MFCreateSample(&mut sample.0),
+            "MFCreateSample DXGI SinkWriter",
+        )?;
         ck(vcall!(sample, 42, P => buf.0), "AddBuffer DXGI SinkWriter")?;
-        ck(vcall!(sample, 36, i64 => ts), "SetSampleTime DXGI SinkWriter")?;
-        ck(vcall!(sample, 38, i64 => dur), "SetSampleDuration DXGI SinkWriter")?;
+        ck(
+            vcall!(sample, 36, i64 => ts),
+            "SetSampleTime DXGI SinkWriter",
+        )?;
+        ck(
+            vcall!(sample, 38, i64 => dur),
+            "SetSampleDuration DXGI SinkWriter",
+        )?;
         ck(
             vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0),
             "WriteSample DXGI v",
@@ -4500,7 +4690,15 @@ impl WgcZeroCopyPipeline {
         fps: u32,
         pixel_format: crate::media_mf::PixelFormat,
     ) -> R<Self> {
-        Self::open_for_sink_writer_with_cursor(hwnd, sink_writer, dst_w, dst_h, fps, pixel_format, true)
+        Self::open_for_sink_writer_with_cursor(
+            hwnd,
+            sink_writer,
+            dst_w,
+            dst_h,
+            fps,
+            pixel_format,
+            true,
+        )
     }
 
     /// Open WGC on `hwnd` with explicit runtime cursor capture on/off, bind `sink_writer` to
@@ -4672,7 +4870,10 @@ mod tests {
         };
         let (ch, rate, bits, is_float, mask) =
             unsafe { parse_wasapi_mix_format(&ext as *const WaveFormatExtensible as P) };
-        assert_eq!((ch, rate, bits, is_float, mask), (8, 48_000, 32, true, 0x063F));
+        assert_eq!(
+            (ch, rate, bits, is_float, mask),
+            (8, 48_000, 32, true, 0x063F)
+        );
 
         // Decode 2 frames of 8-channel 32-bit float with distinct values per channel.
         let mut raw_f32 = Vec::new();
@@ -4718,7 +4919,10 @@ mod tests {
         assert_eq!(f32_24.len(), 8);
         for c in 0..8 {
             let expected = (((c as i32) + 1) * 1024 * 256) as f32 / 8_388_608.0;
-            assert!((f32_24[c] - expected).abs() < 1e-5, "24-bit f32 ch {c} mismatch");
+            assert!(
+                (f32_24[c] - expected).abs() < 1e-5,
+                "24-bit f32 ch {c} mismatch"
+            );
         }
     }
 
@@ -4747,7 +4951,8 @@ mod tests {
                     PCM
                 },
             };
-            let parsed = unsafe { parse_wasapi_mix_format(&ext as *const WaveFormatExtensible as P) };
+            let parsed =
+                unsafe { parse_wasapi_mix_format(&ext as *const WaveFormatExtensible as P) };
             assert_eq!(parsed, (ch, rate, bits, is_float, mask));
         }
 
@@ -4824,7 +5029,7 @@ mod tests {
         raw[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize
         raw[18..20].copy_from_slice(&32u16.to_le_bytes()); // wValidBitsPerSample (offset 18!)
         raw[20..24].copy_from_slice(&0x063Fu32.to_le_bytes()); // dwChannelMask (offset 20!)
-        // SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT at offset 24..40
+                                                               // SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT at offset 24..40
         raw[24..28].copy_from_slice(&0x0000_0003u32.to_le_bytes());
         raw[28..30].copy_from_slice(&0x0000u16.to_le_bytes());
         raw[30..32].copy_from_slice(&0x0010u16.to_le_bytes());
@@ -4834,7 +5039,13 @@ mod tests {
         assert_eq!(parsed, (8, 96_000, 32, true, 0x063F));
     }
 
-    fn goertzel_power(samples: &[f32], channels: usize, channel: usize, rate: u32, freq_hz: f32) -> f64 {
+    fn goertzel_power(
+        samples: &[f32],
+        channels: usize,
+        channel: usize,
+        rate: u32,
+        freq_hz: f32,
+    ) -> f64 {
         let n = samples.len() / channels;
         if n == 0 {
             return 0.0;
@@ -4864,8 +5075,9 @@ mod tests {
     ) -> std::thread::JoinHandle<R<(u16, u32)>> {
         std::thread::spawn(move || {
             ensure_com_initialized();
-            let enumerator = co_create_mmdevice_enumerator()
-                .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
+            let enumerator = co_create_mmdevice_enumerator().map_err(|hr| {
+                format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32)
+            })?;
             let mut device = Com::default();
             let hr = vcall!(
                 enumerator,
@@ -4875,7 +5087,10 @@ mod tests {
                 *mut P => &mut device.0
             );
             if hr < 0 || device.0.is_null() {
-                return Err(format!("GetDefaultAudioEndpoint failed: 0x{:08x}", hr as u32));
+                return Err(format!(
+                    "GetDefaultAudioEndpoint failed: 0x{:08x}",
+                    hr as u32
+                ));
             }
             let mut client = Com::default();
             let hr = vcall!(
@@ -4887,7 +5102,10 @@ mod tests {
                 *mut P => &mut client.0
             );
             if hr < 0 || client.0.is_null() {
-                return Err(format!("Activate(IAudioClient) failed: 0x{:08x}", hr as u32));
+                return Err(format!(
+                    "Activate(IAudioClient) failed: 0x{:08x}",
+                    hr as u32
+                ));
             }
 
             let block_align = channels.saturating_mul(4);
@@ -4937,11 +5155,17 @@ mod tests {
                 *mut P => &mut render.0
             );
             if hr < 0 || render.0.is_null() {
-                return Err(format!("GetService(IAudioRenderClient) failed: 0x{:08x}", hr as u32));
+                return Err(format!(
+                    "GetService(IAudioRenderClient) failed: 0x{:08x}",
+                    hr as u32
+                ));
             }
             let hr = vcall!(client, 10);
             if hr < 0 {
-                return Err(format!("IAudioClient::Start(render) failed: 0x{:08x}", hr as u32));
+                return Err(format!(
+                    "IAudioClient::Start(render) failed: 0x{:08x}",
+                    hr as u32
+                ));
             }
 
             let ch = usize::from(channels);
@@ -4957,14 +5181,13 @@ mod tests {
                     continue;
                 }
                 let mut data_ptr: P = nil();
-                if vcall!(render, 3, u32 => avail, *mut P => &mut data_ptr) < 0 || data_ptr.is_null() {
+                if vcall!(render, 3, u32 => avail, *mut P => &mut data_ptr) < 0
+                    || data_ptr.is_null()
+                {
                     break;
                 }
                 let slice = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        data_ptr as *mut f32,
-                        (avail as usize) * ch,
-                    )
+                    std::slice::from_raw_parts_mut(data_ptr as *mut f32, (avail as usize) * ch)
                 };
                 for f in 0..(avail as usize) {
                     let t = (phase_frame + f as u64) as f32 / (rate as f32);
@@ -5010,15 +5233,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         stop.store(true, std::sync::atomic::Ordering::Release);
-        player.join().unwrap().expect("WASAPI stereo tone render should succeed");
+        player
+            .join()
+            .unwrap()
+            .expect("WASAPI stereo tone render should succeed");
 
         let mon_ch = usize::from(monitor.channels());
         let inc_ch = usize::from(proc_inc.channels());
-        assert!(mon_samples.len() >= mon_ch * 2_000, "desktop loopback captured too few samples: {}", mon_samples.len());
-        assert!(inc_samples.len() >= inc_ch * 2_000, "process INCLUDE loopback captured too few samples: {}", inc_samples.len());
+        assert!(
+            mon_samples.len() >= mon_ch * 2_000,
+            "desktop loopback captured too few samples: {}",
+            mon_samples.len()
+        );
+        assert!(
+            inc_samples.len() >= inc_ch * 2_000,
+            "process INCLUDE loopback captured too few samples: {}",
+            inc_samples.len()
+        );
 
         let inc_peak = inc_samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        assert!(inc_peak > 0.02, "per-process INCLUDE loopback captured near-silence: peak={inc_peak}");
+        assert!(
+            inc_peak > 0.02,
+            "per-process INCLUDE loopback captured near-silence: peak={inc_peak}"
+        );
 
         // Verify channel separation and real frequency content in per-process capture:
         // Ch0 carries 440 Hz, Ch1 carries 880 Hz (and NOT off-band 1750 Hz).
@@ -5084,7 +5321,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         stop6.store(true, std::sync::atomic::Ordering::Release);
-        player6.join().unwrap().expect("WASAPI 6ch tone render should succeed");
+        player6
+            .join()
+            .unwrap()
+            .expect("WASAPI 6ch tone render should succeed");
         let ch6 = usize::from(proc_6ch.channels());
         let peak6 = samples_6ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         eprintln!(
@@ -5092,9 +5332,16 @@ mod tests {
             samples_6ch.len(),
             samples_6ch.len() / ch6.max(1)
         );
-        assert_eq!(proc_6ch.channels(), 6, "per-process loopback must capture all 6 channels");
+        assert_eq!(
+            proc_6ch.channels(),
+            6,
+            "per-process loopback must capture all 6 channels"
+        );
         assert!(samples_6ch.len() >= 6 * 2_000);
-        assert!(peak6 > 0.01, "6ch per-process loopback captured silence: peak={peak6}");
+        assert!(
+            peak6 > 0.01,
+            "6ch per-process loopback captured silence: peak={peak6}"
+        );
     }
 
     #[test]

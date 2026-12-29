@@ -38,9 +38,6 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::capture_select::{grab_frame, GrabbedFrame};
-use disc_os_ffi::capture_devices::{
-    enumerate_monitors, enumerate_windows, CaptureRect, MonitorInfo, WindowInfo,
-};
 use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::media_pipeline::av1::RealAv1Encoder;
 use crate::media_pipeline::color::{rgb24_to_yuv420p, yuv420p_to_rgb24};
@@ -62,6 +59,9 @@ use crate::media_pipeline::SourceKind;
 use crate::memory_budget::{BudgetConfig, BudgetPolicy, DispatchLease, ResourceMode};
 use crate::screen_capture::frame::{col_black_ratio, row_black_ratio, Frame, Rect};
 use crate::screen_capture::upscale::{bgra_to_rgb24, rgb24_to_bgra};
+use disc_os_ffi::capture_devices::{
+    enumerate_monitors, enumerate_windows, CaptureRect, MonitorInfo, WindowInfo,
+};
 
 pub type R<T> = Result<T, String>;
 
@@ -571,8 +571,8 @@ pub struct AcceleratorInventory {
 
 impl AcceleratorInventory {
     pub fn discover(policy: AcceleratorPolicy) -> Self {
-        let report = disc_os_ffi::compute::cached_probe()
-            .unwrap_or_else(disc_os_ffi::compute::probe);
+        let report =
+            disc_os_ffi::compute::cached_probe().unwrap_or_else(disc_os_ffi::compute::probe);
         let unified_memory = report.devices.iter().any(|dev| dev.unified);
         let compute_devices: Vec<Value> = report
             .devices
@@ -731,7 +731,8 @@ impl VerifiedComputeBackend {
                 inventory.gpu_detail
             ));
         }
-        if policy == AcceleratorPolicy::Auto && !inventory.gpu_available && !inventory.npu_available {
+        if policy == AcceleratorPolicy::Auto && !inventory.gpu_available && !inventory.npu_available
+        {
             fallbacks.push(
                 "No compatible GPU/NPU compute device active on host; using multicore CPU baseline"
                     .to_owned(),
@@ -1149,9 +1150,8 @@ fn mean_change(cur: &Frame, prev: &Frame) -> f32 {
     let mut index = 0usize;
     while index + 12 <= bytes {
         for channel in 0..3 {
-            total +=
-                (cur.bgra[index + channel] as i32 - prev.bgra[index + channel] as i32)
-                    .unsigned_abs() as u64;
+            total += (cur.bgra[index + channel] as i32 - prev.bgra[index + channel] as i32)
+                .unsigned_abs() as u64;
             count += 1;
         }
         index += 16;
@@ -1351,7 +1351,11 @@ impl SharedAutomation {
         }
 
         self.frames += 1;
-        self.idle_streak = if signal.content { 0 } else { self.idle_streak + 1 };
+        self.idle_streak = if signal.content {
+            0
+        } else {
+            self.idle_streak + 1
+        };
         self.silent_streak = if audio_is_silent_at(signal, self.policy.silence_threshold_db) {
             self.silent_streak + 1
         } else {
@@ -1546,14 +1550,22 @@ fn score_window(
     let area_term = area.clamp(0.0, 1.0) as f32 * 0.45;
     let aspect_term = aspect_fit(width, height) * 0.20;
     let on_monitor_term = if monitor.is_some() { 0.15 } else { 0.0 };
-    let content_term = if activity >= 0.0 { activity * 0.20 } else { 0.0 };
+    let content_term = if activity >= 0.0 {
+        activity * 0.20
+    } else {
+        0.0
+    };
     area_term + aspect_term + on_monitor_term + content_term
 }
 
 /// Score one monitor candidate.
 fn score_monitor(monitor: &MonitorInfo, activity: f32) -> f32 {
     let primary_term = if monitor.primary { 0.30 } else { 0.0 };
-    let content_term = if activity >= 0.0 { activity * 0.70 } else { 0.0 };
+    let content_term = if activity >= 0.0 {
+        activity * 0.70
+    } else {
+        0.0
+    };
     primary_term + content_term
 }
 
@@ -1677,12 +1689,14 @@ pub fn lock_on(
             window_id: Some(window.id),
             window_title: Some(window.title.clone()),
             rect,
-            monitor_rect: monitor
-                .map(|m| rect_of(&m.bounds))
-                .unwrap_or(rect),
+            monitor_rect: monitor.map(|m| rect_of(&m.bounds)).unwrap_or(rect),
             scale_percent: monitor.map(|m| m.scale_percent).unwrap_or(100),
         };
-        if best.as_ref().map(|b| candidate.score > b.score).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|b| candidate.score > b.score)
+            .unwrap_or(true)
+        {
             best = Some(candidate);
         }
     }
@@ -1701,7 +1715,11 @@ pub fn lock_on(
             monitor_rect: rect,
             scale_percent: monitor.scale_percent,
         };
-        if best.as_ref().map(|b| candidate.score > b.score).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|b| candidate.score > b.score)
+            .unwrap_or(true)
+        {
             best = Some(candidate);
         }
     }
@@ -1742,14 +1760,11 @@ pub fn lock_on(
 
 /// Find one display by id or by `monitor:<index>`.
 fn find_monitor<'a>(monitors: &'a [MonitorInfo], id: &str) -> Option<&'a MonitorInfo> {
-    monitors
-        .iter()
-        .find(|m| m.id == id)
-        .or_else(|| {
-            id.strip_prefix("monitor:")
-                .and_then(|index| index.parse::<usize>().ok())
-                .and_then(|index| monitors.iter().find(|m| m.index == index))
-        })
+    monitors.iter().find(|m| m.id == id).or_else(|| {
+        id.strip_prefix("monitor:")
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| monitors.iter().find(|m| m.index == index))
+    })
 }
 
 /// The display that carries one point of the virtual screen.
@@ -1764,7 +1779,12 @@ fn monitor_of_point(monitors: &[MonitorInfo], x: i32, y: i32) -> Option<&Monitor
 
 /// A device rectangle as the capture pipeline's rectangle.
 fn rect_of(bounds: &CaptureRect) -> Rect {
-    Rect::new(bounds.x.max(0), bounds.y.max(0), bounds.width, bounds.height)
+    Rect::new(
+        bounds.x.max(0),
+        bounds.y.max(0),
+        bounds.width,
+        bounds.height,
+    )
 }
 
 /// A rectangle as a device rectangle.
@@ -1949,12 +1969,10 @@ pub fn build_output_plan_with_format(
     }
     let height = match height_override {
         Some(wanted) if wanted >= content_height => wanted,
-        Some(wanted) => {
-            return Err(format!(
-                "The output height {wanted} is below the {}-pixel picture; the plan never downscales",
-                content_height
-            ))
-        }
+        Some(wanted) => return Err(format!(
+            "The output height {wanted} is below the {}-pixel picture; the plan never downscales",
+            content_height
+        )),
         None if auto_upscale => STANDARD_RASTERS
             .iter()
             .find(|raster| **raster >= content_height)
@@ -1979,7 +1997,11 @@ pub fn build_output_plan_with_format(
         width = ((width + 15) & !15).max(16);
         height = ((height + 15) & !15).max(16);
     }
-    if width.checked_mul(height).and_then(|p| p.checked_mul(4)).is_none() {
+    if width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(4))
+        .is_none()
+    {
         return Err(format!(
             "Output raster {width}x{height} overflows pixel buffer size"
         ));
@@ -2534,7 +2556,9 @@ impl LiveGrabber {
     /// Grab one frame of the live desktop.
     pub fn next(&self, pts_ms: u64) -> R<Frame> {
         let GrabbedFrame {
-            width, height, bgra,
+            width,
+            height,
+            bgra,
         } = grab_frame(&self.rect)?;
         Frame::from_bgra(width, height, pts_ms, bgra)
     }
@@ -2753,12 +2777,7 @@ fn field_fraction(fields: &Map<String, Value>, key: &str) -> R<Option<f32>> {
 }
 
 /// Read one field of a request as a finite floating-point number within `[min, max]`.
-fn field_finite_f32(
-    fields: &Map<String, Value>,
-    key: &str,
-    min: f64,
-    max: f64,
-) -> R<Option<f32>> {
+fn field_finite_f32(fields: &Map<String, Value>, key: &str, min: f64, max: f64) -> R<Option<f32>> {
     match fields.get(key) {
         None => Ok(None),
         Some(value) => {
@@ -3098,7 +3117,11 @@ fn measure_bars(frames: &[Frame], scan: &BarScan) -> (BarInsets, BarInsets, BarI
         .map(|frame| detect_bars_converged(frame, scan))
         .collect();
     if all.is_empty() {
-        return (BarInsets::default(), BarInsets::default(), BarInsets::default());
+        return (
+            BarInsets::default(),
+            BarInsets::default(),
+            BarInsets::default(),
+        );
     }
     all.sort_by_key(|bars| (bars.top, bars.bottom, bars.left, bars.right));
     let median = all[all.len() / 2];
@@ -3172,15 +3195,20 @@ fn open_and_measure_budgeted(
         if frames.is_empty() {
             return Err(format!("The source {} holds no pictures", path.display()));
         }
-        return Ok((frames, None, Some(decoder), Some(format), source_fps, leases));
+        return Ok((
+            frames,
+            None,
+            Some(decoder),
+            Some(format),
+            source_fps,
+            leases,
+        ));
     }
     let (monitors, windows) = enumerate_desktop()?;
     let sample = |rect: Rect| -> Option<Frame> {
-        grab_frame(&capture_rect_of(rect))
-            .ok()
-            .and_then(|grabbed| {
-                Frame::from_bgra(grabbed.width, grabbed.height, 0, grabbed.bgra).ok()
-            })
+        grab_frame(&capture_rect_of(rect)).ok().and_then(|grabbed| {
+            Frame::from_bgra(grabbed.width, grabbed.height, 0, grabbed.bgra).ok()
+        })
     };
     let target = lock_on(spec, &monitors, &windows, &sample, &scan)?;
     let mut frames = Vec::new();
@@ -3253,11 +3281,7 @@ enum AudioSource {
 }
 
 impl AudioSource {
-    fn open_for_file(
-        path: &Path,
-        budget: &BudgetPolicy,
-        is_yolo: bool,
-    ) -> Self {
+    fn open_for_file(path: &Path, budget: &BudgetPolicy, is_yolo: bool) -> Self {
         let Ok(mut reader) = crate::footage::PrecisionVideoReader::open(path, 2) else {
             return AudioSource::None;
         };
@@ -3321,11 +3345,7 @@ impl AudioSource {
                             .find(|d| d.kind == disc_os_ffi::audio_desktop::DeviceKind::Monitor)
                     })
                 {
-                    let limit = if is_yolo {
-                        None
-                    } else {
-                        Some(48_000 * 2 * 2)
-                    };
+                    let limit = if is_yolo { None } else { Some(48_000 * 2 * 2) };
                     if let Ok(capture) =
                         disc_os_ffi::audio_desktop::DesktopCapture::open(&[monitor.node_id], limit)
                     {
@@ -3490,7 +3510,10 @@ impl AudioEncoderState {
         self.stream.audio_specific_config()
     }
 
-    fn encode_f32(&mut self, pcm_f32: &[f32]) -> Vec<crate::media_pipeline::aac::EncodedAudioFrame> {
+    fn encode_f32(
+        &mut self,
+        pcm_f32: &[f32],
+    ) -> Vec<crate::media_pipeline::aac::EncodedAudioFrame> {
         if pcm_f32.is_empty() {
             return Vec::new();
         }
@@ -3621,7 +3644,7 @@ impl ActiveVideoEncoder {
         // measurement proves they produce a valid bitstream & config record.
         #[cfg(target_os = "linux")]
         if accel_policy.allows_media() && format.rate_control != OutputRateControl::Lossless {
-            use disc_os_ffi::media_linux::{PlatformLiveVideoEncoder, PixelFormat, VideoCodec};
+            use disc_os_ffi::media_linux::{PixelFormat, PlatformLiveVideoEncoder, VideoCodec};
             let hw_codec = match format.codec {
                 OutputCodec::H264 => VideoCodec::H264,
                 OutputCodec::Hevc => VideoCodec::Hevc,
@@ -3690,17 +3713,18 @@ impl ActiveVideoEncoder {
                     OutputRateControl::Vbr => Some(br_kbps.saturating_mul(3) / 2),
                     _ => None,
                 };
-                let encoder = crate::legacy_footage::hevc::HevcPrecisionIntraEncoder::with_rate_control(
-                    plan.width as usize,
-                    plan.height as usize,
-                    (plan.fps, 1),
-                    8,
-                    disc_library::time_remap::ChromaSubsampling::Yuv420,
-                    disc_library::time_remap::ColorMetadata::default(),
-                    br_kbps,
-                    max_br,
-                    format.rate_control.to_encoder_mode(),
-                )?;
+                let encoder =
+                    crate::legacy_footage::hevc::HevcPrecisionIntraEncoder::with_rate_control(
+                        plan.width as usize,
+                        plan.height as usize,
+                        (plan.fps, 1),
+                        8,
+                        disc_library::time_remap::ChromaSubsampling::Yuv420,
+                        disc_library::time_remap::ColorMetadata::default(),
+                        br_kbps,
+                        max_br,
+                        format.rate_control.to_encoder_mode(),
+                    )?;
                 Ok(ActiveVideoEncoder::CpuHevc {
                     encoder,
                     qp_min: 10,
@@ -3708,9 +3732,12 @@ impl ActiveVideoEncoder {
                 })
             }
             OutputCodec::Av1 => {
-                let base_q = format
-                    .rate_control
-                    .av1_base_q_idx(plan.bitrate_kbps, plan.width, plan.height, plan.fps);
+                let base_q = format.rate_control.av1_base_q_idx(
+                    plan.bitrate_kbps,
+                    plan.width,
+                    plan.height,
+                    plan.fps,
+                );
                 let tile_cols_log2 = if plan.workers >= 4 {
                     2
                 } else if plan.workers >= 2 {
@@ -3937,8 +3964,10 @@ impl StreamingWriter {
                     &video_cfg,
                 )];
                 let has_audio = if let Some(a) = audio {
-                    let esds =
-                        write_esds_aac(&a.audio_specific_config(), a.bitrate_kbps.saturating_mul(1000));
+                    let esds = write_esds_aac(
+                        &a.audio_specific_config(),
+                        a.bitrate_kbps.saturating_mul(1000),
+                    );
                     tracks.push(crate::crash_safe_mp4::Track::sound(
                         *b"mp4a",
                         a.target_rate,
@@ -4361,7 +4390,13 @@ fn measure_spatial_complexity(
             if edges.len() == 256 {
                 let mean = edges
                     .iter()
-                    .map(|v| if v.is_finite() { f64::from(v.abs()) } else { 0.0 })
+                    .map(|v| {
+                        if v.is_finite() {
+                            f64::from(v.abs())
+                        } else {
+                            0.0
+                        }
+                    })
                     .sum::<f64>()
                     / 256.0;
                 return (mean, true);
@@ -4393,8 +4428,12 @@ fn prepare_frame(
         let content = Rect::new(
             insets.left as i32,
             insets.top as i32,
-            picture.width.saturating_sub(insets.left.saturating_add(insets.right)),
-            picture.height.saturating_sub(insets.top.saturating_add(insets.bottom)),
+            picture
+                .width
+                .saturating_sub(insets.left.saturating_add(insets.right)),
+            picture
+                .height
+                .saturating_sub(insets.top.saturating_add(insets.bottom)),
         );
         if content.width >= 16 && content.height >= 16 {
             picture = sub_frame(&picture, content)?;
@@ -4429,8 +4468,13 @@ fn prepare_frame(
     let rgb = bgra_to_rgb24(&picture);
     let (y, u, v) = rgb24_to_yuv420p(&rgb, out_width as usize, out_height as usize)?;
     let thumb = luma_thumb_16x16(&y, out_width as usize, out_height as usize);
-    let (spatial_complexity, used_accel) =
-        measure_spatial_complexity(&y, out_width as usize, out_height as usize, &thumb, compute_backend);
+    let (spatial_complexity, used_accel) = measure_spatial_complexity(
+        &y,
+        out_width as usize,
+        out_height as usize,
+        &thumb,
+        compute_backend,
+    );
     Ok((
         PreparedFrame {
             pts_ms,
@@ -4769,28 +4813,28 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
         };
 
         let flush_batch = |raw_batch: &mut Vec<(u64, Frame)>,
-                               active_batch_lease: &mut Option<DispatchLease>,
-                               active_batch_reserved: &mut u64,
-                               lookahead_queue: &mut VecDeque<PreparedFrame>,
-                               prev_encoded_thumb: &mut Option<[u8; 256]>,
-                               video_encoder: &mut ActiveVideoEncoder,
-                               writer: &mut Option<StreamingWriter>,
-                               written: &mut u64,
-                               first_crop: &mut Value,
-                               crops: &mut u64,
-                               batches_executed: &mut usize,
-                               max_in_flight_frames: &mut usize,
-                               prepare_threads_peak: &mut usize,
-                               prepare_elapsed_us: &mut u64,
-                               encode_threads_peak: &mut usize,
-                               encode_elapsed_us: &mut u64,
-                               lookahead_max_buffered: &mut usize,
-                               lookahead_frames_analyzed: &mut u64,
-                               lookahead_scene_cuts: &mut u64,
-                               lookahead_qp_adjustments: &mut u64,
-                               compute_accel_frames: &mut u64,
-                               disk_flushes: &mut u64,
-                               bytes_written_during_capture: &mut u64|
+                           active_batch_lease: &mut Option<DispatchLease>,
+                           active_batch_reserved: &mut u64,
+                           lookahead_queue: &mut VecDeque<PreparedFrame>,
+                           prev_encoded_thumb: &mut Option<[u8; 256]>,
+                           video_encoder: &mut ActiveVideoEncoder,
+                           writer: &mut Option<StreamingWriter>,
+                           written: &mut u64,
+                           first_crop: &mut Value,
+                           crops: &mut u64,
+                           batches_executed: &mut usize,
+                           max_in_flight_frames: &mut usize,
+                           prepare_threads_peak: &mut usize,
+                           prepare_elapsed_us: &mut u64,
+                           encode_threads_peak: &mut usize,
+                           encode_elapsed_us: &mut u64,
+                           lookahead_max_buffered: &mut usize,
+                           lookahead_frames_analyzed: &mut u64,
+                           lookahead_scene_cuts: &mut u64,
+                           lookahead_qp_adjustments: &mut u64,
+                           compute_accel_frames: &mut u64,
+                           disk_flushes: &mut u64,
+                           bytes_written_during_capture: &mut u64|
          -> R<()> {
             if raw_batch.is_empty() {
                 return Ok(());
@@ -4931,8 +4975,8 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
                     })?;
                     memory_reservations_made += 1;
                     active_batch_reserved = reserve_bytes;
-                    peak_reserved_bytes =
-                        peak_reserved_bytes.max(lookahead_reserve_bytes.saturating_add(reserve_bytes));
+                    peak_reserved_bytes = peak_reserved_bytes
+                        .max(lookahead_reserve_bytes.saturating_add(reserve_bytes));
                     active_batch_lease = Some(lease);
                 }
                 if raw_batch.capacity() < batch_capacity {
@@ -5298,8 +5342,7 @@ mod tests {
     #[test]
     fn the_output_plan_never_downsizes_and_hits_the_broadcast_floor() {
         // A 640x360 picture targets the 720p floor, never the native height.
-        let plan =
-            auto_output_plan((640, 360), 30, ResourceProfile::Standard, None).expect("plan");
+        let plan = auto_output_plan((640, 360), 30, ResourceProfile::Standard, None).expect("plan");
         assert_eq!(plan.height, 720);
         assert_eq!(plan.timing, "cfr");
         assert_eq!(plan.container, "mp4");
@@ -5487,23 +5530,47 @@ mod tests {
     fn the_resource_profiles_resolve_topology_workers_and_overrides() {
         // On a 1-core host, all defaults resolve to 1 worker.
         assert_eq!(ResourceProfile::Standard.resolve_workers_for_cores(1, 0), 1);
-        assert_eq!(ResourceProfile::Performance.resolve_workers_for_cores(1, 0), 1);
+        assert_eq!(
+            ResourceProfile::Performance.resolve_workers_for_cores(1, 0),
+            1
+        );
         assert_eq!(ResourceProfile::Yolo.resolve_workers_for_cores(1, 0), 1);
 
         // On an 8-core host: Standard uses bounded multicore baseline (4 >= 2),
         // Performance uses all 8 cores, YOLO uses all 8 cores and lifts explicit caps.
         assert_eq!(ResourceProfile::Standard.resolve_workers_for_cores(8, 0), 4);
-        assert_eq!(ResourceProfile::Performance.resolve_workers_for_cores(8, 0), 8);
+        assert_eq!(
+            ResourceProfile::Performance.resolve_workers_for_cores(8, 0),
+            8
+        );
         assert_eq!(ResourceProfile::Yolo.resolve_workers_for_cores(8, 0), 8);
-        assert_eq!(ResourceProfile::Standard.resolve_workers_for_cores(8, 12), 8);
-        assert_eq!(ResourceProfile::Performance.resolve_workers_for_cores(8, 12), 8);
+        assert_eq!(
+            ResourceProfile::Standard.resolve_workers_for_cores(8, 12),
+            8
+        );
+        assert_eq!(
+            ResourceProfile::Performance.resolve_workers_for_cores(8, 12),
+            8
+        );
         assert_eq!(ResourceProfile::Yolo.resolve_workers_for_cores(8, 12), 12);
 
         // Queue depth: bounded in Standard/Performance, uncapped in YOLO unless overridden.
-        assert_eq!(ResourceProfile::Standard.resolve_queue_for_cores(8, 0), (8, false));
-        assert_eq!(ResourceProfile::Performance.resolve_queue_for_cores(8, 0), (32, false));
-        assert_eq!(ResourceProfile::Yolo.resolve_queue_for_cores(8, 0), (0, true));
-        assert_eq!(ResourceProfile::Yolo.resolve_queue_for_cores(8, 6), (6, false));
+        assert_eq!(
+            ResourceProfile::Standard.resolve_queue_for_cores(8, 0),
+            (8, false)
+        );
+        assert_eq!(
+            ResourceProfile::Performance.resolve_queue_for_cores(8, 0),
+            (32, false)
+        );
+        assert_eq!(
+            ResourceProfile::Yolo.resolve_queue_for_cores(8, 0),
+            (0, true)
+        );
+        assert_eq!(
+            ResourceProfile::Yolo.resolve_queue_for_cores(8, 6),
+            (6, false)
+        );
 
         // On the live host, Standard never defaults to single-core on multicore machines.
         let cores = detected_cpu_cores();
@@ -5593,7 +5660,10 @@ mod tests {
         frac.insert("motion_threshold".into(), json!(-0.1));
         assert!(field_fraction(&frac, "motion_threshold").is_err());
         frac.insert("motion_threshold".into(), json!(0.25));
-        assert_eq!(field_fraction(&frac, "motion_threshold").unwrap(), Some(0.25));
+        assert_eq!(
+            field_fraction(&frac, "motion_threshold").unwrap(),
+            Some(0.25)
+        );
 
         // Region parser rejects negative coords and u32 overflow.
         assert!(parse_region("-1,0,100,100").is_err());
@@ -5752,6 +5822,9 @@ mod tests {
         assert_eq!(explicit_long.source, "duration_seconds");
 
         // Overflowing duration_seconds still returns a clean error without panicking.
-        assert!(resolve_capture_limit(ResourceProfile::Standard, 30, None, Some(u32::MAX), 0, 0).is_err());
+        assert!(
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, Some(u32::MAX), 0, 0)
+                .is_err()
+        );
     }
 }

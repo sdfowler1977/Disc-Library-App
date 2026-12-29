@@ -11,11 +11,11 @@
 use crate::container_recording::{
     ContainerEncodeOptions, PrecisionMatroskaSink, RecordingContainer, TimedPacket,
 };
-use crate::footage::{PrecisionFrame, PrecisionVideoReader, pack_b64a};
+use crate::footage::{pack_b64a, PrecisionFrame, PrecisionVideoReader};
 use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use crate::media_pipeline::types::MediaTags;
 use crate::time_remap::{Colour, Picture};
-use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
+use disc_library::mezzanine_codecs::{encode_prores_rgba16, ProResProfile};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -343,7 +343,8 @@ impl AlphaStatistics {
             if sample == 0 || sample == u16::MAX {
                 continue;
             }
-            let brightness = (f64::from(colour.r) + f64::from(colour.g) + f64::from(colour.b)) / 3.0;
+            let brightness =
+                (f64::from(colour.r) + f64::from(colour.g) + f64::from(colour.b)) / 3.0;
             let implied = brightness * 65_535.0 / f64::from(sample);
             self.pixels += 1;
             self.colour_sum += brightness;
@@ -380,16 +381,10 @@ impl AlphaStatistics {
         if self.pixels < DETECTION_MIN_PIXELS {
             return (SourceAlpha::Straight, "ambiguous");
         }
-        let colour_deviation = Self::deviation(
-            self.colour_sum,
-            self.colour_square_sum,
-            self.pixels,
-        );
-        let implied_deviation = Self::deviation(
-            self.implied_sum,
-            self.implied_square_sum,
-            self.pixels,
-        );
+        let colour_deviation =
+            Self::deviation(self.colour_sum, self.colour_square_sum, self.pixels);
+        let implied_deviation =
+            Self::deviation(self.implied_sum, self.implied_square_sum, self.pixels);
         if implied_deviation < colour_deviation {
             (SourceAlpha::Premultiplied, "premultiplied")
         } else {
@@ -535,8 +530,9 @@ impl AlphaWriter {
                     ExportFormat::ProRes4444 => *b"ap4h",
                     ExportFormat::ProRes4444Xq => *b"ap4x",
                 };
-                let sink = PrecisionMatroskaSink::create(&options.output, &encode, fourcc, &[], &[])
-                    .map_err(|e| e.to_string())?;
+                let sink =
+                    PrecisionMatroskaSink::create(&options.output, &encode, fourcc, &[], &[])
+                        .map_err(|e| e.to_string())?;
                 Ok(AlphaWriter {
                     sink: AlphaSink::Mkv(sink),
                     format: options.format,
@@ -616,10 +612,14 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
     let header = reader.header().clone();
     if header.frame_count == 0 {
-        return Err(format!("{OPERATION_NAME}: needs at least one picture in the source"));
+        return Err(format!(
+            "{OPERATION_NAME}: needs at least one picture in the source"
+        ));
     }
     if header.width == 0 || header.height == 0 {
-        return Err(format!("{OPERATION_NAME}: needs a source with a picture size"));
+        return Err(format!(
+            "{OPERATION_NAME}: needs a source with a picture size"
+        ));
     }
 
     let detection = if header.has_alpha
@@ -699,11 +699,7 @@ pub fn parse_background(name: &str) -> Option<Colour> {
     let red = u16::from_str_radix(&text[0..2], 16).ok()?;
     let green = u16::from_str_radix(&text[2..4], 16).ok()?;
     let blue = u16::from_str_radix(&text[4..6], 16).ok()?;
-    Some(Colour::new(
-        red * 257,
-        green * 257,
-        blue * 257,
-    ))
+    Some(Colour::new(red * 257, green * 257, blue * 257))
 }
 
 /// The options the operation request asks for.

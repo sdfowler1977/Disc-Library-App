@@ -5,9 +5,9 @@
 //! waveform, chroma vectorscope, and RGB/luma histogram scope images.
 
 use super::{
-    difference_signals_with_weights, frame_bytes_for, reserve_budget, try_zeroed_vec, unit, ChannelParade,
-    Frame, Histogram, Parade, Waveform, Vectorscope, CHROMA_EDGE, EIGHT_BIT_LEVELS,
-    EIGHT_BIT_SCALE, PEAK, R, VIDEO_HIGH, VIDEO_LOW, BudgetLease,
+    difference_signals_with_weights, frame_bytes_for, reserve_budget, try_zeroed_vec, unit,
+    BudgetLease, ChannelParade, Frame, Histogram, Parade, Vectorscope, Waveform, CHROMA_EDGE,
+    EIGHT_BIT_LEVELS, EIGHT_BIT_SCALE, PEAK, R, VIDEO_HIGH, VIDEO_LOW,
 };
 use std::path::Path;
 
@@ -18,10 +18,7 @@ use std::path::Path;
 /// Decodes `bytes` when they match a supported still-picture signature (PNG,
 /// JPEG, BMP, or Netpbm PPM), returning `Ok(None)` when the bytes belong to
 /// another container (such as MP4, MOV, or MKV).
-pub(super) fn decode_still_bytes(
-    path: &Path,
-    bytes: &[u8],
-) -> R<Option<(Frame, &'static str)>> {
+pub(super) fn decode_still_bytes(path: &Path, bytes: &[u8]) -> R<Option<(Frame, &'static str)>> {
     decode_still_bytes_with_alpha(path, bytes, false)
 }
 
@@ -128,11 +125,20 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| format!("The picture at {} overflows host geometry", path.display()))?;
-    let bytes_per_sample = if peak == PEAK as usize { 2usize } else { 1usize };
+    let bytes_per_sample = if peak == PEAK as usize {
+        2usize
+    } else {
+        1usize
+    };
     let need_bytes = pixels
         .checked_mul(3)
         .and_then(|n| n.checked_mul(bytes_per_sample))
-        .ok_or_else(|| format!("The picture at {} overflows host byte length", path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "The picture at {} overflows host byte length",
+                path.display()
+            )
+        })?;
     if bytes.len() - at != need_bytes {
         return Err(format!(
             "The picture at {} carries {} sample bytes and holds room for {}",
@@ -189,7 +195,15 @@ pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
     bytes
         .try_reserve_exact(total)
         .map_err(|e| format!("Could not allocate PPM output buffer: {e}"))?;
-    bytes.extend_from_slice(format!("P6\n{} {}\n{}\n", frame.width, frame.height, if deep { 65535 } else { 255 }).as_bytes());
+    bytes.extend_from_slice(
+        format!(
+            "P6\n{} {}\n{}\n",
+            frame.width,
+            frame.height,
+            if deep { 65535 } else { 255 }
+        )
+        .as_bytes(),
+    );
     if deep {
         for idx in 0..frame.width * frame.height {
             for plane in [&frame.red, &frame.green, &frame.blue] {
@@ -298,8 +312,8 @@ fn fixed_lit_code(sym: usize) -> (u16, u8) {
 }
 
 const LENGTH_BASE: [usize; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -309,8 +323,8 @@ const DIST_BASE: [usize; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-    13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
 
 fn encode_length_symbol(length: usize) -> (usize, u8, u16) {
@@ -322,7 +336,11 @@ fn encode_length_symbol(length: usize) -> (usize, u8, u16) {
             break;
         }
     }
-    (257 + slot, LENGTH_EXTRA[slot], (length - LENGTH_BASE[slot]) as u16)
+    (
+        257 + slot,
+        LENGTH_EXTRA[slot],
+        (length - LENGTH_BASE[slot]) as u16,
+    )
 }
 
 fn encode_dist_symbol(distance: usize) -> (u16, u8, u16) {
@@ -334,7 +352,11 @@ fn encode_dist_symbol(distance: usize) -> (u16, u8, u16) {
             break;
         }
     }
-    (slot as u16, DIST_EXTRA[slot], (distance - DIST_BASE[slot]) as u16)
+    (
+        slot as u16,
+        DIST_EXTRA[slot],
+        (distance - DIST_BASE[slot]) as u16,
+    )
 }
 
 /// Compresses `raw` as a valid RFC 1950 zlib stream containing a single
@@ -456,7 +478,12 @@ pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
         let mut prev = [0u8; 8];
         for x in 0..frame.width {
             let idx = row_start + x;
-            let values = [frame.red[idx], frame.green[idx], frame.blue[idx], alpha.map_or(PEAK, |a| a[idx])];
+            let values = [
+                frame.red[idx],
+                frame.green[idx],
+                frame.blue[idx],
+                alpha.map_or(PEAK, |a| a[idx]),
+            ];
             let mut cur = [0u8; 8];
             for (channel, sample) in values[..channels].iter().enumerate() {
                 if deep {
@@ -483,8 +510,10 @@ pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     // The input matrix converts YUV to RGB. The PNG now holds RGB,
     // which always uses identity matrix and full range in cICP.
     if frame.primaries.is_some() || frame.transfer.is_some() {
-        let primaries = u8::try_from(frame.primaries.unwrap_or(2)).map_err(|_| "PNG cICP primaries exceed byte range")?;
-        let transfer = u8::try_from(frame.transfer.unwrap_or(2)).map_err(|_| "PNG cICP transfer exceeds byte range")?;
+        let primaries = u8::try_from(frame.primaries.unwrap_or(2))
+            .map_err(|_| "PNG cICP primaries exceed byte range")?;
+        let transfer = u8::try_from(frame.transfer.unwrap_or(2))
+            .map_err(|_| "PNG cICP transfer exceeds byte range")?;
         png_chunk(&mut out, b"cICP", &[primaries, transfer, 0, 1]);
     }
     png_chunk(&mut out, b"IDAT", &compressed);
@@ -835,14 +864,13 @@ fn zlib_decompress(data: &[u8], expected_len: usize) -> R<Vec<u8>> {
                         break;
                     } else if sym <= 285 {
                         let l_idx = sym - 257;
-                        let length = LENGTH_BASE[l_idx]
-                            + reader.read_bits(LENGTH_EXTRA[l_idx])? as usize;
+                        let length =
+                            LENGTH_BASE[l_idx] + reader.read_bits(LENGTH_EXTRA[l_idx])? as usize;
                         let d_sym = dist_tree.decode(&mut reader)? as usize;
                         if d_sym >= 30 {
                             return Err("Invalid DEFLATE distance symbol".into());
                         }
-                        let dist =
-                            DIST_BASE[d_sym] + reader.read_bits(DIST_EXTRA[d_sym])? as usize;
+                        let dist = DIST_BASE[d_sym] + reader.read_bits(DIST_EXTRA[d_sym])? as usize;
                         if dist == 0 || dist > out.len() {
                             return Err("DEFLATE back-reference exceeds decoded window".into());
                         }
@@ -894,12 +922,7 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn unfilter_png_pass(
-    raw: &[u8],
-    row_bytes: usize,
-    rows: usize,
-    bpp: usize,
-) -> R<Vec<u8>> {
+fn unfilter_png_pass(raw: &[u8], row_bytes: usize, rows: usize, bpp: usize) -> R<Vec<u8>> {
     let mut out = try_zeroed_vec(row_bytes * rows, 0u8, "PNG unfiltered scanlines")?;
     for y in 0..rows {
         let src_off = y * (1 + row_bytes);
@@ -943,7 +966,10 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
 
 fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(format!("The PNG at {} lacks a valid PNG signature", path.display()));
+        return Err(format!(
+            "The PNG at {} lacks a valid PNG signature",
+            path.display()
+        ));
     }
     let mut at = 8usize;
     let mut header: Option<(usize, usize, u8, u8, u8)> = None;
@@ -957,8 +983,8 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
         if at + 12 > bytes.len() {
             return Err(format!("Truncated PNG chunk in {}", path.display()));
         }
-        let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-            as usize;
+        let len =
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
         let kind: [u8; 4] = [bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]];
         let data_start = at + 8;
         let data_end = data_start
@@ -985,7 +1011,10 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
         }
         let chunk_data = &bytes[data_start..data_end];
         if header.is_none() && &kind != b"IHDR" {
-            return Err(format!("PNG at {} does not start with IHDR", path.display()));
+            return Err(format!(
+                "PNG at {} does not start with IHDR",
+                path.display()
+            ));
         }
         match &kind {
             b"IHDR" => {
@@ -1097,7 +1126,15 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
     let bpp = (bits_per_pixel + 7) / 8;
 
     let passes: [(usize, usize, usize, usize); 7] = if interlace == 0 {
-        [(0, 0, 1, 1), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)]
+        [
+            (0, 0, 1, 1),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+        ]
     } else {
         [
             (0, 0, 8, 8),
@@ -1191,9 +1228,21 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                         let o = px * 4;
                         let a = u16::from(row[o + 3]) * EIGHT_BIT_SCALE;
                         [
-                            if preserve { u16::from(row[o]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a) },
-                            if preserve { u16::from(row[o + 1]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o + 1]) * EIGHT_BIT_SCALE, a) },
-                            if preserve { u16::from(row[o + 2]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o + 2]) * EIGHT_BIT_SCALE, a) },
+                            if preserve {
+                                u16::from(row[o]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a)
+                            },
+                            if preserve {
+                                u16::from(row[o + 1]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(row[o + 1]) * EIGHT_BIT_SCALE, a)
+                            },
+                            if preserve {
+                                u16::from(row[o + 2]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(row[o + 2]) * EIGHT_BIT_SCALE, a)
+                            },
                         ]
                     }
                     (2, 16) => {
@@ -1217,9 +1266,21 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                         let o = px * 8;
                         let a = u16::from_be_bytes([row[o + 6], row[o + 7]]);
                         [
-                            if preserve { u16::from_be_bytes([row[o], row[o + 1]]) } else { premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a) },
-                            if preserve { u16::from_be_bytes([row[o + 2], row[o + 3]]) } else { premultiply_u16(u16::from_be_bytes([row[o + 2], row[o + 3]]), a) },
-                            if preserve { u16::from_be_bytes([row[o + 4], row[o + 5]]) } else { premultiply_u16(u16::from_be_bytes([row[o + 4], row[o + 5]]), a) },
+                            if preserve {
+                                u16::from_be_bytes([row[o], row[o + 1]])
+                            } else {
+                                premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a)
+                            },
+                            if preserve {
+                                u16::from_be_bytes([row[o + 2], row[o + 3]])
+                            } else {
+                                premultiply_u16(u16::from_be_bytes([row[o + 2], row[o + 3]]), a)
+                            },
+                            if preserve {
+                                u16::from_be_bytes([row[o + 4], row[o + 5]])
+                            } else {
+                                premultiply_u16(u16::from_be_bytes([row[o + 4], row[o + 5]]), a)
+                            },
                         ]
                     }
                     (0, 8) => {
@@ -1237,7 +1298,11 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                     (4, 8) => {
                         let o = px * 2;
                         let a = u16::from(row[o + 1]) * EIGHT_BIT_SCALE;
-                        let g = if preserve { u16::from(row[o]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a) };
+                        let g = if preserve {
+                            u16::from(row[o]) * EIGHT_BIT_SCALE
+                        } else {
+                            premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a)
+                        };
                         [g, g, g]
                     }
                     (0, 16) => {
@@ -1255,7 +1320,11 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                     (4, 16) => {
                         let o = px * 4;
                         let a = u16::from_be_bytes([row[o + 2], row[o + 3]]);
-                        let g = if preserve { u16::from_be_bytes([row[o], row[o + 1]]) } else { premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a) };
+                        let g = if preserve {
+                            u16::from_be_bytes([row[o], row[o + 1]])
+                        } else {
+                            premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a)
+                        };
                         [g, g, g]
                     }
                     (0, depth) => {
@@ -1283,7 +1352,10 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                             ((row[px / per_byte] >> shift) & mask) as usize
                         };
                         let entry = *palette.get(idx).ok_or_else(|| {
-                            format!("PNG palette index {idx} out of bounds in {}", path.display())
+                            format!(
+                                "PNG palette index {idx} out of bounds in {}",
+                                path.display()
+                            )
                         })?;
                         let a = u16::from(
                             trns.as_deref()
@@ -1291,9 +1363,21 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                                 .unwrap_or(255),
                         ) * EIGHT_BIT_SCALE;
                         [
-                            if preserve { u16::from(entry[0]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[0]) * EIGHT_BIT_SCALE, a) },
-                            if preserve { u16::from(entry[1]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[1]) * EIGHT_BIT_SCALE, a) },
-                            if preserve { u16::from(entry[2]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[2]) * EIGHT_BIT_SCALE, a) },
+                            if preserve {
+                                u16::from(entry[0]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(entry[0]) * EIGHT_BIT_SCALE, a)
+                            },
+                            if preserve {
+                                u16::from(entry[1]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(entry[1]) * EIGHT_BIT_SCALE, a)
+                            },
+                            if preserve {
+                                u16::from(entry[2]) * EIGHT_BIT_SCALE
+                            } else {
+                                premultiply_u16(u16::from(entry[2]) * EIGHT_BIT_SCALE, a)
+                            },
                         ]
                     }
                     _ => unreachable!(),
@@ -1305,8 +1389,32 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                         (6, 16) => u16::from_be_bytes([row[px * 8 + 6], row[px * 8 + 7]]),
                         (4, 8) => u16::from(row[px * 2 + 1]) * EIGHT_BIT_SCALE,
                         (4, 16) => u16::from_be_bytes([row[px * 4 + 2], row[px * 4 + 3]]),
-                        (2, 8) => if trns.as_deref().is_some_and(|t| t.len() == 6 && (0..3).all(|c| u16::from_be_bytes([t[c*2], t[c*2+1]]) == u16::from(row[px*3+c]))) { 0 } else { PEAK },
-                        (2, 16) => if trns.as_deref().is_some_and(|t| t.len() == 6 && (0..3).all(|c| t[c*2..c*2+2] == row[px*6+c*2..px*6+c*2+2])) { 0 } else { PEAK },
+                        (2, 8) => {
+                            if trns.as_deref().is_some_and(|t| {
+                                t.len() == 6
+                                    && (0..3).all(|c| {
+                                        u16::from_be_bytes([t[c * 2], t[c * 2 + 1]])
+                                            == u16::from(row[px * 3 + c])
+                                    })
+                            }) {
+                                0
+                            } else {
+                                PEAK
+                            }
+                        }
+                        (2, 16) => {
+                            if trns.as_deref().is_some_and(|t| {
+                                t.len() == 6
+                                    && (0..3).all(|c| {
+                                        t[c * 2..c * 2 + 2]
+                                            == row[px * 6 + c * 2..px * 6 + c * 2 + 2]
+                                    })
+                            }) {
+                                0
+                            } else {
+                                PEAK
+                            }
+                        }
                         (0, depth) => {
                             let sample = if depth == 16 {
                                 u16::from_be_bytes([row[px * 2], row[px * 2 + 1]])
@@ -1317,15 +1425,27 @@ fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> 
                                 let shift = 8 - depth * ((px % per_byte) as u8 + 1);
                                 u16::from((row[px / per_byte] >> shift) & ((1 << depth) - 1))
                             };
-                            if trns.as_deref().is_some_and(|t| t.len() == 2 && u16::from_be_bytes([t[0], t[1]]) == sample) { 0 } else { PEAK }
+                            if trns.as_deref().is_some_and(|t| {
+                                t.len() == 2 && u16::from_be_bytes([t[0], t[1]]) == sample
+                            }) {
+                                0
+                            } else {
+                                PEAK
+                            }
                         }
                         (3, depth) => {
-                            let idx = if depth == 8 { row[px] as usize } else {
+                            let idx = if depth == 8 {
+                                row[px] as usize
+                            } else {
                                 let per_byte = (8 / depth) as usize;
                                 let shift = 8 - depth * ((px % per_byte) as u8 + 1);
                                 ((row[px / per_byte] >> shift) & ((1 << depth) - 1)) as usize
                             };
-                            u16::from(trns.as_deref().and_then(|t| t.get(idx).copied()).unwrap_or(255)) * EIGHT_BIT_SCALE
+                            u16::from(
+                                trns.as_deref()
+                                    .and_then(|t| t.get(idx).copied())
+                                    .unwrap_or(255),
+                            ) * EIGHT_BIT_SCALE
                         }
                         _ => PEAK,
                     };
@@ -1354,7 +1474,10 @@ fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
 
 pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
     if bytes.len() < 26 || &bytes[0..2] != b"BM" {
-        return Err(format!("The BMP at {} lacks a valid BM header", path.display()));
+        return Err(format!(
+            "The BMP at {} lacks a valid BM header",
+            path.display()
+        ));
     }
     let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
     let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
@@ -1378,13 +1501,24 @@ pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
         let bits = u16::from_le_bytes([bytes[28], bytes[29]]);
         let comp = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
         let used = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]) as usize;
-        (raw_w as usize, raw_h.unsigned_abs() as usize, raw_h < 0, pl, bits, comp, used)
+        (
+            raw_w as usize,
+            raw_h.unsigned_abs() as usize,
+            raw_h < 0,
+            pl,
+            bits,
+            comp,
+            used,
+        )
     } else {
         return Err(format!("Unsupported BMP DIB header size {dib_size}"));
     };
 
     if planes != 1 || width == 0 || height == 0 {
-        return Err(format!("Invalid BMP plane or geometry in {}", path.display()));
+        return Err(format!(
+            "Invalid BMP plane or geometry in {}",
+            path.display()
+        ));
     }
     if !matches!(compression, 0 | 3) {
         return Err(format!(
@@ -1460,9 +1594,7 @@ pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
         return Err(format!("Truncated BMP pixel data in {}", path.display()));
     }
 
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("BMP geometry overflow")?;
+    let pixels = width.checked_mul(height).ok_or("BMP geometry overflow")?;
     let mut red = try_zeroed_vec(pixels, 0u8, "BMP red plane")?;
     let mut green = try_zeroed_vec(pixels, 0u8, "BMP green plane")?;
     let mut blue = try_zeroed_vec(pixels, 0u8, "BMP blue plane")?;
@@ -1513,17 +1645,18 @@ pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
 pub(super) fn encode_bmp(frame: &Frame) -> R<Vec<u8>> {
     let w = i32::try_from(frame.width).map_err(|_| "BMP width exceeds 31-bit signed range")?;
     let h = i32::try_from(frame.height).map_err(|_| "BMP height exceeds 31-bit signed range")?;
-    let row_bytes = frame
-        .width
-        .checked_mul(3)
-        .ok_or("BMP row size overflow")?;
+    let row_bytes = frame.width.checked_mul(3).ok_or("BMP row size overflow")?;
     let stride = (row_bytes + 3) & !3;
     let pad = stride - row_bytes;
     let pixel_bytes = stride
         .checked_mul(frame.height)
         .ok_or("BMP pixel size overflow")?;
-    let file_size = u32::try_from(54usize.checked_add(pixel_bytes).ok_or("BMP size overflow")?)
-        .map_err(|_| "BMP exceeds 4 GiB limit")?;
+    let file_size = u32::try_from(
+        54usize
+            .checked_add(pixel_bytes)
+            .ok_or("BMP size overflow")?,
+    )
+    .map_err(|_| "BMP exceeds 4 GiB limit")?;
 
     let (red, green, blue) = frame.to_eight_bit();
     let mut out = Vec::new();
@@ -1561,21 +1694,21 @@ pub(super) fn encode_bmp(frame: &Frame) -> R<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 const JPEG_ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 const JPEG_STD_LUM_QUANT: [u8; 64] = [
-    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69,
-    56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81,
-    104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113,
+    92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
 ];
 
 const JPEG_STD_CHR_QUANT: [u8; 64] = [
-    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99,
-    99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
-    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 ];
 
 const JPEG_DC_LUM_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
@@ -1585,32 +1718,32 @@ const JPEG_DC_CHR_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 const JPEG_AC_LUM_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
 const JPEG_AC_LUM_VALS: [u8; 162] = [
-    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61,
-    0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52,
-    0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25,
-    0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45,
-    0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64,
-    0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83,
-    0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
-    0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
-    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3,
-    0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8,
-    0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
 ];
 
 const JPEG_AC_CHR_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
 const JPEG_AC_CHR_VALS: [u8; 162] = [
-    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
-    0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33,
-    0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18,
-    0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44,
-    0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63,
-    0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
-    0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
-    0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
-    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
-    0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
-    0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
 ];
 
 #[derive(Clone)]
@@ -1923,19 +2056,34 @@ fn jpeg_cosine_basis() -> [[f64; 8]; 8] {
 
 pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Err(format!("The JPEG at {} lacks a valid SOI marker", path.display()));
+        return Err(format!(
+            "The JPEG at {} lacks a valid SOI marker",
+            path.display()
+        ));
     }
 
     let mut quant: [Option<[f64; 64]>; 4] = [None, None, None, None];
     let mut dc_huff: [Option<JpegHuffTable>; 4] = [
-        Some(JpegHuffTable::from_spec(&JPEG_DC_LUM_BITS, &JPEG_DC_LUM_VALS)?),
-        Some(JpegHuffTable::from_spec(&JPEG_DC_CHR_BITS, &JPEG_DC_CHR_VALS)?),
+        Some(JpegHuffTable::from_spec(
+            &JPEG_DC_LUM_BITS,
+            &JPEG_DC_LUM_VALS,
+        )?),
+        Some(JpegHuffTable::from_spec(
+            &JPEG_DC_CHR_BITS,
+            &JPEG_DC_CHR_VALS,
+        )?),
         None,
         None,
     ];
     let mut ac_huff: [Option<JpegHuffTable>; 4] = [
-        Some(JpegHuffTable::from_spec(&JPEG_AC_LUM_BITS, &JPEG_AC_LUM_VALS)?),
-        Some(JpegHuffTable::from_spec(&JPEG_AC_CHR_BITS, &JPEG_AC_CHR_VALS)?),
+        Some(JpegHuffTable::from_spec(
+            &JPEG_AC_LUM_BITS,
+            &JPEG_AC_LUM_VALS,
+        )?),
+        Some(JpegHuffTable::from_spec(
+            &JPEG_AC_CHR_BITS,
+            &JPEG_AC_CHR_VALS,
+        )?),
         None,
         None,
     ];
@@ -1979,7 +2127,10 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
             continue;
         }
         if pos + 2 > bytes.len() {
-            return Err(format!("Truncated JPEG segment length in {}", path.display()));
+            return Err(format!(
+                "Truncated JPEG segment length in {}",
+                path.display()
+            ));
         }
         let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         if seg_len < 2 || pos + seg_len > bytes.len() {
@@ -2108,12 +2259,13 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                     let bw = mcu_w * h;
                     let bh = mcu_h * v;
                     let blocks = bw.checked_mul(bh).ok_or("JPEG block grid overflow")?;
-                    coeff_bytes = coeff_bytes
-                        .saturating_add((blocks as u64).saturating_mul(64 * 4 + 64 * 8));
+                    coeff_bytes =
+                        coeff_bytes.saturating_add((blocks as u64).saturating_mul(64 * 4 + 64 * 8));
                 }
                 let pixels = width.checked_mul(height).ok_or("JPEG geometry overflow")?;
-                _budget_lease =
-                    Some(reserve_budget(frame_bytes_for(pixels)?.saturating_add(coeff_bytes))?);
+                _budget_lease = Some(reserve_budget(
+                    frame_bytes_for(pixels)?.saturating_add(coeff_bytes),
+                )?);
 
                 for (cid, h, v, q_id) in specs {
                     let bw = mcu_w * h;
@@ -2165,7 +2317,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                 let ah_al = seg[3 + 2 * ns];
                 let ah = ah_al >> 4;
                 let al = ah_al & 0x0F;
-                if se >= 64 || ss > se || (!progressive && (ss != 0 || se != 63 || ah != 0 || al != 0))
+                if se >= 64
+                    || ss > se
+                    || (!progressive && (ss != 0 || se != 63 || ah != 0 || al != 0))
                 {
                     return Err("Invalid JPEG spectral selection parameters".into());
                 }
@@ -2187,7 +2341,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                     let mut unit_idx = 0usize;
                     for by in 0..active_bh {
                         for bx in 0..active_bw {
-                            if restart_interval > 0 && unit_idx > 0 && unit_idx % restart_interval == 0
+                            if restart_interval > 0
+                                && unit_idx > 0
+                                && unit_idx % restart_interval == 0
                             {
                                 reader.consume_restart()?;
                                 prev_dc = [0; 4];
@@ -2249,7 +2405,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                                         }
                                         k += r;
                                         if k > se {
-                                            return Err("JPEG progressive AC run exceeds band".into());
+                                            return Err(
+                                                "JPEG progressive AC run exceeds band".into()
+                                            );
                                         }
                                         if s > 10 {
                                             return Err("Invalid JPEG AC category".into());
@@ -2415,8 +2573,7 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
             let p10 = comp.plane[y0 * pw + x1];
             let p01 = comp.plane[y1 * pw + x0];
             let p11 = comp.plane[y1 * pw + x1];
-            (p00 * (1.0 - tx) + p10 * tx) * (1.0 - ty)
-                + (p01 * (1.0 - tx) + p11 * tx) * ty
+            (p00 * (1.0 - tx) + p10 * tx) * (1.0 - ty) + (p01 * (1.0 - tx) + p11 * tx) * ty
         };
 
         for y in 0..height {
@@ -2698,9 +2855,33 @@ pub(super) fn encode_jpeg(frame: &Frame) -> R<Vec<u8>> {
                     bcr[slot] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
                 }
             }
-            encode_jpeg_block(&by, &cos, &q_lum, &dc_lum, &ac_lum, &mut prev_y, &mut writer);
-            encode_jpeg_block(&bcb, &cos, &q_chr, &dc_chr, &ac_chr, &mut prev_cb, &mut writer);
-            encode_jpeg_block(&bcr, &cos, &q_chr, &dc_chr, &ac_chr, &mut prev_cr, &mut writer);
+            encode_jpeg_block(
+                &by,
+                &cos,
+                &q_lum,
+                &dc_lum,
+                &ac_lum,
+                &mut prev_y,
+                &mut writer,
+            );
+            encode_jpeg_block(
+                &bcb,
+                &cos,
+                &q_chr,
+                &dc_chr,
+                &ac_chr,
+                &mut prev_cb,
+                &mut writer,
+            );
+            encode_jpeg_block(
+                &bcr,
+                &cos,
+                &q_chr,
+                &dc_chr,
+                &ac_chr,
+                &mut prev_cr,
+                &mut writer,
+            );
         }
     }
     writer.flush_ones();
@@ -2964,7 +3145,11 @@ fn render_plane_density_into(
     for py in 0..plot.h {
         let norm_level = 1.0 - (py as f64 / (plot.h - 1).max(1) as f64);
         let excursion = highlight_excursions && (norm_level < VIDEO_LOW || norm_level > VIDEO_HIGH);
-        let tint = if excursion { [255, 188, 72] } else { base_color };
+        let tint = if excursion {
+            [255, 188, 72]
+        } else {
+            base_color
+        };
         for px in 0..plot.w {
             let d = density[py * plot.w + px];
             if d == 0 {
@@ -3066,7 +3251,12 @@ fn draw_waveform_panel(
         draw_right(canvas, tile.y + 22, &high);
         draw_right(canvas, tile.y + tile.h / 2, &mid);
         draw_right(canvas, tile.y + tile.h - 18, "0");
-        canvas.draw_text(tile.x + tile.w.saturating_sub(34), tile.y + 8, "NITS", LABEL_COLOR);
+        canvas.draw_text(
+            tile.x + tile.w.saturating_sub(34),
+            tile.y + 8,
+            "NITS",
+            LABEL_COLOR,
+        );
     } else {
         canvas.draw_text(tile.x + 8, tile.y + 22, "100", LABEL_COLOR);
         canvas.draw_text(tile.x + 14, tile.y + tile.h / 2, "50", LABEL_COLOR);
@@ -3235,11 +3425,7 @@ fn draw_vectorscope_panel(
     Ok(())
 }
 
-fn draw_histogram_panel(
-    canvas: &mut ScopeCanvas,
-    tile: ScopeRect,
-    histogram: &Histogram,
-) -> R<()> {
+fn draw_histogram_panel(canvas: &mut ScopeCanvas, tile: ScopeRect, histogram: &Histogram) -> R<()> {
     canvas.fill_rect(tile, PANEL_BG);
     canvas.stroke_rect(tile, BORDER_COLOR);
     canvas.draw_text(tile.x + 12, tile.y + 8, "HISTOGRAM", LABEL_COLOR);
@@ -3338,10 +3524,30 @@ pub(super) fn render_scopes(
         let (cw, ch) = (1024usize, 640usize);
         let mut canvas = ScopeCanvas::new(cw, ch)?;
         let tiles = [
-            ScopeRect { x: 8, y: 8, w: 500, h: 308 },
-            ScopeRect { x: 516, y: 8, w: 500, h: 308 },
-            ScopeRect { x: 8, y: 324, w: 500, h: 308 },
-            ScopeRect { x: 516, y: 324, w: 500, h: 308 },
+            ScopeRect {
+                x: 8,
+                y: 8,
+                w: 500,
+                h: 308,
+            },
+            ScopeRect {
+                x: 516,
+                y: 8,
+                w: 500,
+                h: 308,
+            },
+            ScopeRect {
+                x: 8,
+                y: 324,
+                w: 500,
+                h: 308,
+            },
+            ScopeRect {
+                x: 516,
+                y: 324,
+                w: 500,
+                h: 308,
+            },
         ];
         if let Some(p) = parade {
             draw_parade_panel(&mut canvas, tiles[0], frame, p)?;
@@ -3361,7 +3567,12 @@ pub(super) fn render_scopes(
 
     if wanted[0] {
         let mut canvas = ScopeCanvas::new(768, 320)?;
-        let tile = ScopeRect { x: 8, y: 8, w: 752, h: 304 };
+        let tile = ScopeRect {
+            x: 8,
+            y: 8,
+            w: 752,
+            h: 304,
+        };
         if let Some(p) = parade {
             draw_parade_panel(&mut canvas, tile, frame, p)?;
         }
@@ -3369,7 +3580,12 @@ pub(super) fn render_scopes(
     }
     if wanted[1] {
         let mut canvas = ScopeCanvas::new(768, 320)?;
-        let tile = ScopeRect { x: 8, y: 8, w: 752, h: 304 };
+        let tile = ScopeRect {
+            x: 8,
+            y: 8,
+            w: 752,
+            h: 304,
+        };
         if let Some(w) = waveform {
             draw_waveform_panel(&mut canvas, tile, frame, w)?;
         }
@@ -3377,14 +3593,24 @@ pub(super) fn render_scopes(
     }
     if wanted[2] {
         let mut canvas = ScopeCanvas::new(512, 512)?;
-        let tile = ScopeRect { x: 8, y: 8, w: 496, h: 496 };
+        let tile = ScopeRect {
+            x: 8,
+            y: 8,
+            w: 496,
+            h: 496,
+        };
         if let Some(v) = vectorscope {
             draw_vectorscope_panel(&mut canvas, tile, frame, v)?;
         }
         return canvas.into_frame();
     }
     let mut canvas = ScopeCanvas::new(768, 320)?;
-    let tile = ScopeRect { x: 8, y: 8, w: 752, h: 304 };
+    let tile = ScopeRect {
+        x: 8,
+        y: 8,
+        w: 752,
+        h: 304,
+    };
     if let Some(h) = histogram {
         draw_histogram_panel(&mut canvas, tile, h)?;
     }

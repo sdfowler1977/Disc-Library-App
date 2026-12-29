@@ -124,7 +124,9 @@ fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
     )
     .expect("the request writes");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("the reply reads");
+    stream
+        .read_to_string(&mut response)
+        .expect("the reply reads");
     let reply: Value = serde_json::from_str(
         response
             .split_once("\r\n\r\n")
@@ -204,18 +206,30 @@ fn hw_encoder_tuning_negotiates_a_real_plan_over_the_cli() {
     // The negotiated codec is a real codec with a real picture format.
     let codec = &out["codec"];
     assert!(codec["codec"].as_str().is_some_and(|c| !c.is_empty()));
-    assert!(codec["pixel_format"].as_str().is_some_and(|p| !p.is_empty()));
+    assert!(codec["pixel_format"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty()));
     let bit_depth = codec["bit_depth"].as_u64().expect("the bit depth");
-    assert!(bit_depth == 8 || bit_depth == 10, "unexpected bit depth {bit_depth}");
-    assert!(codec["rate_control"].as_str().is_some_and(|r| !r.is_empty()));
+    assert!(
+        bit_depth == 8 || bit_depth == 10,
+        "unexpected bit depth {bit_depth}"
+    );
+    assert!(codec["rate_control"]
+        .as_str()
+        .is_some_and(|r| !r.is_empty()));
     assert!(codec["adjustments"].is_array());
 
     // The rate profile is the product's own: the ceiling is half again the
     // target and the buffer holds two seconds at the target rate.
     let rate = &out["rate"];
-    let target = rate["target_bitrate_kbps"].as_u64().expect("the target rate");
+    let target = rate["target_bitrate_kbps"]
+        .as_u64()
+        .expect("the target rate");
     assert!(target > 0);
-    assert_eq!(rate["max_bitrate_kbps"].as_u64().unwrap(), target + target / 2);
+    assert_eq!(
+        rate["max_bitrate_kbps"].as_u64().unwrap(),
+        target + target / 2
+    );
     assert_eq!(rate["buffer_size_kbits"].as_u64().unwrap(), target * 2);
     assert!(rate["min_quantizer"].as_u64().unwrap() <= rate["max_quantizer"].as_u64().unwrap());
 
@@ -284,7 +298,10 @@ fn workload_scheduler_schedules_and_reports_status_over_the_cli() {
     // The schedule is a real tile plan over the real device inventory,
     // accounting for all 3 requested channels as leading slices.
     let schedule = &out["schedule"];
-    assert_eq!(schedule["engine"].as_str().expect("the schedule engine"), selected);
+    assert_eq!(
+        schedule["engine"].as_str().expect("the schedule engine"),
+        selected
+    );
     assert!(schedule["total_dispatches"].as_u64().unwrap_or(0) > 0);
     let three_ch_bytes = schedule["per_sample_bytes"].as_u64().unwrap_or(0);
     assert!(three_ch_bytes > 0);
@@ -440,7 +457,9 @@ fn codec_widgets_draw_both_widgets_and_run_commands_over_the_cli() {
     let encoder_row = row_value(&rows, "encoder");
     assert!(encoder_row["value"].as_str().is_some_and(|v| !v.is_empty()));
     let accepted_row = row_value(&rows, "accepted");
-    assert!(accepted_row["value"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(accepted_row["value"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty()));
 
     let colour = &state["widget.disc-library.hdr-color"];
     assert!(colour["state"].as_str().is_some());
@@ -488,8 +507,22 @@ fn the_colour_widget_reports_a_real_av1_bitstream() {
     let cases = [
         ("rav1e-main.obu", "librav1e", "obu", "yuv420p", 0u64, "main"),
         ("rav1e-main.ivf", "librav1e", "ivf", "yuv420p", 0u64, "main"),
-        ("libaom-main.obu", "libaom-av1", "obu", "yuv420p", 0u64, "main"),
-        ("libaom-main.ivf", "libaom-av1", "ivf", "yuv420p", 0u64, "main"),
+        (
+            "libaom-main.obu",
+            "libaom-av1",
+            "obu",
+            "yuv420p",
+            0u64,
+            "main",
+        ),
+        (
+            "libaom-main.ivf",
+            "libaom-av1",
+            "ivf",
+            "yuv420p",
+            0u64,
+            "main",
+        ),
     ];
     let mut first_stream = None;
     for (filename, encoder, format, pix_fmt, expected_profile, expected_profile_name) in cases {
@@ -522,7 +555,12 @@ fn the_colour_widget_reports_a_real_av1_bitstream() {
             "ffmpeg ({encoder} {format}) failed: {}",
             String::from_utf8_lossy(&produced.stderr)
         );
-        assert!(std::fs::metadata(&stream).expect("the stream metadata").len() > 0);
+        assert!(
+            std::fs::metadata(&stream)
+                .expect("the stream metadata")
+                .len()
+                > 0
+        );
 
         let stream_str = stream.to_str().expect("the path");
         // The colour widget parses the real stream and reports what it carries.
@@ -531,7 +569,10 @@ fn the_colour_widget_reports_a_real_av1_bitstream() {
         assert_eq!(out["stream"]["codec"], "av1");
         assert!(out["stream"]["bytes"].as_u64().unwrap_or(0) > 0);
         let seq = &out["stream"]["sequence_header"];
-        assert!(seq.is_object(), "{filename}: sequence_header must not be null: {out}");
+        assert!(
+            seq.is_object(),
+            "{filename}: sequence_header must not be null: {out}"
+        );
         assert_eq!(seq["profile"], expected_profile, "{filename}");
         assert_eq!(seq["profile_name"], expected_profile_name, "{filename}");
         assert_eq!(seq["bit_depth"], 8, "{filename}");
@@ -540,14 +581,24 @@ fn the_colour_widget_reports_a_real_av1_bitstream() {
         assert_eq!(seq["monochrome"], false, "{filename}");
         assert_eq!(seq["chroma_subsampling_x"], true, "{filename}");
         assert_eq!(seq["chroma_subsampling_y"], true, "{filename}");
-        assert!(seq["colour"].is_object(), "{filename}: colour config missing");
+        assert!(
+            seq["colour"].is_object(),
+            "{filename}: colour config missing"
+        );
 
         let colour = &out["state"]["widget.disc-library.hdr-color"];
         assert_eq!(colour["state"], "declared", "{filename}: {colour}");
         let rows = rows_of(colour);
-        assert_eq!(row_value(&rows, "bit_depth")["value"], "8 bits", "{filename}");
+        assert_eq!(
+            row_value(&rows, "bit_depth")["value"],
+            "8 bits",
+            "{filename}"
+        );
         for field in ["primaries", "transfer", "matrix", "signal_range"] {
-            assert!(row_value(&rows, field)["value"].is_string(), "{filename} field {field}");
+            assert!(
+                row_value(&rows, field)["value"].is_string(),
+                "{filename} field {field}"
+            );
         }
 
         // `--hevc-av1-inspect` reads the same real .obu / .ivf bitstream cleanly.
@@ -654,7 +705,10 @@ fn a_refused_action_fails_on_both_the_cli_and_the_rpc() {
 
     // The CLI refuses an unknown action and names it.
     let failure = run_cli_failure(&data, "--hw-encoder-tuning", json!({"action": "bogus"}));
-    assert!(failure.contains("Unknown action"), "the CLI refusal: {failure}");
+    assert!(
+        failure.contains("Unknown action"),
+        "the CLI refusal: {failure}"
+    );
 
     // The serve bridge refuses it too.
     enable_mcp_settings(&data);
@@ -666,13 +720,18 @@ fn a_refused_action_fails_on_both_the_cli_and_the_rpc() {
         json!({"name": "hw_encoder_tuning", "arguments": {"action": "bogus"}}),
     );
     assert_eq!(result["isError"], json!(true));
-    let text = result["content"][0]["text"].as_str().expect("the refusal text");
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("the refusal text");
     // The wire schema rejects unknown enum values before engine dispatch.
     assert_eq!(text, r#"Invalid action: "bogus""#);
 
     // An invalid codec fails the same way on the CLI.
     let failure = run_cli_failure(&data, "--hw-encoder-tuning", json!({"codec": "prores"}));
-    assert!(failure.contains("Unknown codec"), "the CLI refusal: {failure}");
+    assert!(
+        failure.contains("Unknown codec"),
+        "the CLI refusal: {failure}"
+    );
 }
 
 #[test]
@@ -682,26 +741,90 @@ fn strict_json_validation_and_cpu_preferred_honored_hold_across_cli_and_rpc() {
     let (_child, port, key) = start_serve(&data);
 
     let invalid_cases: &[(&str, &str, Value)] = &[
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"action": 123})),
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"codec": true})),
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"hardware": "yes"})),
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"width": "bad"})),
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"width": 0, "height": 0})),
-        ("--hw-encoder-tuning", "hw_encoder_tuning", json!({"bogus_field": 1})),
-        ("--workload-scheduler", "workload_scheduler", json!({"action": 123})),
-        ("--workload-scheduler", "workload_scheduler", json!({"width": "bad"})),
-        ("--workload-scheduler", "workload_scheduler", json!({"width": 0, "height": 0})),
-        ("--workload-scheduler", "workload_scheduler", json!({"bogus_field": 1})),
-        ("--workload-scheduler", "workload_scheduler", json!({"preferred": "dsp"})),
-        ("--workload-scheduler", "workload_scheduler", json!({"preferred": 123})),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"action": 123}),
+        ),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"codec": true}),
+        ),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"hardware": "yes"}),
+        ),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"width": "bad"}),
+        ),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"width": 0, "height": 0}),
+        ),
+        (
+            "--hw-encoder-tuning",
+            "hw_encoder_tuning",
+            json!({"bogus_field": 1}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"action": 123}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"width": "bad"}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"width": 0, "height": 0}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"bogus_field": 1}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"preferred": "dsp"}),
+        ),
+        (
+            "--workload-scheduler",
+            "workload_scheduler",
+            json!({"preferred": 123}),
+        ),
         ("--accel-kernels", "accel_kernels", json!({"action": 123})),
         ("--accel-kernels", "accel_kernels", json!({"width": "bad"})),
-        ("--accel-kernels", "accel_kernels", json!({"width": 0, "height": 0})),
+        (
+            "--accel-kernels",
+            "accel_kernels",
+            json!({"width": 0, "height": 0}),
+        ),
         ("--accel-kernels", "accel_kernels", json!({"tile_width": 0})),
-        ("--accel-kernels", "accel_kernels", json!({"bogus_field": 1})),
+        (
+            "--accel-kernels",
+            "accel_kernels",
+            json!({"bogus_field": 1}),
+        ),
         ("--codec-widgets", "codec_widgets", json!({"stream": 123})),
-        ("--codec-widgets", "codec_widgets", json!({"commands": "not-an-array"})),
-        ("--codec-widgets", "codec_widgets", json!({"bogus_field": 1})),
+        (
+            "--codec-widgets",
+            "codec_widgets",
+            json!({"commands": "not-an-array"}),
+        ),
+        (
+            "--codec-widgets",
+            "codec_widgets",
+            json!({"bogus_field": 1}),
+        ),
         ("--codec-widgets", "codec_widgets", json!({"width": 0})),
     ];
 
@@ -727,7 +850,12 @@ fn strict_json_validation_and_cpu_preferred_honored_hold_across_cli_and_rpc() {
     assert_eq!(cpu_sched["selected"], "CPU");
     assert_eq!(cpu_sched["schedule"]["engine"], "CPU");
     assert_eq!(cpu_sched["schedule"]["preferred_honored"], true);
-    let rpc_cpu = tool_call(port, &key, "workload_scheduler", json!({"preferred": "cpu"}));
+    let rpc_cpu = tool_call(
+        port,
+        &key,
+        "workload_scheduler",
+        json!({"preferred": "cpu"}),
+    );
     assert_eq!(rpc_cpu["schedule"]["preferred_honored"], true);
 }
 
@@ -829,7 +957,9 @@ fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() 
         .expect("ffmpeg produces H.264 MP4");
     if produced_h264.status.success() {
         let h264_str = h264_mp4.to_str().unwrap();
-        assert!(!run_cli_args(&data, &["--hevc-av1-inspect", h264_str]).status.success());
+        assert!(!run_cli_args(&data, &["--hevc-av1-inspect", h264_str])
+            .status
+            .success());
         run_cli_failure(&data, "--codec-widgets", json!({"stream": h264_str}));
     }
 
@@ -848,7 +978,11 @@ fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() 
     ivf_bytes.extend_from_slice(&0u32.to_le_bytes());
     std::fs::write(&header_ivf, &ivf_bytes).unwrap();
     let header_ivf_str = header_ivf.to_str().unwrap();
-    assert!(!run_cli_args(&data, &["--hevc-av1-inspect", header_ivf_str]).status.success());
+    assert!(
+        !run_cli_args(&data, &["--hevc-av1-inspect", header_ivf_str])
+            .status
+            .success()
+    );
     run_cli_failure(&data, "--codec-widgets", json!({"stream": header_ivf_str}));
 
     // 4. 1 KB garbage and leading 0x00 fail cleanly with rc=1.
@@ -858,13 +992,17 @@ fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() 
         .collect();
     std::fs::write(&garbage_path, &garbage).unwrap();
     let garbage_str = garbage_path.to_str().unwrap();
-    assert!(!run_cli_args(&data, &["--hevc-av1-inspect", garbage_str]).status.success());
+    assert!(!run_cli_args(&data, &["--hevc-av1-inspect", garbage_str])
+        .status
+        .success());
     run_cli_failure(&data, "--codec-widgets", json!({"stream": garbage_str}));
 
     let zeros_path = data.join("zeros.bin");
     std::fs::write(&zeros_path, vec![0u8; 1024]).unwrap();
     let zeros_str = zeros_path.to_str().unwrap();
-    assert!(!run_cli_args(&data, &["--hevc-av1-inspect", zeros_str]).status.success());
+    assert!(!run_cli_args(&data, &["--hevc-av1-inspect", zeros_str])
+        .status
+        .success());
     run_cli_failure(&data, "--codec-widgets", json!({"stream": zeros_str}));
 
     // 5. MKV/WebM returns a clear container error rather than "forbidden bit".
@@ -914,10 +1052,9 @@ fn relocated_binary_runs_without_on_disk_design_tree() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let reloc = TempReloc(std::env::temp_dir().join(format!(
-        "dl-reloc-codec-widgets-{}",
-        std::process::id()
-    )));
+    let reloc = TempReloc(
+        std::env::temp_dir().join(format!("dl-reloc-codec-widgets-{}", std::process::id())),
+    );
     let _ = std::fs::remove_dir_all(&reloc.0);
     let data_dir = reloc.0.join("data");
     std::fs::create_dir_all(&data_dir).expect("create temp reloc dir");
@@ -1049,7 +1186,10 @@ fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
     let hevc_colour = &hevc_widgets["state"]["widget.disc-library.hdr-color"];
     assert_eq!(hevc_colour["state"], "high_dynamic_range");
     let hevc_rows = rows_of(hevc_colour);
-    assert_eq!(row_value(&hevc_rows, "max_content_light_level")["value"], "1000 nits");
+    assert_eq!(
+        row_value(&hevc_rows, "max_content_light_level")["value"],
+        "1000 nits"
+    );
     assert_eq!(
         row_value(&hevc_rows, "max_frame_average_light_level")["value"],
         "400 nits"
@@ -1107,7 +1247,10 @@ fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
         let av1_colour = &av1_widgets["state"]["widget.disc-library.hdr-color"];
         assert_eq!(av1_colour["state"], "high_dynamic_range");
         let av1_rows = rows_of(av1_colour);
-        assert_eq!(row_value(&av1_rows, "max_content_light_level")["value"], "1000 nits");
+        assert_eq!(
+            row_value(&av1_rows, "max_content_light_level")["value"],
+            "1000 nits"
+        );
         assert_eq!(
             row_value(&av1_rows, "max_frame_average_light_level")["value"],
             "400 nits"
@@ -1122,5 +1265,3 @@ fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
         );
     }
 }
-
-

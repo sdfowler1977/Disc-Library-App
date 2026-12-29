@@ -15,11 +15,7 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
 use crate::capture;
 
@@ -361,36 +357,54 @@ fn parse_inner(
     surface_class: &str,
     verify_digest: bool,
 ) -> Result<Declaration, String> {
-    let value: Value =
-        serde_json::from_str(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
+    let value: Value = serde_json::from_str(source)
+        .map_err(|error| format!("the declaration is not JSON: {error}"))?;
     check(value.is_object(), "the declaration is not an object")?;
     let object = value
         .as_object()
         .ok_or("the declaration is not an object".to_owned())?;
     let id = required(&value, "id")?;
     let claimed_class = required(&value, "surface_class")?;
-    check(claimed_class == surface_class, &format!("{id} claims the surface class {claimed_class}"))?;
-    check(object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT),
-          &format!("{id} does not claim the source format the product reads"))?;
+    check(
+        claimed_class == surface_class,
+        &format!("{id} claims the surface class {claimed_class}"),
+    )?;
+    check(
+        object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT),
+        &format!("{id} does not claim the source format the product reads"),
+    )?;
 
     let host = object
         .get("host_contract")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{id} declares no host contract"))?;
-    check(host.get("format").and_then(Value::as_str) == Some(HOST_FORMAT),
-          &format!("{id} is not read through the host contract the product uses"))?;
-    check(host.get("surface_identity").and_then(Value::as_str) == Some(id.as_str()),
-          &format!("{id} does not carry its own surface identity"))?;
+    check(
+        host.get("format").and_then(Value::as_str) == Some(HOST_FORMAT),
+        &format!("{id} is not read through the host contract the product uses"),
+    )?;
+    check(
+        host.get("surface_identity").and_then(Value::as_str) == Some(id.as_str()),
+        &format!("{id} does not carry its own surface identity"),
+    )?;
     let catalog_claim = host
         .get("slot_catalog")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{id} declares no slot catalog"))?;
-    check(catalog_claim.get("catalog").and_then(Value::as_str) == Some(catalog_name),
-          &format!("{id} does not claim the catalog {catalog_name}"))?;
-    check(catalog_claim.get("schema_version").and_then(Value::as_i64) == Some(CATALOG_SCHEMA as i64),
-          &format!("{id} does not claim the catalog schema the product reads"))?;
-    check(catalog_claim.get("stable_identity_required").and_then(Value::as_bool) == Some(true),
-          &format!("{id} does not require stable identities"))?;
+    check(
+        catalog_claim.get("catalog").and_then(Value::as_str) == Some(catalog_name),
+        &format!("{id} does not claim the catalog {catalog_name}"),
+    )?;
+    check(
+        catalog_claim.get("schema_version").and_then(Value::as_i64) == Some(CATALOG_SCHEMA as i64),
+        &format!("{id} does not claim the catalog schema the product reads"),
+    )?;
+    check(
+        catalog_claim
+            .get("stable_identity_required")
+            .and_then(Value::as_bool)
+            == Some(true),
+        &format!("{id} does not require stable identities"),
+    )?;
 
     let slots = parse_slots(&value, catalog, catalog_name)?;
     let mut nodes = Vec::new();
@@ -417,11 +431,18 @@ fn parse_inner(
     if verify_digest {
         check_digest(&value)?;
     }
-    for label in &declared.labels {        if let Some(word) = forbidden_label(label) {
-            return Err(format!("{} carries {label:?}, which names {word}", declared.id));
+    for label in &declared.labels {
+        if let Some(word) = forbidden_label(label) {
+            return Err(format!(
+                "{} carries {label:?}, which names {word}",
+                declared.id
+            ));
         }
         if let Some(found) = version_number(label) {
-            return Err(format!("{} carries {label:?}, which is the version {found}", declared.id));
+            return Err(format!(
+                "{} carries {label:?}, which is the version {found}",
+                declared.id
+            ));
         }
     }
     Ok(declared)
@@ -434,8 +455,13 @@ fn parse_inner(
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .unwrap_or_else(|error| panic!("the capture preview declaration is unreadable: {error}"))
+        parse_runtime(
+            VIEWPORT_SOURCE,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .unwrap_or_else(|error| panic!("the capture preview declaration is unreadable: {error}"))
     })
 }
 
@@ -443,8 +469,9 @@ pub fn viewport() -> &'static Declaration {
 pub fn capture_controls() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(CONTROLS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| panic!("the capture controls declaration is unreadable: {error}"))
+        parse_runtime(CONTROLS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(|error| {
+            panic!("the capture controls declaration is unreadable: {error}")
+        })
     })
 }
 
@@ -458,8 +485,14 @@ fn parse_slots(
         .get("slots")
         .and_then(Value::as_array)
         .ok_or("the declaration declares no slots".to_owned())?;
-    check(declared.len() == catalog.len(),
-          &format!("the declaration holds {} slots and the catalog {catalog_name} holds {}", declared.len(), catalog.len()))?;
+    check(
+        declared.len() == catalog.len(),
+        &format!(
+            "the declaration holds {} slots and the catalog {catalog_name} holds {}",
+            declared.len(),
+            catalog.len()
+        ),
+    )?;
     let mut slots = Vec::with_capacity(catalog.len());
     for expected in catalog {
         let found = declared
@@ -473,10 +506,22 @@ fn parse_slots(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            order: found.get("order").and_then(Value::as_i64).unwrap_or_default() as i32,
-            minimum: found.get("min_count").and_then(Value::as_i64).unwrap_or_default() as i32,
-            maximum: found.get("max_count").and_then(Value::as_i64).unwrap_or_default() as i32,
-            optional: found.get("optional").and_then(Value::as_bool).unwrap_or_default(),
+            order: found
+                .get("order")
+                .and_then(Value::as_i64)
+                .unwrap_or_default() as i32,
+            minimum: found
+                .get("min_count")
+                .and_then(Value::as_i64)
+                .unwrap_or_default() as i32,
+            maximum: found
+                .get("max_count")
+                .and_then(Value::as_i64)
+                .unwrap_or_default() as i32,
+            optional: found
+                .get("optional")
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
             nesting: found
                 .get("allowed_nesting")
                 .and_then(Value::as_array)
@@ -489,16 +534,43 @@ fn parse_slots(
                 })
                 .unwrap_or_default(),
         };
-        check(slot.kind == expected.kind,
-              &format!("the {} slot holds {} rather than {}", expected.id, slot.kind, expected.kind))?;
-        check(slot.order == expected.order,
-              &format!("the {} slot sits at {} rather than {}", expected.id, slot.order, expected.order))?;
-        check(slot.minimum == expected.minimum && slot.maximum == expected.maximum,
-              &format!("the {} slot holds {}..{} rather than the catalog {}..{}", expected.id, slot.minimum, slot.maximum, expected.minimum, expected.maximum))?;
-        check(slot.optional == expected.optional,
-              &format!("the {} slot is marked optional {} rather than {}", expected.id, slot.optional, expected.optional))?;
-        check(slot.nesting == expected.nesting.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
-              &format!("the {} slot nests {}", expected.id, slot.nesting.join(", ")))?;
+        check(
+            slot.kind == expected.kind,
+            &format!(
+                "the {} slot holds {} rather than {}",
+                expected.id, slot.kind, expected.kind
+            ),
+        )?;
+        check(
+            slot.order == expected.order,
+            &format!(
+                "the {} slot sits at {} rather than {}",
+                expected.id, slot.order, expected.order
+            ),
+        )?;
+        check(
+            slot.minimum == expected.minimum && slot.maximum == expected.maximum,
+            &format!(
+                "the {} slot holds {}..{} rather than the catalog {}..{}",
+                expected.id, slot.minimum, slot.maximum, expected.minimum, expected.maximum
+            ),
+        )?;
+        check(
+            slot.optional == expected.optional,
+            &format!(
+                "the {} slot is marked optional {} rather than {}",
+                expected.id, slot.optional, expected.optional
+            ),
+        )?;
+        check(
+            slot.nesting
+                == expected
+                    .nesting
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>(),
+            &format!("the {} slot nests {}", expected.id, slot.nesting.join(", ")),
+        )?;
         slots.push(slot);
     }
     Ok(slots)
@@ -517,20 +589,32 @@ fn build(
     let widget_class = required(tree, "widget_class")?;
     let stable_id = required(tree, "stable_id")?;
     check_stable_id(&id, &stable_id)?;
-    let layout = tree.get("layout").and_then(Value::as_object).cloned().unwrap_or_default();
+    let layout = tree
+        .get("layout")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let index = nodes.len();
     nodes.push(Node {
         id,
         slot,
         kind,
         widget_class,
-        order: layout.get("order").and_then(Value::as_i64).unwrap_or_default() as i32,
+        order: layout
+            .get("order")
+            .and_then(Value::as_i64)
+            .unwrap_or_default() as i32,
         minimum_width: layout.get("minimum_width_dip").and_then(Value::as_i64),
         minimum_height: layout.get("minimum_height_dip").and_then(Value::as_i64),
         properties: tree
             .get("properties")
             .and_then(Value::as_object)
-            .map(|properties| properties.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+            .map(|properties| {
+                properties
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
             .unwrap_or_default(),
         children: Vec::new(),
     });
@@ -580,22 +664,50 @@ fn check_bounds(declaration: &Declaration) -> Result<(), String> {
     let mut seen = Vec::new();
     for (index, node) in declaration.nodes.iter().enumerate() {
         if index != declaration.root {
-            check(declaration.slot(&node.slot).is_some(),
-                  &format!("{} binds the node {} to the undeclared slot {}", declaration.id, node.id, node.slot))?;
+            check(
+                declaration.slot(&node.slot).is_some(),
+                &format!(
+                    "{} binds the node {} to the undeclared slot {}",
+                    declaration.id, node.id, node.slot
+                ),
+            )?;
         }
-        check(!seen.contains(&node.id), &format!("{} declares the node {} twice", declaration.id, node.id))?;
+        check(
+            !seen.contains(&node.id),
+            &format!("{} declares the node {} twice", declaration.id, node.id),
+        )?;
         seen.push(node.id.clone());
-        check(!node.kind.is_empty() && !node.widget_class.is_empty(),
-              &format!("{} declares the node {} without a type", declaration.id, node.id))?;
-        check(node.kind.starts_with("component.v3.") || node.kind.starts_with("resource."),
-              &format!("{} declares the node {} of an unknown family {}", declaration.id, node.id, node.kind))?;
+        check(
+            !node.kind.is_empty() && !node.widget_class.is_empty(),
+            &format!(
+                "{} declares the node {} without a type",
+                declaration.id, node.id
+            ),
+        )?;
+        check(
+            node.kind.starts_with("component.v3.") || node.kind.starts_with("resource."),
+            &format!(
+                "{} declares the node {} of an unknown family {}",
+                declaration.id, node.id, node.kind
+            ),
+        )?;
     }
     for slot in &declaration.slots {
         let held = declaration.slot_children(&slot.id).len() as i32;
-        check(held >= slot.minimum,
-              &format!("{} holds {} {} children, the catalog requires at least {}", declaration.id, held, slot.id, slot.minimum))?;
-        check(held <= slot.maximum,
-              &format!("{} holds {} {} children, the catalog allows at most {}", declaration.id, held, slot.id, slot.maximum))?;
+        check(
+            held >= slot.minimum,
+            &format!(
+                "{} holds {} {} children, the catalog requires at least {}",
+                declaration.id, held, slot.id, slot.minimum
+            ),
+        )?;
+        check(
+            held <= slot.maximum,
+            &format!(
+                "{} holds {} {} children, the catalog allows at most {}",
+                declaration.id, held, slot.id, slot.maximum
+            ),
+        )?;
     }
     Ok(())
 }
@@ -615,7 +727,10 @@ fn check_digest(object: &Value) -> Result<(), String> {
     let mut digest = Sha256::new();
     digest.update(canonical.as_bytes());
     let computed = format!("sha256:{}", hex(&digest.finalize()));
-    check(computed == declared, "the declared digest is not the digest of the document")?;
+    check(
+        computed == declared,
+        "the declared digest is not the digest of the document",
+    )?;
     Ok(())
 }
 
@@ -631,15 +746,16 @@ fn hex(bytes: &[u8]) -> String {
 /// Check that a stable identifier is the identifier form the catalog requires.
 fn check_stable_id(id: &str, stable_id: &str) -> Result<(), String> {
     let characters: Vec<char> = stable_id.chars().collect();
-    check(characters.len() == 36
-            && [8, 13, 18, 23].iter().all(|index| characters[*index] == '-')
-            && characters
+    check(
+        characters.len() == 36
+            && [8, 13, 18, 23]
                 .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }),
-          &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"))?;
+                .all(|index| characters[*index] == '-')
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
+        &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"),
+    )?;
     Ok(())
 }
 
@@ -767,7 +883,9 @@ impl FramingGuides {
             .node(SAFE_AREA_NODE)
             .ok_or("the preview declares no safe-area overlay".to_owned())?;
         let guides = Self {
-            crop_inset_percent: cropping.number("crop_edge_inset_percent").unwrap_or_default(),
+            crop_inset_percent: cropping
+                .number("crop_edge_inset_percent")
+                .unwrap_or_default(),
             crop_minimum_edge_percent: cropping
                 .number("crop_minimum_edge_percent")
                 .unwrap_or_default(),
@@ -803,12 +921,19 @@ impl FramingGuides {
             ("title_safe_percent", self.title_safe_percent),
             ("action_safe_percent", self.action_safe_percent),
         ] {
-            check(share > 0 && share <= 100, &format!("{name} is {share}, which is not a share of a picture"))?;
+            check(
+                share > 0 && share <= 100,
+                &format!("{name} is {share}, which is not a share of a picture"),
+            )?;
         }
-        check(self.title_safe_percent <= self.action_safe_percent,
-              "the title safe area is larger than the action safe area")?;
-        check(self.crop_inset_percent * 2 < 100,
-              "the cropping inset leaves no picture to crop")?;
+        check(
+            self.title_safe_percent <= self.action_safe_percent,
+            "the title safe area is larger than the action safe area",
+        )?;
+        check(
+            self.crop_inset_percent * 2 < 100,
+            "the cropping inset leaves no picture to crop",
+        )?;
         Ok(())
     }
 
@@ -861,10 +986,7 @@ impl FramingGuides {
 
     /// The guide lines the cropping overlay draws, as pixel positions.
     pub fn guide_lines(&self, width: u32, height: u32) -> ([u32; 2], [u32; 2]) {
-        (
-            [width / 3, (width * 2) / 3],
-            [height / 3, (height * 2) / 3],
-        )
+        ([width / 3, (width * 2) / 3], [height / 3, (height * 2) / 3])
     }
 }
 
@@ -963,13 +1085,22 @@ impl LevelMeter {
         let channel_count = node.number("channel_count").unwrap_or_default();
         check(channel_count > 0, "the level meter declares no channel")?;
         let labels = node.strings("labels").unwrap_or_default();
-        check(labels.len() == channel_count as usize,
-              &format!("the level meter names {} channels and labels {}", channel_count, labels.len()))?;
+        check(
+            labels.len() == channel_count as usize,
+            &format!(
+                "the level meter names {} channels and labels {}",
+                channel_count,
+                labels.len()
+            ),
+        )?;
         let segment_count = node.number("segment_count").unwrap_or_default();
         check(segment_count > 0, "the level meter declares no segment")?;
         let floor_db = node.number("floor_db").unwrap_or_default() as f32;
         let clip_db = node.number("clip_threshold_db").unwrap_or_default() as f32;
-        check(floor_db < clip_db, "the level meter floor is not below its clip threshold")?;
+        check(
+            floor_db < clip_db,
+            "the level meter floor is not below its clip threshold",
+        )?;
         let decay = node.number("decay_db_per_second").unwrap_or_default() as f32;
         check(decay > 0., "the level meter does not decay")?;
         let hold = node.number("peak_hold_ms").unwrap_or_default();
@@ -1015,7 +1146,9 @@ impl LevelMeter {
         for channel in 0..self.channels {
             let given = levels.get(channel).copied().unwrap_or(self.floor_db);
             let given = given.clamp(self.floor_db, self.ceiling_db);
-            let level = given.max(self.levels[channel] - drop).clamp(self.floor_db, self.ceiling_db);
+            let level = given
+                .max(self.levels[channel] - drop)
+                .clamp(self.floor_db, self.ceiling_db);
             self.levels[channel] = level;
             self.clipping[channel] = level >= self.clip_db;
             if level > self.peaks[channel] {
@@ -1028,7 +1161,11 @@ impl LevelMeter {
         }
         self.observed = true;
         MeterReading {
-            segments: self.levels.iter().map(|level| self.segments_for(*level)).collect(),
+            segments: self
+                .levels
+                .iter()
+                .map(|level| self.segments_for(*level))
+                .collect(),
             levels: self.levels.clone(),
             peaks: self.peaks.clone(),
             clipping: self.clipping.clone(),
@@ -1069,7 +1206,12 @@ pub struct SourceSwitch {
 impl SourceSwitch {
     /// Take the sources the engine reports as attached.
     pub fn from_engine() -> Self {
-        Self::adopt(capture::list_sources().iter().map(|source| source.label.clone()).collect())
+        Self::adopt(
+            capture::list_sources()
+                .iter()
+                .map(|source| source.label.clone())
+                .collect(),
+        )
     }
 
     /// Build a switch over a list of sources.
@@ -1237,12 +1379,22 @@ impl Arming {
         let armed = match default {
             "on" => true,
             "off" => false,
-            other => return Err(format!("the arming switch defaults to {other}, which is not a state")),
+            other => {
+                return Err(format!(
+                    "the arming switch defaults to {other}, which is not a state"
+                ))
+            }
         };
         Ok(Self {
             armed,
-            follows: node.text("on_state").unwrap_or("Follows the source").to_owned(),
-            manual: node.text("off_state").unwrap_or("Started by hand").to_owned(),
+            follows: node
+                .text("on_state")
+                .unwrap_or("Follows the source")
+                .to_owned(),
+            manual: node
+                .text("off_state")
+                .unwrap_or("Started by hand")
+                .to_owned(),
         })
     }
 
@@ -1314,7 +1466,8 @@ impl ScalingRoute {
 
     /// The drawn label of one route.
     pub fn label<'a>(&self, declaration: &'a Declaration) -> Option<&'a str> {
-        let node = declaration.node(&format!("control.disc-library.capture.route-{}", self.id()))?;
+        let node =
+            declaration.node(&format!("control.disc-library.capture.route-{}", self.id()))?;
         node.text("label")
     }
 }
@@ -1361,27 +1514,46 @@ impl RouteTable {
             .node(ROUTE_NODE)
             .ok_or("the controls declare no scaling route group".to_owned())?;
         let declared = group.strings("routes").unwrap_or_default();
-        check(!declared.is_empty(), "the scaling route group declares no route")?;
+        check(
+            !declared.is_empty(),
+            "the scaling route group declares no route",
+        )?;
         let mut routes = Vec::with_capacity(declared.len());
         for id in declared {
-            let route = ScalingRoute::from_id(id)
-                .ok_or_else(|| format!("the scaling route group declares the route {id}, which is not a route"))?;
+            let route = ScalingRoute::from_id(id).ok_or_else(|| {
+                format!("the scaling route group declares the route {id}, which is not a route")
+            })?;
             let node = declaration
-                .node(&format!("control.disc-library.capture.route-{}", route.id()))
+                .node(&format!(
+                    "control.disc-library.capture.route-{}",
+                    route.id()
+                ))
                 .ok_or_else(|| format!("the scaling route group names {id} with no node"))?;
             let scale = node.number("scale_percent").unwrap_or_default();
-            check(scale > 0, &format!("the {id} route scales by {scale}, which is not a share"))?;
+            check(
+                scale > 0,
+                &format!("the {id} route scales by {scale}, which is not a share"),
+            )?;
             let ceiling = node.number("maximum_height").unwrap_or_default();
-            check(ceiling >= 2, &format!("the {id} route allows {} pixels of height", ceiling.max(0)))?;
+            check(
+                ceiling >= 2,
+                &format!("the {id} route allows {} pixels of height", ceiling.max(0)),
+            )?;
             routes.push(RouteLimits {
                 route,
                 scale_percent: scale,
                 maximum_height: ceiling as u32,
             });
         }
-        for route in [ScalingRoute::CapturedSize, ScalingRoute::Adaptive, ScalingRoute::Enhanced] {
-            check(routes.iter().any(|limits| limits.route == route),
-                  &format!("the controls declare no {} route", route.id()))?;
+        for route in [
+            ScalingRoute::CapturedSize,
+            ScalingRoute::Adaptive,
+            ScalingRoute::Enhanced,
+        ] {
+            check(
+                routes.iter().any(|limits| limits.route == route),
+                &format!("the controls declare no {} route", route.id()),
+            )?;
         }
         Ok(Self { routes })
     }
@@ -1393,7 +1565,10 @@ impl RouteTable {
 
     /// The limits of one route.
     pub fn limits(&self, route: ScalingRoute) -> Option<RouteLimits> {
-        self.routes.iter().copied().find(|limits| limits.route == route)
+        self.routes
+            .iter()
+            .copied()
+            .find(|limits| limits.route == route)
     }
 }
 
@@ -1515,7 +1690,9 @@ impl CaptureSurface {
         let scene = viewport
             .node(SCENE_NODE)
             .ok_or("the preview declares no scene".to_owned())?;
-        let rate = scene.number("frame_rate").ok_or("the scene declares no frame rate")?;
+        let rate = scene
+            .number("frame_rate")
+            .ok_or("the scene declares no frame rate")?;
         let floor = scene.number("minimum_frame_rate").unwrap_or_default();
         let ceiling = scene.number("maximum_frame_rate").unwrap_or_default();
         check_status_fields(viewport)?;
@@ -1745,7 +1922,11 @@ impl CaptureSurface {
             mode,
             self.arming.announcement(),
             route,
-            if overridden { String::new() } else { " (overridden)".to_owned() }
+            if overridden {
+                String::new()
+            } else {
+                " (overridden)".to_owned()
+            }
         )
     }
 
@@ -1794,8 +1975,13 @@ pub fn check_status_fields(declaration: &Declaration) -> Result<(), String> {
         .node(CAPTURE_STATUS_NODE)
         .ok_or("the preview declares no capture status".to_owned())?;
     for field in status.strings("fields").unwrap_or_default() {
-        check(field_label(field).is_some(),
-              &format!("{} declares the status field {field}, which the product does not report", declaration.id))?;
+        check(
+            field_label(field).is_some(),
+            &format!(
+                "{} declares the status field {field}, which the product does not report",
+                declaration.id
+            ),
+        )?;
     }
     Ok(())
 }
@@ -1838,7 +2024,14 @@ mod tests {
             assert_eq!(slot.minimum, expected.minimum);
             assert_eq!(slot.maximum, expected.maximum);
             assert_eq!(slot.optional, expected.optional);
-            assert_eq!(slot.nesting, expected.nesting.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+            assert_eq!(
+                slot.nesting,
+                expected
+                    .nesting
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1894,8 +2087,20 @@ mod tests {
         let declaration = viewport();
         for slot in &declaration.slots {
             let held = declaration.slot_children(&slot.id).len() as i32;
-            assert!(held >= slot.minimum, "{} holds {} {}", declaration.id, slot.id, held);
-            assert!(held <= slot.maximum, "{} holds {} {}", declaration.id, slot.id, held);
+            assert!(
+                held >= slot.minimum,
+                "{} holds {} {}",
+                declaration.id,
+                slot.id,
+                held
+            );
+            assert!(
+                held <= slot.maximum,
+                "{} holds {} {}",
+                declaration.id,
+                slot.id,
+                held
+            );
         }
         assert_eq!(declaration.slot_children("scene").len(), 1);
         assert_eq!(declaration.slot_children("media").len(), 2);
@@ -1912,14 +2117,7 @@ mod tests {
             .iter()
             .map(|node| node.id.as_str())
             .collect();
-        assert_eq!(
-            overlays,
-            vec![
-                CROPPING_NODE,
-                SAFE_AREA_NODE,
-                METER_NODE
-            ]
-        );
+        assert_eq!(overlays, vec![CROPPING_NODE, SAFE_AREA_NODE, METER_NODE]);
         // The cropping and safe-area overlays each carry their own children.
         assert_eq!(declaration.children_of(CROPPING_NODE).len(), 2);
         assert_eq!(declaration.children_of(SAFE_AREA_NODE).len(), 2);
@@ -1945,17 +2143,17 @@ mod tests {
     #[test]
     fn a_declaration_outside_its_catalog_is_refused() {
         let broken = VIEWPORT_SOURCE.replace("\"min_count\": 1,", "\"min_count\": 2,");
-        let error = parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .expect_err("a slot that holds two scenes is outside the catalog");
+        let error = parse(
+            &broken,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .expect_err("a slot that holds two scenes is outside the catalog");
         assert!(error.contains("rather than"), "{error}");
 
-        let wrong_catalog = parse(
-            CONTROLS_SOURCE,
-            &VIEWPORT_WIDGET,
-            WIDGET_CATALOG,
-            "widget",
-        )
-        .expect_err("the controls declaration read against the viewport catalog is refused");
+        let wrong_catalog = parse(CONTROLS_SOURCE, &VIEWPORT_WIDGET, WIDGET_CATALOG, "widget")
+            .expect_err("the controls declaration read against the viewport catalog is refused");
         assert!(wrong_catalog.contains("slots"), "{wrong_catalog}");
     }
 
@@ -2016,11 +2214,15 @@ mod tests {
     fn geometry_is_read_by_the_path_it_is_declared_at() {
         let declaration = viewport();
         assert_eq!(
-            declaration.token(&format!("{METER_NODE}/segment_count")).unwrap(),
+            declaration
+                .token(&format!("{METER_NODE}/segment_count"))
+                .unwrap(),
             24
         );
         assert_eq!(
-            declaration.token(&format!("{CROPPING_NODE}/crop_edge_inset_percent")).unwrap(),
+            declaration
+                .token(&format!("{CROPPING_NODE}/crop_edge_inset_percent"))
+                .unwrap(),
             5
         );
         assert!(declaration
@@ -2048,7 +2250,10 @@ mod tests {
             assert!(crop.y + crop.height <= height, "crop escapes {height}");
             let title = guides.title_safe_rect(width, height);
             let action = guides.action_safe_rect(width, height);
-            assert!(title.width <= action.width, "title wider than action at {width}");
+            assert!(
+                title.width <= action.width,
+                "title wider than action at {width}"
+            );
             assert!(action.width <= width && action.height <= height);
         }
         // The declared inset removes the declared share of each edge.
@@ -2064,7 +2269,11 @@ mod tests {
         let guides = FramingGuides::new(45, 20, 80, 90);
         assert!(guides.check().is_ok());
         let crop = guides.crop_rect(1000, 1000);
-        assert!(crop.width >= 200, "crop narrowed below the minimum: {}", crop.width);
+        assert!(
+            crop.width >= 200,
+            "crop narrowed below the minimum: {}",
+            crop.width
+        );
         assert!(crop.x + crop.width <= 1000);
         // The shares themselves are checked, so a bad declaration is refused.
         assert!(FramingGuides::new(0, 20, 80, 90).check().is_err());
@@ -2128,7 +2337,10 @@ mod tests {
     fn the_level_meter_clamps_a_reading_to_its_scale() {
         let mut meter = LevelMeter::from_declaration(viewport()).unwrap();
         let reading = meter.observe(Duration::ZERO, &[90., -90.]);
-        assert_eq!(reading.levels[0], 12., "the ceiling above the clip threshold");
+        assert_eq!(
+            reading.levels[0], 12.,
+            "the ceiling above the clip threshold"
+        );
         assert_eq!(reading.levels[1], -60., "the declared floor");
         assert_eq!(reading.segments[0], 24);
         assert_eq!(reading.segments[1], 0);
@@ -2167,7 +2379,10 @@ mod tests {
     #[test]
     fn the_source_list_is_seeded_from_the_engine() {
         let surface = CaptureSurface::new().unwrap();
-        assert!(!surface.sources().is_empty(), "the engine reports no source");
+        assert!(
+            !surface.sources().is_empty(),
+            "the engine reports no source"
+        );
         assert!(surface.sources().selected().is_some());
     }
 
@@ -2203,7 +2418,10 @@ mod tests {
         let controls = capture_controls();
         let routes = RouteTable::from_declaration(controls).unwrap();
         assert_eq!(routes.routes().len(), 3);
-        assert_eq!(routes.limits(ScalingRoute::Enhanced).unwrap().scale_percent, 200);
+        assert_eq!(
+            routes.limits(ScalingRoute::Enhanced).unwrap().scale_percent,
+            200
+        );
 
         surface.set_mode(CaptureMode::Studio);
         surface.select_route(ScalingRoute::CapturedSize);
@@ -2216,16 +2434,29 @@ mod tests {
         assert_eq!(surface.written_height(1920, 4000), 4320);
         assert_eq!(surface.written_height(1921, 1081) % 2, 0);
         assert_eq!(
-            routes.limits(ScalingRoute::Adaptive).unwrap().output_height(1920, 9999),
+            routes
+                .limits(ScalingRoute::Adaptive)
+                .unwrap()
+                .output_height(1920, 9999),
             2160
         );
-        assert_eq!(routes.limits(ScalingRoute::CapturedSize).unwrap().output_height(1921, 0) % 2, 0);
+        assert_eq!(
+            routes
+                .limits(ScalingRoute::CapturedSize)
+                .unwrap()
+                .output_height(1921, 0)
+                % 2,
+            0
+        );
     }
 
     #[test]
     fn the_arming_switch_decides_whether_a_capture_follows_its_source() {
         let mut surface = CaptureSurface::new().unwrap();
-        assert!(surface.armed(), "the automatic mode holds the capture armed");
+        assert!(
+            surface.armed(),
+            "the automatic mode holds the capture armed"
+        );
         surface.set_mode(CaptureMode::Studio);
         assert!(!surface.armed());
         assert_eq!(surface.toggle_arming(), true);
@@ -2267,7 +2498,11 @@ mod tests {
     #[test]
     fn the_frame_clock_measures_rather_than_assumes() {
         let mut clock = FrameClock::from_frame_rate(30, 5, 60);
-        assert_eq!(clock.measured_frames_per_second(), None, "a rate before a whole second is measured");
+        assert_eq!(
+            clock.measured_frames_per_second(),
+            None,
+            "a rate before a whole second is measured"
+        );
         assert!(!clock.note(Duration::ZERO));
         assert!(!clock.note(Duration::from_millis(33)));
         assert!(!clock.note(Duration::from_millis(66)));
@@ -2286,7 +2521,9 @@ mod tests {
         for index in 0..33u64 {
             steady.note(Duration::from_millis(index * 33));
         }
-        let measured = steady.measured_frames_per_second().expect("a measured rate");
+        let measured = steady
+            .measured_frames_per_second()
+            .expect("a measured rate");
         assert!((28.0..32.0).contains(&measured), "measured {measured}");
         assert_eq!(steady.overruns(), 0);
     }
@@ -2319,9 +2556,21 @@ mod tests {
         for (index, (label, _)) in values.iter().enumerate() {
             assert_eq!(field_label(&declared[index]), Some(label.as_str()));
         }
-        assert_eq!(values[0], ("Source".to_owned(), surface.sources().selected().unwrap().to_owned()));
-        assert_eq!(values[1], ("Frame rate".to_owned(), "Not measured".to_owned()));
-        assert_eq!(values[4], ("Peak level".to_owned(), "Not measured".to_owned()));
+        assert_eq!(
+            values[0],
+            (
+                "Source".to_owned(),
+                surface.sources().selected().unwrap().to_owned()
+            )
+        );
+        assert_eq!(
+            values[1],
+            ("Frame rate".to_owned(), "Not measured".to_owned())
+        );
+        assert_eq!(
+            values[4],
+            ("Peak level".to_owned(), "Not measured".to_owned())
+        );
 
         surface.start(Duration::ZERO);
         surface.note_frame(Duration::from_millis(33));
@@ -2335,7 +2584,11 @@ mod tests {
         let line = surface.status_line();
         assert!(line.contains("Source"), "{line}");
         assert!(line.contains("Peak level -3 dB"), "{line}");
-        assert!(surface.announcement().starts_with("Capturing from "), "{}", surface.announcement());
+        assert!(
+            surface.announcement().starts_with("Capturing from "),
+            "{}",
+            surface.announcement()
+        );
     }
 
     #[test]
@@ -2352,7 +2605,11 @@ mod tests {
         let line = surface.choice_line();
         assert!(line.contains("Automatic capture"), "{line}");
         assert!(line.contains("overridden"), "{line}");
-        assert!(surface.announcement().starts_with("Capture is armed"), "{}", surface.announcement());
+        assert!(
+            surface.announcement().starts_with("Capture is armed"),
+            "{}",
+            surface.announcement()
+        );
     }
 
     #[test]
@@ -2363,7 +2620,10 @@ mod tests {
             "Capture board".to_owned(),
             "Second board".to_owned(),
         ];
-        assert_eq!(surface.rescan_sources(attached.clone()), Some(attached[0].clone().as_str()));
+        assert_eq!(
+            surface.rescan_sources(attached.clone()),
+            Some(attached[0].clone().as_str())
+        );
         // The source list, the previous control and the next control each move
         // the selection the way their declared commands say.
         assert!(surface.select_source("Capture board"));
@@ -2393,7 +2653,10 @@ mod tests {
         assert_eq!(meter.channels(), 2);
         assert_eq!(meter.label(0), Some("Left"));
         assert_eq!(meter.label(1), Some("Right"));
-        assert!(surface.reading().is_none(), "no reading before one is taken");
+        assert!(
+            surface.reading().is_none(),
+            "no reading before one is taken"
+        );
 
         let reading = surface.note_levels(Duration::ZERO, -6., -9.);
         assert!(reading.levels[0] > reading.levels[1]);
@@ -2410,11 +2673,15 @@ mod tests {
         // An unknown field is an authoring error, so a declaration carrying one
         // is refused rather than drawn with a value it cannot produce.
         let broken = restamped(VIEWPORT_SOURCE, "\"frames\",", "\"frames\", \"unknown\",");
-        let declaration =
-            parse(&broken, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-                .expect("a restamped declaration still parses");
-        let error = check_status_fields(&declaration)
-            .expect_err("an unreported status field is refused");
+        let declaration = parse(
+            &broken,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .expect("a restamped declaration still parses");
+        let error =
+            check_status_fields(&declaration).expect_err("an unreported status field is refused");
         assert!(error.contains("unknown"), "{error}");
     }
 
@@ -2459,16 +2726,18 @@ mod tests {
                 // The parse already checked the shape; here the identifiers are
                 // checked to be distinct across the two declarations.
                 assert!(!node.id.is_empty());
-                assert!(node.id.starts_with("widget.")
-                    || node.id.starts_with("scene.")
-                    || node.id.starts_with("media.")
-                    || node.id.starts_with("overlays.")
-                    || node.id.starts_with("controls.")
-                    || node.id.starts_with("status.")
-                    || node.id.starts_with("content.")
-                    || node.id.starts_with("decoration.")
-                    || node.id.starts_with("control.")
-                    || node.id.starts_with("action."));
+                assert!(
+                    node.id.starts_with("widget.")
+                        || node.id.starts_with("scene.")
+                        || node.id.starts_with("media.")
+                        || node.id.starts_with("overlays.")
+                        || node.id.starts_with("controls.")
+                        || node.id.starts_with("status.")
+                        || node.id.starts_with("content.")
+                        || node.id.starts_with("decoration.")
+                        || node.id.starts_with("control.")
+                        || node.id.starts_with("action.")
+                );
             }
         }
     }

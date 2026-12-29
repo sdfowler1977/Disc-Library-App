@@ -126,7 +126,15 @@ impl Deinterlacer {
     ///
     /// The first picture given has no picture before it, so nothing comes
     /// back until the second one arrives.
-    pub fn push(&mut self, y: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>, width: usize, height: usize, top_first: bool) -> Option<Deinterlaced> {
+    pub fn push(
+        &mut self,
+        y: Vec<u8>,
+        cb: Vec<u8>,
+        cr: Vec<u8>,
+        width: usize,
+        height: usize,
+        top_first: bool,
+    ) -> Option<Deinterlaced> {
         self.push_adaptive(y, cb, cr, width, height, top_first, false)
     }
 
@@ -229,27 +237,69 @@ impl Deinterlacer {
                 let mut y = vec![0u8; w * h * 2];
                 let (top, bottom) = y.split_at_mut(w * h);
                 bob_plane(
-                    &previous.y, &next.y, w, h, self.parity, top_first, true, top,
+                    &previous.y,
+                    &next.y,
+                    w,
+                    h,
+                    self.parity,
+                    top_first,
+                    true,
+                    top,
                 );
                 bob_plane(
-                    &previous.y, &next.y, w, h, self.parity, top_first, false, bottom,
+                    &previous.y,
+                    &next.y,
+                    w,
+                    h,
+                    self.parity,
+                    top_first,
+                    false,
+                    bottom,
                 );
                 let (cw, ch) = (w / 2, h / 2);
                 let mut cb = vec![0u8; cw * ch * 2];
                 let (cb_top, cb_bottom) = cb.split_at_mut(cw * ch);
                 bob_plane(
-                    &previous.cb, &next.cb, cw, ch, self.parity, top_first, true, cb_top,
+                    &previous.cb,
+                    &next.cb,
+                    cw,
+                    ch,
+                    self.parity,
+                    top_first,
+                    true,
+                    cb_top,
                 );
                 bob_plane(
-                    &previous.cb, &next.cb, cw, ch, self.parity, top_first, false, cb_bottom,
+                    &previous.cb,
+                    &next.cb,
+                    cw,
+                    ch,
+                    self.parity,
+                    top_first,
+                    false,
+                    cb_bottom,
                 );
                 let mut cr = vec![0u8; cw * ch * 2];
                 let (cr_top, cr_bottom) = cr.split_at_mut(cw * ch);
                 bob_plane(
-                    &previous.cr, &next.cr, cw, ch, self.parity, top_first, true, cr_top,
+                    &previous.cr,
+                    &next.cr,
+                    cw,
+                    ch,
+                    self.parity,
+                    top_first,
+                    true,
+                    cr_top,
                 );
                 bob_plane(
-                    &previous.cr, &next.cr, cw, ch, self.parity, top_first, false, cr_bottom,
+                    &previous.cr,
+                    &next.cr,
+                    cw,
+                    ch,
+                    self.parity,
+                    top_first,
+                    false,
+                    cr_bottom,
                 );
                 Deinterlaced {
                     y,
@@ -398,18 +448,16 @@ mod tests {
     use super::*;
 
     fn picture(value: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        (
-            vec![value; 4 * 4],
-            vec![128; 2 * 2],
-            vec![128; 2 * 2],
-        )
+        (vec![value; 4 * 4], vec![128; 2 * 2], vec![128; 2 * 2])
     }
 
     #[test]
     fn a_still_picture_keeps_its_first_field_and_rebuilds_the_second() {
         let mut deinterlacer = Deinterlacer::new(Parity::Auto);
         let (y, cb, cr) = picture(60);
-        assert!(deinterlacer.push(y.clone(), cb.clone(), cr.clone(), 4, 4, true).is_none());
+        assert!(deinterlacer
+            .push(y.clone(), cb.clone(), cr.clone(), 4, 4, true)
+            .is_none());
         let (y2, cb2, cr2) = picture(60);
         let out = deinterlacer
             .push(y2, cb2, cr2, 4, 4, true)
@@ -417,7 +465,10 @@ mod tests {
         // The even lines are the ones that were recorded.
         for line in 0..4 {
             for column in 0..4 {
-                assert_eq!(out.y[line * 4 + column], if line % 2 == 0 { 60 } else { 60 });
+                assert_eq!(
+                    out.y[line * 4 + column],
+                    if line % 2 == 0 { 60 } else { 60 }
+                );
             }
         }
         assert_eq!(out.width, 4);
@@ -580,7 +631,8 @@ mod tests {
         // 9 = 76, steadied by the space-time midpoint 130 to (3*76 + 130 + 2)
         // / 4 = 90. The inverted branch returned the temporal side, 130.
         assert_eq!(
-            out.y[1 * 8 + 2], 90,
+            out.y[1 * 8 + 2],
+            90,
             "the edge-directed estimate, not the temporal side"
         );
         // Where the pictures agree the recorded second field is kept.
@@ -598,8 +650,7 @@ mod tests {
                 interlaced[line * 4 + column] = if line % 2 == 0 { 100 } else { 200 };
             }
         }
-        let mut deinterlacer =
-            Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
+        let mut deinterlacer = Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
         let mut outputs: Vec<Deinterlaced> = Vec::new();
         assert!(deinterlacer
             .push(interlaced.clone(), vec![128; 4], vec![128; 4], 4, 4, true)
@@ -656,8 +707,7 @@ mod tests {
                 interlaced[line * 4 + column] = if line % 2 == 0 { 100 } else { 200 };
             }
         }
-        let mut deinterlacer =
-            Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
+        let mut deinterlacer = Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
         assert!(deinterlacer
             .push(interlaced.clone(), vec![128; 4], vec![128; 4], 4, 4, true)
             .is_none());
@@ -684,18 +734,45 @@ mod tests {
         }
         let mut deint = Deinterlacer::new(Parity::Auto);
         assert!(deint
-            .push_adaptive(frame_a.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .push_adaptive(
+                frame_a.clone(),
+                vec![128; 4],
+                vec![128; 4],
+                4,
+                4,
+                true,
+                true
+            )
             .is_none());
         // Frame A was progressive -> returned bit-exact untouched even though Frame B moved!
         let out_prog = deint
-            .push_adaptive(frame_b.clone(), vec![128; 4], vec![128; 4], 4, 4, true, false)
+            .push_adaptive(
+                frame_b.clone(),
+                vec![128; 4],
+                vec![128; 4],
+                4,
+                4,
+                true,
+                false,
+            )
             .expect("progressive frame emitted");
         assert_eq!(out_prog.y, frame_a, "progressive frame must pass untouched");
         // Frame B was interlaced -> deinterlaced against moving Frame A!
         let out_inter = deint
-            .push_adaptive(frame_a.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
+            .push_adaptive(
+                frame_a.clone(),
+                vec![128; 4],
+                vec![128; 4],
+                4,
+                4,
+                true,
+                true,
+            )
             .expect("interlaced frame emitted");
-        assert_ne!(out_inter.y, frame_b, "moving interlaced frame must be deinterlaced");
+        assert_ne!(
+            out_inter.y, frame_b,
+            "moving interlaced frame must be deinterlaced"
+        );
         // Final held progressive frame passes untouched on flush.
         let out_last = deint.flush().expect("flush");
         assert_eq!(out_last.y, frame_a);

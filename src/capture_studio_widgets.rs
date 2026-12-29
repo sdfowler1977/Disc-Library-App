@@ -86,8 +86,11 @@ pub const STREAM_DECK_PAD_WIDGET: &str = MACRO_PAD_WIDGET;
 pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
     concat!("design", "/widgets/widget.disc-library.macro-pad.dzv3");
 /// The macro pad declaration, embedded at build time.
-pub const STREAM_DECK_PAD_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.macro-pad.dzv3"));
+pub const STREAM_DECK_PAD_SOURCE: &str = include_str!(concat!(
+    "../",
+    "design",
+    "/widgets/widget.disc-library.macro-pad.dzv3"
+));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 14] = [
@@ -604,7 +607,8 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
         });
     }
     let id = expect_str(document, "id")?;
-    if id != widget && !(widget == MACRO_PAD_WIDGET && id == legacy_compat::LEGACY_MACRO_PAD_WIDGET) {
+    if id != widget && !(widget == MACRO_PAD_WIDGET && id == legacy_compat::LEGACY_MACRO_PAD_WIDGET)
+    {
         return Err(BindingError::Field {
             field: "id".to_owned(),
             message: format!("expected {widget:?}"),
@@ -642,11 +646,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {expected_host_id:?}"),
         });
     }
-    let expected_host_fmt = if is_v3 {
-        HOST_FORMAT
-    } else {
-        "widget.host"
-    };
+    let expected_host_fmt = if is_v3 { HOST_FORMAT } else { "widget.host" };
     if expect_str(host, "format")? != expected_host_fmt {
         return Err(BindingError::Field {
             field: "host_contract.format".to_owned(),
@@ -1555,8 +1555,7 @@ impl ClipReceipt {
             ),
             None => format!(
                 "Requested {} s ({} pkts)",
-                self.requested_seconds,
-                self.packet_count
+                self.requested_seconds, self.packet_count
             ),
         }
     }
@@ -1573,8 +1572,7 @@ impl ClipReceipt {
             ),
             None => format!(
                 "last clip req {} s ({} pkts)",
-                self.requested_seconds,
-                self.packet_count
+                self.requested_seconds, self.packet_count
             ),
         }
     }
@@ -1702,9 +1700,8 @@ impl CaptureStudioState {
         let trimmed = url.into();
         let trimmed = trimmed.trim();
         if !trimmed.is_empty() {
-            crate::web_page::scene_source_request(trimmed, 0, 0, None).map_err(|message| {
-                BindingError::Engine { message }
-            })?;
+            crate::web_page::scene_source_request(trimmed, 0, 0, None)
+                .map_err(|message| BindingError::Engine { message })?;
         }
         self.web_page_url = trimmed.to_owned();
         Ok(())
@@ -3023,12 +3020,9 @@ fn run_widget_command(
                     let spec = if let Some(param) = parameter.filter(|s| !s.trim().is_empty()) {
                         param.to_owned()
                     } else {
-                        let url = object
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                "the command needs the web page url or parameter".to_owned()
-                            })?;
+                        let url = object.get("url").and_then(|v| v.as_str()).ok_or_else(|| {
+                            "the command needs the web page url or parameter".to_owned()
+                        })?;
                         let mut cfg = serde_json::Map::new();
                         let mut has_extra = false;
                         cfg.insert("url".to_owned(), json!(url));

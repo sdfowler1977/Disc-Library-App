@@ -24,7 +24,9 @@ use crate::memory_budget::{BudgetPolicy, DispatchLease, ResourceMode};
 
 use super::cfr;
 use super::legacy_source::{detect_ingest_kind, IngestSourceKind, LegacyAudioStream, LegacyIndex};
-use super::mkv_source::{read_frame_into, read_frame_slice_into, IndexedMkvFrame, IndexedMkvTrack, MkvIndex};
+use super::mkv_source::{
+    read_frame_into, read_frame_slice_into, IndexedMkvFrame, IndexedMkvTrack, MkvIndex,
+};
 use super::{IngestRequest, R};
 
 /// Default streaming block length in audio frames per channel.
@@ -216,7 +218,10 @@ pub fn audio_streaming_working_bytes(
     let ch = channels.max(1) as u64;
     let frames = block_frames.max(1) as u64;
     // TimelineAligner pending buffer + decoded interleaved chunk buffer (f32).
-    let pcm_buffers = frames.saturating_mul(ch).saturating_mul(4).saturating_mul(2);
+    let pcm_buffers = frames
+        .saturating_mul(ch)
+        .saturating_mul(4)
+        .saturating_mul(2);
     // MOV PCM encoding scratch (up to 3 bytes/sample).
     let mov_scratch = if movie_count > 0 {
         frames.saturating_mul(ch).saturating_mul(3)
@@ -299,8 +304,13 @@ fn negotiate_audio_stream_reservation(
     }
     let mut last_err = String::new();
     for block_frames in candidates {
-        let working =
-            audio_streaming_working_bytes(channels, block_frames, layout, movie_count, packet_bytes);
+        let working = audio_streaming_working_bytes(
+            channels,
+            block_frames,
+            layout,
+            movie_count,
+            packet_bytes,
+        );
         match reserve_for_policy(policy, working, "audio streaming") {
             Ok(lease) => return Ok((block_frames, lease)),
             Err(err) => last_err = err,
@@ -609,12 +619,7 @@ impl<'a> Mp4AudioStream<'a> {
             track.name.clone()
         };
         let language = String::from_utf8_lossy(&track.language).to_string();
-        let max_packet_bytes = track
-            .sizes
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0) as usize;
+        let max_packet_bytes = track.sizes.iter().copied().max().unwrap_or(0) as usize;
         let media_timescale = if track.timescale > 0 {
             track.timescale
         } else {
@@ -670,7 +675,8 @@ impl<'a> Mp4AudioStream<'a> {
                 media_start_ticks: track.media_start,
                 media_timescale,
                 start_delay_ms: track.start_delay_ms,
-                max_packet_bytes: (STREAM_BLOCK_FRAMES * frame_bytes).min(max_packet_bytes.max(frame_bytes)),
+                max_packet_bytes: (STREAM_BLOCK_FRAMES * frame_bytes)
+                    .min(max_packet_bytes.max(frame_bytes)),
             };
             return Ok(Self {
                 track,
@@ -795,7 +801,8 @@ impl<'a> Mp4AudioStream<'a> {
                             let mut hdr = vec![0u8; take];
                             file.read_exact(&mut hdr)
                                 .map_err(|e| format!("Read AC-3 header: {e}"))?;
-                            if let Some(info) = crate::media_pipeline::ac3::parse_frame_header(&hdr) {
+                            if let Some(info) = crate::media_pipeline::ac3::parse_frame_header(&hdr)
+                            {
                                 self.meta.sample_rate = info.sample_rate.max(1);
                                 self.meta.channels = usize::from(info.channels.max(1));
                             }
@@ -1069,7 +1076,11 @@ impl<'a> MkvAudioStream<'a> {
         };
         let language = String::from_utf8_lossy(&track.language).to_string();
         let first_pts_ns = frames.iter().map(|f| f.pts_ns).min().unwrap_or(0);
-        let max_packet_bytes = frames.iter().map(|f| f.byte_len as usize).max().unwrap_or(0);
+        let max_packet_bytes = frames
+            .iter()
+            .map(|f| f.byte_len as usize)
+            .max()
+            .unwrap_or(0);
 
         match track.codec_id.as_str() {
             "A_PCM/INT/LIT" => {
@@ -1439,12 +1450,7 @@ struct TimelineAligner {
 }
 
 impl TimelineAligner {
-    fn new(
-        channels: usize,
-        target_frames: u64,
-        offset_samples: i64,
-        block_frames: usize,
-    ) -> Self {
+    fn new(channels: usize, target_frames: u64, offset_samples: i64, block_frames: usize) -> Self {
         let channels = channels.max(1);
         let block_frames = block_frames.max(1);
         let leading_silence_frames = (offset_samples.max(0) as u64).min(target_frames);
@@ -1466,10 +1472,7 @@ impl TimelineAligner {
             .saturating_sub(self.emitted_frames.saturating_add(pending_frames))
     }
 
-    fn emit_leading_silence(
-        &mut self,
-        sink: &mut impl FnMut(&[f32]) -> R<()>,
-    ) -> R<()> {
+    fn emit_leading_silence(&mut self, sink: &mut impl FnMut(&[f32]) -> R<()>) -> R<()> {
         let mut silence = self.leading_silence_frames;
         self.leading_silence_frames = 0;
         let zeros = vec![0.0f32; self.block_frames * self.channels];
@@ -1524,11 +1527,7 @@ impl TimelineAligner {
         Ok(())
     }
 
-    fn push_ready(
-        &mut self,
-        mut slice: &[f32],
-        sink: &mut impl FnMut(&[f32]) -> R<()>,
-    ) -> R<()> {
+    fn push_ready(&mut self, mut slice: &[f32], sink: &mut impl FnMut(&[f32]) -> R<()>) -> R<()> {
         let block_samples = self.block_frames * self.channels;
         while !slice.is_empty() {
             let space = block_samples.saturating_sub(self.pending.len());
@@ -1558,7 +1557,12 @@ pub fn build_wav_header(
     channels: usize,
     samples_per_channel: u64,
 ) -> R<(Vec<u8>, u64, bool)> {
-    build_wav_header_with_riff_limit(sample_rate, channels, samples_per_channel, MAX_RIFF_DATA_BYTES)
+    build_wav_header_with_riff_limit(
+        sample_rate,
+        channels,
+        samples_per_channel,
+        MAX_RIFF_DATA_BYTES,
+    )
 }
 
 /// Build a 24-bit WAV header using an explicit RIFF payload threshold so large
@@ -1575,7 +1579,9 @@ pub fn build_wav_header_with_riff_limit(
     let data_bytes = samples_per_channel
         .checked_mul(u64::from(channels_u16))
         .and_then(|n| n.checked_mul(bytes_per_sample))
-        .ok_or_else(|| "premiere_ingest: stem payload size overflows 64-bit addressing".to_owned())?;
+        .ok_or_else(|| {
+            "premiere_ingest: stem payload size overflows 64-bit addressing".to_owned()
+        })?;
     let pad = data_bytes & 1;
     let block_align = u16::try_from(u32::from(channels_u16) * 3)
         .map_err(|_| "premiere_ingest: stem block align exceeds WAV header range".to_owned())?;
@@ -1613,10 +1619,12 @@ pub fn build_wav_header_with_riff_limit(
         let riff_size_64 = 72u64
             .checked_add(data_bytes)
             .and_then(|n| n.checked_add(pad))
-            .ok_or_else(|| "premiere_ingest: RF64 RIFF size overflows 64-bit addressing".to_owned())?;
-        let total_bytes = 8u64
-            .checked_add(riff_size_64)
-            .ok_or_else(|| "premiere_ingest: RF64 file size overflows 64-bit addressing".to_owned())?;
+            .ok_or_else(|| {
+                "premiere_ingest: RF64 RIFF size overflows 64-bit addressing".to_owned()
+            })?;
+        let total_bytes = 8u64.checked_add(riff_size_64).ok_or_else(|| {
+            "premiere_ingest: RF64 file size overflows 64-bit addressing".to_owned()
+        })?;
         let mut header = Vec::with_capacity(80);
         header.extend_from_slice(b"RF64");
         header.extend_from_slice(&u32::MAX.to_le_bytes());

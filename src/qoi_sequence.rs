@@ -457,7 +457,8 @@ impl QoiEncoder {
                 && (-8..=7).contains(&blue_green)
             {
                 self.body.push(OP_LUMA | ((green + 32) as u8));
-                self.body.push((((red_green + 8) as u8) << 4) | ((blue_green + 8) as u8));
+                self.body
+                    .push((((red_green + 8) as u8) << 4) | ((blue_green + 8) as u8));
                 return;
             }
             self.body.push(OP_RGB);
@@ -552,7 +553,9 @@ pub fn frame_file_name(name: &str, number: u64, width: u32) -> String {
 /// Check that a name may be used for a file inside the output folder.
 fn validate_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
-        return Err(format!("{OPERATION_NAME}: needs a name for the written files"));
+        return Err(format!(
+            "{OPERATION_NAME}: needs a name for the written files"
+        ));
     }
     if name.contains('/') || name.contains('\\') || name.contains('\0') {
         return Err(format!(
@@ -741,9 +744,10 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
                 if reel_of.contains_key(reel) {
                     continue;
                 }
-                let reel_reader = PrecisionVideoReader::open(path, READ_CACHE_FRAMES).map_err(|e| {
-                    format!("{OPERATION_NAME}: cannot read the source of the reel {reel}: {e}")
-                })?;
+                let reel_reader =
+                    PrecisionVideoReader::open(path, READ_CACHE_FRAMES).map_err(|e| {
+                        format!("{OPERATION_NAME}: cannot read the source of the reel {reel}: {e}")
+                    })?;
                 reel_of.insert(reel.clone(), readers.len());
                 readers.push(reel_reader);
             }
@@ -842,13 +846,16 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             }
         }
         let bytes = encoder.finish();
-        let number = options.number_start.checked_add(index as u64).ok_or_else(|| {
-            format!(
+        let number = options
+            .number_start
+            .checked_add(index as u64)
+            .ok_or_else(|| {
+                format!(
                 "{OPERATION_NAME}: frame numbering from {} overflows the largest frame number {}",
                 options.number_start,
                 u64::MAX
             )
-        })?;
+            })?;
         let file_name = frame_file_name(&options.name, number, options.number_width);
         if file_name.len() > MAX_FILE_NAME {
             return Err(format!(
@@ -856,12 +863,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             ));
         }
         let path = options.output.join(&file_name);
-        std::fs::write(&path, &bytes).map_err(|e| {
-            format!(
-                "{OPERATION_NAME}: cannot write {}: {e}",
-                path.display()
-            )
-        })?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;
         bytes_written = bytes_written.saturating_add(bytes.len() as u64);
         if first_file.is_empty() {
             first_file = file_name.clone();
@@ -924,9 +927,9 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
 /// A field the caller left out, left null or left blank carries the default.
 fn whole_number(request: &Value, key: &str, default: u64) -> Result<u64, String> {
     match request.get(key) {
-        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
-            format!("{OPERATION_NAME}: {key} must be a whole number")
-        }),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be a whole number")),
         Some(Value::String(text)) if text.trim().is_empty() => Ok(default),
         Some(Value::Null) | None => Ok(default),
         Some(_) => Err(format!("{OPERATION_NAME}: {key} must be a whole number")),
@@ -981,7 +984,9 @@ fn reel_sources(request: &Value) -> Result<Vec<(String, PathBuf)>, String> {
     };
     for row in rows {
         let Some(reel) = row.get("reel").and_then(Value::as_str) else {
-            return Err(format!("{OPERATION_NAME}: every source names the reel it draws from"));
+            return Err(format!(
+                "{OPERATION_NAME}: every source names the reel it draws from"
+            ));
         };
         let Some(path) = row.get("path").and_then(Value::as_str) else {
             return Err(format!(

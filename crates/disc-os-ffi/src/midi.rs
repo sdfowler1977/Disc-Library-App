@@ -50,7 +50,9 @@ pub struct MidiInput {
 impl MidiInput {
     /// Opens a published input port for reading.
     pub fn open(port: &str) -> Result<Self, String> {
-        Ok(Self { inner: platform::Input::open(port)? })
+        Ok(Self {
+            inner: platform::Input::open(port)?,
+        })
     }
 
     /// Reads the bytes that arrived within the window.
@@ -70,7 +72,9 @@ pub struct MidiOutput {
 impl MidiOutput {
     /// Opens a published output port for writing.
     pub fn open(port: &str) -> Result<Self, String> {
-        Ok(Self { inner: platform::Output::open(port)? })
+        Ok(Self {
+            inner: platform::Output::open(port)?,
+        })
     }
 
     /// Writes raw MIDI bytes to the port.

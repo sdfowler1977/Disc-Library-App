@@ -197,8 +197,7 @@ fn ihdr_field(path: &Path, offset: usize) -> u8 {
 /// The product's own decoder reads one written PNG.
 fn decode(path: &Path) -> J2kImage {
     let bytes = file_bytes(path);
-    decode_png(&bytes)
-        .unwrap_or_else(|e| panic!("{} decodes as PNG: {e}", path.display()))
+    decode_png(&bytes).unwrap_or_else(|e| panic!("{} decodes as PNG: {e}", path.display()))
 }
 
 /// One component of a decoded image.
@@ -248,7 +247,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -260,7 +261,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -741,7 +744,11 @@ fn a_source_without_alpha_exports_rgb_by_default() {
     assert_png_signature(&path);
     assert_eq!(ihdr_field(&path, 25), 2, "the file is RGB");
     let image = decode(&path);
-    assert_eq!(image.components.len(), 3, "the export carries no alpha plane");
+    assert_eq!(
+        image.components.len(),
+        3,
+        "the export carries no alpha plane"
+    );
     for index in 0..3 {
         assert_eq!(component(&image, index).bit_depth, 16);
         assert_eq!(
@@ -842,10 +849,7 @@ fn a_bad_value_is_refused_without_writing_a_file() {
             json!({"source": source.to_string_lossy(), "output": "out", "bogus": true}),
             "bogus",
         ),
-        (
-            json!({"output": "out"}),
-            "source",
-        ),
+        (json!({"output": "out"}), "source"),
     ];
 
     for (index, (request, needle)) in cases.into_iter().enumerate() {
@@ -929,7 +933,11 @@ fn the_settings_registry_carries_the_operation() {
     assert_eq!(report["colour_type"], json!("rgb"));
     assert_eq!(report["bit_depth"], json!(8));
     let image = decode(&output.join("frame_00000.png"));
-    assert_eq!(image.components.len(), 3, "the saved RGB setting took effect");
+    assert_eq!(
+        image.components.len(),
+        3,
+        "the saved RGB setting took effect"
+    );
     assert_eq!(component(&image, 0).bit_depth, 8);
 
     // The filter, the interlacing, the pattern and the rate are saved too.
@@ -937,7 +945,13 @@ fn the_settings_registry_carries_the_operation() {
     assert_eq!(answer["key"], json!("png_sequence.row_filter"));
     let answer = cli_ok(&data, &["--settings-set", "png_sequence.interlace=adam7"]);
     assert_eq!(answer["key"], json!("png_sequence.interlace"));
-    let answer = cli_ok(&data, &["--settings-set", "png_sequence.name_pattern=seq_{index}.png"]);
+    let answer = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "png_sequence.name_pattern=seq_{index}.png",
+        ],
+    );
     assert_eq!(answer["key"], json!("png_sequence.name_pattern"));
     let answer = cli_ok(&data, &["--settings-set", "png_sequence.frame_rate=30"]);
     assert_eq!(answer["key"], json!("png_sequence.frame_rate"));
@@ -987,7 +1001,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -1009,7 +1024,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -1040,7 +1057,9 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
         stream
             .write_all(payload.as_bytes())
             .expect("the request body is sent");
@@ -1061,7 +1080,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -1086,7 +1108,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -1118,7 +1143,9 @@ fn the_served_surface_exports_a_png_sequence() {
         .cloned()
         .expect("the operation is published");
     assert!(
-        tool["description"].as_str().is_some_and(|text| !text.is_empty()),
+        tool["description"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
         "the tool carries its description"
     );
     let properties = &tool["inputSchema"]["properties"];
@@ -1206,7 +1233,9 @@ fn the_served_surface_exports_a_png_sequence() {
         }
     }));
     assert!(
-        code >= 400 || refusal.get("error").is_some() || refusal["result"]["isError"] == json!(true),
+        code >= 400
+            || refusal.get("error").is_some()
+            || refusal["result"]["isError"] == json!(true),
         "the refused request fails cleanly: {refusal}"
     );
 }
@@ -1269,7 +1298,9 @@ fn extreme_frame_rate_returns_scoped_error_over_cli_and_rpc_without_blocking_oth
             }
         }));
         assert!(
-            code >= 400 || reply.get("error").is_some() || reply["result"]["isError"] == json!(true),
+            code >= 400
+                || reply.get("error").is_some()
+                || reply["result"]["isError"] == json!(true),
             "request {id} must fail cleanly with a scoped error: code={code} reply={reply}"
         );
     }
@@ -1340,7 +1371,12 @@ fn read_cache_frames_is_configurable_via_cli_settings_and_resource_modes() {
     .to_string();
     let std_report = cli_ok(
         &data,
-        &["--memory-budget-mode", "standard", "--png-sequence", &std_payload],
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--png-sequence",
+            &std_payload,
+        ],
     );
     assert_eq!(std_report["read_cache_frames"], json!(4));
 
@@ -1352,7 +1388,12 @@ fn read_cache_frames_is_configurable_via_cli_settings_and_resource_modes() {
     .to_string();
     let perf_report = cli_ok(
         &data,
-        &["--memory-budget-mode", "performance", "--png-sequence", &perf_payload],
+        &[
+            "--memory-budget-mode",
+            "performance",
+            "--png-sequence",
+            &perf_payload,
+        ],
     );
     assert_eq!(perf_report["read_cache_frames"], json!(16));
 

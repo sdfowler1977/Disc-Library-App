@@ -287,7 +287,9 @@ impl Drop for AtomicFileStager {
 pub(crate) fn reject_path_traversal(path: &Path, label: &str) -> Result<(), String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(format!("{label} path must not be empty or contain NUL bytes"));
+        return Err(format!(
+            "{label} path must not be empty or contain NUL bytes"
+        ));
     }
     if path
         .components()
@@ -313,8 +315,8 @@ pub(crate) fn reject_cue_reference_escape(name: &str, role: &str) -> Result<(), 
             .chars()
             .any(|c| c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control());
     let mut comps = Path::new(name).components();
-    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
-        && comps.next().is_none();
+    let single_normal =
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
     if !invalid_chars && single_normal {
         Ok(())
     } else {
@@ -371,16 +373,18 @@ pub(crate) fn resolve_contained_cue_reference(
 
 /// Validate a directory-only authoring target (`author_dvd`, `author_bdmv`),
 /// rejecting `..` traversal, spoofed file extensions, and pre-existing paths.
-pub(crate) fn validate_directory_output_path(
-    path: &Path,
-    action_name: &str,
-) -> Result<(), String> {
+pub(crate) fn validate_directory_output_path(path: &Path, action_name: &str) -> Result<(), String> {
     reject_path_traversal(path, "output")?;
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("Invalid {action_name} output directory path {}", path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "Invalid {action_name} output directory path {}",
+                path.display()
+            )
+        })?;
     if name == "." || name.ends_with('.') {
         return Err(format!(
             "{action_name} output directory path {} must not end with '.'",
@@ -635,8 +639,8 @@ pub struct VerifiedCddaReport {
 /// or raw 44.1 kHz 16-bit LE stereo PCM (`.pcm` / `.raw` / `.cdda`).
 pub fn decode_audio_file(path: &Path) -> Result<DecodedPcm, String> {
     reject_path_traversal(path, "source")?;
-    let bytes = fs::read(path)
-        .map_err(|e| format!("Cannot read audio input {}: {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("Cannot read audio input {}: {e}", path.display()))?;
     if bytes.is_empty() {
         return Err(format!("Audio input {} is empty", path.display()));
     }
@@ -731,13 +735,17 @@ pub fn decode_wav_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String>
     if channels == 0 || sample_rate == 0 {
         return Err(format!("WAV file {} is missing fmt chunk", path.display()));
     }
-    let data = data_slice.ok_or_else(|| format!("WAV file {} is missing data chunk", path.display()))?;
+    let data =
+        data_slice.ok_or_else(|| format!("WAV file {} is missing data chunk", path.display()))?;
     if data.is_empty() {
         return Err(format!("WAV file {} has empty audio data", path.display()));
     }
 
     let samples = match (fmt_tag, bits_per_sample) {
-        (1, 8) => data.iter().map(|&b| (f32::from(b) - 128.0) / 128.0).collect(),
+        (1, 8) => data
+            .iter()
+            .map(|&b| (f32::from(b) - 128.0) / 128.0)
+            .collect(),
         (1, 16) => {
             if data.len() % (2 * channels) != 0 {
                 return Err(format!("Misaligned 16-bit WAV data in {}", path.display()));
@@ -901,7 +909,10 @@ pub fn msf_to_frames(msf: &str) -> Result<u64, String> {
 }
 
 fn sanitize_cue_quote(s: &str) -> String {
-    s.replace('"', "'").replace(['\r', '\n'], " ").trim().to_owned()
+    s.replace('"', "'")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_owned()
 }
 
 /// Compute Red Book CD-Text CRC-16 (CRC-16/X.25 / CCITT inverted checkword over 16 bytes).
@@ -920,12 +931,7 @@ pub fn cdtext_crc16(pack16: &[u8; 16]) -> u16 {
     !crc
 }
 
-fn append_cdtext_packs(
-    packs: &mut Vec<[u8; 18]>,
-    pack_type: u8,
-    items: &[String],
-    seq: &mut u8,
-) {
+fn append_cdtext_packs(packs: &mut Vec<[u8; 18]>, pack_type: u8, items: &[String], seq: &mut u8) {
     let mut buf = [0u8; 12];
     let mut pos = 0usize;
     let mut current_track: u8 = 0;
@@ -1136,7 +1142,12 @@ pub fn master_audio_cdda(
         .write(true)
         .create_new(true)
         .open(&tmp_bin_path)
-        .map_err(|e| format!("Cannot create staged CD-DA bin {}: {e}", tmp_bin_path.display()))?;
+        .map_err(|e| {
+            format!(
+                "Cannot create staged CD-DA bin {}: {e}",
+                tmp_bin_path.display()
+            )
+        })?;
     let mut bin_hasher = Sha256::new();
     let mut cue_text = String::new();
 
@@ -1244,7 +1255,10 @@ pub fn master_audio_cdda(
         let index01_msf = frames_to_msf(start_frame);
         cue_text.push_str(&format!("  TRACK {track_num:02} AUDIO\n"));
         if !tr.title.trim().is_empty() {
-            cue_text.push_str(&format!("    TITLE \"{}\"\n", sanitize_cue_quote(&tr.title)));
+            cue_text.push_str(&format!(
+                "    TITLE \"{}\"\n",
+                sanitize_cue_quote(&tr.title)
+            ));
         }
         if !tr.performer.trim().is_empty() {
             cue_text.push_str(&format!(
@@ -1254,10 +1268,7 @@ pub fn master_audio_cdda(
         }
         if let Some(sw) = &tr.songwriter {
             if !sw.trim().is_empty() {
-                cue_text.push_str(&format!(
-                    "    SONGWRITER \"{}\"\n",
-                    sanitize_cue_quote(sw)
-                ));
+                cue_text.push_str(&format!("    SONGWRITER \"{}\"\n", sanitize_cue_quote(sw)));
             }
         }
         if let Some(isrc) = &tr.isrc {
@@ -1311,11 +1322,21 @@ pub fn master_audio_cdda(
         .write(true)
         .create_new(true)
         .open(&tmp_cue_path)
-        .map_err(|e| format!("Cannot create staged CUE sheet {}: {e}", tmp_cue_path.display()))?;
+        .map_err(|e| {
+            format!(
+                "Cannot create staged CUE sheet {}: {e}",
+                tmp_cue_path.display()
+            )
+        })?;
     cue_file
         .write_all(cue_text.as_bytes())
         .and_then(|()| cue_file.flush())
-        .map_err(|e| format!("Cannot write staged CUE sheet {}: {e}", tmp_cue_path.display()))?;
+        .map_err(|e| {
+            format!(
+                "Cannot write staged CUE sheet {}: {e}",
+                tmp_cue_path.display()
+            )
+        })?;
     drop(cue_file);
     let cue_sha256 = format!("{:x}", Sha256::digest(cue_text.as_bytes()));
 
@@ -1461,7 +1482,13 @@ pub fn verify_cdda_cue(cue_path: &Path) -> Result<VerifiedCddaReport, String> {
 /// Parse a verified Red Book `.cue` sheet into MMC-6 Session-At-Once track descriptors.
 pub fn parse_cdda_cue_burn_plan(
     cue_path: &Path,
-) -> Result<(VerifiedCddaReport, Vec<disc_os_ffi::optical_burn::CddaCueTrackEntry>), String> {
+) -> Result<
+    (
+        VerifiedCddaReport,
+        Vec<disc_os_ffi::optical_burn::CddaCueTrackEntry>,
+    ),
+    String,
+> {
     let report = verify_cdda_cue(cue_path)?;
     let text = fs::read_to_string(cue_path)
         .map_err(|e| format!("Cannot read CUE file {}: {e}", cue_path.display()))?;
@@ -1543,7 +1570,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let root = std::env::temp_dir().join(format!("cue-symlink-unit-{}", std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("cue-symlink-unit-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let cue_dir = root.join("cue");
             fs::create_dir_all(&cue_dir).unwrap();

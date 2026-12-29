@@ -2,10 +2,18 @@ use crate::{disc::*, media, queue::*};
 use std::{fs, path::Path, sync::mpsc};
 
 fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
-    if value.starts_with("--") { return Err("--weights requires a file path".into()); }
+    if value.starts_with("--") {
+        return Err("--weights requires a file path".into());
+    }
     let path = std::path::absolute(value).msg()?;
-    if !path.is_file() { return Err(format!("Weight file does not exist or is not a regular file: {}", path.display())); }
-    fs::File::open(&path).map_err(|e| format!("Cannot read weight file {}: {e}", path.display()))?;
+    if !path.is_file() {
+        return Err(format!(
+            "Weight file does not exist or is not a regular file: {}",
+            path.display()
+        ));
+    }
+    fs::File::open(&path)
+        .map_err(|e| format!("Cannot read weight file {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -33,7 +41,9 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
     ];
     for (index, value) in a.iter().enumerate() {
         let container = if value == "--capture-container" {
-            a.get(index + 1).filter(|next| !next.starts_with("--")).map(String::as_str)
+            a.get(index + 1)
+                .filter(|next| !next.starts_with("--"))
+                .map(String::as_str)
         } else {
             value.strip_prefix("--capture-container=")
         };
@@ -71,9 +81,9 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
             continue;
         }
         if idx > 0
-            && FLAGS
-                .iter()
-                .any(|(flag, _)| token.starts_with(flag) && token.as_bytes().get(flag.len()) == Some(&b'='))
+            && FLAGS.iter().any(|(flag, _)| {
+                token.starts_with(flag) && token.as_bytes().get(flag.len()) == Some(&b'=')
+            })
         {
             idx += 1;
             continue;
@@ -105,8 +115,9 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         disc_library::studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        disc_library::hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
+        disc_library::hdr_replay_widgets::validate_shipped_declarations().map_err(|e| {
+            format!("the shipped tone map and replay clip declarations drifted: {e}")
+        })?;
         crate::codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         crate::jpeg2000_widgets::validate_shipped_declaration()
@@ -126,8 +137,12 @@ pub fn cli(a: &[String]) -> R<String> {
     a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
-    if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
-    if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
+    if a.iter().any(|v| v == "--accel-probe") {
+        return crate::engine_cli::accelerator_probe(&a);
+    }
+    if a.iter().any(|v| v == "--accel-bench") {
+        return crate::engine_cli::accelerator_bench(&a);
+    }
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     if guided_dvd {
         a[1] = "--queen-dvd".into();
@@ -138,7 +153,11 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
-    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| {
+        name != "dvd_nav"
+            || a.get(2)
+                .is_some_and(|arg| arg.trim_start().starts_with('{'))
+    }) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
@@ -148,7 +167,8 @@ pub fn cli(a: &[String]) -> R<String> {
                 .is_ok_and(|value| value["action"] == "start");
         let watch_folder_stream = name == "watch_folder_auto_convert"
             && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
-                value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
+                value["action"] == "watch"
+                    && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
             });
         if watch_folder_stream {
             let resolved = crate::engine_cli::operation_input(name, &input, false)?;
@@ -162,8 +182,11 @@ pub fn cli(a: &[String]) -> R<String> {
         // The GNU startup thread on x86 Windows uses extended x87 precision.
         // Run loudness analysis with the same binary64 math environment as
         // the server and parallel track workers, including single-track files.
-        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
-            && name == "audio_loudness"
+        let result = if cfg!(all(
+            windows,
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        )) && name == "audio_loudness"
         {
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
@@ -177,7 +200,10 @@ pub fn cli(a: &[String]) -> R<String> {
         };
         if name == "per_app_audio" && result["recording"] == true {
             // A one-shot process must retain the endpoint and writer until interruption.
-            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+            return crate::per_app_audio::wait_for_console(
+                result["label"].as_str().ok_or("Missing track label")?,
+            )
+            .map(|r| r.to_string());
         }
         if name == "desktop_audio_loopback" && result["running"] == true {
             // A one-shot CLI process cannot leave a process-local worker alive after exit:
@@ -976,13 +1002,19 @@ mod capture_test_validation_tests {
     fn capture_test_duration_defaults_and_honors_positive_seconds() {
         assert_eq!(capture_test_duration(None).unwrap(), 2);
         assert_eq!(capture_test_duration(Some("31")).unwrap(), 31);
-        assert_eq!(capture_test_duration(Some("18446744073709551615")).unwrap(), u64::MAX);
+        assert_eq!(
+            capture_test_duration(Some("18446744073709551615")).unwrap(),
+            u64::MAX
+        );
     }
 
     #[test]
     fn capture_test_duration_rejects_invalid_values() {
         for value in ["0", "-1", "not-a-number", "18446744073709551616"] {
-            assert!(capture_test_duration(Some(value)).is_err(), "accepted {value}");
+            assert!(
+                capture_test_duration(Some(value)).is_err(),
+                "accepted {value}"
+            );
         }
     }
 }
@@ -1007,7 +1039,9 @@ fn watch_drives(a: &[String]) -> R<String> {
     let deadline = bounded.map(|secs| Instant::now() + Duration::from_secs(secs));
     let checkpoint = home().join(CHECKPOINT_FILE);
     let watch = WatchPolicy::default();
-    let tray = TrayPolicy { auto_eject: cfg.eject };
+    let tray = TrayPolicy {
+        auto_eject: cfg.eject,
+    };
     let ingest = IngestPolicy::new(cfg.dest.clone(), cfg.auto, DEFAULT_MAX_ATTEMPTS)?;
     let mut watcher = match DriveWatcher::restore(&checkpoint, watch, tray, ingest.clone()) {
         Ok(watcher) => watcher,
@@ -1036,7 +1070,11 @@ fn watch_drives(a: &[String]) -> R<String> {
             eprintln!("{e}");
         }
         while let Some(id) = watcher.queue().next_id() {
-            let job = watcher.queue().get(id).expect("the queue listed it").clone();
+            let job = watcher
+                .queue()
+                .get(id)
+                .expect("the queue listed it")
+                .clone();
             let drive = Drive {
                 root: job.root.clone(),
                 label: job.label.clone(),

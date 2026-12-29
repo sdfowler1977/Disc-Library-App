@@ -283,7 +283,10 @@ pub fn resolve_architecture(
     // npu-sr recurrent weights), honor them automatically in both Standard & Pro.
     if let Some(arch) = detected_weights {
         if arch != VsrArchitecture::SrvggCompact {
-            if live_capture && arch == VsrArchitecture::StreamingDiffusion && !profile.has_high_vram_gpu() {
+            if live_capture
+                && arch == VsrArchitecture::StreamingDiffusion
+                && !profile.has_high_vram_gpu()
+            {
                 return VsrArchitecture::RecurrentMultiFrame;
             }
             return arch;
@@ -398,7 +401,14 @@ impl LoadedSpecializedWeights {
 /// Uses Linux CUDA 16x16 shared-memory tiled PTX kernel when a verified GPU is
 /// available and the matrix is large enough to amortize transfer, otherwise runs
 /// cache-blocked parallel CPU matmul.
-pub fn matmul_dispatch(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, use_gpu: bool) -> R<Vec<f32>> {
+pub fn matmul_dispatch(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    use_gpu: bool,
+) -> R<Vec<f32>> {
     if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
         return Err("matmul dimension mismatch".into());
     }
@@ -441,7 +451,9 @@ pub fn deformable_align_9tap(
     width: usize,
     use_gpu: bool,
 ) -> R<Vec<f32>> {
-    let plane = width.checked_mul(height).ok_or("deformable plane overflow")?;
+    let plane = width
+        .checked_mul(height)
+        .ok_or("deformable plane overflow")?;
     if plane == 0
         || channels == 0
         || features.len() != channels * plane
@@ -451,9 +463,9 @@ pub fn deformable_align_9tap(
         return Err("deformable_align_9tap shape mismatch".into());
     }
     if use_gpu && plane * channels >= 65_536 {
-        if let Ok(out) =
-            disc_os_ffi::compute::deformable_align_gpu(features, offsets, masks, channels, height, width)
-        {
+        if let Ok(out) = disc_os_ffi::compute::deformable_align_gpu(
+            features, offsets, masks, channels, height, width,
+        ) {
             return Ok(out);
         }
     }
@@ -480,7 +492,15 @@ pub fn deformable_align_9tap(
                 let x1 = (x0 + 1).min(width - 1);
                 let wy = sy - y0 as f32;
                 let wx = sx - x0 as f32;
-                coords[k] = (y0 * width + x0, y0 * width + x1, y1 * width + x0, y1 * width + x1, wx, wy, alpha);
+                coords[k] = (
+                    y0 * width + x0,
+                    y0 * width + x1,
+                    y1 * width + x0,
+                    y1 * width + x1,
+                    wx,
+                    wy,
+                    alpha,
+                );
                 wsum += alpha;
             }
             let inv_w = 1.0 / wsum.max(1e-5);
@@ -1023,8 +1043,22 @@ impl VsrSession {
                             let n = tokens.grid_w * tokens.grid_h;
                             let use_gpu = self.backend == ModelBackend::Gpu;
                             if let (Ok(q_proj), Ok(v_proj)) = (
-                                matmul_dispatch(&tokens.keys, wq, n, spec.dit_dim, spec.dit_dim, use_gpu),
-                                matmul_dispatch(&tokens.values, wv, n, spec.dit_dim, spec.dit_dim, use_gpu),
+                                matmul_dispatch(
+                                    &tokens.keys,
+                                    wq,
+                                    n,
+                                    spec.dit_dim,
+                                    spec.dit_dim,
+                                    use_gpu,
+                                ),
+                                matmul_dispatch(
+                                    &tokens.values,
+                                    wv,
+                                    n,
+                                    spec.dit_dim,
+                                    spec.dit_dim,
+                                    use_gpu,
+                                ),
                             ) {
                                 tokens.keys = q_proj;
                                 tokens.values = v_proj;
@@ -1093,9 +1127,7 @@ impl VsrSession {
                     // Match RecurrentSrEngine's dark-scene luminance-aware
                     // occlusion cap so discrete GPU DeformableMamba never
                     // smears dim moving subjects over dark backgrounds.
-                    let eff_margin = margin
-                        .min(0.045 + 0.14 * cur_luma.max(prev_luma))
-                        .max(0.02);
+                    let eff_margin = margin.min(0.045 + 0.14 * cur_luma.max(prev_luma)).max(0.02);
                     let lin = (1.0 - diff / eff_margin).clamp(0.0, 1.0);
                     let consistency = lin * lin;
                     let alpha = w_cur + (1.0 - w_cur) * (1.0 - consistency);
@@ -1216,14 +1248,7 @@ impl VsrSession {
 
     /// Run the base neural upscaler (`SrModel` on NPU/GPU/CPU) or parallel
     /// bicubic + edge-directed resize when no `.safetensors` base model is loaded.
-    fn upscale_base(
-        &self,
-        rgb: &[u8],
-        sw: usize,
-        sh: usize,
-        ow: usize,
-        oh: usize,
-    ) -> R<Vec<u8>> {
+    fn upscale_base(&self, rgb: &[u8], sw: usize, sh: usize, ow: usize, oh: usize) -> R<Vec<u8>> {
         if let Some(ref model) = self.sr_model {
             if self.backend != ModelBackend::Cpu {
                 if let Ok((out, _)) = model.upscale_rgb24_on_backend(
@@ -1374,10 +1399,10 @@ fn predict_deformable_9tap_offsets(
     let mut cur_y = vec![0u8; plane];
     let mut prev_y = vec![0u8; plane];
     for i in 0..plane {
-        let cy = 0.2126 * cur_chw[i] + 0.7152 * cur_chw[plane + i] + 0.0722 * cur_chw[2 * plane + i];
-        let py = 0.2126 * prev_chw[i]
-            + 0.7152 * prev_chw[plane + i]
-            + 0.0722 * prev_chw[2 * plane + i];
+        let cy =
+            0.2126 * cur_chw[i] + 0.7152 * cur_chw[plane + i] + 0.0722 * cur_chw[2 * plane + i];
+        let py =
+            0.2126 * prev_chw[i] + 0.7152 * prev_chw[plane + i] + 0.0722 * prev_chw[2 * plane + i];
         cur_y[i] = (cy.clamp(0.0, 1.0) * 255.0).round() as u8;
         prev_y[i] = (py.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
@@ -1524,7 +1549,11 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let sx = x.wrapping_add(shift_x);
-                let edge = if ((sx / 8) + (y / 8)) % 2 == 0 { 200u8 } else { 40u8 };
+                let edge = if ((sx / 8) + (y / 8)) % 2 == 0 {
+                    200u8
+                } else {
+                    40u8
+                };
                 let idx = (y * w + x) * 3;
                 rgb[idx] = edge;
                 rgb[idx + 1] = ((x * 255 / w.max(1)) as u8).saturating_add(edge / 4);
@@ -1561,7 +1590,8 @@ mod tests {
                 .unwrap_or(0)
         ));
         let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+            .unwrap();
         f.write_all(hdr_bytes).unwrap();
         f.write_all(&vec![0u8; offset]).unwrap();
         path
@@ -1577,10 +1607,22 @@ mod tests {
             ("tc_decoder.0.weight", &[12, 8, 3, 3]),
         ]);
 
-        assert_eq!(detect_safetensors_architecture(&p_srvgg).unwrap(), VsrArchitecture::SrvggCompact);
-        assert_eq!(detect_safetensors_architecture(&p_rec).unwrap(), VsrArchitecture::RecurrentMultiFrame);
-        assert_eq!(detect_safetensors_architecture(&p_mamba).unwrap(), VsrArchitecture::DeformableMamba);
-        assert_eq!(detect_safetensors_architecture(&p_diff).unwrap(), VsrArchitecture::StreamingDiffusion);
+        assert_eq!(
+            detect_safetensors_architecture(&p_srvgg).unwrap(),
+            VsrArchitecture::SrvggCompact
+        );
+        assert_eq!(
+            detect_safetensors_architecture(&p_rec).unwrap(),
+            VsrArchitecture::RecurrentMultiFrame
+        );
+        assert_eq!(
+            detect_safetensors_architecture(&p_mamba).unwrap(),
+            VsrArchitecture::DeformableMamba
+        );
+        assert_eq!(
+            detect_safetensors_architecture(&p_diff).unwrap(),
+            VsrArchitecture::StreamingDiffusion
+        );
 
         let _ = std::fs::remove_file(p_srvgg);
         let _ = std::fs::remove_file(p_rec);
@@ -1603,20 +1645,44 @@ mod tests {
             ..HardwareProfile::default()
         };
         assert_eq!(
-            resolve_architecture(VsrArchitecture::Auto, QualityIntent::Auto, &npu, None, false),
+            resolve_architecture(
+                VsrArchitecture::Auto,
+                QualityIntent::Auto,
+                &npu,
+                None,
+                false
+            ),
             VsrArchitecture::RecurrentMultiFrame
         );
         assert_eq!(
-            resolve_architecture(VsrArchitecture::Auto, QualityIntent::CinemaGenerative, &rtx3090, None, false),
+            resolve_architecture(
+                VsrArchitecture::Auto,
+                QualityIntent::CinemaGenerative,
+                &rtx3090,
+                None,
+                false
+            ),
             VsrArchitecture::StreamingDiffusion
         );
         assert_eq!(
-            resolve_architecture(VsrArchitecture::Auto, QualityIntent::ArchivalFidelity, &rtx3090, None, false),
+            resolve_architecture(
+                VsrArchitecture::Auto,
+                QualityIntent::ArchivalFidelity,
+                &rtx3090,
+                None,
+                false
+            ),
             VsrArchitecture::DeformableMamba
         );
         // Explicit Professional override always wins
         assert_eq!(
-            resolve_architecture(VsrArchitecture::StreamingDiffusion, QualityIntent::ArchivalFidelity, &npu, None, false),
+            resolve_architecture(
+                VsrArchitecture::StreamingDiffusion,
+                QualityIntent::ArchivalFidelity,
+                &npu,
+                None,
+                false
+            ),
             VsrArchitecture::StreamingDiffusion
         );
     }
@@ -1641,7 +1707,10 @@ mod tests {
 
         let base = make_pattern_frame(32, 32, 0);
         let locked = dynamic_frequency_lock(&base, &base, 32, 32, 0.7);
-        assert_eq!(locked, base, "identical base and generated frames must stay exact");
+        assert_eq!(
+            locked, base,
+            "identical base and generated frames must stay exact"
+        );
     }
 
     #[test]

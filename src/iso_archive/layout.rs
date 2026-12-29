@@ -50,8 +50,7 @@ pub const RAW_SYNC: [u8; 12] = [
 impl SectorLayout {
     /// Every framing name the archive accepts, including the automatic
     /// detection name.
-    pub const NAMES: &'static [&'static str] =
-        &["auto", "logical2048", "raw2352", "mode2_2336"];
+    pub const NAMES: &'static [&'static str] = &["auto", "logical2048", "raw2352", "mode2_2336"];
 
     /// The name of this framing.
     pub fn name(self) -> &'static str {
@@ -249,7 +248,9 @@ mod tests {
         assert_eq!(payload[0], 0);
         assert_eq!(payload[255], 255);
         assert_eq!(
-            SectorLayout::Raw2352.logical_block(&sector).map(<[u8]>::len),
+            SectorLayout::Raw2352
+                .logical_block(&sector)
+                .map(<[u8]>::len),
             Some(LOGICAL_BLOCK)
         );
         assert!(!SectorLayout::Raw2352.is_audio_sector(&sector));

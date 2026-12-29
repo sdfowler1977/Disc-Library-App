@@ -85,12 +85,8 @@ fn id3_frames(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
             body = body.get(ext..)?;
         } else {
             let ext_bytes = body.get(0..4)?;
-            let ext = u32::from_be_bytes([
-                ext_bytes[0],
-                ext_bytes[1],
-                ext_bytes[2],
-                ext_bytes[3],
-            ]) as usize;
+            let ext = u32::from_be_bytes([ext_bytes[0], ext_bytes[1], ext_bytes[2], ext_bytes[3]])
+                as usize;
             let skip = 4usize.checked_add(ext)?;
             body = body.get(skip..)?;
         }
@@ -114,12 +110,8 @@ fn id3_frames(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         let frame_size = if version >= 4 {
             synchsafe(&body[pos + 4..pos + 8])? as usize
         } else {
-            u32::from_be_bytes([
-                body[pos + 4],
-                body[pos + 5],
-                body[pos + 6],
-                body[pos + 7],
-            ]) as usize
+            u32::from_be_bytes([body[pos + 4], body[pos + 5], body[pos + 6], body[pos + 7]])
+                as usize
         };
         let frame_flags_b = if version >= 4 { body[pos + 9] } else { 0 };
         let start = pos + 10;
@@ -153,10 +145,12 @@ fn synchsafe(bytes: &[u8]) -> Option<u32> {
     if (bytes[0] | bytes[1] | bytes[2] | bytes[3]) & 0x80 != 0 {
         return None;
     }
-    Some(((u32::from(bytes[0]) & 0x7F) << 21)
-        | ((u32::from(bytes[1]) & 0x7F) << 14)
-        | ((u32::from(bytes[2]) & 0x7F) << 7)
-        | (u32::from(bytes[3]) & 0x7F))
+    Some(
+        ((u32::from(bytes[0]) & 0x7F) << 21)
+            | ((u32::from(bytes[1]) & 0x7F) << 14)
+            | ((u32::from(bytes[2]) & 0x7F) << 7)
+            | (u32::from(bytes[3]) & 0x7F),
+    )
 }
 
 /// Undo the unsynchronisation the specification names: a zero byte that
@@ -182,10 +176,7 @@ fn parse_apic(payload: &[u8]) -> Option<CoverArt> {
     }
     let encoding = payload[0];
     let mut pos = 1usize;
-    let mime_end = payload[pos..]
-        .iter()
-        .position(|&byte| byte == 0x00)?
-        + pos;
+    let mime_end = payload[pos..].iter().position(|&byte| byte == 0x00)? + pos;
     let mime = String::from_utf8_lossy(&payload[pos..mime_end]).into_owned();
     pos = mime_end + 1;
     // The picture kind follows the MIME name.
@@ -288,24 +279,16 @@ fn vorbis_comment_pairs(body: &[u8]) -> Option<Vec<(String, String)>> {
     if pos.checked_add(4)? > body.len() {
         return None;
     }
-    let count = u32::from_le_bytes([
-        body[pos],
-        body[pos + 1],
-        body[pos + 2],
-        body[pos + 3],
-    ]) as usize;
+    let count =
+        u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
     pos += 4;
     let mut pairs = Vec::with_capacity(count.min((body.len() - pos) / 4));
     for _ in 0..count {
         if pos + 4 > body.len() {
             return None;
         }
-        let len = u32::from_le_bytes([
-            body[pos],
-            body[pos + 1],
-            body[pos + 2],
-            body[pos + 3],
-        ]) as usize;
+        let len =
+            u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
         let end = pos.checked_add(len)?;
         if end > body.len() {
@@ -357,12 +340,8 @@ fn read_mp4_cover(bytes: &[u8]) -> Option<CoverArt> {
 fn find_box<'a>(body: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     let mut pos = 0usize;
     while pos + 8 <= body.len() {
-        let raw = u32::from_be_bytes([
-            body[pos],
-            body[pos + 1],
-            body[pos + 2],
-            body[pos + 3],
-        ]) as usize;
+        let raw =
+            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
         let kind = &body[pos + 4..pos + 8];
         let (size, header) = if raw == 1 {
             if pos + 16 > body.len() {
@@ -481,8 +460,9 @@ mod tests {
         let art = CoverArt::from_bytes(jpeg_with_sync_and_ff00()).unwrap();
         let mut pcm = PcmTrack::new(44_100, 1, vec![0.0; 2048]);
         pcm.bit_depth = 16;
-        let bytes = write_m4a_with_cover(&pcm, &TrackTags::default(), M4aCodec::Alac, 0, Some(&art))
-            .unwrap();
+        let bytes =
+            write_m4a_with_cover(&pcm, &TrackTags::default(), M4aCodec::Alac, 0, Some(&art))
+                .unwrap();
         let read = read_cover(InputFormat::Mp4, &bytes).expect("MP4 cover reads back");
         assert_eq!(read.mime, JPEG_MIME);
         assert_eq!(read.data, art.data);
@@ -494,7 +474,7 @@ mod tests {
         let mut payload = vec![0x01]; // UTF-16 with BOM
         payload.extend_from_slice(b"image/jpeg\0");
         payload.push(0x03); // front cover
-        // UTF-16BE "Hi" with BOM + 2-byte null terminator (note 0x00 bytes inside UTF-16!)
+                            // UTF-16BE "Hi" with BOM + 2-byte null terminator (note 0x00 bytes inside UTF-16!)
         payload.extend_from_slice(&[0xFE, 0xFF, 0x00, b'H', 0x00, b'i', 0x00, 0x00]);
         payload.extend_from_slice(&img);
         let parsed = parse_apic(&payload).expect("UTF-16 APIC parses");

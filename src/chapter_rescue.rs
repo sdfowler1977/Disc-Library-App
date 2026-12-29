@@ -438,7 +438,9 @@ impl Job {
             return Err("Please reread the disc with the selected soundtrack".into());
         }
         let (first, origin) = prefix(source, idx)?;
-        let base = self.local().join(format!("chapter-recovery-{}",idx["audio_id"]));
+        let base = self
+            .local()
+            .join(format!("chapter-recovery-{}", idx["audio_id"]));
         fs::create_dir_all(&base).msg()?;
         // Owned Rust VOB/CSS reader replaces external player spawns.
         let title = idx["title"].as_u64().ok_or("Missing title")?;
@@ -737,9 +739,8 @@ impl Job {
                     && old["ai_gap_repair"] == true
                     && fs::read_to_string(decode)
                         .is_ok_and(|s| s.trim_end().ends_with("progress=end"))
-                    && crate::media_pipeline::source::probe(&path).is_ok_and(|v| {
-                        (v.ticks / 10000).abs_diff(expected_cached_ms) <= 2500
-                    })
+                    && crate::media_pipeline::source::probe(&path)
+                        .is_ok_and(|v| (v.ticks / 10000).abs_diff(expected_cached_ms) <= 2500)
                 {
                     let title = self.title();
                     let _ = crate::media_pipeline::mp4::set_mp4_title(&path, &title);
@@ -1056,8 +1057,7 @@ impl Job {
             };
             match parallel_pool.as_ref() {
                 Some(pool) => {
-                    crate::media_pipeline::encode_with_neural_pool(&mut request, pool)
-                        .map(|_| ())
+                    crate::media_pipeline::encode_with_neural_pool(&mut request, pool).map(|_| ())
                 }
                 None => crate::media_pipeline::encode(&mut request).map(|_| ()),
             }?;
@@ -1131,7 +1131,14 @@ impl Job {
                     match res {
                         Ok(()) => {
                             if let Some(rep) = rendered {
-                                add_gap(prev_end, p.start, total, Some(&rep), &mut report, &mut gaps);
+                                add_gap(
+                                    prev_end,
+                                    p.start,
+                                    total,
+                                    Some(&rep),
+                                    &mut report,
+                                    &mut gaps,
+                                );
                                 total += rep.duration_ms;
                                 bridged_before[i] = Some(rep.duration_ms);
                                 concat_paths.push(bridge_path.clone());
@@ -1205,8 +1212,8 @@ impl Job {
                 if !combined.is_empty() {
                     let alt_path = work.join(format!("alt-audio-{stream_id:x}.ac3"));
                     if fs::write(&alt_path, &combined).is_ok() {
-                        let code = crate::dvd_subtitles::normalize_iso639_2(lang)
-                            .unwrap_or(*b"und");
+                        let code =
+                            crate::dvd_subtitles::normalize_iso639_2(lang).unwrap_or(*b"und");
                         alt_audio_files.push((alt_path, code, label));
                     }
                 }
@@ -1293,11 +1300,13 @@ impl Job {
         let concat_refs: Vec<&Path> = concat_paths.iter().map(|p| p.as_path()).collect();
         let extra_audio_tracks: Vec<crate::media_pipeline::mux::AudioTrack<'_>> = alt_audio_files
             .iter()
-            .map(|(path, lang, label)| crate::media_pipeline::mux::AudioTrack {
-                name: label.as_str(),
-                language: *lang,
-                path: path.as_path(),
-            })
+            .map(
+                |(path, lang, label)| crate::media_pipeline::mux::AudioTrack {
+                    name: label.as_str(),
+                    language: *lang,
+                    path: path.as_path(),
+                },
+            )
             .collect();
         self.run_review(
             tx,
@@ -1331,9 +1340,7 @@ impl Job {
             "Checking repaired picture and sound",
             0.84,
             0.16,
-            |_report| {
-                crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ())
-            },
+            |_report| crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ()),
         )?;
         let info = crate::media_pipeline::source::probe(&temp)?;
         if (info.ticks / 10000).abs_diff(total) > 2500

@@ -603,7 +603,9 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedVc3Frame, String> {
     let width = usize::from(u16::from_be_bytes(data[26..28].try_into().unwrap()));
     let cid = u32::from_be_bytes(data[40..44].try_into().unwrap());
     if cid != 1272 {
-        return Err(format!("Unsupported DNxHR compression ID {cid} (expected 1272 HQ)"));
+        return Err(format!(
+            "Unsupported DNxHR compression ID {cid} (expected 1272 HQ)"
+        ));
     }
     if width < 16 || height < 16 || (width | height) & 1 != 0 {
         return Err(format!("Invalid DNxHR picture dimensions {width}x{height}"));
@@ -643,8 +645,9 @@ pub fn decode_frame(data: &[u8]) -> Result<DecodedVc3Frame, String> {
         .unwrap_or(1)
         .max(1);
     let workers = cores.min(rows.max(1));
-    let mut decoded_rows: Vec<Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>> =
-        (0..rows).map(|_| Ok((Vec::new(), Vec::new(), Vec::new()))).collect();
+    let mut decoded_rows: Vec<Result<(Vec<u8>, Vec<u8>, Vec<u8>), String>> = (0..rows)
+        .map(|_| Ok((Vec::new(), Vec::new(), Vec::new())))
+        .collect();
 
     if workers <= 1 || rows < 2 {
         for r in 0..rows {
@@ -769,7 +772,10 @@ mod tests {
             })
             .sum::<f64>()
             / (y.len() as f64);
-        assert!(mse < 150.0, "DNxHR round-trip textured luma MSE too high: {mse:.2}");
+        assert!(
+            mse < 150.0,
+            "DNxHR round-trip textured luma MSE too high: {mse:.2}"
+        );
         assert!(du.iter().all(|&v| v.abs_diff(128) <= 4));
         assert!(dv.iter().all(|&v| v.abs_diff(128) <= 4));
 

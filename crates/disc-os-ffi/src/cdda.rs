@@ -37,12 +37,12 @@ pub const WIN32_MAX_TRANSFER_FRAMES: u32 = u32::MAX / CDDA_FRAME_BYTES as u32;
 
 /// Upper bound imposed by Linux `cdrom_read_audio.nframes: i32` and host
 /// addressable transfer length.
-pub const LINUX_MAX_TRANSFER_FRAMES: u32 =
-    if (usize::MAX / CDDA_FRAME_BYTES) > (i32::MAX as usize) {
-        i32::MAX as u32
-    } else {
-        (usize::MAX / CDDA_FRAME_BYTES) as u32
-    };
+pub const LINUX_MAX_TRANSFER_FRAMES: u32 = if (usize::MAX / CDDA_FRAME_BYTES) > (i32::MAX as usize)
+{
+    i32::MAX as u32
+} else {
+    (usize::MAX / CDDA_FRAME_BYTES) as u32
+};
 
 fn alloc_zeroed_bytes(len: usize, what: &str) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -148,10 +148,7 @@ pub fn is_windows_transfer_size_error(raw_os_error: i32) -> bool {
 /// the requested transfer length (`Illegal Request` `0x05`, ASC `0x24`
 /// Invalid Field in CDB).
 pub fn is_scsi_transfer_size_sense(scsi_status: u8, sense: &[u8]) -> bool {
-    scsi_status == 0x02
-        && sense.len() >= 14
-        && (sense[2] & 0x0f) == 0x05
-        && sense[12] == 0x24
+    scsi_status == 0x02 && sense.len() >= 14 && (sense[2] & 0x0f) == 0x05 && sense[12] == 0x24
 }
 
 /// Execute a multi-frame CD-DA read using `requested_transfer_frames` per
@@ -584,7 +581,9 @@ impl CddaDrive {
                 "CD-DA transfer_frames must be at least 1",
             ));
         }
-        let previous = self.transfer_frames.swap(transfer_frames, Ordering::Relaxed);
+        let previous = self
+            .transfer_frames
+            .swap(transfer_frames, Ordering::Relaxed);
         if previous != transfer_frames {
             self.learned_driver_limit.store(0, Ordering::Relaxed);
             let initial_effective = self
@@ -896,12 +895,7 @@ mod imp {
 
         /// Read raw 2352-byte audio frames starting at `address` using this
         /// drive's configured `transfer_frames` chunk size.
-        pub fn read_audio(
-            &self,
-            address: Msf,
-            frames: u32,
-            buf: &mut [u8],
-        ) -> io::Result<usize> {
+        pub fn read_audio(&self, address: Msf, frames: u32, buf: &mut [u8]) -> io::Result<usize> {
             self.read_audio_with_transfer_frames(address, frames, self.transfer_frames(), buf)
         }
 
@@ -1048,11 +1042,10 @@ mod imp {
     use super::{
         adapter_max_transfer_frames, alloc_zeroed_bytes, build_read_cd_cdda_cdb,
         build_read_cd_text_cdb, cd_text_total_length, execute_chunked_transfer,
-        is_scsi_transfer_size_sense, is_windows_transfer_size_error,
-        normalize_windows_device_path, parse_windows_cdrom_toc,
-        parse_windows_storage_adapter_descriptor, CddaDrive, Msf, TocHeader, TrackAddress,
-        TransferFailure, DEFAULT_TRANSFER_FRAMES, LEAD_IN_FRAMES, MMC_TOC_FORMAT_CD_TEXT,
-        WIN32_MAX_TRANSFER_FRAMES,
+        is_scsi_transfer_size_sense, is_windows_transfer_size_error, normalize_windows_device_path,
+        parse_windows_cdrom_toc, parse_windows_storage_adapter_descriptor, CddaDrive, Msf,
+        TocHeader, TrackAddress, TransferFailure, DEFAULT_TRANSFER_FRAMES, LEAD_IN_FRAMES,
+        MMC_TOC_FORMAT_CD_TEXT, WIN32_MAX_TRANSFER_FRAMES,
     };
     use std::ffi::OsStr;
     use std::io;
@@ -1423,22 +1416,20 @@ mod imp {
         /// One track's Red Book address and control nibble (including `0xaa` for lead-out).
         pub fn track_address(&self, track: u8) -> io::Result<TrackAddress> {
             let (_, entries) = self.read_toc_raw()?;
-            entries.into_iter().find(|e| e.track == track).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("track 0x{track:02x} is not present in the disc TOC"),
-                )
-            })
+            entries
+                .into_iter()
+                .find(|e| e.track == track)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("track 0x{track:02x} is not present in the disc TOC"),
+                    )
+                })
         }
 
         /// Read raw 2352-byte audio frames starting at `address` using this
         /// drive's configured `transfer_frames` chunk size.
-        pub fn read_audio(
-            &self,
-            address: Msf,
-            frames: u32,
-            buf: &mut [u8],
-        ) -> io::Result<usize> {
+        pub fn read_audio(&self, address: Msf, frames: u32, buf: &mut [u8]) -> io::Result<usize> {
             self.read_audio_with_transfer_frames(address, frames, self.transfer_frames(), buf)
         }
 
@@ -1656,7 +1647,12 @@ mod imp {
             ))
         }
 
-        pub fn read_audio(&self, _address: Msf, _frames: u32, _buf: &mut [u8]) -> io::Result<usize> {
+        pub fn read_audio(
+            &self,
+            _address: Msf,
+            _frames: u32,
+            _buf: &mut [u8],
+        ) -> io::Result<usize> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "this platform has no CD-DA drive interface",
@@ -1826,12 +1822,14 @@ mod tests {
             |start, chunk, dest| {
                 attempted.push(chunk);
                 if chunk > 20 {
-                    return Err(TransferFailure::TransferTooLarge(io::Error::from_raw_os_error(87)));
+                    return Err(TransferFailure::TransferTooLarge(
+                        io::Error::from_raw_os_error(87),
+                    ));
                 }
                 succeeded.push((start, chunk));
                 for f in 0..chunk {
-                    let frame_slice =
-                        &mut dest[f as usize * CDDA_FRAME_BYTES..(f as usize + 1) * CDDA_FRAME_BYTES];
+                    let frame_slice = &mut dest
+                        [f as usize * CDDA_FRAME_BYTES..(f as usize + 1) * CDDA_FRAME_BYTES];
                     frame_slice.fill(((start + f) & 0xff) as u8);
                 }
                 Ok(dest.len())
@@ -1865,23 +1863,19 @@ mod tests {
         desc[8..12].copy_from_slice(&65536u32.to_le_bytes());
         desc[12..16].copy_from_slice(&17u32.to_le_bytes());
         let (max_len, max_pages) = parse_windows_storage_adapter_descriptor(&desc).unwrap();
-        assert_eq!(adapter_max_transfer_frames(max_len, max_pages, 4096), Some(27));
+        assert_eq!(
+            adapter_max_transfer_frames(max_len, max_pages, 4096),
+            Some(27)
+        );
 
         let mut chunks = Vec::new();
         let mut buf = vec![0u8; 75 * CDDA_FRAME_BYTES];
-        let (_, stats) = execute_chunked_transfer(
-            150,
-            75,
-            75,
-            Some(27),
-            None,
-            &mut buf,
-            |_, chunk, dest| {
+        let (_, stats) =
+            execute_chunked_transfer(150, 75, 75, Some(27), None, &mut buf, |_, chunk, dest| {
                 chunks.push(chunk);
                 Ok(dest.len())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(chunks, vec![27, 27, 21]);
         assert_eq!(stats.requested_transfer_frames, 75);
         assert_eq!(stats.effective_transfer_frames, 27);
@@ -1890,30 +1884,30 @@ mod tests {
 
         // Non-size error (e.g. CRC/media read error) must NOT shrink and retry silently.
         let mut non_size_attempts = 0u32;
-        let err = execute_chunked_transfer(
-            150,
-            30,
-            30,
-            None,
-            None,
-            &mut buf,
-            |_, _, _| {
-                non_size_attempts += 1;
-                Err(TransferFailure::Other(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unrecoverable disc scratch",
-                )))
-            },
-        )
+        let err = execute_chunked_transfer(150, 30, 30, None, None, &mut buf, |_, _, _| {
+            non_size_attempts += 1;
+            Err(TransferFailure::Other(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecoverable disc scratch",
+            )))
+        })
         .unwrap_err();
         assert_eq!(non_size_attempts, 1);
         assert!(err.to_string().contains("unrecoverable disc scratch"));
 
         // Zero transfer_frames is rejected immediately.
         assert_eq!(
-            execute_chunked_transfer(150, 10, 0, None, None, &mut buf, |_, _, dest| Ok(dest.len()))
-                .unwrap_err()
-                .kind(),
+            execute_chunked_transfer(
+                150,
+                10,
+                0,
+                None,
+                None,
+                &mut buf,
+                |_, _, dest| Ok(dest.len())
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
     }

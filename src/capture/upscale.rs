@@ -133,7 +133,9 @@ pub fn plan_dimensions(
         return Ok(None);
     }
     if target == 0 || target % 2 != 0 {
-        return Err(format!("The upscale target {target} must be a positive even number"));
+        return Err(format!(
+            "The upscale target {target} must be a positive even number"
+        ));
     }
     if native_width == 0 || native_height == 0 {
         return Err("Cannot upscale an empty frame".into());
@@ -149,20 +151,37 @@ pub fn plan_dimensions(
 /// Upscale one frame through the shared path. `model` is the loaded neural
 /// model when the engine has one; without it the bicubic resize runs instead.
 /// Frames that need no upscaling come back unchanged.
-pub fn upscale_frame(frame: &Frame, target_height: Option<u32>, model: Option<&SrModel>) -> R<Frame> {
+pub fn upscale_frame(
+    frame: &Frame,
+    target_height: Option<u32>,
+    model: Option<&SrModel>,
+) -> R<Frame> {
     let Some((ow, oh)) = plan_dimensions(frame.width, frame.height, target_height)? else {
         return Ok(frame.clone());
     };
     let rgb = bgra_to_rgb24(frame);
     let out_rgb = match model {
-        Some(m) => m.upscale_rgb24_report(&rgb, frame.width as usize, frame.height as usize, ow as usize, oh as usize)?.0,
+        Some(m) => {
+            m.upscale_rgb24_report(
+                &rgb,
+                frame.width as usize,
+                frame.height as usize,
+                ow as usize,
+                oh as usize,
+            )?
+            .0
+        }
         None => {
             if ow as usize == (frame.width as usize).saturating_mul(2)
                 && oh as usize == (frame.height as usize).saturating_mul(2)
             {
-                if let Ok(Some((filtered, _backend))) = crate::sr_engine::hardware_upscale_rgb24_report(
-                    &rgb, frame.width as usize, frame.height as usize,
-                ) {
+                if let Ok(Some((filtered, _backend))) =
+                    crate::sr_engine::hardware_upscale_rgb24_report(
+                        &rgb,
+                        frame.width as usize,
+                        frame.height as usize,
+                    )
+                {
                     return Frame::from_bgra(ow, oh, frame.pts_ms, rgb24_to_bgra(&filtered));
                 }
             }
@@ -274,7 +293,8 @@ mod tests {
         let path: PathBuf = dir.join("mini.safetensors");
         {
             let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+                .unwrap();
             f.write_all(hdr_bytes).unwrap();
             f.write_all(&w_bytes).unwrap();
             f.write_all(&b_bytes).unwrap();
@@ -294,10 +314,19 @@ mod tests {
     #[test]
     fn plan_dimensions_keep_aspect_and_even_extents() {
         assert_eq!(plan_dimensions(1_920, 1_080, None).unwrap(), None);
-        assert_eq!(plan_dimensions(1_920, 1_080, Some(2_160)).unwrap(), Some((3_840, 2_160)));
-        assert_eq!(plan_dimensions(1_280, 720, Some(1_440)).unwrap(), Some((2_560, 1_440)));
+        assert_eq!(
+            plan_dimensions(1_920, 1_080, Some(2_160)).unwrap(),
+            Some((3_840, 2_160))
+        );
+        assert_eq!(
+            plan_dimensions(1_280, 720, Some(1_440)).unwrap(),
+            Some((2_560, 1_440))
+        );
         // An odd aspect rounds the width to an even number.
-        assert_eq!(plan_dimensions(101, 50, Some(240)).unwrap(), Some((484, 240)));
+        assert_eq!(
+            plan_dimensions(101, 50, Some(240)).unwrap(),
+            Some((484, 240))
+        );
         // A target that is not larger than native keeps the frame, even when
         // the target itself would be out of range.
         assert_eq!(plan_dimensions(1_920, 1_080, Some(1_080)).unwrap(), None);
@@ -308,8 +337,14 @@ mod tests {
         assert!(plan_dimensions(1_920, 1_080, Some(4_321)).is_err());
         // There is no floor and no ceiling: any positive even target works,
         // from 216 to 8640 and beyond.
-        assert_eq!(plan_dimensions(400, 200, Some(238)).unwrap(), Some((476, 238)));
-        assert_eq!(plan_dimensions(101, 50, Some(216)).unwrap(), Some((436, 216)));
+        assert_eq!(
+            plan_dimensions(400, 200, Some(238)).unwrap(),
+            Some((476, 238))
+        );
+        assert_eq!(
+            plan_dimensions(101, 50, Some(216)).unwrap(),
+            Some((436, 216))
+        );
         assert_eq!(
             plan_dimensions(1_920, 1_080, Some(8_640)).unwrap(),
             Some((15_360, 8_640))
@@ -363,7 +398,10 @@ mod tests {
         let grad = gradient(120, 120);
         let via_neural = upscale_frame(&grad, Some(240), Some(&model)).unwrap();
         let via_bicubic = upscale_frame(&grad, Some(240), None).unwrap();
-        assert_eq!((via_neural.width, via_neural.height), (via_bicubic.width, via_bicubic.height));
+        assert_eq!(
+            (via_neural.width, via_neural.height),
+            (via_bicubic.width, via_bicubic.height)
+        );
         assert_eq!((via_neural.width, via_neural.height), (240, 240));
     }
 

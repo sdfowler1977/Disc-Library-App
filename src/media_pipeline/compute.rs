@@ -584,10 +584,7 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
                     if generation == seen_generation {
                         pool.sleepers.fetch_add(1, Ordering::SeqCst);
                         if pool.generation.load(Ordering::SeqCst) == seen_generation {
-                            guard = pool
-                                .sleep_cv
-                                .wait(guard)
-                                .unwrap_or_else(|e| e.into_inner());
+                            guard = pool.sleep_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         pool.sleepers.fetch_sub(1, Ordering::SeqCst);
                         generation = pool.generation.load(Ordering::Acquire);
@@ -850,7 +847,9 @@ where
     let target_workers = if nested {
         1
     } else {
-        topology.resolve_workers(requested_workers, items.len()).max(1)
+        topology
+            .resolve_workers(requested_workers, items.len())
+            .max(1)
     };
     let (results, actual_workers) = if nested {
         (items.iter().map(&f).collect(), 1)
@@ -1003,7 +1002,10 @@ mod tests {
                 }
             });
         });
-        assert!(caught.is_err(), "panic from worker must propagate to caller");
+        assert!(
+            caught.is_err(),
+            "panic from worker must propagate to caller"
+        );
 
         // Subsequent jobs on the same shared pool must still complete cleanly
         // without deadlocking.
@@ -1266,13 +1268,10 @@ mod tests {
             &nested_items,
             |&outer| {
                 let inner_src = [outer, outer + 1, outer + 2];
-                let (inner_vals, inner_receipt) = parallel_map_scheduled(
-                    &perf_topo,
-                    "inner_default_perf",
-                    0,
-                    &inner_src,
-                    |&v| v * 2,
-                );
+                let (inner_vals, inner_receipt) =
+                    parallel_map_scheduled(&perf_topo, "inner_default_perf", 0, &inner_src, |&v| {
+                        v * 2
+                    });
                 assert_eq!(inner_receipt.threads, 1);
                 let acc = AtomicUsize::new(0);
                 parallel_for(3, |k| {
@@ -1466,7 +1465,8 @@ mod tests {
     }
 
     #[test]
-    fn non_yolo_single_worker_batches_coordinate_without_deadlock_while_preserving_overrides_and_yolo() {
+    fn non_yolo_single_worker_batches_coordinate_without_deadlock_while_preserving_overrides_and_yolo(
+    ) {
         use std::sync::atomic::AtomicBool;
         use std::sync::Barrier;
 
@@ -1510,12 +1510,8 @@ mod tests {
             let topo_full = perf_topo.clone();
             let items_full = full_items.clone();
             let t_full = scope.spawn(move || {
-                let (out, receipt) = parallel_map_scheduled(
-                    &topo_full,
-                    "full_core_peer",
-                    0,
-                    &items_full,
-                    |&item| {
+                let (out, receipt) =
+                    parallel_map_scheduled(&topo_full, "full_core_peer", 0, &items_full, |&item| {
                         let active = f_full.fetch_add(1, Ordering::SeqCst) + 1;
                         p_full.fetch_max(active, Ordering::SeqCst);
                         if !full_notified.swap(true, Ordering::SeqCst) {
@@ -1524,8 +1520,7 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(12));
                         f_full.fetch_sub(1, Ordering::SeqCst);
                         item * 2
-                    },
-                );
+                    });
                 assert!(receipt.threads >= 1 && receipt.threads <= host_cores);
                 assert_eq!(out, items_full.iter().map(|&i| i * 2).collect::<Vec<_>>());
             });
@@ -1577,12 +1572,8 @@ mod tests {
         // 2. Nested parallel_map_scheduled and parallel_for inside a single-worker
         //    coordinated batch (both default single-item and explicit workers=1)
         //    must run inline without deadlocking.
-        let (nested_single, nested_single_receipt) = parallel_map_scheduled(
-            &std_topo,
-            "outer_single_item",
-            0,
-            &[10usize],
-            |&v| {
+        let (nested_single, nested_single_receipt) =
+            parallel_map_scheduled(&std_topo, "outer_single_item", 0, &[10usize], |&v| {
                 let (inner, inner_r) = parallel_map_scheduled(
                     &perf_topo,
                     "inner_from_single",
@@ -1596,17 +1587,12 @@ mod tests {
                     sum.fetch_add(inner[i], Ordering::Relaxed);
                 });
                 sum.load(Ordering::Relaxed)
-            },
-        );
+            });
         assert_eq!(nested_single_receipt.threads, 1);
         assert_eq!(nested_single, vec![30 + 33 + 36]);
 
-        let (nested_explicit, nested_explicit_receipt) = parallel_map_scheduled(
-            &std_topo,
-            "outer_explicit_one",
-            1,
-            &[1usize, 2, 3],
-            |&v| {
+        let (nested_explicit, nested_explicit_receipt) =
+            parallel_map_scheduled(&std_topo, "outer_explicit_one", 1, &[1usize, 2, 3], |&v| {
                 let (inner, inner_r) = parallel_map_scheduled(
                     &std_topo,
                     "inner_single_from_explicit",
@@ -1616,8 +1602,7 @@ mod tests {
                 );
                 assert_eq!(inner_r.threads, 1);
                 inner[0]
-            },
-        );
+            });
         assert_eq!(nested_explicit_receipt.threads, 1);
         assert_eq!(nested_explicit, vec![10, 20, 30]);
 
@@ -1751,7 +1736,9 @@ mod tests {
             });
 
             t_perf.join().expect("full-core perf batch completes");
-            t_yolo.join().expect("YOLO single-item batch bypasses coordinator");
+            t_yolo
+                .join()
+                .expect("YOLO single-item batch bypasses coordinator");
         });
     }
 

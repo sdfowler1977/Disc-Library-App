@@ -93,7 +93,9 @@ impl InfoTags {
                     return false;
                 };
                 let pad = bytes.len() % 2;
-                let Some(need) = 8usize.checked_add(bytes.len()).and_then(|n| n.checked_add(pad))
+                let Some(need) = 8usize
+                    .checked_add(bytes.len())
+                    .and_then(|n| n.checked_add(pad))
                 else {
                     return false;
                 };
@@ -155,17 +157,17 @@ pub struct WavWriter {
 impl WavWriter {
     /// Start a WAV file at `path` using an exclusive no-follow file creation.
     pub fn create(path: &Path, info: Option<&InfoTags>) -> Result<Self, String> {
-        let file = open_exclusive_nofollow(path)
-            .map_err(|e| format!("cd_rip: cannot create the track file {}: {e}", path.display()))?;
+        let file = open_exclusive_nofollow(path).map_err(|e| {
+            format!(
+                "cd_rip: cannot create the track file {}: {e}",
+                path.display()
+            )
+        })?;
         Self::from_file(file, path, info)
     }
 
     /// Start a WAV writer on an already-opened exclusive staging file handle.
-    pub fn from_file(
-        mut file: File,
-        path: &Path,
-        info: Option<&InfoTags>,
-    ) -> Result<Self, String> {
+    pub fn from_file(mut file: File, path: &Path, info: Option<&InfoTags>) -> Result<Self, String> {
         let byte_rate = SAMPLE_RATE * CHANNELS as u32 * 2;
         let mut header: Vec<u8> = Vec::new();
         header.extend_from_slice(b"RIFF");
@@ -187,8 +189,12 @@ impl WavWriter {
         }
         header.extend_from_slice(b"data");
         header.extend_from_slice(&0u32.to_le_bytes());
-        file.write_all(&header)
-            .map_err(|e| format!("cd_rip: cannot write the track file {}: {e}", path.display()))?;
+        file.write_all(&header).map_err(|e| {
+            format!(
+                "cd_rip: cannot write the track file {}: {e}",
+                path.display()
+            )
+        })?;
         let data_size_at = header.len() as u64 - 4;
         Ok(Self {
             file,
@@ -376,8 +382,8 @@ impl TrackWriter {
             } => {
                 let (samples_vec, samples_lease) = samples.into_parts();
                 let track = PcmTrack::new(SAMPLE_RATE, CHANNELS, samples_vec);
-                let bytes = render_output(format, &track, &tags, bitrate_kbps)
-                    .map_err(scoped_err)?;
+                let bytes =
+                    render_output(format, &track, &tags, bitrate_kbps).map_err(scoped_err)?;
                 // Drop the full f32 PCM buffer before releasing its ledger lease.
                 drop(track);
                 drop(samples_lease);
@@ -388,13 +394,24 @@ impl TrackWriter {
                 let mut file = match file {
                     Some(handle) => handle,
                     None => open_exclusive_nofollow(path).map_err(|e| {
-                        format!("cd_rip: cannot create the track file {}: {e}", path.display())
+                        format!(
+                            "cd_rip: cannot create the track file {}: {e}",
+                            path.display()
+                        )
                     })?,
                 };
-                file.write_all(&bytes)
-                    .map_err(|e| format!("cd_rip: cannot write the track file {}: {e}", path.display()))?;
-                file.flush()
-                    .map_err(|e| format!("cd_rip: cannot flush the track file {}: {e}", path.display()))?;
+                file.write_all(&bytes).map_err(|e| {
+                    format!(
+                        "cd_rip: cannot write the track file {}: {e}",
+                        path.display()
+                    )
+                })?;
+                file.flush().map_err(|e| {
+                    format!(
+                        "cd_rip: cannot flush the track file {}: {e}",
+                        path.display()
+                    )
+                })?;
                 let written = bytes.len() as u64;
                 drop(bytes);
                 drop(output_lease);

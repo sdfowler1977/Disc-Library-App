@@ -283,24 +283,62 @@ pub fn accelerator_choices() -> Vec<String> {
 }
 
 fn read_accelerator_choices() -> Vec<String> {
-    let fallback = || vec!["auto".into(), "npu".into(), "gpu".into(), "cpu".into(), "dsp".into()];
+    let fallback = || {
+        vec![
+            "auto".into(),
+            "npu".into(),
+            "gpu".into(),
+            "cpu".into(),
+            "dsp".into(),
+        ]
+    };
     let document: Value = match serde_json::from_str(SETTINGS_SOURCE) {
         Ok(document) => document,
         Err(_) => return fallback(),
     };
-    let Some(children) = document.pointer("/object_tree/children").and_then(Value::as_array) else {
+    let Some(children) = document
+        .pointer("/object_tree/children")
+        .and_then(Value::as_array)
+    else {
         return fallback();
     };
-    let choices = children.iter().flat_map(|group| group.get("children").and_then(Value::as_array).into_iter().flatten())
-        .find(|node| node.get("id").and_then(Value::as_str) == Some("setting.disc-library.settings.accelerator"))
+    let choices = children
+        .iter()
+        .flat_map(|group| {
+            group
+                .get("children")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .find(|node| {
+            node.get("id").and_then(Value::as_str)
+                == Some("setting.disc-library.settings.accelerator")
+        })
         .and_then(|node| node.get("properties"))
         .and_then(|properties| properties.get("options"))
         .and_then(Value::as_array)
-        .map(|options| options.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
     match choices {
-        Some(choices) if !choices.is_empty()
-            && choices.iter().all(|choice| ["auto", "npu", "gpu", "cpu", "dsp"].contains(&choice.as_str()))
-            && choices.iter().collect::<std::collections::BTreeSet<_>>().len() == choices.len() => choices,
+        Some(choices)
+            if !choices.is_empty()
+                && choices.iter().all(|choice| {
+                    ["auto", "npu", "gpu", "cpu", "dsp"].contains(&choice.as_str())
+                })
+                && choices
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == choices.len() =>
+        {
+            choices
+        }
         _ => fallback(),
     }
 }
@@ -309,8 +347,9 @@ fn read_accelerator_choices() -> Vec<String> {
 pub fn library_catalog() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(LIBRARY_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| panic!("the library catalog declaration is unreadable: {error}"))
+        parse_runtime(LIBRARY_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(|error| {
+            panic!("the library catalog declaration is unreadable: {error}")
+        })
     })
 }
 
@@ -318,10 +357,9 @@ pub fn library_catalog() -> &'static Declaration {
 pub fn capture_playbooks_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(CAPTURE_PLAYBOOKS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| {
-                panic!("the capture playbooks declaration is unreadable: {error}")
-            })
+        parse_runtime(CAPTURE_PLAYBOOKS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(
+            |error| panic!("the capture playbooks declaration is unreadable: {error}"),
+        )
     })
 }
 
@@ -329,10 +367,9 @@ pub fn capture_playbooks_widget() -> &'static Declaration {
 pub fn hotkey_macros_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| {
-                panic!("the hotkeys and macros declaration is unreadable: {error}")
-            })
+        parse_runtime(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(
+            |error| panic!("the hotkeys and macros declaration is unreadable: {error}"),
+        )
     })
 }
 
@@ -340,10 +377,9 @@ pub fn hotkey_macros_widget() -> &'static Declaration {
 pub fn midi_control_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(MIDI_CONTROL_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| {
-                panic!("the MIDI control surface declaration is unreadable: {error}")
-            })
+        parse_runtime(MIDI_CONTROL_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(
+            |error| panic!("the MIDI control surface declaration is unreadable: {error}"),
+        )
     })
 }
 
@@ -351,10 +387,9 @@ pub fn midi_control_widget() -> &'static Declaration {
 pub fn organizer_catalog_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(ORGANIZER_CATALOG_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| {
-                panic!("the organizer catalog declaration is unreadable: {error}")
-            })
+        parse_runtime(ORGANIZER_CATALOG_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(
+            |error| panic!("the organizer catalog declaration is unreadable: {error}"),
+        )
     })
 }
 
@@ -362,10 +397,9 @@ pub fn organizer_catalog_widget() -> &'static Declaration {
 pub fn library_formats_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse_runtime(LIBRARY_FORMATS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| {
-                panic!("the library formats declaration is unreadable: {error}")
-            })
+        parse_runtime(LIBRARY_FORMATS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget").unwrap_or_else(
+            |error| panic!("the library formats declaration is unreadable: {error}"),
+        )
     })
 }
 
@@ -453,9 +487,7 @@ fn parse_inner(
     check(
         slots_contract.get("schema_version").and_then(Value::as_i64)
             == Some(CATALOG_SCHEMA_VERSION as i64),
-        &format!(
-            "{id} claims a slot catalog schema that is not {CATALOG_SCHEMA_VERSION}"
-        ),
+        &format!("{id} claims a slot catalog schema that is not {CATALOG_SCHEMA_VERSION}"),
     )?;
 
     let slots = parse_slots(object, catalog)?;
@@ -541,20 +573,44 @@ fn parse_slots(object: &Value, catalog: &[CatalogSlot]) -> Result<Vec<Slot>, Str
             return Err("a declared slot is not an object".to_owned());
         }
         let id = required(entry, "id")?;
-        check(id == expected.id, &format!("slot {index} is {id}, the catalog declares {}", expected.id))?;
+        check(
+            id == expected.id,
+            &format!("slot {index} is {id}, the catalog declares {}", expected.id),
+        )?;
         let kind = required(entry, "type")?;
-        check(kind == expected.kind, &format!("slot {id} is typed {kind}, not {}", expected.kind))?;
+        check(
+            kind == expected.kind,
+            &format!("slot {id} is typed {kind}, not {}", expected.kind),
+        )?;
         let order = number(entry, "order")?;
-        check(order == expected.order, &format!("slot {id} is ordered {order}, not {}", expected.order))?;
+        check(
+            order == expected.order,
+            &format!("slot {id} is ordered {order}, not {}", expected.order),
+        )?;
         let minimum = number(entry, "min_count")?;
-        check(minimum == expected.minimum, &format!("slot {id} holds at least {minimum}, the catalog says {}", expected.minimum))?;
+        check(
+            minimum == expected.minimum,
+            &format!(
+                "slot {id} holds at least {minimum}, the catalog says {}",
+                expected.minimum
+            ),
+        )?;
         let maximum = number(entry, "max_count")?;
-        check(maximum == expected.maximum, &format!("slot {id} holds at most {maximum}, the catalog says {}", expected.maximum))?;
+        check(
+            maximum == expected.maximum,
+            &format!(
+                "slot {id} holds at most {maximum}, the catalog says {}",
+                expected.maximum
+            ),
+        )?;
         let optional = entry
             .get("optional")
             .and_then(Value::as_bool)
             .ok_or_else(|| format!("slot {id} declares no optional flag"))?;
-        check(optional == expected.optional, &format!("slot {id} has the wrong optional flag"))?;
+        check(
+            optional == expected.optional,
+            &format!("slot {id} has the wrong optional flag"),
+        )?;
         let nesting = entry
             .get("allowed_nesting")
             .and_then(Value::as_array)
@@ -567,7 +623,13 @@ fn parse_slots(object: &Value, catalog: &[CatalogSlot]) -> Result<Vec<Slot>, Str
                     .ok_or_else(|| format!("slot {id} declares a nesting class that is not text"))
             })
             .collect::<Result<_, String>>()?;
-        check(nesting == expected.nesting, &format!("slot {id} nests {nesting:?}, the catalog says {:?}", expected.nesting))?;
+        check(
+            nesting == expected.nesting,
+            &format!(
+                "slot {id} nests {nesting:?}, the catalog says {:?}",
+                expected.nesting
+            ),
+        )?;
         slots.push(Slot {
             id: id.to_owned(),
             kind: kind.to_owned(),
@@ -611,7 +673,10 @@ fn build(tree: &Value, nodes: &mut Vec<Node>, labels: &mut Vec<String>) -> Resul
         .unwrap_or_default();
     let semantics = node.get("semantics").and_then(Value::as_object);
     for key in ["name", "description"] {
-        if let Some(text) = semantics.and_then(|item| item.get(key)).and_then(Value::as_str) {
+        if let Some(text) = semantics
+            .and_then(|item| item.get(key))
+            .and_then(Value::as_str)
+        {
             labels.push(text.to_owned());
         }
     }
@@ -729,7 +794,10 @@ fn check_digest(object: &Value) -> Result<(), String> {
     let mut digest = Sha256::new();
     digest.update(canonical.as_bytes());
     let computed = format!("sha256:{}", hex(&digest.finalize()));
-    check(computed == declared, "the declared digest is not the digest of the document")?;
+    check(
+        computed == declared,
+        "the declared digest is not the digest of the document",
+    )?;
     Ok(())
 }
 
@@ -747,16 +815,13 @@ fn check_stable_id(id: &str, stable_id: &str) -> Result<(), String> {
     let characters: Vec<char> = stable_id.chars().collect();
     check(
         characters.len() == 36
-            && [8, 13, 18, 23].iter().all(|index| characters[*index] == '-')
-            && characters
+            && [8, 13, 18, 23]
                 .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }),
-        &format!(
-            "{id} carries the stable identifier {stable_id}, which is not an identifier"
-        ),
+                .all(|index| characters[*index] == '-')
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
+        &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"),
     )?;
     Ok(())
 }
@@ -914,87 +979,837 @@ const CLI_ONLY_SOURCES: [&str; 2] = ["command line", "interface"];
 /// that every field can carry its own source badge.
 pub const SETTINGS_INVENTORY: &[InventoryRow] = &[
     // Base rows: the settings file and the interface.
-    InventoryRow { row: 1, kind: RowKind::Base, label: "Movie folder", field: "dest", group: "output", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 2, kind: RowKind::Base, label: "Resolution", field: "height", group: "output", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 4, kind: RowKind::Base, label: "Auto-start on insert", field: "auto", group: "disc-handling", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 5, kind: RowKind::Base, label: "Eject after reading", field: "eject", group: "disc-handling", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 6, kind: RowKind::Base, label: "Prefer hardware encoding", field: "hw", group: "encoder-device", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 7, kind: RowKind::Base, label: "Enhancement", field: "detail", group: "picture-quality", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 11, kind: RowKind::Base, label: "Video quality rate", field: "rate", group: "picture-quality", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 12, kind: RowKind::Base, label: "Video quality texture", field: "texture", group: "picture-quality", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 14, kind: RowKind::Base, label: "Recording intake", field: "watch", group: "folders", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 17, kind: RowKind::Base, label: "AI processing", field: "ai", group: "folders", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 20, kind: RowKind::Base, label: "Device", field: "device", group: "encoder-device", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 21, kind: RowKind::Base, label: "MCP server", field: "mcp", group: "connections", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 22, kind: RowKind::Base, label: "Allow Tailscale", field: "share", group: "connections", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 23, kind: RowKind::Base, label: "Advertise via mDNS", field: "advertise", group: "connections", sources: &BASE_SOURCES, cli_flag: "", env_var: "", config_line: "" },
+    InventoryRow {
+        row: 1,
+        kind: RowKind::Base,
+        label: "Movie folder",
+        field: "dest",
+        group: "output",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 2,
+        kind: RowKind::Base,
+        label: "Resolution",
+        field: "height",
+        group: "output",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 4,
+        kind: RowKind::Base,
+        label: "Auto-start on insert",
+        field: "auto",
+        group: "disc-handling",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 5,
+        kind: RowKind::Base,
+        label: "Eject after reading",
+        field: "eject",
+        group: "disc-handling",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 6,
+        kind: RowKind::Base,
+        label: "Prefer hardware encoding",
+        field: "hw",
+        group: "encoder-device",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 7,
+        kind: RowKind::Base,
+        label: "Enhancement",
+        field: "detail",
+        group: "picture-quality",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 11,
+        kind: RowKind::Base,
+        label: "Video quality rate",
+        field: "rate",
+        group: "picture-quality",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 12,
+        kind: RowKind::Base,
+        label: "Video quality texture",
+        field: "texture",
+        group: "picture-quality",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 14,
+        kind: RowKind::Base,
+        label: "Recording intake",
+        field: "watch",
+        group: "folders",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 17,
+        kind: RowKind::Base,
+        label: "AI processing",
+        field: "ai",
+        group: "folders",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 20,
+        kind: RowKind::Base,
+        label: "Device",
+        field: "device",
+        group: "encoder-device",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 21,
+        kind: RowKind::Base,
+        label: "MCP server",
+        field: "mcp",
+        group: "connections",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 22,
+        kind: RowKind::Base,
+        label: "Allow Tailscale",
+        field: "share",
+        group: "connections",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 23,
+        kind: RowKind::Base,
+        label: "Advertise via mDNS",
+        field: "advertise",
+        group: "connections",
+        sources: &BASE_SOURCES,
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
     // Advanced rows 50 to 67: the command line, the environment, a config
     // file and the interface.
-    InventoryRow { row: 50, kind: RowKind::Advanced, label: "Data folder override", field: "data_dir", group: "data-engines", sources: &NO_FILE_SOURCES, cli_flag: "--data-dir", env_var: "DISC_LIBRARY_DATA", config_line: "" },
-    InventoryRow { row: 51, kind: RowKind::Advanced, label: "Video engine path", field: "ffmpeg_path", group: "data-engines", sources: &FILE_SOURCES, cli_flag: "--ffmpeg", env_var: "DISC_VIDEO_ENGINE", config_line: "DVD engines.txt" },
-    InventoryRow { row: 52, kind: RowKind::Advanced, label: "Playback engine path", field: "vlc_path", group: "data-engines", sources: &FILE_SOURCES, cli_flag: "--vlc", env_var: "DISC_PLAYBACK_ENGINE", config_line: "DVD engines.txt" },
-    InventoryRow { row: 53, kind: RowKind::Advanced, label: "Media probe path (node)", field: "ffprobe_path", group: "data-engines", sources: &FILE_SOURCES, cli_flag: "--ffprobe", env_var: "DISC_MEDIA_PROBE", config_line: "DVD engines.txt" },
-    InventoryRow { row: 54, kind: RowKind::Advanced, label: "Planner runner", field: "planner_runner", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--planner-runner", env_var: "DISC_PLANNER", config_line: "" },
-    InventoryRow { row: 54, kind: RowKind::Advanced, label: "Planner home", field: "planner_home", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--planner-home", env_var: "DISC_PLANNER_HOME", config_line: "" },
-    InventoryRow { row: 55, kind: RowKind::Advanced, label: "Planner peer", field: "planner_peer", group: "network-node", sources: &FILE_SOURCES, cli_flag: "--planner-peer", env_var: "DISC_PLANNER_PEER", config_line: "planner.peer" },
-    InventoryRow { row: 56, kind: RowKind::Advanced, label: "Sequential processing", field: "sequential", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--sequential", env_var: "DISC_SEQUENTIAL", config_line: "" },
-    InventoryRow { row: 57, kind: RowKind::Advanced, label: "Force software encoder", field: "force_software", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--cpu", env_var: "DISC_SOFTWARE", config_line: "" },
-    InventoryRow { row: 58, kind: RowKind::Advanced, label: "Menu nav Up presses", field: "play_up", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--play-up", env_var: "DISC_PLAY_UP", config_line: "" },
-    InventoryRow { row: 59, kind: RowKind::Advanced, label: "Mount roots (Linux)", field: "mount_roots", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--mounts", env_var: "DISC_MOUNTS", config_line: "" },
-    InventoryRow { row: 60, kind: RowKind::Advanced, label: "Scene search service peer", field: "search_peer", group: "network-node", sources: &FILE_SOURCES, cli_flag: "--search-peer", env_var: "DISC_SEARCH_PEER", config_line: "search.peer" },
-    InventoryRow { row: 61, kind: RowKind::Advanced, label: "Custom title map", field: "titles_tsv", group: "maps-actions", sources: &FILE_SOURCES, cli_flag: "--titles-tsv", env_var: "DISC_TITLES_TSV", config_line: "titles.tsv" },
-    InventoryRow { row: 62, kind: RowKind::Advanced, label: "Catalog map override", field: "catalog_overrides", group: "maps-actions", sources: &FILE_SOURCES, cli_flag: "--catalog-tsv", env_var: "DISC_CATALOG_TSV", config_line: "catalog.tsv" },
-    InventoryRow { row: 62, kind: RowKind::Advanced, label: "Specials map override", field: "specials_overrides", group: "maps-actions", sources: &FILE_SOURCES, cli_flag: "--specials-tsv", env_var: "DISC_SPECIALS_TSV", config_line: "specials.tsv" },
-    InventoryRow { row: 63, kind: RowKind::Advanced, label: "Node home", field: "node_home", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--node-home", env_var: "DISC_NODE_HOME", config_line: "" },
-    InventoryRow { row: 63, kind: RowKind::Advanced, label: "Node weights", field: "node_weights", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--node-weights", env_var: "DISC_WEIGHTS", config_line: "" },
-    InventoryRow { row: 63, kind: RowKind::Advanced, label: "Node bind IP", field: "node_ip", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--node-ip", env_var: "DISC_NODE_IP", config_line: "" },
-    InventoryRow { row: 63, kind: RowKind::Advanced, label: "Node advertise over local network", field: "node_advertise", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--node-advertise", env_var: "DISC_ADVERTISE", config_line: "" },
-    InventoryRow { row: 64, kind: RowKind::Advanced, label: "Headless server port", field: "serve_port", group: "network-node", sources: &NO_FILE_SOURCES, cli_flag: "--serve", env_var: "DISC_SERVE_PORT", config_line: "" },
-    InventoryRow { row: 65, kind: RowKind::Advanced, label: "Import folder/file", field: "import_source", group: "maps-actions", sources: &CLI_ONLY_SOURCES, cli_flag: "--import", env_var: "", config_line: "" },
-    InventoryRow { row: 66, kind: RowKind::Advanced, label: "Guided DVD conversion", field: "queen_dvd_source", group: "maps-actions", sources: &CLI_ONLY_SOURCES, cli_flag: "--queen-dvd", env_var: "", config_line: "" },
-    InventoryRow { row: 67, kind: RowKind::Advanced, label: "Library scan planner suggestions", field: "library_scan_queen", group: "maps-actions", sources: &NO_FILE_SOURCES, cli_flag: "--library-scan", env_var: "DISC_LIBRARY_SCAN_PLANNER", config_line: "" },
+    InventoryRow {
+        row: 50,
+        kind: RowKind::Advanced,
+        label: "Data folder override",
+        field: "data_dir",
+        group: "data-engines",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--data-dir",
+        env_var: "DISC_LIBRARY_DATA",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 51,
+        kind: RowKind::Advanced,
+        label: "Video engine path",
+        field: "ffmpeg_path",
+        group: "data-engines",
+        sources: &FILE_SOURCES,
+        cli_flag: "--ffmpeg",
+        env_var: "DISC_VIDEO_ENGINE",
+        config_line: "DVD engines.txt",
+    },
+    InventoryRow {
+        row: 52,
+        kind: RowKind::Advanced,
+        label: "Playback engine path",
+        field: "vlc_path",
+        group: "data-engines",
+        sources: &FILE_SOURCES,
+        cli_flag: "--vlc",
+        env_var: "DISC_PLAYBACK_ENGINE",
+        config_line: "DVD engines.txt",
+    },
+    InventoryRow {
+        row: 53,
+        kind: RowKind::Advanced,
+        label: "Media probe path (node)",
+        field: "ffprobe_path",
+        group: "data-engines",
+        sources: &FILE_SOURCES,
+        cli_flag: "--ffprobe",
+        env_var: "DISC_MEDIA_PROBE",
+        config_line: "DVD engines.txt",
+    },
+    InventoryRow {
+        row: 54,
+        kind: RowKind::Advanced,
+        label: "Planner runner",
+        field: "planner_runner",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--planner-runner",
+        env_var: "DISC_PLANNER",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 54,
+        kind: RowKind::Advanced,
+        label: "Planner home",
+        field: "planner_home",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--planner-home",
+        env_var: "DISC_PLANNER_HOME",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 55,
+        kind: RowKind::Advanced,
+        label: "Planner peer",
+        field: "planner_peer",
+        group: "network-node",
+        sources: &FILE_SOURCES,
+        cli_flag: "--planner-peer",
+        env_var: "DISC_PLANNER_PEER",
+        config_line: "planner.peer",
+    },
+    InventoryRow {
+        row: 56,
+        kind: RowKind::Advanced,
+        label: "Sequential processing",
+        field: "sequential",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--sequential",
+        env_var: "DISC_SEQUENTIAL",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 57,
+        kind: RowKind::Advanced,
+        label: "Force software encoder",
+        field: "force_software",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--cpu",
+        env_var: "DISC_SOFTWARE",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 58,
+        kind: RowKind::Advanced,
+        label: "Menu nav Up presses",
+        field: "play_up",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--play-up",
+        env_var: "DISC_PLAY_UP",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 59,
+        kind: RowKind::Advanced,
+        label: "Mount roots (Linux)",
+        field: "mount_roots",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--mounts",
+        env_var: "DISC_MOUNTS",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 60,
+        kind: RowKind::Advanced,
+        label: "Scene search service peer",
+        field: "search_peer",
+        group: "network-node",
+        sources: &FILE_SOURCES,
+        cli_flag: "--search-peer",
+        env_var: "DISC_SEARCH_PEER",
+        config_line: "search.peer",
+    },
+    InventoryRow {
+        row: 61,
+        kind: RowKind::Advanced,
+        label: "Custom title map",
+        field: "titles_tsv",
+        group: "maps-actions",
+        sources: &FILE_SOURCES,
+        cli_flag: "--titles-tsv",
+        env_var: "DISC_TITLES_TSV",
+        config_line: "titles.tsv",
+    },
+    InventoryRow {
+        row: 62,
+        kind: RowKind::Advanced,
+        label: "Catalog map override",
+        field: "catalog_overrides",
+        group: "maps-actions",
+        sources: &FILE_SOURCES,
+        cli_flag: "--catalog-tsv",
+        env_var: "DISC_CATALOG_TSV",
+        config_line: "catalog.tsv",
+    },
+    InventoryRow {
+        row: 62,
+        kind: RowKind::Advanced,
+        label: "Specials map override",
+        field: "specials_overrides",
+        group: "maps-actions",
+        sources: &FILE_SOURCES,
+        cli_flag: "--specials-tsv",
+        env_var: "DISC_SPECIALS_TSV",
+        config_line: "specials.tsv",
+    },
+    InventoryRow {
+        row: 63,
+        kind: RowKind::Advanced,
+        label: "Node home",
+        field: "node_home",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--node-home",
+        env_var: "DISC_NODE_HOME",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 63,
+        kind: RowKind::Advanced,
+        label: "Node weights",
+        field: "node_weights",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--node-weights",
+        env_var: "DISC_WEIGHTS",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 63,
+        kind: RowKind::Advanced,
+        label: "Node bind IP",
+        field: "node_ip",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--node-ip",
+        env_var: "DISC_NODE_IP",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 63,
+        kind: RowKind::Advanced,
+        label: "Node advertise over local network",
+        field: "node_advertise",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--node-advertise",
+        env_var: "DISC_ADVERTISE",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 64,
+        kind: RowKind::Advanced,
+        label: "Headless server port",
+        field: "serve_port",
+        group: "network-node",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--serve",
+        env_var: "DISC_SERVE_PORT",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 65,
+        kind: RowKind::Advanced,
+        label: "Import folder/file",
+        field: "import_source",
+        group: "maps-actions",
+        sources: &CLI_ONLY_SOURCES,
+        cli_flag: "--import",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 66,
+        kind: RowKind::Advanced,
+        label: "Guided DVD conversion",
+        field: "queen_dvd_source",
+        group: "maps-actions",
+        sources: &CLI_ONLY_SOURCES,
+        cli_flag: "--queen-dvd",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 67,
+        kind: RowKind::Advanced,
+        label: "Library scan planner suggestions",
+        field: "library_scan_queen",
+        group: "maps-actions",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--library-scan",
+        env_var: "DISC_LIBRARY_SCAN_PLANNER",
+        config_line: "",
+    },
     // The upscaling rows added after the base inventory.
-    InventoryRow { row: 68, kind: RowKind::Advanced, label: "Upscale AI backend command", field: "upscale_ai_backend", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--upscale-ai-backend", env_var: "DISC_UPSCALE_AI_BACKEND", config_line: "" },
-    InventoryRow { row: 69, kind: RowKind::Advanced, label: "Noise reduction before upscaling", field: "upscale_denoise", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--upscale-denoise", env_var: "DISC_UPSCALE_DENOISE", config_line: "" },
-    InventoryRow { row: 70, kind: RowKind::Advanced, label: "Sharpening after upscaling", field: "upscale_sharpen", group: "processing", sources: &NO_FILE_SOURCES, cli_flag: "--upscale-sharpen", env_var: "DISC_UPSCALE_SHARPEN", config_line: "" },
+    InventoryRow {
+        row: 68,
+        kind: RowKind::Advanced,
+        label: "Upscale AI backend command",
+        field: "upscale_ai_backend",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--upscale-ai-backend",
+        env_var: "DISC_UPSCALE_AI_BACKEND",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 69,
+        kind: RowKind::Advanced,
+        label: "Noise reduction before upscaling",
+        field: "upscale_denoise",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--upscale-denoise",
+        env_var: "DISC_UPSCALE_DENOISE",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 70,
+        kind: RowKind::Advanced,
+        label: "Sharpening after upscaling",
+        field: "upscale_sharpen",
+        group: "processing",
+        sources: &NO_FILE_SOURCES,
+        cli_flag: "--upscale-sharpen",
+        env_var: "DISC_UPSCALE_SHARPEN",
+        config_line: "",
+    },
     // Derived rows: runtime state, no persisted default. The inventory file
     // that names these rows individually is not on this machine; the state
     // sources below are reconstructed from the product's own state model.
-    InventoryRow { row: 3, kind: RowKind::Derived, label: "Runtime state", field: "job_phase", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 8, kind: RowKind::Derived, label: "Runtime state", field: "enhancement_route", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 9, kind: RowKind::Derived, label: "Runtime state", field: "worker_pair", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 10, kind: RowKind::Derived, label: "Runtime state", field: "quality_preset", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 13, kind: RowKind::Derived, label: "Runtime state", field: "quality_bitrate", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 15, kind: RowKind::Derived, label: "Runtime state", field: "watch_active", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 16, kind: RowKind::Derived, label: "Runtime state", field: "inbox_notices", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 18, kind: RowKind::Derived, label: "Runtime state", field: "drive_present", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 19, kind: RowKind::Derived, label: "Runtime state", field: "drive_label", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 24, kind: RowKind::Derived, label: "Runtime state", field: "active_page", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 25, kind: RowKind::Derived, label: "Runtime state", field: "page_tab", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 26, kind: RowKind::Derived, label: "Runtime state", field: "queue_offset", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 27, kind: RowKind::Derived, label: "Runtime state", field: "selected_title", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 28, kind: RowKind::Derived, label: "Runtime state", field: "search_text", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 29, kind: RowKind::Derived, label: "Runtime state", field: "status_line", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 30, kind: RowKind::Derived, label: "Runtime state", field: "change_count", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 31, kind: RowKind::Derived, label: "Runtime state", field: "settings_state", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 32, kind: RowKind::Derived, label: "Runtime state", field: "playback_paused", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 33, kind: RowKind::Derived, label: "Runtime state", field: "playback_position", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 34, kind: RowKind::Derived, label: "Runtime state", field: "preview_frame", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 35, kind: RowKind::Derived, label: "Runtime state", field: "preview_audio", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 36, kind: RowKind::Derived, label: "Runtime state", field: "capture_source", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 37, kind: RowKind::Derived, label: "Runtime state", field: "capture_title", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 38, kind: RowKind::Derived, label: "Runtime state", field: "capture_tv", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 39, kind: RowKind::Derived, label: "Runtime state", field: "capture_session", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 40, kind: RowKind::Derived, label: "Runtime state", field: "bridge_state", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 41, kind: RowKind::Derived, label: "Runtime state", field: "network_peers", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 42, kind: RowKind::Derived, label: "Runtime state", field: "serve_session", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 43, kind: RowKind::Derived, label: "Runtime state", field: "panel_open", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 44, kind: RowKind::Derived, label: "Runtime state", field: "menu_next", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 45, kind: RowKind::Derived, label: "Runtime state", field: "last_sync", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 46, kind: RowKind::Derived, label: "Runtime state", field: "job_history", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 47, kind: RowKind::Derived, label: "Runtime state", field: "focus_index", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 48, kind: RowKind::Derived, label: "Runtime state", field: "hover_index", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
-    InventoryRow { row: 49, kind: RowKind::Derived, label: "Runtime state", field: "hit_regions", group: "runtime-state", sources: &[], cli_flag: "", env_var: "", config_line: "" },
+    InventoryRow {
+        row: 3,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "job_phase",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 8,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "enhancement_route",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 9,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "worker_pair",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 10,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "quality_preset",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 13,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "quality_bitrate",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 15,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "watch_active",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 16,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "inbox_notices",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 18,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "drive_present",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 19,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "drive_label",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 24,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "active_page",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 25,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "page_tab",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 26,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "queue_offset",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 27,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "selected_title",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 28,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "search_text",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 29,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "status_line",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 30,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "change_count",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 31,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "settings_state",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 32,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "playback_paused",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 33,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "playback_position",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 34,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "preview_frame",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 35,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "preview_audio",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 36,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "capture_source",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 37,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "capture_title",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 38,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "capture_tv",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 39,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "capture_session",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 40,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "bridge_state",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 41,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "network_peers",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 42,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "serve_session",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 43,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "panel_open",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 44,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "menu_next",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 45,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "last_sync",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 46,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "job_history",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 47,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "focus_index",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 48,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "hover_index",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
+    InventoryRow {
+        row: 49,
+        kind: RowKind::Derived,
+        label: "Runtime state",
+        field: "hit_regions",
+        group: "runtime-state",
+        sources: &[],
+        cli_flag: "",
+        env_var: "",
+        config_line: "",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1037,7 +1852,11 @@ fn view_for(row: &InventoryRow, config: &Config, home: &Path) -> RowView {
             label: row.label.to_owned(),
             value: String::new(),
             badge: None,
-            sources: row.sources.iter().map(|source| (*source).to_owned()).collect(),
+            sources: row
+                .sources
+                .iter()
+                .map(|source| (*source).to_owned())
+                .collect(),
         },
         RowKind::Base => {
             let sources = row.sources.iter().map(|s| (*s).to_owned()).collect();
@@ -1148,7 +1967,10 @@ fn resolve_field(field: &str, extra: &ExtraSettings, home: &Path) -> (String, Ov
         "play_up" => {
             let resolved = overrides::resolve_play_up(extra);
             (
-                resolved.value.map(|value| value.to_string()).unwrap_or_default(),
+                resolved
+                    .value
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
                 resolved.source,
             )
         }
@@ -1191,7 +2013,10 @@ fn resolve_field(field: &str, extra: &ExtraSettings, home: &Path) -> (String, Ov
         "serve_port" => {
             let resolved = overrides::resolve_serve_port(extra);
             (
-                resolved.value.map(|value| value.to_string()).unwrap_or_default(),
+                resolved
+                    .value
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
                 resolved.source,
             )
         }
@@ -1624,17 +2449,24 @@ mod tests {
             let label = node.text("label").unwrap().to_owned();
             let entry = inventory_rows
                 .iter()
-                .find(|((row_no, field_name), _)| {
-                    *row_no == row && *field_name == field.as_str()
-                })
+                .find(|((row_no, field_name), _)| *row_no == row && *field_name == field.as_str())
                 .map(|(_, entry)| *entry)
-                .unwrap_or_else(|| panic!("the declaration declares row {row} field {field}, the inventory does not"));
-            assert_eq!(entry.label, label, "row {row} field {field} carries a different label");
-            assert!(declared_fields
-                .insert((row, field), entry.label)
-                .is_none());
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the declaration declares row {row} field {field}, the inventory does not"
+                    )
+                });
+            assert_eq!(
+                entry.label, label,
+                "row {row} field {field} carries a different label"
+            );
+            assert!(declared_fields.insert((row, field), entry.label).is_none());
         }
-        assert_eq!(declared_fields.len(), 40, "the declaration must carry 40 field rows");
+        assert_eq!(
+            declared_fields.len(),
+            40,
+            "the declaration must carry 40 field rows"
+        );
 
         // Every derived node of the declaration names an inventory row.
         let mut declared_derived: Vec<u32> = Vec::new();
@@ -1644,16 +2476,24 @@ mod tests {
                 let entry = inventory_rows
                     .iter()
                     .find(|((row_no, _), entry)| {
-                        *row_no == row && entry.kind == RowKind::Derived && entry.field == state_source
+                        *row_no == row
+                            && entry.kind == RowKind::Derived
+                            && entry.field == state_source
                     })
                     .map(|(_, entry)| *entry)
-                    .unwrap_or_else(|| panic!("the declaration declares row {row}, the inventory does not"));
+                    .unwrap_or_else(|| {
+                        panic!("the declaration declares row {row}, the inventory does not")
+                    });
                 assert_eq!(entry.field, state_source);
                 declared_derived.push(row);
             }
         }
         declared_derived.sort_unstable();
-        assert_eq!(declared_derived.len(), 35, "the declaration must carry 35 derived rows");
+        assert_eq!(
+            declared_derived.len(),
+            35,
+            "the declaration must carry 35 derived rows"
+        );
     }
 
     #[test]
@@ -1663,10 +2503,7 @@ mod tests {
             .filter(|row| row.kind == RowKind::Base)
             .map(|row| row.row)
             .collect();
-        assert_eq!(
-            base,
-            vec![1, 2, 4, 5, 6, 7, 11, 12, 14, 17, 20, 21, 22, 23]
-        );
+        assert_eq!(base, vec![1, 2, 4, 5, 6, 7, 11, 12, 14, 17, 20, 21, 22, 23]);
         let advanced: Vec<u32> = SETTINGS_INVENTORY
             .iter()
             .filter(|row| row.kind == RowKind::Advanced)
@@ -1675,8 +2512,8 @@ mod tests {
         assert_eq!(
             advanced,
             vec![
-                50, 51, 52, 53, 54, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63, 63, 63, 63, 64,
-                65, 66, 67, 68, 69, 70
+                50, 51, 52, 53, 54, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63, 63, 63, 63, 64, 65,
+                66, 67, 68, 69, 70
             ]
         );
         let derived: Vec<u32> = SETTINGS_INVENTORY
@@ -1829,8 +2666,16 @@ mod tests {
         fs::create_dir_all(&library).unwrap();
 
         // Two files with identical content: an exact duplicate.
-        fs::write(library.join("Same movie.mkv"), b"identical bytes".repeat(64)).unwrap();
-        fs::write(library.join("Same movie copy.mkv"), b"identical bytes".repeat(64)).unwrap();
+        fs::write(
+            library.join("Same movie.mkv"),
+            b"identical bytes".repeat(64),
+        )
+        .unwrap();
+        fs::write(
+            library.join("Same movie copy.mkv"),
+            b"identical bytes".repeat(64),
+        )
+        .unwrap();
         // Two files that share their sampled regions but differ elsewhere:
         // a probable duplicate only a content digest can call.
         let mut sampled = vec![0u8; 200_000];
@@ -1999,14 +2844,12 @@ mod tests {
             let on_disk = crate::scaling_widgets::load_widget(rel_path)
                 .unwrap_or_else(|e| panic!("{rel_path}: {e}"));
             let from_str: Value = serde_json::from_str(embedded).unwrap();
-            assert_eq!(on_disk, from_str, "{rel_path} embedded bytes drifted from disk");
-            crate::scaling_widgets::validate_widget(
-                &on_disk,
-                &decl.id,
-                actions,
-                primary_contract,
-            )
-            .unwrap_or_else(|e| panic!("{rel_path} failed strict widget validation: {e}"));
+            assert_eq!(
+                on_disk, from_str,
+                "{rel_path} embedded bytes drifted from disk"
+            );
+            crate::scaling_widgets::validate_widget(&on_disk, &decl.id, actions, primary_contract)
+                .unwrap_or_else(|e| panic!("{rel_path} failed strict widget validation: {e}"));
             assert_eq!(decl.slot_children("decoration").len(), 1);
             assert_eq!(decl.slot_children("content").len(), 1);
             assert_eq!(decl.slot_children("status").len(), 1);
@@ -2039,7 +2882,10 @@ mod tests {
         assert_eq!(version_number("Standard"), None);
         assert_eq!(version_number("GPU 0"), None);
         assert_eq!(version_number("1080p"), None);
-        assert_eq!(version_number("Precedence: CLI > env > config > GUI."), None);
+        assert_eq!(
+            version_number("Precedence: CLI > env > config > GUI."),
+            None
+        );
         assert_eq!(version_number("engine 1.0.0"), Some("1.0.0"));
         assert_eq!(version_number("1.0"), Some("1.0"));
     }
@@ -2092,11 +2938,7 @@ mod tests {
     #[test]
     fn the_library_declaration_carries_the_duplicate_badges() {
         let declaration = library_catalog();
-        let labels: Vec<&str> = declaration
-            .labels()
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let labels: Vec<&str> = declaration.labels().iter().map(String::as_str).collect();
         assert!(labels.contains(&"Identical content"));
         assert!(labels.contains(&"Matching structure"));
         assert!(labels.contains(&"Save journal"));
@@ -2111,8 +2953,11 @@ mod tests {
         let library = root.join("library");
         fs::create_dir_all(&library).unwrap();
         fs::write(library.join("One movie.mkv"), b"movie one").unwrap();
-        fs::write(library.join("One movie.mkv".replace("One", "Two").as_str()), b"movie two")
-            .unwrap();
+        fs::write(
+            library.join("One movie.mkv".replace("One", "Two").as_str()),
+            b"movie two",
+        )
+        .unwrap();
 
         let mut catalog = Catalog::open(&catalog_dir).unwrap();
         catalog.scan(&library, &ScanOptions::default()).unwrap();
@@ -2148,5 +2993,4 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
-
 }

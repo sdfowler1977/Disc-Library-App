@@ -182,7 +182,10 @@ pub(crate) fn interpret_wait_result(wait_code: u32, last_error: u32) -> WaitOutc
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn wait_outcome_to_result(outcome: WaitOutcome, timeout_ms: u32) -> Result<bool, String> {
+pub(crate) fn wait_outcome_to_result(
+    outcome: WaitOutcome,
+    timeout_ms: u32,
+) -> Result<bool, String> {
     match outcome {
         WaitOutcome::Acquired { abandoned } => Ok(abandoned),
         WaitOutcome::TimedOut => Err(format!(
@@ -370,10 +373,8 @@ mod tests {
                 WAIT_OBJECT_0
             };
             st.held = true;
-            let abandoned = wait_outcome_to_result(
-                interpret_wait_result(code, 0),
-                timeout.as_millis() as u32,
-            )?;
+            let abandoned =
+                wait_outcome_to_result(interpret_wait_result(code, 0), timeout.as_millis() as u32)?;
             Ok(TestGuard {
                 owner: self,
                 abandoned,
@@ -607,7 +608,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(peak.load(Ordering::SeqCst), 1, "HTP sessions must never overlap");
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "HTP sessions must never overlap"
+        );
         assert_eq!(completed.load(Ordering::SeqCst), 64);
     }
 }

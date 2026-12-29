@@ -151,7 +151,12 @@ fn short_wav(root: &Path) -> PathBuf {
 /// Two seconds of 440 Hz mono voice at 22.05 kHz for mixed-rate regression coverage.
 fn voice_22k_mono_wav(root: &Path) -> PathBuf {
     let path = root.join("voice_22k_mono.wav");
-    write_wav_channels_at(&path, 22_050, 1, &tone_samples_at(22_050, 1, 2.0, 440.0, 0.45));
+    write_wav_channels_at(
+        &path,
+        22_050,
+        1,
+        &tone_samples_at(22_050, 1, 2.0, 440.0, 0.45),
+    );
     path
 }
 
@@ -185,12 +190,8 @@ fn read_wav_info_and_rms(path: &Path) -> (u32, u16, usize, f64) {
     let mut data_offset = None;
     while pos + 8 <= data.len() {
         let id = &data[pos..pos + 4];
-        let size = u32::from_le_bytes([
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]) as usize;
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
         if id == b"fmt " {
             audio_format = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
             channels = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
@@ -217,18 +218,18 @@ fn read_wav_info_and_rms(path: &Path) -> (u32, u16, usize, f64) {
     for index in 0..total_samples {
         let at = start + index * width;
         let sample = match audio_format {
-            3 => f32::from_le_bytes([
-                data[at],
-                data[at + 1],
-                data[at + 2],
-                data[at + 3],
-            ]) as f64,
+            3 => f32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as f64,
             1 => i16::from_le_bytes([data[at], data[at + 1]]) as f64 / 32_768.0,
             other => panic!("the wave format {other} is not read by this test"),
         };
         sum_sq += sample * sample;
     }
-    (sample_rate, channels, frames, (sum_sq / total_samples as f64).sqrt())
+    (
+        sample_rate,
+        channels,
+        frames,
+        (sum_sq / total_samples as f64).sqrt(),
+    )
 }
 
 fn read_wav_rms(path: &Path) -> f64 {
@@ -353,7 +354,8 @@ fn free_port() -> u16 {
 /// The sixteen-line settings file the served product reads; line index 9 is
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -375,7 +377,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -395,8 +399,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -406,8 +410,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -425,7 +433,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -450,7 +461,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -502,7 +516,13 @@ fn status_answers_with_the_effective_controls() {
     // A status run touches no file at all: the only entry is the data folder.
     let entries: Vec<String> = fs::read_dir(root)
         .expect("the scratch is readable")
-        .map(|entry| entry.expect("the entry reads").file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            entry
+                .expect("the entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     assert!(
         entries.iter().all(|name| name == "data"),
@@ -554,12 +574,16 @@ fn duck_lowers_the_music_while_the_voice_is_up() {
     // The music track was actively ducked for essentially the whole program:
     // the voice speaks for two seconds at -11 dBFS, far above the -24 dB
     // threshold.
-    let ducked_frames = ducked_sources[0]["ducked_frames"].as_u64().expect("ducked frames");
+    let ducked_frames = ducked_sources[0]["ducked_frames"]
+        .as_u64()
+        .expect("ducked frames");
     assert!(
         ducked_frames > 80_000,
         "the music is ducked for the voice, got {ducked_frames} of 88200 frames"
     );
-    let reduction = ducked_sources[0]["max_reduction_db"].as_f64().expect("reduction");
+    let reduction = ducked_sources[0]["max_reduction_db"]
+        .as_f64()
+        .expect("reduction");
     assert!(
         reduction > 6.0,
         "the duck reduces the music by more than 6 dB, got {reduction}"
@@ -589,16 +613,24 @@ fn duck_lowers_the_music_while_the_voice_is_up() {
     // The music track is measurably quieter when ducked: the integrated
     // loudness of track 1 must fall by well over 6 dB, while the voice track
     // is untouched by the duck.
-    let ducked_music_lufs = ducked["tracks"][0]["loudness_lufs"].as_f64().expect("ducked LUFS");
-    let routed_music_lufs = routed["tracks"][0]["loudness_lufs"].as_f64().expect("route LUFS");
+    let ducked_music_lufs = ducked["tracks"][0]["loudness_lufs"]
+        .as_f64()
+        .expect("ducked LUFS");
+    let routed_music_lufs = routed["tracks"][0]["loudness_lufs"]
+        .as_f64()
+        .expect("route LUFS");
     assert!(
         routed_music_lufs - ducked_music_lufs > 6.0,
         "the ducked music track is quieter than the routed one, got {} vs {}",
         ducked_music_lufs,
         routed_music_lufs
     );
-    let ducked_voice_lufs = ducked["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
-    let routed_voice_lufs = routed["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
+    let ducked_voice_lufs = ducked["tracks"][1]["loudness_lufs"]
+        .as_f64()
+        .expect("voice LUFS");
+    let routed_voice_lufs = routed["tracks"][1]["loudness_lufs"]
+        .as_f64()
+        .expect("voice LUFS");
     assert!(
         (ducked_voice_lufs - routed_voice_lufs).abs() < 0.5,
         "the voice track is never ducked, got {} vs {}",
@@ -722,8 +754,16 @@ fn route_spreads_sources_across_six_tracks_and_writes_monitor_and_stems() {
         assert_eq!(stem["frames"], json!(88_200));
         assert_eq!(stem["channels"], json!(1));
         let path = Path::new(stem["output"].as_str().expect("stem path"));
-        assert!(path.is_file(), "stem {} exists at {}", position, path.display());
-        assert_eq!(stem["track"], json!(u64::try_from(position + 1).expect("track")));
+        assert!(
+            path.is_file(),
+            "stem {} exists at {}",
+            position,
+            path.display()
+        );
+        assert_eq!(
+            stem["track"],
+            json!(u64::try_from(position + 1).expect("track"))
+        );
     }
 
     // The monitor mix carries every monitored source at the program length.
@@ -733,7 +773,10 @@ fn route_spreads_sources_across_six_tracks_and_writes_monitor_and_stems() {
     assert_eq!(answer["monitor"]["frames"], json!(88_200));
 
     // The program itself is written at the routed length.
-    assert!(root.join("routed.wav").is_file(), "the routed program exists");
+    assert!(
+        root.join("routed.wav").is_file(),
+        "the routed program exists"
+    );
 }
 
 /// The hold control keeps the duck closed after the voice stops: with a long
@@ -774,9 +817,12 @@ fn hold_keeps_the_duck_closed_after_the_voice_stops() {
     assert_eq!(held["audio_preserved"], json!(true));
     assert_eq!(released["audio_preserved"], json!(true));
 
-    let held_frames = held["sources"][0]["ducked_frames"].as_u64().expect("held frames");
-    let released_frames =
-        released["sources"][0]["ducked_frames"].as_u64().expect("released frames");
+    let held_frames = held["sources"][0]["ducked_frames"]
+        .as_u64()
+        .expect("held frames");
+    let released_frames = released["sources"][0]["ducked_frames"]
+        .as_u64()
+        .expect("released frames");
     assert!(
         held_frames > 80_000,
         "the long hold keeps the duck shut through the silent tail, got {held_frames}"
@@ -786,9 +832,17 @@ fn hold_keeps_the_duck_closed_after_the_voice_stops() {
         "the hold keeps the music down for at least 20000 more frames than no hold, got {held_frames} vs {released_frames}"
     );
     // Both runs duck the music just as deeply while the voice speaks.
-    assert!(held["sources"][0]["max_reduction_db"].as_f64().expect("held depth") > 10.0);
     assert!(
-        released["sources"][0]["max_reduction_db"].as_f64().expect("released depth") > 10.0
+        held["sources"][0]["max_reduction_db"]
+            .as_f64()
+            .expect("held depth")
+            > 10.0
+    );
+    assert!(
+        released["sources"][0]["max_reduction_db"]
+            .as_f64()
+            .expect("released depth")
+            > 10.0
     );
 }
 
@@ -1051,12 +1105,18 @@ fn mixed_sample_rates_and_channel_counts_resample_and_remix_end_to_end() {
     assert_eq!(ducked_sources[2]["frames"], json!(48_000));
 
     assert!(
-        ducked_sources[0]["ducked_frames"].as_u64().expect("music ducked frames") > 85_000,
+        ducked_sources[0]["ducked_frames"]
+            .as_u64()
+            .expect("music ducked frames")
+            > 85_000,
         "resampled mono voice key must duck 48 kHz stereo music: {}",
         ducked_sources[0]
     );
     assert!(
-        ducked_sources[0]["max_reduction_db"].as_f64().expect("music reduction") > 6.0,
+        ducked_sources[0]["max_reduction_db"]
+            .as_f64()
+            .expect("music reduction")
+            > 6.0,
         "expected >6 dB ducking reduction: {}",
         ducked_sources[0]
     );
@@ -1070,23 +1130,33 @@ fn mixed_sample_rates_and_channel_counts_resample_and_remix_end_to_end() {
     assert_eq!(routed["frames"], json!(96_000));
     assert_eq!(routed["audio_preserved"], json!(true));
 
-    let ducked_music_lufs = ducked["tracks"][0]["loudness_lufs"].as_f64().expect("ducked LUFS");
-    let routed_music_lufs = routed["tracks"][0]["loudness_lufs"].as_f64().expect("routed LUFS");
+    let ducked_music_lufs = ducked["tracks"][0]["loudness_lufs"]
+        .as_f64()
+        .expect("ducked LUFS");
+    let routed_music_lufs = routed["tracks"][0]["loudness_lufs"]
+        .as_f64()
+        .expect("routed LUFS");
     assert!(
         routed_music_lufs - ducked_music_lufs > 6.0,
         "mixed-format ducking must lower music track LUFS: {ducked_music_lufs} vs {routed_music_lufs}"
     );
-    let ducked_voice_lufs = ducked["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
-    let routed_voice_lufs = routed["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
+    let ducked_voice_lufs = ducked["tracks"][1]["loudness_lufs"]
+        .as_f64()
+        .expect("voice LUFS");
+    let routed_voice_lufs = routed["tracks"][1]["loudness_lufs"]
+        .as_f64()
+        .expect("voice LUFS");
     assert!(
         (ducked_voice_lufs - routed_voice_lufs).abs() < 0.5,
         "resampled voice key track must stay untouched by ducking: {ducked_voice_lufs} vs {routed_voice_lufs}"
     );
 
     // Read back the real written WAV files from disk and verify header geometry & RMS.
-    let (p_rate, p_ch, p_frames, ducked_rms) = read_wav_info_and_rms(&root.join("mixed-ducked.wav"));
+    let (p_rate, p_ch, p_frames, ducked_rms) =
+        read_wav_info_and_rms(&root.join("mixed-ducked.wav"));
     assert_eq!((p_rate, p_ch, p_frames), (48_000, 2, 96_000));
-    let (r_rate, r_ch, r_frames, routed_rms) = read_wav_info_and_rms(&root.join("mixed-routed.wav"));
+    let (r_rate, r_ch, r_frames, routed_rms) =
+        read_wav_info_and_rms(&root.join("mixed-routed.wav"));
     assert_eq!((r_rate, r_ch, r_frames), (48_000, 2, 96_000));
     assert!(
         ducked_rms < routed_rms * 0.92,
@@ -1164,10 +1234,14 @@ fn served_rpc_executes_the_same_path() {
     let sources = props["sources"].as_object().expect("the sources schema");
     assert_eq!(sources["type"], json!("array"));
     assert_eq!(sources["minItems"], json!(1));
-    let item = sources["items"].as_object().expect("the source item schema");
+    let item = sources["items"]
+        .as_object()
+        .expect("the source item schema");
     assert_eq!(item["additionalProperties"], json!(false));
     assert_eq!(item["required"], json!(["source"]));
-    let item_props = item["properties"].as_object().expect("the source properties");
+    let item_props = item["properties"]
+        .as_object()
+        .expect("the source properties");
     assert_eq!(item_props["role"]["enum"], json!(["key", "ducked"]));
     assert_eq!(item_props["track"]["minimum"], json!(1));
     assert!(
@@ -1237,7 +1311,16 @@ fn served_rpc_executes_the_same_path() {
     let rpc_sources_report = rpc_result["sources"].as_array().expect("the RPC sources");
     assert_eq!(rpc_sources_report.len(), cli_sources_report.len());
     for (cli_source, rpc_source) in cli_sources_report.iter().zip(rpc_sources_report.iter()) {
-        for field in ["index", "role", "track", "frames", "gain_db", "muted", "ducked_frames", "max_reduction_db"] {
+        for field in [
+            "index",
+            "role",
+            "track",
+            "frames",
+            "gain_db",
+            "muted",
+            "ducked_frames",
+            "max_reduction_db",
+        ] {
             assert_eq!(
                 rpc_source[field], cli_source[field],
                 "source field {field} matches between CLI and RPC"
@@ -1248,7 +1331,13 @@ fn served_rpc_executes_the_same_path() {
     let rpc_tracks = rpc_result["tracks"].as_array().expect("the RPC tracks");
     assert_eq!(rpc_tracks.len(), cli_tracks.len());
     for (cli_track, rpc_track) in cli_tracks.iter().zip(rpc_tracks.iter()) {
-        for field in ["track", "sources", "frames", "ducked_frames", "max_reduction_db"] {
+        for field in [
+            "track",
+            "sources",
+            "frames",
+            "ducked_frames",
+            "max_reduction_db",
+        ] {
             assert_eq!(
                 rpc_track[field], cli_track[field],
                 "track field {field} matches between CLI and RPC"
@@ -1290,7 +1379,9 @@ fn served_rpc_executes_the_same_path() {
             json!(true),
             "the strict MCP validation refuses {refusal}"
         );
-        let text = refused["content"][0]["text"].as_str().expect("the error text");
+        let text = refused["content"][0]["text"]
+            .as_str()
+            .expect("the error text");
         assert!(!text.is_empty(), "the refusal carries an explanation");
     }
 }
@@ -1339,10 +1430,7 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
     assert_eq!(answer["ducking"]["amount_db"], json!(18.0));
 
     // A request outranks the saved setting.
-    let explicit = ducking(
-        &data,
-        r#"{"action":"status","threshold_db":-18.0}"#,
-    );
+    let explicit = ducking(&data, r#"{"action":"status","threshold_db":-18.0}"#);
     assert_eq!(explicit["ducking"]["threshold_db"], json!(-18.0));
 
     // An environment override seeds the operation the same way.
@@ -1402,7 +1490,10 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
     assert_eq!(ducked["ducking"]["threshold_db"], json!(-30.0));
     assert_eq!(ducked["ducking"]["hold_ms"], json!(0.0));
     assert!(
-        ducked["sources"][0]["ducked_frames"].as_u64().expect("ducked frames") > 80_000,
+        ducked["sources"][0]["ducked_frames"]
+            .as_u64()
+            .expect("ducked frames")
+            > 80_000,
         "the seeded threshold still ducks the music"
     );
 }
@@ -1477,7 +1568,10 @@ fn route_and_duck_supports_tracks_above_six_via_cli_settings_and_rpc() {
         "track 7 music must be ducked by track 1 voice"
     );
     assert!(
-        answer["sources"][1]["max_reduction_db"].as_f64().unwrap_or(0.0) > 6.0,
+        answer["sources"][1]["max_reduction_db"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 6.0,
         "track 7 reduction must exceed 6 dB"
     );
 
@@ -1546,12 +1640,19 @@ fn route_and_duck_supports_tracks_above_six_via_cli_settings_and_rpc() {
             "tracks_dir": rpc_stems.display().to_string(),
         }),
     );
-    assert_eq!(rpc_answer["isError"], json!(false), "RPC with 32 tracks succeeds: {rpc_answer}");
+    assert_eq!(
+        rpc_answer["isError"],
+        json!(false),
+        "RPC with 32 tracks succeeds: {rpc_answer}"
+    );
     let content = &rpc_answer["structuredContent"];
     assert_eq!(content["max_output_tracks"], json!(32));
     assert_eq!(content["audio_preserved"], json!(true));
     let track_32 = rpc_stems.join("track_32.wav");
-    assert!(track_32.is_file(), "RPC stem track_32.wav must exist on disk");
+    assert!(
+        track_32.is_file(),
+        "RPC stem track_32.wav must exist on disk"
+    );
     let (rate, ch, frames, rms) = read_wav_info_and_rms(&track_32);
     assert_eq!((rate, ch, frames), (RATE, 1, 88_200));
     assert!(rms > 0.0);

@@ -135,9 +135,12 @@ fn conversion_profiles_waveform_sync_moves_pcm_to_the_reference() {
 fn conversion_profiles_settings_and_action_form_preserve_explicit_choices() {
     let d = Scratch::new("defaults");
     let settings = d.cli(&["--settings-describe"]);
-    assert!(settings.as_array().unwrap().iter().any(
-        |s| s["key"] == "conversion_profiles" && s["modes"] == json!(["standard", "professional"])
-    ));
+    assert!(settings
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["key"] == "conversion_profiles"
+            && s["modes"] == json!(["standard", "professional"])));
     d.cli(&[
         "--settings-set",
         r#"conversion_profiles={"profile":"archive"}"#,
@@ -366,10 +369,9 @@ fn conversion_profiles_reads_back_dnxhr_avdh_and_streams_mkv_and_uncapped_settin
     }));
     assert_eq!(r2["frames"], 9);
     assert_eq!(r2["scene_detection_applied"], true);
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(roundtrip.with_extension("ingest.json")).unwrap(),
-    )
-    .unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(roundtrip.with_extension("ingest.json")).unwrap())
+            .unwrap();
     assert!(
         manifest["markers"]
             .as_array()
@@ -430,17 +432,28 @@ fn conversion_profiles_reads_back_dnxhr_avdh_and_streams_mkv_and_uncapped_settin
     }));
     assert!(r4["frames"].as_u64().unwrap() >= 1, "{r4}");
     let mkv_rt_tracks = mp4::read_tracks(&from_mkv).unwrap();
-    assert_eq!((mkv_rt_tracks[0].timescale, mkv_rt_tracks[0].sample_delta), (25000, 1001));
+    assert_eq!(
+        (mkv_rt_tracks[0].timescale, mkv_rt_tracks[0].sample_delta),
+        (25000, 1001)
+    );
 }
 
-fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, freq_l: f64, freq_r: f64, frames: usize) {
+fn write_test_wav(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    freq_l: f64,
+    freq_r: f64,
+    frames: usize,
+) {
     let mut pcm = Vec::with_capacity(frames * usize::from(channels));
     for i in 0..frames {
         let t = i as f64 / f64::from(sample_rate);
         let l = (0.35 * (2.0 * std::f64::consts::PI * freq_l * t).sin() * 32767.0).round() as i16;
         pcm.push(l);
         if channels > 1 {
-            let r = (0.35 * (2.0 * std::f64::consts::PI * freq_r * t).sin() * 32767.0).round() as i16;
+            let r =
+                (0.35 * (2.0 * std::f64::consts::PI * freq_r * t).sin() * 32767.0).round() as i16;
             pcm.push(r);
         }
     }
@@ -558,11 +571,20 @@ fn conversion_profiles_mixed_folder_converts_real_wav_flac_m4a_ac3_and_video() {
             0..tracks[0].sizes.len(),
         )
         .unwrap();
-        assert!(raw.iter().any(|&b| b != 0), "{stem}.mov PCM must contain real audio");
+        assert!(
+            raw.iter().any(|&b| b != 0),
+            "{stem}.mov PCM must contain real audio"
+        );
 
         let xml = fs::read_to_string(mov.with_extension("xml")).unwrap();
-        assert!(xml.contains("<xmeml version=\"5\">") && xml.contains("<audio>"), "{stem} xml");
-        assert!(!xml.contains("<video>"), "{stem} audio-only xml must not emit 0x0 video");
+        assert!(
+            xml.contains("<xmeml version=\"5\">") && xml.contains("<audio>"),
+            "{stem} xml"
+        );
+        assert!(
+            !xml.contains("<video>"),
+            "{stem} audio-only xml must not emit 0x0 video"
+        );
         let manifest: Value =
             serde_json::from_slice(&fs::read(mov.with_extension("ingest.json")).unwrap()).unwrap();
         assert_eq!(manifest["media_kind"], "audio", "{stem} manifest");
@@ -600,7 +622,10 @@ fn conversion_profiles_mixed_folder_converts_real_wav_flac_m4a_ac3_and_video() {
         "output": archive_out
     }));
     assert_eq!(
-        (r_archive["converted"].as_u64(), r_archive["failed"].as_u64()),
+        (
+            r_archive["converted"].as_u64(),
+            r_archive["failed"].as_u64()
+        ),
         (Some(5), Some(0)),
         "archive mixed batch must convert all 5 files: {r_archive}"
     );
@@ -697,18 +722,37 @@ fn conversion_profiles_batch_collision_safe_naming_distinguishes_inputs_and_neve
     let out_solo = dst.join("solo.mov");
     for path in [&out_mp4, &out_mkv, &out_wav, &out_ac3, &out_solo] {
         assert!(path.is_file(), "missing {}", path.display());
-        assert!(path.with_extension("xml").is_file(), "missing xml for {}", path.display());
+        assert!(
+            path.with_extension("xml").is_file(),
+            "missing xml for {}",
+            path.display()
+        );
         assert!(
             path.with_extension("ingest.json").is_file(),
             "missing manifest for {}",
             path.display()
         );
     }
-    assert!(!dst.join("clip.mov").exists(), "ambiguous clip.mov must not be written");
-    assert!(mp4::read_tracks(&out_mp4).unwrap().iter().any(|t| t.is_video()));
-    assert!(mp4::read_tracks(&out_mkv).unwrap().iter().any(|t| t.is_video()));
-    assert!(mp4::read_tracks(&out_wav).unwrap().iter().all(|t| !t.is_video()));
-    assert!(mp4::read_tracks(&out_ac3).unwrap().iter().all(|t| !t.is_video()));
+    assert!(
+        !dst.join("clip.mov").exists(),
+        "ambiguous clip.mov must not be written"
+    );
+    assert!(mp4::read_tracks(&out_mp4)
+        .unwrap()
+        .iter()
+        .any(|t| t.is_video()));
+    assert!(mp4::read_tracks(&out_mkv)
+        .unwrap()
+        .iter()
+        .any(|t| t.is_video()));
+    assert!(mp4::read_tracks(&out_wav)
+        .unwrap()
+        .iter()
+        .all(|t| !t.is_video()));
+    assert!(mp4::read_tracks(&out_ac3)
+        .unwrap()
+        .iter()
+        .all(|t| !t.is_video()));
 
     // Non-overwrite check: preserve existing disambiguated outputs on re-run,
     // while allowing a missing sibling (`clip-mkv.mov`) to be created cleanly.
@@ -746,7 +790,10 @@ fn conversion_profiles_streams_flac_with_bounded_memory_accounting() {
     write_test_flac(&src, 48_000, 220_000, 440.0, 660.0);
     let flac_size = fs::metadata(&src).unwrap().len();
     let full_decoded_bytes = 220_000u64 * 2 * 4;
-    assert!(flac_size > 400_000, "expected substantial FLAC file, got {flac_size}");
+    assert!(
+        flac_size > 400_000,
+        "expected substantial FLAC file, got {flac_size}"
+    );
 
     // 1. Set a tight memory ceiling strictly below (file_size + full_decoded_pcm_bytes).
     //    Whole-file loading + full decode (~2.3 MB) would exceed 1 MiB, whereas
@@ -865,7 +912,10 @@ fn conversion_profiles_exposes_all_operational_parameters_in_cli_and_dzv3() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 
     // 2. Exercise direct CLI flags on `--convert` covering every operational parameter.
     let d = Scratch::new("cli-all-params");
@@ -1216,7 +1266,11 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
     // Verify the actual encoded MOV track carries exact 25/2 cadence (timescale 25, delta 2).
     let tracks = mp4::read_tracks(&half_rate_mov).unwrap();
     assert_eq!(
-        (tracks[0].timescale, tracks[0].sample_delta, tracks[0].sizes.len()),
+        (
+            tracks[0].timescale,
+            tracks[0].sample_delta,
+            tracks[0].sizes.len()
+        ),
         (25, 2, 4)
     );
 
@@ -1232,7 +1286,10 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
         "must not silently round 25/2 fps to 13 fps: {xml}"
     );
     assert!(xml.contains("<duration>8</duration>"), "{xml}");
-    assert!(xml.contains("<start>0</start><end>8</end><in>0</in><out>8</out>"), "{xml}");
+    assert!(
+        xml.contains("<start>0</start><end>8</end><in>0</in><out>8</out>"),
+        "{xml}"
+    );
     assert!(xml.contains("<frame>10</frame>"), "{xml}");
     assert!(xml.contains("<string>00:00:00:10</string>"), "{xml}");
     assert!(
@@ -1274,9 +1331,15 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
     }));
     assert_eq!(r_exp["rate"], json!([25, 2]), "{r_exp}");
     let exp_xml = fs::read_to_string(&reexport_xml).unwrap();
-    assert!(exp_xml.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"), "{exp_xml}");
+    assert!(
+        exp_xml.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"),
+        "{exp_xml}"
+    );
     assert!(exp_xml.contains("<duration>8</duration>"), "{exp_xml}");
-    assert!(exp_xml.contains("<name>Midpoint</name><comment>&lt;CHAPTER&gt;</comment><in>4</in>"), "{exp_xml}");
+    assert!(
+        exp_xml.contains("<name>Midpoint</name><comment>&lt;CHAPTER&gt;</comment><in>4</in>"),
+        "{exp_xml}"
+    );
 
     // 3. Exact NTSC pull-down cadences preserve 1 edit unit/frame, including 59.94/119.88 DF
     //    and reduced NTSC fractions such as 7000/1001 (= 1000/143).
@@ -1295,14 +1358,18 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
         }));
         let x = fs::read_to_string(out_mov.with_extension("xml")).unwrap();
         assert!(
-            x.contains(&format!("<rate><timebase>{expected_tb}</timebase><ntsc>TRUE</ntsc></rate>")),
+            x.contains(&format!(
+                "<rate><timebase>{expected_tb}</timebase><ntsc>TRUE</ntsc></rate>"
+            )),
             "{tag}: {x}"
         );
         assert!(
             x.contains(&format!("<displayformat>{expected_df}</displayformat>")),
             "{tag}: {x}"
         );
-        let m: Value = serde_json::from_slice(&fs::read(out_mov.with_extension("ingest.json")).unwrap()).unwrap();
+        let m: Value =
+            serde_json::from_slice(&fs::read(out_mov.with_extension("ingest.json")).unwrap())
+                .unwrap();
         assert_eq!(m["edit_units_per_frame"], 1, "{tag}: {m}");
         assert_eq!(m["ntsc"], true, "{tag}: {m}");
     }

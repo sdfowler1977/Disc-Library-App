@@ -67,7 +67,13 @@ impl EncodeRateControl {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
             "vbr" | "vbr_1pass" | "vbr-1pass" | "vbr1pass" | "1pass" | "abr" | "variable"
             | "variablebitrate" => Some(Self::VariableBitrate),
-            "vbr_2pass" | "vbr-2pass" | "vbr2" | "vbr2pass" | "2pass" | "two_pass" | "twopass"
+            "vbr_2pass"
+            | "vbr-2pass"
+            | "vbr2"
+            | "vbr2pass"
+            | "2pass"
+            | "two_pass"
+            | "twopass"
             | "variablebitratetwopass" => Some(Self::VariableBitrate2Pass),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
             "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
@@ -287,7 +293,10 @@ impl AudioTrackSettings {
         match self.codec {
             EncodeAudioCodec::Aac => self.bitrate_bps / 8,
             EncodeAudioCodec::Pcm => {
-                u64::from(self.sample_rate) * u64::from(self.channels) * u64::from(self.bits_per_sample) / 8
+                u64::from(self.sample_rate)
+                    * u64::from(self.channels)
+                    * u64::from(self.bits_per_sample)
+                    / 8
             }
         }
     }
@@ -425,11 +434,23 @@ mod tests {
 
     #[test]
     fn codec_fourccs_match_the_platform_names() {
-        assert_eq!(EncodeVideoCodec::H264.fourcc(), u32::from_le_bytes(*b"H264"));
-        assert_eq!(EncodeVideoCodec::Hevc.fourcc(), u32::from_le_bytes(*b"H265"));
+        assert_eq!(
+            EncodeVideoCodec::H264.fourcc(),
+            u32::from_le_bytes(*b"H264")
+        );
+        assert_eq!(
+            EncodeVideoCodec::Hevc.fourcc(),
+            u32::from_le_bytes(*b"H265")
+        );
         assert_eq!(EncodeVideoCodec::Av1.fourcc(), u32::from_le_bytes(*b"AV01"));
-        assert_eq!(EncodePixelFormat::Nv12.fourcc(), u32::from_le_bytes(*b"NV12"));
-        assert_eq!(EncodePixelFormat::P010.fourcc(), u32::from_le_bytes(*b"P010"));
+        assert_eq!(
+            EncodePixelFormat::Nv12.fourcc(),
+            u32::from_le_bytes(*b"NV12")
+        );
+        assert_eq!(
+            EncodePixelFormat::P010.fourcc(),
+            u32::from_le_bytes(*b"P010")
+        );
         assert_eq!(EncodeAudioCodec::Aac.fourcc(), 0x1610);
         assert_eq!(EncodeAudioCodec::Pcm.fourcc(), 1);
     }
@@ -442,8 +463,14 @@ mod tests {
         for codec in EncodeVideoCodec::ALL {
             assert_eq!(EncodeVideoCodec::parse(codec.as_str()), Some(codec));
         }
-        assert_eq!(EncodeRateControl::parse(" CBR "), Some(EncodeRateControl::ConstantBitrate));
-        assert_eq!(EncodeVideoCodec::parse("H.265"), Some(EncodeVideoCodec::Hevc));
+        assert_eq!(
+            EncodeRateControl::parse(" CBR "),
+            Some(EncodeRateControl::ConstantBitrate)
+        );
+        assert_eq!(
+            EncodeVideoCodec::parse("H.265"),
+            Some(EncodeVideoCodec::Hevc)
+        );
         assert_eq!(EncodeAudioCodec::parse("AAC"), Some(EncodeAudioCodec::Aac));
         assert_eq!(EncodeRateControl::parse("nonsense"), None);
     }

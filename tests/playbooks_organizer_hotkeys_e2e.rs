@@ -153,7 +153,11 @@ fn playbooks_cli_uncapped_listing_auto_event_triggers_and_clean_export() {
 
     // Create 72 playbooks (> old 64 cap) to prove listing is uncapped by default.
     for i in 0..72 {
-        fs::write(pb_dir.join(format!("book_{i:03}.md")), format!("# Book {i}\n")).unwrap();
+        fs::write(
+            pb_dir.join(format!("book_{i:03}.md")),
+            format!("# Book {i}\n"),
+        )
+        .unwrap();
     }
 
     // Write a playbook with trigger + runtime variables and test CLI --playbook-list / --playbook-run.
@@ -210,11 +214,17 @@ audio_mute track=3 mute=true
     let server = LiveServer::start(scratch.path());
     let rpc_list = server.ok("playbook_list", json!({}));
     assert_eq!(rpc_list["count"], json!(1));
-    assert_eq!(rpc_list["playbooks"][0]["title"], json!("Live Event Automation"));
+    assert_eq!(
+        rpc_list["playbooks"][0]["title"],
+        json!("Live Event Automation")
+    );
     assert_eq!(rpc_list["playbooks"][0]["triggers"], json!(1));
 
     // Create LiveRoom scene (active becomes LiveRoom), switch back to Untitled first.
-    server.ok("scene_new", json!({"name": "LiveRoom", "width": 1280, "height": 720}));
+    server.ok(
+        "scene_new",
+        json!({"name": "LiveRoom", "width": 1280, "height": 720}),
+    );
     server.ok("scene_switch", json!({"scene": "Untitled"}));
 
     // Feed real capture analysis metrics via scene_observe (-6 dBFS -> ~0.5 linear audio_level, luma 88).
@@ -244,11 +254,9 @@ audio_mute track=3 mute=true
     assert_eq!(after["audio_tracks"][1]["gain_db"].as_f64(), Some(-9.0));
     assert_eq!(after["audio_tracks"][2]["muted"], json!(true));
     let events = server.ok("studio_events", json!({}));
-    let auto_ran = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "playbook_auto_ran" && e["detail"].as_str().unwrap_or("").contains("live_auto"));
+    let auto_ran = events["events"].as_array().unwrap().iter().any(|e| {
+        e["kind"] == "playbook_auto_ran" && e["detail"].as_str().unwrap_or("").contains("live_auto")
+    });
     assert!(auto_ran, "expected playbook_auto_ran event in {events}");
 
     // Verify studio_export carries ZERO exported_at_ms timestamp trail.
@@ -290,7 +298,11 @@ fn hotkeys_legacy_marker_cli_rpc_macros_and_capture_analysis_scene_rules() {
             }
         ]
     });
-    fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_doc).unwrap()).unwrap();
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_doc).unwrap(),
+    )
+    .unwrap();
 
     let migrated_path = scratch.path().join("migrated-profile.json");
     let loaded = scratch.cli(&[
@@ -319,8 +331,14 @@ fn hotkeys_legacy_marker_cli_rpc_macros_and_capture_analysis_scene_rules() {
     .unwrap();
 
     let server = LiveServer::start(scratch.path());
-    server.ok("scene_new", json!({"name": "StudioA", "width": 1280, "height": 720}));
-    server.ok("scene_new", json!({"name": "VoiceCam", "width": 1280, "height": 720}));
+    server.ok(
+        "scene_new",
+        json!({"name": "StudioA", "width": 1280, "height": 720}),
+    );
+    server.ok(
+        "scene_new",
+        json!({"name": "VoiceCam", "width": 1280, "height": 720}),
+    );
     server.ok("scene_switch", json!({"scene": "Untitled"}));
 
     // Load migrated profile into live server via RPC hotkey_profile_load.
@@ -422,17 +440,33 @@ fn organizer_unified_formats_magic_probes_cli_rpc_catalog_and_ingest() {
         b"placeholder-m2ts-bigger-payload-0123456789",
     )
     .unwrap();
-    fs::write(media_dir.join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG\x00\x00\x00\x00").unwrap();
-    fs::write(media_dir.join("VTS_01_0.BUP"), b"DVDVIDEO-VTS\x00\x00\x00\x00").unwrap();
+    fs::write(
+        media_dir.join("VIDEO_TS.IFO"),
+        b"DVDVIDEO-VMG\x00\x00\x00\x00",
+    )
+    .unwrap();
+    fs::write(
+        media_dir.join("VTS_01_0.BUP"),
+        b"DVDVIDEO-VTS\x00\x00\x00\x00",
+    )
+    .unwrap();
     fs::write(
         media_dir.join("camcorder.dv"),
         &[0x1F, 0x07, 0x00, 0x3F, 0x78, 0x78, 0x78, 0x78, 0x00, 0x00],
     )
     .unwrap();
     fs::write(media_dir.join("intro.bik"), b"BIKi\x00\x00\x00\x00").unwrap();
-    fs::write(media_dir.join("song.alac"), b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00").unwrap();
+    fs::write(
+        media_dir.join("song.alac"),
+        b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00",
+    )
+    .unwrap();
     // Extensionless files detected purely by content-probe magic signatures!
-    fs::write(media_dir.join("unknown_vmg"), b"DVDVIDEO-VMG\x00\x00\x00\x00").unwrap();
+    fs::write(
+        media_dir.join("unknown_vmg"),
+        b"DVDVIDEO-VMG\x00\x00\x00\x00",
+    )
+    .unwrap();
     fs::write(
         media_dir.join("unknown_dv"),
         &[0x1F, 0x07, 0x00, 0xBF, 0x78, 0x78, 0x78, 0x78],
@@ -554,7 +588,10 @@ fn organizer_unified_formats_magic_probes_cli_rpc_catalog_and_ingest() {
     );
     assert_eq!(ready["admitted"], json!(true));
     assert_eq!(ready["enqueued"].as_array().unwrap().len(), 1);
-    assert_eq!(ready["enqueued"][0]["file_name"], json!("Dune - (2021).mkv"));
+    assert_eq!(
+        ready["enqueued"][0]["file_name"],
+        json!("Dune - (2021).mkv")
+    );
 }
 
 #[test]
@@ -576,19 +613,35 @@ fn organizer_protects_dvd_bdmv_recursively_dedups_by_path_and_undoes_renames_cli
     let vts_bytes = b"DVDVIDEO-VTS\x00\x01\x02\x03identical-vts-ifo-and-bup";
     fs::write(video_ts.join("VIDEO_TS.IFO"), vmg_bytes).unwrap();
     fs::write(video_ts.join("VIDEO_TS.BUP"), vmg_bytes).unwrap();
-    fs::write(video_ts.join("VIDEO_TS.VOB"), b"\x00\x00\x01\xba\x44\x00\x04\x00menu").unwrap();
+    fs::write(
+        video_ts.join("VIDEO_TS.VOB"),
+        b"\x00\x00\x01\xba\x44\x00\x04\x00menu",
+    )
+    .unwrap();
     fs::write(video_ts.join("VTS_01_0.IFO"), vts_bytes).unwrap();
     fs::write(video_ts.join("VTS_01_0.BUP"), vts_bytes).unwrap();
-    fs::write(video_ts.join("VTS_01_1.VOB"), b"\x00\x00\x01\xba\x44\x00\x04\x00feature").unwrap();
+    fs::write(
+        video_ts.join("VTS_01_1.VOB"),
+        b"\x00\x00\x01\xba\x44\x00\x04\x00feature",
+    )
+    .unwrap();
 
     // Real BDMV structure.
     fs::write(bdmv_dir.join("index.bdmv"), b"INDX0200\x00\x00\x00\x00").unwrap();
-    fs::write(bdmv_dir.join("MovieObject.bdmv"), b"MOBJ0200\x00\x00\x00\x00").unwrap();
+    fs::write(
+        bdmv_dir.join("MovieObject.bdmv"),
+        b"MOBJ0200\x00\x00\x00\x00",
+    )
+    .unwrap();
     fs::write(bdmv_stream.join("00000.m2ts"), b"bdmv-stream-m2ts-payload").unwrap();
 
     // Two subdirectories carrying the EXACT same filename (full-path duplicate catalog check!)
     // plus nested messy movie and episode filenames.
-    fs::write(sub_a.join("Metropolis (1927).mkv"), b"\x1A\x45\xDF\xA3small-copy").unwrap();
+    fs::write(
+        sub_a.join("Metropolis (1927).mkv"),
+        b"\x1A\x45\xDF\xA3small-copy",
+    )
+    .unwrap();
     fs::write(
         sub_b.join("Metropolis (1927).mkv"),
         b"\x1A\x45\xDF\xA3much-larger-remastered-copy-payload-0123456789",
@@ -770,7 +823,11 @@ fn honest_playbook_errors_rpc_var_forwarding_atomic_macro_rollback_and_profile_p
             .iter()
             .find(|p| p["stem"] == stem)
             .unwrap_or_else(|| panic!("missing {stem} in {cli_list}"));
-        assert_eq!(row["valid"], json!(false), "{stem} marked valid on CLI: {row}");
+        assert_eq!(
+            row["valid"],
+            json!(false),
+            "{stem} marked valid on CLI: {row}"
+        );
         assert!(
             row["error"].as_str().is_some_and(|s| !s.is_empty()),
             "{stem} missing error detail: {row}"
@@ -808,16 +865,34 @@ fn honest_playbook_errors_rpc_var_forwarding_atomic_macro_rollback_and_profile_p
             .iter()
             .find(|p| p["stem"] == stem)
             .unwrap();
-        assert_eq!(row["valid"], json!(false), "{stem} marked valid on RPC: {row}");
+        assert_eq!(
+            row["valid"],
+            json!(false),
+            "{stem} marked valid on RPC: {row}"
+        );
         let err_res = server.call("playbook_run", json!({"name": stem}));
-        assert_eq!(err_res["isError"], json!(true), "RPC playbook_run {stem} must return isError: true: {err_res}");
+        assert_eq!(
+            err_res["isError"],
+            json!(true),
+            "RPC playbook_run {stem} must return isError: true: {err_res}"
+        );
     }
     let dyn_rpc = server.call("playbook_run", json!({"name": "runtime_fail"}));
-    assert_eq!(dyn_rpc["isError"], json!(true), "RPC runtime_fail must return isError: true: {dyn_rpc}");
+    assert_eq!(
+        dyn_rpc["isError"],
+        json!(true),
+        "RPC runtime_fail must return isError: true: {dyn_rpc}"
+    );
 
     // 2. Forward --var over --connection AND direct RPC `vars`!
-    server.ok("scene_new", json!({"name": "RemoteStage", "width": 1280, "height": 720}));
-    server.ok("scene_new", json!({"name": "RollbackStage", "width": 1280, "height": 720}));
+    server.ok(
+        "scene_new",
+        json!({"name": "RemoteStage", "width": 1280, "height": 720}),
+    );
+    server.ok(
+        "scene_new",
+        json!({"name": "RollbackStage", "width": 1280, "height": 720}),
+    );
     server.ok("scene_switch", json!({"scene": "Untitled"}));
 
     let conn_file = scratch.path().join("rpc-conn.txt");
@@ -843,7 +918,10 @@ fn honest_playbook_errors_rpc_var_forwarding_atomic_macro_rollback_and_profile_p
     assert_eq!(via_conn["actions_run"], json!(2));
     let st_after_conn = server.ok("studio_status", json!({}));
     assert_eq!(st_after_conn["scene"]["name"], json!("RemoteStage"));
-    assert_eq!(st_after_conn["audio_tracks"][0]["gain_db"].as_f64(), Some(-7.0));
+    assert_eq!(
+        st_after_conn["audio_tracks"][0]["gain_db"].as_f64(),
+        Some(-7.0)
+    );
 
     // Also verify direct RPC `vars` object on `playbook_run`.
     server.ok("scene_switch", json!({"scene": "Untitled"}));
@@ -893,7 +971,11 @@ fn honest_playbook_errors_rpc_var_forwarding_atomic_macro_rollback_and_profile_p
 
     // Failing macro on RPC `macro_run` must return `isError: true` and roll back step 1 (scene) & step 2 (mute)!
     let macro_err = server.call("macro_run", json!({"name": "fail_midway"}));
-    assert_eq!(macro_err["isError"], json!(true), "failing macro must return isError: true: {macro_err}");
+    assert_eq!(
+        macro_err["isError"],
+        json!(true),
+        "failing macro must return isError: true: {macro_err}"
+    );
     let st_rolled_back = server.ok("studio_status", json!({}));
     assert_eq!(
         st_rolled_back["scene"]["name"],
@@ -975,10 +1057,27 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
     // 1. Unknown or conflicting CLI flags must exit non-zero instead of silently succeeding.
     for bad_args in [
         &["--organize", media_dir.to_str().unwrap(), "--bogus-flag"][..],
-        &["--organize", media_dir.to_str().unwrap(), "--apply", "--undo"][..],
-        &["--organize", media_dir.to_str().unwrap(), "extra-positional"][..],
-        &["--catalog-scan", media_dir.to_str().unwrap(), "--unknown-typo"][..],
-        &["--catalog-scan", media_dir.to_str().unwrap(), "extra-positional"][..],
+        &[
+            "--organize",
+            media_dir.to_str().unwrap(),
+            "--apply",
+            "--undo",
+        ][..],
+        &[
+            "--organize",
+            media_dir.to_str().unwrap(),
+            "extra-positional",
+        ][..],
+        &[
+            "--catalog-scan",
+            media_dir.to_str().unwrap(),
+            "--unknown-typo",
+        ][..],
+        &[
+            "--catalog-scan",
+            media_dir.to_str().unwrap(),
+            "extra-positional",
+        ][..],
         &["--playbook-list", "--typo"][..],
         &["--playbook-run", "demo", "--unknown-flag"][..],
     ] {
@@ -1021,7 +1120,10 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
         ),
     ] {
         let raw = fs::read_to_string(manifest_dir.join(file)).unwrap();
-        assert!(!raw.contains("/home/"), "{file} contains hardcoded host path");
+        assert!(
+            !raw.contains("/home/"),
+            "{file} contains hardcoded host path"
+        );
         let doc: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(doc["id"], json!(expected_id));
         assert_eq!(doc["format"], json!("dazzle.source.v3"));
@@ -1031,7 +1133,15 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
         let canonical = serde_json::to_string(&body).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(canonical.as_bytes());
-        let digest_hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(declared, format!("sha256:{digest_hex}"), "digest mismatch in {file}");
+        let digest_hex: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            declared,
+            format!("sha256:{digest_hex}"),
+            "digest mismatch in {file}"
+        );
     }
 }

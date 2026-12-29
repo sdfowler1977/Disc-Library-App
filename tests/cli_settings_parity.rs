@@ -56,10 +56,10 @@ mod disc {
 // The provider registry's local-peer transport answers through the product's
 // in-process engine, so the real transport module is pulled in by path as
 // well; it carries no crate:: references of its own.
-#[path = "../src/net.rs"]
-mod net;
 #[path = "../src/ai_providers.rs"]
 mod ai_providers;
+#[path = "../src/net.rs"]
+mod net;
 
 /// The repository root (the package manifest directory).
 fn root() -> PathBuf {
@@ -235,7 +235,10 @@ fn parse_inventory() -> Vec<ParsedRow> {
             .find("kind: RowKind::")
             .map(|p| p + "kind: RowKind::".len())
             .expect("the row kind");
-        let kind_end = kind_start + rest[kind_start..].find(',').expect("the kind is terminated");
+        let kind_end = kind_start
+            + rest[kind_start..]
+                .find(',')
+                .expect("the kind is terminated");
         let sources_start = rest
             .find("sources: &")
             .map(|p| p + "sources: &".len())
@@ -245,7 +248,10 @@ fn parse_inventory() -> Vec<ParsedRow> {
                 .find(", cli_flag")
                 .expect("the sources are terminated");
         rows.push(ParsedRow {
-            row: rest[row_start..row_end].trim().parse().expect("the row is a number"),
+            row: rest[row_start..row_end]
+                .trim()
+                .parse()
+                .expect("the row is a number"),
             kind: match &rest[kind_start..kind_end] {
                 "Base" => "Base",
                 "Advanced" => "Advanced",
@@ -418,7 +424,11 @@ fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
         "the 35 derived rows carry runtime state and no persisted default"
     );
     for r in &derived {
-        assert_eq!(r.sources, "[]", "derived row {} must carry no sources", r.row);
+        assert_eq!(
+            r.sources, "[]",
+            "derived row {} must carry no sources",
+            r.row
+        );
         assert!(
             r.cli_flag.is_empty() && r.env_var.is_empty() && r.config_line.is_empty(),
             "derived row {} must carry no persisted surface",
@@ -545,7 +555,11 @@ fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
     let home = TempDir::new("advanced-home");
     let extra = ExtraSettings::default();
     let default = |r: overrides::Resolved<String>| {
-        assert_eq!(r.source, OverrideSource::Default, "the source must be the default");
+        assert_eq!(
+            r.source,
+            OverrideSource::Default,
+            "the source must be the default"
+        );
         r.value
     };
 
@@ -737,7 +751,10 @@ fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
 
     // The capture rows added after the base inventory keep their defaults.
     let mode = overrides::resolve_capture_mode(&extra);
-    assert_eq!(mode.value, "standard", "row 71: the capture mode must default standard");
+    assert_eq!(
+        mode.value, "standard",
+        "row 71: the capture mode must default standard"
+    );
     assert_eq!(mode.source, OverrideSource::Default);
     assert!(
         !overrides::capture_mode_is_advanced(&extra),
@@ -837,7 +854,10 @@ fn the_settings_file_layer_holds_the_gui_value_under_cli_and_env() {
     let text = extra.serialize_lines();
     let mut loaded = ExtraSettings::default();
     loaded.load_from_lines(text.lines());
-    assert_eq!(loaded, extra, "the settings file must round-trip the GUI layer");
+    assert_eq!(
+        loaded, extra,
+        "the settings file must round-trip the GUI layer"
+    );
 }
 
 /// Contract 2b: the precedence ladder is strictly CLI > environment > config
@@ -911,7 +931,10 @@ fn the_precedence_ladder_orders_cli_over_env_over_config_over_gui() {
         "gui",
         "default",
     );
-    assert_eq!(r.value, "cfg", "a blank environment value must not override");
+    assert_eq!(
+        r.value, "cfg",
+        "a blank environment value must not override"
+    );
     let r = overrides::resolve_str(
         None,
         None,
@@ -919,17 +942,30 @@ fn the_precedence_ladder_orders_cli_over_env_over_config_over_gui() {
         "gui",
         "default",
     );
-    assert_eq!(r.value, "gui", "a blank config file value must not override");
+    assert_eq!(
+        r.value, "gui",
+        "a blank config file value must not override"
+    );
 
     // The generic bool resolver: the command line and a set environment
     // variable outrank the GUI, and the GUI outranks the default.
     let r = overrides::resolve_bool(Some(("--parity", true)), None, false, false);
     assert_eq!(r.value, true);
     assert_eq!(r.source, OverrideSource::Cli("--parity".into()));
-    let r = overrides::resolve_bool(None, Some(("DISC_PARITY", Some("true".into()))), false, false);
+    let r = overrides::resolve_bool(
+        None,
+        Some(("DISC_PARITY", Some("true".into()))),
+        false,
+        false,
+    );
     assert_eq!(r.value, true);
     assert_eq!(r.source, OverrideSource::Env("DISC_PARITY".into()));
-    let r = overrides::resolve_bool(None, Some(("DISC_PARITY", Some("false".into()))), true, true);
+    let r = overrides::resolve_bool(
+        None,
+        Some(("DISC_PARITY", Some("false".into()))),
+        true,
+        true,
+    );
     assert_eq!(r.value, false);
     assert_eq!(r.source, OverrideSource::Env("DISC_PARITY".into()));
     let r = overrides::resolve_bool(None, None, true, false);
@@ -1046,7 +1082,9 @@ fn the_neutral_environment_name_wins_over_its_legacy_alias() {
 fn live_config_sits_only_in_the_settings_tab() {
     let ui = source("src/ui.rs");
     assert!(
-        ui.contains("The Settings / Live Config panel moved off the main page into its own Settings tab"),
+        ui.contains(
+            "The Settings / Live Config panel moved off the main page into its own Settings tab"
+        ),
         "the move must stay documented at the page dispatch"
     );
     assert!(
@@ -1105,8 +1143,18 @@ fn live_config_sits_only_in_the_settings_tab() {
         "the Settings tab must carry its own title"
     );
     for control in [
-        "adv:open", "Output", "Automation", "Enhancement", "\"dest\"", "\"quality\"",
-        "\"auto\"", "\"eject\"", "\"hw\"", "\"reset\"", "\"export\"", "\"apply\"",
+        "adv:open",
+        "Output",
+        "Automation",
+        "Enhancement",
+        "\"dest\"",
+        "\"quality\"",
+        "\"auto\"",
+        "\"eject\"",
+        "\"hw\"",
+        "\"reset\"",
+        "\"export\"",
+        "\"apply\"",
     ] {
         assert!(
             tab.contains(control),
@@ -1115,11 +1163,13 @@ fn live_config_sits_only_in_the_settings_tab() {
     }
     // The resolution and enhancement modes are generated control ids.
     assert!(
-        tab.contains("format!(\"size{n}\")") && tab.contains("[(\"Source\", 0), (\"1080p\", 1080), (\"4K\", 2160)]"),
+        tab.contains("format!(\"size{n}\")")
+            && tab.contains("[(\"Source\", 0), (\"1080p\", 1080), (\"4K\", 2160)]"),
         "the Settings tab must host the resolution controls"
     );
     assert!(
-        tab.contains("format!(\"mode{i}\")") && tab.contains("[\"Standard\", \"Adaptive\", \"AI worker\", \"AI DVD\"]"),
+        tab.contains("format!(\"mode{i}\")")
+            && tab.contains("[\"Standard\", \"Adaptive\", \"AI worker\", \"AI DVD\"]"),
         "the Settings tab must host the enhancement mode controls"
     );
 
@@ -1132,7 +1182,8 @@ fn live_config_sits_only_in_the_settings_tab() {
     assert!(
         page["description"]
             .as_str()
-            .is_some_and(|d| d.contains("Settings") && !d.to_ascii_lowercase().contains(concat!("live", " config"))),
+            .is_some_and(|d| d.contains("Settings")
+                && !d.to_ascii_lowercase().contains(concat!("live", " config"))),
         "the settings page description must describe Settings neutrally"
     );
     assert_eq!(
@@ -1174,7 +1225,10 @@ fn the_product_runs_with_ai_off() {
     assert_eq!(r.source, OverrideSource::Env("DISC_AI_ASSIST".into()));
     overrides::set_cli_override("ai_assist", "--ai-assist", "false");
     let r = overrides::resolve_ai_assist(&extra);
-    assert_eq!(r.value, false, "the command line must outrank the environment");
+    assert_eq!(
+        r.value, false,
+        "the command line must outrank the environment"
+    );
     assert_eq!(r.source, OverrideSource::Cli("--ai-assist".into()));
     overrides::clear_cli_overrides();
 
@@ -1198,7 +1252,10 @@ fn the_product_runs_with_ai_off() {
                 assert_eq!(reason.name(), "disabled");
                 assert_eq!(note, "AI is switched off");
             }
-            other => panic!("capability {} resolved unexpectedly: {other:?}", capability.name()),
+            other => panic!(
+                "capability {} resolved unexpectedly: {other:?}",
+                capability.name()
+            ),
         }
     }
     let report = registry.report();
@@ -1208,11 +1265,21 @@ fn the_product_runs_with_ai_off() {
     assert_eq!(report["servable"], serde_json::json!([]));
     assert_eq!(report["note"], serde_json::json!("AI is switched off"));
     assert_eq!(report["providers"], serde_json::json!([]));
-    let selection = report["selection"].as_object().expect("the report carries selections");
+    let selection = report["selection"]
+        .as_object()
+        .expect("the report carries selections");
     assert_eq!(selection.len(), Capability::ALL.len());
     for (capability, entry) in selection {
-        assert_eq!(entry["ready"], serde_json::json!(false), "capability {capability}");
-        assert_eq!(entry["reason"], serde_json::json!("disabled"), "capability {capability}");
+        assert_eq!(
+            entry["ready"],
+            serde_json::json!(false),
+            "capability {capability}"
+        );
+        assert_eq!(
+            entry["reason"],
+            serde_json::json!("disabled"),
+            "capability {capability}"
+        );
         assert_eq!(
             entry["note"],
             serde_json::json!("AI is switched off"),
@@ -1237,11 +1304,21 @@ fn the_product_runs_with_ai_off() {
     assert_eq!(report["configured"], serde_json::json!(0));
     assert_eq!(report["usable"], serde_json::json!(0));
     assert_eq!(report["note"], serde_json::json!("AI is switched off"));
-    let selection = report["selection"].as_object().expect("the report carries selections");
+    let selection = report["selection"]
+        .as_object()
+        .expect("the report carries selections");
     assert_eq!(selection.len(), Capability::ALL.len());
     for (capability, entry) in selection {
-        assert_eq!(entry["ready"], serde_json::json!(false), "capability {capability}");
-        assert_eq!(entry["reason"], serde_json::json!("disabled"), "capability {capability}");
+        assert_eq!(
+            entry["ready"],
+            serde_json::json!(false),
+            "capability {capability}"
+        );
+        assert_eq!(
+            entry["reason"],
+            serde_json::json!("disabled"),
+            "capability {capability}"
+        );
     }
 
     // The contract holds in the sources: the registry sits on no

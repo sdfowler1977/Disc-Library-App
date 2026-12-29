@@ -205,10 +205,16 @@ mod win_impl {
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text: *const u16, revision: u32, descriptor: *mut P, size: *mut u32,
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut P,
+            size: *mut u32,
         ) -> i32;
         fn GetSecurityDescriptorDacl(
-            descriptor: P, present: *mut i32, dacl: *mut P, defaulted: *mut i32,
+            descriptor: P,
+            present: *mut i32,
+            dacl: *mut P,
+            defaulted: *mut i32,
         ) -> i32;
         fn SetNamedSecurityInfoW(
             object_name: *const u16,
@@ -260,13 +266,7 @@ mod win_impl {
             written: *mut u32,
             overlapped: *mut Overlapped,
         ) -> i32;
-        fn ReadFile(
-            file: isize,
-            buf: *mut u8,
-            len: u32,
-            read: *mut u32,
-            overlapped: P,
-        ) -> i32;
+        fn ReadFile(file: isize, buf: *mut u8, len: u32, read: *mut u32, overlapped: P) -> i32;
         fn CreateFileMappingW(
             file: P,
             attrs: P,
@@ -276,23 +276,19 @@ mod win_impl {
             name: *const u16,
         ) -> P;
         fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> P;
-        fn MapViewOfFile(
-            mapping: P,
-            access: u32,
-            off_high: u32,
-            off_low: u32,
-            bytes: usize,
-        ) -> P;
+        fn MapViewOfFile(mapping: P, access: u32, off_high: u32, off_low: u32, bytes: usize) -> P;
         fn UnmapViewOfFile(base: P) -> i32;
         fn CreateEventW(attrs: P, manual_reset: i32, init_state: i32, name: *const u16) -> P;
         fn SetEvent(handle: P) -> i32;
         fn ResetEvent(handle: P) -> i32;
         fn WaitForSingleObject(handle: P, millis: u32) -> u32;
-        fn WaitForMultipleObjects(
-            count: u32, handles: *const P, wait_all: i32, millis: u32,
-        ) -> u32;
+        fn WaitForMultipleObjects(count: u32, handles: *const P, wait_all: i32, millis: u32)
+            -> u32;
         fn GetOverlappedResult(
-            file: P, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32,
+            file: P,
+            overlapped: *mut Overlapped,
+            transferred: *mut u32,
+            wait: i32,
         ) -> i32;
         fn CancelIoEx(file: P, overlapped: *mut Overlapped) -> i32;
         fn LoadLibraryW(name: *const u16) -> P;
@@ -345,9 +341,13 @@ mod win_impl {
     }
 
     fn machine_staging_dir() -> Option<std::path::PathBuf> {
-        let base = std::env::var_os("ProgramData")
-            .or_else(|| std::env::var_os("ALLUSERSPROFILE"))?;
-        Some(std::path::PathBuf::from(base).join("DiscLibrary").join("ProgramCamera"))
+        let base =
+            std::env::var_os("ProgramData").or_else(|| std::env::var_os("ALLUSERSPROFILE"))?;
+        Some(
+            std::path::PathBuf::from(base)
+                .join("DiscLibrary")
+                .join("ProgramCamera"),
+        )
     }
 
     fn is_usable_staging_dir(dir: &std::path::Path) -> bool {
@@ -374,7 +374,9 @@ mod win_impl {
         if created == 0 {
             let err = unsafe { GetLastError() };
             if err != ERROR_ALREADY_EXISTS {
-                return Err(format!("Camera staging directory creation failed (win32={err})"));
+                return Err(format!(
+                    "Camera staging directory creation failed (win32={err})"
+                ));
             }
         }
         if !is_usable_staging_dir(&dir) {
@@ -384,7 +386,9 @@ mod win_impl {
         let mut present = 0i32;
         let mut defaulted = 0i32;
         let mut dacl: P = null_mut();
-        if unsafe { GetSecurityDescriptorDacl(sd.attrs.descriptor, &mut present, &mut dacl, &mut defaulted) } == 0
+        if unsafe {
+            GetSecurityDescriptorDacl(sd.attrs.descriptor, &mut present, &mut dacl, &mut defaulted)
+        } == 0
             || present == 0
             || dacl.is_null()
         {
@@ -424,10 +428,7 @@ mod win_impl {
             return false;
         }
         let bytes = rest.as_bytes();
-        bytes.len() >= 4
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && bytes[2] == b'\\'
+        bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
     }
 
     fn create_backing_file(total_bytes: usize) -> Result<(P, P, std::path::PathBuf), String> {
@@ -560,7 +561,9 @@ mod win_impl {
                         return Err("Camera feed is already in use".into());
                     }
                 }
-                return Err(format!("Camera rendezvous pipe {pipe_name} failed (win32={err})"));
+                return Err(format!(
+                    "Camera rendezvous pipe {pipe_name} failed (win32={err})"
+                ));
             }
 
             let stop_event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
@@ -736,8 +739,7 @@ mod win_impl {
             // SAFETY: valid loaded module handle and NUL-terminated ASCII symbol names.
             let is_sup_sym =
                 unsafe { GetProcAddress(module, b"MFIsVirtualCameraTypeSupported\0".as_ptr()) };
-            let create_sym =
-                unsafe { GetProcAddress(module, b"MFCreateVirtualCamera\0".as_ptr()) };
+            let create_sym = unsafe { GetProcAddress(module, b"MFCreateVirtualCamera\0".as_ptr()) };
             let mut supported_flag: i32 = 0;
             if !is_sup_sym.is_null() {
                 unsafe {
@@ -751,7 +753,11 @@ mod win_impl {
             (false, false)
         };
         let service = crate::vcam_com::service_provider();
-        let mapping = if service.is_some() { VCAM_SERVICE_MAPPING } else { VCAM_DEFAULT_MAPPING };
+        let mapping = if service.is_some() {
+            VCAM_SERVICE_MAPPING
+        } else {
+            VCAM_DEFAULT_MAPPING
+        };
         let registered_provider_dll = service.or_else(crate::vcam_com::registered_vcam_dll_path);
         let registered_source_clsid = std::env::var("DISC_LIBRARY_VCAM_CLSID")
             .ok()
@@ -783,8 +789,7 @@ mod win_impl {
             if module.is_null() {
                 return Err("camera service API could not load".into());
             }
-            let create_sym =
-                unsafe { GetProcAddress(module, b"MFCreateVirtualCamera\0".as_ptr()) };
+            let create_sym = unsafe { GetProcAddress(module, b"MFCreateVirtualCamera\0".as_ptr()) };
             if create_sym.is_null() {
                 unsafe { FreeLibrary(module) };
                 return Err("device creation API is unavailable".into());
@@ -819,8 +824,7 @@ mod win_impl {
             if start_hr < 0 {
                 unsafe {
                     let tbl = *vcam.cast::<*const P>();
-                    let rel: unsafe extern "system" fn(P) -> u32 =
-                        std::mem::transmute(*tbl.add(2));
+                    let rel: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*tbl.add(2));
                     rel(vcam);
                     FreeLibrary(module);
                 }
@@ -907,9 +911,14 @@ mod win_impl {
             max_width: u32,
             max_height: u32,
         ) -> Result<Self, String> {
-            let slot_capacity = max_width.max(64).checked_mul(max_height.max(64))
-                .and_then(|n| n.checked_mul(4)).ok_or("Camera frame exceeds the IPC format")? as usize;
-            let total_bytes = slot_capacity.checked_mul(2)
+            let slot_capacity = max_width
+                .max(64)
+                .checked_mul(max_height.max(64))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("Camera frame exceeds the IPC format")?
+                as usize;
+            let total_bytes = slot_capacity
+                .checked_mul(2)
                 .and_then(|n| n.checked_add(std::mem::size_of::<VcamSharedHeader>()))
                 .ok_or("Camera mapping exceeds address space")?;
 
@@ -1072,7 +1081,9 @@ mod win_impl {
             pts_ms: u64,
             bgra: &[u8],
         ) -> Result<(), String> {
-            let need = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            let need = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
             if fps == 0 {
                 return Err("Virtual camera frame rate must be positive".into());
             }
@@ -1131,11 +1142,13 @@ mod win_impl {
                                 self.activation_retry.record_success();
                             }
                             Err(error) => {
-                                self.activation_error = Some(if self.mapping_name == VCAM_DEFAULT_MAPPING {
-                                    format!("{error}. Frame Server has no machine-wide camera provider")
-                                } else {
-                                    error
-                                });
+                                self.activation_error = Some(
+                                    if self.mapping_name == VCAM_DEFAULT_MAPPING {
+                                        format!("{error}. Frame Server has no machine-wide camera provider")
+                                    } else {
+                                        error
+                                    },
+                                );
                                 self.activation_retry.record_failure(now);
                             }
                         }
@@ -1149,7 +1162,9 @@ mod win_impl {
             Ok(())
         }
 
-        pub fn device_active(&self) -> bool { self.mf_vcam.is_some() }
+        pub fn device_active(&self) -> bool {
+            self.mf_vcam.is_some()
+        }
 
         pub fn status_label(&self) -> String {
             if self.mf_vcam.is_some() {
@@ -1157,13 +1172,17 @@ mod win_impl {
                     "Windows 11 IMFVirtualCamera + IPC active ({})",
                     self.mapping_name
                 )
-            } else if self.caps.mf_virtual_camera_api_present && self.caps.software_camera_supported {
+            } else if self.caps.mf_virtual_camera_api_present && self.caps.software_camera_supported
+            {
                 format!(
                     "Camera unavailable. Windows Virtual Camera {}. Internal feed only.",
-                    self.activation_error.as_deref().unwrap_or("provider is not installed for this feed")
+                    self.activation_error
+                        .as_deref()
+                        .unwrap_or("provider is not installed for this feed")
                 )
             } else {
-                "Camera unavailable. Windows Virtual Camera API unsupported. Internal feed only.".into()
+                "Camera unavailable. Windows Virtual Camera API unsupported. Internal feed only."
+                    .into()
             }
         }
     }
@@ -1235,7 +1254,9 @@ mod win_impl {
                     let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 500) };
                     continue;
                 }
-                return Err(format!("Open camera rendezvous pipe({pipe_name}) failed (win32={err})"));
+                return Err(format!(
+                    "Open camera rendezvous pipe({pipe_name}) failed (win32={err})"
+                ));
             }
             if pipe == INVALID_HANDLE {
                 return Err(format!("Camera rendezvous pipe({pipe_name}) busy"));
@@ -1260,7 +1281,9 @@ mod win_impl {
                         break;
                     }
                     unsafe { CloseHandle(pipe) };
-                    return Err(format!("Read camera rendezvous pipe({pipe_name}) failed (win32={err})"));
+                    return Err(format!(
+                        "Read camera rendezvous pipe({pipe_name}) failed (win32={err})"
+                    ));
                 }
                 if got == 0 {
                     break;
@@ -1317,7 +1340,9 @@ mod win_impl {
                 file_index_low: 0,
             };
             if unsafe { get_file_information_by_handle(file as isize, &mut info) } == 0
-                || (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+                || (info.file_attributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                    != 0
             {
                 unsafe { CloseHandle(file) };
                 return Err("Camera backing file failed safety validation".into());
@@ -1327,9 +1352,8 @@ mod win_impl {
                 unsafe { CloseHandle(file) };
                 return Err("Camera backing file is smaller than header".into());
             }
-            let mapping = unsafe {
-                CreateFileMappingW(file, null_mut(), PAGE_READONLY, 0, 0, null())
-            };
+            let mapping =
+                unsafe { CreateFileMappingW(file, null_mut(), PAGE_READONLY, 0, 0, null()) };
             unsafe { CloseHandle(file) };
             if mapping.is_null() {
                 return Err("CreateFileMappingW(readonly backing file) failed".into());
@@ -1339,7 +1363,13 @@ mod win_impl {
 
         fn map_readonly_section(mapping: P, max_file_size: Option<u64>) -> Result<Self, String> {
             let hdr_view = unsafe {
-                MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, std::mem::size_of::<VcamSharedHeader>())
+                MapViewOfFile(
+                    mapping,
+                    FILE_MAP_READ,
+                    0,
+                    0,
+                    std::mem::size_of::<VcamSharedHeader>(),
+                )
             };
             if hdr_view.is_null() {
                 unsafe { CloseHandle(mapping) };
@@ -1392,9 +1422,11 @@ mod win_impl {
                 let hdr = *hdr_ref;
                 let slot = (hdr.active_slot as usize) & 1;
                 let bytes = hdr.frame_bytes as usize;
-                if bytes == 0 || bytes > self.slot_capacity
+                if bytes == 0
+                    || bytes > self.slot_capacity
                     || hdr.width.checked_mul(4)? != hdr.stride
-                    || hdr.stride.checked_mul(hdr.height)? != hdr.frame_bytes {
+                    || hdr.stride.checked_mul(hdr.height)? != hdr.frame_bytes
+                {
                     return None;
                 }
                 let off = std::mem::size_of::<VcamSharedHeader>() + slot * self.slot_capacity;
@@ -1465,7 +1497,8 @@ mod tests {
     fn activation_retry_retries_after_first_failure_with_bounded_backoff() {
         use std::time::{Duration, Instant};
 
-        let mut retry = ActivationRetry::new(Duration::from_millis(100), Duration::from_millis(400));
+        let mut retry =
+            ActivationRetry::new(Duration::from_millis(100), Duration::from_millis(400));
         let t0 = Instant::now();
         // First activation attempt happens immediately.
         assert!(retry.should_attempt(t0));
@@ -1517,7 +1550,9 @@ mod tests {
             px[3] = 255;
         }
         producer.publish_bgra(320, 180, 60, 1_234, &frame).unwrap();
-        let (w, h, pts, got) = reader.read_latest().expect("reader must observe live frame");
+        let (w, h, pts, got) = reader
+            .read_latest()
+            .expect("reader must observe live frame");
         assert_eq!((w, h, pts), (320, 180, 1_234));
         assert_eq!(got, frame);
         assert!(producer.status_label().contains("Windows Virtual Camera"));
@@ -1533,7 +1568,10 @@ mod tests {
 
         // Second producer on the same pipe must fail cleanly as already in use.
         let dup = WindowsVirtualCamera::open_named(&pipe, 320, 180);
-        assert!(dup.is_err(), "second producer must not acquire an in-use service pipe");
+        assert!(
+            dup.is_err(),
+            "second producer must not acquire an in-use service pipe"
+        );
         assert!(
             dup.err().unwrap().contains("already in use"),
             "duplicate producer must report feed already in use"
@@ -1547,12 +1585,18 @@ mod tests {
 
         let frame1 = vec![0x3Au8; 320 * 180 * 4];
         producer.publish_bgra(320, 180, 60, 100, &frame1).unwrap();
-        assert_eq!(reader1.read_latest().unwrap(), (320, 180, 100, frame1.clone()));
+        assert_eq!(
+            reader1.read_latest().unwrap(),
+            (320, 180, 100, frame1.clone())
+        );
         assert_eq!(reader2.read_latest().unwrap(), (320, 180, 100, frame1));
 
         let frame2 = vec![0xC5u8; 320 * 180 * 4];
         producer.publish_bgra(320, 180, 60, 200, &frame2).unwrap();
-        assert_eq!(reader1.read_latest().unwrap(), (320, 180, 200, frame2.clone()));
+        assert_eq!(
+            reader1.read_latest().unwrap(),
+            (320, 180, 200, frame2.clone())
+        );
         assert_eq!(reader2.read_latest().unwrap(), (320, 180, 200, frame2));
 
         // Dropping the producer closes the rendezvous pipe even while an old reader
@@ -1596,9 +1640,13 @@ mod tests {
         assert!(win_impl::check_local_backing_path(
             "\\\\?\\C:\\Users\\demo\\AppData\\Local\\Temp\\disc_vcam_1.shm"
         ));
-        assert!(!win_impl::check_local_backing_path("\\\\attacker\\share\\feed.shm"));
+        assert!(!win_impl::check_local_backing_path(
+            "\\\\attacker\\share\\feed.shm"
+        ));
         assert!(!win_impl::check_local_backing_path("\\\\.\\pipe\\other"));
         assert!(!win_impl::check_local_backing_path("relative\\feed.shm"));
-        assert!(!win_impl::check_local_backing_path("C:\\temp\\bad\npath.shm"));
+        assert!(!win_impl::check_local_backing_path(
+            "C:\\temp\\bad\npath.shm"
+        ));
     }
 }

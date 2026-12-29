@@ -636,10 +636,7 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         impulse[18] = 1.0;
         let one = dispatch(npu, &impulse, 5, 5, 1)
             .map_err(|error| format!("device execution probe failed: {error}"))?;
-        if one.len() != 25
-            || (one[12] - 0.015625).abs() > 0.01
-            || (one[18] - 0.5625).abs() > 0.02
-        {
+        if one.len() != 25 || (one[12] - 0.015625).abs() > 0.01 || (one[18] - 0.5625).abs() > 0.02 {
             return Err("device returned incorrect denoise impulse response".into());
         }
         let constant = [0.5f32; 25];
@@ -887,7 +884,9 @@ pub fn dispatch_kernel(
     } else if cfg!(windows) {
         KernelLaunch::SystemGraphics
     } else {
-        KernelLaunch::Driver { threads: RESAMPLE_THREADS }
+        KernelLaunch::Driver {
+            threads: RESAMPLE_THREADS,
+        }
     };
     dispatch_bound_kernel(launch, kernel, pixels, width, height, scale)
 }
@@ -916,7 +915,8 @@ pub fn dispatch_bound_kernel(
         #[cfg(windows)]
         KernelLaunch::Neural => {
             let device = select_npu_for_dispatch()?;
-            let (values, detail) = npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
+            let (values, detail) =
+                npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
             Ok((values, format!("Hexagon NPU ({})", device.name)))
         }
@@ -1197,7 +1197,9 @@ pub fn convolve_model(
     }
     if layers[0].in_channels != input_channels
         || layers[layers.len() - 1].out_channels != output_channels
-        || layers.windows(2).any(|pair| pair[0].out_channels != pair[1].in_channels)
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
     {
         return Err("model graph layers do not form one channel chain".into());
     }
@@ -1221,7 +1223,15 @@ pub fn convolve_model(
     }
     #[cfg(not(windows))]
     {
-        let _ = (pixels, width, height, layers, input_channels, output_channels, model_key);
+        let _ = (
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+        );
         Err("no supported model graph NPU execution path".into())
     }
 }
@@ -1311,7 +1321,9 @@ pub fn deformable_align_gpu(
     height: usize,
     width: usize,
 ) -> Result<Vec<f32>, String> {
-    let plane = width.checked_mul(height).ok_or("deformable plane overflow")?;
+    let plane = width
+        .checked_mul(height)
+        .ok_or("deformable plane overflow")?;
     if plane == 0
         || channels == 0
         || features.len() != channels * plane

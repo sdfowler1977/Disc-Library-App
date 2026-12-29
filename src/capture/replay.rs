@@ -88,7 +88,11 @@ fn create_sibling_staging_file(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(48)
         .collect();
-    let prefix = if stem.is_empty() { "clip" } else { stem.as_str() };
+    let prefix = if stem.is_empty() {
+        "clip"
+    } else {
+        stem.as_str()
+    };
     let ext = if target
         .extension()
         .and_then(|e| e.to_str())
@@ -409,8 +413,15 @@ mod tests {
         let dir = scratch("saved");
         // The configuration record and three pictures: a key frame that opens
         // the window and the differences that follow it.
-        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
-        clip.push_picture(0, &sample(5), true).expect("the picture is kept");
+        let mut clip = InstantClip::new(
+            CaptureMode::Professional,
+            64,
+            64,
+            25,
+            vec![0x01, 0x42, 0xFF],
+        );
+        clip.push_picture(0, &sample(5), true)
+            .expect("the picture is kept");
         clip.push_picture(40, &sample(1), false)
             .expect("the difference is kept");
         clip.push_picture(80, &sample(1), false)
@@ -439,7 +450,13 @@ mod tests {
     #[test]
     fn failed_instant_clip_save_preserves_ring_packets_for_retry() {
         let dir = scratch("failed-save-retry");
-        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
+        let mut clip = InstantClip::new(
+            CaptureMode::Professional,
+            64,
+            64,
+            25,
+            vec![0x01, 0x42, 0xFF],
+        );
         clip.push_picture(0, &sample(5), true).unwrap();
         clip.push_picture(40, &sample(1), false).unwrap();
         clip.push_picture(80, &sample(1), false).unwrap();
@@ -499,7 +516,9 @@ mod tests {
                 .unwrap();
         }
         let target = dir.join("clip.mp4");
-        first.save(&target, "First").expect("first clip saves cleanly");
+        first
+            .save(&target, "First")
+            .expect("first clip saves cleanly");
         let original_bytes = std::fs::read(&target).expect("read original clip");
         let tracks = read_tracks(&target).expect("original clip is readable");
         assert_eq!(tracks.len(), 1);
@@ -520,8 +539,7 @@ mod tests {
         );
         for idx in 0..3u64 {
             let y = vec![(150 + idx * 20) as u8; w * h];
-            let (frame, _) =
-                enc_second.encode_yuv420p(&topo, &y, &uv, &uv, idx * 40_000, idx == 0);
+            let (frame, _) = enc_second.encode_yuv420p(&topo, &y, &uv, &uv, idx * 40_000, idx == 0);
             second
                 .push_picture(idx * 40, &frame.avcc_sample, frame.keyframe)
                 .unwrap();
@@ -551,7 +569,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
             .collect();
-        assert!(staging_leftovers.is_empty(), "no staging leftovers after refusal");
+        assert!(
+            staging_leftovers.is_empty(),
+            "no staging leftovers after refusal"
+        );
 
         // Retrying to a free destination succeeds without touching `target`.
         let second_target = dir.join("second-clip.mov");
@@ -562,14 +583,23 @@ mod tests {
         assert_eq!(second.window().packet_count, 0);
         assert_eq!(std::fs::read(&target).unwrap(), original_bytes);
         let mov_bytes = std::fs::read(&second_target).unwrap();
-        assert!(mov_bytes.windows(4).any(|w| w == b"qt  "), "QuickTime brand preserved");
+        assert!(
+            mov_bytes.windows(4).any(|w| w == b"qt  "),
+            "QuickTime brand preserved"
+        );
         assert_eq!(read_tracks(&second_target).unwrap().len(), 1);
     }
 
     #[test]
     fn instant_clip_save_refuses_atomic_race_and_supports_hard_link_fallback() {
         let dir = scratch("atomic-race-and-fallback");
-        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
+        let mut clip = InstantClip::new(
+            CaptureMode::Professional,
+            64,
+            64,
+            25,
+            vec![0x01, 0x42, 0xFF],
+        );
         clip.push_picture(0, &sample(5), true).unwrap();
         clip.push_picture(40, &sample(1), false).unwrap();
         let before = clip.window();
@@ -589,7 +619,10 @@ mod tests {
                 |src, dst| std::fs::hard_link(src, dst),
             )
             .expect_err("atomic no-replace move must refuse concurrent destination");
-        assert!(err.contains("Cannot publish replay clip"), "unexpected error: {err}");
+        assert!(
+            err.contains("Cannot publish replay clip"),
+            "unexpected error: {err}"
+        );
         assert_eq!(
             std::fs::read(&raced).unwrap(),
             sentinel,
@@ -605,7 +638,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
             .collect();
-        assert!(leftovers.is_empty(), "staging sibling removed after race refusal");
+        assert!(
+            leftovers.is_empty(),
+            "staging sibling removed after race refusal"
+        );
 
         // Unsupported atomic move falls back to hard_link cleanly without
         // leaving staging siblings behind.
@@ -631,6 +667,9 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
             .collect();
-        assert!(leftovers.is_empty(), "staging sibling removed after hard_link publish");
+        assert!(
+            leftovers.is_empty(),
+            "staging sibling removed after hard_link publish"
+        );
     }
 }

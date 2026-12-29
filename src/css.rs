@@ -357,7 +357,11 @@ pub fn decrypt_disc_key(disc_key_block: &[u8; 2048], bus_key: &[u8; 5]) -> Resul
 }
 
 /// Decrypt a 5-byte CSS Title Key using the negotiated bus key and decrypted disc key.
-pub fn decrypt_title_key(enc_title_key: &[u8; 5], bus_key: &[u8; 5], disc_key: &[u8; 5]) -> [u8; 5] {
+pub fn decrypt_title_key(
+    enc_title_key: &[u8; 5],
+    bus_key: &[u8; 5],
+    disc_key: &[u8; 5],
+) -> [u8; 5] {
     let mut unbus = [0u8; 5];
     for i in 0..5 {
         unbus[i] = enc_title_key[i] ^ bus_key[4 - i];
@@ -624,7 +628,8 @@ fn recover_sector_key_from_keystream(offset: usize, ks: &[u8]) -> Option<[u8; 5]
                 // Verify all remaining ks bytes from offset 0!
                 let mut vt1: u32 = (cand[0] as u32) | 0x100;
                 let mut vt2: u32 = cand[1] as u32;
-                let vraw: u32 = (cand[2] as u32) | ((cand[3] as u32) << 8) | ((cand[4] as u32) << 16);
+                let vraw: u32 =
+                    (cand[2] as u32) | ((cand[3] as u32) << 8) | ((cand[4] as u32) << 16);
                 let mut vt3: u32 = (vraw << 1) + 8 - (vraw & 7);
                 let mut vt5: u32 = 0;
                 let mut all_ok = true;
@@ -759,7 +764,7 @@ mod tests {
         s[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
         s[4] = 0x44;
         s[13] = 0x00; // 0 stuffing bytes
-        // Video PES header at offset 14
+                      // Video PES header at offset 14
         s[14..18].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
         let pes_len = match with_padding_at {
             Some(pos) => (pos - 20) as u16,
@@ -811,7 +816,8 @@ mod tests {
         scramble_sector(&title_key, &mut sector);
         assert!(crate::dvd_reader::sector_is_css_scrambled(&sector));
 
-        let recovered = recover_title_key_from_sectors(&[sector]).expect("should recover CSS title key");
+        let recovered =
+            recover_title_key_from_sectors(&[sector]).expect("should recover CSS title key");
         assert_eq!(recovered, title_key);
 
         assert!(descramble_sector(&recovered, &mut sector));

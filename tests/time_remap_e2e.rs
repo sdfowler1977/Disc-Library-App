@@ -691,8 +691,14 @@ fn assert_receipt_shape(receipt: &Value) {
     let b_comp = exec["bytes_computed"].as_u64().unwrap_or(0);
     let b_written = exec["bytes_written"].as_u64().unwrap_or(0);
     let b_total = exec["bytes_processed"].as_u64().unwrap_or(0);
-    assert!(b_read > 0, "execution.bytes_read must be measured > 0: {receipt}");
-    assert!(b_written > 0, "execution.bytes_written must be measured > 0: {receipt}");
+    assert!(
+        b_read > 0,
+        "execution.bytes_read must be measured > 0: {receipt}"
+    );
+    assert!(
+        b_written > 0,
+        "execution.bytes_written must be measured > 0: {receipt}"
+    );
     assert!(
         b_cin > 0 && b_cout > 0,
         "execution must measure non-zero codec_encode_input_bytes and codec_encode_output_bytes: {receipt}"
@@ -1286,7 +1292,11 @@ fn audio_curve_retimes_real_samples_without_a_video_track() {
         (14_884, 2, 48_000)
     );
     // Default pitch-preserving mode produces non-silent stereo audio of exact length.
-    let energy: f64 = decoded.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let energy: f64 = decoded
+        .samples
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
     assert!(energy > 1.0, "pitch-preserving retimed audio lost energy");
 
     // Explicit `audio_mode: "resample"` preserves exact varispeed sample mapping.
@@ -1695,7 +1705,8 @@ fn tone_wave(path: &Path, freq_hz: f64, frames: usize) {
     let rate = 48_000u32;
     let mut samples = Vec::with_capacity(frames * 2);
     for i in 0..frames {
-        let s = (2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(rate)).sin() as f32 * 0.4;
+        let s =
+            (2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(rate)).sin() as f32 * 0.4;
         samples.push(s);
         samples.push(s);
     }
@@ -2133,11 +2144,24 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
     let v210_src = work.file("src-v210.mov");
     let pq = ColorMetadata::bt2020_pq();
     {
-        let mut writer = Mp4Writer::create(&v210_src, w as u32, h as u32, 24, &MediaTags::default(), &[]).unwrap();
+        let mut writer = Mp4Writer::create(
+            &v210_src,
+            w as u32,
+            h as u32,
+            24,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(24, 1).unwrap();
         writer.set_video_codec(*b"v210", [0; 4], Vec::new());
-        writer.set_color_info(pq.primaries, pq.transfer_characteristics, pq.matrix_coefficients, pq.full_range);
+        writer.set_color_info(
+            pq.primaries,
+            pq.transfer_characteristics,
+            pq.matrix_coefficients,
+            pq.full_range,
+        );
         for i in 0..4u16 {
             let y_val = 501 + i * 2; // odd 10-bit codes (501, 503, 505, 507) -> midpoint 502!
             let yuv = YuvPicture::new(
@@ -2152,7 +2176,9 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
                 None,
             )
             .unwrap();
-            writer.write_video_sample(&footage::pack_v210(&yuv).unwrap(), true).unwrap();
+            writer
+                .write_video_sample(&footage::pack_v210(&yuv).unwrap(), true)
+                .unwrap();
         }
         writer.finish().unwrap();
     }
@@ -2170,7 +2196,11 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
         footage::PrecisionFrame::Yuv(frame) => {
             assert_eq!(frame.bit_depth(), 10);
             assert_eq!(frame.chroma(), ChromaSubsampling::Yuv422);
-            assert_eq!(frame.y()[0], 502, "10-bit midpoint 502 must survive without 8-bit quantization");
+            assert_eq!(
+                frame.y()[0],
+                502,
+                "10-bit midpoint 502 must survive without 8-bit quantization"
+            );
         }
         _ => panic!("expected Yuv frame from v210 MOV"),
     }
@@ -2191,7 +2221,15 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
     // 3. 16-bit RGBA+Alpha b64a MOV -> time_remap -> verify 16-bit alpha survives end-to-end
     let alpha_src = work.file("src-alpha.mov");
     {
-        let mut writer = Mp4Writer::create(&alpha_src, w as u32, h as u32, 24, &MediaTags::default(), &[]).unwrap();
+        let mut writer = Mp4Writer::create(
+            &alpha_src,
+            w as u32,
+            h as u32,
+            24,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(24, 1).unwrap();
         writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
@@ -2203,7 +2241,9 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
                 Some(vec![12_000 + i * 10_000; w * h]),
             )
             .unwrap();
-            writer.write_video_sample(&footage::pack_b64a(&pic), true).unwrap();
+            writer
+                .write_video_sample(&footage::pack_b64a(&pic), true)
+                .unwrap();
         }
         writer.finish().unwrap();
     }
@@ -2213,7 +2253,10 @@ fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
         json!({"source": alpha_src, "output": alpha_out, "speed": 2.0, "interpolation": "blend"}),
     );
     let dec_alpha = footage::read_precision(&alpha_out).unwrap();
-    assert!(dec_alpha.has_alpha, "b64a output must preserve alpha channel");
+    assert!(
+        dec_alpha.has_alpha,
+        "b64a output must preserve alpha channel"
+    );
     assert_eq!(dec_alpha.bit_depth, 16);
     assert_eq!(dec_alpha.frames.len(), 8);
     match &dec_alpha.frames[1] {
@@ -2234,9 +2277,7 @@ fn reverse_hold_bezier_segments_pitch_preserving_audio_and_sync_resync() {
 
     // Source movie with strictly increasing brightness per frame so reverse/hold/bezier are directly observable.
     let src_path = work.file("ramp-src.mp4");
-    let frames: Vec<Vec<u8>> = (0..12u8)
-        .map(|i| vec![30 + i * 16; 32 * 32 * 3])
-        .collect();
+    let frames: Vec<Vec<u8>> = (0..12u8).map(|i| vec![30 + i * 16; 32 * 32 * 3]).collect();
     let audio_frames = 24_000usize;
     let audio_samples: Vec<f32> = (0..audio_frames)
         .flat_map(|i| {
@@ -2265,7 +2306,8 @@ fn reverse_hold_bezier_segments_pitch_preserving_audio_and_sync_resync() {
     );
     let rev_dec = footage::read(&rev_out).unwrap();
     assert_eq!(rev_dec.frames.len(), 12);
-    let luma = |f: &[u8]| f.iter().step_by(3).map(|&b| u64::from(b)).sum::<u64>() / (f.len() as u64 / 3);
+    let luma =
+        |f: &[u8]| f.iter().step_by(3).map(|&b| u64::from(b)).sum::<u64>() / (f.len() as u64 / 3);
     assert!(
         luma(&rev_dec.frames[0]) > luma(&rev_dec.frames[11]) + 80,
         "reverse playback must start bright and end dark"
@@ -2335,7 +2377,10 @@ fn reverse_hold_bezier_segments_pitch_preserving_audio_and_sync_resync() {
         .iter()
         .map(|s| s.abs())
         .fold(0.0f32, f32::max);
-    assert!(head_peak < 1e-6, "positive 40ms offset should prepend clean silence");
+    assert!(
+        head_peak < 1e-6,
+        "positive 40ms offset should prepend clean silence"
+    );
 
     // Broadband burst source delayed by +50 ms -> auto-resynced against original reference via GCC-PHAT.
     let burst_ref = work.file("burst-ref.wav");
@@ -2397,9 +2442,7 @@ fn ac3_real_pcm_encoding_roundtrips_tone_in_mp4_mkv_and_ts() {
 
     // 1. Stereo 600 Hz tone movie -> AC-3 in MP4, MKV, and MPEG-TS
     let src_stereo = work.file("tone-stereo.mp4");
-    let frames: Vec<Vec<u8>> = (0..12u8)
-        .map(|i| vec![40 + i * 12; 32 * 32 * 3])
-        .collect();
+    let frames: Vec<Vec<u8>> = (0..12u8).map(|i| vec![40 + i * 12; 32 * 32 * 3]).collect();
     let audio_frames = 24_000usize;
     let stereo_samples: Vec<f32> = (0..audio_frames)
         .flat_map(|i| {
@@ -2437,10 +2480,19 @@ fn ac3_real_pcm_encoding_roundtrips_tone_in_mp4_mkv_and_ts() {
         assert_eq!(receipt["execution"]["precision"]["audio_codec"], "ac3");
         let raw = fs::read(&out).unwrap();
         if ext == "mp4" {
-            assert!(raw.windows(4).any(|w| w == b"ac-3"), "MP4 must carry ac-3 sample entry");
-            assert!(raw.windows(4).any(|w| w == b"dac3"), "MP4 must carry dac3 config box");
+            assert!(
+                raw.windows(4).any(|w| w == b"ac-3"),
+                "MP4 must carry ac-3 sample entry"
+            );
+            assert!(
+                raw.windows(4).any(|w| w == b"dac3"),
+                "MP4 must carry dac3 config box"
+            );
         } else {
-            assert!(raw.windows(5).any(|w| w == b"A_AC3"), "MKV must carry A_AC3 codec id");
+            assert!(
+                raw.windows(5).any(|w| w == b"A_AC3"),
+                "MKV must carry A_AC3 codec id"
+            );
         }
         let dec = footage::read(&out).unwrap();
         assert_eq!(dec.frames.len(), 12);
@@ -2496,7 +2548,9 @@ fn ac3_real_pcm_encoding_roundtrips_tone_in_mp4_mkv_and_ts() {
                 None,
             )
             .unwrap();
-            writer.write_video_sample(&footage::pack_b64a(&pic), true).unwrap();
+            writer
+                .write_video_sample(&footage::pack_b64a(&pic), true)
+                .unwrap();
         }
         let a_idx = writer.add_audio(AudioTrackSpec::pcm("5.1", *b"eng", 48_000, 6, 16));
         writer.set_audio_frame_samples(a_idx, 1024);
@@ -2538,7 +2592,10 @@ fn ac3_real_pcm_encoding_roundtrips_tone_in_mp4_mkv_and_ts() {
     );
     let dec_51 = footage::read(&out_51).unwrap();
     assert_eq!(dec_51.audio.len(), 1);
-    assert_eq!(dec_51.audio[0].channels, 6, "5.1 AC-3 must preserve all 6 channels");
+    assert_eq!(
+        dec_51.audio[0].channels, 6,
+        "5.1 AC-3 must preserve all 6 channels"
+    );
     let at_500 = spectral_strength(&dec_51.audio[0].samples, 6, 500.0, 48_000.0);
     let at_250 = spectral_strength(&dec_51.audio[0].samples, 6, 250.0, 48_000.0);
     assert!(
@@ -2565,7 +2622,10 @@ fn h264_lossless_mode_roundtrips_yuv420p_with_zero_pixel_error() {
         }),
     );
     assert_receipt_shape(&receipt);
-    assert_eq!(receipt["execution"]["precision"]["rate_control"], "lossless");
+    assert_eq!(
+        receipt["execution"]["precision"]["rate_control"],
+        "lossless"
+    );
 
     let mut src_file = fs::File::open(&source).unwrap();
     let src_tracks = media_pipeline::mp4::read_tracks(&source).unwrap();
@@ -2590,9 +2650,18 @@ fn h264_lossless_mode_roundtrips_yuv420p_with_zero_pixel_error() {
         let o_pkt = media_pipeline::mp4::read_sample(&mut out_file, out_v, i).unwrap();
         let p_src = src_dec.decode_avcc_sample(&s_pkt).unwrap();
         let p_out = out_dec.decode_avcc_sample(&o_pkt).unwrap();
-        assert_eq!(p_out.y, p_src.y, "H.264 lossless Y plane differed on frame {i}");
-        assert_eq!(p_out.u, p_src.u, "H.264 lossless U plane differed on frame {i}");
-        assert_eq!(p_out.v, p_src.v, "H.264 lossless V plane differed on frame {i}");
+        assert_eq!(
+            p_out.y, p_src.y,
+            "H.264 lossless Y plane differed on frame {i}"
+        );
+        assert_eq!(
+            p_out.u, p_src.u,
+            "H.264 lossless U plane differed on frame {i}"
+        );
+        assert_eq!(
+            p_out.v, p_src.v,
+            "H.264 lossless V plane differed on frame {i}"
+        );
     }
 }
 
@@ -2706,9 +2775,15 @@ fn precision_yuv16_and_strict_precision_refusals() {
     // so blend midpoint 32002 cannot survive any 8/10/12-bit truncation.
     let src_y416 = work.file("src-y416.mov");
     {
-        let mut writer =
-            Mp4Writer::create(&src_y416, w as u32, h as u32, 24, &MediaTags::default(), &[])
-                .unwrap();
+        let mut writer = Mp4Writer::create(
+            &src_y416,
+            w as u32,
+            h as u32,
+            24,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(24, 1).unwrap();
         writer.set_video_codec(*b"Y416", [0; 4], Vec::new());
@@ -2754,7 +2829,11 @@ fn precision_yuv16_and_strict_precision_refusals() {
     match &dec_mov.frames[1] {
         footage::PrecisionFrame::Yuv(frame) => {
             assert_eq!(frame.bit_depth(), 16);
-            assert_eq!(frame.y()[0], 32_002, "16-bit midpoint 32002 must survive without truncation");
+            assert_eq!(
+                frame.y()[0],
+                32_002,
+                "16-bit midpoint 32002 must survive without truncation"
+            );
         }
         _ => panic!("expected Yuv frame from Y416 MOV"),
     }
@@ -2829,8 +2908,14 @@ fn precision_yuv16_and_strict_precision_refusals() {
         let mut body = req;
         body["output"] = json!(out);
         let err = work.cli_fail("time_remap", &body.to_string());
-        assert!(err.contains(expect), "{name} error was {err:?} (expected {expect:?})");
-        assert!(!out.exists(), "refused call {name} must not create output file");
+        assert!(
+            err.contains(expect),
+            "{name} error was {err:?} (expected {expect:?})"
+        );
+        assert!(
+            !out.exists(),
+            "refused call {name} must not create output file"
+        );
     }
 
     // Opting into one reduction must never implicitly opt into the other.
@@ -2886,7 +2971,7 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
             for r in 0..h {
                 for c in 0..w {
                     let v1 = (((r * 19 + c * 31 + f * 23) ^ (r * 7 + f * 11)) % 256) as u8;
-                    let v2 = (((r * 13 + c * 17 + f * 37) % 256)) as u8;
+                    let v2 = ((r * 13 + c * 17 + f * 37) % 256) as u8;
                     let v3 = (255 - ((r * 29 + c * 11 + f * 19) % 256)) as u8;
                     rgb.extend_from_slice(&[v1, v2, v3]);
                 }
@@ -3137,7 +3222,10 @@ fn measured_bitrate_enforcement_across_h264_hevc_vp8_and_mezzanine_refusal() {
         hevc_hi_peak <= 3500.0,
         "HEVC 2-pass VBR high peak ({hevc_hi_peak:.2} kbps) exceeded strict max_bitrate_kbps=3500 ceiling"
     );
-    assert_eq!(footage::read_precision(&hevc_vbr_lo).unwrap().frames.len(), 48);
+    assert_eq!(
+        footage::read_precision(&hevc_vbr_lo).unwrap().frames.len(),
+        48
+    );
 
     // 3. VP8 WebM CQP and 2-pass VBR strict ceiling enforcement (measured directly from EBML blocks)
     let vp8_q12 = work.file("vp8-q12.webm");
@@ -3304,7 +3392,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         err.contains("exceeds the current memory budget"),
         "expected R16 pre-decode memory refusal, got: {err}"
     );
-    assert!(!refused.exists(), "R16 pre-decode refusal must not write output file");
+    assert!(
+        !refused.exists(),
+        "R16 pre-decode refusal must not write output file"
+    );
 
     // 2. Bounded chunked streaming WITH 2 real audio tracks (~1.54 MiB combined PCM) under a
     //    tight 1.2 MiB ceiling (STRICTLY LESS than the 1.54 MiB combined audio PCM!):
@@ -3341,7 +3432,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         assert_eq!(r_stream["execution"]["device_id"], "cpu:0");
         assert_eq!(r_stream["execution"]["fallback_used"], false);
         assert!(
-            r_stream["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+            r_stream["execution"]["peak_working_set_bytes"]
+                .as_u64()
+                .unwrap()
+                <= 1_200_000,
             "{tag} measured peak_working_set_bytes exceeded ceiling: {r_stream}"
         );
         assert_eq!(
@@ -3354,7 +3448,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         assert_eq!(dec.audio.len(), 2, "{tag} must preserve both audio tracks");
         let tone1 = spectral_strength(&dec.audio[0].samples, 2, 440.0, 48_000.0);
         let tone2 = spectral_strength(&dec.audio[1].samples, 2, 660.0, 48_000.0);
-        assert!(tone1 > 0.05 && tone2 > 0.05, "{tag} spooled audio tones lost: {tone1}, {tone2}");
+        assert!(
+            tone1 > 0.05 && tone2 > 0.05,
+            "{tag} spooled audio tones lost: {tone1}, {tone2}"
+        );
     }
 
     // Also test a very tight ceiling (140 KiB) on video-only MP4 to verify chunk_frames < 48
@@ -3382,7 +3479,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         "tight ceiling must stream in chunks < 48 frames: {r_vo}"
     );
     assert!(
-        r_vo["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 140_000,
+        r_vo["execution"]["peak_working_set_bytes"]
+            .as_u64()
+            .unwrap()
+            <= 140_000,
         "measured peak_working_set_bytes exceeded 140 KiB ceiling: {r_vo}"
     );
 
@@ -3411,7 +3511,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         "YOLO mode must run uncapped without software streaming cap: {r_yolo}"
     );
     assert!(
-        r_yolo["execution"]["memory_ceiling_bytes"].as_u64().unwrap() > 16_384,
+        r_yolo["execution"]["memory_ceiling_bytes"]
+            .as_u64()
+            .unwrap()
+            > 16_384,
         "YOLO mode must lift the configured software memory cap: {r_yolo}"
     );
     let yolo_dec = footage::read(&yolo_out).unwrap();
@@ -3461,10 +3564,7 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         }
         if exec["fallback_used"].as_bool().unwrap() {
             assert!(
-                !exec["fallback_reason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .is_empty(),
+                !exec["fallback_reason"].as_str().unwrap_or("").is_empty(),
                 "fallback_used=true must report a truthful fallback_reason: {r}"
             );
         }
@@ -3508,7 +3608,8 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|d| d["backend"].as_str() == Some("gpu") && d["dispatches"].as_u64().unwrap_or(0) > 0),
+                .any(|d| d["backend"].as_str() == Some("gpu")
+                    && d["dispatches"].as_u64().unwrap_or(0) > 0),
             "executed_devices must include GPU device with measured dispatches: {r_gpu_motion}"
         );
     }
@@ -3522,7 +3623,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
         "time_remap",
         &json!({"source": clean_src, "output": bad_out, "speed": 1.0, "rate_control": "cbr", "bitrate_kbps": 1}).to_string(),
     );
-    assert!(!bad_out.exists(), "scoped failure left behind partial output");
+    assert!(
+        !bad_out.exists(),
+        "scoped failure left behind partial output"
+    );
     let good_out = clean_work.file("ok.mp4");
     let r_good = clean_work.cli(
         "time_remap",
@@ -3561,7 +3665,11 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
     let hdr_ac3 = footage::probe_precision_header(&ac3_src).unwrap();
     for (label, hdr) in [("aac", &hdr_aac), ("alac", &hdr_alac), ("ac3", &hdr_ac3)] {
         assert_eq!(hdr.audio_tracks, 2, "{label} track count");
-        assert_eq!(hdr.audio_track_decode_peak_bytes.len(), 2, "{label} decode peak len");
+        assert_eq!(
+            hdr.audio_track_decode_peak_bytes.len(),
+            2,
+            "{label} decode peak len"
+        );
         for i in 0..2 {
             assert!(
                 hdr.audio_track_compressed_bytes[i] > 0,
@@ -3600,7 +3708,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
     );
     assert_receipt_shape(&r_alac);
     assert!(
-        r_alac["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+        r_alac["execution"]["peak_working_set_bytes"]
+            .as_u64()
+            .unwrap()
+            <= 1_200_000,
         "streaming ALAC remap peak exceeded 1.2 MiB ceiling: {r_alac}"
     );
     assert_eq!(footage::read(&alac_out).unwrap().audio.len(), 2);
@@ -3629,7 +3740,10 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
             err_ac3.contains("memory budget"),
             "AC-3 compressed+decoded overlap over ceiling must be refused: {err_ac3}"
         );
-        assert!(!refused_ac3.exists(), "refused AC-3 remap must not write output");
+        assert!(
+            !refused_ac3.exists(),
+            "refused AC-3 remap must not write output"
+        );
     }
 }
 
@@ -3778,7 +3892,9 @@ fn audio_sync_offset_range_is_runtime_configurable_without_fixed_60s_cap() {
     let dec_65s = audio_mastering::read_wave(&out_65s).unwrap();
     assert_eq!(dec_65s.frames(), 8_000 + 65 * 8_000);
     assert!(
-        dec_65s.samples[..65 * 8_000].iter().all(|&s| s.abs() < 1e-6),
+        dec_65s.samples[..65 * 8_000]
+            .iter()
+            .all(|&s| s.abs() < 1e-6),
         "positive 65 s shift must prepend silence"
     );
 
@@ -3815,7 +3931,10 @@ fn audio_sync_offset_range_is_runtime_configurable_without_fixed_60s_cap() {
             "audio_sync_offset_ms": -65000
         }),
     );
-    assert_eq!(audio_mastering::read_wave(&out_neg).unwrap().frames(), 8_000);
+    assert_eq!(
+        audio_mastering::read_wave(&out_neg).unwrap().frames(),
+        8_000
+    );
 
     // 3. MCP tool schema exposes audio_sync_max_offset_ms and audio_resync_horizon_ms
     //    and has no hardcoded -60000..=60000 bounds on audio_sync_offset_ms.
@@ -4154,7 +4273,9 @@ fn audio_resync_horizon_exceeds_half_common_length_explicit_and_zero() {
             "sync_reference": ref_path
         }),
     );
-    let explicit_frames = audio_mastering::read_wave(&aligned_explicit).unwrap().frames();
+    let explicit_frames = audio_mastering::read_wave(&aligned_explicit)
+        .unwrap()
+        .frames();
     assert!(
         explicit_frames.abs_diff(3 * sr) <= sr / 20,
         "8 s horizon must recover 7 s lag on 10 s clip (expected ~{}, got {explicit_frames})",
@@ -4235,7 +4356,9 @@ fn audio_resync_horizon_exceeds_half_common_length_explicit_and_zero() {
             "sync_reference": ref_path
         }),
     );
-    let aligned_11s_frames = audio_mastering::read_wave(&aligned_11s_explicit).unwrap().frames();
+    let aligned_11s_frames = audio_mastering::read_wave(&aligned_11s_explicit)
+        .unwrap()
+        .frames();
     assert!(
         aligned_11s_frames.abs_diff(total_frames) <= sr / 20,
         "12 s horizon must recover 11 s delay beyond common length (expected ~{total_frames}, got {aligned_11s_frames})"
@@ -4263,7 +4386,9 @@ fn audio_resync_horizon_exceeds_half_common_length_explicit_and_zero() {
         mcp_reply["result"]["isError"] != json!(true),
         "MCP time_remap zero-horizon resync failed: {mcp_reply}"
     );
-    let aligned_11s_mcp_frames = audio_mastering::read_wave(&aligned_11s_mcp).unwrap().frames();
+    let aligned_11s_mcp_frames = audio_mastering::read_wave(&aligned_11s_mcp)
+        .unwrap()
+        .frames();
     assert!(
         aligned_11s_mcp_frames.abs_diff(total_frames) <= sr / 20,
         "MCP saved zero horizon must recover 11 s delay (expected ~{total_frames}, got {aligned_11s_mcp_frames})"
@@ -4382,7 +4507,10 @@ fn disk_spooled_cpu_resample_matches_in_memory_on_real_wav_material() {
     assert_eq!(r_spool["execution"]["device_id"], "cpu:0");
     assert_eq!(r_spool["execution"]["fallback_used"], false);
     assert!(
-        r_spool["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+        r_spool["execution"]["peak_working_set_bytes"]
+            .as_u64()
+            .unwrap()
+            <= 1_200_000,
         "disk-spooled peak working set exceeded ceiling: {r_spool}"
     );
     assert_eq!(r_spool["audio_frames"], r_mem["audio_frames"]);

@@ -110,7 +110,9 @@ impl PacketKind {
     }
 
     /// Human-readable MP4/MKV track label for any zero-based audio track index.
-    pub fn try_audio_track_label(track_index: u32) -> Result<std::borrow::Cow<'static, str>, ReplayError> {
+    pub fn try_audio_track_label(
+        track_index: u32,
+    ) -> Result<std::borrow::Cow<'static, str>, ReplayError> {
         Ok(Self::audio_track_label(track_index))
     }
 
@@ -121,10 +123,9 @@ impl PacketKind {
             1 => std::borrow::Cow::Borrowed("Microphone"),
             2 => std::borrow::Cow::Borrowed("VOD Clean"),
             3 => std::borrow::Cow::Borrowed("Desktop Audio"),
-            other => std::borrow::Cow::Owned(format!(
-                "Aux Track {}",
-                u64::from(other).saturating_add(1)
-            )),
+            other => {
+                std::borrow::Cow::Owned(format!("Aux Track {}", u64::from(other).saturating_add(1)))
+            }
         }
     }
 
@@ -556,7 +557,8 @@ impl ReplayBuffer {
             self.retained.shrink_to(target);
         }
         self.recompute_resident();
-        if self.resident > self.config.budget_bytes() && self.retained.capacity() > self.retained.len()
+        if self.resident > self.config.budget_bytes()
+            && self.retained.capacity() > self.retained.len()
         {
             self.retained.shrink_to_fit();
             self.recompute_resident();
@@ -757,11 +759,7 @@ impl ReplayBuffer {
         Ok(clip)
     }
 
-    fn plan_flush_indices(
-        &self,
-        end_ms: u64,
-        window_ms: u64,
-    ) -> Result<FlushPlan, ReplayError> {
+    fn plan_flush_indices(&self, end_ms: u64, window_ms: u64) -> Result<FlushPlan, ReplayError> {
         if window_ms == 0 {
             return Err(ReplayError::ZeroWindow);
         }
@@ -791,8 +789,10 @@ impl ReplayBuffer {
         if start.is_none() {
             // No key frame at or before the requested start: the clip starts
             // at the first key frame the ring holds and the front is trimmed.
-            if let Some(first_key) =
-                self.retained.iter().position(|p| p.kind == PacketKind::KeyFrame)
+            if let Some(first_key) = self
+                .retained
+                .iter()
+                .position(|p| p.kind == PacketKind::KeyFrame)
             {
                 start = Some(first_key);
             } else {
@@ -879,9 +879,8 @@ impl ReplayBuffer {
         if delivered_count == 0 {
             return FlushedClip::empty(self.config.mode, plan.target, plan.end_ms);
         }
-        let mut packets = Vec::with_capacity(
-            delivered_count + usize::from(plan.prepended_config.is_some()),
-        );
+        let mut packets =
+            Vec::with_capacity(delivered_count + usize::from(plan.prepended_config.is_some()));
         if let Some(cfg_idx) = plan.prepended_config {
             let mut cfg = self.retained[cfg_idx].clone();
             cfg.pts_ms = plan.prepended_config_pts_ms;
@@ -903,12 +902,18 @@ impl ReplayBuffer {
             .retained
             .iter()
             .enumerate()
-            .find(|(i, p)| !delivered.get(*i).copied().unwrap_or(false) && p.kind == PacketKind::KeyFrame)
+            .find(|(i, p)| {
+                !delivered.get(*i).copied().unwrap_or(false) && p.kind == PacketKind::KeyFrame
+            })
             .and_then(|(first_kept_kf, kf_pkt)| {
-                let has_kept_cfg = self.retained[..first_kept_kf]
-                    .iter()
-                    .enumerate()
-                    .any(|(j, p)| !delivered.get(j).copied().unwrap_or(false) && p.kind == PacketKind::Config);
+                let has_kept_cfg =
+                    self.retained[..first_kept_kf]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, p)| {
+                            !delivered.get(j).copied().unwrap_or(false)
+                                && p.kind == PacketKind::Config
+                        });
                 if has_kept_cfg {
                     return None;
                 }
@@ -956,7 +961,11 @@ impl ReplayBuffer {
         let plan = self.plan_flush_indices(end_ms, window_ms)?;
         let delivered_count = plan.delivered.iter().filter(|&&d| d).count();
         if delivered_count == 0 {
-            return Ok(FlushedClip::empty(self.config.mode, plan.target, plan.end_ms));
+            return Ok(FlushedClip::empty(
+                self.config.mode,
+                plan.target,
+                plan.end_ms,
+            ));
         }
         let prepended = plan.prepended_config.map(|cfg_idx| {
             let mut cfg = self.retained[cfg_idx].clone();
@@ -971,13 +980,14 @@ impl ReplayBuffer {
                 !plan.delivered.get(*i).copied().unwrap_or(false) && p.kind == PacketKind::KeyFrame
             })
             .and_then(|(first_kept_kf, kf_pkt)| {
-                let has_kept_cfg = self.retained[..first_kept_kf]
-                    .iter()
-                    .enumerate()
-                    .any(|(j, p)| {
-                        !plan.delivered.get(j).copied().unwrap_or(false)
-                            && p.kind == PacketKind::Config
-                    });
+                let has_kept_cfg =
+                    self.retained[..first_kept_kf]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, p)| {
+                            !plan.delivered.get(j).copied().unwrap_or(false)
+                                && p.kind == PacketKind::Config
+                        });
                 if has_kept_cfg {
                     return None;
                 }
@@ -1033,14 +1043,8 @@ impl ReplayBuffer {
         }
         let packets = std::mem::take(&mut self.retained);
         self.resident = self.pending_config_bytes();
-        let target = packets
-            .first()
-            .map(|p| p.pts_ms)
-            .unwrap_or(0);
-        let end = packets
-            .last()
-            .map(|p| p.pts_ms)
-            .unwrap_or(0);
+        let target = packets.first().map(|p| p.pts_ms).unwrap_or(0);
+        let end = packets.last().map(|p| p.pts_ms).unwrap_or(0);
         self.receipt(packets, target, end)
     }
 
@@ -1083,12 +1087,7 @@ impl ReplayBuffer {
 
     /// Build the clip receipt from delivered packets. `target` and `end`
     /// are the requested window boundaries.
-    fn receipt(
-        &self,
-        packets: Vec<ReplayPacket>,
-        target: u64,
-        end: u64,
-    ) -> FlushedClip {
+    fn receipt(&self, packets: Vec<ReplayPacket>, target: u64, end: u64) -> FlushedClip {
         let start_ms = packets.first().map(|p| p.pts_ms).unwrap_or(target);
         let end_ms = if packets.is_empty() {
             end
@@ -1287,10 +1286,7 @@ impl ReplayBuffer {
             self.maybe_shrink_retained();
             return;
         }
-        let had_config = self
-            .retained
-            .iter()
-            .any(|p| p.kind == PacketKind::Config);
+        let had_config = self.retained.iter().any(|p| p.kind == PacketKind::Config);
         while self.resident > self.config.budget_bytes() && !self.retained.is_empty() {
             self.retained.remove(0);
             self.recompute_resident();
@@ -1567,7 +1563,10 @@ mod tests {
     fn the_modes_carry_their_labels() {
         assert_eq!(CaptureMode::Standard.label(), "Standard Mode");
         assert_eq!(CaptureMode::Professional.label(), "Professional Mode");
-        assert_eq!(CaptureMode::all(), [CaptureMode::Standard, CaptureMode::Professional]);
+        assert_eq!(
+            CaptureMode::all(),
+            [CaptureMode::Standard, CaptureMode::Professional]
+        );
     }
 
     #[test]
@@ -1622,14 +1621,10 @@ mod tests {
     fn a_packet_larger_than_the_budget_is_refused_and_nothing_changes() {
         let exact = charge(100) + PACKET_ALLOCATION_OVERHEAD_BYTES;
         let mut ring = buffer(CaptureMode::Standard, 60_000, exact);
-        assert!(ring
-            .push(packet(PacketKind::KeyFrame, 0, 101))
-            .is_err());
+        assert!(ring.push(packet(PacketKind::KeyFrame, 0, 101)).is_err());
         assert!(ring.is_empty());
         assert_eq!(ring.resident_bytes(), 0);
-        assert!(ring
-            .push(packet(PacketKind::KeyFrame, 0, 100))
-            .is_ok());
+        assert!(ring.push(packet(PacketKind::KeyFrame, 0, 100)).is_ok());
         assert_eq!(ring.packet_count(), 1);
         assert_eq!(ring.resident_bytes(), exact);
     }
@@ -1673,7 +1668,8 @@ mod tests {
         let mut ring = buffer(CaptureMode::Standard, 1_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_200, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_200, 10))
+            .unwrap();
         // The anchor is 1200; the key frame at 0 is older than the window,
         // but it governs the live difference at 1200, so the ring keeps it
         // and the difference between it and the live region.
@@ -1690,7 +1686,8 @@ mod tests {
         // Two headless differences: the first is exactly one window old when
         // the second arrives, and the inclusive window keeps it.
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_000, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_000, 10))
+            .unwrap();
         assert_eq!(ring.packet_count(), 2);
         assert_eq!(ring.inspect().oldest_pts_ms, Some(0));
     }
@@ -1699,7 +1696,8 @@ mod tests {
     fn the_window_is_anchored_on_the_newest_timestamp_seen() {
         let mut ring = buffer(CaptureMode::Standard, 2_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 5_000, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 5_033, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 5_033, 10))
+            .unwrap();
         // A late audio block from before the window: the anchor stays at
         // 5033 and the block is outside the window the moment it arrives.
         ring.push(packet(PacketKind::Audio, 1_000, 10)).unwrap();
@@ -1730,7 +1728,8 @@ mod tests {
         assert!(ring.resident_bytes() <= ring.config().budget_bytes());
         assert_eq!(ring.retained[0].kind, PacketKind::KeyFrame);
         assert_eq!(ring.retained[0].pts_ms, 1_000);
-        ring.push(packet(PacketKind::DeltaFrame, 1_033, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_033, 100))
+            .unwrap();
         let window = ring.inspect();
         assert_eq!(window.packet_count, 2);
         assert_eq!(
@@ -1803,7 +1802,8 @@ mod tests {
     fn a_flush_ending_before_every_packet_hands_over_nothing() {
         let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 5_000, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 5_033, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 5_033, 10))
+            .unwrap();
         // The flush ends at 1_000, before every packet, and no key frame
         // exists at or before the requested start, so the clip is empty and
         // the ring is untouched.
@@ -1853,7 +1853,8 @@ mod tests {
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 2_000, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 2_100, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 2_100, 10))
+            .unwrap();
         ring.push(packet(PacketKind::KeyFrame, 4_000, 10)).unwrap();
         // The requested window is [1100, 4100]; the newest key frame at or
         // before 1100 is the key frame at 0, so the clip reaches back to 0
@@ -1874,7 +1875,8 @@ mod tests {
         let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_100, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_100, 10))
+            .unwrap();
         // The requested window is [600, 1100]; no key frame exists at or
         // before 600, so the clip starts at the first key frame and the
         // front is trimmed. The headless difference at 0 stays in the ring.
@@ -1909,7 +1911,8 @@ mod tests {
         let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
         ring.push(packet(PacketKind::Audio, 950, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_033, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_033, 10))
+            .unwrap();
         ring.push(packet(PacketKind::Audio, 1_066, 10)).unwrap();
         let clip = ring.flush(1_066, 5_000).unwrap();
         // The clip starts at the key frame at 1000; the audio block at 950
@@ -1936,7 +1939,8 @@ mod tests {
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_100, 10)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_100, 10))
+            .unwrap();
         let clip = ring.flush(1_000, 5_000).unwrap();
         assert_eq!(clip.packet_count, 3);
         assert_eq!(clip.end_ms, 1_000);
@@ -2029,18 +2033,21 @@ mod tests {
     #[test]
     fn inspection_reports_the_buffer_truthfully() {
         let mut ring = buffer(CaptureMode::Professional, 2_000, 1_000);
-        assert_eq!(ring.inspect(), ReplayWindow {
-            mode: CaptureMode::Professional,
-            packet_count: 0,
-            resident_bytes: 0,
-            budget_bytes: 1_000,
-            headroom: 1_000,
-            oldest_pts_ms: None,
-            newest_pts_ms: None,
-            span_ms: None,
-            starts_at_keyframe: true,
-            pending_configuration: false,
-        });
+        assert_eq!(
+            ring.inspect(),
+            ReplayWindow {
+                mode: CaptureMode::Professional,
+                packet_count: 0,
+                resident_bytes: 0,
+                budget_bytes: 1_000,
+                headroom: 1_000,
+                oldest_pts_ms: None,
+                newest_pts_ms: None,
+                span_ms: None,
+                starts_at_keyframe: true,
+                pending_configuration: false,
+            }
+        );
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         assert!(ring.inspect().pending_configuration);
         assert_eq!(ring.inspect().resident_bytes, charge(8));
@@ -2104,7 +2111,8 @@ mod tests {
         ring.push(packet(PacketKind::DeltaFrame, 500, 100)).unwrap();
         ring.push(packet(PacketKind::Config, 4_000, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 4_000, 100)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 8_000, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 8_000, 100))
+            .unwrap();
         ring.push(packet(PacketKind::Config, 9_000, 8)).unwrap();
 
         // Growing retention keeps mode, budget, packets, and pending config.
@@ -2138,8 +2146,10 @@ mod tests {
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
         ring.push(packet(PacketKind::Audio, 1_500, 16)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_600, 16)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 3_500, 16)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_600, 16))
+            .unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 3_500, 16))
+            .unwrap();
         // Anchor is 3500; first_live is Audio(1500), followed by DeltaFrame(1600).
         // The governing KeyFrame(0) and Config(0) must remain so the delta frame is not orphaned.
         let w = ring.inspect();
@@ -2185,14 +2195,21 @@ mod tests {
 
         ring.push(packet(PacketKind::KeyFrame, 1_000, 64)).unwrap();
         ring.push(packet(PacketKind::Audio, 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(1), 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(2), 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(3), 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(6), 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(130), 1_000, 32)).unwrap();
-        ring.push(packet(PacketKind::DeltaFrame, 1_500, 24)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(1), 1_000, 32))
+            .unwrap();
+        ring.push(packet(PacketKind::AudioAux(2), 1_000, 32))
+            .unwrap();
+        ring.push(packet(PacketKind::AudioAux(3), 1_000, 32))
+            .unwrap();
+        ring.push(packet(PacketKind::AudioAux(6), 1_000, 32))
+            .unwrap();
+        ring.push(packet(PacketKind::AudioAux(130), 1_000, 32))
+            .unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_500, 24))
+            .unwrap();
         ring.push(packet(PacketKind::Audio, 1_500, 32)).unwrap();
-        ring.push(packet(PacketKind::AudioAux(1), 1_500, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(1), 1_500, 32))
+            .unwrap();
 
         let clip = ring.flush(1_500, 500).unwrap();
         assert!(clip.starts_at_keyframe);
@@ -2200,7 +2217,10 @@ mod tests {
         assert_eq!(clip.audio_packet_count, 8);
         assert_eq!(clip.audio_track_indices(), vec![0, 1, 2, 3, 6, 130]);
         assert!(clip.packets.iter().any(|p| p.kind == PacketKind::Config));
-        assert!(clip.packets.iter().all(|p| !p.kind.is_audio() || p.pts_ms >= 1_000));
+        assert!(clip
+            .packets
+            .iter()
+            .all(|p| !p.kind.is_audio() || p.pts_ms >= 1_000));
     }
 
     #[test]
@@ -2296,7 +2316,8 @@ mod tests {
             10_000 * meta + yolo.retained_capacity_overhead_bytes()
         );
         assert!(
-            yolo.resident_bytes() >= (yolo.retained.capacity() as u64) * meta + PACKET_ALLOCATION_OVERHEAD_BYTES
+            yolo.resident_bytes()
+                >= (yolo.retained.capacity() as u64) * meta + PACKET_ALLOCATION_OVERHEAD_BYTES
         );
     }
 
@@ -2375,7 +2396,9 @@ mod tests {
         // does not, budget_trim MUST NOT drop Config while keeping the KeyFrame.
         let tight_no_cfg = p_kf + vec_ov;
         assert!(tight_no_cfg < p_cfg + p_kf + vec_ov);
-        ring.reconfigure(ReplayConfig::new(CaptureMode::Professional, 60_000, tight_no_cfg).unwrap());
+        ring.reconfigure(
+            ReplayConfig::new(CaptureMode::Professional, 60_000, tight_no_cfg).unwrap(),
+        );
         assert!(ring.resident_bytes() <= tight_no_cfg);
         assert!(
             !ring.retained.iter().any(|p| p.kind == PacketKind::KeyFrame)
@@ -2392,7 +2415,9 @@ mod tests {
         multi.push(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
         multi.push(packet(PacketKind::DeltaFrame, 33, 24)).unwrap();
         multi.push(packet(PacketKind::KeyFrame, 2_000, 64)).unwrap();
-        multi.push(packet(PacketKind::DeltaFrame, 2_500, 24)).unwrap();
+        multi
+            .push(packet(PacketKind::DeltaFrame, 2_500, 24))
+            .unwrap();
         let snap_bytes = multi.snapshot_copy_bytes(2_500, 400).unwrap();
         assert!(snap_bytes > 0);
         let clip = multi.snapshot(2_500, 400).unwrap();

@@ -54,7 +54,11 @@ impl AacEncoder {
             _ => 2,
         };
         Self {
-            sample_rate: if cfg.sample_rate == 0 { 48_000 } else { cfg.sample_rate },
+            sample_rate: if cfg.sample_rate == 0 {
+                48_000
+            } else {
+                cfg.sample_rate
+            },
             channels: ch,
             // The configured bitrate passes through: the 64 kbps floor was
             // artificial and silently rewrote every lower choice.
@@ -73,7 +77,11 @@ pub struct AacPcmStream {
 impl AacPcmStream {
     pub fn new(encoder: AacEncoder) -> Self {
         let previous = vec![[0.0; 1024]; usize::from(encoder.channels)];
-        Self { encoder, pending: Vec::new(), previous }
+        Self {
+            encoder,
+            pending: Vec::new(),
+            previous,
+        }
     }
 
     pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {
@@ -82,16 +90,26 @@ impl AacPcmStream {
         let complete = self.pending.len() / stride * stride;
         let mut out = Vec::with_capacity(complete / stride);
         for chunk in self.pending[..complete].chunks_exact(stride) {
-            let data = encode_aac_lc_frame(chunk, &mut self.previous,
-                usize::from(self.encoder.channels), self.encoder.sample_rate, self.encoder.bitrate_kbps);
-            out.push(EncodedAudioFrame { data, samples_per_channel: 1024 });
+            let data = encode_aac_lc_frame(
+                chunk,
+                &mut self.previous,
+                usize::from(self.encoder.channels),
+                self.encoder.sample_rate,
+                self.encoder.bitrate_kbps,
+            );
+            out.push(EncodedAudioFrame {
+                data,
+                samples_per_channel: 1024,
+            });
         }
         self.pending.drain(..complete);
         out
     }
 
     pub fn finish(&mut self) -> Vec<EncodedAudioFrame> {
-        if self.pending.is_empty() { return Vec::new(); }
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let stride = 1024 * usize::from(self.encoder.channels);
         self.pending.resize(stride, 0);
         self.push(&[])

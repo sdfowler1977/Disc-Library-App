@@ -156,9 +156,9 @@ pub fn parse(bytes: &[u8]) -> Result<CdText, String> {
         return Err("cd_rip: the CD-TEXT area holds no 18-byte pack".to_owned());
     }
     let mut packs = Vec::new();
-    packs
-        .try_reserve_exact(pack_count)
-        .map_err(|e| format!("cd_rip: cannot allocate CD-TEXT pack list ({pack_count} packs): {e}"))?;
+    packs.try_reserve_exact(pack_count).map_err(|e| {
+        format!("cd_rip: cannot allocate CD-TEXT pack list ({pack_count} packs): {e}")
+    })?;
     let mut cursor = offset;
     while cursor + PACK_BYTES <= bytes.len() {
         let raw = &bytes[cursor..cursor + PACK_BYTES];
@@ -250,21 +250,11 @@ fn assemble(mut packs: Vec<Pack>) -> CdText {
         pack.kind = classify(convention, pack.raw_type);
     }
 
-    let titles = items_of_kind(&packs, convention, |kind| {
-        kind == PackKind::AlbumTitle
-    });
-    let performers = items_of_kind(&packs, convention, |kind| {
-        kind == PackKind::Performer
-    });
-    let songwriters = items_of_kind(&packs, convention, |kind| {
-        kind == PackKind::Songwriter
-    });
-    let composers = items_of_kind(&packs, convention, |kind| {
-        kind == PackKind::Composer
-    });
-    let arrangers = items_of_kind(&packs, convention, |kind| {
-        kind == PackKind::Arranger
-    });
+    let titles = items_of_kind(&packs, convention, |kind| kind == PackKind::AlbumTitle);
+    let performers = items_of_kind(&packs, convention, |kind| kind == PackKind::Performer);
+    let songwriters = items_of_kind(&packs, convention, |kind| kind == PackKind::Songwriter);
+    let composers = items_of_kind(&packs, convention, |kind| kind == PackKind::Composer);
+    let arrangers = items_of_kind(&packs, convention, |kind| kind == PackKind::Arranger);
     let message = items_of_kind(&packs, convention, |kind| kind == PackKind::Message)
         .into_iter()
         .map(|(_, text)| text)
@@ -307,46 +297,31 @@ fn assemble(mut packs: Vec<Pack>) -> CdText {
         if *number == 0 || title.is_empty() {
             continue;
         }
-        text.tracks
-            .entry(*number)
-            .or_default()
-            .title = Some(title.clone());
+        text.tracks.entry(*number).or_default().title = Some(title.clone());
     }
     for (number, performer) in &performers {
         if *number == 0 || performer.is_empty() {
             continue;
         }
-        text.tracks
-            .entry(*number)
-            .or_default()
-            .performer = Some(performer.clone());
+        text.tracks.entry(*number).or_default().performer = Some(performer.clone());
     }
     for (number, songwriter) in &songwriters {
         if *number == 0 || songwriter.is_empty() {
             continue;
         }
-        text.tracks
-            .entry(*number)
-            .or_default()
-            .songwriter = Some(songwriter.clone());
+        text.tracks.entry(*number).or_default().songwriter = Some(songwriter.clone());
     }
     for (number, composer) in &composers {
         if *number == 0 || composer.is_empty() {
             continue;
         }
-        text.tracks
-            .entry(*number)
-            .or_default()
-            .composer = Some(composer.clone());
+        text.tracks.entry(*number).or_default().composer = Some(composer.clone());
     }
     for (number, arranger) in &arrangers {
         if *number == 0 || arranger.is_empty() {
             continue;
         }
-        text.tracks
-            .entry(*number)
-            .or_default()
-            .arranger = Some(arranger.clone());
+        text.tracks.entry(*number).or_default().arranger = Some(arranger.clone());
     }
     text
 }
@@ -512,7 +487,13 @@ mod tests {
         character_position: u8,
         text: &str,
     ) -> [u8; 18] {
-        pack_bytes_at(raw_type, track, sequence, character_position, text.as_bytes())
+        pack_bytes_at(
+            raw_type,
+            track,
+            sequence,
+            character_position,
+            text.as_bytes(),
+        )
     }
 
     #[test]
@@ -627,7 +608,13 @@ mod tests {
         perf_tail.push(0);
         perf_tail.extend_from_slice(track1_perf);
         assert_eq!(perf_tail.len(), PACK_TEXT_BYTES + 1);
-        bytes.extend_from_slice(&pack_bytes_at(0x82, 0, 4, 12, &perf_tail[..PACK_TEXT_BYTES]));
+        bytes.extend_from_slice(&pack_bytes_at(
+            0x82,
+            0,
+            4,
+            12,
+            &perf_tail[..PACK_TEXT_BYTES],
+        ));
         let track1_continued_pos = (track1_perf.len() - (perf_tail.len() - PACK_TEXT_BYTES)) as u8;
         bytes.extend_from_slice(&pack_bytes_at(
             0x82,

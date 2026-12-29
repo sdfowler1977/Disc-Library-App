@@ -258,7 +258,10 @@ fn current_driver_fingerprint() -> LinuxDriverFingerprint {
     }
 }
 
-type VerifiedCacheEntry = (LinuxDriverFingerprint, Result<Vec<(Device, Option<u64>)>, String>);
+type VerifiedCacheEntry = (
+    LinuxDriverFingerprint,
+    Result<Vec<(Device, Option<u64>)>, String>,
+);
 static VERIFIED_CACHE: Mutex<Option<VerifiedCacheEntry>> = Mutex::new(None);
 static METADATA_CACHE: Mutex<Option<(LinuxDriverFingerprint, Vec<DeviceInfo>)>> = Mutex::new(None);
 
@@ -356,7 +359,8 @@ fn select_device(
 
 fn readback_buffer(elements: usize) -> Result<Vec<f32>, String> {
     let mut values = Vec::new();
-    values.try_reserve_exact(elements)
+    values
+        .try_reserve_exact(elements)
         .map_err(|_| "host readback allocation failed".to_owned())?;
     values.resize(elements, 0.0);
     Ok(values)
@@ -509,9 +513,7 @@ fn resample_2x_on_device(
         .ok_or("invalid GPU tile dimensions")?;
     let mut width_u32 = u32::try_from(width).map_err(|_| "GPU tile width overflow")?;
     let mut height_u32 = u32::try_from(height).map_err(|_| "GPU tile height overflow")?;
-    if width_u32
-        .checked_mul(2)
-        .is_none_or(|v| v > i32::MAX as u32)
+    if width_u32.checked_mul(2).is_none_or(|v| v > i32::MAX as u32)
         || height_u32
             .checked_mul(2)
             .is_none_or(|v| v > i32::MAX as u32)
@@ -1526,10 +1528,9 @@ fn cuda_device_slot(device: Device) -> Result<CudaDeviceSlot, String> {
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
         .map_err(|_| "CUDA model cache lock poisoned")?;
-    Ok(std::sync::Arc::clone(
-        map.entry(device)
-            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None))),
-    ))
+    Ok(std::sync::Arc::clone(map.entry(device).or_insert_with(
+        || std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )))
 }
 
 impl CachedCudaModel {
@@ -1704,9 +1705,7 @@ impl CachedCudaModel {
         let out_len = plane
             .checked_mul(output_channels)
             .ok_or("CUDA output len overflow")?;
-        let out_bytes = out_len
-            .checked_mul(4)
-            .ok_or("CUDA output bytes overflow")?;
+        let out_bytes = out_len.checked_mul(4).ok_or("CUDA output bytes overflow")?;
         let mut w_u32 = u32::try_from(width).map_err(|_| "CUDA width overflow")?;
         let mut h_u32 = u32::try_from(height).map_err(|_| "CUDA height overflow")?;
 
@@ -1797,17 +1796,19 @@ pub(super) fn convolve_model(
     let mut cache = slot
         .lock()
         .map_err(|_| "CUDA device model cache lock poisoned")?;
-    let reuse = cache
-        .as_ref()
-        .is_some_and(|m| m.device == device && m.model_key == model_key && m.layers.len() == layers.len());
+    let reuse = cache.as_ref().is_some_and(|m| {
+        m.device == device && m.model_key == model_key && m.layers.len() == layers.len()
+    });
     if !reuse {
         *cache = None;
         *cache = Some(CachedCudaModel::open(device, layers, model_key)?);
     }
-    cache
-        .as_mut()
-        .expect("cached CUDA model initialized")
-        .run(pixels, width, height, output_channels)
+    cache.as_mut().expect("cached CUDA model initialized").run(
+        pixels,
+        width,
+        height,
+        output_channels,
+    )
 }
 
 /// 16x16 shared-memory tiled SGEMM (`C[m x n] = A[m x k] * B[k x n]`) for
@@ -1965,7 +1966,13 @@ done: ret;
 }
 "#;
 
-pub(super) fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
+pub(super) fn matmul(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<Vec<f32>, String> {
     let api = Api::open()?;
     let devices = verified_devices(&api)?;
     let device = select_device(&api, &devices, a, m, n)?;
@@ -1982,54 +1989,77 @@ pub(super) fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Resu
     let mut d_a = 0;
     let mut d_b = 0;
     let mut d_c = 0;
-    let res = (|| {
-        unsafe {
-            Api::check((api.context_create)(&mut context, 0, device), "matmul ctx")?;
-            let prog = CString::new(TILED_GEMM_F32).map_err(|_| "invalid matmul PTX")?;
-            Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "matmul load")?;
-            let mut func = null_mut();
-            Api::check((api.function)(&mut func, module, c"gemm_f32".as_ptr()), "matmul fn")?;
-            Api::check((api.alloc)(&mut d_a, a_bytes), "matmul alloc A")?;
-            Api::check((api.alloc)(&mut d_b, b_bytes), "matmul alloc B")?;
-            Api::check((api.alloc)(&mut d_c, c_bytes), "matmul alloc C")?;
-            Api::check((api.upload)(d_a, a.as_ptr().cast(), a_bytes), "matmul upload A")?;
-            Api::check((api.upload)(d_b, b.as_ptr().cast(), b_bytes), "matmul upload B")?;
-            let mut args = [
-                &mut d_a as *mut Address as *mut c_void,
-                &mut d_b as *mut Address as *mut c_void,
-                &mut d_c as *mut Address as *mut c_void,
-                &mut m_u32 as *mut u32 as *mut c_void,
-                &mut k_u32 as *mut u32 as *mut c_void,
-                &mut n_u32 as *mut u32 as *mut c_void,
-            ];
-            Api::check(
-                (api.launch)(
-                    func,
-                    n_u32.div_ceil(16),
-                    m_u32.div_ceil(16),
-                    1,
-                    16,
-                    16,
-                    1,
-                    0,
-                    null_mut(),
-                    args.as_mut_ptr(),
-                    null_mut(),
-                ),
-                "matmul launch",
-            )?;
-            Api::check((api.sync)(), "matmul sync")?;
-            let mut out = readback_buffer(c_len)?;
-            Api::check((api.download)(out.as_mut_ptr().cast(), d_c, c_bytes), "matmul download")?;
-            Ok(out)
-        }
+    let res = (|| unsafe {
+        Api::check((api.context_create)(&mut context, 0, device), "matmul ctx")?;
+        let prog = CString::new(TILED_GEMM_F32).map_err(|_| "invalid matmul PTX")?;
+        Api::check(
+            (api.module_load)(&mut module, prog.as_ptr().cast()),
+            "matmul load",
+        )?;
+        let mut func = null_mut();
+        Api::check(
+            (api.function)(&mut func, module, c"gemm_f32".as_ptr()),
+            "matmul fn",
+        )?;
+        Api::check((api.alloc)(&mut d_a, a_bytes), "matmul alloc A")?;
+        Api::check((api.alloc)(&mut d_b, b_bytes), "matmul alloc B")?;
+        Api::check((api.alloc)(&mut d_c, c_bytes), "matmul alloc C")?;
+        Api::check(
+            (api.upload)(d_a, a.as_ptr().cast(), a_bytes),
+            "matmul upload A",
+        )?;
+        Api::check(
+            (api.upload)(d_b, b.as_ptr().cast(), b_bytes),
+            "matmul upload B",
+        )?;
+        let mut args = [
+            &mut d_a as *mut Address as *mut c_void,
+            &mut d_b as *mut Address as *mut c_void,
+            &mut d_c as *mut Address as *mut c_void,
+            &mut m_u32 as *mut u32 as *mut c_void,
+            &mut k_u32 as *mut u32 as *mut c_void,
+            &mut n_u32 as *mut u32 as *mut c_void,
+        ];
+        Api::check(
+            (api.launch)(
+                func,
+                n_u32.div_ceil(16),
+                m_u32.div_ceil(16),
+                1,
+                16,
+                16,
+                1,
+                0,
+                null_mut(),
+                args.as_mut_ptr(),
+                null_mut(),
+            ),
+            "matmul launch",
+        )?;
+        Api::check((api.sync)(), "matmul sync")?;
+        let mut out = readback_buffer(c_len)?;
+        Api::check(
+            (api.download)(out.as_mut_ptr().cast(), d_c, c_bytes),
+            "matmul download",
+        )?;
+        Ok(out)
     })();
     unsafe {
-        if d_c != 0 { let _ = (api.free)(d_c); }
-        if d_b != 0 { let _ = (api.free)(d_b); }
-        if d_a != 0 { let _ = (api.free)(d_a); }
-        if !module.is_null() { let _ = (api.module_unload)(module); }
-        if !context.is_null() { let _ = (api.context_destroy)(context); }
+        if d_c != 0 {
+            let _ = (api.free)(d_c);
+        }
+        if d_b != 0 {
+            let _ = (api.free)(d_b);
+        }
+        if d_a != 0 {
+            let _ = (api.free)(d_a);
+        }
+        if !module.is_null() {
+            let _ = (api.module_unload)(module);
+        }
+        if !context.is_null() {
+            let _ = (api.context_destroy)(context);
+        }
     }
     res
 }
@@ -2048,9 +2078,18 @@ pub(super) fn deformable_align(
     let mut c_u32 = u32::try_from(channels).map_err(|_| "CUDA deform c overflow")?;
     let mut h_u32 = u32::try_from(height).map_err(|_| "CUDA deform h overflow")?;
     let mut w_u32 = u32::try_from(width).map_err(|_| "CUDA deform w overflow")?;
-    let f_bytes = features.len().checked_mul(4).ok_or("CUDA deform feat overflow")?;
-    let o_bytes = offsets.len().checked_mul(4).ok_or("CUDA deform off overflow")?;
-    let m_bytes = masks.len().checked_mul(4).ok_or("CUDA deform mask overflow")?;
+    let f_bytes = features
+        .len()
+        .checked_mul(4)
+        .ok_or("CUDA deform feat overflow")?;
+    let o_bytes = offsets
+        .len()
+        .checked_mul(4)
+        .ok_or("CUDA deform off overflow")?;
+    let m_bytes = masks
+        .len()
+        .checked_mul(4)
+        .ok_or("CUDA deform mask overflow")?;
 
     let mut context = null_mut();
     let mut module = null_mut();
@@ -2058,61 +2097,86 @@ pub(super) fn deformable_align(
     let mut d_o = 0;
     let mut d_m = 0;
     let mut d_out = 0;
-    let res = (|| {
-        unsafe {
-            Api::check((api.context_create)(&mut context, 0, device), "deform ctx")?;
-            let prog = CString::new(DEFORMABLE_ALIGN_F32).map_err(|_| "invalid deform PTX")?;
-            Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "deform load")?;
-            let mut func = null_mut();
-            Api::check(
-                (api.function)(&mut func, module, c"deformable_align_f32".as_ptr()),
-                "deform fn",
-            )?;
-            Api::check((api.alloc)(&mut d_f, f_bytes), "deform alloc feat")?;
-            Api::check((api.alloc)(&mut d_o, o_bytes), "deform alloc off")?;
-            Api::check((api.alloc)(&mut d_m, m_bytes), "deform alloc mask")?;
-            Api::check((api.alloc)(&mut d_out, f_bytes), "deform alloc out")?;
-            Api::check((api.upload)(d_f, features.as_ptr().cast(), f_bytes), "deform upload feat")?;
-            Api::check((api.upload)(d_o, offsets.as_ptr().cast(), o_bytes), "deform upload off")?;
-            Api::check((api.upload)(d_m, masks.as_ptr().cast(), m_bytes), "deform upload mask")?;
-            let mut args = [
-                &mut d_f as *mut Address as *mut c_void,
-                &mut d_o as *mut Address as *mut c_void,
-                &mut d_m as *mut Address as *mut c_void,
-                &mut d_out as *mut Address as *mut c_void,
-                &mut c_u32 as *mut u32 as *mut c_void,
-                &mut h_u32 as *mut u32 as *mut c_void,
-                &mut w_u32 as *mut u32 as *mut c_void,
-            ];
-            Api::check(
-                (api.launch)(
-                    func,
-                    w_u32.div_ceil(16),
-                    h_u32.div_ceil(16),
-                    c_u32,
-                    16,
-                    16,
-                    1,
-                    0,
-                    null_mut(),
-                    args.as_mut_ptr(),
-                    null_mut(),
-                ),
-                "deform launch",
-            )?;
-            Api::check((api.sync)(), "deform sync")?;
-            let mut out = readback_buffer(features.len())?;
-            Api::check((api.download)(out.as_mut_ptr().cast(), d_out, f_bytes), "deform download")?;
-            Ok(out)
-        }
+    let res = (|| unsafe {
+        Api::check((api.context_create)(&mut context, 0, device), "deform ctx")?;
+        let prog = CString::new(DEFORMABLE_ALIGN_F32).map_err(|_| "invalid deform PTX")?;
+        Api::check(
+            (api.module_load)(&mut module, prog.as_ptr().cast()),
+            "deform load",
+        )?;
+        let mut func = null_mut();
+        Api::check(
+            (api.function)(&mut func, module, c"deformable_align_f32".as_ptr()),
+            "deform fn",
+        )?;
+        Api::check((api.alloc)(&mut d_f, f_bytes), "deform alloc feat")?;
+        Api::check((api.alloc)(&mut d_o, o_bytes), "deform alloc off")?;
+        Api::check((api.alloc)(&mut d_m, m_bytes), "deform alloc mask")?;
+        Api::check((api.alloc)(&mut d_out, f_bytes), "deform alloc out")?;
+        Api::check(
+            (api.upload)(d_f, features.as_ptr().cast(), f_bytes),
+            "deform upload feat",
+        )?;
+        Api::check(
+            (api.upload)(d_o, offsets.as_ptr().cast(), o_bytes),
+            "deform upload off",
+        )?;
+        Api::check(
+            (api.upload)(d_m, masks.as_ptr().cast(), m_bytes),
+            "deform upload mask",
+        )?;
+        let mut args = [
+            &mut d_f as *mut Address as *mut c_void,
+            &mut d_o as *mut Address as *mut c_void,
+            &mut d_m as *mut Address as *mut c_void,
+            &mut d_out as *mut Address as *mut c_void,
+            &mut c_u32 as *mut u32 as *mut c_void,
+            &mut h_u32 as *mut u32 as *mut c_void,
+            &mut w_u32 as *mut u32 as *mut c_void,
+        ];
+        Api::check(
+            (api.launch)(
+                func,
+                w_u32.div_ceil(16),
+                h_u32.div_ceil(16),
+                c_u32,
+                16,
+                16,
+                1,
+                0,
+                null_mut(),
+                args.as_mut_ptr(),
+                null_mut(),
+            ),
+            "deform launch",
+        )?;
+        Api::check((api.sync)(), "deform sync")?;
+        let mut out = readback_buffer(features.len())?;
+        Api::check(
+            (api.download)(out.as_mut_ptr().cast(), d_out, f_bytes),
+            "deform download",
+        )?;
+        Ok(out)
     })();
     unsafe {
-        if d_out != 0 { let _ = (api.free)(d_out); }
-        if d_m != 0 { let _ = (api.free)(d_m); }
-        if d_o != 0 { let _ = (api.free)(d_o); }
-        if d_f != 0 { let _ = (api.free)(d_f); }
-        if !module.is_null() { let _ = (api.module_unload)(module); }
-        if !context.is_null() { let _ = (api.context_destroy)(context); }
+        if d_out != 0 {
+            let _ = (api.free)(d_out);
+        }
+        if d_m != 0 {
+            let _ = (api.free)(d_m);
+        }
+        if d_o != 0 {
+            let _ = (api.free)(d_o);
+        }
+        if d_f != 0 {
+            let _ = (api.free)(d_f);
+        }
+        if !module.is_null() {
+            let _ = (api.module_unload)(module);
+        }
+        if !context.is_null() {
+            let _ = (api.context_destroy)(context);
+        }
     }
     res
 }

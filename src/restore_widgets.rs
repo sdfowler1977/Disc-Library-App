@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::design_widgets::{self, Declaration};
 use crate::disc::R;
-use crate::restore_presets::{self, CATALOG, Plan, Preset, Recipe, RestorationAdvisor};
+use crate::restore_presets::{self, Plan, Preset, Recipe, RestorationAdvisor, CATALOG};
 use crate::vhs_restore::{
     self, Clip, DeinterlaceMode, FieldOrder, HeadSwitch, Metrics, Report, Settings,
 };
@@ -24,8 +24,7 @@ const RESTORE_PRESETS_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
 const VHS_RESTORE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.vhs-restore.dzv3");
-const RESTORE_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.restore.dzv3");
+const RESTORE_PAGE_SOURCE: &str = include_str!("../design/pages/page.disc-library.restore.dzv3");
 
 /// Validate structural integrity and native UI policy of shipped Restore page
 /// and widget declarations embedded at compile time via `include_str!`.
@@ -285,11 +284,16 @@ impl RestorePresetsSurface {
     /// Refine the selected preset's recipe. Without an advisor - the AI
     /// switched off - the deterministic recipe stands and the refinement is
     /// complete.
-    pub fn refine(&mut self, advisor: Option<&dyn RestorationAdvisor>) -> restore_presets::Refinement {
+    pub fn refine(
+        &mut self,
+        advisor: Option<&dyn RestorationAdvisor>,
+    ) -> restore_presets::Refinement {
         let refinement = restore_presets::refine(self.preset(), advisor);
         self.refinement = Some(refinement);
         self.exported = None;
-        self.refinement.clone().expect("the refinement was just stored")
+        self.refinement
+            .clone()
+            .expect("the refinement was just stored")
     }
 
     /// The current refinement, when one has been built.
@@ -341,7 +345,9 @@ impl RestorePresetsSurface {
                 Ok(())
             }
             "export_plan" => self.export().map(|_| ()),
-            _ => Err(format!("The restore presets widget does not dispatch {command}")),
+            _ => Err(format!(
+                "The restore presets widget does not dispatch {command}"
+            )),
         }
     }
 }
@@ -453,7 +459,9 @@ impl VhsRestoreSurface {
             "true" | "on" | "yes" => true,
             "false" | "off" | "no" => false,
             other => {
-                return Err(format!("Use on or off for the chroma alignment, got {other}"))
+                return Err(format!(
+                    "Use on or off for the chroma alignment, got {other}"
+                ))
             }
         };
         self.report = None;
@@ -483,7 +491,9 @@ impl VhsRestoreSurface {
             .parse()
             .map_err(|_| format!("{name} needs a finite number"))?;
         if !v.is_finite() || !(lo..=hi).contains(&v) {
-            return Err(format!("{name} must sit between {lo} and {hi}, got {trimmed}"));
+            return Err(format!(
+                "{name} must sit between {lo} and {hi}, got {trimmed}"
+            ));
         }
         Ok(v)
     }
@@ -595,8 +605,7 @@ impl VhsRestoreSurface {
 
     /// Set how much the pass corrects capstan speed drift on the sound.
     pub fn set_wow_flutter(&mut self, field: &str) -> R<()> {
-        self.settings.sound.wow_flutter =
-            Self::parse_bounded_f64(field, "wow_flutter", 0.0, 1.0)?;
+        self.settings.sound.wow_flutter = Self::parse_bounded_f64(field, "wow_flutter", 0.0, 1.0)?;
         self.report = None;
         self.exported = None;
         Ok(())
@@ -667,7 +676,10 @@ impl VhsRestoreSurface {
 
     /// The last report as an exportable document.
     pub fn export(&mut self) -> R<&Value> {
-        let report = self.report.as_ref().ok_or("There is no report to export yet")?;
+        let report = self
+            .report
+            .as_ref()
+            .ok_or("There is no report to export yet")?;
         self.exported = Some(report_value(report));
         Ok(self.exported.as_ref().expect("the export was just built"))
     }
@@ -691,7 +703,9 @@ impl VhsRestoreSurface {
             "set_wow_flutter" => self.set_wow_flutter(field),
             "restore_capture" => self.restore().map(|_| ()),
             "export_report" => self.export().map(|_| ()),
-            _ => Err(format!("The VHS restore widget does not dispatch {command}")),
+            _ => Err(format!(
+                "The VHS restore widget does not dispatch {command}"
+            )),
         }
     }
 }
@@ -803,7 +817,9 @@ mod tests {
     #[test]
     fn the_catalog_control_lists_every_preset_in_catalog_order() {
         let declaration = restore_presets_declaration();
-        let node = declaration.node(CATALOG_NODE_ID).expect("the catalog control is declared");
+        let node = declaration
+            .node(CATALOG_NODE_ID)
+            .expect("the catalog control is declared");
         let forms: Vec<&str> = node
             .properties
             .get("forms")
@@ -863,7 +879,10 @@ mod tests {
             .collect();
         assert_eq!(fields, vec!["none", "bob", "blend", "adaptive"]);
         for field in &fields {
-            assert!(DeinterlaceMode::parse(field).is_ok(), "{field} does not parse");
+            assert!(
+                DeinterlaceMode::parse(field).is_ok(),
+                "{field} does not parse"
+            );
         }
     }
 
@@ -910,16 +929,20 @@ mod tests {
     #[test]
     fn every_command_the_declarations_carry_is_dispatched() {
         let declared = command_names(restore_presets_declaration());
-        let mut expected: Vec<String> =
-            RESTORE_PRESETS_COMMANDS.iter().map(|command| (*command).to_owned()).collect();
+        let mut expected: Vec<String> = RESTORE_PRESETS_COMMANDS
+            .iter()
+            .map(|command| (*command).to_owned())
+            .collect();
         expected.sort();
         assert_eq!(
             declared, expected,
             "the declarations and the surface disagree on the commands"
         );
         let declared = command_names(vhs_restore_declaration());
-        let mut expected: Vec<String> =
-            VHS_RESTORE_COMMANDS.iter().map(|command| (*command).to_owned()).collect();
+        let mut expected: Vec<String> = VHS_RESTORE_COMMANDS
+            .iter()
+            .map(|command| (*command).to_owned())
+            .collect();
         expected.sort();
         assert_eq!(
             declared, expected,
@@ -930,9 +953,13 @@ mod tests {
     #[test]
     fn every_declared_control_dispatches_through_the_surface() {
         let mut presets = RestorePresetsSurface::new();
-        presets.select_label("Analog tape").expect("the label selects");
+        presets
+            .select_label("Analog tape")
+            .expect("the label selects");
         for command in RESTORE_PRESETS_COMMANDS {
-            presets.run(command).unwrap_or_else(|error| panic!("{command}: {error}"));
+            presets
+                .run(command)
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
         }
         let mut vhs = VhsRestoreSurface::new(vec![
             noisy_clip(64, 64, FieldOrder::TopFieldFirst),
@@ -959,7 +986,8 @@ mod tests {
             .expect("the head switch takes a value");
         vhs.run("set_chroma_alignment", "on")
             .expect("the chroma switch takes a value");
-        vhs.run("set_tbc", "on").expect("the tbc switch takes a value");
+        vhs.run("set_tbc", "on")
+            .expect("the tbc switch takes a value");
         vhs.run("set_wow_flutter", "0.4")
             .expect("the wow flutter stepper takes a value");
         let error = vhs
@@ -973,13 +1001,17 @@ mod tests {
     #[test]
     fn selecting_a_preset_drops_the_previous_plan() {
         let mut surface = RestorePresetsSurface::new();
-        surface.select("tape-interlaced").expect("the preset selects");
+        surface
+            .select("tape-interlaced")
+            .expect("the preset selects");
         let plan = surface
             .build_plan((720, 480), None)
             .expect("the plan builds");
         assert_eq!((plan.sw, plan.sh, plan.ow, plan.oh), (720, 480, 1620, 1080));
         assert_eq!(surface.plan(), Some(plan));
-        surface.select("dvd-480-to-1080").expect("the next preset selects");
+        surface
+            .select("dvd-480-to-1080")
+            .expect("the next preset selects");
         assert_eq!(surface.plan(), None);
         assert_eq!(surface.preset().id, "dvd-480-to-1080");
     }
@@ -987,7 +1019,9 @@ mod tests {
     #[test]
     fn the_plan_keeps_the_source_aspect_and_the_preset_height() {
         let mut surface = RestorePresetsSurface::new();
-        surface.select("dvd-480-to-1080").expect("the preset selects");
+        surface
+            .select("dvd-480-to-1080")
+            .expect("the preset selects");
         let plan = surface
             .build_plan((720, 480), None)
             .expect("the plan builds");
@@ -999,7 +1033,9 @@ mod tests {
     #[test]
     fn a_preset_refuses_a_source_that_does_not_fit_it() {
         let mut surface = RestorePresetsSurface::new();
-        surface.select("tape-interlaced").expect("the preset selects");
+        surface
+            .select("tape-interlaced")
+            .expect("the preset selects");
         let error = surface
             .build_plan((1920, 1080), None)
             .expect_err("a high definition source does not fit the tape preset");
@@ -1015,7 +1051,10 @@ mod tests {
         assert!(refinement.applied.is_empty());
         assert!(refinement.refused.is_none());
         assert_eq!(refinement.recipe.block, CATALOG[5].recipe.block);
-        assert_eq!(refinement.recipe.denoise_luma, CATALOG[5].recipe.denoise_luma);
+        assert_eq!(
+            refinement.recipe.denoise_luma,
+            CATALOG[5].recipe.denoise_luma
+        );
         assert_eq!(
             refinement.recipe.resampler.name(),
             CATALOG[5].recipe.resampler.name()
@@ -1044,7 +1083,9 @@ mod tests {
     fn exporting_a_plan_writes_the_preset_and_the_recipe() {
         let mut surface = RestorePresetsSurface::new();
         surface.select("animation").expect("the preset selects");
-        surface.build_plan((720, 480), None).expect("the plan builds");
+        surface
+            .build_plan((720, 480), None)
+            .expect("the plan builds");
         let exported = surface.export().expect("the plan exports").clone();
         assert_eq!(exported["preset"], "animation");
         assert_eq!(exported["label"], "Animation");
@@ -1094,7 +1135,9 @@ mod tests {
             .run("select_deinterlace", "bob")
             .expect("the deinterlace selects");
         assert!(surface.settings().picture.deinterlace == DeinterlaceMode::Bob);
-        surface.run("set_head_switch", "off").expect("the switch sets");
+        surface
+            .run("set_head_switch", "off")
+            .expect("the switch sets");
         assert!(surface.settings().picture.head_switch == HeadSwitch::Off);
         surface
             .run("set_chroma_alignment", "off")
@@ -1197,7 +1240,8 @@ mod tests {
             .expect("runtime parse must not gate on absent content_digest");
             assert!(!parsed.nodes.is_empty());
 
-            doc["content_digest"] = json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+            doc["content_digest"] =
+                json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
             let stale = serde_json::to_string(&doc).expect("serialize");
             let parsed_stale = design_widgets::parse_runtime(
                 &stale,

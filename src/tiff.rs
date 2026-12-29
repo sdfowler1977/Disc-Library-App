@@ -100,8 +100,7 @@ pub fn validate_channel_layouts(
         ));
     }
     for (idx, (&bits, &fmt)) in channel_bits.iter().zip(channel_formats.iter()).enumerate() {
-        validate_sample_layout(bits, fmt)
-            .map_err(|err| format!("channel {idx}: {err}"))?;
+        validate_sample_layout(bits, fmt).map_err(|err| format!("channel {idx}: {err}"))?;
     }
     Ok(())
 }
@@ -616,10 +615,7 @@ fn parallel_for_each<T: Send>(
         if abort.load(Ordering::Acquire) {
             break;
         }
-        let next = queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pop_front();
+        let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
         let Some(item) = next else { break };
         if let Err(err) = f(item) {
             abort.store(true, Ordering::Release);
@@ -821,10 +817,9 @@ fn raster_channels_leased(
                 let out = &mut dst_row[col * channels..(col + 1) * channels];
                 match format {
                     PixelFormat::Gray => {
-                        let luma = (u32::from(red) * 299
-                            + u32::from(green) * 587
-                            + u32::from(blue) * 114)
-                            / 1000;
+                        let luma =
+                            (u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114)
+                                / 1000;
                         out[0] = quantise(luma as u16, channel_bits[0], channel_formats[0]);
                     }
                     PixelFormat::Rgb => {
@@ -852,10 +847,23 @@ fn raster_channels_leased(
                                 (1.0 - bf - key) / (1.0 - key),
                             )
                         };
-                        out[0] = quantise((scale.0 * 65_535.0) as u16, channel_bits[0], channel_formats[0]);
-                        out[1] = quantise((scale.1 * 65_535.0) as u16, channel_bits[1], channel_formats[1]);
-                        out[2] = quantise((scale.2 * 65_535.0) as u16, channel_bits[2], channel_formats[2]);
-                        out[3] = quantise((key * 65_535.0) as u16, channel_bits[3], channel_formats[3]);
+                        out[0] = quantise(
+                            (scale.0 * 65_535.0) as u16,
+                            channel_bits[0],
+                            channel_formats[0],
+                        );
+                        out[1] = quantise(
+                            (scale.1 * 65_535.0) as u16,
+                            channel_bits[1],
+                            channel_formats[1],
+                        );
+                        out[2] = quantise(
+                            (scale.2 * 65_535.0) as u16,
+                            channel_bits[2],
+                            channel_formats[2],
+                        );
+                        out[3] =
+                            quantise((key * 65_535.0) as u16, channel_bits[3], channel_formats[3]);
                     }
                 }
             }
@@ -1032,7 +1040,12 @@ fn pack_single_row(
             let base = col * channels;
             for (c, &bits) in channel_bits.iter().enumerate() {
                 let bw = usize::from(bits / 8);
-                write_sample_slice(&mut dst_row[cursor..cursor + bw], src_row[base + c], bw, big_endian);
+                write_sample_slice(
+                    &mut dst_row[cursor..cursor + bw],
+                    src_row[base + c],
+                    bw,
+                    big_endian,
+                );
                 cursor += bw;
             }
         }
@@ -1124,7 +1137,14 @@ fn pack_rows_channels_leased(
             .zip(src.chunks_exact(row_samples))
         {
             check_cancelled(cancel)?;
-            pack_single_row(src_row, dst_row, width, channel_bits, big_endian, byte_aligned);
+            pack_single_row(
+                src_row,
+                dst_row,
+                width,
+                channel_bits,
+                big_endian,
+                byte_aligned,
+            );
         }
         Ok(())
     };
@@ -1279,7 +1299,8 @@ pub fn encode_with_cancel(
     let total_strips = strip_count
         .checked_mul(planes)
         .ok_or("The TIFF strip count overflows")?;
-    let predictor_tag = options.effective_predictor_tag_for_channels(&channel_bits, &channel_formats);
+    let predictor_tag =
+        options.effective_predictor_tag_for_channels(&channel_bits, &channel_formats);
 
     let encode_one_strip = |strip_idx: usize, row_workers: usize| -> Result<Vec<u8>, String> {
         check_cancelled(cancel)?;
@@ -1546,7 +1567,11 @@ fn assemble(
                 },
             )
         };
-        Entry { tag: 0, kind, payload }
+        Entry {
+            tag: 0,
+            kind,
+            payload,
+        }
     };
     let shorts = |values: &[u16]| -> Entry {
         let mut payload = Vec::with_capacity(values.len() * 2);
@@ -1789,9 +1814,8 @@ fn assemble(
         let mut bytes = if big {
             value.to_le_bytes().to_vec()
         } else {
-            let narrow = u32::try_from(value).map_err(|_| {
-                "Classic TIFF strip offset exceeds 32-bit limit; enable big_tiff"
-            })?;
+            let narrow = u32::try_from(value)
+                .map_err(|_| "Classic TIFF strip offset exceeds 32-bit limit; enable big_tiff")?;
             narrow.to_le_bytes().to_vec()
         };
         if options.big_endian {
@@ -1984,12 +2008,12 @@ impl TiffPicture {
         } else {
             vec![self.bits_per_sample; channels]
         };
-        let channel_formats: Vec<SampleFormat> =
-            if self.sample_format_per_channel.len() == channels {
-                self.sample_format_per_channel.clone()
-            } else {
-                vec![self.sample_format; channels]
-            };
+        let channel_formats: Vec<SampleFormat> = if self.sample_format_per_channel.len() == channels
+        {
+            self.sample_format_per_channel.clone()
+        } else {
+            vec![self.sample_format; channels]
+        };
         validate_channel_layouts(&channel_bits, &channel_formats)?;
 
         let width_usize = self.width as usize;
@@ -2073,12 +2097,20 @@ impl TiffPicture {
                     let (r16, g16, b16, a16) = match photometric {
                         0 => {
                             let v = scale(1.0 - norm(0));
-                            let a = if channels >= 2 { scale(norm(1)) } else { 65_535 };
+                            let a = if channels >= 2 {
+                                scale(norm(1))
+                            } else {
+                                65_535
+                            };
                             (v, v, v, a)
                         }
                         1 => {
                             let v = scale(norm(0));
-                            let a = if channels >= 2 { scale(norm(1)) } else { 65_535 };
+                            let a = if channels >= 2 {
+                                scale(norm(1))
+                            } else {
+                                65_535
+                            };
                             (v, v, v, a)
                         }
                         3 if !color_map.is_empty() => {
@@ -2087,7 +2119,11 @@ impl TiffPicture {
                             let r_val = color_map.get(idx).copied().unwrap_or(0);
                             let g_val = color_map.get(entries + idx).copied().unwrap_or(0);
                             let b_val = color_map.get(entries * 2 + idx).copied().unwrap_or(0);
-                            let a_val = if channels >= 2 { scale(norm(1)) } else { 65_535 };
+                            let a_val = if channels >= 2 {
+                                scale(norm(1))
+                            } else {
+                                65_535
+                            };
                             (r_val, g_val, b_val, a_val)
                         }
                         5 => {
@@ -2300,7 +2336,9 @@ pub fn decode_with_workers(
         };
         let read_value = |position: usize| -> Result<u64, String> {
             match size {
-                1 => Ok(u64::from(*data.get(position).ok_or("Truncated TIFF value")?)),
+                1 => Ok(u64::from(
+                    *data.get(position).ok_or("Truncated TIFF value")?,
+                )),
                 2 => Ok(u64::from(read_u16(position)?)),
                 4 => Ok(u64::from(read_u32(position)?)),
                 8 => read_u64(position),
@@ -2342,7 +2380,8 @@ pub fn decode_with_workers(
                 if number == 0 {
                     return Err("TIFF BitsPerSample tag is empty".into());
                 }
-                let n = usize::try_from(number).map_err(|_| "TIFF BitsPerSample count overflows")?;
+                let n =
+                    usize::try_from(number).map_err(|_| "TIFF BitsPerSample count overflows")?;
                 raw_bits_per_sample.clear();
                 raw_bits_per_sample.reserve(n);
                 for item in 0..number {
@@ -3103,25 +3142,35 @@ mod tests {
         let alpha = format == PixelFormat::Rgba;
         let mut options = EncodeOptions::default();
         configure(&mut options);
-        let file = encode(width, height, &rgba, alpha, format, bits, sample_format, &options)
-            .expect("the picture encodes");
+        let file = encode(
+            width,
+            height,
+            &rgba,
+            alpha,
+            format,
+            bits,
+            sample_format,
+            &options,
+        )
+        .expect("the picture encodes");
         let read = decode(&file).expect("the picture decodes");
         assert_eq!(read.width, width);
         assert_eq!(read.height, height);
         assert_eq!(read.samples_per_pixel, format.samples());
         assert_eq!(read.bits_per_sample, bits);
-        assert_eq!(read.bits_per_sample_per_channel, vec![bits; format.samples()]);
+        assert_eq!(
+            read.bits_per_sample_per_channel,
+            vec![bits; format.samples()]
+        );
         assert_eq!(read.sample_format, sample_format);
         assert_eq!(
             read.sample_format_per_channel,
             vec![sample_format; format.samples()]
         );
-        let expected =
-            raster(width, height, &rgba, alpha, format, bits, sample_format)
-                .expect("the raster builds");
-        let expected_bytes =
-            pack_raster(&expected, width, height, format.samples(), bits)
-                .expect("the raster packs");
+        let expected = raster(width, height, &rgba, alpha, format, bits, sample_format)
+            .expect("the raster builds");
+        let expected_bytes = pack_raster(&expected, width, height, format.samples(), bits)
+            .expect("the raster packs");
         assert_eq!(read.samples, expected_bytes);
         assert_eq!(
             read.predictor_tag,
@@ -3142,9 +3191,16 @@ mod tests {
             Compression::Deflate,
             Compression::DeflateLegacy,
         ] {
-            round_trip(17, 13, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-                options.compression = compression;
-            });
+            round_trip(
+                17,
+                13,
+                PixelFormat::Rgba,
+                16,
+                SampleFormat::Unsigned,
+                |options| {
+                    options.compression = compression;
+                },
+            );
         }
         assert_eq!(Compression::DeflateLegacy.tag(), 32_946);
         assert_eq!(Compression::DeflateLegacy.label(), "deflate_legacy");
@@ -3281,8 +3337,7 @@ mod tests {
             assert_eq!(decoded.sample_format_per_channel, fmts);
             let expected =
                 raster_channels(13, 9, &rgba, alpha, fmt, &bits, &fmts, 0, None).unwrap();
-            let expected_bytes =
-                pack_raster_channels(&expected, 13, 9, &bits, 0, None).unwrap();
+            let expected_bytes = pack_raster_channels(&expected, 13, 9, &bits, 0, None).unwrap();
             assert_eq!(decoded.samples, expected_bytes);
             let converted = decoded.to_rgba16().expect("mixed TIFF converts to rgba16");
             assert_eq!(converted.len(), 13 * 9 * 4);
@@ -3471,41 +3526,90 @@ mod tests {
 
     #[test]
     fn predictor_strips_and_planar_round_trip() {
-        round_trip(23, 19, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-            options.predictor = true;
-            options.compression = Compression::Lzw;
-        });
-        round_trip(23, 19, PixelFormat::Rgb, 8, SampleFormat::Unsigned, |options| {
-            options.rows_per_strip = 4;
-            options.compression = Compression::PackBits;
-        });
-        round_trip(23, 19, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-            options.planar = true;
-            options.compression = Compression::Deflate;
-        });
-        round_trip(23, 19, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-            options.planar = true;
-            options.predictor = true;
-            options.rows_per_strip = 5;
-            options.compression = Compression::Deflate;
-        });
+        round_trip(
+            23,
+            19,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            |options| {
+                options.predictor = true;
+                options.compression = Compression::Lzw;
+            },
+        );
+        round_trip(
+            23,
+            19,
+            PixelFormat::Rgb,
+            8,
+            SampleFormat::Unsigned,
+            |options| {
+                options.rows_per_strip = 4;
+                options.compression = Compression::PackBits;
+            },
+        );
+        round_trip(
+            23,
+            19,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            |options| {
+                options.planar = true;
+                options.compression = Compression::Deflate;
+            },
+        );
+        round_trip(
+            23,
+            19,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            |options| {
+                options.planar = true;
+                options.predictor = true;
+                options.rows_per_strip = 5;
+                options.compression = Compression::Deflate;
+            },
+        );
     }
 
     #[test]
     fn big_tiff_and_big_endian_round_trip() {
-        round_trip(19, 11, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-            options.big_tiff = true;
-            options.compression = Compression::Deflate;
-        });
-        round_trip(19, 11, PixelFormat::Rgba, 16, SampleFormat::Unsigned, |options| {
-            options.big_endian = true;
-            options.compression = Compression::Lzw;
-        });
-        round_trip(19, 11, PixelFormat::Gray, 32, SampleFormat::Float, |options| {
-            options.big_tiff = true;
-            options.big_endian = true;
-            options.predictor = true;
-        });
+        round_trip(
+            19,
+            11,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            |options| {
+                options.big_tiff = true;
+                options.compression = Compression::Deflate;
+            },
+        );
+        round_trip(
+            19,
+            11,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            |options| {
+                options.big_endian = true;
+                options.compression = Compression::Lzw;
+            },
+        );
+        round_trip(
+            19,
+            11,
+            PixelFormat::Gray,
+            32,
+            SampleFormat::Float,
+            |options| {
+                options.big_tiff = true;
+                options.big_endian = true;
+                options.predictor = true;
+            },
+        );
     }
 
     #[test]
@@ -3520,9 +3624,17 @@ mod tests {
         ] {
             let mut options = EncodeOptions::default();
             options.compression = compression;
-            let file =
-                encode(32, 24, &rgba, true, PixelFormat::Rgba, 16, SampleFormat::Unsigned, &options)
-                    .expect("the picture encodes");
+            let file = encode(
+                32,
+                24,
+                &rgba,
+                true,
+                PixelFormat::Rgba,
+                16,
+                SampleFormat::Unsigned,
+                &options,
+            )
+            .expect("the picture encodes");
             let frame = crate::preview_stills::decode_tiff_bytes(&file, 1 << 30)
                 .expect("the product still decoder reads the file");
             assert_eq!(frame.width, 32);
@@ -3538,8 +3650,17 @@ mod tests {
         options.compression = Compression::Deflate;
         options.predictor = true;
         options.rows_per_strip = 2;
-        let file = encode(9, 5, &rgba, true, PixelFormat::Rgba, 16, SampleFormat::Unsigned, &options)
-            .expect("the picture encodes");
+        let file = encode(
+            9,
+            5,
+            &rgba,
+            true,
+            PixelFormat::Rgba,
+            16,
+            SampleFormat::Unsigned,
+            &options,
+        )
+        .expect("the picture encodes");
         let read = decode(&file).expect("the picture decodes");
         assert!(!read.big_tiff);
         assert!(read.predictor);
@@ -3551,9 +3672,7 @@ mod tests {
     #[test]
     fn signed_samples_preserve_tonal_range_and_sample_format_tag() {
         let rgba: Vec<u16> = vec![
-            0, 0, 0, 65_535,
-            32_768, 32_768, 32_768, 65_535,
-            65_535, 65_535, 65_535, 65_535,
+            0, 0, 0, 65_535, 32_768, 32_768, 32_768, 65_535, 65_535, 65_535, 65_535, 65_535,
         ];
         for bits in [8u16, 16, 32, 64] {
             let file = encode(
@@ -3577,9 +3696,15 @@ mod tests {
                     assert_eq!(read.samples[2] as i8, i8::MAX);
                 }
                 16 => {
-                    assert_eq!(i16::from_le_bytes([read.samples[0], read.samples[1]]), i16::MIN);
+                    assert_eq!(
+                        i16::from_le_bytes([read.samples[0], read.samples[1]]),
+                        i16::MIN
+                    );
                     assert_eq!(i16::from_le_bytes([read.samples[2], read.samples[3]]), 0i16);
-                    assert_eq!(i16::from_le_bytes([read.samples[4], read.samples[5]]), i16::MAX);
+                    assert_eq!(
+                        i16::from_le_bytes([read.samples[4], read.samples[5]]),
+                        i16::MAX
+                    );
                 }
                 32 => {
                     assert_eq!(
@@ -3605,7 +3730,10 @@ mod tests {
             }
             let back = read.to_rgba16().expect("signed converts back");
             assert_eq!(back[0], 0, "{bits}-bit signed black");
-            assert!((i32::from(back[4]) - 32_768).abs() <= 257, "{bits}-bit signed mid");
+            assert!(
+                (i32::from(back[4]) - 32_768).abs() <= 257,
+                "{bits}-bit signed mid"
+            );
             assert_eq!(back[8], 65_535, "{bits}-bit signed white");
 
             let still = crate::preview_stills::decode_tiff_bytes(&file, 1 << 30)
@@ -3641,10 +3769,17 @@ mod tests {
         assert_eq!(read1.samples[0], 0b1010_1010);
         assert_eq!(read1.samples[1], 0b1010_0000);
         assert_eq!(read1.to_rgba16().unwrap(), bw);
-        round_trip(11, 5, PixelFormat::Rgba, 1, SampleFormat::Unsigned, |opts| {
-            opts.planar = true;
-            opts.compression = Compression::Deflate;
-        });
+        round_trip(
+            11,
+            5,
+            PixelFormat::Rgba,
+            1,
+            SampleFormat::Unsigned,
+            |opts| {
+                opts.planar = true;
+                opts.compression = Compression::Deflate;
+            },
+        );
 
         let bw2 = vec![0u16, 0, 0, 65_535, 65_535, 65_535, 65_535, 65_535];
         let file64u = encode(
@@ -3659,7 +3794,10 @@ mod tests {
         )
         .expect("64-bit unsigned encodes");
         let read64u = decode(&file64u).expect("64-bit unsigned decodes");
-        assert_eq!(u64::from_le_bytes(read64u.samples[0..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(read64u.samples[0..8].try_into().unwrap()),
+            0
+        );
         assert_eq!(
             u64::from_le_bytes(read64u.samples[8..16].try_into().unwrap()),
             u64::MAX
@@ -3688,8 +3826,14 @@ mod tests {
                 assert_eq!(read.predictor_tag, if predict { 3 } else { 1 });
                 match bits {
                     16 => {
-                        assert_eq!(u16::from_le_bytes([read.samples[0], read.samples[1]]), 0x0000);
-                        assert_eq!(u16::from_le_bytes([read.samples[2], read.samples[3]]), 0x3C00);
+                        assert_eq!(
+                            u16::from_le_bytes([read.samples[0], read.samples[1]]),
+                            0x0000
+                        );
+                        assert_eq!(
+                            u16::from_le_bytes([read.samples[2], read.samples[3]]),
+                            0x3C00
+                        );
                     }
                     24 => {
                         assert_eq!(&read.samples[0..3], &[0, 0, 0]);
@@ -3730,11 +3874,61 @@ mod tests {
         }
 
         // Unsupported combinations are refused cleanly.
-        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 1, SampleFormat::Signed, &EncodeOptions::default()).is_err());
-        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 1, SampleFormat::Float, &EncodeOptions::default()).is_err());
-        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 8, SampleFormat::Float, &EncodeOptions::default()).is_err());
-        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 0, SampleFormat::Unsigned, &EncodeOptions::default()).is_err());
-        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 65, SampleFormat::Unsigned, &EncodeOptions::default()).is_err());
+        assert!(encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            1,
+            SampleFormat::Signed,
+            &EncodeOptions::default()
+        )
+        .is_err());
+        assert!(encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            1,
+            SampleFormat::Float,
+            &EncodeOptions::default()
+        )
+        .is_err());
+        assert!(encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            8,
+            SampleFormat::Float,
+            &EncodeOptions::default()
+        )
+        .is_err());
+        assert!(encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            0,
+            SampleFormat::Unsigned,
+            &EncodeOptions::default()
+        )
+        .is_err());
+        assert!(encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            65,
+            SampleFormat::Unsigned,
+            &EncodeOptions::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -3746,9 +3940,17 @@ mod tests {
             opts.resolution_x = 300.0;
             opts.resolution_y = 150.0;
             opts.resolution_unit = unit;
-            let file =
-                encode(4, 4, &rgba, false, PixelFormat::Rgb, 8, SampleFormat::Unsigned, &opts)
-                    .expect("resolution unit encodes");
+            let file = encode(
+                4,
+                4,
+                &rgba,
+                false,
+                PixelFormat::Rgb,
+                8,
+                SampleFormat::Unsigned,
+                &opts,
+            )
+            .expect("resolution unit encodes");
             let read = decode(&file).expect("resolution unit decodes");
             assert_eq!(read.resolution_unit, Some(unit));
             assert!((read.resolution_x.unwrap() - 300.0).abs() < 1e-3);
@@ -3759,10 +3961,17 @@ mod tests {
             opts.resolution_x = 72.0;
             opts.resolution_y = 72.0;
             opts.resolution_unit = bad;
-            assert!(
-                encode(4, 4, &rgba, false, PixelFormat::Rgb, 8, SampleFormat::Unsigned, &opts)
-                    .is_err()
-            );
+            assert!(encode(
+                4,
+                4,
+                &rgba,
+                false,
+                PixelFormat::Rgb,
+                8,
+                SampleFormat::Unsigned,
+                &opts
+            )
+            .is_err());
         }
     }
 
@@ -3780,8 +3989,17 @@ mod tests {
             let mut opts = EncodeOptions::default();
             opts.compression = compression;
             opts.predictor = true;
-            let file = encode(8, 4, &rgba, false, PixelFormat::Rgb, bits, sample_format, &opts)
-                .expect("encodes");
+            let file = encode(
+                8,
+                4,
+                &rgba,
+                false,
+                PixelFormat::Rgb,
+                bits,
+                sample_format,
+                &opts,
+            )
+            .expect("encodes");
             let read = decode(&file).expect("decodes");
             assert_eq!(read.predictor_tag, want_tag);
             assert_eq!(read.predictor, want_tag != 1);

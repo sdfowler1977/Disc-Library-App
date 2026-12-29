@@ -67,20 +67,25 @@ pub enum AudioFormat {
 /// All selectable output format identifiers accepted by CLI, RPC, settings,
 /// and UI controls.
 pub const FORMAT_CHOICES: &[&str] = &[
-    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif",
-    "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif", "aiff",
+    "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
 ];
 
 /// Compact ordered format cycle used by compact GUI buttons.
 pub const FORMAT_CYCLE: &[&str] = &[
-    "auto", "wav", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "ogg", "opus",
-    "mp4", "mkv", "mov",
+    "auto", "wav", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "ogg", "opus", "mp4",
+    "mkv", "mov",
 ];
 
 impl AudioFormat {
     /// Resolve a format from a file extension (without leading dot).
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "wav" | "wave" => Some(Self::Wav),
             "aif" | "aiff" => Some(Self::Aiff),
             "aifc" => Some(Self::Aifc),
@@ -242,9 +247,7 @@ impl AudioFormat {
         const AC3_RATES_64: &[u32] = &[
             64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
         ];
-        const AC3_RATES_128: &[u32] = &[
-            128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
-        ];
+        const AC3_RATES_128: &[u32] = &[128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
         const AC3_RATES_192: &[u32] = &[192, 224, 256, 320, 384, 448, 512, 576, 640];
         match self {
             Self::Mp3 => Some(MP3_RATES),
@@ -420,7 +423,9 @@ pub fn order_english_first<T>(
     };
     let best = tracks
         .iter()
-        .position(|t| is_english(language_of(t)) && channels_of(t) == 2 && !is_secondary(name_of(t)))
+        .position(|t| {
+            is_english(language_of(t)) && channels_of(t) == 2 && !is_secondary(name_of(t))
+        })
         .or_else(|| {
             tracks
                 .iter()
@@ -449,12 +454,7 @@ pub fn order_english_first<T>(
 }
 
 /// High-precision windowed-sinc resampler for interleaved `f32` PCM.
-pub fn resample_f32(
-    samples: &[f32],
-    channels: usize,
-    src_rate: u32,
-    dst_rate: u32,
-) -> Vec<f32> {
+pub fn resample_f32(samples: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
     let ch = channels.max(1);
     if samples.len() < ch || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return samples.to_vec();
@@ -534,12 +534,20 @@ mod tests {
     #[test]
     fn bitrate_validation_enforces_exact_codec_bounds_without_silent_clamping() {
         // MP3: 32..=320 kbps
-        assert!(AudioFormat::Mp3.validate_bitrate_kbps(32, Some(2), true).is_ok());
-        assert!(AudioFormat::Mp3.validate_bitrate_kbps(192, Some(2), true).is_ok());
-        assert!(AudioFormat::Mp3.validate_bitrate_kbps(320, Some(2), true).is_ok());
+        assert!(AudioFormat::Mp3
+            .validate_bitrate_kbps(32, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Mp3
+            .validate_bitrate_kbps(192, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Mp3
+            .validate_bitrate_kbps(320, Some(2), true)
+            .is_ok());
         for bad in [0, 5, 31, 321, 512, 99_999] {
             assert!(
-                AudioFormat::Mp3.validate_bitrate_kbps(bad, Some(2), true).is_err(),
+                AudioFormat::Mp3
+                    .validate_bitrate_kbps(bad, Some(2), true)
+                    .is_err(),
                 "MP3 must reject bitrate_kbps={bad}"
             );
         }
@@ -551,15 +559,29 @@ mod tests {
         assert!(mpeg_audio::encode_mp3(&stereo, 320).is_ok());
 
         // MP2: 32..=192 kbps mono, 64..=384 kbps stereo
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(32, Some(1), true).is_ok());
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(192, Some(1), true).is_ok());
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(193, Some(1), true).is_err());
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(384, Some(1), true).is_err());
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(64, Some(2), true).is_ok());
-        assert!(AudioFormat::Mp2.validate_bitrate_kbps(384, Some(2), true).is_ok());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(32, Some(1), true)
+            .is_ok());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(192, Some(1), true)
+            .is_ok());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(193, Some(1), true)
+            .is_err());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(384, Some(1), true)
+            .is_err());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(64, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Mp2
+            .validate_bitrate_kbps(384, Some(2), true)
+            .is_ok());
         for bad in [0, 5, 32, 63, 385, 99_999] {
             assert!(
-                AudioFormat::Mp2.validate_bitrate_kbps(bad, Some(2), true).is_err(),
+                AudioFormat::Mp2
+                    .validate_bitrate_kbps(bad, Some(2), true)
+                    .is_err(),
                 "stereo MP2 must reject bitrate_kbps={bad}"
             );
         }
@@ -571,13 +593,23 @@ mod tests {
         assert!(mpeg_audio::encode_mp2(&stereo, 384).is_ok());
 
         // Opus: 32..=510 kbps (1-2 ch), 48..=510 kbps (6 ch)
-        assert!(AudioFormat::Opus.validate_bitrate_kbps(32, Some(2), true).is_ok());
-        assert!(AudioFormat::Opus.validate_bitrate_kbps(510, Some(2), true).is_ok());
-        assert!(AudioFormat::Opus.validate_bitrate_kbps(32, Some(6), true).is_err());
-        assert!(AudioFormat::Opus.validate_bitrate_kbps(48, Some(6), true).is_ok());
+        assert!(AudioFormat::Opus
+            .validate_bitrate_kbps(32, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Opus
+            .validate_bitrate_kbps(510, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Opus
+            .validate_bitrate_kbps(32, Some(6), true)
+            .is_err());
+        assert!(AudioFormat::Opus
+            .validate_bitrate_kbps(48, Some(6), true)
+            .is_ok());
         for bad in [0, 5, 31, 511, 99_999] {
             assert!(
-                AudioFormat::Opus.validate_bitrate_kbps(bad, Some(2), true).is_err(),
+                AudioFormat::Opus
+                    .validate_bitrate_kbps(bad, Some(2), true)
+                    .is_err(),
                 "Opus must reject bitrate_kbps={bad}"
             );
         }
@@ -585,14 +617,30 @@ mod tests {
         assert!(opus::encode_ogg_opus(std::slice::from_ref(&stereo), 511).is_err());
 
         // AC-3: 32..=640 (1 ch), 64..=640 (2 ch), 192..=640 (6 ch)
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(32, Some(1), true).is_ok());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(32, Some(2), true).is_err());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(64, Some(2), true).is_ok());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(640, Some(2), true).is_ok());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(128, Some(6), true).is_err());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(192, Some(6), true).is_ok());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(641, Some(2), true).is_err());
-        assert!(AudioFormat::Ac3.validate_bitrate_kbps(99_999, Some(2), true).is_err());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(32, Some(1), true)
+            .is_ok());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(32, Some(2), true)
+            .is_err());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(64, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(640, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(128, Some(6), true)
+            .is_err());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(192, Some(6), true)
+            .is_ok());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(641, Some(2), true)
+            .is_err());
+        assert!(AudioFormat::Ac3
+            .validate_bitrate_kbps(99_999, Some(2), true)
+            .is_err());
 
         // AAC / M4A / MP4: 16..=320 (1 ch), 32..=576 (2 ch)
         for fmt in [AudioFormat::Aac, AudioFormat::M4a, AudioFormat::Mp4] {
@@ -608,10 +656,18 @@ mod tests {
         }
 
         // Ogg Vorbis: 32..=500 (1-2 ch) without integer overflow on huge inputs
-        assert!(AudioFormat::Ogg.validate_bitrate_kbps(32, Some(2), true).is_ok());
-        assert!(AudioFormat::Ogg.validate_bitrate_kbps(500, Some(2), true).is_ok());
-        assert!(AudioFormat::Ogg.validate_bitrate_kbps(5, Some(2), true).is_err());
-        assert!(AudioFormat::Ogg.validate_bitrate_kbps(501, Some(2), true).is_err());
+        assert!(AudioFormat::Ogg
+            .validate_bitrate_kbps(32, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Ogg
+            .validate_bitrate_kbps(500, Some(2), true)
+            .is_ok());
+        assert!(AudioFormat::Ogg
+            .validate_bitrate_kbps(5, Some(2), true)
+            .is_err());
+        assert!(AudioFormat::Ogg
+            .validate_bitrate_kbps(501, Some(2), true)
+            .is_err());
         assert!(ogg::encode_ogg_vorbis(std::slice::from_ref(&stereo), 3_000_000).is_err());
 
         // Lossless formats reject explicit bitrate_kbps

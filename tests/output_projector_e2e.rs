@@ -112,8 +112,12 @@ struct Bmp {
 impl Bmp {
     fn parse(data: &[u8]) -> Bmp {
         assert_eq!(&data[..2], b"BM", "the BMP signature is missing");
-        let pixel_data_offset = u32::from_le_bytes(data[10..14].try_into().expect("the BMP pixel offset")) as usize;
-        assert!(pixel_data_offset >= 54, "the BMP pixel data offset is too small");
+        let pixel_data_offset =
+            u32::from_le_bytes(data[10..14].try_into().expect("the BMP pixel offset")) as usize;
+        assert!(
+            pixel_data_offset >= 54,
+            "the BMP pixel data offset is too small"
+        );
         let width = u32::from_le_bytes(data[18..22].try_into().expect("the BMP width"));
         let height = u32::from_le_bytes(data[22..26].try_into().expect("the BMP height"));
         assert!(width > 0 && height > 0, "the BMP dimensions are empty");
@@ -133,7 +137,10 @@ impl Bmp {
 
     /// One pixel as RGB, with the origin at the top-left corner.
     fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
-        assert!(x < self.width && y < self.height, "the pixel is off the bitmap");
+        assert!(
+            x < self.width && y < self.height,
+            "the pixel is off the bitmap"
+        );
         let from_bottom = self.height - 1 - y;
         let offset = self.header + from_bottom as usize * self.stride + x as usize * 3;
         [
@@ -221,7 +228,10 @@ fn targets_lists_sources_and_scene_state() {
     if scene == "absent" {
         assert_eq!(sources.len(), 3, "an empty catalog adds no scene sources");
     }
-    assert!(result["displays"].is_array(), "the displays list is missing");
+    assert!(
+        result["displays"].is_array(),
+        "the displays list is missing"
+    );
 }
 
 #[test]
@@ -232,7 +242,10 @@ fn status_starts_empty_and_reports_builtin_settings() {
     assert_eq!(result["active_count"], json!(0));
     assert_eq!(result["saved_layout_count"], json!(0));
     assert_eq!(result["projectors"].as_array().expect("the list").len(), 0);
-    assert_eq!(result["saved_layouts"].as_array().expect("the list").len(), 0);
+    assert_eq!(
+        result["saved_layouts"].as_array().expect("the list").len(),
+        0
+    );
     let settings = result["settings"].as_object().expect("the settings object");
     assert_eq!(settings.len(), 8);
     assert_eq!(settings["default_mode"]["origin"], json!("BuiltInDefault"));
@@ -246,7 +259,12 @@ fn status_starts_empty_and_reports_builtin_settings() {
         assert_eq!(entry["origin"], json!("BuiltInDefault"), "{key} origin");
         assert_eq!(entry["value"], json!(value), "{key} value");
     }
-    for key in ["always_on_top", "save_projectors_on_exit", "hide_cursor", "preserve_aspect_ratio"] {
+    for key in [
+        "always_on_top",
+        "save_projectors_on_exit",
+        "hide_cursor",
+        "preserve_aspect_ratio",
+    ] {
         let entry = &settings[key];
         assert_eq!(entry["origin"], json!("BuiltInDefault"), "{key} origin");
         assert!(entry["value"].is_boolean(), "{key} value");
@@ -308,7 +326,10 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     assert_eq!(receipt["frames"], json!(1));
     assert_eq!(receipt["framing"]["mode"], json!("exact"));
     assert!(
-        receipt["input"].as_str().expect("the input").contains("white.ppm"),
+        receipt["input"]
+            .as_str()
+            .expect("the input")
+            .contains("white.ppm"),
         "the receipt does not name the input file"
     );
 
@@ -361,7 +382,11 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     assert_eq!(preview["input"], json!("preview pattern"));
     assert_eq!(preview["format"], json!("png"));
     let png = fs::read(&png_path).expect("read the PNG");
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "the PNG signature is missing");
+    assert_eq!(
+        &png[..8],
+        b"\x89PNG\r\n\x1a\n",
+        "the PNG signature is missing"
+    );
 
     // A source path that names no file is refused: the show sources are
     // named by the source field, and a file that does not exist is not a
@@ -428,10 +453,7 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     let defaults = &configured["defaults"];
     assert_eq!(defaults["hide_cursor"]["value"], json!(true));
     assert_eq!(defaults["hide_cursor"]["origin"], json!("UserOverride"));
-    assert_eq!(
-        defaults["default_window_width"]["value"],
-        json!(320)
-    );
+    assert_eq!(defaults["default_window_width"]["value"], json!(320));
 
     // The saved defaults seed the next open: the configured width and the
     // configured flags, while the untouched mode default stays fullscreen.
@@ -662,7 +684,11 @@ fn mp4_render_writes_real_container_bytes() {
     assert_eq!(receipt["height"], json!(64));
     let data_bytes = fs::read(&mp4_path).expect("read the MP4");
     assert!(data_bytes.len() >= 8, "the MP4 is too small");
-    assert_eq!(&data_bytes[4..8], b"ftyp", "the MP4 box signature is missing");
+    assert_eq!(
+        &data_bytes[4..8],
+        b"ftyp",
+        "the MP4 box signature is missing"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -841,7 +867,10 @@ fn serve_rpc_delivers_targets_and_full_lifecycle() {
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
     let properties = schema["properties"].as_object().expect("the properties");
-    assert!(properties.contains_key("input"), "the input property is missing");
+    assert!(
+        properties.contains_key("input"),
+        "the input property is missing"
+    );
     let actions = schema["properties"]["action"]["enum"]
         .as_array()
         .expect("the action enum");
@@ -917,7 +946,12 @@ fn serve_rpc_delivers_targets_and_full_lifecycle() {
     let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
     assert_eq!(status["active_count"], json!(1));
 
-    let closed = tool_call(port, &key, "output_projector", json!({"action": "close_all"}));
+    let closed = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({"action": "close_all"}),
+    );
     assert_eq!(closed["closed_count"], json!(1));
     let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
     assert_eq!(status["active_count"], json!(0));
@@ -956,7 +990,10 @@ fn settings_surfaces_refuse_a_projector_value_the_host_cannot_carry() {
     // The CLI surface refuses an edge no frame can carry.
     let width = run_cli_args(
         &data,
-        &["--settings-set", "output_projector.default_window_width=1000000"],
+        &[
+            "--settings-set",
+            "output_projector.default_window_width=1000000",
+        ],
     );
     assert!(
         !width.status.success(),
@@ -986,7 +1023,10 @@ fn settings_surfaces_refuse_a_projector_value_the_host_cannot_carry() {
     // A value the host can carry is stored.
     let carried = run_cli_args(
         &data,
-        &["--settings-set", "output_projector.default_window_width=320"],
+        &[
+            "--settings-set",
+            "output_projector.default_window_width=320",
+        ],
     );
     assert!(
         carried.status.success(),
@@ -1070,7 +1110,12 @@ fn serve_states_the_projector_bounds_in_its_schema() {
     let properties = tool["inputSchema"]["properties"]
         .as_object()
         .expect("the properties");
-    for edge in ["width", "height", "default_window_width", "default_window_height"] {
+    for edge in [
+        "width",
+        "height",
+        "default_window_width",
+        "default_window_height",
+    ] {
         let property = &properties[edge];
         assert_eq!(
             property["minimum"],
@@ -1084,7 +1129,11 @@ fn serve_states_the_projector_bounds_in_its_schema() {
         );
     }
     let monitor = &properties["default_monitor"];
-    assert_eq!(monitor["minimum"], json!(0), "the monitor schema has no floor");
+    assert_eq!(
+        monitor["minimum"],
+        json!(0),
+        "the monitor schema has no floor"
+    );
     assert!(
         monitor["maximum"].as_i64().is_some(),
         "the monitor schema has no ceiling: {monitor}"
@@ -1103,7 +1152,6 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
-
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1193,11 +1241,13 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             let dangling = data.join("dangling.bmp");
             file_symlink(&data.join("nowhere.bmp"), &dangling).expect("the link creates");
             for output in [&link_path, &dangling] {
-                let refusal = run_cli_failure(
-                    &data, "--output-projector", link_request(output, true),
-                );
+                let refusal =
+                    run_cli_failure(&data, "--output-projector", link_request(output, true));
                 assert!(refusal.contains("symbolic link"), "{refusal}");
-                assert!(fs::symlink_metadata(output).unwrap().file_type().is_symlink());
+                assert!(fs::symlink_metadata(output)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
             }
             assert!(!data.join("nowhere.bmp").exists());
         }
@@ -1217,11 +1267,8 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             let live_sentinel = target_dir.join("keep.txt");
             fs::write(&live_sentinel, b"the bytes that must survive").expect("sentinel writes");
             create_windows_junction(&link_path, &target_dir);
-            let refusal = run_cli_failure(
-                &data,
-                "--output-projector",
-                link_request(&link_path, true),
-            );
+            let refusal =
+                run_cli_failure(&data, "--output-projector", link_request(&link_path, true));
             assert!(
                 refusal.contains("link"),
                 "the refusal does not name the link: {refusal}"
@@ -1238,11 +1285,8 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
             fs::create_dir_all(&doomed_dir).expect("doomed dir creates");
             create_windows_junction(&dangling, &doomed_dir);
             fs::remove_dir(&doomed_dir).expect("doomed dir removes");
-            let refusal = run_cli_failure(
-                &data,
-                "--output-projector",
-                link_request(&dangling, true),
-            );
+            let refusal =
+                run_cli_failure(&data, "--output-projector", link_request(&dangling, true));
             assert!(
                 refusal.contains("link"),
                 "the refusal does not name the dangling link: {refusal}"
@@ -1252,9 +1296,8 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
             // Also verify that replacing a hard link atomically leaves the other name's bytes intact.
             fs::hard_link(&link_target, &link_path).expect("the hard link creates");
-            let refusal = run_cli_failure(
-                &data, "--output-projector", link_request(&link_path, false),
-            );
+            let refusal =
+                run_cli_failure(&data, "--output-projector", link_request(&link_path, false));
             assert!(refusal.contains("already exists"), "{refusal}");
             run_cli(&data, "--output-projector", link_request(&link_path, true));
             assert_eq!(fs::read(&link_path).unwrap(), written);
@@ -1381,7 +1424,6 @@ fn create_windows_junction(link: &std::path::Path, target_dir: &std::path::Path)
         .expect("mklink /J launches");
     assert!(status.success(), "mklink /J failed with {status}");
 }
-
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -1531,7 +1573,10 @@ fn the_server_draws_into_a_windows_projector_window() {
         .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
         .sum();
     let mean = sum as f64 / (64.0 * 64.0 * 3.0 * 255.0);
-    assert!(mean > 0.9, "the projector window does not show the frame: mean {mean}");
+    assert!(
+        mean > 0.9,
+        "the projector window does not show the frame: mean {mean}"
+    );
 }
 
 #[cfg(windows)]
@@ -1733,7 +1778,15 @@ impl XvfbGuard {
             }
             let display = format!(":{num}");
             let Ok(mut xvfb) = Command::new("Xvfb")
-                .args([&display, "-screen", "0", "1280x720x24", "-nolisten", "tcp", "-noreset"])
+                .args([
+                    &display,
+                    "-screen",
+                    "0",
+                    "1280x720x24",
+                    "-nolisten",
+                    "tcp",
+                    "-noreset",
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1778,7 +1831,12 @@ impl XvfbGuard {
             } else {
                 None
             };
-            return Some(Self { num, display, xvfb, wm });
+            return Some(Self {
+                num,
+                display,
+                xvfb,
+                wm,
+            });
         }
         None
     }
@@ -1923,7 +1981,11 @@ fn large_canvas_beyond_8k_squared_is_consistent_between_settings_open_and_render
         "output_projector.default_window_height=8000",
     ] {
         let out = run_cli_args(&data, &["--settings-set", pair]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let opened = run_cli(
         &data,
@@ -2025,7 +2087,9 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
             "style": "exclusive"
         }),
     );
-    let excl_win = excl["window"]["window_id"].as_u64().expect("exclusive window_id");
+    let excl_win = excl["window"]["window_id"]
+        .as_u64()
+        .expect("exclusive window_id");
     let info = Command::new("xwininfo")
         .args(["-display", &xvfb.display, "-id", &format!("0x{excl_win:x}")])
         .output()
@@ -2035,7 +2099,12 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
         info_text.contains("Override Redirect State: yes"),
         "exclusive fullscreen must set override_redirect=yes:\n{info_text}"
     );
-    tool_call(port, &key, "output_projector", json!({"action": "close", "projector": excl["projector"]["id"]}));
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({"action": "close", "projector": excl["projector"]["id"]}),
+    );
 
     // 2. Findings 3, 5, Minor 1: Windowed 640x360 resizable under Openbox is NOT crushed to 360x360,
     //    _NET_WM_STATE has type ATOM, _MOTIF_WM_HINTS has no stack garbage, _NET_WM_NAME has no trailing NUL.
@@ -2056,7 +2125,9 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
             "badge": ""
         }),
     );
-    let wid = win_open["window"]["window_id"].as_u64().expect("windowed window_id");
+    let wid = win_open["window"]["window_id"]
+        .as_u64()
+        .expect("windowed window_id");
     let pid = win_open["projector"]["id"].as_str().unwrap().to_owned();
     std::thread::sleep(std::time::Duration::from_millis(200));
 
@@ -2093,7 +2164,8 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
         "_MOTIF_WM_HINTS must have exact 5 zero-padded words with no stack garbage:\n{prop_text}"
     );
     assert!(
-        !prop_text.contains("\\000") && prop_text.contains("_NET_WM_NAME(UTF8_STRING) = \"Disc Library - program\""),
+        !prop_text.contains("\\000")
+            && prop_text.contains("_NET_WM_NAME(UTF8_STRING) = \"Disc Library - program\""),
         "_NET_WM_NAME must not carry a trailing NUL:\n{prop_text}"
     );
     assert!(
@@ -2118,7 +2190,8 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     let px = read_x11_window_rgb(&xvfb.display, wid, 320, 180, 1, 1)[0];
     assert_eq!(
-        px, [255, 0, 0],
+        px,
+        [255, 0, 0],
         "pure red frame must display as RED on X11, not blue: got {px:?}"
     );
 
@@ -2138,7 +2211,8 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     let px = read_x11_window_rgb(&xvfb.display, wid, 320, 180, 1, 1)[0];
     assert_eq!(
-        px, [0, 0, 255],
+        px,
+        [0, 0, 255],
         "pure blue frame must display as BLUE on X11, not red: got {px:?}"
     );
 
@@ -2159,14 +2233,23 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
             "badge": ""
         }),
     );
-    let fwid = fixed["window"]["window_id"].as_u64().expect("fixed window_id");
+    let fwid = fixed["window"]["window_id"]
+        .as_u64()
+        .expect("fixed window_id");
     let fprop = Command::new("xprop")
-        .args(["-display", &xvfb.display, "-id", &format!("0x{fwid:x}"), "WM_NORMAL_HINTS"])
+        .args([
+            "-display",
+            &xvfb.display,
+            "-id",
+            &format!("0x{fwid:x}"),
+            "WM_NORMAL_HINTS",
+        ])
         .output()
         .expect("xprop fixed");
     let fprop_text = String::from_utf8_lossy(&fprop.stdout);
     assert!(
-        fprop_text.contains("minimum size: 400 by 240") && fprop_text.contains("maximum size: 400 by 240"),
+        fprop_text.contains("minimum size: 400 by 240")
+            && fprop_text.contains("maximum size: 400 by 240"),
         "non-resizable window must set fixed min=max=400x240:\n{fprop_text}"
     );
 }
@@ -2183,10 +2266,30 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
     let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
 
     // Create two studio scenes with distinct solid colors via the real Studio MCP actions.
-    tool_call(port, &key, "scene_new", json!({"name": "RedRoom", "width": 320, "height": 240}));
-    tool_call(port, &key, "source_switch", json!({"kind": "color", "id": "red", "layer": "RedWall", "scene": "RedRoom"}));
-    tool_call(port, &key, "scene_new", json!({"name": "GreenRoom", "width": 320, "height": 240}));
-    tool_call(port, &key, "source_switch", json!({"kind": "color", "id": "green", "layer": "GreenWall", "scene": "GreenRoom"}));
+    tool_call(
+        port,
+        &key,
+        "scene_new",
+        json!({"name": "RedRoom", "width": 320, "height": 240}),
+    );
+    tool_call(
+        port,
+        &key,
+        "source_switch",
+        json!({"kind": "color", "id": "red", "layer": "RedWall", "scene": "RedRoom"}),
+    );
+    tool_call(
+        port,
+        &key,
+        "scene_new",
+        json!({"name": "GreenRoom", "width": 320, "height": 240}),
+    );
+    tool_call(
+        port,
+        &key,
+        "source_switch",
+        json!({"kind": "color", "id": "green", "layer": "GreenWall", "scene": "GreenRoom"}),
+    );
     tool_call(port, &key, "scene_switch", json!({"scene": "RedRoom"}));
 
     // Both targets and status must see the real studio scenes.
@@ -2194,12 +2297,21 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
     assert_eq!(targets["scene_catalog"], json!("loaded"));
     let sources = targets["sources"].as_array().unwrap();
     assert!(sources.iter().any(|s| s == "scene:RedRoom"), "{sources:?}");
-    assert!(sources.iter().any(|s| s == "scene:GreenRoom"), "{sources:?}");
+    assert!(
+        sources.iter().any(|s| s == "scene:GreenRoom"),
+        "{sources:?}"
+    );
 
     let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
     let scenes = status["scenes"].as_array().unwrap();
-    assert!(scenes.iter().any(|s| s == "RedRoom"), "status scenes missing RedRoom: {scenes:?}");
-    assert!(scenes.iter().any(|s| s == "GreenRoom"), "status scenes missing GreenRoom: {scenes:?}");
+    assert!(
+        scenes.iter().any(|s| s == "RedRoom"),
+        "status scenes missing RedRoom: {scenes:?}"
+    );
+    assert!(
+        scenes.iter().any(|s| s == "GreenRoom"),
+        "status scenes missing GreenRoom: {scenes:?}"
+    );
 
     // Open a live program projector and verify render_frame renders the live studio scene (not preview pattern).
     let opened = tool_call(
@@ -2217,7 +2329,9 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
             "badge": ""
         }),
     );
-    let wid = opened["window"]["window_id"].as_u64().expect("live window_id");
+    let wid = opened["window"]["window_id"]
+        .as_u64()
+        .expect("live window_id");
     let bmp_path = data.join("live_red.bmp");
     let rendered = tool_call(
         port,
@@ -2231,12 +2345,18 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
         }),
     );
     assert!(
-        rendered["input"].as_str().unwrap_or("").starts_with("live "),
+        rendered["input"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("live "),
         "render_frame must render live studio scene instead of preview pattern: {rendered}"
     );
     let bmp = Bmp::parse(&fs::read(&bmp_path).expect("live BMP"));
     let px = bmp.pixel(160, 120);
-    assert!(px[0] > 180 && px[1] < 60 && px[2] < 60, "expected reddish studio scene pixel, got {px:?}");
+    assert!(
+        px[0] > 180 && px[1] < 60 && px[2] < 60,
+        "expected reddish studio scene pixel, got {px:?}"
+    );
 
     // Switch live studio scene to GreenRoom and verify the native projector window refreshes automatically.
     tool_call(port, &key, "scene_switch", json!({"scene": "GreenRoom"}));
@@ -2354,11 +2474,24 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
     // Launch #2: only the two saved layouts restore (not the transient projector);
     // explicitly closing id0 destroys its window and prunes it from saved_layouts.
     let (server2, port2, key2) = start_serve_on_display(&data, &xvfb.display);
-    let status2 = tool_call(port2, &key2, "output_projector", json!({"action": "status"}));
-    assert_eq!(status2["active_count"], json!(2), "restored layouts must be active: {status2}");
+    let status2 = tool_call(
+        port2,
+        &key2,
+        "output_projector",
+        json!({"action": "status"}),
+    );
+    assert_eq!(
+        status2["active_count"],
+        json!(2),
+        "restored layouts must be active: {status2}"
+    );
     assert_eq!(status2["saved_layout_count"], json!(2));
     let windows2 = status2["windows"].as_array().expect("windows");
-    assert_eq!(windows2.len(), 2, "restored layouts must open native windows: {status2}");
+    assert_eq!(
+        windows2.len(),
+        2,
+        "restored layouts must open native windows: {status2}"
+    );
     let wid0 = windows2
         .iter()
         .find(|w| w["projector"] == id0)
@@ -2388,7 +2521,12 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
     // Launch #3: ONLY id1 restores; closed id0 must NOT resurrect.
     // Close id1 as well and SIGTERM.
     let (server3, port3, key3) = start_serve_on_display(&data, &xvfb.display);
-    let status3 = tool_call(port3, &key3, "output_projector", json!({"action": "status"}));
+    let status3 = tool_call(
+        port3,
+        &key3,
+        "output_projector",
+        json!({"action": "status"}),
+    );
     assert_eq!(
         status3["active_count"],
         json!(1),
@@ -2397,7 +2535,11 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
     assert_eq!(status3["saved_layout_count"], json!(1));
     assert_eq!(status3["projectors"][0]["id"], json!(id1));
     let windows3 = status3["windows"].as_array().expect("windows3");
-    assert_eq!(windows3.len(), 1, "only id1 native window may open on Launch #3: {status3}");
+    assert_eq!(
+        windows3.len(),
+        1,
+        "only id1 native window may open on Launch #3: {status3}"
+    );
     let closed1 = tool_call(
         port3,
         &key3,
@@ -2410,7 +2552,12 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
 
     // Launch #4: with all saved projectors closed, zero projectors and zero windows open.
     let (server4, port4, key4) = start_serve_on_display(&data, &xvfb.display);
-    let status4 = tool_call(port4, &key4, "output_projector", json!({"action": "status"}));
+    let status4 = tool_call(
+        port4,
+        &key4,
+        "output_projector",
+        json!({"action": "status"}),
+    );
     assert_eq!(
         status4["active_count"],
         json!(0),
@@ -2472,7 +2619,10 @@ fn x11_projector_window_closes_cleanly_on_escape_key() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(closed, "pressing Escape must dismiss the projector window and clear its active session");
+    assert!(
+        closed,
+        "pressing Escape must dismiss the projector window and clear its active session"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2784,7 +2934,11 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
         rgb_rows.push(row);
     }
     let rgb_png_path = data.join("filters_rgb.png");
-    fs::write(&rgb_png_path, build_filtered_png(10, 10, 2, None, &rgb_rows, 3)).unwrap();
+    fs::write(
+        &rgb_png_path,
+        build_filtered_png(10, 10, 2, None, &rgb_rows, 3),
+    )
+    .unwrap();
     let rgb_out = data.join("filters_rgb.bmp");
     run_cli(
         &data,
@@ -2803,7 +2957,11 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
             let i = rx as usize * 3;
             assert_eq!(
                 rgb_bmp.pixel(rx, ry),
-                [rgb_rows[ry as usize][i], rgb_rows[ry as usize][i + 1], rgb_rows[ry as usize][i + 2]],
+                [
+                    rgb_rows[ry as usize][i],
+                    rgb_rows[ry as usize][i + 1],
+                    rgb_rows[ry as usize][i + 2]
+                ],
                 "filtered RGB PNG mismatch at ({rx},{ry})"
             );
         }
@@ -2813,12 +2971,23 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
     let rgba_rows: Vec<Vec<u8>> = (0..10u32)
         .map(|ry| {
             (0..10u32)
-                .flat_map(|rx| [((rx * 20) & 0xFF) as u8, ((ry * 20) & 0xFF) as u8, 180u8, 255u8])
+                .flat_map(|rx| {
+                    [
+                        ((rx * 20) & 0xFF) as u8,
+                        ((ry * 20) & 0xFF) as u8,
+                        180u8,
+                        255u8,
+                    ]
+                })
                 .collect()
         })
         .collect();
     let rgba_png = data.join("filters_rgba.png");
-    fs::write(&rgba_png, build_filtered_png(10, 10, 6, None, &rgba_rows, 4)).unwrap();
+    fs::write(
+        &rgba_png,
+        build_filtered_png(10, 10, 6, None, &rgba_rows, 4),
+    )
+    .unwrap();
     let rgba_out = data.join("filters_rgba.bmp");
     run_cli(
         &data,
@@ -2838,7 +3007,11 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
         .map(|ry| (0..10u32).map(|rx| (rx * 10 + ry * 12) as u8).collect())
         .collect();
     let gray_png = data.join("filters_gray.png");
-    fs::write(&gray_png, build_filtered_png(10, 10, 0, None, &gray_rows, 1)).unwrap();
+    fs::write(
+        &gray_png,
+        build_filtered_png(10, 10, 0, None, &gray_rows, 1),
+    )
+    .unwrap();
     let gray_out = data.join("filters_gray.bmp");
     run_cli(
         &data,
@@ -2859,7 +3032,11 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
         .map(|ry| (0..10u32).map(|rx| ((rx + ry) % 3) as u8).collect())
         .collect();
     let pal_png = data.join("filters_pal.png");
-    fs::write(&pal_png, build_filtered_png(10, 10, 3, Some(&palette), &pal_rows, 1)).unwrap();
+    fs::write(
+        &pal_png,
+        build_filtered_png(10, 10, 3, Some(&palette), &pal_rows, 1),
+    )
+    .unwrap();
     let pal_out = data.join("filters_pal.bmp");
     run_cli(
         &data,
@@ -2882,7 +3059,12 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
     enable_mcp_settings(&feed_data);
     let (_feed_server, feed_port, feed_key) = start_serve(&feed_data);
     let media_ppm = write_ppm(&feed_data, "cyan.ppm", 64, 64, [0, 220, 240]);
-    let feed_targets = tool_call(feed_port, &feed_key, "output_projector", json!({"action": "targets"}));
+    let feed_targets = tool_call(
+        feed_port,
+        &feed_key,
+        "output_projector",
+        json!({"action": "targets"}),
+    );
     let (fx, fy) = window_origin(&feed_targets);
     tool_call(
         feed_port,
@@ -2992,7 +3174,11 @@ fn badge_text_renders_unmirrored_in_exported_bmp() {
                 (0..5u32)
                     .map(|col| {
                         let px = bmp.pixel(14 + (glyph_idx * 6 + col) * 2, 14 + row * 2);
-                        if px == [255, 255, 255] { '#' } else { '.' }
+                        if px == [255, 255, 255] {
+                            '#'
+                        } else {
+                            '.'
+                        }
                     })
                     .collect::<String>()
             })
@@ -3069,7 +3255,10 @@ fn configure_ignores_prior_user_overrides_and_env_overrides() {
     //    while prior default_mode="windowed" and always_on_top=false remain persisted and
     //    continue seeding `open`.
     let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
-    assert_eq!(status["settings"]["default_mode"]["value"], json!("windowed"));
+    assert_eq!(
+        status["settings"]["default_mode"]["value"],
+        json!("windowed")
+    );
     assert_eq!(status["settings"]["always_on_top"]["value"], json!(false));
     assert_eq!(status["settings"]["hide_cursor"]["value"], json!(false));
     assert_eq!(
@@ -3163,14 +3352,20 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
         "restore_presets",
         "memory_budget",
     ] {
-        assert!(controls.contains_key(key), "operations.dzv3 missing control {key}");
+        assert!(
+            controls.contains_key(key),
+            "operations.dzv3 missing control {key}"
+        );
     }
     let declared = doc["content_digest"].as_str().expect("content_digest");
     let mut body = doc.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 canonical content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 canonical content_digest mismatch"
+    );
 }
 
 #[test]

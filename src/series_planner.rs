@@ -57,8 +57,18 @@ const ILLEGAL: &str = "_<>:\"/\\|?*";
 /// The words that mark a volume label as a special-features disc. A label is
 /// read as a specials label when it carries one of them.
 const SPECIAL_LABEL_WORDS: [&str; 12] = [
-    "special", "behind", "making", "bonus", "extra", "featurette", "interview", "promo", "trailer",
-    "outtake", "deleted", "music video",
+    "special",
+    "behind",
+    "making",
+    "bonus",
+    "extra",
+    "featurette",
+    "interview",
+    "promo",
+    "trailer",
+    "outtake",
+    "deleted",
+    "music video",
 ];
 
 /// The tuning knobs of the planner. The defaults carry a product season: an
@@ -711,13 +721,9 @@ fn order_discs(
     match evidence {
         OrderingEvidence::DiscNumbers => order.sort_by_key(|&i| (clusters[i].disc.unwrap(), i)),
         OrderingEvidence::EpisodeStarts => order.sort_by_key(|&i| (clusters[i].first.unwrap(), i)),
-        OrderingEvidence::ReadOrder => order.sort_by_key(|&i| {
-            (
-                clusters[i].disc.is_none(),
-                clusters[i].disc.unwrap_or(0),
-                i,
-            )
-        }),
+        OrderingEvidence::ReadOrder => {
+            order.sort_by_key(|&i| (clusters[i].disc.is_none(), clusters[i].disc.unwrap_or(0), i))
+        }
     }
 
     let mut notes: Vec<String> = Vec::new();
@@ -770,7 +776,9 @@ fn order_discs(
         let mut duplicates: Vec<ExcludedTitle> = Vec::new();
         if !cluster.episodes.is_empty() {
             let last = counters.get(&season).copied();
-            let base = cluster.first.unwrap_or_else(|| last.map(|x| x + 1).unwrap_or(1));
+            let base = cluster
+                .first
+                .unwrap_or_else(|| last.map(|x| x + 1).unwrap_or(1));
             if let Some(prev) = last {
                 if base <= prev {
                     notes.push(format!(
@@ -859,7 +867,9 @@ fn segments_of(episode: &PlannedEpisode, settings: &Settings) -> Vec<u64> {
 /// which is the configured milliseconds or the configured percent of the
 /// larger of the two, whichever is greater.
 fn agrees(a: u64, b: u64, settings: &Settings) -> bool {
-    let tolerance = settings.tolerance_ms.max(a.max(b) * settings.tolerance_pct / 100);
+    let tolerance = settings
+        .tolerance_ms
+        .max(a.max(b) * settings.tolerance_pct / 100);
     a.abs_diff(b) <= tolerance
 }
 
@@ -910,17 +920,14 @@ fn short_varying(values: &[(i32, u64)], settings: &Settings) -> bool {
     }
     let max = values.iter().map(|(_, value)| *value).max().unwrap_or(0);
     let min = values.iter().map(|(_, value)| *value).min().unwrap_or(0);
-    let tolerance = settings.tolerance_ms.max(max * settings.tolerance_pct / 100);
+    let tolerance = settings
+        .tolerance_ms
+        .max(max * settings.tolerance_pct / 100);
     max - min > tolerance
 }
 
 /// Build one hint from an agreement class.
-fn hint_of(
-    kind: HintKind,
-    segment: usize,
-    titles: &[i32],
-    lengths: &[u64],
-) -> Hint {
+fn hint_of(kind: HintKind, segment: usize, titles: &[i32], lengths: &[u64]) -> Hint {
     let mut sorted = lengths.to_vec();
     sorted.sort_unstable();
     let length = sorted[(sorted.len() - 1) / 2];
@@ -992,10 +999,20 @@ pub fn boundary_hints(episodes: &[PlannedEpisode], settings: &Settings) -> Vec<H
         let firsts_short_varying = short_varying(&firsts, settings);
         if opening0.is_some() && seconds_short_varying {
             // The recap sits after a constant opening.
-            Some((HintKind::Recap, 1, seconds_titles(&seconds), seconds_lengths(&seconds)))
+            Some((
+                HintKind::Recap,
+                1,
+                seconds_titles(&seconds),
+                seconds_lengths(&seconds),
+            ))
         } else if firsts_short_varying && opening1.is_some() {
             // The authoring puts the recap before the opening.
-            Some((HintKind::Recap, 0, firsts_titles(&firsts), firsts_lengths(&firsts)))
+            Some((
+                HintKind::Recap,
+                0,
+                firsts_titles(&firsts),
+                firsts_lengths(&firsts),
+            ))
         } else {
             None
         }
@@ -1019,8 +1036,8 @@ pub fn boundary_hints(episodes: &[PlannedEpisode], settings: &Settings) -> Vec<H
     } else if let Some((_, titles, lengths)) = &opening1 {
         hints.push(hint_of(HintKind::Opening, 1, titles, lengths));
     }
-    if let Some((_, titles, lengths)) = largest_agreement_class(&lasts, settings)
-        .filter(|(value, titles, _)| {
+    if let Some((_, titles, lengths)) =
+        largest_agreement_class(&lasts, settings).filter(|(value, titles, _)| {
             *value >= CREDITS_MIN_MS && *value <= CREDITS_MAX_MS && titles.len() >= 2
         })
     {
@@ -1105,7 +1122,13 @@ fn season_folder(season: i32) -> String {
 /// The file name stem of one episode: the product's episode name, an episode
 /// title when one is given, and the episode suffix that survives a show name
 /// too long to carry both.
-fn episode_stem(show: &str, season: i32, episode: i32, title: Option<&str>, extension: &str) -> String {
+fn episode_stem(
+    show: &str,
+    season: i32,
+    episode: i32,
+    title: Option<&str>,
+    extension: &str,
+) -> String {
     let suffix = episode_name(show, season.max(0) as u64, episode.max(0) as u64);
     // The stem plus its dot and extension must stay inside the file system cap.
     let cap = COMPONENT_CAP.saturating_sub(1 + extension.len());
@@ -1309,9 +1332,7 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
         .filter(|episode| segments_of(episode, &settings).len() >= 2)
         .count();
     if eligible < 2 {
-        notes.push(
-            "Boundary hints need chapter data on at least two episodes".into(),
-        );
+        notes.push("Boundary hints need chapter data on at least two episodes".into());
     }
 
     let mut plan = Plan {
@@ -1353,7 +1374,11 @@ fn request_of(value: &V) -> R<PlannerRequest> {
     let season = value["season"]
         .as_i64()
         .and_then(|season| i32::try_from(season).ok());
-    let destination = value["destination"].as_str().unwrap_or("").trim().to_owned();
+    let destination = value["destination"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let extension = value["extension"].as_str().unwrap_or("").to_owned();
     let mut episode_titles = BTreeMap::new();
     if let Some(map) = value["episode_titles"].as_object() {
@@ -1369,12 +1394,8 @@ fn request_of(value: &V) -> R<PlannerRequest> {
     let mut discs = Vec::new();
     for (index, disc) in discs_value.iter().enumerate() {
         let label = disc["label"].as_str().unwrap_or("").trim().to_owned();
-        let number = disc["disc"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok());
-        let first = disc["first"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok());
+        let number = disc["disc"].as_i64().and_then(|x| i32::try_from(x).ok());
+        let first = disc["first"].as_i64().and_then(|x| i32::try_from(x).ok());
         let titles_value = disc["titles"]
             .as_array()
             .ok_or_else(|| format!("{} carries no titles", disc_name(&label, index)))?;
@@ -1427,9 +1448,7 @@ pub fn cli(a: &[String]) -> Option<String> {
         None => return Some(json!({"error": "Name a request file"}).to_string()),
     };
     if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        return Some(
-            json!({"error": "The series plan needs a JSON request file"}).to_string(),
-        );
+        return Some(json!({"error": "The series plan needs a JSON request file"}).to_string());
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1506,10 +1525,7 @@ mod tests {
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
                 .join("series-planner-scratch")
-                .join(format!(
-                    "{label}-{}-{seq}",
-                    std::process::id()
-                ));
+                .join(format!("{label}-{}-{seq}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
             ScratchDir { path }
         }
@@ -1553,7 +1569,12 @@ mod tests {
 
     #[test]
     fn a_single_episode_disc_clusters_to_one_episode() {
-        let source = disc("EXAMPLE SHOW S01 D1", Some(1), Some(3), vec![title(7, EPISODE_MS, &[])]);
+        let source = disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(3),
+            vec![title(7, EPISODE_MS, &[])],
+        );
         let cluster = cluster_disc(&source, &Settings::default()).unwrap();
         assert_eq!(cluster.episodes.len(), 1);
         assert_eq!(cluster.episodes[0].title, 7);
@@ -1686,9 +1707,7 @@ mod tests {
 
     #[test]
     fn clustering_ignores_the_order_the_titles_arrive_in() {
-        let build = |order: Vec<V>| {
-            disc("EXAMPLE SHOW S01 D1", Some(1), Some(1), order)
-        };
+        let build = |order: Vec<V>| disc("EXAMPLE SHOW S01 D1", Some(1), Some(1), order);
         let forward = vec![
             title(1, EPISODE_MS, &[]),
             title(2, EPISODE_MS, &[]),
@@ -1739,23 +1758,32 @@ mod tests {
 
     #[test]
     fn a_specials_label_marks_the_disc() {
-        let source = disc("EXAMPLE SHOW SPECIAL FEATURES", None, None, vec![title(1, EPISODE_MS, &[])]);
+        let source = disc(
+            "EXAMPLE SHOW SPECIAL FEATURES",
+            None,
+            None,
+            vec![title(1, EPISODE_MS, &[])],
+        );
         let cluster = cluster_disc(&source, &Settings::default()).unwrap();
         assert!(cluster.specials);
-        let episode_disc = disc("EXAMPLE SHOW S01 D1", Some(1), Some(1), vec![title(1, EPISODE_MS, &[])]);
-        assert!(!cluster_disc(&episode_disc, &Settings::default()).unwrap().specials);
+        let episode_disc = disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(1),
+            vec![title(1, EPISODE_MS, &[])],
+        );
+        assert!(
+            !cluster_disc(&episode_disc, &Settings::default())
+                .unwrap()
+                .specials
+        );
     }
 
     // ---- ordering ----
 
     #[test]
     fn discs_are_ordered_by_their_disc_numbers() {
-        let episodes = || {
-            vec![
-                title(1, EPISODE_MS, &[]),
-                title(2, EPISODE_MS, &[]),
-            ]
-        };
+        let episodes = || vec![title(1, EPISODE_MS, &[]), title(2, EPISODE_MS, &[])];
         let request = request(vec![
             disc("EXAMPLE SHOW S01 D3", Some(3), Some(5), episodes()),
             disc("EXAMPLE SHOW S01 D1", Some(1), Some(1), episodes()),
@@ -1768,7 +1796,14 @@ mod tests {
                 .iter()
                 .map(|e| (e.episode, e.title, e.disc))
                 .collect::<Vec<_>>(),
-            vec![(1, 1, Some(1)), (2, 2, Some(1)), (3, 1, Some(2)), (4, 2, Some(2)), (5, 1, Some(3)), (6, 2, Some(3))]
+            vec![
+                (1, 1, Some(1)),
+                (2, 2, Some(1)),
+                (3, 1, Some(2)),
+                (4, 2, Some(2)),
+                (5, 1, Some(3)),
+                (6, 2, Some(3))
+            ]
         );
         // Only the chapter-data caveat may appear: no gap or repeat notes.
         assert!(
@@ -1941,9 +1976,7 @@ mod tests {
         ]);
         let plan = plan(&request).unwrap();
         assert!(
-            plan.notes
-                .iter()
-                .any(|n| n.contains("same disc number")),
+            plan.notes.iter().any(|n| n.contains("same disc number")),
             "{:?}",
             plan.notes
         );
@@ -2080,7 +2113,10 @@ mod tests {
 
     #[test]
     fn titles_without_chapters_yield_no_hints() {
-        let episodes = vec![hint_episode(1, &[], EPISODE_MS), hint_episode(2, &[], EPISODE_MS)];
+        let episodes = vec![
+            hint_episode(1, &[], EPISODE_MS),
+            hint_episode(2, &[], EPISODE_MS),
+        ];
         assert!(boundary_hints(&episodes, &Settings::default()).is_empty());
     }
 

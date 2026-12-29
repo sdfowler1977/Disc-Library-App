@@ -63,7 +63,12 @@ fn remapped_pgc_default_selection_picks_english_51_at_0x81() {
         .collect();
     assert_eq!(
         streams,
-        vec![(0x81, 6, 25966), (0x80, 2, 25966), (0x83, 2, 25971), (0x82, 2, 26226)]
+        vec![
+            (0x81, 6, 25966),
+            (0x80, 2, 25966),
+            (0x83, 2, 25971),
+            (0x82, 2, 26226)
+        ]
     );
     crate::playback::prefer_english(&mut idx);
     assert_eq!(idx["audio_id"], 48513);

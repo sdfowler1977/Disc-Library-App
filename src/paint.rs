@@ -153,35 +153,20 @@ impl Canvas {
         self.panel(x, y, w, h, 4, PANEL, LINE);
         self.fill_rect(x + 1, y + 1, w - 2, head_h - 1, PANEL_HEAD);
         self.fill_rect(x + 1, y + head_h, w - 2, 1, LINE);
-        let title_w = if badge.is_empty() { w - 16 } else { (w - 116).max(60) };
+        let title_w = if badge.is_empty() {
+            w - 16
+        } else {
+            (w - 116).max(60)
+        };
         self.txt(x + 10, y + 4, title_w, title, 12, true, WHITE);
         if !badge.is_empty() {
-            self.text(
-                x + w - 110,
-                y + 3,
-                100,
-                18,
-                badge,
-                11,
-                true,
-                badge_color,
-                2,
-            );
+            self.text(x + w - 110, y + 3, 100, 18, badge, 11, true, badge_color, 2);
         }
         y + head_h + 1
     }
     /// Broadcast PPM horizontal level meter with nominal green, caution amber,
     /// peak crimson zones and crisp peak-hold indicator.
-    pub fn meter_h(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        level: f32,
-        peak: f32,
-        muted: bool,
-    ) {
+    pub fn meter_h(&mut self, x: i32, y: i32, w: i32, h: i32, level: f32, peak: f32, muted: bool) {
         self.fill_rect(x, y, w, h, FIELD);
         self.stroke_rect(x, y, w, h, LINE);
         let inner_w = (w - 4).max(2);
@@ -286,7 +271,12 @@ impl Canvas {
     ) -> bool {
         let sw = src_w as usize;
         let sh = src_h as usize;
-        if w <= 2 || h <= 2 || sw == 0 || sh == 0 || bgra.len() < sw.saturating_mul(sh).saturating_mul(4) {
+        if w <= 2
+            || h <= 2
+            || sw == 0
+            || sh == 0
+            || bgra.len() < sw.saturating_mul(sh).saturating_mul(4)
+        {
             return false;
         }
         let px0 = self.px(x).max(0);
@@ -431,16 +421,8 @@ impl Canvas {
     ///
     /// The reader is given the index of a pixel in the picture's own buffer,
     /// which is `width` pixels wide and `height` pixels high.
-    pub fn video<F>(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        width: u32,
-        height: u32,
-        mut read: F,
-    ) where
+    pub fn video<F>(&mut self, x: i32, y: i32, w: i32, h: i32, width: u32, height: u32, mut read: F)
+    where
         F: FnMut(usize) -> u32,
     {
         if w <= 0 || h <= 0 || width == 0 || height == 0 {

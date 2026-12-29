@@ -48,7 +48,8 @@ impl PgsAssembler {
             if self.current_pts_ms.is_none() {
                 self.current_pts_ms = Some(pts_ms);
             }
-            self.current_buf.extend_from_slice(&payload[pos..pos + total]);
+            self.current_buf
+                .extend_from_slice(&payload[pos..pos + total]);
             if seg_type == PGS_SEG_END {
                 let ts = self.current_pts_ms.take().unwrap_or(pts_ms);
                 let raw_segments = std::mem::take(&mut self.current_buf);
@@ -401,8 +402,8 @@ fn encode_spu_from_pgs(cue: &DecodedPgsCue, duration_ms: u64) -> Vec<u8> {
     ctrl2.push(0x02); // STP_DSP
     ctrl2.push(0xFF); // CMD_END
 
-    let total_len = (4 + top_rle.len() + bot_rle.len() + ctrl1.len() + ctrl2.len())
-        .min(u16::MAX as usize);
+    let total_len =
+        (4 + top_rle.len() + bot_rle.len() + ctrl1.len() + ctrl2.len()).min(u16::MAX as usize);
     let mut spu = Vec::with_capacity(total_len);
     spu.extend_from_slice(&(total_len as u16).to_be_bytes());
     spu.extend_from_slice(&ctrl_off.to_be_bytes());

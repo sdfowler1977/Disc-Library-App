@@ -160,11 +160,7 @@ fn author_disc(scratch: &Scratch) -> Disc {
     );
     assert!(bin.is_file(), "the image carries its bin");
     assert!(cdt.is_file(), "the image carries its cd-text");
-    Disc {
-        cue,
-        first,
-        second,
-    }
+    Disc { cue, first, second }
 }
 
 /// The samples of a WAV file, read straight from its data chunk.
@@ -480,7 +476,10 @@ fn the_operation_refuses_what_it_cannot_do() {
         "colour": "blue",
     }))
     .expect_err("an unknown field is refused");
-    assert!(unknown_field.contains("colour"), "the refusal names the field");
+    assert!(
+        unknown_field.contains("colour"),
+        "the refusal names the field"
+    );
 
     let unknown_format = cd_rip::operation(&json!({
         "action": "rip",
@@ -529,8 +528,7 @@ fn the_operation_refuses_what_it_cannot_do() {
 
 #[test]
 fn the_operation_reports_what_it_can_do() {
-    let response = cd_rip::operation(&json!({"action": "status"}))
-        .expect("the status is read");
+    let response = cd_rip::operation(&json!({"action": "status"})).expect("the status is read");
     assert_eq!(response["action"], "status");
     assert_eq!(response["sample_rate"], RATE);
     assert_eq!(response["channels"], 2);
@@ -654,16 +652,14 @@ fn combined(output: &std::process::Output) -> String {
 /// One free loopback port, taken and released for the server to bind.
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
-    listener
-        .local_addr()
-        .expect("the port is reported")
-        .port()
+    listener.local_addr().expect("the port is reported").port()
 }
 
 /// The settings file the served product reads; line index 9 is the MCP door
 /// and must be true before `--serve` will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -736,9 +732,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -758,7 +757,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -791,7 +791,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -850,7 +853,10 @@ fn the_served_mcp_surface_rips_a_disc() {
         properties.get("tracks").is_some(),
         "the tool takes a track list"
     );
-    assert!(properties.get("action").is_some(), "the tool takes an action");
+    assert!(
+        properties.get("action").is_some(),
+        "the tool takes an action"
+    );
     for field in [
         "extraction_mode",
         "verify_reads",
@@ -915,7 +921,7 @@ fn write_aiff(path: &Path, samples: &[i16]) {
     bytes.extend_from_slice(&2u16.to_be_bytes()); // channels
     bytes.extend_from_slice(&sample_frames.to_be_bytes());
     bytes.extend_from_slice(&16u16.to_be_bytes()); // sample size
-    // 44100.0 as 80-bit IEEE 754 extended float: 0x400E 0xAC44 0x0000 0x0000 0x0000
+                                                   // 44100.0 as 80-bit IEEE 754 extended float: 0x400E 0xAC44 0x0000 0x0000 0x0000
     bytes.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     // SSND chunk
     bytes.extend_from_slice(b"SSND");
@@ -1065,9 +1071,18 @@ FILE \"track03.aiff\" AIFF
     }))
     .expect("multi-file rip without pregap succeeds");
     assert_eq!(plain["written"], 3);
-    assert_eq!(wav_samples(Path::new(plain["tracks"][0]["output"].as_str().unwrap())), t1_samples);
-    assert_eq!(wav_samples(Path::new(plain["tracks"][1]["output"].as_str().unwrap())), t2_samples);
-    assert_eq!(wav_samples(Path::new(plain["tracks"][2]["output"].as_str().unwrap())), t3_samples);
+    assert_eq!(
+        wav_samples(Path::new(plain["tracks"][0]["output"].as_str().unwrap())),
+        t1_samples
+    );
+    assert_eq!(
+        wav_samples(Path::new(plain["tracks"][1]["output"].as_str().unwrap())),
+        t2_samples
+    );
+    assert_eq!(
+        wav_samples(Path::new(plain["tracks"][2]["output"].as_str().unwrap())),
+        t3_samples
+    );
 
     // Rip WITH pregap: Track 1 & 2 get 1s synthetic silence; Track 3 gets stored INDEX 00 audio.
     let with_gap = cd_rip::operation(&json!({
@@ -1096,13 +1111,20 @@ FILE \"track03.aiff\" AIFF
 
     // Unsupported declared file kind (MP3) is refused instead of treated as raw PCM.
     let bad_cue = image.join("bad.cue");
-    fs::write(&bad_cue, "FILE \"track01.wav\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n").unwrap();
+    fs::write(
+        &bad_cue,
+        "FILE \"track01.wav\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
     let bad_err = cd_rip::operation(&json!({
         "action": "inspect",
         "source": bad_cue.to_string_lossy(),
     }))
     .expect_err("MP3 file kind is refused");
-    assert!(bad_err.contains("MP3"), "refusal names unsupported kind: {bad_err}");
+    assert!(
+        bad_err.contains("MP3"),
+        "refusal names unsupported kind: {bad_err}"
+    );
 }
 
 /// Synthetic CD-DA media for testing partial read failures, rereads, jitter, and receipts.
@@ -1124,7 +1146,10 @@ impl TestDriveMedia {
         }
         let t1_frames = (t1.len() * 2 / SECTOR_BYTES) as u64;
         let total_frames = (pcm.len() / SECTOR_BYTES) as u64;
-        let toc = cd_rip::toc::Toc::from_starts(&[(1, 0, None, 1), (2, t1_frames, None, 1)], total_frames);
+        let toc = cd_rip::toc::Toc::from_starts(
+            &[(1, 0, None, 1), (2, t1_frames, None, 1)],
+            total_frames,
+        );
         Self {
             toc,
             pcm,
@@ -1225,16 +1250,28 @@ fn failed_reads_stage_cleanly_publish_completed_tracks_and_remove_incomplete_wav
     assert_eq!(tracks[0]["status"], "completed");
     assert_eq!(tracks[1]["status"], "failed");
     assert!(tracks[1]["output"].is_null());
-    assert!(tracks[1]["error"].as_str().unwrap().contains("unreadable scratch"));
+    assert!(tracks[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unreadable scratch"));
 
     // Track 1 is published and exact; Track 2 has NO partial WAV and NO leftover staging file!
-    let album = library_dir(&scratch).join("Music").join("Staged Artist").join("Staged Album");
+    let album = library_dir(&scratch)
+        .join("Music")
+        .join("Staged Artist")
+        .join("Staged Album");
     let t1_path = PathBuf::from(tracks[0]["output"].as_str().unwrap());
     assert_eq!(wav_samples(&t1_path), t1);
-    assert!(!album.join("02 - Track 02.wav").exists(), "no partial WAV left behind");
+    assert!(
+        !album.join("02 - Track 02.wav").exists(),
+        "no partial WAV left behind"
+    );
     for entry in fs::read_dir(&album).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!name.contains(".staging-"), "no leftover staging file: {name}");
+        assert!(
+            !name.contains(".staging-"),
+            "no leftover staging file: {name}"
+        );
     }
 }
 
@@ -1387,8 +1424,7 @@ fn incremental_track_rips_preserve_existing_track_sheet_entries_and_honor_overwr
     assert_eq!(first["track_sheet_status"], "written");
     assert!(first["track_sheet_error"].is_null());
 
-    let sheet_after_one: Value =
-        serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
+    let sheet_after_one: Value = serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
     assert_eq!(sheet_after_one["tracks"].as_array().unwrap().len(), 1);
     assert_eq!(sheet_after_one["tracks"][0]["number"], 1);
     let original_t1_sha = sheet_after_one["tracks"][0]["sha256"]
@@ -1414,8 +1450,7 @@ fn incremental_track_rips_preserve_existing_track_sheet_entries_and_honor_overwr
     assert!(second["track_sheet_error"].is_null());
     assert_eq!(wav_samples(&album.join("02 - Closing.wav")), disc.second);
 
-    let sheet_after_two: Value =
-        serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
+    let sheet_after_two: Value = serde_json::from_slice(&fs::read(&sheet_path).unwrap()).unwrap();
     let merged_tracks = sheet_after_two["tracks"].as_array().unwrap();
     assert_eq!(
         merged_tracks.len(),
@@ -1503,7 +1538,10 @@ fn incremental_track_rips_preserve_existing_track_sheet_entries_and_honor_overwr
     assert_eq!(preserved["status"], "completed");
     assert_eq!(preserved["written"], 1);
     assert_eq!(preserved["tracks"][0]["status"], "completed");
-    assert_eq!(wav_samples(&custom_album.join("01 - Opening.wav")), disc.first);
+    assert_eq!(
+        wav_samples(&custom_album.join("01 - Opening.wav")),
+        disc.first
+    );
     assert!(preserved["track_sheet"].is_null());
     assert_eq!(preserved["track_sheet_status"], "refused");
     assert!(preserved["track_sheet_error"].as_str().is_some());
@@ -1518,7 +1556,10 @@ fn incremental_track_rips_preserve_existing_track_sheet_entries_and_honor_overwr
         "overwrite": true,
     }))
     .expect("overwrite=true replaces non-sheet track-sheet.json");
-    assert_eq!(overwritten["track_sheet"], custom_sheet.display().to_string());
+    assert_eq!(
+        overwritten["track_sheet"],
+        custom_sheet.display().to_string()
+    );
     assert_eq!(overwritten["track_sheet_status"], "written");
     assert!(overwritten["track_sheet_error"].is_null());
     let fresh_sheet: Value = serde_json::from_slice(&fs::read(&custom_sheet).unwrap()).unwrap();
@@ -1580,7 +1621,10 @@ fn burst_extraction_reports_truthfully_unverified_while_secure_verifies() {
     assert_eq!(burst["written"], 2);
     for (idx, expected) in [(&disc.first), (&disc.second)].into_iter().enumerate() {
         let track = &burst["tracks"][idx];
-        assert_eq!(wav_samples(Path::new(track["output"].as_str().unwrap())), *expected);
+        assert_eq!(
+            wav_samples(Path::new(track["output"].as_str().unwrap())),
+            *expected
+        );
         let sec = &track["secure"];
         assert_eq!(sec["mode"], "burst");
         assert_eq!(
@@ -1610,7 +1654,10 @@ fn burst_extraction_reports_truthfully_unverified_while_secure_verifies() {
     }))
     .expect("single-pass secure rip succeeds");
     let sec_one = &single_pass["tracks"][0]["secure"];
-    assert_eq!(sec_one["verified"], false, "verify_reads=1 does not verify: {sec_one}");
+    assert_eq!(
+        sec_one["verified"], false,
+        "verify_reads=1 does not verify: {sec_one}"
+    );
     assert_eq!(
         sec_one["unverified_blocks"].as_u64().unwrap(),
         sec_one["blocks_read"].as_u64().unwrap()
@@ -1799,9 +1846,14 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         default_resp["secure_extraction"]["effective_transfer_frames"],
         26
     );
-    assert_eq!(default_resp["secure_extraction"]["constraint_reductions"], 0);
     assert_eq!(
-        wav_samples(Path::new(default_resp["tracks"][0]["output"].as_str().unwrap())),
+        default_resp["secure_extraction"]["constraint_reductions"],
+        0
+    );
+    assert_eq!(
+        wav_samples(Path::new(
+            default_resp["tracks"][0]["output"].as_str().unwrap()
+        )),
         t1
     );
 
@@ -1833,11 +1885,15 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
     assert_eq!(large_resp["secure_extraction"]["transfers_issued"], 2);
     assert_eq!(large_resp["secure_extraction"]["constraint_reductions"], 0);
     assert_eq!(
-        wav_samples(Path::new(large_resp["tracks"][0]["output"].as_str().unwrap())),
+        wav_samples(Path::new(
+            large_resp["tracks"][0]["output"].as_str().unwrap()
+        )),
         t1
     );
     assert_eq!(
-        wav_samples(Path::new(large_resp["tracks"][1]["output"].as_str().unwrap())),
+        wav_samples(Path::new(
+            large_resp["tracks"][1]["output"].as_str().unwrap()
+        )),
         t2
     );
 
@@ -1868,7 +1924,10 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         constrained_resp["secure_extraction"]["effective_transfer_frames"],
         15
     );
-    assert_eq!(constrained_resp["secure_extraction"]["constraint_reductions"], 2);
+    assert_eq!(
+        constrained_resp["secure_extraction"]["constraint_reductions"],
+        2
+    );
     assert_eq!(constrained_resp["secure_extraction"]["transfers_issued"], 8);
     assert_eq!(
         constrained_resp["tracks"][0]["secure"]["effective_transfer_frames"],
@@ -1879,8 +1938,7 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         2
     );
     assert_eq!(
-        constrained_resp["tracks"][1]["secure"]["constraint_reductions"],
-        0,
+        constrained_resp["tracks"][1]["secure"]["constraint_reductions"], 0,
         "track 2 reuses the driver limit learned on track 1"
     );
     assert_eq!(
@@ -1918,10 +1976,18 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         adapter_resp["secure_extraction"]["effective_transfer_frames"],
         27
     );
-    assert_eq!(adapter_resp["secure_extraction"]["adapter_limit_frames"], 27);
-    assert_eq!(adapter_resp["secure_extraction"]["constraint_reductions"], 1);
     assert_eq!(
-        wav_samples(Path::new(adapter_resp["tracks"][0]["output"].as_str().unwrap())),
+        adapter_resp["secure_extraction"]["adapter_limit_frames"],
+        27
+    );
+    assert_eq!(
+        adapter_resp["secure_extraction"]["constraint_reductions"],
+        1
+    );
+    assert_eq!(
+        wav_samples(Path::new(
+            adapter_resp["tracks"][0]["output"].as_str().unwrap()
+        )),
         t1
     );
 
@@ -1999,7 +2065,9 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
         "GUI operations widget exposes transfer_frames:uint"
     );
     // Verify content_digest matches canonicalized JSON without content_digest.
-    let declared_digest = widget["content_digest"].as_str().expect("content_digest present");
+    let declared_digest = widget["content_digest"]
+        .as_str()
+        .expect("content_digest present");
     let mut body = widget.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
@@ -2150,10 +2218,7 @@ fn rip_refuses_to_overwrite_existing_directories_for_tracks_and_track_sheet() {
     // 1. Pre-existing directory at the track output path must be refused for
     //    both overwrite=false and overwrite=true, leaving its contents intact.
     let lib = scratch.join("dir_track_lib");
-    let album = lib
-        .join("Music")
-        .join("The Lantern")
-        .join("Night Sessions");
+    let album = lib.join("Music").join("The Lantern").join("Night Sessions");
     let blocking_track_dir = album.join("01 - Opening.wav");
     fs::create_dir_all(&blocking_track_dir).unwrap();
     let sentinel = blocking_track_dir.join("keep.txt");
@@ -2220,17 +2285,17 @@ fn exclusive_nofollow_staging_files_skip_preplanted_entries_and_symlinks() {
     let scratch = Scratch::new("staging-nofollow");
     let disc = author_disc(&scratch);
     let lib = scratch.join("staging_lib");
-    let album = lib
-        .join("Music")
-        .join("The Lantern")
-        .join("Night Sessions");
+    let album = lib.join("Music").join("The Lantern").join("Night Sessions");
     fs::create_dir_all(&album).unwrap();
 
     // Plant files at several staging-like names (and a symlink on Unix) to
     // verify exclusive no-follow creation never overwrites or follows them.
     let sentinel = scratch.join("outside-sentinel.txt");
     fs::write(&sentinel, b"untouched-sentinel").unwrap();
-    let planted_file = album.join(format!(".01 - Opening.wav.staging-{}-0.tmp", std::process::id()));
+    let planted_file = album.join(format!(
+        ".01 - Opening.wav.staging-{}-0.tmp",
+        std::process::id()
+    ));
     fs::write(&planted_file, b"preexisting-staging-file").unwrap();
 
     #[cfg(unix)]
@@ -2253,7 +2318,10 @@ fn exclusive_nofollow_staging_files_skip_preplanted_entries_and_symlinks() {
     assert_eq!(resp["status"], "completed");
     assert_eq!(resp["written"], 1);
     assert_eq!(wav_samples(&album.join("01 - Opening.wav")), disc.first);
-    assert_eq!(fs::read(&planted_file).unwrap(), b"preexisting-staging-file");
+    assert_eq!(
+        fs::read(&planted_file).unwrap(),
+        b"preexisting-staging-file"
+    );
     assert_eq!(fs::read(&sentinel).unwrap(), b"untouched-sentinel");
 }
 

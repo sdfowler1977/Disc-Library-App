@@ -48,7 +48,12 @@ impl Aes128 {
         for i in 4..44 {
             let mut t = w[i - 1];
             if i % 4 == 0 {
-                t = [SBOX[t[1] as usize], SBOX[t[2] as usize], SBOX[t[3] as usize], SBOX[t[0] as usize]];
+                t = [
+                    SBOX[t[1] as usize],
+                    SBOX[t[2] as usize],
+                    SBOX[t[3] as usize],
+                    SBOX[t[0] as usize],
+                ];
                 t[0] ^= RCON[i / 4 - 1];
             }
             for j in 0..4 {
@@ -79,9 +84,18 @@ impl Aes128 {
             }
             // ShiftRows
             let t = s;
-            s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-            s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-            s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
             if r < 10 {
                 for c in 0..4 {
                     let i = c * 4;
@@ -142,11 +156,17 @@ fn ghash(h: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
 }
 
 fn inc32(counter: &mut [u8; 16]) {
-    let v = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
+    let v =
+        u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
     counter[12..16].copy_from_slice(&v.to_be_bytes());
 }
 
-fn aes128_gcm_encrypt(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> (Vec<u8>, [u8; 16]) {
+fn aes128_gcm_encrypt(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    pt: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
     let aes = Aes128::new(key);
     let h = aes.encrypt_block(&[0u8; 16]);
     let mut j0 = [0u8; 16];
@@ -366,7 +386,11 @@ impl U256 {
 
     fn sub_mod(self, rhs: Self, m: Self) -> Self {
         let (d, br) = self.sub_raw(rhs);
-        if br { d.add_raw(m).0 } else { d }
+        if br {
+            d.add_raw(m).0
+        } else {
+            d
+        }
     }
 
     fn mul_mod(self, rhs: Self, m: Self) -> Self {
@@ -407,8 +431,16 @@ struct P256Point {
 }
 
 impl P256Point {
-    const INFINITY: Self = Self { x: U256::ZERO, y: U256::ZERO, inf: true };
-    const GENERATOR: Self = Self { x: P256_GX, y: P256_GY, inf: false };
+    const INFINITY: Self = Self {
+        x: U256::ZERO,
+        y: U256::ZERO,
+        inf: true,
+    };
+    const GENERATOR: Self = Self {
+        x: P256_GX,
+        y: P256_GY,
+        inf: false,
+    };
 
     fn from_uncompressed(bytes: &[u8]) -> R<Self> {
         if bytes.len() != 65 || bytes[0] != 0x04 {
@@ -444,15 +476,27 @@ impl P256Point {
             return Self::INFINITY;
         }
         #[derive(Clone, Copy)]
-        struct Jac { x: U256, y: U256, z: U256, inf: bool }
+        struct Jac {
+            x: U256,
+            y: U256,
+            z: U256,
+            inf: bool,
+        }
         let dbl = |p: Jac| -> Jac {
             if p.inf || p.y.is_zero() {
-                return Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true };
+                return Jac {
+                    x: U256::ZERO,
+                    y: U256::ZERO,
+                    z: U256::ZERO,
+                    inf: true,
+                };
             }
             let d = p.z.mul_mod(p.z, P256_P);
             let g = p.y.mul_mod(p.y, P256_P);
             let b = p.x.mul_mod(g, P256_P);
-            let prod = p.x.sub_mod(d, P256_P).mul_mod(p.x.add_mod(d, P256_P), P256_P);
+            let prod =
+                p.x.sub_mod(d, P256_P)
+                    .mul_mod(p.x.add_mod(d, P256_P), P256_P);
             let a = prod.add_mod(prod, P256_P).add_mod(prod, P256_P);
             let b2 = b.add_mod(b, P256_P);
             let b4 = b2.add_mod(b2, P256_P);
@@ -464,12 +508,24 @@ impl P256Point {
             let g2_2 = g2.add_mod(g2, P256_P);
             let g2_4 = g2_2.add_mod(g2_2, P256_P);
             let g2_8 = g2_4.add_mod(g2_4, P256_P);
-            let y3 = a.mul_mod(b4.sub_mod(x3, P256_P), P256_P).sub_mod(g2_8, P256_P);
-            Jac { x: x3, y: y3, z: z3, inf: false }
+            let y3 = a
+                .mul_mod(b4.sub_mod(x3, P256_P), P256_P)
+                .sub_mod(g2_8, P256_P);
+            Jac {
+                x: x3,
+                y: y3,
+                z: z3,
+                inf: false,
+            }
         };
         let add_aff = |p: Jac, qx: U256, qy: U256| -> Jac {
             if p.inf {
-                return Jac { x: qx, y: qy, z: U256::ONE, inf: false };
+                return Jac {
+                    x: qx,
+                    y: qy,
+                    z: U256::ONE,
+                    inf: false,
+                };
             }
             let z1z1 = p.z.mul_mod(p.z, P256_P);
             let u2 = qx.mul_mod(z1z1, P256_P);
@@ -478,24 +534,52 @@ impl P256Point {
                 return if p.y == s2 {
                     dbl(p)
                 } else {
-                    Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true }
+                    Jac {
+                        x: U256::ZERO,
+                        y: U256::ZERO,
+                        z: U256::ZERO,
+                        inf: true,
+                    }
                 };
             }
             let h = u2.sub_mod(p.x, P256_P);
             let hh = h.mul_mod(h, P256_P);
-            let i = hh.add_mod(hh, P256_P).add_mod(hh, P256_P).add_mod(hh, P256_P);
+            let i = hh
+                .add_mod(hh, P256_P)
+                .add_mod(hh, P256_P)
+                .add_mod(hh, P256_P);
             let j = h.mul_mod(i, P256_P);
             let diff = s2.sub_mod(p.y, P256_P);
             let r = diff.add_mod(diff, P256_P);
             let v = p.x.mul_mod(i, P256_P);
-            let x3 = r.mul_mod(r, P256_P).sub_mod(j, P256_P).sub_mod(v, P256_P).sub_mod(v, P256_P);
+            let x3 = r
+                .mul_mod(r, P256_P)
+                .sub_mod(j, P256_P)
+                .sub_mod(v, P256_P)
+                .sub_mod(v, P256_P);
             let y1j = p.y.mul_mod(j, P256_P);
-            let y3 = r.mul_mod(v.sub_mod(x3, P256_P), P256_P).sub_mod(y1j, P256_P).sub_mod(y1j, P256_P);
+            let y3 = r
+                .mul_mod(v.sub_mod(x3, P256_P), P256_P)
+                .sub_mod(y1j, P256_P)
+                .sub_mod(y1j, P256_P);
             let zh = p.z.add_mod(h, P256_P);
-            let z3 = zh.mul_mod(zh, P256_P).sub_mod(z1z1, P256_P).sub_mod(hh, P256_P);
-            Jac { x: x3, y: y3, z: z3, inf: false }
+            let z3 = zh
+                .mul_mod(zh, P256_P)
+                .sub_mod(z1z1, P256_P)
+                .sub_mod(hh, P256_P);
+            Jac {
+                x: x3,
+                y: y3,
+                z: z3,
+                inf: false,
+            }
         };
-        let mut acc = Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true };
+        let mut acc = Jac {
+            x: U256::ZERO,
+            y: U256::ZERO,
+            z: U256::ZERO,
+            inf: true,
+        };
         for i in (0..256).rev() {
             if !acc.inf {
                 acc = dbl(acc);
@@ -510,7 +594,11 @@ impl P256Point {
         let zi = acc.z.inv_mod(P256_P);
         let zi2 = zi.mul_mod(zi, P256_P);
         let zi3 = zi2.mul_mod(zi, P256_P);
-        Self { x: acc.x.mul_mod(zi2, P256_P), y: acc.y.mul_mod(zi3, P256_P), inf: false }
+        Self {
+            x: acc.x.mul_mod(zi2, P256_P),
+            y: acc.y.mul_mod(zi3, P256_P),
+            inf: false,
+        }
     }
 }
 
@@ -569,7 +657,9 @@ fn sign_ecdsa_sha256_der(priv_key: U256, msg: &[u8]) -> Vec<u8> {
         if r.is_zero() {
             continue;
         }
-        let s = k.inv_mod(P256_N).mul_mod(z.add_mod(r.mul_mod(priv_key, P256_N), P256_N), P256_N);
+        let s = k
+            .inv_mod(P256_N)
+            .mul_mod(z.add_mod(r.mul_mod(priv_key, P256_N), P256_N), P256_N);
         if s.is_zero() {
             continue;
         }
@@ -599,7 +689,10 @@ impl TlsCertIdentity {
         let mut serial = random_bytes::<8>();
         serial[0] = (serial[0] & 0x7F) | 0x01;
         let serial_der = der_integer(&serial);
-        let sig_alg = der_wrap(0x30, &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]);
+        let sig_alg = der_wrap(
+            0x30,
+            &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+        );
 
         let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
         atv.extend_from_slice(&der_wrap(0x0C, b"localhost"));
@@ -612,8 +705,8 @@ impl TlsCertIdentity {
         let spki_alg = der_wrap(
             0x30,
             &[
-                0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
-                0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
+                0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48,
+                0xCE, 0x3D, 0x03, 0x01, 0x07,
             ],
         );
         let mut pub_bits = vec![0x00];
@@ -634,7 +727,10 @@ impl TlsCertIdentity {
         ku_ext.extend_from_slice(&der_wrap(0x04, &ku_val));
         let ku_ext = der_wrap(0x30, &ku_ext);
 
-        let eku_val = der_wrap(0x30, &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
+        let eku_val = der_wrap(
+            0x30,
+            &[0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01],
+        );
         let mut eku_ext = vec![0x06, 0x03, 0x55, 0x1D, 0x25];
         eku_ext.extend_from_slice(&der_wrap(0x04, &eku_val));
         let eku_ext = der_wrap(0x30, &eku_ext);
@@ -681,27 +777,39 @@ impl TlsCertIdentity {
         }
         cert_pem.push_str("-----END CERTIFICATE-----\n");
 
-        Self { priv_key, cert_der, cert_pem }
+        Self {
+            priv_key,
+            cert_der,
+            cert_pem,
+        }
     }
 }
 
 fn read_tls_record(stream: &mut TcpStream) -> R<(u8, [u8; 2], Vec<u8>)> {
     let mut hdr = [0u8; 5];
-    stream.read_exact(&mut hdr).map_err(|e| format!("TLS record header read: {e}"))?;
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("TLS record header read: {e}"))?;
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > 18_432 {
         return Err(format!("TLS record too large: {len}"));
     }
     let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).map_err(|e| format!("TLS record body read: {e}"))?;
+    stream
+        .read_exact(&mut body)
+        .map_err(|e| format!("TLS record body read: {e}"))?;
     Ok((hdr[0], [hdr[1], hdr[2]], body))
 }
 
 fn write_tls_record(stream: &mut TcpStream, content_type: u8, payload: &[u8]) -> R<()> {
     let mut hdr = [content_type, 0x03, 0x03, 0, 0];
     hdr[3..5].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    stream.write_all(&hdr).map_err(|e| format!("TLS record header write: {e}"))?;
-    stream.write_all(payload).map_err(|e| format!("TLS record body write: {e}"))?;
+    stream
+        .write_all(&hdr)
+        .map_err(|e| format!("TLS record header write: {e}"))?;
+    stream
+        .write_all(payload)
+        .map_err(|e| format!("TLS record body write: {e}"))?;
     Ok(())
 }
 
@@ -802,8 +910,16 @@ where
     let clen = identity.cert_der.len();
     let list_len = clen + 3;
     let mut cert_body = Vec::with_capacity(6 + clen);
-    cert_body.extend_from_slice(&[((list_len >> 16) & 0xFF) as u8, ((list_len >> 8) & 0xFF) as u8, (list_len & 0xFF) as u8]);
-    cert_body.extend_from_slice(&[((clen >> 16) & 0xFF) as u8, ((clen >> 8) & 0xFF) as u8, (clen & 0xFF) as u8]);
+    cert_body.extend_from_slice(&[
+        ((list_len >> 16) & 0xFF) as u8,
+        ((list_len >> 8) & 0xFF) as u8,
+        (list_len & 0xFF) as u8,
+    ]);
+    cert_body.extend_from_slice(&[
+        ((clen >> 16) & 0xFF) as u8,
+        ((clen >> 8) & 0xFF) as u8,
+        (clen & 0xFF) as u8,
+    ]);
     cert_body.extend_from_slice(&identity.cert_der);
     let cert_msg = wrap_handshake(11, &cert_body);
 
@@ -838,7 +954,9 @@ where
     flight.extend_from_slice(&ske_msg);
     flight.extend_from_slice(&shd_msg);
     write_tls_record(&mut stream, 22, &flight)?;
-    stream.flush().map_err(|e| format!("TLS flight flush: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("TLS flight flush: {e}"))?;
 
     // Read ClientKeyExchange, ChangeCipherSpec, ClientFinished
     let mut client_pub: Option<Vec<u8>> = None;
@@ -962,7 +1080,9 @@ where
     let sfin_enc = encrypt_record(s_seq, 22, &sfin_msg);
     s_seq += 1;
     write_tls_record(&mut stream, 22, &sfin_enc)?;
-    stream.flush().map_err(|e| format!("TLS finished flush: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("TLS finished flush: {e}"))?;
 
     // Read encrypted HTTP request
     let mut req_bytes = Vec::new();

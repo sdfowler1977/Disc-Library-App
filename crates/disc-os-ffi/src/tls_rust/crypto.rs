@@ -155,20 +155,82 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
-    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
-    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
-    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
-    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
 ];
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64) * 8;
     let mut msg = data.to_vec();
@@ -234,26 +296,86 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 const SHA512_K: [u64; 80] = [
-    0x428a_2f98_d728_ae22, 0x7137_4491_23ef_65cd, 0xb5c0_fbcf_ec4d_3b2f, 0xe9b5_dba5_8189_dbbc,
-    0x3956_c25b_f348_b538, 0x59f1_11f1_b605_d019, 0x923f_82a4_af19_4f9b, 0xab1c_5ed5_da6d_8118,
-    0xd807_aa98_a303_0242, 0x1283_5b01_4570_6fbe, 0x2431_85be_4ee4_b28c, 0x550c_7dc3_d5ff_b4e2,
-    0x72be_5d74_f27b_896f, 0x80de_b1fe_3b16_96b1, 0x9bdc_06a7_25c7_1235, 0xc19b_f174_cf69_2694,
-    0xe49b_69c1_9ef1_4ad2, 0xefbe_4786_384f_25e3, 0x0fc1_9dc6_8b8c_d5b5, 0x240c_a1cc_77ac_9c65,
-    0x2de9_2c6f_592b_0275, 0x4a74_84aa_6ea6_e483, 0x5cb0_a9dc_bd41_fbd4, 0x76f9_88da_8311_53b5,
-    0x983e_5152_ee66_dfab, 0xa831_c66d_2db4_3210, 0xb003_27c8_98fb_213f, 0xbf59_7fc7_beef_0ee4,
-    0xc6e0_0bf3_3da8_8fc2, 0xd5a7_9147_930a_a725, 0x06ca_6351_e003_826f, 0x1429_2967_0a0e_6e70,
-    0x27b7_0a85_46d2_2ffc, 0x2e1b_2138_5c26_c926, 0x4d2c_6dfc_5ac4_2aed, 0x5338_0d13_9d95_b3df,
-    0x650a_7354_8baf_63de, 0x766a_0abb_3c77_b2a8, 0x81c2_c92e_47ed_aee6, 0x9272_2c85_1482_353b,
-    0xa2bf_e8a1_4cf1_0364, 0xa81a_664b_bc42_3001, 0xc24b_8b70_d0f8_9791, 0xc76c_51a3_0654_be30,
-    0xd192_e819_d6ef_5218, 0xd699_0624_5565_a910, 0xf40e_3585_5771_202a, 0x106a_a070_32bb_d1b8,
-    0x19a4_c116_b8d2_d0c8, 0x1e37_6c08_5141_ab53, 0x2748_774c_df8e_eb99, 0x34b0_bcb5_e19b_48a8,
-    0x391c_0cb3_c5c9_5a63, 0x4ed8_aa4a_e341_8acb, 0x5b9c_ca4f_7763_e373, 0x682e_6ff3_d6b2_b8a3,
-    0x748f_82ee_5def_b2fc, 0x78a5_636f_4317_2f60, 0x84c8_7814_a1f0_ab72, 0x8cc7_0208_1a64_39ec,
-    0x90be_fffa_2363_1e28, 0xa450_6ceb_de82_bde9, 0xbef9_a3f7_b2c6_7915, 0xc671_78f2_e372_532b,
-    0xca27_3ece_ea26_619c, 0xd186_b8c7_21c0_c207, 0xeada_7dd6_cde0_eb1e, 0xf57d_4f7f_ee6e_d178,
-    0x06f0_67aa_7217_6fba, 0x0a63_7dc5_a2c8_98a6, 0x113f_9804_bef9_0dae, 0x1b71_0b35_131c_471b,
-    0x28db_77f5_2304_7d84, 0x32ca_ab7b_40c7_2493, 0x3c9e_be0a_15c9_bebc, 0x431d_67c4_9c10_0d4c,
-    0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
+    0x428a_2f98_d728_ae22,
+    0x7137_4491_23ef_65cd,
+    0xb5c0_fbcf_ec4d_3b2f,
+    0xe9b5_dba5_8189_dbbc,
+    0x3956_c25b_f348_b538,
+    0x59f1_11f1_b605_d019,
+    0x923f_82a4_af19_4f9b,
+    0xab1c_5ed5_da6d_8118,
+    0xd807_aa98_a303_0242,
+    0x1283_5b01_4570_6fbe,
+    0x2431_85be_4ee4_b28c,
+    0x550c_7dc3_d5ff_b4e2,
+    0x72be_5d74_f27b_896f,
+    0x80de_b1fe_3b16_96b1,
+    0x9bdc_06a7_25c7_1235,
+    0xc19b_f174_cf69_2694,
+    0xe49b_69c1_9ef1_4ad2,
+    0xefbe_4786_384f_25e3,
+    0x0fc1_9dc6_8b8c_d5b5,
+    0x240c_a1cc_77ac_9c65,
+    0x2de9_2c6f_592b_0275,
+    0x4a74_84aa_6ea6_e483,
+    0x5cb0_a9dc_bd41_fbd4,
+    0x76f9_88da_8311_53b5,
+    0x983e_5152_ee66_dfab,
+    0xa831_c66d_2db4_3210,
+    0xb003_27c8_98fb_213f,
+    0xbf59_7fc7_beef_0ee4,
+    0xc6e0_0bf3_3da8_8fc2,
+    0xd5a7_9147_930a_a725,
+    0x06ca_6351_e003_826f,
+    0x1429_2967_0a0e_6e70,
+    0x27b7_0a85_46d2_2ffc,
+    0x2e1b_2138_5c26_c926,
+    0x4d2c_6dfc_5ac4_2aed,
+    0x5338_0d13_9d95_b3df,
+    0x650a_7354_8baf_63de,
+    0x766a_0abb_3c77_b2a8,
+    0x81c2_c92e_47ed_aee6,
+    0x9272_2c85_1482_353b,
+    0xa2bf_e8a1_4cf1_0364,
+    0xa81a_664b_bc42_3001,
+    0xc24b_8b70_d0f8_9791,
+    0xc76c_51a3_0654_be30,
+    0xd192_e819_d6ef_5218,
+    0xd699_0624_5565_a910,
+    0xf40e_3585_5771_202a,
+    0x106a_a070_32bb_d1b8,
+    0x19a4_c116_b8d2_d0c8,
+    0x1e37_6c08_5141_ab53,
+    0x2748_774c_df8e_eb99,
+    0x34b0_bcb5_e19b_48a8,
+    0x391c_0cb3_c5c9_5a63,
+    0x4ed8_aa4a_e341_8acb,
+    0x5b9c_ca4f_7763_e373,
+    0x682e_6ff3_d6b2_b8a3,
+    0x748f_82ee_5def_b2fc,
+    0x78a5_636f_4317_2f60,
+    0x84c8_7814_a1f0_ab72,
+    0x8cc7_0208_1a64_39ec,
+    0x90be_fffa_2363_1e28,
+    0xa450_6ceb_de82_bde9,
+    0xbef9_a3f7_b2c6_7915,
+    0xc671_78f2_e372_532b,
+    0xca27_3ece_ea26_619c,
+    0xd186_b8c7_21c0_c207,
+    0xeada_7dd6_cde0_eb1e,
+    0xf57d_4f7f_ee6e_d178,
+    0x06f0_67aa_7217_6fba,
+    0x0a63_7dc5_a2c8_98a6,
+    0x113f_9804_bef9_0dae,
+    0x1b71_0b35_131c_471b,
+    0x28db_77f5_2304_7d84,
+    0x32ca_ab7b_40c7_2493,
+    0x3c9e_be0a_15c9_bebc,
+    0x431d_67c4_9c10_0d4c,
+    0x4cc5_d4be_cb3e_42b6,
+    0x597f_299c_fc65_7e2a,
+    0x5fcb_6fab_3ad6_faec,
+    0x6c44_198c_4a47_5817,
 ];
 
 fn sha512_core(mut h: [u64; 8], data: &[u8]) -> [u64; 8] {
@@ -323,10 +445,14 @@ fn sha512_core(mut h: [u64; 8], data: &[u8]) -> [u64; 8] {
 pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
     let h = sha512_core(
         [
-            0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507,
-            0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939,
-            0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511,
-            0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4,
+            0xcbbb_9d5d_c105_9ed8,
+            0x629a_292a_367c_d507,
+            0x9159_015a_3070_dd17,
+            0x152f_ecd8_f70e_5939,
+            0x6733_2667_ffc0_0b31,
+            0x8eb4_4a87_6858_1511,
+            0xdb0c_2e0d_64f9_8fa7,
+            0x47b5_481d_befa_4fa4,
         ],
         data,
     );
@@ -340,10 +466,14 @@ pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
 pub(crate) fn sha512(data: &[u8]) -> [u8; 64] {
     let h = sha512_core(
         [
-            0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b,
-            0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1,
-            0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f,
-            0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179,
+            0x6a09_e667_f3bc_c908,
+            0xbb67_ae85_84ca_a73b,
+            0x3c6e_f372_fe94_f82b,
+            0xa54f_f53a_5f1d_36f1,
+            0x510e_527f_ade6_82d1,
+            0x9b05_688c_2b3e_6c1f,
+            0x1f83_d9ab_fb41_bd6b,
+            0x5be0_cd19_137e_2179,
         ],
         data,
     );
@@ -443,25 +573,27 @@ pub(crate) fn tls12_prf(
 // ============================================================================
 
 const AES_SBOX: [u8; 256] = [
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ];
 
-const AES_RCON: [u8; 11] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+const AES_RCON: [u8; 11] = [
+    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
+];
 
 #[inline]
 fn xtime(x: u8) -> u8 {
@@ -526,9 +658,18 @@ impl AesCipher {
             }
             // ShiftRows
             let t = s;
-            s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-            s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-            s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+            s[1] = t[5];
+            s[5] = t[9];
+            s[9] = t[13];
+            s[13] = t[1];
+            s[2] = t[10];
+            s[6] = t[14];
+            s[10] = t[2];
+            s[14] = t[6];
+            s[3] = t[15];
+            s[7] = t[3];
+            s[11] = t[7];
+            s[15] = t[11];
             // MixColumns
             for c in 0..4 {
                 let i = 4 * c;
@@ -547,9 +688,18 @@ impl AesCipher {
             *b = AES_SBOX[*b as usize];
         }
         let t = s;
-        s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
-        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
-        s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+        s[1] = t[5];
+        s[5] = t[9];
+        s[9] = t[13];
+        s[13] = t[1];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[15];
+        s[7] = t[3];
+        s[11] = t[7];
+        s[15] = t[11];
         for i in 0..16 {
             s[i] ^= self.rk[self.rounds][i];
         }
@@ -596,7 +746,8 @@ fn ghash(h: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
 }
 
 fn inc32(counter: &mut [u8; 16]) {
-    let v = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
+    let v =
+        u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
     counter[12..16].copy_from_slice(&v.to_be_bytes());
 }
 
@@ -668,10 +819,14 @@ pub(crate) fn aes_gcm_decrypt(
 
 #[inline]
 fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]); s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]); s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]); s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]); s[b] = (s[b] ^ s[c]).rotate_left(7);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
 }
 
 fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
@@ -681,12 +836,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     state[2] = 0x7962_2d32;
     state[3] = 0x6b20_6574;
     for i in 0..8 {
-        state[4 + i] = u32::from_le_bytes([
-            key[4 * i],
-            key[4 * i + 1],
-            key[4 * i + 2],
-            key[4 * i + 3],
-        ]);
+        state[4 + i] =
+            u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
     }
     state[12] = counter;
     for i in 0..3 {
@@ -808,20 +959,40 @@ fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     }
 
     // Full carry + conditional subtraction of p = 2^130 - 5
-    let mut c = h1 >> 26; h1 &= 0x03ff_ffff;
-    h2 += c; c = h2 >> 26; h2 &= 0x03ff_ffff;
-    h3 += c; c = h3 >> 26; h3 &= 0x03ff_ffff;
-    h4 += c; c = h4 >> 26; h4 &= 0x03ff_ffff;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x03ff_ffff;
+    let mut c = h1 >> 26;
+    h1 &= 0x03ff_ffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x03ff_ffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x03ff_ffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x03ff_ffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x03ff_ffff;
     h1 += c;
 
-    let mut g0 = h0.wrapping_add(5); c = g0 >> 26; g0 &= 0x03ff_ffff;
-    let mut g1 = h1.wrapping_add(c); c = g1 >> 26; g1 &= 0x03ff_ffff;
-    let mut g2 = h2.wrapping_add(c); c = g2 >> 26; g2 &= 0x03ff_ffff;
-    let mut g3 = h3.wrapping_add(c); c = g3 >> 26; g3 &= 0x03ff_ffff;
+    let mut g0 = h0.wrapping_add(5);
+    c = g0 >> 26;
+    g0 &= 0x03ff_ffff;
+    let mut g1 = h1.wrapping_add(c);
+    c = g1 >> 26;
+    g1 &= 0x03ff_ffff;
+    let mut g2 = h2.wrapping_add(c);
+    c = g2 >> 26;
+    g2 &= 0x03ff_ffff;
+    let mut g3 = h3.wrapping_add(c);
+    c = g3 >> 26;
+    g3 &= 0x03ff_ffff;
     let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
     let mask = (g4 >> 63).wrapping_sub(1);
-    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask;
+    g0 &= mask;
+    g1 &= mask;
+    g2 &= mask;
+    g3 &= mask;
     let nmask = !mask;
     h0 = (h0 & nmask) | g0;
     h1 = (h1 & nmask) | g1;
@@ -896,9 +1067,7 @@ impl Fe25519 {
     const ONE: Self = Self([1, 0, 0, 0, 0]);
 
     fn from_bytes(b: &[u8; 32]) -> Self {
-        let load = |off: usize| -> u64 {
-            u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
-        };
+        let load = |off: usize| -> u64 { u64::from_le_bytes(b[off..off + 8].try_into().unwrap()) };
         let l0 = load(0) & MASK51;
         let l1 = (load(6) >> 3) & MASK51;
         let l2 = (load(12) >> 6) & MASK51;
@@ -911,11 +1080,21 @@ impl Fe25519 {
         let mut h = self.0;
         // Full carry reduction
         for _ in 0..2 {
-            let c0 = h[0] >> 51; h[0] &= MASK51; h[1] += c0;
-            let c1 = h[1] >> 51; h[1] &= MASK51; h[2] += c1;
-            let c2 = h[2] >> 51; h[2] &= MASK51; h[3] += c2;
-            let c3 = h[3] >> 51; h[3] &= MASK51; h[4] += c3;
-            let c4 = h[4] >> 51; h[4] &= MASK51; h[0] += c4 * 19;
+            let c0 = h[0] >> 51;
+            h[0] &= MASK51;
+            h[1] += c0;
+            let c1 = h[1] >> 51;
+            h[1] &= MASK51;
+            h[2] += c1;
+            let c2 = h[2] >> 51;
+            h[2] &= MASK51;
+            h[3] += c2;
+            let c3 = h[3] >> 51;
+            h[3] &= MASK51;
+            h[4] += c3;
+            let c4 = h[4] >> 51;
+            h[4] &= MASK51;
+            h[0] += c4 * 19;
         }
         // Conditional subtract p = 2^255 - 19
         let mut q = (h[0] + 19) >> 51;
@@ -924,10 +1103,18 @@ impl Fe25519 {
         q = (h[3] + q) >> 51;
         q = (h[4] + q) >> 51;
         h[0] += 19 * q;
-        let c0 = h[0] >> 51; h[0] &= MASK51; h[1] += c0;
-        let c1 = h[1] >> 51; h[1] &= MASK51; h[2] += c1;
-        let c2 = h[2] >> 51; h[2] &= MASK51; h[3] += c2;
-        let c3 = h[3] >> 51; h[3] &= MASK51; h[4] += c3;
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
+        let c1 = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c1;
+        let c2 = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c2;
+        let c3 = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c3;
         h[4] &= MASK51;
 
         let mut out = [0u8; 32];
@@ -989,12 +1176,24 @@ impl Fe25519 {
         let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
         let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
 
-        let c0 = t0 >> 51; t0 &= u128::from(MASK51); t1 += c0;
-        let c1 = t1 >> 51; t1 &= u128::from(MASK51); t2 += c1;
-        let c2 = t2 >> 51; t2 &= u128::from(MASK51); t3 += c2;
-        let c3 = t3 >> 51; t3 &= u128::from(MASK51); t4 += c3;
-        let c4 = t4 >> 51; t4 &= u128::from(MASK51); t0 += c4 * 19;
-        let c0b = t0 >> 51; t0 &= u128::from(MASK51); t1 += c0b;
+        let c0 = t0 >> 51;
+        t0 &= u128::from(MASK51);
+        t1 += c0;
+        let c1 = t1 >> 51;
+        t1 &= u128::from(MASK51);
+        t2 += c1;
+        let c2 = t2 >> 51;
+        t2 &= u128::from(MASK51);
+        t3 += c2;
+        let c3 = t3 >> 51;
+        t3 &= u128::from(MASK51);
+        t4 += c3;
+        let c4 = t4 >> 51;
+        t4 &= u128::from(MASK51);
+        t0 += c4 * 19;
+        let c0b = t0 >> 51;
+        t0 &= u128::from(MASK51);
+        t1 += c0b;
         Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64])
     }
 
@@ -1009,12 +1208,24 @@ impl Fe25519 {
         let mut t2 = u128::from(self.0[2]) * A24;
         let mut t3 = u128::from(self.0[3]) * A24;
         let mut t4 = u128::from(self.0[4]) * A24;
-        let c0 = t0 >> 51; t0 &= u128::from(MASK51); t1 += c0;
-        let c1 = t1 >> 51; t1 &= u128::from(MASK51); t2 += c1;
-        let c2 = t2 >> 51; t2 &= u128::from(MASK51); t3 += c2;
-        let c3 = t3 >> 51; t3 &= u128::from(MASK51); t4 += c3;
-        let c4 = t4 >> 51; t4 &= u128::from(MASK51); t0 += c4 * 19;
-        let c0b = t0 >> 51; t0 &= u128::from(MASK51); t1 += c0b;
+        let c0 = t0 >> 51;
+        t0 &= u128::from(MASK51);
+        t1 += c0;
+        let c1 = t1 >> 51;
+        t1 &= u128::from(MASK51);
+        t2 += c1;
+        let c2 = t2 >> 51;
+        t2 &= u128::from(MASK51);
+        t3 += c2;
+        let c3 = t3 >> 51;
+        t3 &= u128::from(MASK51);
+        t4 += c3;
+        let c4 = t4 >> 51;
+        t4 &= u128::from(MASK51);
+        t0 += c4 * 19;
+        let c0b = t0 >> 51;
+        t0 &= u128::from(MASK51);
+        t1 += c0b;
         Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64])
     }
 
@@ -1141,7 +1352,10 @@ impl BigUint {
     }
 
     pub(crate) fn from_be_bytes(bytes: &[u8]) -> Self {
-        let stripped = bytes.iter().position(|&b| b != 0).map_or(&[][..], |i| &bytes[i..]);
+        let stripped = bytes
+            .iter()
+            .position(|&b| b != 0)
+            .map_or(&[][..], |i| &bytes[i..]);
         if stripped.is_empty() {
             return Self::zero();
         }
@@ -1304,7 +1518,10 @@ pub(crate) struct MontCtx {
 
 impl MontCtx {
     pub(crate) fn new(modulus: &BigUint) -> Result<Self, String> {
-        if modulus.is_zero() || modulus.is_even() || modulus.cmp_val(&BigUint::one()) != Ordering::Greater {
+        if modulus.is_zero()
+            || modulus.is_even()
+            || modulus.cmp_val(&BigUint::one()) != Ordering::Greater
+        {
             return Err("Montgomery modulus must be odd and > 1".into());
         }
         let k = modulus.limbs.len();
@@ -1406,7 +1623,9 @@ impl MontCtx {
     }
 
     pub(crate) fn to_mont(&self, val: &BigUint) -> Vec<u64> {
-        let n_big = BigUint { limbs: self.n.clone() };
+        let n_big = BigUint {
+            limbs: self.n.clone(),
+        };
         let reduced = if val.cmp_val(&n_big) != Ordering::Less {
             val.rem(&n_big)
         } else {
@@ -1489,7 +1708,9 @@ impl MontCtx {
 
     /// Fermat modular inverse `a^(p - 2) mod p` (in Montgomery domain) for prime `p`.
     pub(crate) fn mont_inv_prime(&self, a_mont: &[u64]) -> Vec<u64> {
-        let p = BigUint { limbs: self.n.clone() };
+        let p = BigUint {
+            limbs: self.n.clone(),
+        };
         let exp = p.sub_val(&BigUint::from_u64(2));
         self.mont_pow(a_mont, &exp)
     }
@@ -1529,58 +1750,86 @@ impl EcCurve {
         match self {
             EcCurve::P256 => {
                 let p = BigUint::from_be_bytes(&[
-                    0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-                    0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+                    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                 ]);
                 let n = BigUint::from_be_bytes(&[
-                    0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-                    0xbc,0xe6,0xfa,0xad,0xa7,0x17,0x9e,0x84,0xf3,0xb9,0xca,0xc2,0xfc,0x63,0x25,0x51,
+                    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9,
+                    0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
                 ]);
                 let b = BigUint::from_be_bytes(&[
-                    0x5a,0xc6,0x35,0xd8,0xaa,0x3a,0x93,0xe7,0xb3,0xeb,0xbd,0x55,0x76,0x98,0x86,0xbc,
-                    0x65,0x1d,0x06,0xb0,0xcc,0x53,0xb0,0xf6,0x3b,0xce,0x3c,0x3e,0x27,0xd2,0x60,0x4b,
+                    0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55, 0x76,
+                    0x98, 0x86, 0xbc, 0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6, 0x3b, 0xce,
+                    0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b,
                 ]);
                 let gx = BigUint::from_be_bytes(&[
-                    0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
-                    0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96,
+                    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
+                    0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1,
+                    0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
                 ]);
                 let gy = BigUint::from_be_bytes(&[
-                    0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,
-                    0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5,
+                    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c,
+                    0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6,
+                    0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
                 ]);
                 let p_ctx = MontCtx::new(&p).unwrap();
                 let n_ctx = MontCtx::new(&n).unwrap();
-                CurveParams { coord_len: 32, p, n, b, gx, gy, p_ctx, n_ctx }
+                CurveParams {
+                    coord_len: 32,
+                    p,
+                    n,
+                    b,
+                    gx,
+                    gy,
+                    p_ctx,
+                    n_ctx,
+                }
             }
             EcCurve::P384 => {
                 let p = BigUint::from_be_bytes(&[
-                    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-                    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,
-                    0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
                 ]);
                 let n = BigUint::from_be_bytes(&[
-                    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-                    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xc7,0x63,0x4d,0x81,0xf4,0x37,0x2d,0xdf,
-                    0x58,0x1a,0x0d,0xb2,0x48,0xb0,0xa7,0x7a,0xec,0xec,0x19,0x6a,0xcc,0xc5,0x29,0x73,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63,
+                    0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7,
+                    0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
                 ]);
                 let b = BigUint::from_be_bytes(&[
-                    0xb3,0x31,0x2f,0xa7,0xe2,0x3e,0xe7,0xe4,0x98,0x8e,0x05,0x6b,0xe3,0xf8,0x2d,0x19,
-                    0x18,0x1d,0x9c,0x6e,0xfe,0x81,0x41,0x12,0x03,0x14,0x08,0x8f,0x50,0x13,0x87,0x5a,
-                    0xc6,0x56,0x39,0x8d,0x8a,0x2e,0xd1,0x9d,0x2a,0x85,0xc8,0xed,0xd3,0xec,0x2a,0xef,
+                    0xb3, 0x31, 0x2f, 0xa7, 0xe2, 0x3e, 0xe7, 0xe4, 0x98, 0x8e, 0x05, 0x6b, 0xe3,
+                    0xf8, 0x2d, 0x19, 0x18, 0x1d, 0x9c, 0x6e, 0xfe, 0x81, 0x41, 0x12, 0x03, 0x14,
+                    0x08, 0x8f, 0x50, 0x13, 0x87, 0x5a, 0xc6, 0x56, 0x39, 0x8d, 0x8a, 0x2e, 0xd1,
+                    0x9d, 0x2a, 0x85, 0xc8, 0xed, 0xd3, 0xec, 0x2a, 0xef,
                 ]);
                 let gx = BigUint::from_be_bytes(&[
-                    0xaa,0x87,0xca,0x22,0xbe,0x8b,0x05,0x37,0x8e,0xb1,0xc7,0x1e,0xf3,0x20,0xad,0x74,
-                    0x6e,0x1d,0x3b,0x62,0x8b,0xa7,0x9b,0x98,0x59,0xf7,0x41,0xe0,0x82,0x54,0x2a,0x38,
-                    0x55,0x02,0xf2,0x5d,0xbf,0x55,0x29,0x6c,0x3a,0x54,0x5e,0x38,0x72,0x76,0x0a,0xb7,
+                    0xaa, 0x87, 0xca, 0x22, 0xbe, 0x8b, 0x05, 0x37, 0x8e, 0xb1, 0xc7, 0x1e, 0xf3,
+                    0x20, 0xad, 0x74, 0x6e, 0x1d, 0x3b, 0x62, 0x8b, 0xa7, 0x9b, 0x98, 0x59, 0xf7,
+                    0x41, 0xe0, 0x82, 0x54, 0x2a, 0x38, 0x55, 0x02, 0xf2, 0x5d, 0xbf, 0x55, 0x29,
+                    0x6c, 0x3a, 0x54, 0x5e, 0x38, 0x72, 0x76, 0x0a, 0xb7,
                 ]);
                 let gy = BigUint::from_be_bytes(&[
-                    0x36,0x17,0xde,0x4a,0x96,0x26,0x2c,0x6f,0x5d,0x9e,0x98,0xbf,0x92,0x92,0xdc,0x29,
-                    0xf8,0xf4,0x1d,0xbd,0x28,0x9a,0x14,0x7c,0xe9,0xda,0x31,0x13,0xb5,0xf0,0xb8,0xc0,
-                    0x0a,0x60,0xb1,0xce,0x1d,0x7e,0x81,0x9d,0x7a,0x43,0x1d,0x7c,0x90,0xea,0x0e,0x5f,
+                    0x36, 0x17, 0xde, 0x4a, 0x96, 0x26, 0x2c, 0x6f, 0x5d, 0x9e, 0x98, 0xbf, 0x92,
+                    0x92, 0xdc, 0x29, 0xf8, 0xf4, 0x1d, 0xbd, 0x28, 0x9a, 0x14, 0x7c, 0xe9, 0xda,
+                    0x31, 0x13, 0xb5, 0xf0, 0xb8, 0xc0, 0x0a, 0x60, 0xb1, 0xce, 0x1d, 0x7e, 0x81,
+                    0x9d, 0x7a, 0x43, 0x1d, 0x7c, 0x90, 0xea, 0x0e, 0x5f,
                 ]);
                 let p_ctx = MontCtx::new(&p).unwrap();
                 let n_ctx = MontCtx::new(&n).unwrap();
-                CurveParams { coord_len: 48, p, n, b, gx, gy, p_ctx, n_ctx }
+                CurveParams {
+                    coord_len: 48,
+                    p,
+                    n,
+                    b,
+                    gx,
+                    gy,
+                    p_ctx,
+                    n_ctx,
+                }
             }
         }
     }
@@ -1596,7 +1845,12 @@ struct JacPoint {
 
 impl JacPoint {
     fn infinity(k: usize) -> Self {
-        Self { x: vec![0; k], y: vec![0; k], z: vec![0; k], inf: true }
+        Self {
+            x: vec![0; k],
+            y: vec![0; k],
+            z: vec![0; k],
+            inf: true,
+        }
     }
 
     fn from_affine(ctx: &MontCtx, x: &BigUint, y: &BigUint) -> Self {
@@ -1644,7 +1898,10 @@ fn ec_double(ctx: &MontCtx, p: &JacPoint) -> JacPoint {
 
     // Z3 = (Y + Z)^2 - gamma - delta
     let y_plus_z = ctx.add_mont(&p.y, &p.z);
-    let z3 = ctx.sub_mont(&ctx.sub_mont(&ctx.mont_mul(&y_plus_z, &y_plus_z), &gamma), &delta);
+    let z3 = ctx.sub_mont(
+        &ctx.sub_mont(&ctx.mont_mul(&y_plus_z, &y_plus_z), &gamma),
+        &delta,
+    );
 
     // Y3 = alpha * (4*beta - X3) - 8*gamma^2
     let gamma2 = ctx.mont_mul(&gamma, &gamma);
@@ -1652,7 +1909,12 @@ fn ec_double(ctx: &MontCtx, p: &JacPoint) -> JacPoint {
     let g4 = ctx.add_mont(&g2, &g2);
     let g8 = ctx.add_mont(&g4, &g4);
     let y3 = ctx.sub_mont(&ctx.mont_mul(&alpha, &ctx.sub_mont(&beta4, &x3)), &g8);
-    JacPoint { x: x3, y: y3, z: z3, inf: false }
+    JacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+        inf: false,
+    }
 }
 
 fn ec_add(ctx: &MontCtx, p: &JacPoint, q: &JacPoint) -> JacPoint {
@@ -1687,7 +1949,12 @@ fn ec_add(ctx: &MontCtx, p: &JacPoint, q: &JacPoint) -> JacPoint {
         &ctx.mont_mul(&s1, &hhh),
     );
     let z3 = ctx.mont_mul(&ctx.mont_mul(&p.z, &q.z), &h);
-    JacPoint { x: x3, y: y3, z: z3, inf: false }
+    JacPoint {
+        x: x3,
+        y: y3,
+        z: z3,
+        inf: false,
+    }
 }
 
 fn ec_scalar_mul(ctx: &MontCtx, base: &JacPoint, scalar: &BigUint) -> JacPoint {
@@ -1720,7 +1987,9 @@ fn ec_parse_uncompressed(params: &CurveParams, bytes: &[u8]) -> Result<JacPoint,
     let x2 = params.p_ctx.mont_mul(&xm, &xm);
     let x3 = params.p_ctx.mont_mul(&x2, &xm);
     let three_x = params.p_ctx.add_mont(&params.p_ctx.add_mont(&xm, &xm), &xm);
-    let rhs = params.p_ctx.add_mont(&params.p_ctx.sub_mont(&x3, &three_x), &bm);
+    let rhs = params
+        .p_ctx
+        .add_mont(&params.p_ctx.sub_mont(&x3, &three_x), &bm);
     if lhs != rhs {
         return Err("EC point is not on the curve".into());
     }
@@ -1801,8 +2070,12 @@ pub(crate) fn ecdsa_verify_der(
     let w_mont = params.n_ctx.mont_inv_prime(&s_mont);
     let z_mont = params.n_ctx.to_mont(&z);
     let r_mont = params.n_ctx.to_mont(&r);
-    let u1 = params.n_ctx.from_mont(&params.n_ctx.mont_mul(&z_mont, &w_mont));
-    let u2 = params.n_ctx.from_mont(&params.n_ctx.mont_mul(&r_mont, &w_mont));
+    let u1 = params
+        .n_ctx
+        .from_mont(&params.n_ctx.mont_mul(&z_mont, &w_mont));
+    let u2 = params
+        .n_ctx
+        .from_mont(&params.n_ctx.mont_mul(&r_mont, &w_mont));
 
     let g = JacPoint::from_affine(&params.p_ctx, &params.gx, &params.gy);
     let p1 = ec_scalar_mul(&params.p_ctx, &g, &u1);
@@ -1899,7 +2172,8 @@ pub(crate) fn rsa_pkcs1_verify(
     let digest = hash_alg.digest(message);
     let prefix: &[u8] = match hash_alg {
         HashAlg::Sha1 => &[
-            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
         ],
         HashAlg::Sha256 => &[
             0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
@@ -2137,8 +2411,10 @@ mod tests {
         let (ct, tag) = aes_gcm_encrypt(&key, &iv, &aad, &pt).unwrap();
         assert_eq!(
             ct,
-            hex("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
-                 21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091")
+            hex(
+                "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+                 21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+            )
         );
         assert_eq!(tag.to_vec(), hex("5bc94fbc3221a5db94fae95ae7121a47"));
         assert_eq!(aes_gcm_decrypt(&key, &iv, &aad, &ct, &tag).unwrap(), pt);
@@ -2148,11 +2424,16 @@ mod tests {
         let (ct2, tag2) = aes_gcm_encrypt(&key256, &iv, &aad, &pt).unwrap();
         assert_eq!(
             ct2,
-            hex("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
-                 8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662")
+            hex(
+                "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+                 8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+            )
         );
         assert_eq!(tag2.to_vec(), hex("76fc6ece0f4e1768cddf8853bb2d551b"));
-        assert_eq!(aes_gcm_decrypt(&key256, &iv, &aad, &ct2, &tag2).unwrap(), pt);
+        assert_eq!(
+            aes_gcm_decrypt(&key256, &iv, &aad, &ct2, &tag2).unwrap(),
+            pt
+        );
     }
 
     #[test]
@@ -2166,20 +2447,26 @@ mod tests {
         let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, pt);
         assert_eq!(
             ct,
-            hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+            hex(
+                "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
                  3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
                  92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
-                 3ff4def08e4b7a9de576d26586cec64b6116")
+                 3ff4def08e4b7a9de576d26586cec64b6116"
+            )
         );
         assert_eq!(tag.to_vec(), hex("1ae10b594f09e26a7e902ecbd0600691"));
-        assert_eq!(chacha20_poly1305_decrypt(&key, &nonce, &aad, &ct, &tag).unwrap(), pt);
+        assert_eq!(
+            chacha20_poly1305_decrypt(&key, &nonce, &aad, &ct, &tag).unwrap(),
+            pt
+        );
     }
 
     #[test]
     fn x25519_matches_rfc7748_vector() {
-        let scalar: [u8; 32] = hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
-            .try_into()
-            .unwrap();
+        let scalar: [u8; 32] =
+            hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+                .try_into()
+                .unwrap();
         let u: [u8; 32] = hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
             .try_into()
             .unwrap();

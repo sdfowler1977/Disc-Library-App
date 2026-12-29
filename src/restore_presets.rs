@@ -39,7 +39,7 @@ use crate::media_pipeline::mpeg2::Mpeg2Reader;
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::source::{self, SourceKind};
 use crate::media_pipeline::types::{MarkerSpan, MemoryPolicy};
-use crate::media_pipeline::{PictureState, prepare};
+use crate::media_pipeline::{prepare, PictureState};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -1071,7 +1071,9 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
                     return Some(json!({"error": "Duplicate option --class"}).to_string());
                 }
                 let Some(raw) = a.get(idx + 1) else {
-                    return Some(json!({"error": "Provide a material class after --class"}).to_string());
+                    return Some(
+                        json!({"error": "Provide a material class after --class"}).to_string(),
+                    );
                 };
                 match SourceClass::parse(raw) {
                     Some(parsed) => class_override = Some(parsed),
@@ -1088,7 +1090,9 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
                     return Some(json!({"error": "Duplicate option --resampler"}).to_string());
                 }
                 let Some(raw) = a.get(idx + 1) else {
-                    return Some(json!({"error": "Provide a resampler after --resampler"}).to_string());
+                    return Some(
+                        json!({"error": "Provide a resampler after --resampler"}).to_string(),
+                    );
                 };
                 match Resampler::parse(raw) {
                     Some(parsed) => resampler_override = Some(parsed),
@@ -1190,7 +1194,7 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
         }
         _ => json!({
             "error": "A plan takes a preset id, a source width, a source height \
-and an optional output height"
+        and an optional output height"
         }),
     };
     if let Some(recipe) = answer.get_mut("recipe").and_then(Value::as_object_mut) {
@@ -1560,7 +1564,12 @@ pub fn load_custom_presets() -> R<Vec<OwnedPreset>> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("Cannot read custom presets {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "Cannot read custom presets {}: {e}",
+                path.display()
+            ))
+        }
     };
     let doc: Value = serde_json::from_str(&text)
         .map_err(|e| format!("Invalid custom presets file {}: {e}", path.display()))?;
@@ -1643,7 +1652,10 @@ fn save_custom_presets(presets: &[OwnedPreset]) -> R<()> {
             }
         }
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Cannot save custom presets {}: {err}", path.display()));
+        return Err(format!(
+            "Cannot save custom presets {}: {err}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -1728,8 +1740,9 @@ fn parse_recipe_value(value: &Value, base: Recipe) -> R<Recipe> {
     }
     if let Some(v) = obj.get("resampler") {
         let s = v.as_str().ok_or("recipe.resampler must be a string")?;
-        recipe.resampler = Resampler::parse(s)
-            .ok_or_else(|| format!("Unknown resampler {s:?}; expected cubic, bicubic, or lanczos3"))?;
+        recipe.resampler = Resampler::parse(s).ok_or_else(|| {
+            format!("Unknown resampler {s:?}; expected cubic, bicubic, or lanczos3")
+        })?;
     }
     if let Some(v) = obj.get("field_policy") {
         let s = v.as_str().ok_or("recipe.field_policy must be a string")?;
@@ -1793,9 +1806,8 @@ fn parse_custom_preset_value(
             }
             BaseResolutionMode::BestEffortAny => resolve_any_preset(base_id)?,
             BaseResolutionMode::RequireResolvable => {
-                let parent = resolve_any_preset(base_id)?.ok_or_else(|| {
-                    format!("The catalog has no preset {base_id} for based_on")
-                })?;
+                let parent = resolve_any_preset(base_id)?
+                    .ok_or_else(|| format!("The catalog has no preset {base_id} for based_on"))?;
                 Some(parent)
             }
         }
@@ -1865,9 +1877,7 @@ fn parse_custom_preset_value(
     };
     let max_height = match obj.get("max_height") {
         Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or("max_height must be a positive integer")?;
+            let n = v.as_u64().ok_or("max_height must be a positive integer")?;
             if n < u64::from(MIN_DIM) || n > u64::from(MAX_TARGET_HEIGHT) {
                 return Err(format!(
                     "max_height must be between {MIN_DIM} and {MAX_TARGET_HEIGHT}"
@@ -2113,9 +2123,7 @@ fn list_operation(registry: &Registry) -> R<Value> {
 /// `duplicate`, `delete`, `import`, `export`).
 pub fn operation_action(action: &str, fields: &Value, config: &Path) -> R<Value> {
     if action.len() > MAX_ACTION_LEN {
-        return Err(format!(
-            "The action field exceeds {MAX_ACTION_LEN} bytes"
-        ));
+        return Err(format!("The action field exceeds {MAX_ACTION_LEN} bytes"));
     }
     match action {
         "list" => list_operation(&Registry::read(config)?),
@@ -2213,12 +2221,16 @@ fn geometry_plan_operation(fields: &Value, registry: &Registry) -> R<Value> {
                     "The default_preset field exceeds {MAX_PRESET_ID_LEN} bytes"
                 ));
             }
-            if text.is_empty() { None } else { Some(text) }
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
         }
     };
     let answer = if let Some(id) = preset_id_field(fields)? {
-        let preset = resolve_any_preset(id)?
-            .ok_or_else(|| format!("The catalog has no preset {id}"))?;
+        let preset =
+            resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?;
         plan_value_owned(&preset, sw, sh, requested, ask, registry)
     } else if let Some(default_id) = default_preset {
         let preset = resolve_any_preset(default_id)?
@@ -2243,8 +2255,8 @@ fn geometry_plan_operation(fields: &Value, registry: &Registry) -> R<Value> {
 /// The `show` action: one built-in or custom preset in full, with AI availability.
 fn show_operation(fields: &Value, registry: &Registry) -> R<Value> {
     let id = preset_id_field(fields)?.ok_or("Name the preset with id or preset")?;
-    let preset = resolve_any_preset(id)?
-        .ok_or_else(|| format!("The catalog has no preset {id}"))?;
+    let preset =
+        resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?;
     let mut answer = preset.describe_json();
     answer["ai"] = ai_block(registry);
     Ok(answer)
@@ -2264,8 +2276,7 @@ fn status_operation(fields: &Value, registry: &Registry) -> R<Value> {
     let target_height = optional_u32(fields, "target_height")?.unwrap_or(0);
     let customs = load_custom_presets().unwrap_or_default();
     let resolves = !default_preset.is_empty()
-        && (by_id(&default_preset).is_some()
-            || customs.iter().any(|p| p.id == default_preset));
+        && (by_id(&default_preset).is_some() || customs.iter().any(|p| p.id == default_preset));
     Ok(json!({
         "operation": "restore_presets",
         "actions": ACTIONS,
@@ -2407,12 +2418,7 @@ fn clear_deleted_default_preset(deleted_id: &str) -> R<bool> {
             if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw_blob) {
                 let mut blob_changed = false;
                 for field in ["default_preset", "preset"] {
-                    if map
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        == Some(deleted_id)
-                    {
+                    if map.get(field).and_then(Value::as_str).map(str::trim) == Some(deleted_id) {
                         map.remove(field);
                         blob_changed = true;
                     }
@@ -2446,11 +2452,10 @@ fn clear_deleted_default_preset(deleted_id: &str) -> R<bool> {
 
 /// Delete a user-authored custom preset (built-in catalog presets are protected).
 fn delete_preset_operation(fields: &Value) -> R<Value> {
-    let id = preset_id_field(fields)?.ok_or("Name the custom preset to delete with id or preset")?;
+    let id =
+        preset_id_field(fields)?.ok_or("Name the custom preset to delete with id or preset")?;
     if by_id(id).is_some() {
-        return Err(format!(
-            "Built-in preset {id} cannot be deleted"
-        ));
+        return Err(format!("Built-in preset {id} cannot be deleted"));
     }
     let mut customs = load_custom_presets()?;
     let before = customs.len();
@@ -2472,8 +2477,8 @@ fn delete_preset_operation(fields: &Value) -> R<Value> {
 /// new JSON file (when `output` is supplied) or inline JSON document.
 fn export_preset_operation(fields: &Value) -> R<Value> {
     let exported: Vec<Value> = if let Some(id) = preset_id_field(fields)? {
-        let preset = resolve_any_preset(id)?
-            .ok_or_else(|| format!("The catalog has no preset {id}"))?;
+        let preset =
+            resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?;
         vec![preset.describe_json()]
     } else {
         load_custom_presets()?
@@ -2654,7 +2659,10 @@ fn source_profile(source: &Path) -> R<crate::media_pipeline::profile::Profile> {
     let profile = crate::media_pipeline::profile::profile(source)
         .map_err(|e| format!("Cannot read the source {}: {e}", source.display()))?;
     if profile.width == 0 || profile.height == 0 {
-        return Err(format!("The source {} carries no picture", source.display()));
+        return Err(format!(
+            "The source {} carries no picture",
+            source.display()
+        ));
     }
     Ok(profile)
 }
@@ -3105,7 +3113,10 @@ fn read_source_auxiliary(
             for (id, bytes) in audio_raw {
                 let (mut track, num) = if (0xC0..=0xDF).contains(&id) {
                     let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
-                    (Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples), id - 0xC0 + 1)
+                    (
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples),
+                        id - 0xC0 + 1,
+                    )
                 } else {
                     let pcm = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
                     let frames = pcm.planes.first().map_or(0, Vec::len);
@@ -3115,7 +3126,10 @@ fn read_source_auxiliary(
                             samples.push(f32::from(plane[idx]) / 32768.0);
                         }
                     }
-                    (Soundtrack::new(pcm.sample_rate, pcm.channels, samples), id - 0x80 + 1)
+                    (
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, samples),
+                        id - 0x80 + 1,
+                    )
                 };
                 track.name = format!("Sound {num}");
                 track.language = crate::footage::dvd_language(source, id).unwrap_or(*b"und");
@@ -3123,7 +3137,11 @@ fn read_source_auxiliary(
             }
             audio.sort_by_key(|t| if t.language == *b"eng" { 0 } else { 1 });
             Ok(SourceAuxiliary {
-                fps: if info.fps.0 > 0 && info.fps.1 > 0 { info.fps } else { (25, 1) },
+                fps: if info.fps.0 > 0 && info.fps.1 > 0 {
+                    info.fps
+                } else {
+                    (25, 1)
+                },
                 total_frames: None,
                 audio,
                 subtitles: Vec::new(),
@@ -3135,7 +3153,11 @@ fn read_source_auxiliary(
         SourceKind::Mpeg2Elementary => {
             let info = source::probe(source)?;
             Ok(SourceAuxiliary {
-                fps: if info.fps.0 > 0 && info.fps.1 > 0 { info.fps } else { (25, 1) },
+                fps: if info.fps.0 > 0 && info.fps.1 > 0 {
+                    info.fps
+                } else {
+                    (25, 1)
+                },
                 total_frames: None,
                 audio: Vec::new(),
                 subtitles: Vec::new(),
@@ -3147,10 +3169,14 @@ fn read_source_auxiliary(
         SourceKind::Matroska => {
             let chapters = crate::media_pipeline::containers::read_matroska_chapters(source)
                 .unwrap_or_default();
-            let total_frames = crate::media_pipeline::containers::count_matroska_video_frames(source)
-                .ok()
-                .filter(|&n| n > 0);
-            let fps = profile.frame_rate.filter(|(n, d)| *n > 0 && *d > 0).unwrap_or((25, 1));
+            let total_frames =
+                crate::media_pipeline::containers::count_matroska_video_frames(source)
+                    .ok()
+                    .filter(|&n| n > 0);
+            let fps = profile
+                .frame_rate
+                .filter(|(n, d)| *n > 0 && *d > 0)
+                .unwrap_or((25, 1));
             Ok(SourceAuxiliary {
                 fps,
                 total_frames,
@@ -3162,7 +3188,10 @@ fn read_source_auxiliary(
             })
         }
         _ => {
-            let fps = profile.frame_rate.filter(|(n, d)| *n > 0 && *d > 0).unwrap_or((25, 1));
+            let fps = profile
+                .frame_rate
+                .filter(|(n, d)| *n > 0 && *d > 0)
+                .unwrap_or((25, 1));
             Ok(SourceAuxiliary {
                 fps,
                 total_frames: None,
@@ -3515,10 +3544,7 @@ pub fn apply_operation_with_control(
 
     let mut sink: Option<ContainerMediaSink> = None;
     let create_sink = |aux_ref: &SourceAuxiliary, fps_out: (u32, u32)| -> R<ContainerMediaSink> {
-        let primary_audio = aux_ref
-            .audio
-            .first()
-            .map(|t| (t.sample_rate, t.channels));
+        let primary_audio = aux_ref.audio.first().map(|t| (t.sample_rate, t.channels));
         let mut options = ContainerEncodeOptions::basic_default(
             container,
             built.ow as usize,
@@ -3759,7 +3785,10 @@ pub fn apply_operation_with_control(
         Some(s) => s,
         None => {
             let _ = std::fs::remove_file(&output);
-            return Err(format!("The source {} carries no pictures", source.display()));
+            return Err(format!(
+                "The source {} carries no pictures",
+                source.display()
+            ));
         }
     };
 
@@ -3780,7 +3809,9 @@ pub fn apply_operation_with_control(
         }
     }
 
-    let final_fps = deferred_aux_snapshot.as_ref().map_or(output_fps, |(_, f)| *f);
+    let final_fps = deferred_aux_snapshot
+        .as_ref()
+        .map_or(output_fps, |(_, f)| *f);
     let extra_carried = sink.extra_audio_tracks_carried();
     let subtitles_carried = sink.subtitles_carried();
     let chapters_carried = sink.chapters_carried();
@@ -3990,9 +4021,7 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
         },
     )?;
     let frame = chosen.ok_or_else(|| {
-        format!(
-            "Frame {frame_index} is beyond the source ({seen} frame(s) available)"
-        )
+        format!("Frame {frame_index} is beyond the source ({seen} frame(s) available)")
     })?;
 
     // Build baseline scaled "before" reference at output dimensions so before/after
@@ -4115,8 +4144,10 @@ fn preview_operation(fields: &Value, registry: &Registry) -> R<Value> {
     let mut preview_output = Value::Null;
     if fields.get("output").is_some() {
         let out_path = output_path(fields)?;
-        let before_rgb = yuv_to_rgb24_with_matrix(&before_y, &before_cb, &before_cr, ow, oh, color.dst_matrix)?;
-        let after_rgb = yuv_to_rgb24_with_matrix(after_y, after_cb, after_cr, ow, oh, color.dst_matrix)?;
+        let before_rgb =
+            yuv_to_rgb24_with_matrix(&before_y, &before_cb, &before_cr, ow, oh, color.dst_matrix)?;
+        let after_rgb =
+            yuv_to_rgb24_with_matrix(after_y, after_cb, after_cr, ow, oh, color.dst_matrix)?;
         let split_x = ow / 2;
         let mut split_rgb = vec![0u8; ow * oh * 3];
         for row in 0..oh {
@@ -4257,10 +4288,7 @@ it writes {}",
 /// extension decides. A name that carries no extension takes the container's
 /// extension, and a name whose extension belongs to a different container is
 /// refused rather than silently rewritten.
-fn resolve_container_and_output(
-    fields: &Value,
-    output: &Path,
-) -> R<(RecordingContainer, PathBuf)> {
+fn resolve_container_and_output(fields: &Value, output: &Path) -> R<(RecordingContainer, PathBuf)> {
     let explicit = match fields.get("container") {
         None => None,
         Some(value) => {
@@ -4310,9 +4338,7 @@ it with one of {}",
         final_output.set_extension(container.extension());
     }
     if final_output.as_os_str().len() > MAX_PATH_LEN {
-        return Err(format!(
-            "The output path exceeds {MAX_PATH_LEN} bytes"
-        ));
+        return Err(format!("The output path exceeds {MAX_PATH_LEN} bytes"));
     }
     validate_new_output_path(&final_output)?;
     Ok((container, final_output))
@@ -4337,14 +4363,14 @@ fn resolve_owned_preset_and_target(fields: &Value) -> R<(OwnedPreset, Option<u32
         }
     };
     let preset = match preset_id_field(fields)? {
-        Some(id) => resolve_any_preset(id)?
-            .ok_or_else(|| format!("The catalog has no preset {id}"))?,
+        Some(id) => {
+            resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?
+        }
         None => {
             let default = default.unwrap_or("");
             if default.is_empty() {
                 return Err(
-                    "Name the preset with id or preset, or set the default_preset setting"
-                        .into(),
+                    "Name the preset with id or preset, or set the default_preset setting".into(),
                 );
             }
             resolve_any_preset(default)?
@@ -4525,7 +4551,10 @@ pub(crate) fn validate_options(fields: &Value) -> R<()> {
     optional_u32(fields, "frame_index")?;
     bool_field(fields, "ai_refine")?;
     bool_field(fields, "overwrite")?;
-    if let Some(container) = fields["container"].as_str().filter(|s| s.len() <= MAX_CONTAINER_LEN) {
+    if let Some(container) = fields["container"]
+        .as_str()
+        .filter(|s| s.len() <= MAX_CONTAINER_LEN)
+    {
         requested_container(container.trim())?;
     }
     Ok(())
@@ -4648,9 +4677,7 @@ fn validate_defaults_inner(x: &Value, require_preset_exists: bool) -> R<()> {
         }
         if resolve_any_preset(preset)?.is_none() {
             if require_preset_exists {
-                return Err(format!(
-                    "The default preset {preset} is not in the catalog"
-                ));
+                return Err(format!("The default preset {preset} is not in the catalog"));
             }
             validate_preset_slug(preset)?;
         }
@@ -4659,9 +4686,7 @@ fn validate_defaults_inner(x: &Value, require_preset_exists: bool) -> R<()> {
         let height = value
             .as_u64()
             .ok_or("restore_presets target_height must be a non-negative integer")?;
-        if height != 0
-            && (height < u64::from(MIN_DIM) || height > u64::from(MAX_TARGET_HEIGHT))
-        {
+        if height != 0 && (height < u64::from(MIN_DIM) || height > u64::from(MAX_TARGET_HEIGHT)) {
             return Err(format!(
                 "restore_presets target_height must be 0 or between {MIN_DIM} and {MAX_TARGET_HEIGHT}"
             ));
@@ -4764,13 +4789,13 @@ pub fn operation(x: &Value) -> R<Value> {
     let target = parse_preset_u32(x, "target")?;
     let answer = match (preset_id, sw, sh) {
         (Some(id), Some(sw), Some(sh)) => {
-            let preset = resolve_any_preset(id)?
-                .ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            let preset =
+                resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?;
             plan_value_owned(&preset, sw, sh, target, ask, &registry)
         }
         (Some(id), _, _) => {
-            let preset = resolve_any_preset(id)?
-                .ok_or_else(|| format!("The catalog has no preset {id}"))?;
+            let preset =
+                resolve_any_preset(id)?.ok_or_else(|| format!("The catalog has no preset {id}"))?;
             json!({
                 "preset": preset.describe_json(),
                 "labels": {
@@ -4833,7 +4858,11 @@ mod tests {
         let mut ids: Vec<&str> = Vec::new();
         for class in SourceClass::ALL {
             let held: Vec<&Preset> = CATALOG.iter().filter(|p| p.class == class).collect();
-            assert!(!held.is_empty(), "no preset carries the {} class", class.name());
+            assert!(
+                !held.is_empty(),
+                "no preset carries the {} class",
+                class.name()
+            );
             for entry in held {
                 assert!(!entry.id.is_empty());
                 assert!(!entry.label.is_empty());
@@ -4940,25 +4969,53 @@ mod tests {
             assert!(lo >= 0.0, "{name} starts below zero");
         }
         let names: Vec<&str> = RECIPE_BOUNDS.iter().map(|(n, _, _)| *n).collect();
-        for key in ["block", "denoise_luma", "denoise_chroma", "denoise_temporal", "deband", "sharpen"] {
+        for key in [
+            "block",
+            "denoise_luma",
+            "denoise_chroma",
+            "denoise_temporal",
+            "deband",
+            "sharpen",
+        ] {
             assert!(names.contains(&key), "{key} has no documented range");
         }
-        let block = RECIPE_BOUNDS.iter().find(|(n, _, _)| *n == "block").unwrap();
+        let block = RECIPE_BOUNDS
+            .iter()
+            .find(|(n, _, _)| *n == "block")
+            .unwrap();
         assert_eq!(block.1, 0.0);
         assert_eq!(block.2, 3.0);
     }
 
     #[test]
     fn selection_follows_the_documented_ladder() {
-        assert_eq!(select(SourceClass::Dvd, None).unwrap().id, "dvd-480-to-1080");
-        assert_eq!(select(SourceClass::Dvd, Some(1080)).unwrap().id, "dvd-480-to-1080");
-        assert_eq!(select(SourceClass::Dvd, Some(2160)).unwrap().id, "dvd-480-to-2160");
+        assert_eq!(
+            select(SourceClass::Dvd, None).unwrap().id,
+            "dvd-480-to-1080"
+        );
+        assert_eq!(
+            select(SourceClass::Dvd, Some(1080)).unwrap().id,
+            "dvd-480-to-1080"
+        );
+        assert_eq!(
+            select(SourceClass::Dvd, Some(2160)).unwrap().id,
+            "dvd-480-to-2160"
+        );
         assert!(select(SourceClass::Dvd, Some(3000)).is_err());
         assert_eq!(select(SourceClass::Hd, None).unwrap().id, "hd-1080-to-2160");
-        assert_eq!(select(SourceClass::Uhd, Some(4320)).unwrap().id, "uhd-8k-ready");
-        assert_eq!(select(SourceClass::Tape, None).unwrap().id, "tape-interlaced");
+        assert_eq!(
+            select(SourceClass::Uhd, Some(4320)).unwrap().id,
+            "uhd-8k-ready"
+        );
+        assert_eq!(
+            select(SourceClass::Tape, None).unwrap().id,
+            "tape-interlaced"
+        );
         assert_eq!(select(SourceClass::Film, None).unwrap().id, "film-grain");
-        assert_eq!(select(SourceClass::Animation, None).unwrap().id, "animation");
+        assert_eq!(
+            select(SourceClass::Animation, None).unwrap().id,
+            "animation"
+        );
     }
 
     #[test]
@@ -4971,37 +5028,77 @@ mod tests {
     fn the_ladder_builds_the_documented_plans() {
         assert_eq!(
             plan(preset("dvd-480-to-1080"), (720, 480), None).unwrap(),
-            Plan { sw: 720, sh: 480, ow: 1620, oh: 1080 }
+            Plan {
+                sw: 720,
+                sh: 480,
+                ow: 1620,
+                oh: 1080
+            }
         );
         assert_eq!(
             plan(preset("dvd-480-to-2160"), (720, 480), None).unwrap(),
-            Plan { sw: 720, sh: 480, ow: 3240, oh: 2160 }
+            Plan {
+                sw: 720,
+                sh: 480,
+                ow: 3240,
+                oh: 2160
+            }
         );
         assert_eq!(
             plan(preset("hd-1080-to-2160"), (1920, 1080), None).unwrap(),
-            Plan { sw: 1920, sh: 1080, ow: 3840, oh: 2160 }
+            Plan {
+                sw: 1920,
+                sh: 1080,
+                ow: 3840,
+                oh: 2160
+            }
         );
         assert_eq!(
             plan(preset("uhd-8k-ready"), (3840, 2160), Some(4320)).unwrap(),
-            Plan { sw: 3840, sh: 2160, ow: 7680, oh: 4320 }
+            Plan {
+                sw: 3840,
+                sh: 2160,
+                ow: 7680,
+                oh: 4320
+            }
         );
         assert_eq!(
             plan(preset("tape-interlaced"), (720, 480), None).unwrap(),
-            Plan { sw: 720, sh: 480, ow: 1620, oh: 1080 }
+            Plan {
+                sw: 720,
+                sh: 480,
+                ow: 1620,
+                oh: 1080
+            }
         );
         assert_eq!(
             plan(preset("animation"), (720, 480), None).unwrap(),
-            Plan { sw: 720, sh: 480, ow: 1620, oh: 1080 }
+            Plan {
+                sw: 720,
+                sh: 480,
+                ow: 1620,
+                oh: 1080
+            }
         );
         assert_eq!(
             plan(preset("film-grain"), (2048, 858), None).unwrap(),
-            Plan { sw: 2048, sh: 858, ow: 2048, oh: 858 }
+            Plan {
+                sw: 2048,
+                sh: 858,
+                ow: 2048,
+                oh: 858
+            }
         );
         // A source wider than 16:9 is fitted inside the requested height's
         // 16:9 envelope, exactly as the pipeline's own target size does.
         assert_eq!(
             plan(preset("film-grain"), (2048, 858), Some(4320)).unwrap(),
-            Plan { sw: 2048, sh: 858, ow: 7680, oh: 3218 }
+            Plan {
+                sw: 2048,
+                sh: 858,
+                ow: 7680,
+                oh: 3218
+            }
         );
     }
 
@@ -5023,11 +5120,21 @@ mod tests {
     fn plans_make_odd_geometry_even() {
         assert_eq!(
             plan(preset("film-grain"), (2047, 857), None).unwrap(),
-            Plan { sw: 2047, sh: 857, ow: 2046, oh: 856 }
+            Plan {
+                sw: 2047,
+                sh: 857,
+                ow: 2046,
+                oh: 856
+            }
         );
         assert_eq!(
             plan(preset("film-grain"), (2047, 857), Some(1080)).unwrap(),
-            Plan { sw: 2047, sh: 857, ow: 1920, oh: 804 }
+            Plan {
+                sw: 2047,
+                sh: 857,
+                ow: 1920,
+                oh: 804
+            }
         );
     }
 
@@ -5053,7 +5160,10 @@ mod tests {
     fn plans_are_deterministic() {
         let first = plan(preset("dvd-480-to-1080"), (720, 480), None).unwrap();
         for _ in 0..8 {
-            assert_eq!(plan(preset("dvd-480-to-1080"), (720, 480), None).unwrap(), first);
+            assert_eq!(
+                plan(preset("dvd-480-to-1080"), (720, 480), None).unwrap(),
+                first
+            );
         }
         let copied = *preset("hd-1080-to-2160");
         assert_eq!(
@@ -5177,10 +5287,7 @@ mod tests {
         assert!(refinement.advised);
         assert!(refinement.refused.is_none());
         assert_eq!(refinement.recipe.sharpen, 0.5);
-        assert_eq!(
-            refinement.applied,
-            vec![("sharpen".to_owned(), 0.5f64)]
-        );
+        assert_eq!(refinement.applied, vec![("sharpen".to_owned(), 0.5f64)]);
     }
 
     #[test]
@@ -5308,8 +5415,8 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
 
     #[test]
     fn the_peer_advisor_asks_a_configured_peer() {
-        let reply = json!({"choices": [{"message": {"content": "{\"sharpen\": 0.25}"}}]})
-            .to_string();
+        let reply =
+            json!({"choices": [{"message": {"content": "{\"sharpen\": 0.25}"}}]}).to_string();
         let (port, handle) = answer_with(reply);
         let registry = AiRegistry::parse(
             &format!(
@@ -5347,10 +5454,7 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             assert_eq!(entry["id"], preset.id);
             assert_eq!(entry["label"], preset.label);
             assert_eq!(entry["class"], preset.class.name());
-            assert_eq!(
-                entry["recipe"]["resampler"],
-                preset.recipe.resampler.name()
-            );
+            assert_eq!(entry["recipe"]["resampler"], preset.recipe.resampler.name());
             assert!(entry["bounds"]["sharpen"].is_array());
         }
         assert_eq!(report["ai"]["enabled"], false);
@@ -5567,7 +5671,10 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
     fn class_and_policy_names_round_trip() {
         for class in SourceClass::ALL {
             assert_eq!(SourceClass::parse(class.name()), Some(class));
-            assert_eq!(SourceClass::parse(&class.name().to_uppercase()), Some(class));
+            assert_eq!(
+                SourceClass::parse(&class.name().to_uppercase()),
+                Some(class)
+            );
         }
         assert_eq!(SourceClass::parse("nope"), None);
         for policy in [
@@ -5607,7 +5714,10 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             interlaced: false,
         };
         let c709 = ColorimetryPlan::resolve(&p, 2160);
-        assert_eq!((c709.dst_primaries, c709.dst_transfer, c709.dst_matrix), (1, 1, 1));
+        assert_eq!(
+            (c709.dst_primaries, c709.dst_transfer, c709.dst_matrix),
+            (1, 1, 1)
+        );
         assert!(c709.preserve_source_matrix);
         assert!(!c709.hdr);
 
@@ -5621,7 +5731,10 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
             range: Some("tv".into()),
         };
         let c2020 = ColorimetryPlan::resolve(&p, 4320);
-        assert_eq!((c2020.dst_primaries, c2020.dst_transfer, c2020.dst_matrix), (9, 16, 9));
+        assert_eq!(
+            (c2020.dst_primaries, c2020.dst_transfer, c2020.dst_matrix),
+            (9, 16, 9)
+        );
         assert!(c2020.preserve_source_matrix);
         assert!(c2020.hdr);
         assert_eq!(c2020.bit_depth, 10);
@@ -5630,9 +5743,16 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
     #[test]
     fn field_policy_weave_preserves_full_height_and_cancellation_cleans_output() {
         assert!(field_policy_deinterlacer(FieldPolicy::Weave, FieldOrderOverride::Auto).is_none());
-        assert!(field_policy_deinterlacer(FieldPolicy::Adaptive, FieldOrderOverride::Auto).is_some());
-        assert!(field_policy_deinterlacer(FieldPolicy::Adaptive, FieldOrderOverride::Progressive).is_none());
-        assert!(field_policy_deinterlacer(FieldPolicy::Bob, FieldOrderOverride::TopFirst).is_some());
+        assert!(
+            field_policy_deinterlacer(FieldPolicy::Adaptive, FieldOrderOverride::Auto).is_some()
+        );
+        assert!(
+            field_policy_deinterlacer(FieldPolicy::Adaptive, FieldOrderOverride::Progressive)
+                .is_none()
+        );
+        assert!(
+            field_policy_deinterlacer(FieldPolicy::Bob, FieldOrderOverride::TopFirst).is_some()
+        );
 
         let dir = scratch("cancel-apply");
         let source = dir.join("src.mp4");
@@ -5646,8 +5766,12 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         );
         let mut sink = ContainerMediaSink::create(&source, opts).unwrap();
         for _ in 0..5 {
-            sink.push_yuv420p(&vec![96u8; 64 * 48], &vec![128u8; 32 * 24], &vec![128u8; 32 * 24])
-                .unwrap();
+            sink.push_yuv420p(
+                &vec![96u8; 64 * 48],
+                &vec![128u8; 32 * 24],
+                &vec![128u8; 32 * 24],
+            )
+            .unwrap();
         }
         sink.finish().unwrap();
 
@@ -5669,7 +5793,10 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         )
         .unwrap_err();
         assert!(err.contains("canceled"), "{err}");
-        assert!(!output.exists(), "canceled apply must clean up partial output");
+        assert!(
+            !output.exists(),
+            "canceled apply must clean up partial output"
+        );
         assert_eq!(ticks, 0);
 
         // Uncanceled run reports progress monotonically and uses accelerators by default.

@@ -305,11 +305,7 @@ impl TextInputState {
 
     /// Update the active caret/preedit rectangle in surface-local coordinates
     /// and send `set_cursor_rectangle` + `commit` whenever it changes.
-    pub fn set_cursor_rect(
-        &mut self,
-        hwnd: isize,
-        rect: Option<[i32; 4]>,
-    ) -> TextInputSync {
+    pub fn set_cursor_rect(&mut self, hwnd: isize, rect: Option<[i32; 4]>) -> TextInputSync {
         if self.wanted != hwnd || self.wanted_field.is_none() {
             return TextInputSync::default();
         }
@@ -462,7 +458,8 @@ impl TextInputState {
             self.sent_surrounding_text = None;
             out.ops.push(TextInputOp::Enable);
             if let Some(surrounding) = self.surrounding_text.clone() {
-                out.ops.push(TextInputOp::SetSurroundingText(surrounding.clone()));
+                out.ops
+                    .push(TextInputOp::SetSurroundingText(surrounding.clone()));
                 self.sent_surrounding_text = Some(surrounding);
             }
             if let Some(rect) = self.cursor_rect {
@@ -489,7 +486,8 @@ impl TextInputState {
             out.ops.push(TextInputOp::Commit);
             out.ops.push(TextInputOp::Enable);
             if let Some(surrounding) = self.surrounding_text.clone() {
-                out.ops.push(TextInputOp::SetSurroundingText(surrounding.clone()));
+                out.ops
+                    .push(TextInputOp::SetSurroundingText(surrounding.clone()));
                 self.sent_surrounding_text = Some(surrounding);
             }
             if let Some(rect) = self.cursor_rect {
@@ -505,7 +503,8 @@ impl TextInputState {
         let mut dirty = false;
         if let Some(surrounding) = self.surrounding_text.clone() {
             if self.sent_surrounding_text.as_ref() != Some(&surrounding) {
-                out.ops.push(TextInputOp::SetSurroundingText(surrounding.clone()));
+                out.ops
+                    .push(TextInputOp::SetSurroundingText(surrounding.clone()));
                 self.sent_surrounding_text = Some(surrounding);
                 dirty = true;
             }
@@ -559,7 +558,10 @@ mod tests {
             ]
         );
         // Repeating the identical rectangle must not spam compositor commits.
-        assert!(ti.set_cursor_rect(7, Some([120, 200, 2, 35])).ops.is_empty());
+        assert!(ti
+            .set_cursor_rect(7, Some([120, 200, 2, 35]))
+            .ops
+            .is_empty());
 
         // Simulate active IME composition and a queued commit on field A.
         ti.set_preview("かな".into(), 0, 3);
@@ -624,7 +626,10 @@ mod tests {
             buffer_rect_to_surface([1500, 1050, 2, 20], (1500, 1050), (1000, 700)),
             Some([999, 699, 1, 1])
         );
-        assert_eq!(buffer_rect_to_surface([10, 10, 2, 20], (0, 0), (1000, 700)), None);
+        assert_eq!(
+            buffer_rect_to_surface([10, 10, 2, 20], (0, 0), (1000, 700)),
+            None
+        );
     }
 
     #[test]

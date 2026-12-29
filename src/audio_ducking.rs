@@ -128,7 +128,9 @@ impl DuckSettings {
             if v.is_finite() {
                 Ok(())
             } else {
-                Err(format!("Invalid audio_ducking {name}: expected a finite number"))
+                Err(format!(
+                    "Invalid audio_ducking {name}: expected a finite number"
+                ))
             }
         };
         finite("threshold_db", self.threshold_db)?;
@@ -174,9 +176,7 @@ impl DuckSettings {
             ));
         }
         if self.max_output_tracks == 0 {
-            return Err(
-                "Invalid audio_ducking max_output_tracks 0: must be at least 1".into(),
-            );
+            return Err("Invalid audio_ducking max_output_tracks 0: must be at least 1".into());
         }
         Ok(())
     }
@@ -482,7 +482,11 @@ impl DuckEngine {
     /// The deepest reduction (dB, positive number) applied over the recorded
     /// block.
     pub fn max_reduction_db(&self) -> f64 {
-        let lowest = self.trace.iter().fold(1.0_f64, |acc, g| acc.min(*g)).max(1e-9);
+        let lowest = self
+            .trace
+            .iter()
+            .fold(1.0_f64, |acc, g| acc.min(*g))
+            .max(1e-9);
         (-20.0 * lowest.log10()).max(0.0)
     }
 
@@ -656,8 +660,8 @@ pub fn remix_interleaved(
         let src_roles = roles_of(src_channels);
         let dst_roles = roles_of(dst_channels);
         let has_center = dst_roles.contains(&RoleCh::Center);
-        let has_surrounds = dst_roles.contains(&RoleCh::LeftSurround)
-            && dst_roles.contains(&RoleCh::RightSurround);
+        let has_surrounds =
+            dst_roles.contains(&RoleCh::LeftSurround) && dst_roles.contains(&RoleCh::RightSurround);
         let has_backs =
             dst_roles.contains(&RoleCh::LeftBack) && dst_roles.contains(&RoleCh::RightBack);
         let has_back_center = dst_roles.contains(&RoleCh::BackCenter);
@@ -702,7 +706,8 @@ pub fn remix_interleaved(
                         {
                             HALF_POWER
                         }
-                        (RoleCh::Left, RoleCh::BackCenter) | (RoleCh::Right, RoleCh::BackCenter)
+                        (RoleCh::Left, RoleCh::BackCenter)
+                        | (RoleCh::Right, RoleCh::BackCenter)
                             if !has_back_center && !has_backs && !has_surrounds =>
                         {
                             0.5
@@ -943,7 +948,15 @@ pub fn route_and_duck(
     duck: bool,
 ) -> Result<RoutingOutput, String> {
     let max_workers = worker_count(inputs.len().max(routes.len() + 1));
-    route_and_duck_with_workers(inputs, routes, settings, sample_rate, channels, duck, max_workers)
+    route_and_duck_with_workers(
+        inputs,
+        routes,
+        settings,
+        sample_rate,
+        channels,
+        duck,
+        max_workers,
+    )
 }
 
 fn route_and_duck_with_workers(
@@ -981,7 +994,7 @@ fn route_and_duck_with_workers(
     }
     if duck && !inputs.iter().any(|input| input.role == Role::Key) {
         return Err(
-            "Invalid audio_ducking duck: at least one source must carry the key role".into()
+            "Invalid audio_ducking duck: at least one source must carry the key role".into(),
         );
     }
 
@@ -1169,11 +1182,7 @@ fn route_and_duck_with_workers(
             }
             let mut track_bufs = Vec::with_capacity(ordered_plan.len());
             for handle in handles {
-                track_bufs.extend(
-                    handle
-                        .join()
-                        .expect("audio_ducking track worker finished"),
-                );
+                track_bufs.extend(handle.join().expect("audio_ducking track worker finished"));
             }
             let monitor = monitor_handle
                 .join()
@@ -1249,7 +1258,9 @@ pub fn validate_defaults(values: &serde_json::Map<String, Value>) -> Result<(), 
             return Err(format!("Unknown audio_ducking field {key:?}"));
         }
         if value.is_null() {
-            return Err(format!("audio_ducking: saved default `{key}` cannot be null"));
+            return Err(format!(
+                "audio_ducking: saved default `{key}` cannot be null"
+            ));
         }
     }
     DuckSettings::from_values(&Value::Object(values.clone()))?;
@@ -1275,7 +1286,9 @@ pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
         return Err(format!("Unknown audio_ducking field {field:?}"));
     }
     if value.is_null() {
-        return Err(format!("audio_ducking: saved default `{field}` cannot be null"));
+        return Err(format!(
+            "audio_ducking: saved default `{field}` cannot be null"
+        ));
     }
     let mut object = serde_json::Map::new();
     object.insert(field.to_owned(), value);
@@ -1395,7 +1408,10 @@ mod tests {
         engine.advance(&key, 1);
         let gain_db = engine.gain_db();
         assert!(gain_db < -13.0, "expected a deep duck, got {gain_db} dB");
-        assert!(gain_db > -17.0, "duck went past the ratio command: {gain_db} dB");
+        assert!(
+            gain_db > -17.0,
+            "duck went past the ratio command: {gain_db} dB"
+        );
         assert!(
             engine.ducked_frames() > 47_000,
             "duck not held: {}",
@@ -1423,7 +1439,11 @@ mod tests {
         // One second more of silence is past the hold and the release.
         let silence = vec![0.0_f32; 48_000];
         engine.advance(&silence, 1);
-        assert!(engine.gain_db() > -0.5, "release did not reopen: {}", engine.gain_db());
+        assert!(
+            engine.gain_db() > -0.5,
+            "release did not reopen: {}",
+            engine.gain_db()
+        );
     }
 
     #[test]
@@ -1460,7 +1480,10 @@ mod tests {
         assert!(first > -16.0, "attack closed instantly: {first} dB");
         engine.advance(&key, 1);
         let second = engine.gain_db();
-        assert!(second < first, "state did not persist: {first} then {second} dB");
+        assert!(
+            second < first,
+            "state did not persist: {first} then {second} dB"
+        );
     }
 
     #[test]
@@ -1484,7 +1507,10 @@ mod tests {
         // The detector needs a few milliseconds to engage, so the check lands
         // on the converged tail, and every sample stays within full scale.
         for (index, sample) in target.iter().enumerate() {
-            assert!(*sample <= 1.0, "gain exceeded full scale at {index}: {sample}");
+            assert!(
+                *sample <= 1.0,
+                "gain exceeded full scale at {index}: {sample}"
+            );
             if index >= 47_000 {
                 assert!(
                     (sample - expected).abs() < 0.01,
@@ -1506,7 +1532,10 @@ mod tests {
         let expected = 10.0_f64.powf(last / 20.0) as f32;
         for (index, sample) in target.iter().enumerate() {
             if index >= 4_800 {
-                assert!((*sample - expected).abs() < 0.01, "tail gain lost at {index}");
+                assert!(
+                    (*sample - expected).abs() < 0.01,
+                    "tail gain lost at {index}"
+                );
             }
         }
     }
@@ -1570,7 +1599,10 @@ mod tests {
         assert_eq!(program.len(), 48_000 * 2);
         for (index, sample) in program.iter().enumerate() {
             let sum: f32 = output.track_samples.iter().map(|t| t[index]).sum();
-            assert!((sample - sum).abs() < 1e-6, "program is not the track sum at {index}");
+            assert!(
+                (sample - sum).abs() < 1e-6,
+                "program is not the track sum at {index}"
+            );
         }
         // Every source is audited once with its own track and frames.
         assert_eq!(output.stats.len(), 3);
@@ -1644,7 +1676,8 @@ mod tests {
         ];
         let mut muted = route(1, 2);
         muted.mute = true;
-        let output = route_and_duck(&inputs, &[route(0, 1), muted], &settings(), rate, 1, false).unwrap();
+        let output =
+            route_and_duck(&inputs, &[route(0, 1), muted], &settings(), rate, 1, false).unwrap();
         assert!(output.track_samples[1].iter().all(|&sample| sample == 0.0));
         assert_eq!(output.stats[1].frames, 4_800);
         assert!(output.stats[1].muted);
@@ -1669,8 +1702,15 @@ mod tests {
         ];
         let mut monitored = route(1, 2);
         monitored.monitor = true;
-        let output =
-            route_and_duck(&inputs, &[route(0, 1), monitored], &settings(), rate, 1, false).unwrap();
+        let output = route_and_duck(
+            &inputs,
+            &[route(0, 1), monitored],
+            &settings(),
+            rate,
+            1,
+            false,
+        )
+        .unwrap();
         assert_eq!(&output.monitor, &music[..]);
     }
 
@@ -1688,7 +1728,10 @@ mod tests {
         let output = route_and_duck(&inputs, &[cut], &settings(), rate, 1, false).unwrap();
         let half = 10.0_f64.powf(-6.0 / 20.0) as f32;
         for (index, sample) in output.track_samples[0].iter().enumerate() {
-            assert!((sample - key[index] * half).abs() < 1e-6, "gain not applied at {index}");
+            assert!(
+                (sample - key[index] * half).abs() < 1e-6,
+                "gain not applied at {index}"
+            );
         }
     }
 
@@ -1722,8 +1765,8 @@ mod tests {
             role: Role::Key,
             label: "ragged.wav".into(),
         }];
-        let error =
-            route_and_duck(&ragged_inputs, &[route(0, 1)], &settings(), rate, 2, false).unwrap_err();
+        let error = route_and_duck(&ragged_inputs, &[route(0, 1)], &settings(), rate, 2, false)
+            .unwrap_err();
         assert!(error.contains("ragged.wav"), "{error:?}");
     }
 
@@ -1745,7 +1788,9 @@ mod tests {
         assert!(validate_defaults(&saved).unwrap_err().contains("mystery"));
 
         assert!(validate_default_field("ratio", json!(6.0)).is_ok());
-        assert!(validate_default_field("ratio", json!(0.2)).unwrap_err().contains("ratio"));
+        assert!(validate_default_field("ratio", json!(0.2))
+            .unwrap_err()
+            .contains("ratio"));
         assert!(validate_default_field("max_output_tracks", json!(12)).is_ok());
         assert!(validate_default_field("max_output_tracks", json!(128)).is_ok());
         assert!(validate_default_field("max_output_tracks", json!(0))
@@ -1754,7 +1799,9 @@ mod tests {
         assert!(validate_default_field("max_output_tracks", json!(-4))
             .unwrap_err()
             .contains("max_output_tracks"));
-        assert!(validate_default_field("mystery", json!(1.0)).unwrap_err().contains("mystery"));
+        assert!(validate_default_field("mystery", json!(1.0))
+            .unwrap_err()
+            .contains("mystery"));
 
         let custom = DuckSettings {
             max_output_tracks: 24,
@@ -1766,7 +1813,9 @@ mod tests {
         // operation document refuses it because the operation never reads it.
         assert!(validate_default_field("enabled", json!(true)).is_ok());
         assert!(validate_default_field("enabled", json!(false)).is_ok());
-        assert!(validate_default_field("enabled", json!("yes")).unwrap_err().contains("enabled"));
+        assert!(validate_default_field("enabled", json!("yes"))
+            .unwrap_err()
+            .contains("enabled"));
         saved.clear();
         saved.insert("enabled".into(), json!(true));
         assert!(validate_defaults(&saved).unwrap_err().contains("enabled"));
@@ -1860,23 +1909,85 @@ mod tests {
         let s4 = tone(frames, 2, 0.35, 660.0, rate);
         let s5 = tone(frames, 2, 0.2, 880.0, rate);
         let inputs = vec![
-            SourceInput { samples: &s0, role: Role::Ducked, label: "s0".into() },
-            SourceInput { samples: &s1, role: Role::Key, label: "s1".into() },
-            SourceInput { samples: &s2, role: Role::Ducked, label: "s2".into() },
-            SourceInput { samples: &s3, role: Role::Ducked, label: "s3".into() },
-            SourceInput { samples: &s4, role: Role::Ducked, label: "s4".into() },
-            SourceInput { samples: &s5, role: Role::Ducked, label: "s5".into() },
+            SourceInput {
+                samples: &s0,
+                role: Role::Ducked,
+                label: "s0".into(),
+            },
+            SourceInput {
+                samples: &s1,
+                role: Role::Key,
+                label: "s1".into(),
+            },
+            SourceInput {
+                samples: &s2,
+                role: Role::Ducked,
+                label: "s2".into(),
+            },
+            SourceInput {
+                samples: &s3,
+                role: Role::Ducked,
+                label: "s3".into(),
+            },
+            SourceInput {
+                samples: &s4,
+                role: Role::Ducked,
+                label: "s4".into(),
+            },
+            SourceInput {
+                samples: &s5,
+                role: Role::Ducked,
+                label: "s5".into(),
+            },
         ];
         let routes = vec![
-            SourceRoute { source: 0, track: 1, monitor: true, gain_db: 0.0, mute: false },
-            SourceRoute { source: 1, track: 2, monitor: true, gain_db: -3.0, mute: false },
-            SourceRoute { source: 2, track: 3, monitor: false, gain_db: 1.5, mute: false },
-            SourceRoute { source: 3, track: 4, monitor: true, gain_db: 0.0, mute: false },
-            SourceRoute { source: 4, track: 5, monitor: false, gain_db: -6.0, mute: false },
-            SourceRoute { source: 5, track: 6, monitor: true, gain_db: 0.0, mute: true },
+            SourceRoute {
+                source: 0,
+                track: 1,
+                monitor: true,
+                gain_db: 0.0,
+                mute: false,
+            },
+            SourceRoute {
+                source: 1,
+                track: 2,
+                monitor: true,
+                gain_db: -3.0,
+                mute: false,
+            },
+            SourceRoute {
+                source: 2,
+                track: 3,
+                monitor: false,
+                gain_db: 1.5,
+                mute: false,
+            },
+            SourceRoute {
+                source: 3,
+                track: 4,
+                monitor: true,
+                gain_db: 0.0,
+                mute: false,
+            },
+            SourceRoute {
+                source: 4,
+                track: 5,
+                monitor: false,
+                gain_db: -6.0,
+                mute: false,
+            },
+            SourceRoute {
+                source: 5,
+                track: 6,
+                monitor: true,
+                gain_db: 0.0,
+                mute: true,
+            },
         ];
-        let seq = route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 1).unwrap();
-        let par = route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 4).unwrap();
+        let seq =
+            route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 1).unwrap();
+        let par =
+            route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 4).unwrap();
         assert_eq!(seq.tracks.len(), par.tracks.len());
         assert_eq!(seq.track_samples, par.track_samples);
         assert_eq!(seq.monitor, par.monitor);
@@ -1930,8 +2041,18 @@ mod tests {
         assert_eq!(output.stats[3].track, 64);
 
         // Exceeding the runtime-configured limit is refused with that configured limit.
-        let err = route_and_duck(&inputs, &[route(0, 1), route(1, 7), route(2, 12), route(3, 65)], &custom, rate, 1, true)
-            .unwrap_err();
-        assert!(err.contains("1..=64"), "expected configured limit in error: {err:?}");
+        let err = route_and_duck(
+            &inputs,
+            &[route(0, 1), route(1, 7), route(2, 12), route(3, 65)],
+            &custom,
+            rate,
+            1,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("1..=64"),
+            "expected configured limit in error: {err:?}"
+        );
     }
 }

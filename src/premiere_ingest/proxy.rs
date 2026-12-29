@@ -14,11 +14,7 @@ use super::presets::MezzanineCodec;
 use super::{IngestRequest, R};
 
 /// The scales a proxy may be written at.
-const SCALES: &[(&str, u32)] = &[
-    ("half", 2),
-    ("quarter", 4),
-    ("eighth", 8),
-];
+const SCALES: &[(&str, u32)] = &[("half", 2), ("quarter", 4), ("eighth", 8)];
 
 /// Read a scale name, or explain why it cannot be read.
 pub fn resolve_scale(raw: Option<&str>) -> R<Option<u32>> {
@@ -58,8 +54,10 @@ pub fn scale_catalog() -> Value {
 /// moving.
 pub fn render(request: &IngestRequest) -> R<Value> {
     let divisor = resolve_scale(request.proxy_scale.as_deref())?.unwrap_or(4);
-    let (named_codec, _rate_control) =
-        super::presets::resolve_codec_and_rate_with(request, MezzanineCodec::ProRes(ProResProfile::Proxy))?;
+    let (named_codec, _rate_control) = super::presets::resolve_codec_and_rate_with(
+        request,
+        MezzanineCodec::ProRes(ProResProfile::Proxy),
+    )?;
     // An edit proxy is cut frame by frame, so it is always written in an
     // intra-frame codec. A request that names an inter-frame codec for the
     // proxy is answered with the proxy profile of the mezzanine family.

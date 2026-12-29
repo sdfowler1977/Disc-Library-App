@@ -24,7 +24,7 @@ pub struct IfoAudioTrack {
     pub codec: String,    // "ac3", "mpeg", "lpcm", "dts"
     pub language: String, // ISO 639-1 2-letter code from IFO e.g. "en", "es", "fr"
     pub channels: u8,
-    pub stream_id: u8,    // AC-3 substream 0x80..0x87, LPCM 0xA0..0xA7, MPEG 0xC0..0xC7
+    pub stream_id: u8, // AC-3 substream 0x80..0x87, LPCM 0xA0..0xA7, MPEG 0xC0..0xC7
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,8 +277,8 @@ fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>
         if sub_pos < sector.len() {
             let sub_id = sector[sub_pos];
             if (0x20..=0x3F).contains(&sub_id) {
-                let keep = opts.keep_all_subpictures
-                    || opts.selected_subpicture_substream == Some(sub_id);
+                let keep =
+                    opts.keep_all_subpictures || opts.selected_subpicture_substream == Some(sub_id);
                 return (keep, None);
             }
             if (0x80..=0x8F).contains(&sub_id) || (0xA0..=0xA7).contains(&sub_id) {
@@ -299,7 +299,12 @@ fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>
 /// Abstract sector source for VOB extraction (physical optical drive, VOB files, or test fixture).
 pub trait SectorSource {
     /// Read `count` consecutive VOB logical sectors starting at `logical_sector` into `buf`.
-    fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize>;
+    fn read_sectors(
+        &mut self,
+        logical_sector: u64,
+        count: usize,
+        buf: &mut [u8],
+    ) -> io::Result<usize>;
     /// Optionally provide a CSS title key via drive authentication for the VOB containing `logical_sector`.
     fn drive_title_key(&mut self, _logical_sector: u64) -> Option<[u8; 5]> {
         None
@@ -407,7 +412,12 @@ impl VobFileSource {
 }
 
 impl SectorSource for VobFileSource {
-    fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_sectors(
+        &mut self,
+        logical_sector: u64,
+        count: usize,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
         let Some((vob_idx, file_sec)) = self.locate(logical_sector) else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -455,7 +465,8 @@ impl SectorSource for VobFileSource {
         }
 
         // Standard file read (works for unencrypted discs, VIDEO_TS folders, ISOs, and OS-cached drives).
-        vob.file.seek(SeekFrom::Start(file_sec * SECTOR_SIZE as u64))?;
+        vob.file
+            .seek(SeekFrom::Start(file_sec * SECTOR_SIZE as u64))?;
         let bytes_needed = to_read * SECTOR_SIZE;
         vob.file.read_exact(&mut buf[..bytes_needed])?;
         Ok(to_read)
@@ -468,11 +479,7 @@ impl SectorSource for VobFileSource {
         }
         // All VOBs in one DVD Video Title Set (VTS_xx_1..9.VOB) share a single
         // CSS title key. Reuse any already-authenticated VOB key immediately.
-        if let Some(tk) = self
-            .vobs
-            .iter()
-            .find_map(|v| v.cached_title_key.flatten())
-        {
+        if let Some(tk) = self.vobs.iter().find_map(|v| v.cached_title_key.flatten()) {
             self.vobs[vob_idx].cached_title_key = Some(Some(tk));
             return Some(tk);
         }
@@ -949,8 +956,7 @@ pub fn extract_from_source(
                                     || (processed_sectors < 2048
                                         && (initial_probe_errors >= 4
                                             || stats.skipped_sectors >= 64)));
-                            let patchy_crawl_hit =
-                                opts.fast_dead_zone_bail && window_errors >= 12;
+                            let patchy_crawl_hit = opts.fast_dead_zone_bail && window_errors >= 12;
                             if dead_zone_hit
                                 || patchy_crawl_hit
                                 || consecutive_skips > opts.max_consecutive_skips
@@ -991,7 +997,8 @@ pub fn extract_from_source(
                             rescue_buf.extend_from_slice(data);
                         }
                         stats.rescued_sectors += n_rescued as u64;
-                        stats.skipped_sectors = stats.skipped_sectors.saturating_sub(n_rescued as u64);
+                        stats.skipped_sectors =
+                            stats.skipped_sectors.saturating_sub(n_rescued as u64);
                         if chunk_tx
                             .send(WriteChunk {
                                 buf: rescue_buf,
@@ -1023,7 +1030,11 @@ pub fn extract_from_source(
                         .collect();
                     if let Some(tk) = source.drive_title_key(sec) {
                         if crate::css::title_key_verifies(&tk, &sample)
-                            || sample.iter().filter(|s| sector_is_css_scrambled(&s[..])).count() < 2
+                            || sample
+                                .iter()
+                                .filter(|s| sector_is_css_scrambled(&s[..]))
+                                .count()
+                                < 2
                         {
                             active_title_key = Some(tk);
                             stats.key_method = "drive-auth".into();
@@ -1149,10 +1160,8 @@ pub fn probe_iso_volume(iso_path: &Path) -> R<String> {
 #[allow(dead_code)]
 pub fn scan_mpeg2_ps_streams(path: &Path) -> R<(bool, Vec<u8>, bool)> {
     let mut f = File::open(path).map_err(|e| format!("Open MPEG-2 PS: {e}"))?;
-    let mut buf = vec![
-        0u8;
-        (2 * 1024 * 1024).min(f.metadata().map_err(|e| e.to_string())?.len() as usize)
-    ];
+    let mut buf =
+        vec![0u8; (2 * 1024 * 1024).min(f.metadata().map_err(|e| e.to_string())?.len() as usize)];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
     let mut has_video = false;
     let mut audio_ids = Vec::new();
@@ -1206,7 +1215,12 @@ mod tests {
     }
 
     impl SectorSource for MockVobSource {
-        fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+        fn read_sectors(
+            &mut self,
+            logical_sector: u64,
+            count: usize,
+            buf: &mut [u8],
+        ) -> io::Result<usize> {
             for offset in 0..count {
                 let s = logical_sector + offset as u64;
                 if let Some(rem) = self.failures.get_mut(&s) {
@@ -1214,7 +1228,10 @@ mod tests {
                         if *rem != usize::MAX {
                             *rem -= 1;
                         }
-                        return Err(io::Error::new(io::ErrorKind::Other, format!("simulated read error at {s}")));
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("simulated read error at {s}"),
+                        ));
                     }
                 }
             }
@@ -1224,7 +1241,8 @@ mod tests {
             }
             let avail = (self.sectors.len() - start).min(count);
             for i in 0..avail {
-                buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE].copy_from_slice(&self.sectors[start + i]);
+                buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                    .copy_from_slice(&self.sectors[start + i]);
             }
             Ok(avail)
         }
@@ -1310,10 +1328,8 @@ mod tests {
             failures,
         };
         let pgc = dummy_pgc(9);
-        let out_path = std::env::temp_dir().join(format!(
-            "disc-lib-css-test-{}.mpg",
-            std::process::id()
-        ));
+        let out_path =
+            std::env::temp_dir().join(format!("disc-lib-css-test-{}.mpg", std::process::id()));
         let opts = ExtractOptions {
             keep_all_audio: false,
             selected_audio_substream: Some(0x80),
@@ -1336,7 +1352,10 @@ mod tests {
         let _ = fs::remove_file(&out_path);
         assert!(has_video);
         assert_eq!(audio_ids, vec![0x80]);
-        assert!(!scrambled, "Output feature.mpg must contain 0 scrambled packs");
+        assert!(
+            !scrambled,
+            "Output feature.mpg must contain 0 scrambled packs"
+        );
     }
 
     #[test]
@@ -1423,7 +1442,10 @@ mod tests {
         let picked = select_default_vts_audio(&ifo, "en").unwrap().unwrap();
         assert_eq!(picked.track.language, "en");
         assert_eq!(picked.track.channels, 6);
-        assert_eq!(picked.track.role, crate::disc_optical::ifo::AudioRole::Normal);
+        assert_eq!(
+            picked.track.role,
+            crate::disc_optical::ifo::AudioRole::Normal
+        );
         assert_eq!(picked.substream_id, 0x80);
     }
 
@@ -1437,7 +1459,12 @@ mod tests {
             failed_reads: usize,
         }
         impl SectorSource for CountingSource {
-            fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+            fn read_sectors(
+                &mut self,
+                logical_sector: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
                 let end = logical_sector + count as u64;
                 if self.bad_sector >= logical_sector && self.bad_sector < end {
                     self.failed_reads += 1;
@@ -1452,17 +1479,16 @@ mod tests {
                 Ok(n)
             }
         }
-        let sectors: Vec<[u8; SECTOR_SIZE]> = (0..1024).map(|_| make_pack(0xE0, None, false)).collect();
+        let sectors: Vec<[u8; SECTOR_SIZE]> =
+            (0..1024).map(|_| make_pack(0xE0, None, false)).collect();
         let mut src = CountingSource {
             sectors,
             bad_sector: 400,
             failed_reads: 0,
         };
         let pgc = dummy_pgc(1023);
-        let out_path = std::env::temp_dir().join(format!(
-            "disc-lib-bisect-test-{}.mpg",
-            std::process::id()
-        ));
+        let out_path =
+            std::env::temp_dir().join(format!("disc-lib-bisect-test-{}.mpg", std::process::id()));
         let opts = ExtractOptions {
             max_sector_retries: 2,
             max_consecutive_skips: 16,
@@ -1561,10 +1587,8 @@ mod tests {
         }
         let mut dead = DeadSource { failed_calls: 0 };
         let pgc = dummy_pgc(1023);
-        let out_path = std::env::temp_dir().join(format!(
-            "disc-lib-fast-bail-{}.mpg",
-            std::process::id()
-        ));
+        let out_path =
+            std::env::temp_dir().join(format!("disc-lib-fast-bail-{}.mpg", std::process::id()));
         let opts = ExtractOptions {
             max_sector_retries: 2,
             max_consecutive_skips: 64,
@@ -1574,7 +1598,10 @@ mod tests {
         let err = extract_from_source(&mut dead, &pgc, &out_path, &opts, |_, _| Ok(()))
             .expect_err("dead zone must bail immediately");
         let _ = fs::remove_file(&out_path);
-        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert!(
+            err.contains("Too many consecutive unreadable DVD sectors"),
+            "{err}"
+        );
         assert_eq!(
             dead.failed_calls, 2,
             "fast dead-zone bail must exit in exactly 2 probes, got {}",
@@ -1587,7 +1614,12 @@ mod tests {
             max_count_seen: usize,
         }
         impl SectorSource for BulkTrackingSource {
-            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+            fn read_sectors(
+                &mut self,
+                sec: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
                 self.max_count_seen = self.max_count_seen.max(count);
                 let avail = (self.sectors.len() as u64).saturating_sub(sec) as usize;
                 let n = count.min(avail);
@@ -1617,7 +1649,12 @@ mod tests {
             max_failed_count: usize,
         }
         impl SectorSource for IsolatedSpeckInDeadZone {
-            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+            fn read_sectors(
+                &mut self,
+                sec: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
                 if sec == self.good_sec && count == 1 {
                     buf[..SECTOR_SIZE].copy_from_slice(&make_pack(0xE0, None, false));
                     return Ok(1);
@@ -1636,7 +1673,10 @@ mod tests {
             let err = extract_from_source(&mut speck, &pgc, &out_path, &opts, |_, _| Ok(()))
                 .expect_err("dead zone with isolated readable sector must bail");
             let _ = fs::remove_file(&out_path);
-            assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+            assert!(
+                err.contains("Too many consecutive unreadable DVD sectors"),
+                "{err}"
+            );
             assert!(
                 speck.failed_calls <= 3,
                 "isolated speck at {good_sec} must bail in <=3 failed calls (no 16x reverse sweep!), got {}",
@@ -1656,7 +1696,12 @@ mod tests {
             failed_calls: usize,
         }
         impl SectorSource for PatchyBandSource {
-            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+            fn read_sectors(
+                &mut self,
+                sec: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
                 let end = sec + count as u64;
                 if (sec..end).any(|s| s > 0 && s % 3 == 0) {
                     self.failed_calls += 1;
@@ -1673,7 +1718,10 @@ mod tests {
         let err = extract_from_source(&mut patchy, &pgc, &out_path, &opts, |_, _| Ok(()))
             .expect_err("patchy dying-sector band must bail instead of crawling");
         let _ = fs::remove_file(&out_path);
-        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert!(
+            err.contains("Too many consecutive unreadable DVD sectors"),
+            "{err}"
+        );
         assert!(
             patchy.failed_calls <= 8,
             "patchy band must bail quickly, got {} failed calls",

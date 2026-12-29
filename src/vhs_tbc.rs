@@ -371,8 +371,8 @@ fn match_bands(
             let mut total = 0u64;
             for x in 0..width {
                 let source = (x as i64 + shift).clamp(0, width as i64 - 1) as usize;
-                total += (centred[y * width + x] - centred[(y - 1) * width + source])
-                    .unsigned_abs() as u64;
+                total += (centred[y * width + x] - centred[(y - 1) * width + source]).unsigned_abs()
+                    as u64;
             }
             cost[index] = total as f64 / width as f64;
         }
@@ -480,7 +480,13 @@ pub fn measure_jitter(
                 conf_rest = conf_tail;
                 scope.spawn(move || {
                     match_bands(
-                        centred_ref, width, limit, steps_head, conf_head, first, last,
+                        centred_ref,
+                        width,
+                        limit,
+                        steps_head,
+                        conf_head,
+                        first,
+                        last,
                     )
                 });
                 first = last;
@@ -804,9 +810,7 @@ fn edge_band(
         } else if let Some(first) = run.take() {
             let candidate = (first, y - 1);
             let better = match best {
-                Some((best_first, best_last)) => {
-                    candidate.1 - candidate.0 > best_last - best_first
-                }
+                Some((best_first, best_last)) => candidate.1 - candidate.0 > best_last - best_first,
                 None => true,
             };
             if better {
@@ -817,9 +821,7 @@ fn edge_band(
     if let Some(first) = run {
         let candidate = (first, stop - 1);
         let better = match best {
-            Some((best_first, best_last)) => {
-                candidate.1 - candidate.0 > best_last - best_first
-            }
+            Some((best_first, best_last)) => candidate.1 - candidate.0 > best_last - best_first,
             None => true,
         };
         if better {
@@ -1245,7 +1247,11 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 settings.dropout_max_run,
             );
             runs = found.runs.len();
-            samples = found.runs.iter().map(|run| run.last + 1 - run.first).sum::<usize>()
+            samples = found
+                .runs
+                .iter()
+                .map(|run| run.last + 1 - run.first)
+                .sum::<usize>()
                 + found.rows.len() * w;
             let mut plane = vec![0u8; w * h];
             conceal_dropouts(
@@ -1406,16 +1412,8 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 comb_settings.subcarrier_period,
                 &comb_settings,
             );
-            let separated = comb::separate_planar(
-                &clip.luma,
-                w,
-                h,
-                &clip.cb,
-                &clip.cr,
-                cw,
-                ch,
-                &comb_settings,
-            );
+            let separated =
+                comb::separate_planar(&clip.luma, w, h, &clip.cb, &clip.cr, cw, ch, &comb_settings);
             // The comb's measurement of the stage boundary reaches the
             // report: the subcarrier energy that remains after the
             // separation, the pixels the comb separated, the frames it
@@ -1609,13 +1607,7 @@ mod tests {
     #[test]
     fn dominant_period_finds_a_repeat_and_ignores_a_flat_signal() {
         let signal: Vec<f64> = (0..64)
-            .map(|y| {
-                if y % 8 < 4 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            })
+            .map(|y| if y % 8 < 4 { 1.0 } else { -1.0 })
             .collect();
         let (period, strength) = dominant_period(&signal);
         assert_eq!(period, 8, "The repeat of a period eight wave is eight");
@@ -1651,7 +1643,10 @@ mod tests {
             "The step must be recovered, got {step}"
         );
         let mean: f64 = measure.shifts.iter().sum::<f64>() / h as f64;
-        assert!(mean.abs() < 1e-9, "The profile must be recentred, got {mean}");
+        assert!(
+            mean.abs() < 1e-9,
+            "The profile must be recentred, got {mean}"
+        );
     }
 
     #[test]
@@ -1741,13 +1736,7 @@ mod tests {
         apply_corrections(&luma, w, h, &measure.shifts, 8.0, 1.0, 1, &mut fixed);
         // A fresh measurement on the corrected picture must find little left.
         let residual = measure_jitter(&fixed, w, h, 8, 0.05, 1);
-        let rms = (residual
-            .shifts
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            / h as f64)
-            .sqrt();
+        let rms = (residual.shifts.iter().map(|v| v * v).sum::<f64>() / h as f64).sqrt();
         assert!(rms < 0.5, "The correction must remove the jitter, {rms}");
         // And every line of the corrected picture must carry the same
         // structure, which is what alignment means.
@@ -1911,8 +1900,14 @@ mod tests {
         let bottom = bottom.expect("The bottom band must be found");
         assert!(top.first <= 1, "The top band must reach the edge, {top:?}");
         assert!(top.last >= 3 && top.last <= 7, "The top band, {top:?}");
-        assert!(bottom.last >= h - 2, "The bottom band must reach the edge, {bottom:?}");
-        assert!(bottom.first >= h - 8 && bottom.first <= h - 4, "The bottom band, {bottom:?}");
+        assert!(
+            bottom.last >= h - 2,
+            "The bottom band must reach the edge, {bottom:?}"
+        );
+        assert!(
+            bottom.first >= h - 8 && bottom.first <= h - 4,
+            "The bottom band, {bottom:?}"
+        );
     }
 
     #[test]
@@ -1941,7 +1936,10 @@ mod tests {
         let plane: Vec<u8> = (0..h)
             .flat_map(|y| (0..w).map(move |x| (4 * y + 2 * x) as u8))
             .collect();
-        let band = Band { first: 10, last: 14 };
+        let band = Band {
+            first: 10,
+            last: 14,
+        };
         let mut out = vec![0u8; w * h];
         inpaint_band(&plane, w, h, &band, &mut out);
         // The clean rows are kept exactly.
@@ -1949,7 +1947,11 @@ mod tests {
             if band.first <= y && y <= band.last {
                 continue;
             }
-            assert_eq!(out[y * w..(y + 1) * w], plane[y * w..(y + 1) * w], "Row {y}");
+            assert_eq!(
+                out[y * w..(y + 1) * w],
+                plane[y * w..(y + 1) * w],
+                "Row {y}"
+            );
         }
         // The band rows sit between the two clean rows beside them and rise
         // smoothly across the band.
@@ -1981,7 +1983,11 @@ mod tests {
             assert_eq!(out[y * w..(y + 1) * w], plane[5 * w..6 * w], "Row {y}");
         }
         for y in 5..h {
-            assert_eq!(out[y * w..(y + 1) * w], plane[y * w..(y + 1) * w], "Row {y}");
+            assert_eq!(
+                out[y * w..(y + 1) * w],
+                plane[y * w..(y + 1) * w],
+                "Row {y}"
+            );
         }
     }
 
@@ -2011,8 +2017,20 @@ mod tests {
         let mapped = chroma_band(&Band { first: 0, last: 5 }, 32);
         assert_eq!(mapped, Band { first: 0, last: 2 });
         // The mapping never leaves the chroma plane.
-        let mapped = chroma_band(&Band { first: 62, last: 63 }, 32);
-        assert_eq!(mapped, Band { first: 31, last: 31 });
+        let mapped = chroma_band(
+            &Band {
+                first: 62,
+                last: 63,
+            },
+            32,
+        );
+        assert_eq!(
+            mapped,
+            Band {
+                first: 31,
+                last: 31
+            }
+        );
     }
 
     // ------------------------------------------------------------ dropouts
@@ -2031,11 +2049,19 @@ mod tests {
         let found = detect_dropouts(&plane, w, h, 48.0, 8);
         assert_eq!(found.runs.len(), 2, "Both losses must be found, {found:?}");
         assert!(
-            found.runs.contains(&DropoutRun { row: h / 2, first: 20, last: 22 }),
+            found.runs.contains(&DropoutRun {
+                row: h / 2,
+                first: 20,
+                last: 22
+            }),
             "The run must be located, {found:?}"
         );
         assert!(
-            found.runs.contains(&DropoutRun { row: h / 4, first: 40, last: 40 }),
+            found.runs.contains(&DropoutRun {
+                row: h / 4,
+                first: 40,
+                last: 40
+            }),
             "The impulse must be located, {found:?}"
         );
         assert!(found.rows.is_empty(), "No row is lost whole, {found:?}");
@@ -2054,7 +2080,10 @@ mod tests {
         }
         let found = detect_dropouts(&plane, w, h, 48.0, 8);
         assert!(found.runs.is_empty(), "Content is not a dropout, {found:?}");
-        assert!(found.rows.is_empty(), "Content is not a lost row, {found:?}");
+        assert!(
+            found.rows.is_empty(),
+            "Content is not a lost row, {found:?}"
+        );
     }
 
     #[test]
@@ -2066,7 +2095,10 @@ mod tests {
             plane[y * w + x] = (noise(y as u64 * 131 + x as u64) * 255.0) as u8;
         }
         let found = detect_dropouts(&plane, w, h, 48.0, 8);
-        assert!(found.rows.contains(&y), "The lost row must be found, {found:?}");
+        assert!(
+            found.rows.contains(&y),
+            "The lost row must be found, {found:?}"
+        );
     }
 
     #[test]
@@ -2120,7 +2152,11 @@ mod tests {
             clean,
             damaged,
             y,
-            DropoutRun { row: y, first: 15, last: 17 },
+            DropoutRun {
+                row: y,
+                first: 15,
+                last: 17,
+            },
         )
     }
 
@@ -2296,19 +2332,37 @@ mod tests {
         let mut one = degraded(w, h);
         let mut two = degraded(w, h);
         let mut many = degraded(w, h);
-        correct(std::slice::from_mut(&mut one), &Settings { workers: 1, ..Default::default() })
-            .unwrap();
-        correct(std::slice::from_mut(&mut two), &Settings { workers: 1, ..Default::default() })
-            .unwrap();
+        correct(
+            std::slice::from_mut(&mut one),
+            &Settings {
+                workers: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        correct(
+            std::slice::from_mut(&mut two),
+            &Settings {
+                workers: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         correct(
             std::slice::from_mut(&mut many),
-            &Settings { workers: 4, ..Default::default() },
+            &Settings {
+                workers: 4,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(one.luma, two.luma, "Two runs must agree line for line");
         assert_eq!(one.cb, two.cb);
         assert_eq!(one.cr, two.cr);
-        assert_eq!(one.luma, many.luma, "Worker bands must not change the result");
+        assert_eq!(
+            one.luma, many.luma,
+            "Worker bands must not change the result"
+        );
         assert_eq!(one.cb, many.cb);
         assert_eq!(one.cr, many.cr);
     }

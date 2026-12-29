@@ -213,7 +213,10 @@ fn a_still_source_exports_real_targa_pictures() {
     assert_eq!(u16::from_le_bytes([bytes[14], bytes[15]]), 48);
     assert_eq!(bytes[16], 32);
     assert_eq!(bytes[17], 0x28, "eight alpha bits over a top-left origin");
-    assert_eq!(&bytes[bytes.len() - 18..bytes.len() - 1], b"TRUEVISION-XFILE.");
+    assert_eq!(
+        &bytes[bytes.len() - 18..bytes.len() - 1],
+        b"TRUEVISION-XFILE."
+    );
 
     // The picture that reads back is the picture that was written.
     let exported = read_back(&written);
@@ -303,8 +306,7 @@ fn the_descriptor_declares_the_requested_depth_origin_and_order() {
     ];
     for (index, (mut request, expected)) in cases.into_iter().enumerate() {
         request["source"] = json!(path_text(&source));
-        request["output"] =
-            json!(path_text(&folder.join(format!("case_{index}_%04d.tga"))));
+        request["output"] = json!(path_text(&folder.join(format!("case_{index}_%04d.tga"))));
         let receipt = tga(&dir, request);
         let descriptor = fs::read(written_path(&receipt, 0)).unwrap()[17];
         assert_eq!(
@@ -422,8 +424,15 @@ fn a_mixed_rate_timeline_exports_at_timeline_rate_and_discloses_source_rate() {
         1,
     );
     let probed_first = read_back(&reel);
-    assert_eq!(probed_first.media.fps, (24, 1), "the fixture reel runs at 24 fps");
-    assert_eq!(probed_first.media.frame_count, 24, "the 1-second 24 fps reel carries 24 frames");
+    assert_eq!(
+        probed_first.media.fps,
+        (24, 1),
+        "the fixture reel runs at 24 fps"
+    );
+    assert_eq!(
+        probed_first.media.frame_count, 24,
+        "the 1-second 24 fps reel carries 24 frames"
+    );
 
     let probed_last = disc_library::preview_media_io::read_source_frame(
         &reel,
@@ -463,8 +472,15 @@ fn a_mixed_rate_timeline_exports_at_timeline_rate_and_discloses_source_rate() {
     );
 
     assert_eq!(receipt["timeline"], path_text(&edit));
-    assert_eq!(receipt["frames"], 30, "a 1-second clip on a 30 fps timeline yields 30 TGA frames");
-    assert_eq!(receipt["frame_rate"], json!([30, 1]), "output runs at the 30 fps timeline rate");
+    assert_eq!(
+        receipt["frames"], 30,
+        "a 1-second clip on a 30 fps timeline yields 30 TGA frames"
+    );
+    assert_eq!(
+        receipt["frame_rate"],
+        json!([30, 1]),
+        "output runs at the 30 fps timeline rate"
+    );
     assert_eq!(
         receipt["source_frame_rate"],
         json!([24, 1]),
@@ -528,7 +544,10 @@ fn a_saved_setting_reaches_a_later_export() {
     let source = still(&dir);
     let folder = pictures(&dir, "out");
 
-    cli(&dir, &["--settings-set", "tga_sequence_export.bit_depth=24"]);
+    cli(
+        &dir,
+        &["--settings-set", "tga_sequence_export.bit_depth=24"],
+    );
     let saved = cli(&dir, &["--settings-get", "tga_sequence_export.bit_depth"]);
     assert_eq!(saved["value"], "24");
     assert_eq!(saved["key"], "tga_sequence_export.bit_depth");
@@ -572,10 +591,7 @@ fn naming_a_source_and_a_timeline_together_is_refused() {
             "output": path_text(&folder.join("both_%04d.tga"))
         }),
     );
-    assert!(
-        both.contains("not both"),
-        "naming both is refused: {both}"
-    );
+    assert!(both.contains("not both"), "naming both is refused: {both}");
 
     // A range that holds no picture is refused by its own scope, not by a
     // generic failure.
@@ -588,7 +604,10 @@ fn naming_a_source_and_a_timeline_together_is_refused() {
             "frame_end": 52
         }),
     );
-    assert!(empty.contains("holds no picture"), "an empty range is refused: {empty}");
+    assert!(
+        empty.contains("holds no picture"),
+        "an empty range is refused: {empty}"
+    );
 
     let depth = tga_error(
         &dir,
@@ -598,7 +617,10 @@ fn naming_a_source_and_a_timeline_together_is_refused() {
             "bit_depth": "16"
         }),
     );
-    assert!(depth.contains("bit_depth"), "an unknown depth is refused: {depth}");
+    assert!(
+        depth.contains("bit_depth"),
+        "an unknown depth is refused: {depth}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -657,8 +679,7 @@ impl Rpc {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body =
-            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
@@ -711,7 +732,10 @@ fn the_operation_is_served_over_rpc() {
             "rle": true
         }),
     );
-    assert_eq!(result["isError"], false, "the served call succeeds: {result}");
+    assert_eq!(
+        result["isError"], false,
+        "the served call succeeds: {result}"
+    );
 
     let written = folder.join("served_0000.tga");
     assert!(written.is_file(), "the served call writes the picture");
@@ -745,10 +769,7 @@ fn the_operations_widget_declares_the_export() {
 
     // The product itself verifies the declaration.
     let dir = scratch("widget");
-    let output = process(&dir)
-        .arg("--widget-diagnostics")
-        .output()
-        .unwrap();
+    let output = process(&dir).arg("--widget-diagnostics").output().unwrap();
     assert!(
         output.status.success(),
         "the declaration verifies: {}",

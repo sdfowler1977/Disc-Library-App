@@ -288,7 +288,10 @@ impl Default for ColorCorrection {
 
 impl ColorCorrection {
     pub fn is_neutral(&self) -> bool {
-        self.brightness == 0.0 && self.contrast == 1.0 && self.gamma == 1.0 && self.saturation == 1.0
+        self.brightness == 0.0
+            && self.contrast == 1.0
+            && self.gamma == 1.0
+            && self.saturation == 1.0
     }
 
     pub fn validate(&self) -> R<()> {
@@ -358,7 +361,12 @@ fn resize(frame: &Frame, width: u32, height: u32) -> R<Frame> {
         width as usize,
     );
     let out_rgb = upscale::chw_to_rgb24(&dst, width as usize, height as usize);
-    Frame::from_bgra(width, height, frame.pts_ms, upscale::rgb24_to_bgra(&out_rgb))
+    Frame::from_bgra(
+        width,
+        height,
+        frame.pts_ms,
+        upscale::rgb24_to_bgra(&out_rgb),
+    )
 }
 
 /// Map one frame onto a target box. `Fit` scales the whole picture inside the
@@ -387,7 +395,12 @@ pub fn fit_frame(frame: &Frame, target: (u32, u32), mode: FitMode) -> R<Frame> {
             // The bars are opaque black: the fitted picture is the whole
             // output, and a letterbox is not a transparent hole.
             let mut out = Frame::solid([0, 0, 0, 255], tw, th, frame.pts_ms);
-            blend_over(&mut out, &scaled, ((tw - nw) / 2) as i32, ((th - nh) / 2) as i32);
+            blend_over(
+                &mut out,
+                &scaled,
+                ((tw - nw) / 2) as i32,
+                ((th - nh) / 2) as i32,
+            );
             Ok(out)
         }
         FitMode::Fill => {
@@ -458,7 +471,10 @@ mod tests {
         assert_eq!(frame.pixel(0, 0)[3], 0);
         assert_eq!(frame.pixel(1, 0)[3], 255);
         let ramp = frame.pixel(2, 0)[3];
-        assert!(ramp > 0 && ramp < 255, "the smoothing band must ramp, got {ramp}");
+        assert!(
+            ramp > 0 && ramp < 255,
+            "the smoothing band must ramp, got {ramp}"
+        );
         // Zero smoothing is a hard cut.
         let hard = ChromaKey {
             color: [0, 255, 0, 255],
@@ -607,12 +623,32 @@ mod tests {
         // 4:3 is narrower than 16:9, so the whole picture is kept and the
         // bars are on the sides: the picture is 24 wide, centred, with four
         // black pixels of bar at each end.
-        assert_eq!(fitted.pixel(2, 9), [0, 0, 0, 255], "the left bar must be black");
-        assert_eq!(fitted.pixel(30, 9), [0, 0, 0, 255], "the right bar must be black");
-        assert_eq!(fitted.pixel(0, 0), [0, 0, 0, 255], "the left bar must be black");
+        assert_eq!(
+            fitted.pixel(2, 9),
+            [0, 0, 0, 255],
+            "the left bar must be black"
+        );
+        assert_eq!(
+            fitted.pixel(30, 9),
+            [0, 0, 0, 255],
+            "the right bar must be black"
+        );
+        assert_eq!(
+            fitted.pixel(0, 0),
+            [0, 0, 0, 255],
+            "the left bar must be black"
+        );
         // Inside the picture the source halves keep their colours.
-        assert_eq!(fitted.pixel(8, 9), [255, 0, 0, 255], "the red half must survive");
-        assert_eq!(fitted.pixel(22, 9), [0, 255, 0, 255], "the green half must survive");
+        assert_eq!(
+            fitted.pixel(8, 9),
+            [255, 0, 0, 255],
+            "the red half must survive"
+        );
+        assert_eq!(
+            fitted.pixel(22, 9),
+            [0, 255, 0, 255],
+            "the green half must survive"
+        );
 
         // Fill into the same box: the picture covers the box, so no bar is
         // left anywhere.
@@ -620,7 +656,11 @@ mod tests {
         assert_eq!((filled.width, filled.height), (32, 18));
         for y in 0..18 {
             for x in 0..32 {
-                assert_ne!(filled.pixel(x, y), [0, 0, 0, 255], "fill must leave no bars");
+                assert_ne!(
+                    filled.pixel(x, y),
+                    [0, 0, 0, 255],
+                    "fill must leave no bars"
+                );
             }
         }
         assert_eq!(filled.pixel(8, 9), [255, 0, 0, 255]);
@@ -646,6 +686,9 @@ mod tests {
                 rows_with_picture += 1;
             }
         }
-        assert!((4..=5).contains(&rows_with_picture), "got {rows_with_picture} picture rows");
+        assert!(
+            (4..=5).contains(&rows_with_picture),
+            "got {rows_with_picture} picture rows"
+        );
     }
 }

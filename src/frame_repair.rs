@@ -352,13 +352,7 @@ pub(crate) fn synthesize_gap_frames(
                             midpoint_bidirectional_flow(
                                 &flow_l2r, &flow_r2l, pxf, pyf, t, inv_sx, inv_sy, sx, sy,
                             );
-                        let yl = sample_bilinear_plane(
-                            &left.y,
-                            w,
-                            h,
-                            pxf - t * vfx,
-                            pyf - t * vfy,
-                        );
+                        let yl = sample_bilinear_plane(&left.y, w, h, pxf - t * vfx, pyf - t * vfy);
                         let yr = sample_bilinear_plane(
                             &right.y,
                             w,
@@ -526,10 +520,10 @@ pub(crate) fn synthesize_gap_frames(
         for cy in 0..ch {
             let row_off = cy * cw;
             for cx in 0..cw {
-                let u = left.u[row_off + cx] as f32 * inv_alpha
-                    + right.u[row_off + cx] as f32 * alpha;
-                let v = left.v[row_off + cx] as f32 * inv_alpha
-                    + right.v[row_off + cx] as f32 * alpha;
+                let u =
+                    left.u[row_off + cx] as f32 * inv_alpha + right.u[row_off + cx] as f32 * alpha;
+                let v =
+                    left.v[row_off + cx] as f32 * inv_alpha + right.v[row_off + cx] as f32 * alpha;
                 out_u[row_off + cx] = u.round().clamp(0.0, 255.0) as u8;
                 out_v[row_off + cx] = v.round().clamp(0.0, 255.0) as u8;
             }
@@ -603,14 +597,7 @@ pub(crate) fn render_ai_gap_bridge(
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
-    let mut writer = Mp4Writer::create(
-        bridge_mp4,
-        w,
-        h,
-        fps,
-        &MediaTags::default(),
-        &[],
-    )?;
+    let mut writer = Mp4Writer::create(bridge_mp4, w, h, fps, &MediaTags::default(), &[])?;
     writer.set_picture_rate(rate_n, rate_d)?;
     writer.set_video_config(encoder.avcc_record());
 
@@ -649,8 +636,12 @@ pub(crate) fn render_ai_gap_bridge(
     if let (Some(out_idx), Some(track)) = (audio_track_idx, prev_audio) {
         let sr = u64::from(track.sample_rate.max(48_000));
         if track.is_ac3 {
-            let mut prev_file = File::open(prev_mp4)
-                .map_err(|e| format!("Cannot read audio template from {}: {e}", prev_mp4.display()))?;
+            let mut prev_file = File::open(prev_mp4).map_err(|e| {
+                format!(
+                    "Cannot read audio template from {}: {e}",
+                    prev_mp4.display()
+                )
+            })?;
             let template = if !track.sizes.is_empty() {
                 mp4::read_sample(&mut prev_file, track, 0).ok()
             } else {
@@ -815,12 +806,7 @@ mod tests {
         );
     }
 
-    fn write_test_mp4(
-        path: &Path,
-        frames: &[DecodedYuvFrame],
-        rate: (u32, u32),
-        channels: u16,
-    ) {
+    fn write_test_mp4(path: &Path, frames: &[DecodedYuvFrame], rate: (u32, u32), channels: u16) {
         let w = frames[0].width as u32;
         let h = frames[0].height as u32;
         let fps = ((rate.0 + rate.1 / 2) / rate.1).max(1);
@@ -834,9 +820,13 @@ mod tests {
         for (i, f) in frames.iter().enumerate() {
             let pts = (i as u64 * u64::from(rate.1) * 1_000_000) / u64::from(rate.0);
             let (s, _) = enc.encode_yuv420p(&topo, &f.y, &f.u, &f.v, pts, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            writer
+                .write_video_sample(&s.avcc_sample, s.keyframe)
+                .unwrap();
         }
-        let ac3_frame = ac3::build_silent_frame(48_000, channels, if channels >= 6 { 448 } else { 192 }).unwrap();
+        let ac3_frame =
+            ac3::build_silent_frame(48_000, channels, if channels >= 6 { 448 } else { 192 })
+                .unwrap();
         let dur_ms = (frames.len() as u64 * u64::from(rate.1) * 1000) / u64::from(rate.0);
         let ac3_count = ((dur_ms * 48_000 + 768_000) / 1_536_000).max(1);
         writer.set_audio_frame_samples(aud, 1536);

@@ -45,9 +45,17 @@ fn srt_empty_document_yields_no_cues() {
 #[test]
 fn srt_rejects_malformed_timing_lines() {
     let err = parse_srt("1\nfoo --> bar\nx\n").expect_err("bad timecode fails");
-    assert!(err.contains("bad start timecode"), "error names the fault: {}", err);
+    assert!(
+        err.contains("bad start timecode"),
+        "error names the fault: {}",
+        err
+    );
     let err = parse_srt("1\nno arrow here\n").expect_err("missing arrow fails");
-    assert!(err.contains("missing '-->'"), "error names the fault: {}", err);
+    assert!(
+        err.contains("missing '-->'"),
+        "error names the fault: {}",
+        err
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -62,23 +70,33 @@ fn vtt_round_trip_preserves_identifiers_and_settings() {
     let cues = parse_vtt(vtt).expect("sample VTT parses");
     assert_eq!(cues.len(), 2, "the NOTE block is not a cue");
     assert_eq!(cues[0].identifier.as_deref(), Some("intro"));
-    assert_eq!(cues[0].settings, vec!["line:0".to_string(), "position:50%".to_string()]);
+    assert_eq!(
+        cues[0].settings,
+        vec!["line:0".to_string(), "position:50%".to_string()]
+    );
     assert_eq!(cues[0].start_ms, 1_000);
     assert_eq!(cues[0].end_ms, 4_000);
     assert_eq!(cues[0].text, "Hello");
     let written = write_vtt(&cues);
-    assert!(written.starts_with("WEBVTT\n\n"), "output carries the header");
+    assert!(
+        written.starts_with("WEBVTT\n\n"),
+        "output carries the header"
+    );
     let reparsed = parse_vtt(&written).expect("written VTT parses");
     assert_eq!(reparsed, cues, "VTT round trip is lossless");
 }
 
 #[test]
 fn vtt_requires_the_header_line() {
-    let err = parse_vtt("00:00:01.000 --> 00:00:02.000\nx\n")
-        .expect_err("header-less document fails");
+    let err =
+        parse_vtt("00:00:01.000 --> 00:00:02.000\nx\n").expect_err("header-less document fails");
     assert!(err.contains("WEBVTT"), "error names the fault: {}", err);
     let err = parse_vtt("WEBVTT\n\njust text\n").expect_err("cue without timing fails");
-    assert!(err.contains("missing '-->'"), "error names the fault: {}", err);
+    assert!(
+        err.contains("missing '-->'"),
+        "error names the fault: {}",
+        err
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -160,11 +178,17 @@ fn ass_dialogue_overflow_is_a_scoped_parse_error() {
     let format = "[Events]\nFormat: Start, End, Text\n";
     let invalid_start = format!("{format}Dialogue: 18446744073709551615:00:00.00,0:00:02.00,bad\n");
     let error = parse_ass(&invalid_start).unwrap_err();
-    assert!(error.contains("line 3") && error.contains("Dialogue Start"), "{error}");
+    assert!(
+        error.contains("line 3") && error.contains("Dialogue Start"),
+        "{error}"
+    );
 
     let invalid_end = format!("{format}Dialogue: 0:00:01.00,18446744073709551615:00:00.00,bad\n");
     let error = parse_ass(&invalid_end).unwrap_err();
-    assert!(error.contains("line 3") && error.contains("Dialogue End"), "{error}");
+    assert!(
+        error.contains("line 3") && error.contains("Dialogue End"),
+        "{error}"
+    );
 
     let comment = format!("{format}Comment: 18446744073709551615:00:00.00,0:00:02.00,kept\n");
     let parsed = parse_ass(&comment).unwrap();
@@ -185,15 +209,24 @@ fn timestamp_overflow_returns_none_without_panicking() {
 fn decimal_frame_rate_rejects_out_of_range_without_truncation() {
     assert_eq!(FrameRate::from_label("4294967297.0"), None);
     assert_eq!(FrameRate::from_label("4294967296.0"), None);
-    assert_eq!(FrameRate::from_label("42.000000000000000000"), FrameRate::new(42, 1).ok());
+    assert_eq!(
+        FrameRate::from_label("42.000000000000000000"),
+        FrameRate::new(42, 1).ok()
+    );
     assert_eq!(FrameRate::from_label("1.25"), FrameRate::new(5, 4).ok());
-    assert_eq!(FrameRate::from_label("24000/1001"), Some(FrameRate::RATE_23976));
+    assert_eq!(
+        FrameRate::from_label("24000/1001"),
+        Some(FrameRate::RATE_23976)
+    );
 }
 
 #[test]
 fn strip_ass_markup_removes_overrides_and_unescapes() {
     assert_eq!(strip_ass_markup("Hello {\\i1}world{\\i0}"), "Hello world");
-    assert_eq!(strip_ass_markup("line one\\Nline two"), "line one\nline two");
+    assert_eq!(
+        strip_ass_markup("line one\\Nline two"),
+        "line one\nline two"
+    );
     assert_eq!(strip_ass_markup("a\\hb"), "a b");
     assert_eq!(strip_ass_markup("{\\an8}centred"), "centred");
     assert_eq!(strip_ass_markup("plain text"), "plain text");
@@ -221,7 +254,10 @@ fn every_format_converts_to_every_other() {
         assert_eq!(restored.text, original.text);
     }
     let back_to_srt = write_srt(&via_vtt);
-    assert_eq!(parse_srt(&back_to_srt).expect("VTT back to SRT parses"), from_srt);
+    assert_eq!(
+        parse_srt(&back_to_srt).expect("VTT back to SRT parses"),
+        from_srt
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +278,10 @@ fn cea608_pop_on_decodes_a_caption() {
     let cues = decoder.flush(1_050);
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].rows, vec!["HELLO".to_string()]);
-    assert_eq!(cues[0].start_ms, 1_040, "a pop-on caption starts when it is flipped on screen");
+    assert_eq!(
+        cues[0].start_ms, 1_040,
+        "a pop-on caption starts when it is flipped on screen"
+    );
     assert_eq!(cues[0].end_ms, 1_050);
     assert_eq!(cues[0].channel, 1);
 }
@@ -255,11 +294,17 @@ fn cea608_roll_up_emits_when_the_window_is_full() {
     decoder.feed(&[(0x41, 0x41)], 1_020); // "AA"
     decoder.feed(&[(0x14, 0x2D)], 1_030); // carriage return scrolls
     let after_first = decoder.feed(&[(0x42, 0x42)], 1_040); // "BB"
-    assert!(after_first.is_empty(), "one row of content is not yet a cue");
+    assert!(
+        after_first.is_empty(),
+        "one row of content is not yet a cue"
+    );
     let cues = decoder.feed(&[(0x14, 0x2D)], 1_050); // carriage return fills the window
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].rows, vec!["AA".to_string(), "BB".to_string()]);
-    assert_eq!(cues[0].start_ms, 1_020, "the roll-up caption starts at its first painted cell");
+    assert_eq!(
+        cues[0].start_ms, 1_020,
+        "the roll-up caption starts at its first painted cell"
+    );
     assert_eq!(cues[0].end_ms, 1_050);
     let tail = decoder.flush(1_060);
     assert_eq!(tail.len(), 1);
@@ -270,7 +315,7 @@ fn cea608_roll_up_emits_when_the_window_is_full() {
 fn cea608_special_characters_replace_the_cell_before_the_cursor() {
     let mut decoder = Cea608::new(1);
     decoder.feed(&[(0x41, 0x42)], 1_000); // "AB"
-    // The Portuguese set maps 0x13 0x31 to lowercase a with diaeresis.
+                                          // The Portuguese set maps 0x13 0x31 to lowercase a with diaeresis.
     decoder.feed(&[(0x13, 0x31)], 1_010);
     decoder.feed(&[(0x14, 0x2F)], 1_020); // flip
     let cues = decoder.flush(1_030);
@@ -332,7 +377,10 @@ fn cea708_window_text_decodes_to_a_cue() {
     payload.append(&mut block);
     let mut decoder = Cea708::new();
     let released = decoder.feed(&payload, 1_000, 1);
-    assert!(released.is_empty(), "the first composition is not yet released");
+    assert!(
+        released.is_empty(),
+        "the first composition is not yet released"
+    );
     let cues = decoder.flush(1_050, 1);
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].text, "HI");
@@ -344,10 +392,7 @@ fn cea708_window_text_decodes_to_a_cue() {
 #[test]
 fn cea708_helper_decodes_a_packet_stream() {
     let mut block = vec![
-        0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00,
-        0x80,
-        0x89, 0x01,
-        0x4F, 0x4B, // "OK"
+        0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, 0x80, 0x89, 0x01, 0x4F, 0x4B, // "OK"
     ];
     let mut payload = vec![(1u8 << 5) | block.len() as u8];
     payload.append(&mut block);
@@ -369,9 +414,15 @@ fn frame_rate_labels_round_trip() {
     assert_eq!(FrameRate::RATE_25.label(), "25");
     assert_eq!(FrameRate::RATE_2997.label(), "29.97");
     assert_eq!(FrameRate::from_label("23.976"), Some(FrameRate::RATE_23976));
-    assert_eq!(FrameRate::from_label("29.97fps"), Some(FrameRate::RATE_2997));
+    assert_eq!(
+        FrameRate::from_label("29.97fps"),
+        Some(FrameRate::RATE_2997)
+    );
     assert_eq!(FrameRate::from_label("25"), Some(FrameRate::RATE_25));
-    assert_eq!(FrameRate::from_label("24000/1001"), Some(FrameRate::RATE_23976));
+    assert_eq!(
+        FrameRate::from_label("24000/1001"),
+        Some(FrameRate::RATE_23976)
+    );
     assert_eq!(FrameRate::from_label("nonsense"), None);
     assert_eq!(FrameRate::RATE_23976.numerator(), 24_000);
     assert_eq!(FrameRate::RATE_23976.denominator(), 1_001);
@@ -380,10 +431,19 @@ fn frame_rate_labels_round_trip() {
 #[test]
 fn frame_rate_conform_is_exact_between_the_standards() {
     // 23.976 -> 29.97 scales by exactly 24000/30000 = 4/5.
-    assert_eq!(conform_ms(1_000, FrameRate::RATE_23976, FrameRate::RATE_2997), 800);
-    assert_eq!(conform_ms(800, FrameRate::RATE_2997, FrameRate::RATE_23976), 1_000);
+    assert_eq!(
+        conform_ms(1_000, FrameRate::RATE_23976, FrameRate::RATE_2997),
+        800
+    );
+    assert_eq!(
+        conform_ms(800, FrameRate::RATE_2997, FrameRate::RATE_23976),
+        1_000
+    );
     // 23.976 -> 25 scales by 24000/25025; one second conforms to 959 ms.
-    assert_eq!(conform_ms(1_000, FrameRate::RATE_23976, FrameRate::RATE_25), 959);
+    assert_eq!(
+        conform_ms(1_000, FrameRate::RATE_23976, FrameRate::RATE_25),
+        959
+    );
     // A whole track conforms endpoint-wise and keeps its text and order.
     let cues = vec![Cue::new(1_000, 2_000, "a"), Cue::new(3_000, 4_000, "b")];
     let conformed = conform_track(&cues, FrameRate::RATE_23976, FrameRate::RATE_2997);
@@ -437,9 +497,18 @@ fn overlap_report_finds_every_pair() {
         Cue::new(1_200, 2_100, "d"),
     ];
     let overlaps = find_overlaps(&cues);
-    assert!(overlaps.contains(&Overlap { earlier: 0, later: 1 }));
-    assert!(overlaps.contains(&Overlap { earlier: 1, later: 3 }));
-    assert!(overlaps.contains(&Overlap { earlier: 3, later: 2 }));
+    assert!(overlaps.contains(&Overlap {
+        earlier: 0,
+        later: 1
+    }));
+    assert!(overlaps.contains(&Overlap {
+        earlier: 1,
+        later: 3
+    }));
+    assert!(overlaps.contains(&Overlap {
+        earlier: 3,
+        later: 2
+    }));
     assert_eq!(overlaps.len(), 3);
 }
 
@@ -498,16 +567,25 @@ fn layout_wraps_to_the_safe_area_and_measures_cps() {
     let settings = LayoutSettings::new(640, 480, 232, 0, 32, 0.5, 1.2, 0.0)
         .expect("layout settings are valid");
     let safe = settings.safe_area();
-    assert_eq!((safe.x, safe.y, safe.width, safe.height), (232, 0, 176, 480));
+    assert_eq!(
+        (safe.x, safe.y, safe.width, safe.height),
+        (232, 0, 176, 480)
+    );
     assert_eq!(settings.max_chars_per_line(), 11);
     let cues = vec![Cue::new(0, 2_000, "alpha beta gamma")];
     let layouts = layout_cues(&cues, &settings);
     assert_eq!(layouts.len(), 1);
-    assert_eq!(layouts[0].lines, vec!["alpha beta".to_string(), "gamma".to_string()]);
+    assert_eq!(
+        layouts[0].lines,
+        vec!["alpha beta".to_string(), "gamma".to_string()]
+    );
     assert_eq!(layouts[0].block_width_px, 160.0);
     assert_eq!(layouts[0].block_height_px, 76.8);
     assert!(layouts[0].fits_safe_area);
-    assert_eq!(layouts[0].cps, 7.0, "fourteen non-whitespace characters in two seconds");
+    assert_eq!(
+        layouts[0].cps, 7.0,
+        "fourteen non-whitespace characters in two seconds"
+    );
     assert!(layouts[0].cps_within_limit);
     assert_eq!(layouts[0].top_y_px, 480.0 - 76.8);
 }
@@ -518,17 +596,23 @@ fn layout_flags_a_cue_over_the_cps_budget() {
         .expect("layout settings are valid");
     let cues = vec![Cue::new(0, 2_000, "alpha beta gamma")];
     let layouts = layout_cues(&cues, &settings);
-    assert!(!layouts[0].cps_within_limit, "seven characters per second over a five budget");
+    assert!(
+        !layouts[0].cps_within_limit,
+        "seven characters per second over a five budget"
+    );
     let cues = vec![Cue::new(0, 0, "abc")];
     let layouts = layout_cues(&cues, &settings);
-    assert!(layouts[0].cps.is_infinite(), "a zero-duration cue has an infinite rate");
+    assert!(
+        layouts[0].cps.is_infinite(),
+        "a zero-duration cue has an infinite rate"
+    );
 }
 
 #[test]
 fn layout_flags_a_block_taller_than_the_safe_area() {
     // Safe area only 32 px tall, one line is 38.4 px.
-    let settings = LayoutSettings::new(640, 80, 0, 24, 32, 0.5, 1.2, 0.0)
-        .expect("layout settings are valid");
+    let settings =
+        LayoutSettings::new(640, 80, 0, 24, 32, 0.5, 1.2, 0.0).expect("layout settings are valid");
     let cues = vec![Cue::new(0, 1_000, "one line")];
     let layouts = layout_cues(&cues, &settings);
     assert!(!layouts[0].fits_safe_area);
@@ -536,12 +620,18 @@ fn layout_flags_a_block_taller_than_the_safe_area() {
 
 #[test]
 fn layout_settings_reject_unusable_geometry() {
-    assert!(LayoutSettings::new(640, 480, 320, 0, 32, 0.5, 1.2, 0.0).is_err(),
-        "margins that consume the whole width fail");
-    assert!(LayoutSettings::new(640, 480, 0, 0, 0, 0.5, 1.2, 0.0).is_err(),
-        "a zero font size fails");
-    assert!(LayoutSettings::new(640, 480, 0, 0, 32, 0.0, 1.2, 0.0).is_err(),
-        "a zero glyph width fails");
+    assert!(
+        LayoutSettings::new(640, 480, 320, 0, 32, 0.5, 1.2, 0.0).is_err(),
+        "margins that consume the whole width fail"
+    );
+    assert!(
+        LayoutSettings::new(640, 480, 0, 0, 0, 0.5, 1.2, 0.0).is_err(),
+        "a zero font size fails"
+    );
+    assert!(
+        LayoutSettings::new(640, 480, 0, 0, 32, 0.0, 1.2, 0.0).is_err(),
+        "a zero glyph width fails"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -576,19 +666,32 @@ fn no_track_or_cue_count_cap_exists() {
     let layouts = layout_cues(&parsed, &settings);
     assert_eq!(layouts.len(), 4_096);
     // Overlapping copies of the whole track resolve under every policy.
-    let doubled: Vec<Cue> = parsed.iter().map(|cue| Cue {
-        start_ms: cue.start_ms + 100,
-        ..cue.clone()
-    }).collect();
+    let doubled: Vec<Cue> = parsed
+        .iter()
+        .map(|cue| Cue {
+            start_ms: cue.start_ms + 100,
+            ..cue.clone()
+        })
+        .collect();
     let mut all = parsed.clone();
     all.extend(doubled);
     assert!(!find_overlaps(&all).is_empty());
     let trimmed = resolve_overlaps(&all, OverlapPolicy::Trim);
-    assert_eq!(trimmed.len(), 8_192, "trim shortens every cue but removes none");
-    assert!(find_overlaps(&trimmed).is_empty(), "no overlap remains after trim");
+    assert_eq!(
+        trimmed.len(),
+        8_192,
+        "trim shortens every cue but removes none"
+    );
+    assert!(
+        find_overlaps(&trimmed).is_empty(),
+        "no overlap remains after trim"
+    );
     let merged = resolve_overlaps(&all, OverlapPolicy::Merge);
     assert_eq!(merged.len(), 4_096);
-    assert!(find_overlaps(&merged).is_empty(), "no overlap remains after merge");
+    assert!(
+        find_overlaps(&merged).is_empty(),
+        "no overlap remains after merge"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -697,11 +800,8 @@ fn cea708_g2_g3_unicode_and_set_pen_color_decode_per_cta708() {
 
     // Translucent cyan foreground: opacity=2 (0b10), r=0, g=3, b=3 => 0x8F -> 0x00FFFF.
     let block2 = [
-        0x98, 0x20, 0x00, 0x00, 0x00, 0x0F, 0x00,
-        0x80,
-        0x89, 0x01,
-        0x91, 0x8F, 0x00, 0x00,
-        0x10, 0x31, 0x41, 0x10, 0x32, 0x10, 0x35, // ‘A’•
+        0x98, 0x20, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x80, 0x89, 0x01, 0x91, 0x8F, 0x00, 0x00, 0x10,
+        0x31, 0x41, 0x10, 0x32, 0x10, 0x35, // ‘A’•
     ];
     let mut payload2 = vec![(1u8 << 5) | block2.len() as u8];
     payload2.extend_from_slice(&block2);
@@ -714,11 +814,7 @@ fn cea708_g2_g3_unicode_and_set_pen_color_decode_per_cta708() {
 #[test]
 fn decode_cea708_isolates_multiple_services() {
     let make_packet = |service: u8, letters: &[u8]| {
-        let mut block = vec![
-            0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00,
-            0x80,
-            0x89, 0x01,
-        ];
+        let mut block = vec![0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, 0x80, 0x89, 0x01];
         block.extend_from_slice(letters);
         let mut payload = vec![(service << 5) | block.len() as u8];
         payload.append(&mut block);

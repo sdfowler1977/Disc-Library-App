@@ -230,9 +230,7 @@ impl MidiStream {
                         let count = system_common_data(status);
                         match self.take_data_after(self.cursor + 1, count, &mut messages) {
                             DataTake::Ready {
-                                data,
-                                next_cursor,
-                                ..
+                                data, next_cursor, ..
                             } => {
                                 self.cursor = next_cursor;
                                 if status == 0xF2 {
@@ -410,20 +408,49 @@ fn decode(status: u8, data: &[u8], messages: &mut Vec<MidiMessage>) {
     let first = data.first().copied().unwrap_or(0);
     let second = data.get(1).copied().unwrap_or(0);
     let message = match status & 0xF0 {
-        0x80 => MidiMessage::NoteOff { channel, note: first, velocity: second },
+        0x80 => MidiMessage::NoteOff {
+            channel,
+            note: first,
+            velocity: second,
+        },
         0x90 => {
             // A note-on that carries no force is a release.
             if second == 0 {
-                MidiMessage::NoteOff { channel, note: first, velocity: 0 }
+                MidiMessage::NoteOff {
+                    channel,
+                    note: first,
+                    velocity: 0,
+                }
             } else {
-                MidiMessage::NoteOn { channel, note: first, velocity: second }
+                MidiMessage::NoteOn {
+                    channel,
+                    note: first,
+                    velocity: second,
+                }
             }
         }
-        0xA0 => MidiMessage::PolyPressure { channel, note: first, value: second },
-        0xB0 => MidiMessage::ControlChange { channel, controller: first, value: second },
-        0xC0 => MidiMessage::ProgramChange { channel, program: first },
-        0xD0 => MidiMessage::ChannelPressure { channel, value: first },
-        0xE0 => MidiMessage::PitchBend { channel, value: ((second as u16) << 7) | first as u16 },
+        0xA0 => MidiMessage::PolyPressure {
+            channel,
+            note: first,
+            value: second,
+        },
+        0xB0 => MidiMessage::ControlChange {
+            channel,
+            controller: first,
+            value: second,
+        },
+        0xC0 => MidiMessage::ProgramChange {
+            channel,
+            program: first,
+        },
+        0xD0 => MidiMessage::ChannelPressure {
+            channel,
+            value: first,
+        },
+        0xE0 => MidiMessage::PitchBend {
+            channel,
+            value: ((second as u16) << 7) | first as u16,
+        },
         _ => return,
     };
     messages.push(message);
@@ -480,16 +507,32 @@ impl MidiTrigger {
     pub fn matches(&self, message: &MidiMessage) -> bool {
         match (self, message) {
             (
-                Self::Note { channel, note, velocity },
-                MidiMessage::NoteOn { channel: sent, note: sent_note, velocity: sent_velocity },
+                Self::Note {
+                    channel,
+                    note,
+                    velocity,
+                },
+                MidiMessage::NoteOn {
+                    channel: sent,
+                    note: sent_note,
+                    velocity: sent_velocity,
+                },
             ) => {
                 channel.is_none_or(|wanted| wanted == *sent)
                     && *note == *sent_note
                     && velocity.is_none_or(|wanted| *sent_velocity >= wanted)
             }
             (
-                Self::Control { channel, controller, value },
-                MidiMessage::ControlChange { channel: sent, controller: sent_controller, value: sent_value },
+                Self::Control {
+                    channel,
+                    controller,
+                    value,
+                },
+                MidiMessage::ControlChange {
+                    channel: sent,
+                    controller: sent_controller,
+                    value: sent_value,
+                },
             ) => {
                 channel.is_none_or(|wanted| wanted == *sent)
                     && *controller == *sent_controller
@@ -497,21 +540,30 @@ impl MidiTrigger {
             }
             (
                 Self::Program { channel, program },
-                MidiMessage::ProgramChange { channel: sent, program: sent_program },
+                MidiMessage::ProgramChange {
+                    channel: sent,
+                    program: sent_program,
+                },
             ) => {
                 channel.is_none_or(|wanted| wanted == *sent)
                     && program.is_none_or(|wanted| wanted == *sent_program)
             }
             (
                 Self::PitchBend { channel, value },
-                MidiMessage::PitchBend { channel: sent, value: sent_value },
+                MidiMessage::PitchBend {
+                    channel: sent,
+                    value: sent_value,
+                },
             ) => {
                 channel.is_none_or(|wanted| wanted == *sent)
                     && value.is_none_or(|wanted| wanted == *sent_value)
             }
             (
                 Self::Pressure { channel, value },
-                MidiMessage::ChannelPressure { channel: sent, value: sent_value },
+                MidiMessage::ChannelPressure {
+                    channel: sent,
+                    value: sent_value,
+                },
             ) => {
                 channel.is_none_or(|wanted| wanted == *sent)
                     && value.is_none_or(|wanted| wanted == *sent_value)
@@ -527,27 +579,42 @@ impl MidiTrigger {
     /// learned from either fires on the press.
     pub fn of(message: &MidiMessage) -> Self {
         match message {
-            MidiMessage::NoteOn { channel, note, .. } => {
-                Self::Note { channel: Some(*channel), note: *note, velocity: None }
-            }
-            MidiMessage::NoteOff { channel, note, .. } => {
-                Self::Note { channel: Some(*channel), note: *note, velocity: None }
-            }
-            MidiMessage::ControlChange { channel, controller, .. } => {
-                Self::Control { channel: Some(*channel), controller: *controller, value: None }
-            }
-            MidiMessage::ProgramChange { channel, program } => {
-                Self::Program { channel: Some(*channel), program: Some(*program) }
-            }
-            MidiMessage::PitchBend { channel, .. } => {
-                Self::PitchBend { channel: Some(*channel), value: None }
-            }
-            MidiMessage::ChannelPressure { channel, .. } => {
-                Self::Pressure { channel: Some(*channel), value: None }
-            }
-            MidiMessage::PolyPressure { channel, note, .. } => {
-                Self::Note { channel: Some(*channel), note: *note, velocity: None }
-            }
+            MidiMessage::NoteOn { channel, note, .. } => Self::Note {
+                channel: Some(*channel),
+                note: *note,
+                velocity: None,
+            },
+            MidiMessage::NoteOff { channel, note, .. } => Self::Note {
+                channel: Some(*channel),
+                note: *note,
+                velocity: None,
+            },
+            MidiMessage::ControlChange {
+                channel,
+                controller,
+                ..
+            } => Self::Control {
+                channel: Some(*channel),
+                controller: *controller,
+                value: None,
+            },
+            MidiMessage::ProgramChange { channel, program } => Self::Program {
+                channel: Some(*channel),
+                program: Some(*program),
+            },
+            MidiMessage::PitchBend { channel, .. } => Self::PitchBend {
+                channel: Some(*channel),
+                value: None,
+            },
+            MidiMessage::ChannelPressure { channel, .. } => Self::Pressure {
+                channel: Some(*channel),
+                value: None,
+            },
+            MidiMessage::PolyPressure { channel, note, .. } => Self::Note {
+                channel: Some(*channel),
+                note: *note,
+                velocity: None,
+            },
             MidiMessage::System(event) => Self::System(*event),
         }
     }
@@ -555,7 +622,11 @@ impl MidiTrigger {
     /// The name the trigger carries in the saved mapping.
     pub fn text(&self) -> String {
         match self {
-            Self::Note { channel, note, velocity } => {
+            Self::Note {
+                channel,
+                note,
+                velocity,
+            } => {
                 let mut text = format!("note:{note}");
                 if let Some(channel) = channel {
                     text.push('@');
@@ -567,7 +638,11 @@ impl MidiTrigger {
                 }
                 text
             }
-            Self::Control { channel, controller, value } => {
+            Self::Control {
+                channel,
+                controller,
+                value,
+            } => {
                 let mut text = format!("cc:{controller}");
                 if let Some(channel) = channel {
                     text.push('@');
@@ -642,9 +717,9 @@ impl MidiTrigger {
             None => None,
         };
         // The value the trigger carries may sit behind the channel.
-        let (selector, extra) = match tail.and_then(|tail| {
-            tail.split_once(|character| character == '/' || character == '=')
-        }) {
+        let (selector, extra) = match tail
+            .and_then(|tail| tail.split_once(|character| character == '/' || character == '='))
+        {
             Some((_, extra)) => (selector, Some(extra)),
             None => match selector.split_once('=') {
                 Some((selector, extra)) => (selector, Some(extra)),
@@ -670,7 +745,11 @@ impl MidiTrigger {
                     }
                     None => None,
                 };
-                Some(Self::Note { channel, note, velocity })
+                Some(Self::Note {
+                    channel,
+                    note,
+                    velocity,
+                })
             }
             "cc" => {
                 let controller = selector.parse::<u8>().ok()?;
@@ -687,7 +766,11 @@ impl MidiTrigger {
                     }
                     None => None,
                 };
-                Some(Self::Control { channel, controller, value })
+                Some(Self::Control {
+                    channel,
+                    controller,
+                    value,
+                })
             }
             "prog" => {
                 let program = if selector == "*" {
@@ -842,7 +925,9 @@ impl LibraryAction {
     /// Every action the library offers.
     pub fn catalog() -> Vec<LibraryAction> {
         vec![
-            Self::Scan { root: String::new() },
+            Self::Scan {
+                root: String::new(),
+            },
             Self::Report,
             Self::Status,
             Self::Save {
@@ -912,7 +997,9 @@ impl SurfaceAction {
     /// Every action the mapping itself offers.
     pub fn catalog() -> Vec<SurfaceAction> {
         vec![
-            Self::ActivateProfile { name: String::new() },
+            Self::ActivateProfile {
+                name: String::new(),
+            },
             Self::NextProfile,
             Self::PreviousProfile,
         ]
@@ -941,8 +1028,16 @@ impl MidiAction {
             .into_iter()
             .map(MidiAction::Studio)
             .collect();
-        actions.extend(LibraryAction::catalog().into_iter().map(MidiAction::Library));
-        actions.extend(SurfaceAction::catalog().into_iter().map(MidiAction::Surface));
+        actions.extend(
+            LibraryAction::catalog()
+                .into_iter()
+                .map(MidiAction::Library),
+        );
+        actions.extend(
+            SurfaceAction::catalog()
+                .into_iter()
+                .map(MidiAction::Surface),
+        );
         actions
     }
 
@@ -989,17 +1084,23 @@ impl MidiAction {
             None => (text, ""),
         };
         Ok(match name {
-            "switch_scene" => Self::Studio(Operation::SwitchScene { scene: rest.to_owned() }),
+            "switch_scene" => Self::Studio(Operation::SwitchScene {
+                scene: rest.to_owned(),
+            }),
             "toggle_source_mute" => Self::Studio(Operation::ToggleSourceMute),
             "flush_replay_buffer" => Self::Studio(Operation::FlushReplayBuffer),
             "toggle_recording" => Self::Studio(Operation::ToggleRecording),
             "toggle_streaming" => Self::Studio(Operation::ToggleStreaming),
-            "add_chapter_marker" => {
-                Self::Studio(Operation::AddChapterMarker { label: rest.to_owned() })
-            }
+            "add_chapter_marker" => Self::Studio(Operation::AddChapterMarker {
+                label: rest.to_owned(),
+            }),
             "split_recording" => Self::Studio(Operation::SplitRecording),
-            "run_macro" => Self::Studio(Operation::RunMacro { name: rest.to_owned() }),
-            "library_scan" => Self::Library(LibraryAction::Scan { root: rest.to_owned() }),
+            "run_macro" => Self::Studio(Operation::RunMacro {
+                name: rest.to_owned(),
+            }),
+            "library_scan" => Self::Library(LibraryAction::Scan {
+                root: rest.to_owned(),
+            }),
             "library_report" => Self::Library(LibraryAction::Report),
             "library_status" => Self::Library(LibraryAction::Status),
             "library_save" => {
@@ -1013,7 +1114,9 @@ impl MidiAction {
                 })
             }
             "library_recover" => Self::Library(LibraryAction::Recover),
-            "activate_profile" => Self::Surface(SurfaceAction::ActivateProfile { name: rest.to_owned() }),
+            "activate_profile" => Self::Surface(SurfaceAction::ActivateProfile {
+                name: rest.to_owned(),
+            }),
             "next_profile" => Self::Surface(SurfaceAction::NextProfile),
             "previous_profile" => Self::Surface(SurfaceAction::PreviousProfile),
             other => return Err(format!("Unknown action {other}")),
@@ -1055,12 +1158,13 @@ impl MidiBinding {
             .get("trigger")
             .and_then(Value::as_str)
             .ok_or("The binding needs a trigger")?;
-        let trigger = MidiTrigger::parse(trigger)
-            .ok_or_else(|| format!("Unknown trigger {trigger}"))?;
-        let action = value
-            .get("action")
-            .ok_or("The binding needs an action")?;
-        Ok(Self { trigger, action: MidiAction::from_json(action)? })
+        let trigger =
+            MidiTrigger::parse(trigger).ok_or_else(|| format!("Unknown trigger {trigger}"))?;
+        let action = value.get("action").ok_or("The binding needs an action")?;
+        Ok(Self {
+            trigger,
+            action: MidiAction::from_json(action)?,
+        })
     }
 
     /// The document the binding carries in the saved mapping.
@@ -1081,7 +1185,10 @@ pub struct MidiProfile {
 impl MidiProfile {
     /// A profile with no bindings.
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_owned(), bindings: Vec::new() }
+        Self {
+            name: name.to_owned(),
+            bindings: Vec::new(),
+        }
     }
 
     /// The profile a saved document carries.
@@ -1096,7 +1203,10 @@ impl MidiProfile {
                 bindings.push(MidiBinding::from_json(entry)?);
             }
         }
-        Ok(Self { name: name.to_owned(), bindings })
+        Ok(Self {
+            name: name.to_owned(),
+            bindings,
+        })
     }
 
     /// The document the profile carries in the saved mapping.
@@ -1189,11 +1299,20 @@ impl FeedbackEvent {
     /// The bytes the event carries on the wire.
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Note { channel, note, velocity, .. } => {
+            Self::Note {
+                channel,
+                note,
+                velocity,
+                ..
+            } => {
                 let channel = (*channel).clamp(1, 16);
                 vec![0x90 | (channel - 1), *note, *velocity]
             }
-            Self::Control { channel, controller, value } => {
+            Self::Control {
+                channel,
+                controller,
+                value,
+            } => {
                 let channel = (*channel).clamp(1, 16);
                 vec![0xB0 | (channel - 1), *controller, *value]
             }
@@ -1226,9 +1345,21 @@ pub const LIGHT_BLUE: u8 = 18;
 /// The colour events a state colour produces.
 fn light_events(channel: u8, color: [u8; 3]) -> Vec<FeedbackEvent> {
     vec![
-        FeedbackEvent::Control { channel, controller: LIGHT_RED, value: color[0] },
-        FeedbackEvent::Control { channel, controller: LIGHT_GREEN, value: color[1] },
-        FeedbackEvent::Control { channel, controller: LIGHT_BLUE, value: color[2] },
+        FeedbackEvent::Control {
+            channel,
+            controller: LIGHT_RED,
+            value: color[0],
+        },
+        FeedbackEvent::Control {
+            channel,
+            controller: LIGHT_GREEN,
+            value: color[1],
+        },
+        FeedbackEvent::Control {
+            channel,
+            controller: LIGHT_BLUE,
+            value: color[2],
+        },
     ]
 }
 
@@ -1326,7 +1457,9 @@ impl MidiEngine {
 
     /// The profile the name names, ready to be changed.
     pub fn profile_mut(&mut self, name: &str) -> Option<&mut MidiProfile> {
-        self.profiles.iter_mut().find(|profile| profile.name == name)
+        self.profiles
+            .iter_mut()
+            .find(|profile| profile.name == name)
     }
 
     /// Makes the named profile the active one.
@@ -1340,7 +1473,11 @@ impl MidiEngine {
 
     /// Adds a profile, replacing one that already carries the name.
     pub fn put_profile(&mut self, profile: MidiProfile) {
-        match self.profiles.iter_mut().find(|held| held.name == profile.name) {
+        match self
+            .profiles
+            .iter_mut()
+            .find(|held| held.name == profile.name)
+        {
             Some(held) => *held = profile,
             None => self.profiles.push(profile),
         }
@@ -1381,7 +1518,11 @@ impl MidiEngine {
         let current = self
             .active
             .as_deref()
-            .and_then(|name| self.profiles.iter().position(|profile| profile.name == name))
+            .and_then(|name| {
+                self.profiles
+                    .iter()
+                    .position(|profile| profile.name == name)
+            })
             .unwrap_or(0) as isize;
         let count = self.profiles.len() as isize;
         let next = ((current + step) % count + count) % count;
@@ -1398,7 +1539,10 @@ impl MidiEngine {
         if !self.profiles.iter().any(|held| held.name == profile) {
             return Err(format!("Unknown profile {profile}"));
         }
-        self.learn = Some(LearnRequest { profile: profile.to_owned(), action });
+        self.learn = Some(LearnRequest {
+            profile: profile.to_owned(),
+            action,
+        });
         Ok(())
     }
 
@@ -1426,14 +1570,21 @@ impl MidiEngine {
         if let Some(request) = self.learn.clone() {
             let trigger = MidiTrigger::of(message);
             self.learn = None;
-            let binding = MidiBinding { trigger, action: request.action.clone() };
+            let binding = MidiBinding {
+                trigger,
+                action: request.action.clone(),
+            };
             let Some(profile) = self.profile_mut(&request.profile) else {
                 return outcome;
             };
-            profile.bindings.retain(|held| held.trigger != binding.trigger);
+            profile
+                .bindings
+                .retain(|held| held.trigger != binding.trigger);
             profile.bindings.push(binding.clone());
             outcome.learned.push(binding);
-            outcome.feedback.extend(self.light_feedback(FeedbackState::Idle));
+            outcome
+                .feedback
+                .extend(self.light_feedback(FeedbackState::Idle));
             return outcome;
         }
         let Some(profile) = self.active_profile() else {
@@ -1455,10 +1606,14 @@ impl MidiEngine {
                 trigger: binding.trigger,
                 action: binding.action.clone(),
             });
-            outcome.feedback.extend(self.echo_feedback(&binding.trigger, message));
+            outcome
+                .feedback
+                .extend(self.echo_feedback(&binding.trigger, message));
         }
         if !outcome.fired.is_empty() {
-            outcome.feedback.extend(self.light_feedback(FeedbackState::Fired));
+            outcome
+                .feedback
+                .extend(self.light_feedback(FeedbackState::Fired));
         }
         outcome
     }
@@ -1480,10 +1635,7 @@ impl MidiEngine {
             return Vec::new();
         }
         match (trigger, message) {
-            (
-                MidiTrigger::Note { channel, .. },
-                MidiMessage::NoteOn { note, velocity, .. },
-            ) => {
+            (MidiTrigger::Note { channel, .. }, MidiMessage::NoteOn { note, velocity, .. }) => {
                 let channel = channel.unwrap_or(1).clamp(1, 16);
                 vec![FeedbackEvent::Note {
                     channel,
@@ -1493,18 +1645,26 @@ impl MidiEngine {
                 }]
             }
             (
-                MidiTrigger::Control { channel, controller, .. },
+                MidiTrigger::Control {
+                    channel,
+                    controller,
+                    ..
+                },
                 MidiMessage::ControlChange { value, .. },
             ) => {
                 let channel = channel.unwrap_or(1).clamp(1, 16);
-                vec![FeedbackEvent::Control { channel, controller: *controller, value: *value }]
+                vec![FeedbackEvent::Control {
+                    channel,
+                    controller: *controller,
+                    value: *value,
+                }]
             }
-            (
-                MidiTrigger::Program { channel, .. },
-                MidiMessage::ProgramChange { program, .. },
-            ) => {
+            (MidiTrigger::Program { channel, .. }, MidiMessage::ProgramChange { program, .. }) => {
                 let channel = channel.unwrap_or(1).clamp(1, 16);
-                vec![FeedbackEvent::Program { channel, program: *program }]
+                vec![FeedbackEvent::Program {
+                    channel,
+                    program: *program,
+                }]
             }
             _ => Vec::new(),
         }
@@ -1628,7 +1788,11 @@ impl MidiControl {
             };
             let mut parts = [0u8; 3];
             for (index, slot) in parts.iter_mut().enumerate() {
-                *slot = list.get(index).and_then(Value::as_u64).unwrap_or(0).min(127) as u8;
+                *slot = list
+                    .get(index)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(127) as u8;
             }
             parts
         };
@@ -1993,7 +2157,8 @@ fn bind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, St
         .get("trigger")
         .and_then(Value::as_str)
         .ok_or("The request needs a trigger")?;
-    let trigger = MidiTrigger::parse(trigger).ok_or_else(|| format!("Unknown trigger {trigger}"))?;
+    let trigger =
+        MidiTrigger::parse(trigger).ok_or_else(|| format!("Unknown trigger {trigger}"))?;
     let action = target_action(request)?;
     let mut saved = MidiControl::load(context.path)?;
     let name = profile_name(request, &saved, context.profile)?;
@@ -2005,7 +2170,10 @@ fn bind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, St
         .profile_mut(&name)
         .ok_or_else(|| format!("Unknown profile {name}"))?;
     profile.bindings.retain(|held| held.trigger != trigger);
-    profile.bindings.push(MidiBinding { trigger, action: action.clone() });
+    profile.bindings.push(MidiBinding {
+        trigger,
+        action: action.clone(),
+    });
     saved.profiles = engine.profiles().to_vec();
     saved.save(context.path)?;
     Ok(json!({ "profile": name, "binding": MidiBinding { trigger, action }.to_json() }))
@@ -2029,7 +2197,8 @@ fn unbind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, 
         .get("trigger")
         .and_then(Value::as_str)
         .ok_or("The request needs a trigger")?;
-    let trigger = MidiTrigger::parse(trigger).ok_or_else(|| format!("Unknown trigger {trigger}"))?;
+    let trigger =
+        MidiTrigger::parse(trigger).ok_or_else(|| format!("Unknown trigger {trigger}"))?;
     let mut saved = MidiControl::load(context.path)?;
     let name = profile_name(request, &saved, context.profile)?;
     let mut engine = engine_for(&saved, context.profile);
@@ -2039,7 +2208,9 @@ fn unbind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, 
     let before = profile.bindings.len();
     profile.bindings.retain(|held| held.trigger != trigger);
     if profile.bindings.len() == before {
-        return Err(format!("The profile {name} carries no binding for {trigger}"));
+        return Err(format!(
+            "The profile {name} carries no binding for {trigger}"
+        ));
     }
     saved.profiles = engine.profiles().to_vec();
     saved.save(context.path)?;
@@ -2154,7 +2325,11 @@ fn feedback(request: &Value, context: &mut OperationContext<'_>) -> Result<Value
             };
             let mut parts = [0u8; 3];
             for (index, slot) in parts.iter_mut().enumerate() {
-                *slot = list.get(index).and_then(Value::as_u64).unwrap_or(0).min(127) as u8;
+                *slot = list
+                    .get(index)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(127) as u8;
             }
             parts
         };
@@ -2248,9 +2423,7 @@ fn message_bytes(request: &Value) -> Result<Vec<u8>, String> {
     if let Some(list) = request.get("bytes").and_then(Value::as_array) {
         let mut bytes = Vec::with_capacity(list.len());
         for entry in list {
-            let byte = entry
-                .as_u64()
-                .ok_or("Every byte must be a whole number")?;
+            let byte = entry.as_u64().ok_or("Every byte must be a whole number")?;
             // The array is the wire stream, so it carries the status bytes
             // a message starts with.
             if byte > 255 {
@@ -2322,7 +2495,11 @@ fn message_to_bytes(message: &Value) -> Result<Vec<u8>, String> {
                 return Err("The pitch bend value must be between 0 and 16383".into());
             }
             let value = value as u16;
-            Ok(vec![status(0xE0), (value & 0x7F) as u8, ((value >> 7) & 0x7F) as u8])
+            Ok(vec![
+                status(0xE0),
+                (value & 0x7F) as u8,
+                ((value >> 7) & 0x7F) as u8,
+            ])
         }
         "system" => {
             let name = message
@@ -2346,7 +2523,11 @@ fn message_to_bytes(message: &Value) -> Result<Vec<u8>, String> {
                         return Err("The song position value must be between 0 and 16383".into());
                     }
                     let value = value as u16;
-                    Ok(vec![0xF2, (value & 0x7F) as u8, ((value >> 7) & 0x7F) as u8])
+                    Ok(vec![
+                        0xF2,
+                        (value & 0x7F) as u8,
+                        ((value >> 7) & 0x7F) as u8,
+                    ])
                 }
                 "song_select" => {
                     let value = message
@@ -2369,10 +2550,7 @@ fn message_to_bytes(message: &Value) -> Result<Vec<u8>, String> {
 ///
 /// An action the mapping itself owns has already been applied by the engine,
 /// so it is reported rather than sent to the studio or the library.
-fn apply_action(
-    context: &mut OperationContext<'_>,
-    action: &FiredAction,
-) -> Result<Value, String> {
+fn apply_action(context: &mut OperationContext<'_>, action: &FiredAction) -> Result<Value, String> {
     if action.action.is_surface() {
         return Ok(json!({ "applied": "mapping" }));
     }
@@ -2651,7 +2829,9 @@ pub fn listen_ports(
         }
         let now = Instant::now();
         queue.flush_due(&mut output, now)?;
-        let mut wait = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+        let mut wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
         if let Some(next_off) = queue.next_deadline() {
             wait = wait.min(next_off.saturating_duration_since(now));
         }
@@ -2713,11 +2893,26 @@ pub fn action_catalog() -> Value {
 /// The names of the triggers the mapping offers.
 pub fn trigger_catalog() -> Value {
     let mut kinds = BTreeMap::new();
-    kinds.insert("note", json!({ "kind": "note", "note": "0-127", "channel": "1-16" }));
-    kinds.insert("cc", json!({ "kind": "cc", "controller": "0-127", "channel": "1-16" }));
-    kinds.insert("prog", json!({ "kind": "prog", "program": "0-127", "channel": "1-16" }));
-    kinds.insert("bend", json!({ "kind": "bend", "value": "0-16383", "channel": "1-16" }));
-    kinds.insert("press", json!({ "kind": "press", "value": "0-127", "channel": "1-16" }));
+    kinds.insert(
+        "note",
+        json!({ "kind": "note", "note": "0-127", "channel": "1-16" }),
+    );
+    kinds.insert(
+        "cc",
+        json!({ "kind": "cc", "controller": "0-127", "channel": "1-16" }),
+    );
+    kinds.insert(
+        "prog",
+        json!({ "kind": "prog", "program": "0-127", "channel": "1-16" }),
+    );
+    kinds.insert(
+        "bend",
+        json!({ "kind": "bend", "value": "0-16383", "channel": "1-16" }),
+    );
+    kinds.insert(
+        "press",
+        json!({ "kind": "press", "value": "0-127", "channel": "1-16" }),
+    );
     kinds.insert(
         "sys",
         json!({
@@ -2753,7 +2948,11 @@ mod tests {
         let messages = stream.push(&[0x90, 36, 100]);
         assert_eq!(
             messages,
-            vec![MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 }]
+            vec![MidiMessage::NoteOn {
+                channel: 1,
+                note: 36,
+                velocity: 100
+            }]
         );
     }
 
@@ -2763,7 +2962,11 @@ mod tests {
         let messages = stream.push(&[0x91, 36, 0]);
         assert_eq!(
             messages,
-            vec![MidiMessage::NoteOff { channel: 2, note: 36, velocity: 0 }]
+            vec![MidiMessage::NoteOff {
+                channel: 2,
+                note: 36,
+                velocity: 0
+            }]
         );
     }
 
@@ -2774,8 +2977,16 @@ mod tests {
         assert_eq!(
             messages,
             vec![
-                MidiMessage::ControlChange { channel: 1, controller: 74, value: 100 },
-                MidiMessage::ControlChange { channel: 1, controller: 75, value: 20 },
+                MidiMessage::ControlChange {
+                    channel: 1,
+                    controller: 74,
+                    value: 100
+                },
+                MidiMessage::ControlChange {
+                    channel: 1,
+                    controller: 75,
+                    value: 20
+                },
             ]
         );
     }
@@ -2787,7 +2998,11 @@ mod tests {
         let messages = stream.push(&[100]);
         assert_eq!(
             messages,
-            vec![MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 }]
+            vec![MidiMessage::NoteOn {
+                channel: 1,
+                note: 36,
+                velocity: 100
+            }]
         );
     }
 
@@ -2799,7 +3014,11 @@ mod tests {
             messages,
             vec![
                 MidiMessage::System(SystemEvent::Clock),
-                MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 },
+                MidiMessage::NoteOn {
+                    channel: 1,
+                    note: 36,
+                    velocity: 100
+                },
             ]
         );
     }
@@ -2810,7 +3029,11 @@ mod tests {
         let messages = stream.push(&[0xF0, 0x7E, 0x00, 0xF7, 0x90, 36, 100]);
         assert_eq!(
             messages,
-            vec![MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 }]
+            vec![MidiMessage::NoteOn {
+                channel: 1,
+                note: 36,
+                velocity: 100
+            }]
         );
     }
 
@@ -2820,22 +3043,56 @@ mod tests {
         let messages = stream.push(&[0xE0, 0x00, 0x40]);
         assert_eq!(
             messages,
-            vec![MidiMessage::PitchBend { channel: 1, value: 8192 }]
+            vec![MidiMessage::PitchBend {
+                channel: 1,
+                value: 8192
+            }]
         );
     }
 
     #[test]
     fn a_trigger_reads_back_from_its_name() {
         for trigger in [
-            MidiTrigger::Note { channel: None, note: 36, velocity: None },
-            MidiTrigger::Note { channel: Some(3), note: 36, velocity: Some(64) },
-            MidiTrigger::Control { channel: None, controller: 74, value: None },
-            MidiTrigger::Control { channel: Some(2), controller: 74, value: Some(127) },
-            MidiTrigger::Program { channel: None, program: Some(5) },
-            MidiTrigger::Program { channel: Some(1), program: None },
-            MidiTrigger::PitchBend { channel: None, value: Some(8192) },
-            MidiTrigger::PitchBend { channel: None, value: None },
-            MidiTrigger::Pressure { channel: None, value: Some(64) },
+            MidiTrigger::Note {
+                channel: None,
+                note: 36,
+                velocity: None,
+            },
+            MidiTrigger::Note {
+                channel: Some(3),
+                note: 36,
+                velocity: Some(64),
+            },
+            MidiTrigger::Control {
+                channel: None,
+                controller: 74,
+                value: None,
+            },
+            MidiTrigger::Control {
+                channel: Some(2),
+                controller: 74,
+                value: Some(127),
+            },
+            MidiTrigger::Program {
+                channel: None,
+                program: Some(5),
+            },
+            MidiTrigger::Program {
+                channel: Some(1),
+                program: None,
+            },
+            MidiTrigger::PitchBend {
+                channel: None,
+                value: Some(8192),
+            },
+            MidiTrigger::PitchBend {
+                channel: None,
+                value: None,
+            },
+            MidiTrigger::Pressure {
+                channel: None,
+                value: Some(64),
+            },
             MidiTrigger::System(SystemEvent::Start),
         ] {
             let text = trigger.text();
@@ -2845,26 +3102,74 @@ mod tests {
 
     #[test]
     fn a_trigger_matches_the_message_it_names() {
-        let trigger = MidiTrigger::Note { channel: Some(1), note: 36, velocity: None };
-        assert!(trigger.matches(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 10 }));
-        assert!(!trigger.matches(&MidiMessage::NoteOn { channel: 2, note: 36, velocity: 10 }));
-        assert!(!trigger.matches(&MidiMessage::NoteOn { channel: 1, note: 37, velocity: 10 }));
-        assert!(!trigger.matches(&MidiMessage::NoteOff { channel: 1, note: 36, velocity: 0 }));
+        let trigger = MidiTrigger::Note {
+            channel: Some(1),
+            note: 36,
+            velocity: None,
+        };
+        assert!(trigger.matches(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 10
+        }));
+        assert!(!trigger.matches(&MidiMessage::NoteOn {
+            channel: 2,
+            note: 36,
+            velocity: 10
+        }));
+        assert!(!trigger.matches(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 37,
+            velocity: 10
+        }));
+        assert!(!trigger.matches(&MidiMessage::NoteOff {
+            channel: 1,
+            note: 36,
+            velocity: 0
+        }));
     }
 
     #[test]
     fn a_force_floor_keeps_a_light_press_from_firing() {
-        let trigger = MidiTrigger::Note { channel: None, note: 36, velocity: Some(100) };
-        assert!(!trigger.matches(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 99 }));
-        assert!(trigger.matches(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 }));
+        let trigger = MidiTrigger::Note {
+            channel: None,
+            note: 36,
+            velocity: Some(100),
+        };
+        assert!(!trigger.matches(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 99
+        }));
+        assert!(trigger.matches(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 100
+        }));
     }
 
     #[test]
     fn a_pinned_control_only_fires_at_its_position() {
-        let trigger = MidiTrigger::Control { channel: None, controller: 74, value: Some(127) };
-        assert!(trigger.matches(&MidiMessage::ControlChange { channel: 1, controller: 74, value: 127 }));
-        assert!(!trigger.matches(&MidiMessage::ControlChange { channel: 1, controller: 74, value: 0 }));
-        assert!(!trigger.matches(&MidiMessage::ControlChange { channel: 1, controller: 75, value: 127 }));
+        let trigger = MidiTrigger::Control {
+            channel: None,
+            controller: 74,
+            value: Some(127),
+        };
+        assert!(trigger.matches(&MidiMessage::ControlChange {
+            channel: 1,
+            controller: 74,
+            value: 127
+        }));
+        assert!(!trigger.matches(&MidiMessage::ControlChange {
+            channel: 1,
+            controller: 74,
+            value: 0
+        }));
+        assert!(!trigger.matches(&MidiMessage::ControlChange {
+            channel: 1,
+            controller: 75,
+            value: 127
+        }));
     }
 
     #[test]
@@ -2873,14 +3178,25 @@ mod tests {
         engine.put_profile(MidiProfile {
             name: "Studio".into(),
             bindings: vec![MidiBinding {
-                trigger: MidiTrigger::Note { channel: None, note: 36, velocity: None },
+                trigger: MidiTrigger::Note {
+                    channel: None,
+                    note: 36,
+                    velocity: None,
+                },
                 action: MidiAction::Studio(Operation::ToggleRecording),
             }],
         });
         engine.activate("Studio").expect("the profile exists");
-        let outcome = engine.handle(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 });
+        let outcome = engine.handle(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 100,
+        });
         assert_eq!(outcome.fired.len(), 1);
-        assert_eq!(outcome.fired[0].action, MidiAction::Studio(Operation::ToggleRecording));
+        assert_eq!(
+            outcome.fired[0].action,
+            MidiAction::Studio(Operation::ToggleRecording)
+        );
     }
 
     #[test]
@@ -2888,13 +3204,22 @@ mod tests {
         let mut engine = MidiEngine::new();
         engine.put_profile(MidiProfile::new("Studio"));
         engine.activate("Studio").expect("the profile exists");
-        engine.learn("Studio", MidiAction::Studio(Operation::ToggleRecording)).expect("the profile exists");
-        let outcome = engine.handle(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 });
+        engine
+            .learn("Studio", MidiAction::Studio(Operation::ToggleRecording))
+            .expect("the profile exists");
+        let outcome = engine.handle(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 100,
+        });
         assert!(outcome.fired.is_empty());
         assert_eq!(outcome.learned.len(), 1);
         let profile = engine.profile("Studio").expect("the profile exists");
         assert_eq!(profile.bindings.len(), 1);
-        assert_eq!(profile.bindings[0].action, MidiAction::Studio(Operation::ToggleRecording));
+        assert_eq!(
+            profile.bindings[0].action,
+            MidiAction::Studio(Operation::ToggleRecording)
+        );
     }
 
     #[test]
@@ -2915,8 +3240,14 @@ mod tests {
             profiles: vec![MidiProfile {
                 name: "Studio".into(),
                 bindings: vec![MidiBinding {
-                    trigger: MidiTrigger::Note { channel: Some(1), note: 36, velocity: None },
-                    action: MidiAction::Studio(Operation::SwitchScene { scene: "Intro".into() }),
+                    trigger: MidiTrigger::Note {
+                        channel: Some(1),
+                        note: 36,
+                        velocity: None,
+                    },
+                    action: MidiAction::Studio(Operation::SwitchScene {
+                        scene: "Intro".into(),
+                    }),
                 }],
             }],
             active: "Studio".into(),
@@ -2924,19 +3255,22 @@ mod tests {
             learning: None,
         };
         let document = saved.to_json();
-        assert_eq!(MidiControl::from_json(&document).expect("the document reads back"), saved);
+        assert_eq!(
+            MidiControl::from_json(&document).expect("the document reads back"),
+            saved
+        );
     }
 
     #[test]
     fn an_operation_reads_a_message_and_applies_what_it_fires() {
-        let directory = std::env::temp_dir().join(format!(
-            "disc-library-midi-control-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("disc-library-midi-control-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("the scratch folder");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -2961,8 +3295,14 @@ mod tests {
             "bytes": [144, 36, 100],
         });
         let result = operation(&request, &mut context).expect("the message is read");
-        assert_eq!(result["fired"].as_array().expect("the fired actions").len(), 1);
-        assert_eq!(recorder.actions, vec![MidiAction::Studio(Operation::ToggleRecording)]);
+        assert_eq!(
+            result["fired"].as_array().expect("the fired actions").len(),
+            1
+        );
+        assert_eq!(
+            recorder.actions,
+            vec![MidiAction::Studio(Operation::ToggleRecording)]
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -2975,7 +3315,9 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -2986,8 +3328,11 @@ mod tests {
             profile: None,
             sink: &mut recorder,
         };
-        operation(&json!({"action": "profile_save", "name": "Live"}), &mut context)
-            .expect("create profile");
+        operation(
+            &json!({"action": "profile_save", "name": "Live"}),
+            &mut context,
+        )
+        .expect("create profile");
         operation(
             &json!({
                 "action": "bind",
@@ -2999,8 +3344,11 @@ mod tests {
         )
         .expect("bind trigger");
         // Re-saving by name alone (as the GUI Save profile button sends) must keep bindings.
-        let saved = operation(&json!({"action": "profile_save", "name": "Live"}), &mut context)
-            .expect("re-save profile");
+        let saved = operation(
+            &json!({"action": "profile_save", "name": "Live"}),
+            &mut context,
+        )
+        .expect("re-save profile");
         assert_eq!(
             saved["profile"]["bindings"]
                 .as_array()
@@ -3027,21 +3375,28 @@ mod tests {
         // 0xF6 (Tune Request, 0 data bytes) followed by Note On, Song Position Pointer,
         // Song Select, and 1-byte Program Change on channel 2 with running status.
         let messages = stream.push(&[
-            0xF6,
-            0x90, 36, 100,
-            0xF2, 0x05, 0x02, // (2 << 7) | 5 = 261
-            0xF3, 7,
-            0xF4, 0xF5, 0xF7, // undefined/stray zero-data system bytes
-            0xC1, 5, 6,       // Program Change ch2 + running status
+            0xF6, 0x90, 36, 100, 0xF2, 0x05, 0x02, // (2 << 7) | 5 = 261
+            0xF3, 7, 0xF4, 0xF5, 0xF7, // undefined/stray zero-data system bytes
+            0xC1, 5, 6, // Program Change ch2 + running status
         ]);
         assert_eq!(
             messages,
             vec![
-                MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 },
+                MidiMessage::NoteOn {
+                    channel: 1,
+                    note: 36,
+                    velocity: 100
+                },
                 MidiMessage::System(SystemEvent::SongPosition(261)),
                 MidiMessage::System(SystemEvent::SongSelect(7)),
-                MidiMessage::ProgramChange { channel: 2, program: 5 },
-                MidiMessage::ProgramChange { channel: 2, program: 6 },
+                MidiMessage::ProgramChange {
+                    channel: 2,
+                    program: 5
+                },
+                MidiMessage::ProgramChange {
+                    channel: 2,
+                    program: 6
+                },
             ]
         );
 
@@ -3096,8 +3451,14 @@ mod tests {
 
     impl FeedbackOut for RecordingOutput {
         fn write_midi(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.fail_after.is_some_and(|limit| self.frames.len() >= limit) {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output disconnected"));
+            if self
+                .fail_after
+                .is_some_and(|limit| self.frames.len() >= limit)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "output disconnected",
+                ));
             }
             self.frames.push((Instant::now(), bytes.to_vec()));
             Ok(bytes.len())
@@ -3113,7 +3474,9 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -3181,7 +3544,17 @@ mod tests {
         .expect("learn_start");
         assert_eq!(
             armed["feedback"],
-            json!([0xB0, LIGHT_RED, 127, 0xB0, LIGHT_GREEN, 127, 0xB0, LIGHT_BLUE, 0])
+            json!([
+                0xB0,
+                LIGHT_RED,
+                127,
+                0xB0,
+                LIGHT_GREEN,
+                127,
+                0xB0,
+                LIGHT_BLUE,
+                0
+            ])
         );
 
         let mut learn_in = ScriptedInput {
@@ -3218,7 +3591,9 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -3271,7 +3646,9 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -3331,14 +3708,14 @@ mod tests {
         let loaded = MidiControl::from_json(&legacy).expect("legacy json loads");
         assert_eq!(loaded.feedback.note_hold_ms, DEFAULT_NOTE_HOLD_MS);
 
-        let directory = std::env::temp_dir().join(format!(
-            "disc-library-midi-timings-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("disc-library-midi-timings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -3363,8 +3740,11 @@ mod tests {
         .expect("profile saved");
 
         // Configure custom short note_hold_ms via feedback action.
-        let fb = operation(&json!({ "action": "feedback", "note_hold_ms": 20 }), &mut context)
-            .expect("feedback note_hold_ms set");
+        let fb = operation(
+            &json!({ "action": "feedback", "note_hold_ms": 20 }),
+            &mut context,
+        )
+        .expect("feedback note_hold_ms set");
         assert_eq!(fb["note_hold_ms"], 20);
         let state = operation(&json!({ "action": "state" }), &mut context).expect("state");
         assert_eq!(state["feedback"]["note_hold_ms"], 20);
@@ -3372,7 +3752,11 @@ mod tests {
         // Engine echo_feedback uses the configured note_hold_ms rather than hardcoded 120.
         let saved = MidiControl::load(&path).expect("load saved");
         let mut engine = saved.engine();
-        let outcome = engine.handle(&MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 });
+        let outcome = engine.handle(&MidiMessage::NoteOn {
+            channel: 1,
+            note: 36,
+            velocity: 100,
+        });
         assert!(
             outcome.feedback.contains(&FeedbackEvent::Note {
                 channel: 1,
@@ -3388,7 +3772,10 @@ mod tests {
         let mut input_short = ScriptedInput {
             chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
         };
-        let mut out_short = RecordingOutput { frames: Vec::new(), fail_after: None };
+        let mut out_short = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
         let res_short = listen_ports(
             Duration::from_millis(80),
             &mut context,
@@ -3399,8 +3786,16 @@ mod tests {
         )
         .expect("short listen succeeds");
         assert_eq!(res_short["note_hold_ms"], 20);
-        let on_short = out_short.frames.iter().find(|(_, b)| b.as_slice() == [0x90, 36, 100]).unwrap();
-        let off_short = out_short.frames.iter().find(|(_, b)| b.as_slice() == [0x80, 36, 0]).unwrap();
+        let on_short = out_short
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x90, 36, 100])
+            .unwrap();
+        let off_short = out_short
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x80, 36, 0])
+            .unwrap();
         let short_elapsed = off_short.0.saturating_duration_since(on_short.0);
         assert!(
             short_elapsed < Duration::from_millis(90),
@@ -3412,7 +3807,10 @@ mod tests {
         let mut input_long = ScriptedInput {
             chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
         };
-        let mut out_long = RecordingOutput { frames: Vec::new(), fail_after: None };
+        let mut out_long = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
         let res_long = listen_ports(
             Duration::from_millis(220),
             &mut context,
@@ -3423,8 +3821,16 @@ mod tests {
         )
         .expect("long listen succeeds");
         assert_eq!(res_long["note_hold_ms"], 150);
-        let on_long = out_long.frames.iter().find(|(_, b)| b.as_slice() == [0x90, 36, 100]).unwrap();
-        let off_long = out_long.frames.iter().find(|(_, b)| b.as_slice() == [0x80, 36, 0]).unwrap();
+        let on_long = out_long
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x90, 36, 100])
+            .unwrap();
+        let off_long = out_long
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x80, 36, 0])
+            .unwrap();
         let long_elapsed = off_long.0.saturating_duration_since(on_long.0);
         assert!(
             long_elapsed >= Duration::from_millis(130),
@@ -3524,7 +3930,10 @@ mod tests {
             .expect("1-byte short writes must complete");
         assert_eq!(short_out.written, vec![0x90, 36, 100]);
         assert_eq!(queue.transmitted, vec![0x90, 36, 100]);
-        assert_eq!(short_out.calls, 4, "3 bytes + 1 Interrupted retry = 4 calls");
+        assert_eq!(
+            short_out.calls, 4,
+            "3 bytes + 1 Interrupted retry = 4 calls"
+        );
 
         // 2. Partial write followed by Ok(0) (WriteZero) must fail and NEVER report unwritten bytes.
         let mut queue_zero = FeedbackQueue::default();
@@ -3572,7 +3981,9 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);
-        let mut recorder = Recorder { actions: Vec::new() };
+        let mut recorder = Recorder {
+            actions: Vec::new(),
+        };
         let mut context = OperationContext {
             path: &path,
             input: None,
@@ -3831,10 +4242,8 @@ mod tests {
             }
         }
 
-        let directory = std::env::temp_dir().join(format!(
-            "disc-library-midi-coalesce-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("disc-library-midi-coalesce-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("scratch dir");
         let path = directory.join(STATE_FILE);

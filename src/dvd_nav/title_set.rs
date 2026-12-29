@@ -191,9 +191,7 @@ fn parse_cell(bytes: &[u8], base: usize, index: usize) -> Result<CellInfo, Strin
     let frame_byte = raw[7];
     let frame_rate = if frame_byte >> 6 == 1 { 25 } else { 30 };
     let duration_frames = u64::from(frame_rate)
-        * (u64::from(bcd(raw[4])) * 3600
-            + u64::from(bcd(raw[5])) * 60
-            + u64::from(bcd(raw[6])))
+        * (u64::from(bcd(raw[4])) * 3600 + u64::from(bcd(raw[5])) * 60 + u64::from(bcd(raw[6])))
         + u64::from(bcd(frame_byte & 0x3F));
     let first_sector = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
     let last_sector = u32::from_be_bytes([raw[20], raw[21], raw[22], raw[23]]);
@@ -385,9 +383,9 @@ impl PgcInfo {
                 return Err(format!("program {} has no starting cell", program + 1));
             }
             let index = start_cell as usize - 1;
-            let frame = *frame_at_cell.get(&index).ok_or_else(|| {
-                format!("program {} starts off the feature path", program + 1)
-            })?;
+            let frame = *frame_at_cell
+                .get(&index)
+                .ok_or_else(|| format!("program {} starts off the feature path", program + 1))?;
             starts.push((program as u8 + 1, index, frame));
         }
         if starts.first().map(|s| s.1) != Some(0) {
@@ -424,20 +422,14 @@ impl PgcInfo {
             match self.cells[i].role {
                 CellRole::AngleMiddle => {
                     if self.cells[i].duration_frames != duration {
-                        return Err(format!(
-                            "angle block at cell {} mixes durations",
-                            first + 1
-                        ));
+                        return Err(format!("angle block at cell {} mixes durations", first + 1));
                     }
                     cells.push(i);
                     i += 1;
                 }
                 CellRole::AngleLast => {
                     if self.cells[i].duration_frames != duration {
-                        return Err(format!(
-                            "angle block at cell {} mixes durations",
-                            first + 1
-                        ));
+                        return Err(format!("angle block at cell {} mixes durations", first + 1));
                     }
                     cells.push(i);
                     break;
@@ -741,11 +733,19 @@ impl SpuSubPicture {
         if self.bitmap.len() != expected {
             return Err("subpicture bitmap size does not match display area".into());
         }
-        let mut pixels = Vec::with_capacity(expected.checked_mul(4).ok_or("subpicture image size overflow")?);
+        let mut pixels = Vec::with_capacity(
+            expected
+                .checked_mul(4)
+                .ok_or("subpicture image size overflow")?,
+        );
         for &value in &self.bitmap {
             let color = usize::from(value & 3);
             let opacity = self.alpha[color] * 17;
-            let rgb = if opacity == 0 { [0, 0, 0] } else { clut.rgb(usize::from(self.colormap[color]))? };
+            let rgb = if opacity == 0 {
+                [0, 0, 0]
+            } else {
+                clut.rgb(usize::from(self.colormap[color]))?
+            };
             pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], opacity]);
         }
         Ok(pixels)
@@ -811,7 +811,11 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
     if size > 0 && (size as usize) > data.len() {
         return Err("subpicture packet truncated".to_string());
     }
-    let data = if size > 0 { &data[..size as usize] } else { data };
+    let data = if size > 0 {
+        &data[..size as usize]
+    } else {
+        data
+    };
     let mut cmd_pos = read_offset(data, if big { 6 } else { 2 }, offset_size);
     let control_start = cmd_pos;
     let limit = data.len() as i64 - 2 - offset_size as i64;
@@ -943,8 +947,11 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
                 let mut bitmap = vec![0u8; w * h];
                 // Field order varies. Stop at the next field or control area.
                 let field = |start: i64, other: i64| {
-                    let end = [other, control_start].into_iter().filter(|p| *p > start)
-                        .min().map_or(data.len(), |p| p as usize);
+                    let end = [other, control_start]
+                        .into_iter()
+                        .filter(|p| *p > start)
+                        .min()
+                        .map_or(data.len(), |p| p as usize);
                     &data[..end.min(data.len())]
                 };
                 decode_rle_field(
@@ -1449,8 +1456,8 @@ mod checks {
 
     #[test]
     fn real_disc_book_of_life_program_chain_navigation() {
-        let bytes = std::fs::read("tests/fixtures/book_of_life/VIDEO_TS/VTS_02_0.IFO")
-            .expect("fixture");
+        let bytes =
+            std::fs::read("tests/fixtures/book_of_life/VIDEO_TS/VTS_02_0.IFO").expect("fixture");
         let ifo = VtsIfo::parse(&bytes).expect("real VTS IFO parses");
         assert_eq!(ifo.pgc_count(), 2);
 
@@ -1460,8 +1467,8 @@ mod checks {
         assert_eq!(
             feature.program_map(),
             &[
-                1, 2, 3, 4, 6, 7, 9, 11, 13, 17, 23, 25, 28, 29, 32, 35, 36, 37, 38, 39, 40,
-                41, 42, 45, 48, 49, 50, 52, 68
+                1, 2, 3, 4, 6, 7, 9, 11, 13, 17, 23, 25, 28, 29, 32, 35, 36, 37, 38, 39, 40, 41,
+                42, 45, 48, 49, 50, 52, 68
             ]
         );
 

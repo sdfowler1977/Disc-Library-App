@@ -134,13 +134,7 @@ FCM: NON-DROP FRAME\n\
 * SEQUENCE: Circle\n";
 
 /// The request that renders the nested cut.
-fn request(
-    picture: &Path,
-    bright: &Path,
-    sound: &Path,
-    output: &Path,
-    preview: &Path,
-) -> Value {
+fn request(picture: &Path, bright: &Path, sound: &Path, output: &Path, preview: &Path) -> Value {
     json!({
         "source_path": picture,
         "output": output,
@@ -347,8 +341,16 @@ fn a_nested_sequence_renders_through_the_export_on_real_media() {
     assert_eq!(receipt["sequences"], json!(["Inner", "Root"]));
     assert_eq!(receipt["instances"], json!(1));
     assert_eq!(receipt["clips"], json!(2));
-    assert_eq!(receipt["frames"], json!(100), "the nested cut is four seconds: {receipt}");
-    assert_eq!(receipt["audio_tracks"], json!(1), "the sound of the nested sequence: {receipt}");
+    assert_eq!(
+        receipt["frames"],
+        json!(100),
+        "the nested cut is four seconds: {receipt}"
+    );
+    assert_eq!(
+        receipt["audio_tracks"],
+        json!(1),
+        "the sound of the nested sequence: {receipt}"
+    );
     assert_eq!(receipt["output"], json!(output.to_string_lossy().as_ref()));
 
     // The export carries the picture of the root and then the picture of the
@@ -360,26 +362,41 @@ fn a_nested_sequence_renders_through_the_export_on_real_media() {
     };
     let dark_mean = mean(&rendered.frames[10]);
     let bright_mean = mean(&rendered.frames[90]);
-    assert!(dark_mean < 100.0, "the root keeps its own picture: {dark_mean}");
-    assert!(bright_mean > 150.0, "the nested picture is placed inside it: {bright_mean}");
+    assert!(
+        dark_mean < 100.0,
+        "the root keeps its own picture: {dark_mean}"
+    );
+    assert!(
+        bright_mean > 150.0,
+        "the nested picture is placed inside it: {bright_mean}"
+    );
 
     // The sound of the nested sequence is carried and lands where the
     // sequence sits.
     assert_eq!(rendered.audio.len(), 1, "{receipt}");
     let samples = &rendered.audio[0].samples;
     assert!(samples.len() >= 190_000, "the carried sound is two seconds");
-    let energy = |from: usize, to: usize| -> f32 {
-        samples[from..to].iter().map(|s| s.abs()).sum()
-    };
-    assert!(energy(0, 40_000) < 1.0, "the root carries no sound of its own");
-    assert!(energy(120_000, 180_000) > 1.0, "the nested sound is carried");
+    let energy =
+        |from: usize, to: usize| -> f32 { samples[from..to].iter().map(|s| s.abs()).sum() };
+    assert!(
+        energy(0, 40_000) < 1.0,
+        "the root carries no sound of its own"
+    );
+    assert!(
+        energy(120_000, 180_000) > 1.0,
+        "the nested sound is carried"
+    );
 
     // The preview shows the first frame of the resolved cut.
     let png = fs::read(&preview).unwrap();
     assert_eq!(&png[1..4], b"PNG", "the preview is a picture");
     let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
     let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    assert_eq!((width, height), (64, 32), "the preview holds the cut's picture");
+    assert_eq!(
+        (width, height),
+        (64, 32),
+        "the preview holds the cut's picture"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -409,11 +426,19 @@ fn every_instance_of_a_nested_sequence_follows_the_change_of_its_source() {
     let receipt = work.cli("nested_sequences", request);
 
     assert_eq!(receipt["instances"], json!(2));
-    let updated = receipt["updated"].as_array().expect("the change is reported");
+    let updated = receipt["updated"]
+        .as_array()
+        .expect("the change is reported");
     assert_eq!(updated.len(), 1, "{receipt}");
     assert_eq!(updated[0]["sequence"], json!("Inner"));
-    let touched = updated[0]["instances"].as_array().expect("the touched instances");
-    assert_eq!(touched.len(), 2, "both instances follow the change: {receipt}");
+    let touched = updated[0]["instances"]
+        .as_array()
+        .expect("the touched instances");
+    assert_eq!(
+        touched.len(),
+        2,
+        "both instances follow the change: {receipt}"
+    );
     assert_eq!(touched[0]["parent"], json!("Root"));
     assert_eq!(touched[0]["source_in"], json!(0.0), "{receipt}");
     assert_eq!(touched[0]["source_out"], json!(1.0), "{receipt}");
@@ -423,7 +448,11 @@ fn every_instance_of_a_nested_sequence_follows_the_change_of_its_source() {
     assert_eq!(touched[1]["duration"], json!(1.0), "{receipt}");
 
     // The changed source is one second long now: both instances follow.
-    assert_eq!(receipt["frames"], json!(100), "two seconds and two one-second instances: {receipt}");
+    assert_eq!(
+        receipt["frames"],
+        json!(100),
+        "two seconds and two one-second instances: {receipt}"
+    );
     let rendered = footage::read(&output).unwrap();
     assert_eq!(rendered.frames.len(), 100);
 }
@@ -505,7 +534,11 @@ fn the_runtime_settings_carry_the_nested_cut() {
         "nested_sequences",
         request(&dark, &bright, &sound, &output, &preview),
     );
-    assert_eq!(receipt["audio_tracks"], json!(0), "the sound stays behind: {receipt}");
+    assert_eq!(
+        receipt["audio_tracks"],
+        json!(0),
+        "the sound stays behind: {receipt}"
+    );
     let rendered = footage::read(&output).unwrap();
     assert_eq!(rendered.audio.len(), 0, "{receipt}");
 
@@ -514,7 +547,11 @@ fn the_runtime_settings_carry_the_nested_cut() {
     let mut request = request(&dark, &bright, &sound, &second, &preview);
     request["mix_audio"] = json!(true);
     let receipt = work.cli("nested_sequences", request);
-    assert_eq!(receipt["audio_tracks"], json!(1), "the request wins: {receipt}");
+    assert_eq!(
+        receipt["audio_tracks"],
+        json!(1),
+        "the request wins: {receipt}"
+    );
 }
 
 #[test]
@@ -677,12 +714,18 @@ fn t_prefixed_edl_path_omitted_placements_array_sources_and_dissolve_work_on_rea
     let start_mean = mean(&rendered_d.frames[5]);
     let mid_dissolve_mean = mean(&rendered_d.frames[37]);
     let end_mean = mean(&rendered_d.frames[65]);
-    assert!(start_mean < 80.0, "before dissolve should be dark: {start_mean}");
+    assert!(
+        start_mean < 80.0,
+        "before dissolve should be dark: {start_mean}"
+    );
     assert!(
         (80.0..170.0).contains(&mid_dissolve_mean),
         "mid-dissolve frame should blend dark and bright: {mid_dissolve_mean}"
     );
-    assert!(end_mean > 160.0, "after dissolve should be bright: {end_mean}");
+    assert!(
+        end_mean > 160.0,
+        "after dissolve should be bright: {end_mean}"
+    );
 }
 
 #[test]
@@ -977,12 +1020,18 @@ fn root_clip_on_track_0_and_nested_clip_on_track_1_composite_in_order_on_real_me
     let m35 = mean(&stack_rendered.frames[35]);
     let m45 = mean(&stack_rendered.frames[45]);
     assert!(m5 < 75.0, "frame 5 should be InnerV1 dark: {m5}");
-    assert!(m15 > 165.0, "frame 15 should be InnerV2 bright over InnerV1: {m15}");
+    assert!(
+        m15 > 165.0,
+        "frame 15 should be InnerV2 bright over InnerV1: {m15}"
+    );
     assert!(
         (90.0..155.0).contains(&m25),
         "frame 25 should be RootV2 mid over InnerV2 and InnerV1: {m25}"
     );
-    assert!(m35 > 165.0, "frame 35 should return to InnerV2 bright: {m35}");
+    assert!(
+        m35 > 165.0,
+        "frame 35 should return to InnerV2 bright: {m35}"
+    );
     assert!(m45 < 75.0, "frame 45 should return to InnerV1 dark: {m45}");
 
     // 4. Cross-track dissolve: Root clip on track 0 (0..2s) + nested clip on track 1
@@ -1107,7 +1156,11 @@ fn cropped_curves_unique_curve_names_subtitles_and_shrunk_receipt_work_on_real_m
     assert_eq!(flat.curves.len(), 3, "{flat_xml}");
     let unique_names: std::collections::BTreeSet<&str> =
         flat.curves.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(unique_names.len(), 3, "curve names must be unique: {unique_names:?}");
+    assert_eq!(
+        unique_names.len(),
+        3,
+        "curve names must be unique: {unique_names:?}"
+    );
 
     let c1 = flat.curve("Inner.Grade").expect("first instance curve");
     let c2 = flat.curve("Inner.Grade.2").expect("second instance curve");
@@ -1138,7 +1191,11 @@ fn cropped_curves_unique_curve_names_subtitles_and_shrunk_receipt_work_on_real_m
         .collect();
     assert_eq!(sub_tracks.len(), 2, "{flat_xml}");
     let en = sub_tracks.iter().find(|t| t.name == "English").unwrap();
-    assert_eq!(en.clips.len(), 3, "root + two nested English clips: {flat_xml}");
+    assert_eq!(
+        en.clips.len(),
+        3,
+        "root + two nested English clips: {flat_xml}"
+    );
     assert_eq!(en.clips[1].timeline_in, Rational::new(1, 1));
     assert_eq!(en.clips[1].duration(), Rational::new(4, 5));
     assert_eq!(en.clips[2].timeline_in, Rational::new(9, 5));

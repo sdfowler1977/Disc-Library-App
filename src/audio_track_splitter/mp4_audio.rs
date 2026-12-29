@@ -61,8 +61,8 @@ struct EncodedTrack {
 
 /// The sample rates AAC-LC defines, in frequency-index order.
 const AAC_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-    8_000, 7_350,
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
 ];
 
 /// The bitrate an M4A output takes when the request names none.
@@ -104,7 +104,10 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
                 data[pos + 14],
                 data[pos + 15],
             ]);
-            match usize::try_from(large).ok().and_then(|len| pos.checked_add(len)) {
+            match usize::try_from(large)
+                .ok()
+                .and_then(|len| pos.checked_add(len))
+            {
                 Some(end) => (pos + 16, end),
                 None => break,
             }
@@ -586,7 +589,13 @@ pub fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
         let payload = &data[8..];
         if matches!(
             &fourcc,
-            b"\xa9nam" | b"\xa9ART" | b"aART" | b"\xa9alb" | b"\xa9day" | b"\xa9gen" | b"\xa9cmt"
+            b"\xa9nam"
+                | b"\xa9ART"
+                | b"aART"
+                | b"\xa9alb"
+                | b"\xa9day"
+                | b"\xa9gen"
+                | b"\xa9cmt"
                 | b"\xa9lyr"
         ) {
             if ver_flags != 1 {
@@ -897,17 +906,15 @@ fn parse_boxes_strict(data: &[u8]) -> R<Vec<BoxSpan>> {
         if pos + 8 > data.len() {
             return Err(format!("Truncated ISO BMFF box header at offset {pos}"));
         }
-        let size = u32::from_be_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-        ]) as usize;
+        let size =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let mut fourcc = [0u8; 4];
         fourcc.copy_from_slice(&data[pos + 4..pos + 8]);
         let (body_start, end) = if size == 1 {
             if pos + 16 > data.len() {
-                return Err(format!("Truncated 64-bit ISO BMFF box header at offset {pos}"));
+                return Err(format!(
+                    "Truncated 64-bit ISO BMFF box header at offset {pos}"
+                ));
             }
             let large = u64::from_be_bytes([
                 data[pos + 8],
@@ -920,7 +927,9 @@ fn parse_boxes_strict(data: &[u8]) -> R<Vec<BoxSpan>> {
                 data[pos + 15],
             ]);
             if large < 16 {
-                return Err(format!("Invalid 64-bit ISO BMFF box size {large} at offset {pos}"));
+                return Err(format!(
+                    "Invalid 64-bit ISO BMFF box size {large} at offset {pos}"
+                ));
             }
             let len = usize::try_from(large)
                 .map_err(|_| format!("ISO BMFF box size overflow at offset {pos}"))?;
@@ -1088,8 +1097,7 @@ fn patch_udta_box(
     let mut preserved_meta_children: Vec<u8> = Vec::new();
     let mut existing_hdlr: Option<Vec<u8>> = None;
     let mut preserved_ilst_items: Vec<u8> = Vec::new();
-    let has_new_cover = cover.is_some()
-        || tags.cover.as_ref().is_some_and(|c| !c.data.is_empty());
+    let has_new_cover = cover.is_some() || tags.cover.as_ref().is_some_and(|c| !c.data.is_empty());
 
     if let Some(udta_body) = existing_udta_body {
         // Legacy QuickTime `.mov` files may terminate `udta` with four trailing
@@ -1168,7 +1176,8 @@ fn patch_udta_box(
             hdlr_body.push(0);
             full_box(b"hdlr", 0, 0, &hdlr_body)
         });
-        let mut meta_body = Vec::with_capacity(hdlr.len() + preserved_meta_children.len() + ilst_body.len() + 16);
+        let mut meta_body =
+            Vec::with_capacity(hdlr.len() + preserved_meta_children.len() + ilst_body.len() + 16);
         meta_body.extend_from_slice(&hdlr);
         meta_body.extend_from_slice(&preserved_meta_children);
         if !ilst_body.is_empty() {
@@ -1188,13 +1197,7 @@ fn patch_udta_box(
 }
 
 /// Shift one file offset by `delta` if it lies at or after `moov_end`.
-fn shift_offset(
-    off: u64,
-    input_len: u64,
-    moov_start: u64,
-    moov_end: u64,
-    delta: i64,
-) -> R<u64> {
+fn shift_offset(off: u64, input_len: u64, moov_start: u64, moov_end: u64, delta: i64) -> R<u64> {
     if off > input_len {
         return Err("MP4 chunk offset points past end of file".into());
     }
@@ -1202,7 +1205,8 @@ fn shift_offset(
         Ok(off)
     } else if off >= moov_end {
         let shifted = i128::from(off) + i128::from(delta);
-        u64::try_from(shifted).map_err(|_| "MP4 chunk offset underflow/overflow during rebase".into())
+        u64::try_from(shifted)
+            .map_err(|_| "MP4 chunk offset underflow/overflow during rebase".into())
     } else {
         Err("MP4 chunk offset points inside moov box".into())
     }
@@ -1348,11 +1352,12 @@ pub(crate) fn rebase_moof_box(
                 let traw = &child_body[tspan.start..tspan.end];
                 let tbody = &child_body[tspan.body_start..tspan.end];
                 if tspan.fourcc == *b"tfhd" && tbody.len() >= 16 {
-                    let flags = ((tbody[1] as u32) << 16) | ((tbody[2] as u32) << 8) | (tbody[3] as u32);
+                    let flags =
+                        ((tbody[1] as u32) << 16) | ((tbody[2] as u32) << 8) | (tbody[3] as u32);
                     if flags & 0x000001 != 0 {
                         let base_off = u64::from_be_bytes([
-                            tbody[8], tbody[9], tbody[10], tbody[11],
-                            tbody[12], tbody[13], tbody[14], tbody[15],
+                            tbody[8], tbody[9], tbody[10], tbody[11], tbody[12], tbody[13],
+                            tbody[14], tbody[15],
                         ]);
                         let shifted =
                             shift_offset(base_off, input_len, moov_start, moov_end, delta)?;
@@ -1396,12 +1401,7 @@ fn build_patched_moov(
             }
         } else if span.fourcc == *b"trak" {
             new_body.extend_from_slice(&rebase_container_box(
-                b"trak",
-                child_body,
-                input_len,
-                moov_start,
-                moov_end,
-                delta,
+                b"trak", child_body, input_len, moov_start, moov_end, delta,
             )?);
         } else {
             new_body.extend_from_slice(raw);
@@ -1573,7 +1573,14 @@ pub fn write_m4a_with_cover(
 /// Encode one PCM track into the bytes of an M4B audiobook / podcast file
 /// carrying AAC-LC audio, an `M4B ` `ftyp` major brand, and playback tags.
 pub fn write_m4b(track: &PcmTrack, tags: &TrackTags, bitrate_kbps: u32) -> R<Vec<u8>> {
-    write_mp4_audio_with_ftyp(track, tags, M4aCodec::Aac, bitrate_kbps, build_ftyp_m4b(), None)
+    write_mp4_audio_with_ftyp(
+        track,
+        tags,
+        M4aCodec::Aac,
+        bitrate_kbps,
+        build_ftyp_m4b(),
+        None,
+    )
 }
 
 fn write_mp4_audio_with_ftyp(
@@ -1593,9 +1600,10 @@ fn write_mp4_audio_with_ftyp(
     };
 
     let media_timescale = encoded.timescale;
-    let movie_dur_ms =
-        u32::try_from((encoded.media_duration.saturating_mul(1000)) / u64::from(media_timescale.max(1)))
-            .map_err(|_| "M4A duration overflow")?;
+    let movie_dur_ms = u32::try_from(
+        (encoded.media_duration.saturating_mul(1000)) / u64::from(media_timescale.max(1)),
+    )
+    .map_err(|_| "M4A duration overflow")?;
 
     let udta = build_udta(tags, cover);
 
@@ -1705,8 +1713,7 @@ fn write_mp4_audio_with_ftyp(
         // co64 is 4 bytes longer than stco for the same single entry, so the
         // offset is recomputed against the wider box.
         let co64_len = 24usize;
-        let chunk64 =
-            ftyp.len() as u64 + moov_len_with(co64_len, &udta) as u64 + mdat_header_len;
+        let chunk64 = ftyp.len() as u64 + moov_len_with(co64_len, &udta) as u64 + mdat_header_len;
         let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&1u32.to_be_bytes());
         body.extend_from_slice(&chunk64.to_be_bytes());
@@ -1788,7 +1795,11 @@ fn encode_aac(track: &PcmTrack, bitrate_kbps: u32) -> R<EncodedTrack> {
     };
     let pcm_i16: Vec<i16> = samples
         .iter()
-        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+        .map(|&s| {
+            (s.clamp(-1.0, 1.0) * 32767.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16
+        })
         .collect();
     let mut stream = AacPcmStream::new(AacEncoder::new(sample_rate, channels as u16, bitrate_kbps));
     let mut frames = stream.push(&pcm_i16);
@@ -1797,10 +1808,7 @@ fn encode_aac(track: &PcmTrack, bitrate_kbps: u32) -> R<EncodedTrack> {
         return Err("AAC encoder produced no frames".into());
     }
     let sizes: Vec<u32> = frames.iter().map(|f| f.data.len() as u32).collect();
-    let durations: Vec<(u32, u32)> = frames
-        .iter()
-        .map(|f| (1, f.samples_per_channel))
-        .collect();
+    let durations: Vec<(u32, u32)> = frames.iter().map(|f| (1, f.samples_per_channel)).collect();
     let payload: Vec<u8> = frames.iter().flat_map(|f| f.data.iter().copied()).collect();
     let media_duration: u64 = frames
         .iter()
@@ -1841,11 +1849,11 @@ fn encode_aac(track: &PcmTrack, bitrate_kbps: u32) -> R<EncodedTrack> {
 /// The Apple lossless encode of one M4A write.
 fn encode_alac(track: &PcmTrack) -> R<EncodedTrack> {
     let (cookie, packets) = alac::encode_alac_packets(track)?;
-    let sizes: Vec<u32> = packets.iter().map(|(bytes, _)| bytes.len() as u32).collect();
-    let durations: Vec<(u32, u32)> = packets
+    let sizes: Vec<u32> = packets
         .iter()
-        .map(|(_, frames)| (1, *frames))
+        .map(|(bytes, _)| bytes.len() as u32)
         .collect();
+    let durations: Vec<(u32, u32)> = packets.iter().map(|(_, frames)| (1, *frames)).collect();
     let payload: Vec<u8> = packets
         .iter()
         .flat_map(|(bytes, _)| bytes.iter().copied())

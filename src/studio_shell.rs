@@ -100,8 +100,7 @@ pub const STUDIO_PAGE_ID: &str = "page.disc-library.studio";
 /// Relative path to the studio page declaration.
 pub const STUDIO_PAGE_PATH: &str = "design/pages/page.disc-library.studio.dzv3";
 /// Embedded studio page declaration.
-pub const STUDIO_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.studio.dzv3");
+pub const STUDIO_PAGE_SOURCE: &str = include_str!("../design/pages/page.disc-library.studio.dzv3");
 
 /// Settings page surface identity hosting studio.json configuration.
 pub const SETTINGS_PAGE_ID: &str = "page.disc-library.settings";

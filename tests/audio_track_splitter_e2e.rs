@@ -101,21 +101,30 @@ fn faded_pair_samples() -> Vec<i16> {
     let floor = (0.1 * RATE).round() as usize;
     for index in 0..ramp {
         let amplitude = 0.6 - (0.6 - 0.025) * (index as f64 / (ramp - 1) as f64);
-        samples.push((amplitude * 32_767.0
-            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
-            .round() as i16);
+        samples.push(
+            (amplitude
+                * 32_767.0
+                * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16,
+        );
     }
     for index in 0..floor {
         let amplitude = 0.025 - 0.005 * (index as f64 / (floor - 1) as f64);
-        samples.push((amplitude * 32_767.0
-            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
-            .round() as i16);
+        samples.push(
+            (amplitude
+                * 32_767.0
+                * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16,
+        );
     }
     for index in 0..ramp {
         let amplitude = 0.025 + (0.6 - 0.025) * (index as f64 / (ramp - 1) as f64);
-        samples.push((amplitude * 32_767.0
-            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
-            .round() as i16);
+        samples.push(
+            (amplitude
+                * 32_767.0
+                * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16,
+        );
     }
     samples.extend(sine_frames(samples.len() as f64 / RATE, 1.0, 0.6, 440.0));
     assert_eq!(samples.len(), FADED_PAIR_FRAMES);
@@ -190,7 +199,10 @@ fn flac_comments(path: &Path) -> Vec<String> {
         }
         pos += length;
     }
-    panic!("the FLAC stream carries no VORBIS_COMMENT block: {}", path.display())
+    panic!(
+        "the FLAC stream carries no VORBIS_COMMENT block: {}",
+        path.display()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -256,10 +268,7 @@ fn normalize_windows_json_arg(arg: &str) -> String {
 fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     #[cfg(windows)]
-    let normalized: Vec<String> = args
-        .iter()
-        .map(|a| normalize_windows_json_arg(a))
-        .collect();
+    let normalized: Vec<String> = args.iter().map(|a| normalize_windows_json_arg(a)).collect();
     #[cfg(windows)]
     command.args(&normalized).env("DISC_LIBRARY_DATA", data);
     #[cfg(not(windows))]
@@ -336,7 +345,8 @@ fn free_port() -> u16 {
 /// The sixteen-line settings file the served product reads; line index 9 is
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -358,7 +368,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -378,8 +390,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -389,8 +401,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -407,8 +423,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -432,7 +452,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -519,7 +542,10 @@ fn analyze_pins_silence_and_fade_boundaries() {
     );
     assert_eq!(faded_off["track_count"], json!(1));
     assert_eq!(faded_off["tracks"][0]["start_frame"], json!(0));
-    assert_eq!(faded_off["tracks"][0]["end_frame"], json!(FADED_PAIR_FRAMES));
+    assert_eq!(
+        faded_off["tracks"][0]["end_frame"],
+        json!(FADED_PAIR_FRAMES)
+    );
     assert_eq!(faded_off["tracks"][0]["end_boundary"], json!("end"));
 }
 
@@ -566,12 +592,19 @@ fn split_writes_files_track_sheet_and_round_trips() {
         files.iter().zip(expected_ends.into_iter().enumerate())
     {
         assert_eq!(file["index"], json!(index + 1));
-        assert_eq!(file["file_name"], json!(format!("{:02} - live_set.flac", index + 1)));
+        assert_eq!(
+            file["file_name"],
+            json!(format!("{:02} - live_set.flac", index + 1))
+        );
         assert_eq!(file["end_boundary"], json!(boundary));
         assert!(approx(file["start_seconds"].as_f64().unwrap(), start));
         assert!(approx(file["end_seconds"].as_f64().unwrap(), end));
         let written = Path::new(file["path"].as_str().expect("the path is reported"));
-        assert!(written.is_file(), "the split file exists: {}", written.display());
+        assert!(
+            written.is_file(),
+            "the split file exists: {}",
+            written.display()
+        );
         // The product decodes its own output at the full split length.
         let path = written.display().to_string();
         let round = split_request(
@@ -586,7 +619,9 @@ fn split_writes_files_track_sheet_and_round_trips() {
             end - start
         ));
     }
-    let sheet_path = answer["track_sheet"].as_str().expect("the track sheet path");
+    let sheet_path = answer["track_sheet"]
+        .as_str()
+        .expect("the track sheet path");
     let sheet: Value =
         serde_json::from_str(&fs::read_to_string(sheet_path).expect("the track sheet reads"))
             .expect("the track sheet is JSON");
@@ -624,10 +659,18 @@ fn split_writes_files_track_sheet_and_round_trips() {
         (0.0, FADE_CUT as f64 / RATE),
         (FADE_CUT as f64 / RATE, FADED_PAIR_FRAMES as f64 / RATE),
     ];
-    for (index, file) in ogg["files"].as_array().expect("two files").iter().enumerate() {
+    for (index, file) in ogg["files"]
+        .as_array()
+        .expect("two files")
+        .iter()
+        .enumerate()
+    {
         assert_eq!(file["file_name"], json!(ogg_names[index]));
         let (start, end) = ogg_spans[index];
-        let path = file["path"].as_str().expect("the path is reported").to_owned();
+        let path = file["path"]
+            .as_str()
+            .expect("the path is reported")
+            .to_owned();
         let round = split_request(
             root,
             &[&json!({"action": "analyze", "input": path}).to_string()],
@@ -655,10 +698,7 @@ fn split_writes_files_track_sheet_and_round_trips() {
         &[],
     );
     assert_eq!(source["output_format"], json!("wav"));
-    assert_eq!(
-        source["files"][0]["file_name"],
-        json!("01 - live_set.wav")
-    );
+    assert_eq!(source["files"][0]["file_name"], json!("01 - live_set.wav"));
     assert!(Path::new(source["files"][0]["path"].as_str().unwrap()).is_file());
 
     // A missing output directory is created, not refused.
@@ -749,7 +789,10 @@ fn tag_round_trip_writes_merges_and_strips() {
     );
     assert_eq!(stripped["tagged"], json!(true));
     assert_eq!(stripped["fields_written"], json!(0));
-    assert!(flac_comments(first).is_empty(), "the strip removes every comment");
+    assert!(
+        flac_comments(first).is_empty(),
+        "the strip removes every comment"
+    );
 
     // Re-tagging after the strip writes only the requested fields.
     let retagged = split_request(
@@ -879,7 +922,10 @@ fn strict_json_refuses_unknown_fields_and_actions() {
     );
     let status_error = cli_fails(
         root,
-        &["--audio-track-splitter", r#"{"action":"status","silence_threshold_db":-20}"#],
+        &[
+            "--audio-track-splitter",
+            r#"{"action":"status","silence_threshold_db":-20}"#,
+        ],
         &[],
     );
     assert!(
@@ -904,7 +950,10 @@ fn strict_json_refuses_unknown_fields_and_actions() {
     // An unknown action is refused.
     let unknown_action = cli_fails(
         root,
-        &["--audio-track-splitter", r#"{"action":"bogus","input":"x"}"#],
+        &[
+            "--audio-track-splitter",
+            r#"{"action":"bogus","input":"x"}"#,
+        ],
         &[],
     );
     assert!(
@@ -934,7 +983,10 @@ fn strict_json_refuses_unknown_fields_and_actions() {
     ] {
         let missing = cli_fails(
             root,
-            &["--audio-track-splitter", &json!({"action": action}).to_string()],
+            &[
+                "--audio-track-splitter",
+                &json!({"action": action}).to_string(),
+            ],
             &[],
         );
         assert!(
@@ -959,7 +1011,11 @@ fn strict_json_refuses_unknown_fields_and_actions() {
     );
 
     // The whole saved document is held to the same field contract.
-    let document = cli_fails(root, &["--settings-set", r#"audio_track_splitter={"bogus":1}"#], &[]);
+    let document = cli_fails(
+        root,
+        &["--settings-set", r#"audio_track_splitter={"bogus":1}"#],
+        &[],
+    );
     assert!(
         document.contains("unknown field `bogus`"),
         "the saved document refuses unknown fields: {document}"
@@ -973,9 +1029,7 @@ fn saved_settings_and_requests_merge_in_order() {
     let faded_pair = faded_pair_wav(root);
     let faded_input = faded_pair.display().to_string();
     let faded_json = serde_json::to_string(&faded_input).unwrap();
-    let analyze = |extra: &str| {
-        format!(r#"{{"action":"analyze","input":{faded_json}{extra}}}"#)
-    };
+    let analyze = |extra: &str| format!(r#"{{"action":"analyze","input":{faded_json}{extra}}}"#);
 
     // A saved setting replaces the built-in default.
     let saved = settings_set(root, "audio_track_splitter.detect_fades=false");
@@ -999,14 +1053,21 @@ fn saved_settings_and_requests_merge_in_order() {
     // The status action reports the effective merged defaults.
     let status = split_request(root, &[r#"{"action":"status"}"#], &[]);
     let defaults = status["defaults"].as_object().expect("the defaults object");
-    assert_eq!(defaults.len(), 7, "exactly the seven saved fields are reported");
+    assert_eq!(
+        defaults.len(),
+        7,
+        "exactly the seven saved fields are reported"
+    );
     assert_eq!(status["defaults"]["detect_fades"], json!(false));
     assert_eq!(status["defaults"]["silence_threshold_db"], json!(-54.0));
     assert_eq!(status["defaults"]["min_silence_seconds"], json!(0.3));
     assert_eq!(status["defaults"]["padding_ms"], json!(0));
     assert_eq!(status["defaults"]["write_tags"], json!(true));
     assert_eq!(status["defaults"]["output_format"], json!("source"));
-    assert_eq!(status["defaults"]["name_template"], json!("{index:02} - {title}"));
+    assert_eq!(
+        status["defaults"]["name_template"],
+        json!("{index:02} - {title}")
+    );
 
     // An environment override wins over the saved setting and loses to an
     // explicit request field.
@@ -1035,14 +1096,23 @@ fn saved_settings_and_requests_merge_in_order() {
     let row = settings_get(root, "audio_track_splitter.detect_fades");
     assert_eq!(row["key"], json!("audio_track_splitter.detect_fades"));
     assert_eq!(row["value"], json!(false));
-    let not_a_number =
-        cli_fails(root, &["--settings-set", "audio_track_splitter.silence_threshold_db=abc"], &[]);
+    let not_a_number = cli_fails(
+        root,
+        &[
+            "--settings-set",
+            "audio_track_splitter.silence_threshold_db=abc",
+        ],
+        &[],
+    );
     assert!(
         not_a_number.contains("the value must be a finite number"),
         "a non-number is refused: {not_a_number}"
     );
-    let not_a_bool =
-        cli_fails(root, &["--settings-set", "audio_track_splitter.detect_fades=maybe"], &[]);
+    let not_a_bool = cli_fails(
+        root,
+        &["--settings-set", "audio_track_splitter.detect_fades=maybe"],
+        &[],
+    );
     assert!(
         not_a_bool.contains("the value must be true or false"),
         "a non-boolean is refused: {not_a_bool}"
@@ -1158,7 +1228,10 @@ fn served_rpc_runs_the_operation() {
         json!(false)
     );
     assert_eq!(schema["properties"]["tags"]["type"], json!("object"));
-    assert_eq!(schema["properties"]["tags"]["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["properties"]["tags"]["additionalProperties"],
+        json!(false)
+    );
     assert_eq!(
         schema["properties"]["tags"]["properties"]["title"]["type"],
         json!("string")
@@ -1224,7 +1297,9 @@ fn served_rpc_runs_the_operation() {
     );
     assert_eq!(direct["isError"], json!(false));
     let direct_content: Value = serde_json::from_str(
-        direct["content"][0]["text"].as_str().expect("the content text"),
+        direct["content"][0]["text"]
+            .as_str()
+            .expect("the content text"),
     )
     .expect("the content is JSON");
     assert_eq!(direct_content["track_count"], json!(3));
@@ -1337,7 +1412,10 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     );
     let initial_opus_tags =
         disc_library::audio_track_splitter::tags::parse_ogg_tags(&opus_bytes).expect("opus tags");
-    assert_eq!(initial_opus_tags.title, None, "Opus must not fabricate TITLE=Sound");
+    assert_eq!(
+        initial_opus_tags.title, None,
+        "Opus must not fabricate TITLE=Sound"
+    );
     assert_eq!(initial_opus_tags.track_number, Some(1));
     assert_eq!(initial_opus_tags.track_total, Some(3));
 
@@ -1385,7 +1463,9 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     assert_eq!(opus_resplit["output_format"], json!("opus"));
     let resplit_path = Path::new(opus_resplit["files"][0]["path"].as_str().unwrap());
     assert_eq!(
-        disc_library::audio_track_splitter::stream::detect_ogg_codec(&fs::read(resplit_path).unwrap()),
+        disc_library::audio_track_splitter::stream::detect_ogg_codec(
+            &fs::read(resplit_path).unwrap()
+        ),
         Some("opus")
     );
 
@@ -1418,9 +1498,10 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     );
     assert_eq!(m4a_tagged["tagged"], json!(true));
     assert_eq!(m4a_tagged["fields_written"], json!(4));
-    let m4a_tags =
-        disc_library::audio_track_splitter::mp4_audio::read_mp4_tags(&fs::read(&m4a_tagged_path).unwrap())
-            .expect("m4a tags read back");
+    let m4a_tags = disc_library::audio_track_splitter::mp4_audio::read_mp4_tags(
+        &fs::read(&m4a_tagged_path).unwrap(),
+    )
+    .expect("m4a tags read back");
     assert_eq!(m4a_tags.title.as_deref(), Some("M4A Cut"));
     assert_eq!(m4a_tags.album.as_deref(), Some("Sessions"));
     assert_eq!(m4a_tags.track_number, Some(1));
@@ -1467,7 +1548,9 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
     let total_frames = tone_frames * 3 + gap_frames * 2;
     let mut pcm24 = Vec::with_capacity(total_frames * 2 * 3);
     let push_s24 = |buf: &mut Vec<u8>, sample: f64| {
-        let q = (sample * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+        let q = (sample * 8_388_608.0)
+            .round()
+            .clamp(-8_388_608.0, 8_388_607.0) as i32;
         buf.push((q & 0xFF) as u8);
         buf.push(((q >> 8) & 0xFF) as u8);
         buf.push(((q >> 16) & 0xFF) as u8);
@@ -1705,7 +1788,10 @@ fn settings_set_refuses_request_only_fields_without_poisoning_studio_json() {
 
     // Subsequent CLI status and analyze calls continue working cleanly with the prior valid defaults.
     let status_after = split_request(&data, &[r#"{"action":"status"}"#], &[]);
-    assert_eq!(status_after["defaults"]["silence_threshold_db"], json!(-48.0));
+    assert_eq!(
+        status_after["defaults"]["silence_threshold_db"],
+        json!(-48.0)
+    );
     assert_eq!(status_after["defaults"]["detect_fades"], json!(false));
     let analyzed = split_request(
         &data,
@@ -1734,7 +1820,11 @@ fn settings_set_refuses_request_only_fields_without_poisoning_studio_json() {
         );
     }
     let mcp_status = server.call("audio_track_splitter", json!({ "action": "status" }));
-    assert_eq!(mcp_status["isError"], json!(false), "MCP status stays healthy: {mcp_status}");
+    assert_eq!(
+        mcp_status["isError"],
+        json!(false),
+        "MCP status stays healthy: {mcp_status}"
+    );
     assert_eq!(
         mcp_status["structuredContent"]["defaults"]["silence_threshold_db"],
         json!(-48.0)
@@ -1815,14 +1905,31 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
         );
         assert_eq!(flac_resp["tagged"], json!(true));
         assert_eq!(flac_resp["fields_written"], json!(5));
-        let flac_tags =
-            disc_library::audio_track_splitter::tags::parse_flac_tags(&fs::read(&flac_out).unwrap())
-                .expect("parse retagged flac");
+        let flac_tags = disc_library::audio_track_splitter::tags::parse_flac_tags(
+            &fs::read(&flac_out).unwrap(),
+        )
+        .expect("parse retagged flac");
         assert_eq!(flac_tags.title.as_deref(), Some("Retagged FLAC"));
-        assert_eq!(flac_tags.track_number, Some(2), "FLAC {order_label} track_number");
-        assert_eq!(flac_tags.track_total, Some(11), "FLAC {order_label} track_total");
-        assert_eq!(flac_tags.disc_number, Some(1), "FLAC {order_label} disc_number");
-        assert_eq!(flac_tags.disc_total, Some(3), "FLAC {order_label} disc_total");
+        assert_eq!(
+            flac_tags.track_number,
+            Some(2),
+            "FLAC {order_label} track_number"
+        );
+        assert_eq!(
+            flac_tags.track_total,
+            Some(11),
+            "FLAC {order_label} track_total"
+        );
+        assert_eq!(
+            flac_tags.disc_number,
+            Some(1),
+            "FLAC {order_label} disc_number"
+        );
+        assert_eq!(
+            flac_tags.disc_total,
+            Some(3),
+            "FLAC {order_label} disc_total"
+        );
 
         // Ogg Vorbis
         let ogg_in = root.join(format!("in_{order_label}.ogg"));
@@ -1852,9 +1959,21 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
             disc_library::audio_track_splitter::tags::parse_ogg_tags(&fs::read(&ogg_out).unwrap())
                 .expect("parse retagged vorbis");
         assert_eq!(ogg_tags.title.as_deref(), Some("Retagged OGG"));
-        assert_eq!(ogg_tags.track_number, Some(2), "OGG {order_label} track_number");
-        assert_eq!(ogg_tags.track_total, Some(11), "OGG {order_label} track_total");
-        assert_eq!(ogg_tags.disc_number, Some(1), "OGG {order_label} disc_number");
+        assert_eq!(
+            ogg_tags.track_number,
+            Some(2),
+            "OGG {order_label} track_number"
+        );
+        assert_eq!(
+            ogg_tags.track_total,
+            Some(11),
+            "OGG {order_label} track_total"
+        );
+        assert_eq!(
+            ogg_tags.disc_number,
+            Some(1),
+            "OGG {order_label} disc_number"
+        );
         assert_eq!(ogg_tags.disc_total, Some(3), "OGG {order_label} disc_total");
 
         // Ogg Opus
@@ -1884,10 +2003,26 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
             disc_library::audio_track_splitter::tags::parse_ogg_tags(&fs::read(&opus_out).unwrap())
                 .expect("parse retagged opus");
         assert_eq!(opus_tags.title.as_deref(), Some("Retagged Opus"));
-        assert_eq!(opus_tags.track_number, Some(2), "Opus {order_label} track_number");
-        assert_eq!(opus_tags.track_total, Some(11), "Opus {order_label} track_total");
-        assert_eq!(opus_tags.disc_number, Some(1), "Opus {order_label} disc_number");
-        assert_eq!(opus_tags.disc_total, Some(3), "Opus {order_label} disc_total");
+        assert_eq!(
+            opus_tags.track_number,
+            Some(2),
+            "Opus {order_label} track_number"
+        );
+        assert_eq!(
+            opus_tags.track_total,
+            Some(11),
+            "Opus {order_label} track_total"
+        );
+        assert_eq!(
+            opus_tags.disc_number,
+            Some(1),
+            "Opus {order_label} disc_number"
+        );
+        assert_eq!(
+            opus_tags.disc_total,
+            Some(3),
+            "Opus {order_label} disc_total"
+        );
     }
 }
 
@@ -1975,8 +2110,14 @@ fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and
     }
 
     let status_before = split_request(&data, &[r#"{"action":"status"}"#], &[]);
-    assert_eq!(status_before["defaults"]["silence_threshold_db"], json!(-48.5));
-    assert_eq!(status_before["defaults"]["min_silence_seconds"], json!(0.45));
+    assert_eq!(
+        status_before["defaults"]["silence_threshold_db"],
+        json!(-48.5)
+    );
+    assert_eq!(
+        status_before["defaults"]["min_silence_seconds"],
+        json!(0.45)
+    );
     assert_eq!(status_before["defaults"]["padding_ms"], json!(25));
     assert_eq!(status_before["defaults"]["output_format"], json!("flac"));
     assert_eq!(
@@ -2020,9 +2161,15 @@ fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and
 
     // Invalid environment overrides are also refused without corrupting studio.json.
     for (var, val) in [
-        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_MIN_SILENCE_SECONDS", "50"),
+        (
+            "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_MIN_SILENCE_SECONDS",
+            "50",
+        ),
         ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_PADDING_MS", "20000"),
-        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_SILENCE_THRESHOLD_DB", "-150"),
+        (
+            "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_SILENCE_THRESHOLD_DB",
+            "-150",
+        ),
         ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_OUTPUT_FORMAT", "mkv"),
         ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_NAME_TEMPLATE", "{bad}"),
     ] {
@@ -2109,14 +2256,30 @@ fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and
         ),
     ] {
         let ok = server.call("settings_set", json!({"key": key, "value": value}));
-        assert_eq!(ok["isError"], json!(false), "valid MCP {key}={value} failed: {ok}");
+        assert_eq!(
+            ok["isError"],
+            json!(false),
+            "valid MCP {key}={value} failed: {ok}"
+        );
     }
     let mcp_updated = server.call("audio_track_splitter", json!({"action": "status"}));
     assert_eq!(mcp_updated["isError"], json!(false), "{mcp_updated}");
-    assert_eq!(mcp_updated["structuredContent"]["defaults"]["min_silence_seconds"], json!(0.6));
-    assert_eq!(mcp_updated["structuredContent"]["defaults"]["padding_ms"], json!(40));
-    assert_eq!(mcp_updated["structuredContent"]["defaults"]["silence_threshold_db"], json!(-46.0));
-    assert_eq!(mcp_updated["structuredContent"]["defaults"]["output_format"], json!("opus"));
+    assert_eq!(
+        mcp_updated["structuredContent"]["defaults"]["min_silence_seconds"],
+        json!(0.6)
+    );
+    assert_eq!(
+        mcp_updated["structuredContent"]["defaults"]["padding_ms"],
+        json!(40)
+    );
+    assert_eq!(
+        mcp_updated["structuredContent"]["defaults"]["silence_threshold_db"],
+        json!(-46.0)
+    );
+    assert_eq!(
+        mcp_updated["structuredContent"]["defaults"]["output_format"],
+        json!("opus")
+    );
     assert_eq!(
         mcp_updated["structuredContent"]["defaults"]["name_template"],
         json!("{index:02} - {artist} - {title}")
@@ -2195,7 +2358,11 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
             "audio_track_splitter",
             json!({"action": "analyze", "input": bad.display().to_string()}),
         );
-        assert_eq!(resp["isError"], json!(true), "MCP must return clean error: {resp}");
+        assert_eq!(
+            resp["isError"],
+            json!(true),
+            "MCP must return clean error: {resp}"
+        );
     }
     let mcp_one_frame = server.call(
         "audio_track_splitter",
@@ -2252,7 +2419,11 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
             "manual_splits": [{"seconds": 1.0}]
         }),
     );
-    assert_eq!(mcp_valid_named["isError"], json!(false), "{mcp_valid_named}");
+    assert_eq!(
+        mcp_valid_named["isError"],
+        json!(false),
+        "{mcp_valid_named}"
+    );
 
     let mcp_bad_named_direct = server.call(
         "audio_track_splitter",

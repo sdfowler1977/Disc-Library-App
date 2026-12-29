@@ -1015,8 +1015,7 @@ fn sanitize_archive_slug(name: &str) -> String {
         let mut cleaned = String::with_capacity(token.len() + 2);
         for (i, &ch) in chars.iter().enumerate() {
             cleaned.push(ch);
-            if matches!(ch, 'a' | 'A')
-                && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit())
+            if matches!(ch, 'a' | 'A') && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit())
             {
                 cleaned.push('-');
             }
@@ -1111,7 +1110,10 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
     }
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
     let (tmp, mut file) = loop {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_file_name(format!("{stem}.{}.{id}.tmp", std::process::id()));
@@ -1123,7 +1125,9 @@ pub fn write_atomic(path: &Path, text: &str) -> R<()> {
     };
     // Flush the original writable handle. A read-only reopen cannot be
     // flushed on Windows and would leave the collection unpublished.
-    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all());
     drop(file);
     result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -1210,10 +1214,7 @@ fn parse_ini_profile(bytes: &[u8]) -> R<Value> {
             }
             let section_name = line[1..line.len() - 1].trim();
             if section_name.is_empty() {
-                return Err(format!(
-                    "Empty INI section header at line {}",
-                    line_idx + 1
-                ));
+                return Err(format!("Empty INI section header at line {}", line_idx + 1));
             }
             sections
                 .entry(section_name.to_owned())
@@ -1235,10 +1236,7 @@ fn parse_ini_profile(bytes: &[u8]) -> R<Value> {
         };
         let key = raw_key.trim();
         if key.is_empty() {
-            return Err(format!(
-                "Empty INI key at line {}",
-                line_idx + 1
-            ));
+            return Err(format!("Empty INI key at line {}", line_idx + 1));
         }
         let value = raw_value.trim();
         if let Some(section_map) = sections
@@ -1382,13 +1380,17 @@ fn from_interchange_scene(document: &Value) -> R<Collection> {
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|name| !name.trim().is_empty())
-                .ok_or_else(|| "A source entry in the scene collection carries no name".to_owned())?;
+                .ok_or_else(|| {
+                    "A source entry in the scene collection carries no name".to_owned()
+                })?;
             entries.push((name.to_owned(), entry.clone()));
         }
     } else if let Some(map) = sources_value.as_object() {
         for (key, entry) in map {
             if !entry.is_object() {
-                return Err(format!("The source entry '{key}' in the scene collection is not an object"));
+                return Err(format!(
+                    "The source entry '{key}' in the scene collection is not an object"
+                ));
             }
             let mut entry = entry.clone();
             if let Some(entry_object) = entry.as_object_mut() {
@@ -1409,13 +1411,11 @@ fn from_interchange_scene(document: &Value) -> R<Collection> {
             .map(|(_, entry)| entry)
     };
     let is_scene = |entry: &Value| -> bool {
-        matches!(
-            entry.get("id").and_then(Value::as_str),
-            Some("scene")
-        ) || matches!(
-            entry.get("versioned_id").and_then(Value::as_str),
-            Some("scene")
-        )
+        matches!(entry.get("id").and_then(Value::as_str), Some("scene"))
+            || matches!(
+                entry.get("versioned_id").and_then(Value::as_str),
+                Some("scene")
+            )
     };
 
     let name = object
@@ -1489,9 +1489,11 @@ fn from_interchange_scene(document: &Value) -> R<Collection> {
             preserved: without(entry, &SCENE_KEYS),
             preserved_settings,
         };
-        let items_value = entry
-            .get("items")
-            .or_else(|| entry.get("settings").and_then(|settings| settings.get("items")));
+        let items_value = entry.get("items").or_else(|| {
+            entry
+                .get("settings")
+                .and_then(|settings| settings.get("items"))
+        });
         if let Some(items_value) = items_value {
             let items = items_value.as_array().ok_or_else(|| {
                 format!("The scene '{scene_name}' has an items field that is not a list")
@@ -1500,7 +1502,9 @@ fn from_interchange_scene(document: &Value) -> R<Collection> {
                 let item_name = raw_item
                     .get("name")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("The scene '{scene_name}' names an item without a name"))?;
+                    .ok_or_else(|| {
+                        format!("The scene '{scene_name}' names an item without a name")
+                    })?;
                 referenced
                     .entry(item_name.to_owned())
                     .or_default()
@@ -1538,8 +1542,7 @@ fn from_interchange_scene(document: &Value) -> R<Collection> {
     let mut group_referenced: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut pending_groups: Vec<String> = referenced.keys().cloned().collect();
-    let mut visited_groups: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
+    let mut visited_groups: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     while let Some(source_name) = pending_groups.pop() {
         if !visited_groups.insert(source_name.clone()) {
             continue;
@@ -1686,7 +1689,10 @@ fn from_interchange_item(name: &str, entry: &Value) -> R<Item> {
             None => UNRECORDED_KIND.to_owned(),
         },
         source_id,
-        visible: entry.get("visible").and_then(Value::as_bool).unwrap_or(true),
+        visible: entry
+            .get("visible")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         position: [0.0, 0.0],
         size: [0.0, 0.0],
         scale: [1.0, 1.0],
@@ -1704,15 +1710,9 @@ fn from_interchange_item(name: &str, entry: &Value) -> R<Item> {
             item.position = [number(position.get("x")), number(position.get("y"))];
         }
     }
-    item.size = [
-        number(entry.get("width")),
-        number(entry.get("height")),
-    ];
+    item.size = [number(entry.get("width")), number(entry.get("height"))];
     item.rotation = number(entry.get("rotation").or_else(|| entry.get("rot")));
-    item.opacity = entry
-        .get("opacity")
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0);
+    item.opacity = entry.get("opacity").and_then(Value::as_f64).unwrap_or(1.0);
     item.crop = Crop {
         top: pixels(entry.get("crop_top")),
         right: pixels(entry.get("crop_right")),
@@ -1737,7 +1737,10 @@ fn from_interchange_item(name: &str, entry: &Value) -> R<Item> {
                     .get("id")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
-                enabled: filter.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                enabled: filter
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 settings: filter
                     .get("settings")
                     .and_then(Value::as_object)
@@ -1802,14 +1805,9 @@ fn overlay_interchange_item(item: &mut Item, raw: &Value) {
             let base_height = height.unwrap_or(item.size[1]);
             item.size = [base_width * item.scale[0], base_height * item.scale[1]];
         }
-        if [
-            "crop_top",
-            "crop_right",
-            "crop_bottom",
-            "crop_left",
-        ]
-        .iter()
-        .any(|key| object.contains_key(*key))
+        if ["crop_top", "crop_right", "crop_bottom", "crop_left"]
+            .iter()
+            .any(|key| object.contains_key(*key))
         {
             item.crop = Crop {
                 top: pixels(object.get("crop_top")),
@@ -1899,7 +1897,9 @@ fn value_f64(value: &Value) -> Option<f64> {
     if let Some(number) = value.as_f64() {
         return Some(number);
     }
-    value.as_str().and_then(|text| text.trim().parse::<f64>().ok())
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<f64>().ok())
 }
 
 fn value_u32(value: Option<&Value>) -> Option<u32> {
@@ -2021,10 +2021,7 @@ fn read_hotkeys(object: &Map<String, Value>, collection: &mut Collection) {
                 let Some(target) = target else {
                     continue;
                 };
-                let keys = entry
-                    .get("key")
-                    .map(hotkey_strings)
-                    .unwrap_or_default();
+                let keys = entry.get("key").map(hotkey_strings).unwrap_or_default();
                 for key in keys {
                     collection.hotkeys.push(Hotkey {
                         target: target.to_owned(),
@@ -2147,7 +2144,10 @@ fn from_interchange_profile(document: &Value) -> Profile {
     if let Some(audio) = object.get("Audio").and_then(Value::as_object) {
         if let Some(sr) = value_u32(audio.get("SampleRate")) {
             profile.audio.sample_rate_hz = sr;
-            source_keys.insert("audio.sample_rate_hz".to_owned(), "Audio.SampleRate".to_owned());
+            source_keys.insert(
+                "audio.sample_rate_hz".to_owned(),
+                "Audio.SampleRate".to_owned(),
+            );
             consumed.insert(("Audio".to_owned(), "SampleRate".to_owned()));
         }
         if let Some(setup) = audio.get("ChannelSetup").and_then(parse_channel_setup) {
@@ -2219,10 +2219,7 @@ fn from_interchange_profile(document: &Value) -> Profile {
                     .filter(|s| !s.trim().is_empty())
                 {
                     profile.encoder.rate_control = mode.to_owned();
-                    source_keys.insert(
-                        "encoder.rate_control".to_owned(),
-                        format!("{block}.{key}"),
-                    );
+                    source_keys.insert("encoder.rate_control".to_owned(), format!("{block}.{key}"));
                     consumed.insert((block.to_owned(), key.to_owned()));
                     break;
                 }
@@ -2417,20 +2414,30 @@ fn parse_profile_frame_rate(video: &Map<String, Value>) -> (u32, u32, Option<&'s
             .map(|n| (n, 1, Some("FPSInt")))
     };
     let try_frac = || {
-        value_u32(video.get("FPSNum"))
-            .filter(|v| *v > 0)
-            .map(|n| {
-                let d = value_u32(video.get("FPSDen"))
-                    .filter(|v| *v > 0)
-                    .unwrap_or(1);
-                (n, d, Some("FPSNum"))
-            })
+        value_u32(video.get("FPSNum")).filter(|v| *v > 0).map(|n| {
+            let d = value_u32(video.get("FPSDen"))
+                .filter(|v| *v > 0)
+                .unwrap_or(1);
+            (n, d, Some("FPSNum"))
+        })
     };
     match fps_type {
-        Some(0) => try_common().or_else(try_int).or_else(try_frac).unwrap_or((0, 1, None)),
-        Some(1) => try_int().or_else(try_common).or_else(try_frac).unwrap_or((0, 1, None)),
-        Some(2) => try_frac().or_else(try_common).or_else(try_int).unwrap_or((0, 1, None)),
-        _ => try_frac().or_else(try_common).or_else(try_int).unwrap_or((0, 1, None)),
+        Some(0) => try_common()
+            .or_else(try_int)
+            .or_else(try_frac)
+            .unwrap_or((0, 1, None)),
+        Some(1) => try_int()
+            .or_else(try_common)
+            .or_else(try_frac)
+            .unwrap_or((0, 1, None)),
+        Some(2) => try_frac()
+            .or_else(try_common)
+            .or_else(try_int)
+            .unwrap_or((0, 1, None)),
+        _ => try_frac()
+            .or_else(try_common)
+            .or_else(try_int)
+            .unwrap_or((0, 1, None)),
     }
 }
 
@@ -2541,11 +2548,7 @@ pub fn to_interchange_json(collection: &Collection) -> Value {
         .collect();
 
     for scene in &collection.scenes {
-        let items: Vec<Value> = scene
-            .items
-            .iter()
-            .map(item_to_interchange_item)
-            .collect();
+        let items: Vec<Value> = scene.items.iter().map(item_to_interchange_item).collect();
         let mut settings = Map::new();
         for (key, value) in &scene.preserved_settings {
             settings.insert(key.clone(), value.clone());
@@ -2569,16 +2572,10 @@ pub fn to_interchange_json(collection: &Collection) -> Value {
         if item.kind == "scene" && scene_names.iter().any(|name| name == &item.name) {
             continue;
         }
-        if emitted_sources
-            .iter()
-            .any(|name| name == &item.name)
-        {
+        if emitted_sources.iter().any(|name| name == &item.name) {
             continue;
         }
-        if scene_names
-            .iter()
-            .any(|name| name == &item.name)
-        {
+        if scene_names.iter().any(|name| name == &item.name) {
             continue;
         }
         emitted_sources.push(item.name.clone());
@@ -2735,12 +2732,7 @@ fn item_to_interchange_source(item: &Item) -> Map<String, Value> {
     if !entry.contains_key("hotkeys") && !item.hotkeys.is_empty() {
         entry.insert(
             "hotkeys".to_owned(),
-            Value::Array(
-                item.hotkeys
-                    .iter()
-                    .map(|key| json!({"key": key}))
-                    .collect(),
-            ),
+            Value::Array(item.hotkeys.iter().map(|key| json!({"key": key})).collect()),
         );
     }
     entry
@@ -2973,7 +2965,14 @@ pub fn to_interchange_profile_ini(profile: &Profile) -> String {
         return String::new();
     };
     let mut ordered_sections: Vec<String> = Vec::new();
-    for preferred in ["General", "Video", "Audio", "Output", "SimpleOutput", "AdvOut"] {
+    for preferred in [
+        "General",
+        "Video",
+        "Audio",
+        "Output",
+        "SimpleOutput",
+        "AdvOut",
+    ] {
         if root.get(preferred).is_some_and(Value::is_object) {
             ordered_sections.push(preferred.to_owned());
         }
@@ -3040,8 +3039,12 @@ fn without(object: &Value, owned: &[&str]) -> Map<String, Value> {
 
 /// Create the collection directory when it is missing.
 pub fn ensure_directory(dir: &Path) -> R<()> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("The collection folder '{}' cannot be created: {e}", dir.display()))
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "The collection folder '{}' cannot be created: {e}",
+            dir.display()
+        )
+    })
 }
 
 /// The path a collection is stored under.
@@ -3060,8 +3063,7 @@ pub fn list(dir: &Path) -> R<Vec<Collection>> {
 
 /// Read one collection document.
 pub fn read_collection(path: &Path) -> R<Collection> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
     let parsed = parse_collection(&bytes)?;
     Ok(parsed.collection)
 }
@@ -3316,8 +3318,7 @@ pub fn import_with_overwrite(
     name: Option<&str>,
     overwrite: bool,
 ) -> R<ImportReceipt> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
     let parsed = parse_collection(&bytes)?;
     let mut collection = parsed.collection;
     let format = parsed.format;
@@ -3430,8 +3431,7 @@ pub fn list_profiles(dir: &Path) -> R<Vec<Profile>> {
 
 /// Read a profile document from a file.
 pub fn read_profile(path: &Path) -> R<Profile> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("'{}' cannot be read: {e}", path.display()))?;
     parse_profile(&bytes)
 }
 
@@ -3558,12 +3558,7 @@ pub fn remove_profile_checked(
 }
 
 /// Read a profile document and store it as a standalone profile.
-pub fn import_profile(
-    dir: &Path,
-    path: &Path,
-    name: Option<&str>,
-    overwrite: bool,
-) -> R<Profile> {
+pub fn import_profile(dir: &Path, path: &Path, name: Option<&str>, overwrite: bool) -> R<Profile> {
     let mut profile = read_profile(path)?;
     if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
         profile.name = name.to_owned();
@@ -3716,7 +3711,11 @@ pub fn resolve(path: &str, base: &Path) -> PathBuf {
 }
 
 /// Every file a source reads whose path does not exist.
-pub fn detect_missing(collection: &Collection, base: &Path, search: Option<&Path>) -> Vec<MissingFile> {
+pub fn detect_missing(
+    collection: &Collection,
+    base: &Path,
+    search: Option<&Path>,
+) -> Vec<MissingFile> {
     let mut out = Vec::new();
     for (scene, item) in collection.sources() {
         for (field, path) in named_paths(item) {
@@ -3768,7 +3767,9 @@ pub fn find_by_name(folder: &Path, path: &str) -> Option<String> {
             })
             .collect();
         if suffix_matches.len() == 1 {
-            return suffix_matches.first().map(|file| file.display().to_string());
+            return suffix_matches
+                .first()
+                .map(|file| file.display().to_string());
         }
     }
     None
@@ -3916,7 +3917,11 @@ fn tokenize_path(path: &str) -> Option<Vec<PathToken>> {
             if start == index || index >= chars.len() || chars[index] != ']' {
                 return None;
             }
-            let number: usize = chars[start..index].iter().collect::<String>().parse().ok()?;
+            let number: usize = chars[start..index]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .ok()?;
             tokens.push(PathToken::Index(number));
             index += 1;
             expect_segment = false;
@@ -4060,7 +4065,6 @@ fn set_path(item: &mut Item, field: &str, expected_from: &str, replacement: &str
         _ => false,
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // The operation entry point: one strict JSON request for CLI, RPC and GUI
@@ -4221,7 +4225,14 @@ pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
             "export_format",
             "overwrite",
         ],
-        "profiles_import" => &["action", "directory", "path", "name", "profile", "overwrite"],
+        "profiles_import" => &[
+            "action",
+            "directory",
+            "path",
+            "name",
+            "profile",
+            "overwrite",
+        ],
         "profiles_switch" => &["action", "directory", "profile", "active_profile"],
         "profiles_apply" => &[
             "action",
@@ -4378,20 +4389,27 @@ pub fn validate_saved_defaults(map: &Map<String, Value>) -> R<()> {
 }
 
 fn collection_selector(map: &Map<String, Value>) -> R<String> {
-    if let Some(collection) = text_field(map, "collection")?.filter(|text| !text.trim().is_empty()) {
+    if let Some(collection) = text_field(map, "collection")?.filter(|text| !text.trim().is_empty())
+    {
         return Ok(collection.trim().to_owned());
     }
-    if let Some(active) = text_field(map, "active_collection")?.filter(|text| !text.trim().is_empty()) {
+    if let Some(active) =
+        text_field(map, "active_collection")?.filter(|text| !text.trim().is_empty())
+    {
         return Ok(active.trim().to_owned());
     }
-    Err("A collection name is required: set 'collection' or scene_collections.active_collection".to_owned())
+    Err(
+        "A collection name is required: set 'collection' or scene_collections.active_collection"
+            .to_owned(),
+    )
 }
 
 fn profile_selector(map: &Map<String, Value>) -> R<String> {
     if let Some(profile) = text_field(map, "profile")?.filter(|text| !text.trim().is_empty()) {
         return Ok(profile.trim().to_owned());
     }
-    if let Some(active) = text_field(map, "active_profile")?.filter(|text| !text.trim().is_empty()) {
+    if let Some(active) = text_field(map, "active_profile")?.filter(|text| !text.trim().is_empty())
+    {
         return Ok(active.trim().to_owned());
     }
     Err("A profile name is required: set 'profile' or scene_collections.active_profile".to_owned())
@@ -4495,7 +4513,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 (Some(n), _) => n.trim().to_owned(),
                 (None, Some(c)) => c.trim().to_owned(),
                 (None, None) => {
-                    return Err("A collection name is required: set 'name' or 'collection'".to_owned());
+                    return Err(
+                        "A collection name is required: set 'name' or 'collection'".to_owned()
+                    );
                 }
             };
             let collection = create(&directory, &name)?;
@@ -4539,8 +4559,11 @@ pub fn operation(input: &Value) -> R<Value> {
             let raw_path = required_path(map, "path")?;
             let path = resolve_export_path(&raw_path, Some(&directory))?;
             let profile_name = text_field(map, "profile")?.filter(|text| !text.trim().is_empty());
-            let collection_field = text_field(map, "collection")?.filter(|text| !text.trim().is_empty());
-            if let (Some(profile_name), None) = (profile_name.as_deref(), collection_field.as_deref()) {
+            let collection_field =
+                text_field(map, "collection")?.filter(|text| !text.trim().is_empty());
+            if let (Some(profile_name), None) =
+                (profile_name.as_deref(), collection_field.as_deref())
+            {
                 let profile = find_profile(&directory, profile_name)?;
                 let receipt = export_profile_with_overwrite(&profile, &path, &format, overwrite)?;
                 let mut value = serde_json::to_value(&receipt)
@@ -4608,8 +4631,8 @@ pub fn operation(input: &Value) -> R<Value> {
             }))
         }
         "delete" => {
-            let active_collection = text_field(map, "active_collection")?
-                .filter(|text| !text.trim().is_empty());
+            let active_collection =
+                text_field(map, "active_collection")?.filter(|text| !text.trim().is_empty());
             let name = collection_selector(map)?;
             let (original, archived) =
                 remove_checked(&directory, &name, active_collection.as_deref())?;
@@ -4671,11 +4694,15 @@ pub fn operation(input: &Value) -> R<Value> {
                 None => {}
                 Some(Value::Object(object)) => {
                     for (from, to) in object {
-                        let to = to.as_str().ok_or("Each replacement target must be a string path")?;
+                        let to = to
+                            .as_str()
+                            .ok_or("Each replacement target must be a string path")?;
                         replacements.insert(from.clone(), to.to_owned());
                     }
                 }
-                Some(_) => return Err("The field 'replacements' must be an object of path strings".into()),
+                Some(_) => {
+                    return Err("The field 'replacements' must be an object of path strings".into())
+                }
             }
             let before = detect_missing(&collection, &directory, search.as_deref());
             let receipt = relink(
@@ -4693,10 +4720,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 object.insert("name".to_owned(), json!(collection.name));
                 object.insert("found_before".to_owned(), json!(before.len()));
                 object.insert("dry_run".to_owned(), json!(dry_run));
-                object.insert(
-                    "fixed_count".to_owned(),
-                    json!(receipt.relinked.len()),
-                );
+                object.insert("fixed_count".to_owned(), json!(receipt.relinked.len()));
                 object.insert(
                     "remaining_count".to_owned(),
                     json!(receipt.still_missing.len()),
@@ -4721,7 +4745,10 @@ pub fn operation(input: &Value) -> R<Value> {
             let prof_opt = text_field(map, "profile")?.filter(|t| !t.trim().is_empty());
             let name = match (name_opt, prof_opt) {
                 (Some(n), Some(p)) if n.trim() != p.trim() => {
-                    return Err("Provide either 'name' or 'profile' (matching) when creating a profile".to_owned());
+                    return Err(
+                        "Provide either 'name' or 'profile' (matching) when creating a profile"
+                            .to_owned(),
+                    );
                 }
                 (Some(n), _) => n.trim().to_owned(),
                 (None, Some(p)) => p.trim().to_owned(),
@@ -4770,8 +4797,8 @@ pub fn operation(input: &Value) -> R<Value> {
             }))
         }
         "profiles_delete" => {
-            let active_profile = text_field(map, "active_profile")?
-                .filter(|text| !text.trim().is_empty());
+            let active_profile =
+                text_field(map, "active_profile")?.filter(|text| !text.trim().is_empty());
             let name = profile_selector(map)?;
             let (original, archived) =
                 remove_profile_checked(&directory, &name, active_profile.as_deref())?;
@@ -5045,12 +5072,15 @@ Preset=veryfast\n";
         assert_eq!(main.items[1].kind, "screen");
         assert_eq!(main.items[2].kind, "group");
         assert_eq!(
-            main.items[2].settings["items"][0]["name"],
-            "Group Backdrop",
+            main.items[2].settings["items"][0]["name"], "Group Backdrop",
             "group settings.items must not be stripped"
         );
         assert!(
-            parsed.collection.preserved.get("unassigned_sources").is_none(),
+            parsed
+                .collection
+                .preserved
+                .get("unassigned_sources")
+                .is_none(),
             "group children must not be misclassified as unassigned"
         );
 
@@ -5079,7 +5109,9 @@ Preset=veryfast\n";
             "Group Backdrop"
         );
         assert!(
-            sources.iter().any(|s| s["name"] == "Group Backdrop" && s["id"] == "color_source"),
+            sources
+                .iter()
+                .any(|s| s["name"] == "Group Backdrop" && s["id"] == "color_source"),
             "group child source must survive interchange export"
         );
 
@@ -5101,9 +5133,15 @@ Preset=veryfast\n";
             ".",
             "bad*name",
         ] {
-            assert!(file_name(bad).is_err(), "expected file_name({bad:?}) to fail");
+            assert!(
+                file_name(bad).is_err(),
+                "expected file_name({bad:?}) to fail"
+            );
         }
-        assert_eq!(file_name("Broadcast Show 1440p").unwrap(), "Broadcast Show 1440p");
+        assert_eq!(
+            file_name("Broadcast Show 1440p").unwrap(),
+            "Broadcast Show 1440p"
+        );
 
         let dir = temp_dir("export-guard");
         let col = create(&dir, "Safe").unwrap();
@@ -5218,12 +5256,8 @@ Preset=veryfast\n";
                 "into_collections/pollute.json",
             ] {
                 assert!(
-                    resolve_export_path_from(
-                        Path::new(sym_rel),
-                        &work,
-                        Some(&sub_collections)
-                    )
-                    .is_err(),
+                    resolve_export_path_from(Path::new(sym_rel), &work, Some(&sub_collections))
+                        .is_err(),
                     "symlink escape {sym_rel:?} must be refused"
                 );
             }
@@ -5398,9 +5432,15 @@ Preset=veryfast\n";
         assert!(!dir.join("Backup A1.json").exists());
         assert!(archived.is_file());
         let fname = archived.file_name().unwrap().to_str().unwrap();
-        assert!(fname.starts_with("Disc-Library__Scene-Collection-"), "{fname}");
+        assert!(
+            fname.starts_with("Disc-Library__Scene-Collection-"),
+            "{fname}"
+        );
         assert!(fname.ends_with("Z.json"), "{fname}");
-        assert!(!fname.to_ascii_lowercase().contains("a1"), "R21 ban violated: {fname}");
+        assert!(
+            !fname.to_ascii_lowercase().contains("a1"),
+            "R21 ban violated: {fname}"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -5441,7 +5481,12 @@ Preset=veryfast\n";
                 "expected saved default rejection for {bad_def}"
             );
         }
-        assert!(validate_saved_defaults(json!({"format": "interchange_json", "overwrite": true}).as_object().unwrap()).is_ok());
+        assert!(validate_saved_defaults(
+            json!({"format": "interchange_json", "overwrite": true})
+                .as_object()
+                .unwrap()
+        )
+        .is_ok());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -5495,7 +5540,10 @@ Preset=veryfast\n";
         );
         let exported = to_interchange_json(&parsed.collection);
         let reparsed = parse_collection(exported.to_string().as_bytes()).unwrap();
-        assert_eq!(reparsed.collection.scenes[0].items[0].kind, "network_stream");
+        assert_eq!(
+            reparsed.collection.scenes[0].items[0].kind,
+            "network_stream"
+        );
         assert_eq!(reparsed.collection.scenes[0].items[1].kind, "browser");
         assert_eq!(
             reparsed.collection.scenes[0].items[1].source_id.as_deref(),
@@ -5539,7 +5587,8 @@ Preset=veryfast\n";
         assert_eq!(parsed.format, "interchange.scene-collection");
 
         let interchange_prof_out = root.join("interchange-prof.json");
-        let prof_receipt = export_profile(&prof, &interchange_prof_out, "interchange_json").unwrap();
+        let prof_receipt =
+            export_profile(&prof, &interchange_prof_out, "interchange_json").unwrap();
         assert_eq!(prof_receipt.format, "interchange.profile");
 
         // Bounded legacy aliases remain accepted on input without emitting

@@ -1331,8 +1331,8 @@ pub(super) fn apply_sao_picture(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::syntax::WeightParam;
+    use super::*;
 
     #[test]
     fn hevc_main10_weighted_bi_pred_matches_h265_rounding_without_offset_bias() {

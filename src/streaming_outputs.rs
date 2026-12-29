@@ -54,8 +54,7 @@ use std::sync::Arc;
 
 use crate::simulcast_failover::{
     decide, plan_encoder_sharing, probe_order, EncoderSharePlan, EncoderSignature, FailbackPolicy,
-    FailoverEndpoint, FailoverEvent, FailoverPolicy, FailoverRecord, ProbeOrder,
-    FAILOVER_COMMANDS,
+    FailoverEndpoint, FailoverEvent, FailoverPolicy, FailoverRecord, ProbeOrder, FAILOVER_COMMANDS,
 };
 
 /// The result of an operation the module can refuse.
@@ -82,13 +81,8 @@ pub enum StreamProtocol {
 
 impl StreamProtocol {
     /// Every transport, in the order the program offers them.
-    pub const ALL: [StreamProtocol; 5] = [
-        Self::Rtmp,
-        Self::Rtmps,
-        Self::Srt,
-        Self::Whip,
-        Self::Rist,
-    ];
+    pub const ALL: [StreamProtocol; 5] =
+        [Self::Rtmp, Self::Rtmps, Self::Srt, Self::Whip, Self::Rist];
 
     /// The name the transport is stored under.
     pub fn id(self) -> &'static str {
@@ -180,7 +174,9 @@ impl TargetSettings {
             return Err("the picture size must be larger than zero".into());
         }
         if width % 2 != 0 || height % 2 != 0 {
-            return Err("the picture size must be even because the frame is carried on a 4:2:0 grid".into());
+            return Err(
+                "the picture size must be even because the frame is carried on a 4:2:0 grid".into(),
+            );
         }
         if keyframe_interval_seconds == 0 {
             return Err("the key frame interval must be larger than zero".into());
@@ -339,7 +335,12 @@ impl ConnectionState {
     pub fn next_states(self) -> &'static [ConnectionState] {
         match self {
             Self::Disconnected => &[Self::Connecting],
-            Self::Connecting => &[Self::Live, Self::Failed, Self::Disconnected, Self::Reconnecting],
+            Self::Connecting => &[
+                Self::Live,
+                Self::Failed,
+                Self::Disconnected,
+                Self::Reconnecting,
+            ],
             Self::Live => &[Self::Reconnecting, Self::Stopping],
             Self::Reconnecting => &[Self::Live, Self::Failed, Self::Stopping],
             Self::Stopping => &[Self::Disconnected, Self::Failed],
@@ -1049,7 +1050,8 @@ impl FanOutManager {
                     });
                 }
                 Ok(ReconnectPoll::GivenUp { attempts }) => {
-                    let reason = format!("the destination {id} was given up on after {attempts} tries");
+                    let reason =
+                        format!("the destination {id} was given up on after {attempts} tries");
                     if let Some(slot) = self.slots.iter_mut().find(|s| s.target.id == id) {
                         slot.state = ConnectionState::Failed;
                         slot.last_error = Some(reason.clone());
@@ -1086,7 +1088,11 @@ impl FanOutManager {
     /// runs [`crate::simulcast_failover::decide`], switches to backup or
     /// reconnects, and retries the picture without stopping other outputs.
     pub fn publish(&mut self, frame: &Frame) -> FanOutReport {
-        self.publish_inner(frame, now_ms(), None::<&fn(&TargetSlot, FailoverEndpoint) -> R<(StreamTarget, Box<dyn FrameSink>)>>)
+        self.publish_inner(
+            frame,
+            now_ms(),
+            None::<&fn(&TargetSlot, FailoverEndpoint) -> R<(StreamTarget, Box<dyn FrameSink>)>>,
+        )
     }
 
     /// Hand a picture to every live destination while using `recover` to
@@ -1104,12 +1110,7 @@ impl FanOutManager {
         self.publish_inner(frame, at_ms, Some(recover))
     }
 
-    fn publish_inner<F>(
-        &mut self,
-        frame: &Frame,
-        at_ms: u64,
-        recover: Option<&F>,
-    ) -> FanOutReport
+    fn publish_inner<F>(&mut self, frame: &Frame, at_ms: u64, recover: Option<&F>) -> FanOutReport
     where
         F: Fn(&TargetSlot, FailoverEndpoint) -> R<(StreamTarget, Box<dyn FrameSink>)> + Sync,
     {
@@ -1138,7 +1139,9 @@ impl FanOutManager {
             for slot in &mut self.slots {
                 let can_recover = slot.recovery_connector.is_some() || recover.is_some();
                 let eligible = slot.state.is_live()
-                    || (slot.state == ConnectionState::Reconnecting && slot.was_live && can_recover);
+                    || (slot.state == ConnectionState::Reconnecting
+                        && slot.was_live
+                        && can_recover);
                 if !eligible {
                     continue;
                 }
@@ -1154,18 +1157,19 @@ impl FanOutManager {
         }
 
         let worker_count = cores.min(active_count);
-        let work_queue: std::sync::Mutex<VecDeque<(usize, &mut TargetSlot)>> = std::sync::Mutex::new(
-            self.slots
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, slot)| {
-                    slot.state.is_live()
-                        || (slot.state == ConnectionState::Reconnecting
-                            && slot.was_live
-                            && (slot.recovery_connector.is_some() || recover.is_some()))
-                })
-                .collect(),
-        );
+        let work_queue: std::sync::Mutex<VecDeque<(usize, &mut TargetSlot)>> =
+            std::sync::Mutex::new(
+                self.slots
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, slot)| {
+                        slot.state.is_live()
+                            || (slot.state == ConnectionState::Reconnecting
+                                && slot.was_live
+                                && (slot.recovery_connector.is_some() || recover.is_some()))
+                    })
+                    .collect(),
+            );
         let outcomes: std::sync::Mutex<Vec<(usize, Result<u64, (String, String)>)>> =
             std::sync::Mutex::new(Vec::with_capacity(active_count));
 
@@ -1290,19 +1294,18 @@ where
         FailoverEndpoint::Backup => FailoverEndpoint::Backup,
     };
 
-    let try_connect = |slot: &mut TargetSlot,
-                       ep: FailoverEndpoint|
-     -> R<(StreamTarget, Box<dyn FrameSink>)> {
-        if let Some(mut connector) = slot.recovery_connector.take() {
-            let res = connector(ep);
-            slot.recovery_connector = Some(connector);
-            res
-        } else if let Some(recover) = external_recover {
-            recover(slot, ep)
-        } else {
-            Err("no failover connector available".into())
-        }
-    };
+    let try_connect =
+        |slot: &mut TargetSlot, ep: FailoverEndpoint| -> R<(StreamTarget, Box<dyn FrameSink>)> {
+            if let Some(mut connector) = slot.recovery_connector.take() {
+                let res = connector(ep);
+                slot.recovery_connector = Some(connector);
+                res
+            } else if let Some(recover) = external_recover {
+                recover(slot, ep)
+            } else {
+                Err("no failover connector available".into())
+            }
+        };
 
     let mut chosen_endpoint = next_endpoint;
     let mut connected = try_connect(slot, chosen_endpoint);
@@ -1311,7 +1314,9 @@ where
     // primary endpoint as a last resort so the program stays on air.
     if connected.is_err() && failed_endpoint == FailoverEndpoint::Backup {
         if let Ok(primary_pair) = try_connect(slot, FailoverEndpoint::Primary) {
-            let reason = "the backup endpoint broke mid-stream; the primary endpoint carried the stream".to_string();
+            let reason =
+                "the backup endpoint broke mid-stream; the primary endpoint carried the stream"
+                    .to_string();
             slot.failover.active = FailoverEndpoint::Primary;
             slot.failover.primary_failures = 0;
             slot.failover.failbacks = slot.failover.failbacks.saturating_add(1);
@@ -1353,7 +1358,10 @@ where
         }
         Err(conn_err) => {
             let clean_conn = redactor.redact(&conn_err);
-            let combined = format!("{initial_reason}; recovery to {} failed: {clean_conn}", chosen_endpoint.label());
+            let combined = format!(
+                "{initial_reason}; recovery to {} failed: {clean_conn}",
+                chosen_endpoint.label()
+            );
             slot.state = ConnectionState::Reconnecting;
             slot.last_error = Some(combined.clone());
             Err((slot.target.id.clone(), combined))
@@ -1500,7 +1508,9 @@ impl CongestionPolicy {
             return Err("the controller must move at least one rung in a step".into());
         }
         if clear_samples_before_step_up == 0 {
-            return Err("the controller must read at least one clear sample before it steps back up".into());
+            return Err(
+                "the controller must read at least one clear sample before it steps back up".into(),
+            );
         }
         for (label, value) in [
             ("congested packet loss", congested.packet_loss_percent),
@@ -1799,7 +1809,9 @@ impl ReconnectController {
     /// Schedule the first try of a destination.
     pub fn begin(&mut self, id: &str, now_ms: u64) -> R<ReconnectPlan> {
         if self.states.contains_key(id) {
-            return Err(format!("the destination {id} is already waiting to be retried"));
+            return Err(format!(
+                "the destination {id} is already waiting to be retried"
+            ));
         }
         let unit = self.jitter.next_unit();
         let delay_ms = self.policy.delay_for(0, unit);
@@ -2178,12 +2190,7 @@ impl RecordingSplitter {
 
     /// Record what was written and the time that passed, and split the file
     /// when one of the triggers fires.
-    pub fn record(
-        &mut self,
-        bytes: u64,
-        now_ms: u64,
-        ctx: &TemplateContext,
-    ) -> R<Option<Split>> {
+    pub fn record(&mut self, bytes: u64, now_ms: u64, ctx: &TemplateContext) -> R<Option<Split>> {
         let current = self
             .current
             .as_mut()
@@ -2758,58 +2765,57 @@ fn publish_camera_frame(
     let frames_published = st.camera.published_frames();
     let ring_depth = st.camera.queued_frames();
 
-    let (sink_kind, os_device, os_sink_active, sink_status) = if !outcome.accepted
-        || studio_owns_device
-    {
-        let message = if !outcome.accepted {
-            "Picture dropped before device delivery"
+    let (sink_kind, os_device, os_sink_active, sink_status) =
+        if !outcome.accepted || studio_owns_device {
+            let message = if !outcome.accepted {
+                "Picture dropped before device delivery"
+            } else {
+                "Picture queued internally. Studio owns the camera device."
+            };
+            ("studio_ring".to_string(), None, false, message.to_owned())
         } else {
-            "Picture queued internally. Studio owns the camera device."
-        };
-        ("studio_ring".to_string(), None, false, message.to_owned())
-    } else {
-        #[cfg(windows)]
-        {
-            let publish = (|| -> R<(bool, String)> {
-                if st.win_vcam.is_none() {
-                    let bytes = u64::from(config.width.max(64))
-                        .checked_mul(u64::from(config.height.max(64)))
-                        .and_then(|n| n.checked_mul(8))
-                        .and_then(|n| n.checked_add(64))
-                        .ok_or("Camera mapping size overflow")?;
-                    let memory = crate::memory_budget::BudgetLease::reserve(
-                        "studio.camera_mapping",
-                        bytes,
+            #[cfg(windows)]
+            {
+                let publish = (|| -> R<(bool, String)> {
+                    if st.win_vcam.is_none() {
+                        let bytes = u64::from(config.width.max(64))
+                            .checked_mul(u64::from(config.height.max(64)))
+                            .and_then(|n| n.checked_mul(8))
+                            .and_then(|n| n.checked_add(64))
+                            .ok_or("Camera mapping size overflow")?;
+                        let memory = crate::memory_budget::BudgetLease::reserve(
+                            "studio.camera_mapping",
+                            bytes,
+                            false,
+                        )?;
+                        let device = disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
+                            config.width,
+                            config.height,
+                        )?;
+                        st.win_vcam = Some((device, memory));
+                    }
+                    let (wvc, _) = st.win_vcam.as_mut().unwrap();
+                    wvc.publish_bgra(config.width, config.height, config.fps, at_ms, bgra_bytes)?;
+                    Ok((wvc.device_active(), wvc.status_label()))
+                })();
+                match publish {
+                    Ok((true, label)) => (
+                        "windows_virtual_camera".to_string(),
+                        Some("Windows Virtual Camera".to_string()),
+                        true,
+                        label,
+                    ),
+                    Ok((false, label)) => ("studio_ring".to_string(), None, false, label),
+                    Err(err) => (
+                        "studio_ring".to_string(),
+                        None,
                         false,
-                    )?;
-                    let device = disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                        config.width,
-                        config.height,
-                    )?;
-                    st.win_vcam = Some((device, memory));
+                        format!("Internal virtual camera ring active (Windows IPC: {err})"),
+                    ),
                 }
-                let (wvc, _) = st.win_vcam.as_mut().unwrap();
-                wvc.publish_bgra(config.width, config.height, config.fps, at_ms, bgra_bytes)?;
-                Ok((wvc.device_active(), wvc.status_label()))
-            })();
-            match publish {
-                Ok((true, label)) => (
-                    "windows_virtual_camera".to_string(),
-                    Some("Windows Virtual Camera".to_string()),
-                    true,
-                    label,
-                ),
-                Ok((false, label)) => ("studio_ring".to_string(), None, false, label),
-                Err(err) => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
-                ),
             }
-        }
 
-        #[cfg(not(windows))]
+            #[cfg(not(windows))]
         match detect_v4l2_loopback_device() {
             Some(dev_path) => match write_loopback_picture(&dev_path, config, bgra_bytes) {
                 Ok(()) => (
@@ -2836,7 +2842,7 @@ fn publish_camera_frame(
                     .to_string(),
             ),
         }
-    };
+        };
 
     let receipt = LiveVcamPublishReceipt {
         accepted: outcome.accepted,
@@ -3204,15 +3210,11 @@ impl HotkeyEngine {
         let Ok(chord) = normalize_chord(chord) else {
             return false;
         };
-        let bound: Vec<&HotkeyBinding> = self
-            .bindings
-            .iter()
-            .filter(|b| b.chord == chord)
-            .collect();
+        let bound: Vec<&HotkeyBinding> =
+            self.bindings.iter().filter(|b| b.chord == chord).collect();
         for (index, first) in bound.iter().enumerate() {
             for second in &bound[index + 1..] {
-                if first.action != second.action
-                    && first.focus_policy.overlaps(second.focus_policy)
+                if first.action != second.action && first.focus_policy.overlaps(second.focus_policy)
                 {
                     return true;
                 }
@@ -3579,13 +3581,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "yolo",
         ],
         "hotkey" => &[
-            "chord",
-            "binding",
-            "focus",
-            "remove",
-            "trigger",
-            "focused",
-            "pressed",
+            "chord", "binding", "focus", "remove", "trigger", "focused", "pressed",
         ],
         _ => &[],
     }
@@ -3596,7 +3592,9 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
 /// line and the served surface run a request through before the action runs.
 pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
     if !ACTIONS.contains(&action) {
-        return Err(format!("the streaming_outputs action '{action}' is not known"));
+        return Err(format!(
+            "the streaming_outputs action '{action}' is not known"
+        ));
     }
     let allowed = allowed_fields(action);
     let mut unknown: Vec<&str> = Vec::new();
@@ -3733,8 +3731,7 @@ pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
 /// Every recording container extension accepted by the unified recording
 /// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
 /// QuickTime, FLV and MPEG-TS for video, plus WAV, FLAC and M4A for audio.
-pub const RECORDING_EXTENSIONS: &[&str] =
-    &["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
+pub const RECORDING_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
 
 /// Truthful result returned by the persistent virtual camera sink after a
 /// publish call.
@@ -3980,13 +3977,19 @@ fn validate_codec(value: &str) -> R<String> {
 
 fn validate_keyframe_interval(value: u32) -> R<u32> {
     if value == 0 {
-        return Err("the streaming_outputs field 'keyframe_interval_seconds' must be positive".into());
+        return Err(
+            "the streaming_outputs field 'keyframe_interval_seconds' must be positive".into(),
+        );
     }
     Ok(value)
 }
 
 pub fn validate_audio_tracks(value: u32, protocol: StreamProtocol) -> R<u32> {
-    let limit = if protocol == StreamProtocol::Srt { 128 } else { MAX_AUDIO_TRACKS };
+    let limit = if protocol == StreamProtocol::Srt {
+        128
+    } else {
+        MAX_AUDIO_TRACKS
+    };
     if value > limit {
         return Err(format!(
             "the streaming_outputs field 'audio_tracks' must be between 0 and {limit} for {}",
@@ -4250,16 +4253,18 @@ impl TargetRecord {
             return Err(format!("the destination '{name}' must carry a url"));
         }
         let (url_protocol, _, _, _) = split_destination_url(&url_raw)?;
-        let explicit_protocol = match get_text("protocol")? {
-            None => None,
-            Some(text) if text.trim().is_empty() => {
-                return Err(format!("the destination '{name}' carries an empty protocol"))
-            }
-            Some(text) => Some(
-                StreamProtocol::parse(&text)
-                    .ok_or_else(|| format!("the destination '{name}' carries an unknown protocol"))?,
-            ),
-        };
+        let explicit_protocol =
+            match get_text("protocol")? {
+                None => None,
+                Some(text) if text.trim().is_empty() => {
+                    return Err(format!(
+                        "the destination '{name}' carries an empty protocol"
+                    ))
+                }
+                Some(text) => Some(StreamProtocol::parse(&text).ok_or_else(|| {
+                    format!("the destination '{name}' carries an unknown protocol")
+                })?),
+            };
         if let (Some(explicit), Some(from_url)) = (explicit_protocol, url_protocol) {
             if explicit != from_url {
                 return Err(format!(
@@ -4269,7 +4274,9 @@ impl TargetRecord {
                 ));
             }
         }
-        let protocol = explicit_protocol.or(url_protocol).unwrap_or(StreamProtocol::Rtmp);
+        let protocol = explicit_protocol
+            .or(url_protocol)
+            .unwrap_or(StreamProtocol::Rtmp);
         let has_stream_key = match object.get("has_stream_key") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
@@ -4535,11 +4542,15 @@ impl TemplateRecord {
                 ))
             }
             None => {
-                return Err(format!("the recording template '{name}' must carry a pattern"))
+                return Err(format!(
+                    "the recording template '{name}' must carry a pattern"
+                ))
             }
         };
         if pattern_raw.is_empty() {
-            return Err(format!("the recording template '{name}' must carry a pattern"));
+            return Err(format!(
+                "the recording template '{name}' must carry a pattern"
+            ));
         }
         FileNameTemplate::parse(pattern_raw)?;
         Ok(Self {
@@ -4906,7 +4917,9 @@ impl LadderRecord {
                     .as_u64()
                     .and_then(|value| u32::try_from(value).ok())
                     .ok_or_else(|| {
-                        format!("the ladder field '{key}' must be a non-negative 32-bit whole number")
+                        format!(
+                            "the ladder field '{key}' must be a non-negative 32-bit whole number"
+                        )
                     }),
                 Some(other) => Err(format!(
                     "the ladder field '{key}' must be a whole number, not {}",
@@ -4918,9 +4931,9 @@ impl LadderRecord {
             match object.get(key) {
                 None => Ok(fallback),
                 Some(Value::Number(number)) => {
-                    let v = number
-                        .as_f64()
-                        .ok_or_else(|| format!("the ladder field '{key}' must be a finite number"))?;
+                    let v = number.as_f64().ok_or_else(|| {
+                        format!("the ladder field '{key}' must be a finite number")
+                    })?;
                     validate_percentage(v, key)
                 }
                 Some(other) => Err(format!(
@@ -5055,9 +5068,9 @@ impl ReconnectRecord {
         let get_u64 = |key: &str, fallback: u64| -> R<u64> {
             match object.get(key) {
                 None => Ok(fallback),
-                Some(Value::Number(number)) => number
-                    .as_u64()
-                    .ok_or_else(|| format!("the backoff field '{key}' must be a non-negative whole number")),
+                Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                    format!("the backoff field '{key}' must be a non-negative whole number")
+                }),
                 Some(other) => Err(format!(
                     "the backoff field '{key}' must be a whole number, not {}",
                     describe_value(other)
@@ -5068,10 +5081,9 @@ impl ReconnectRecord {
             match object.get(key) {
                 None => Ok(fallback),
                 Some(Value::Null) => Ok(None),
-                Some(Value::Number(number)) => number
-                    .as_u64()
-                    .map(Some)
-                    .ok_or_else(|| format!("the backoff field '{key}' must be a non-negative whole number")),
+                Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+                    format!("the backoff field '{key}' must be a non-negative whole number")
+                }),
                 Some(other) => Err(format!(
                     "the backoff field '{key}' must be a whole number or null, not {}",
                     describe_value(other)
@@ -5091,13 +5103,13 @@ impl ReconnectRecord {
                 )),
             }
         };
-        let max_attempts = match get_u64_or_null("max_attempts", defaults.max_attempts.map(u64::from))? {
-            None => None,
-            Some(v) => Some(
-                u32::try_from(v)
-                    .map_err(|_| "the backoff field 'max_attempts' exceeds 32-bit range".to_string())?,
-            ),
-        };
+        let max_attempts =
+            match get_u64_or_null("max_attempts", defaults.max_attempts.map(u64::from))? {
+                None => None,
+                Some(v) => Some(u32::try_from(v).map_err(|_| {
+                    "the backoff field 'max_attempts' exceeds 32-bit range".to_string()
+                })?),
+            };
         let record = Self {
             max_attempts,
             initial_delay_ms: get_u64("initial_delay_ms", defaults.initial_delay_ms)?,
@@ -5461,10 +5473,9 @@ impl OperationState {
         let mut targets = Vec::new();
         for item in read_list("targets")? {
             let record = TargetRecord::from_value(&item)?;
-            if targets
-                .iter()
-                .any(|existing: &TargetRecord| existing.id == record.id || existing.name.eq_ignore_ascii_case(&record.name))
-            {
+            if targets.iter().any(|existing: &TargetRecord| {
+                existing.id == record.id || existing.name.eq_ignore_ascii_case(&record.name)
+            }) {
                 return Err(format!(
                     "the streaming_outputs state holds the destination '{}' twice",
                     record.id
@@ -5821,7 +5832,11 @@ pub fn operation_with_runtime_mut_and_limits(
         "vcam" => action_vcam(object, state, runtime, limits)?,
         "hotkey" => action_hotkey(object, state, runtime)?,
         "failover" => action_failover(object, state)?,
-        _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
+        _ => {
+            return Err(format!(
+                "the streaming_outputs action '{action}' is not known"
+            ))
+        }
     };
     let redactor = state.redactor();
     Ok(redact_value(&response, &redactor))
@@ -5903,19 +5918,20 @@ fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option
         Some(index) => (Some(&url[..index]), &url[index + 3..]),
         None => (None, url),
     };
-    let protocol = match scheme {
-        Some(text) => {
-            let lower = text.trim().to_ascii_lowercase();
-            let parsed = match lower.as_str() {
-                "whips" | "https" => Some(StreamProtocol::Whip),
-                _ => StreamProtocol::parse(&lower),
-            };
-            Some(parsed.ok_or_else(|| {
-                format!("the destination '{url}' carries an unknown transport")
-            })?)
-        }
-        None => None,
-    };
+    let protocol =
+        match scheme {
+            Some(text) => {
+                let lower = text.trim().to_ascii_lowercase();
+                let parsed = match lower.as_str() {
+                    "whips" | "https" => Some(StreamProtocol::Whip),
+                    _ => StreamProtocol::parse(&lower),
+                };
+                Some(parsed.ok_or_else(|| {
+                    format!("the destination '{url}' carries an unknown transport")
+                })?)
+            }
+            None => None,
+        };
     let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
@@ -5938,7 +5954,9 @@ fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option
         } else if let Some(p) = tail.strip_prefix(':') {
             (host, Some(p))
         } else {
-            return Err(format!("the destination '{url}' carries an unreadable authority"));
+            return Err(format!(
+                "the destination '{url}' carries an unreadable authority"
+            ));
         }
     } else {
         match authority.split_once(':') {
@@ -6078,12 +6096,9 @@ fn optional_f64(object: &Map<String, Value>, key: &str) -> R<Option<f64>> {
 fn optional_u64(object: &Map<String, Value>, key: &str) -> R<Option<u64>> {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| {
-                format!("the streaming_outputs field '{key}' must be a non-negative whole number")
-            }),
+        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            format!("the streaming_outputs field '{key}' must be a non-negative whole number")
+        }),
         Some(other) => Err(format!(
             "the streaming_outputs field '{key}' must be a whole number, not {}",
             describe_value(other)
@@ -6101,8 +6116,8 @@ fn now_ms() -> u64 {
 fn parse_media_source(object: &Map<String, Value>) -> R<MediaSourceSelection> {
     let source_path = optional_nonempty_text(object, "source")?;
     let test_pattern = optional_bool(object, "test_pattern")?;
-    let media_source = optional_nonempty_text(object, "media_source")?
-        .map(|s| s.to_ascii_lowercase());
+    let media_source =
+        optional_nonempty_text(object, "media_source")?.map(|s| s.to_ascii_lowercase());
     if let Some(ref mode) = media_source {
         if !matches!(mode.as_str(), "live_studio" | "media_file" | "test_pattern") {
             return Err(format!(
@@ -6177,7 +6192,8 @@ fn action_add(
     state: &mut OperationState,
     default_failover: FailoverPolicy,
 ) -> R<Value> {
-    let name = validate_identifier_token(&require_text(object, "name", "add")?, "destination name")?;
+    let name =
+        validate_identifier_token(&require_text(object, "name", "add")?, "destination name")?;
     let url = require_text(object, "url", "add")?;
     let explicit_protocol = match optional_nonempty_text(object, "protocol")? {
         None => None,
@@ -6279,7 +6295,9 @@ fn action_add(
     }
     if let Some(promote) = optional_u32(object, "promote_after_failures")? {
         if promote == 0 {
-            return Err("the streaming_outputs field 'promote_after_failures' must be at least 1".into());
+            return Err(
+                "the streaming_outputs field 'promote_after_failures' must be at least 1".into(),
+            );
         }
         failover_policy.promote_after_failures = promote;
     }
@@ -6327,7 +6345,9 @@ fn action_add(
     };
     let _ = record.to_stream_target(state.ladder.rungs[state.ladder.rung])?;
     if record.has_backup() {
-        let _ = record.active_record().to_stream_target(state.ladder.rungs[state.ladder.rung])?;
+        let _ = record
+            .active_record()
+            .to_stream_target(state.ladder.rungs[state.ladder.rung])?;
     }
     let mut redactor = state.redactor();
     redactor.register(&record.stream_key);
@@ -6371,7 +6391,9 @@ fn action_failover(object: &Map<String, Value>, state: &mut OperationState) -> R
     }
     if let Some(promote) = optional_u32(object, "promote_after_failures")? {
         if promote == 0 {
-            return Err("the streaming_outputs field 'promote_after_failures' must be at least 1".into());
+            return Err(
+                "the streaming_outputs field 'promote_after_failures' must be at least 1".into(),
+            );
         }
         state.targets[index].failover_policy.promote_after_failures = promote;
     }
@@ -6812,8 +6834,11 @@ pub fn execute_fanout_all(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> 
     // The failover decision for every destination is taken before any socket
     // is opened: the record says which endpoint the destination tries first.
     let now = now_ms();
-    let mut records: Vec<FailoverRecord> =
-        plan.targets.iter().map(|target| target.failover.clone()).collect();
+    let mut records: Vec<FailoverRecord> = plan
+        .targets
+        .iter()
+        .map(|target| target.failover.clone())
+        .collect();
     let first_attempts: Vec<ProbeOrder> = plan
         .targets
         .iter()
@@ -6835,57 +6860,54 @@ pub fn execute_fanout_all(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> 
     // Connect all destinations concurrently over a bounded multicore worker
     // scope so one unreachable/slow peer cannot stall healthy peers.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let connect_results: Vec<(usize, R<Box<dyn FrameSink>>)> =
-        if plan.targets.len() <= 1 || cores <= 1 {
-            attempt_records
-                .iter()
-                .enumerate()
-                .map(|(idx, target)| {
+    let connect_results: Vec<(usize, R<Box<dyn FrameSink>>)> = if plan.targets.len() <= 1
+        || cores <= 1
+    {
+        attempt_records
+            .iter()
+            .enumerate()
+            .map(|(idx, target)| {
+                let bitrate = *initial_bitrates
+                    .get(&target.id)
+                    .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
+                let fps = target.effective_fps(plan.default_fps);
+                (
+                    idx,
+                    runtime.connect_target_for_source(target, bitrate, fps, &plan.media_source),
+                )
+            })
+            .collect()
+    } else {
+        let worker_count = cores.min(plan.targets.len());
+        let queue: std::sync::Mutex<VecDeque<(usize, &TargetRecord)>> =
+            std::sync::Mutex::new(attempt_records.iter().enumerate().collect());
+        let out: std::sync::Mutex<Vec<(usize, R<Box<dyn FrameSink>>)>> =
+            std::sync::Mutex::new(Vec::with_capacity(plan.targets.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let next = {
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some((idx, target)) = next else {
+                        break;
+                    };
                     let bitrate = *initial_bitrates
                         .get(&target.id)
                         .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
                     let fps = target.effective_fps(plan.default_fps);
-                    (
-                        idx,
-                        runtime.connect_target_for_source(target, bitrate, fps, &plan.media_source),
-                    )
-                })
-                .collect()
-        } else {
-            let worker_count = cores.min(plan.targets.len());
-            let queue: std::sync::Mutex<VecDeque<(usize, &TargetRecord)>> =
-                std::sync::Mutex::new(attempt_records.iter().enumerate().collect());
-            let out: std::sync::Mutex<Vec<(usize, R<Box<dyn FrameSink>>)>> =
-                std::sync::Mutex::new(Vec::with_capacity(plan.targets.len()));
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| loop {
-                        let next = {
-                            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.pop_front()
-                        };
-                        let Some((idx, target)) = next else {
-                            break;
-                        };
-                        let bitrate = *initial_bitrates
-                            .get(&target.id)
-                            .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
-                        let fps = target.effective_fps(plan.default_fps);
-                        let res = runtime.connect_target_for_source(
-                            target,
-                            bitrate,
-                            fps,
-                            &plan.media_source,
-                        );
-                        let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push((idx, res));
-                    });
-                }
-            });
-            let mut results = out.into_inner().unwrap_or_else(|e| e.into_inner());
-            results.sort_by_key(|(idx, _)| *idx);
-            results
-        };
+                    let res =
+                        runtime.connect_target_for_source(target, bitrate, fps, &plan.media_source);
+                    let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push((idx, res));
+                });
+            }
+        });
+        let mut results = out.into_inner().unwrap_or_else(|e| e.into_inner());
+        results.sort_by_key(|(idx, _)| *idx);
+        results
+    };
     let mut attempts: Vec<Option<R<Box<dyn FrameSink>>>> =
         (0..plan.targets.len()).map(|_| None).collect();
     for (idx, outcome) in connect_results {
@@ -6944,12 +6966,9 @@ pub fn execute_fanout_all(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> 
                     // The backup refused on its probe: the primary is the
                     // last resort even though the record still names the
                     // backup.
-                    if let Ok(primary_sink) = runtime.connect_target_for_source(
-                        target,
-                        bitrate,
-                        fps,
-                        &plan.media_source,
-                    ) {
+                    if let Ok(primary_sink) =
+                        runtime.connect_target_for_source(target, bitrate, fps, &plan.media_source)
+                    {
                         let reason = "the backup endpoint refused the connection; the primary endpoint carried the stream".to_string();
                         records[idx].active = FailoverEndpoint::Primary;
                         records[idx].primary_failures = 0;
@@ -7096,12 +7115,8 @@ pub fn execute_fanout_all(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> 
             let bitrate = slot.target.settings.bitrate_kbps.max(1);
             let fps = chosen.effective_fps(plan.default_fps);
             let new_target = chosen.to_stream_target(bitrate)?;
-            let new_sink = runtime.connect_target_for_source(
-                &chosen,
-                bitrate,
-                fps,
-                &plan.media_source,
-            )?;
+            let new_sink =
+                runtime.connect_target_for_source(&chosen, bitrate, fps, &plan.media_source)?;
             Ok((new_target, new_sink))
         };
 
@@ -7226,10 +7241,7 @@ pub fn execute_fanout_all(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> 
                 endpoint: endpoint.id().to_string(),
                 failover_event,
                 failover: final_failover,
-                dropped_frames: refused
-                    .iter()
-                    .filter(|(id, _)| id == &target.id)
-                    .count() as u64,
+                dropped_frames: refused.iter().filter(|(id, _)| id == &target.id).count() as u64,
                 rtt_ms: slot.network_rtt_ms().unwrap_or(0),
                 health,
             })
@@ -7365,7 +7377,10 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "keyframe_interval_seconds".into(),
                 json!(neg.keyframe_interval_seconds),
             );
-            obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
+            obj.insert(
+                "hardware_accelerated".into(),
+                json!(neg.hardware_accelerated),
+            );
             obj.insert("audio_source".into(), json!(neg.audio_source));
             obj.insert(
                 "audio_tracks_configured".into(),
@@ -7614,18 +7629,12 @@ fn action_rate_step(object: &Map<String, Value>, state: &mut OperationState) -> 
 fn decision_value(decision: RateDecision) -> Value {
     match decision {
         RateDecision::Unchanged => json!({"decision": "unchanged"}),
-        RateDecision::SteppedDown {
-            from_kbps,
-            to_kbps,
-        } => json!({
+        RateDecision::SteppedDown { from_kbps, to_kbps } => json!({
             "decision": "stepped_down",
             "from_kbps": from_kbps,
             "to_kbps": to_kbps,
         }),
-        RateDecision::SteppedUp {
-            from_kbps,
-            to_kbps,
-        } => json!({
+        RateDecision::SteppedUp { from_kbps, to_kbps } => json!({
             "decision": "stepped_up",
             "from_kbps": from_kbps,
             "to_kbps": to_kbps,
@@ -7636,7 +7645,8 @@ fn decision_value(decision: RateDecision) -> Value {
 /// The wait a dropped connection makes before it is tried again, driven
 /// directly through `ReconnectController`.
 fn action_reconnect(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
-    let id = validate_identifier_token(&require_text(object, "id", "reconnect")?, "destination id")?;
+    let id =
+        validate_identifier_token(&require_text(object, "id", "reconnect")?, "destination id")?;
     let outcome = match optional_nonempty_text(object, "outcome")? {
         None => "failure".to_string(),
         Some(text) => match text.to_ascii_lowercase().as_str() {
@@ -7711,7 +7721,9 @@ fn action_reconnect(object: &Map<String, Value>, state: &mut OperationState) -> 
                 };
                 clock_ms = plan.at_ms;
             }
-            ReconnectPoll::GivenUp { attempts: exhausted } => {
+            ReconnectPoll::GivenUp {
+                attempts: exhausted,
+            } => {
                 let target = &mut state.targets[index];
                 target.state = ConnectionState::Failed;
                 target.reconnect_attempts = exhausted;
@@ -8106,7 +8118,10 @@ fn action_hotkey(
             .position(|held| held.chord == chord)
             .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
         let removed = state.hotkeys.remove(index);
-        state.hotkey_state.held.retain(|held_chord| held_chord != &chord);
+        state
+            .hotkey_state
+            .held
+            .retain(|held_chord| held_chord != &chord);
         return Ok(json!({
             "action": "hotkey",
             "removed": removed.to_public_value(),
@@ -8352,7 +8367,8 @@ mod streaming_limits_tests {
     fn camera_configuration_and_dropped_pictures_preserve_the_last_valid_ring() {
         let _owner = ProgramCameraLease::acquire();
         reset_live_vcam_ring();
-        let config = CameraConfig::new(4, 2, 25, 2, PixelFormat::Rgba, vec![PixelFormat::Rgba]).unwrap();
+        let config =
+            CameraConfig::new(4, 2, 25, 2, PixelFormat::Rgba, vec![PixelFormat::Rgba]).unwrap();
         let publish = |config: &CameraConfig, at| {
             publish_live_vcam_frame_with_config(config, at, vec![128; 32], &[128; 32])
         };
@@ -8360,9 +8376,18 @@ mod streaming_limits_tests {
         assert!(first.accepted && !first.os_sink_active);
         assert_eq!(first.ring_depth, 1);
         for invalid in [
-            CameraConfig { buffer_frames: 0, ..config.clone() },
-            CameraConfig { fps: 0, ..config.clone() },
-            CameraConfig { supported_formats: vec![PixelFormat::Nv12], ..config.clone() },
+            CameraConfig {
+                buffer_frames: 0,
+                ..config.clone()
+            },
+            CameraConfig {
+                fps: 0,
+                ..config.clone()
+            },
+            CameraConfig {
+                supported_formats: vec![PixelFormat::Nv12],
+                ..config.clone()
+            },
         ] {
             assert!(publish(&invalid, 60).is_err());
             assert_eq!(live_recorder_vcam_last_receipt().unwrap().pts_ms, 20);
@@ -8378,11 +8403,18 @@ mod streaming_limits_tests {
         let config = {
             let slot = shared_live_vcam_slot().lock().unwrap();
             let ring = slot.ring.as_ref().unwrap();
-            assert_eq!(ring.camera.ring.back().unwrap().as_slice(), [92, 14, 3, 255].repeat(8));
+            assert_eq!(
+                ring.camera.ring.back().unwrap().as_slice(),
+                [92, 14, 3, 255].repeat(8)
+            );
             ring.config.clone()
         };
         assert!(publish(&config, 1_000_000).unwrap().accepted);
-        assert!(publish_recorder_frame(1, 4, 2, 25, 40, &bgra, 2).unwrap().accepted);
+        assert!(
+            publish_recorder_frame(1, 4, 2, 25, 40, &bgra, 2)
+                .unwrap()
+                .accepted
+        );
         drop(_owner);
         assert!(live_recorder_vcam_last_receipt().is_none());
     }

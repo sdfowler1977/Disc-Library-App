@@ -478,7 +478,8 @@ fn search_blocks(
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bands.len());
         for (row_start, row_end) in bands.iter().copied() {
-            handles.push(scope.spawn(move || {                let mut found = Vec::with_capacity((row_end - row_start) * grid.columns);
+            handles.push(scope.spawn(move || {
+                let mut found = Vec::with_capacity((row_end - row_start) * grid.columns);
                 for block_y in row_start..row_end {
                     for block_x in 0..grid.columns {
                         found.push(search_block(anchor, frame, grid, block_x, block_y, radius));
@@ -722,9 +723,9 @@ fn refine_shift(
             }
             let index = y * anchor.width + x;
             let across = (frame.samples[index + 1] as f64 - frame.samples[index - 1] as f64) * 0.5;
-            let down =
-                (frame.samples[index + anchor.width] as f64 - frame.samples[index - anchor.width] as f64)
-                    * 0.5;
+            let down = (frame.samples[index + anchor.width] as f64
+                - frame.samples[index - anchor.width] as f64)
+                * 0.5;
             let residual = anchor.samples[index] as f64
                 - sample_plain(frame, x as f64 + shift_x, y as f64 + shift_y);
             across_across += across * across;
@@ -837,7 +838,13 @@ pub fn register(
     let frame_search = smooth(frame);
     let grid = BlockGrid::new(anchor.width, anchor.height, settings.block_size);
     let radius = settings.search_radius as i32;
-    let mut blocks = search_blocks(&anchor_search, &frame_search, &grid, radius, settings.workers);
+    let mut blocks = search_blocks(
+        &anchor_search,
+        &frame_search,
+        &grid,
+        radius,
+        settings.workers,
+    );
 
     // The blocks that hold the same picture are the ones to believe. A
     // block that holds something that moved sits on its own, and its vote
@@ -853,8 +860,14 @@ pub fn register(
                     && (b.dy - shift_y).abs() <= TRUSTED_TOLERANCE
             })
             .collect();
-        let (read_x, read_y) =
-            refine_shift(&anchor_search, &frame_search, shift_x, shift_y, &trusted, &grid);
+        let (read_x, read_y) = refine_shift(
+            &anchor_search,
+            &frame_search,
+            shift_x,
+            shift_y,
+            &trusted,
+            &grid,
+        );
         shift_x = read_x;
         shift_y = read_y;
     }
@@ -1078,10 +1091,7 @@ fn accumulate_band(
 /// The first copy is the anchor: the result lives on its grid and stays
 /// inside the tone range the copies carry. The other copies are aligned
 /// to the anchor to a sub-pixel offset and added where they agree.
-pub fn reconstruct(
-    frames: &[Plane],
-    settings: &Settings,
-) -> Result<Reconstruction, String> {
+pub fn reconstruct(frames: &[Plane], settings: &Settings) -> Result<Reconstruction, String> {
     if frames.len() < 2 {
         return Err(format!(
             "A reconstruction needs at least two copies of the recording, {} were given",

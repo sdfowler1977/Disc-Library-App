@@ -27,9 +27,8 @@ use disc_os_ffi::vulkan_video::av1::{
     STD_VIDEO_AV1_FRAME_TYPE_INTRA_ONLY, STD_VIDEO_AV1_FRAME_TYPE_KEY,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_BILINEAR, STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE, STD_VIDEO_AV1_NUM_REF_FRAMES,
-    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_MAIN,
-    STD_VIDEO_AV1_PROFILE_PROFESSIONAL, STD_VIDEO_AV1_TX_MODE_LARGEST,
-    STD_VIDEO_AV1_TX_MODE_ONLY_4X4, STD_VIDEO_AV1_TX_MODE_SELECT,
+    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_MAIN, STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+    STD_VIDEO_AV1_TX_MODE_LARGEST, STD_VIDEO_AV1_TX_MODE_ONLY_4X4, STD_VIDEO_AV1_TX_MODE_SELECT,
 };
 use std::sync::Arc;
 
@@ -422,11 +421,7 @@ const SGRPROJ_XQD_MIN: [i32; 2] = [-96, -32];
 const SGRPROJ_XQD_MAX: [i32; 2] = [31, 95];
 const SGRPROJ_XQD_MID: [i32; 2] = [-32, 31];
 
-const COMPOUND_MODE_CTX_MAP: [[usize; 5]; 3] = [
-    [0, 1, 1, 1, 1],
-    [1, 2, 3, 4, 4],
-    [4, 4, 5, 6, 7],
-];
+const COMPOUND_MODE_CTX_MAP: [[usize; 5]; 3] = [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
 
 /// Map `(partition, square_bsize)` to `(sub_size, split_size)` per AV1 §6.10.4.
 #[inline]
@@ -762,104 +757,324 @@ impl TileCdfs {
                 z(b);
             }
         }
-        for a in &mut self.y_mode { z(a); }
-        for a in &mut self.uv_mode_no_cfl { z(a); }
-        for a in &mut self.uv_mode_cfl { z(a); }
-        for a in &mut self.angle_delta { z(a); }
+        for a in &mut self.y_mode {
+            z(a);
+        }
+        for a in &mut self.uv_mode_no_cfl {
+            z(a);
+        }
+        for a in &mut self.uv_mode_cfl {
+            z(a);
+        }
+        for a in &mut self.angle_delta {
+            z(a);
+        }
         z(&mut self.intrabc);
-        for a in &mut self.partition_w8 { z(a); }
-        for a in &mut self.partition_w16 { z(a); }
-        for a in &mut self.partition_w32 { z(a); }
-        for a in &mut self.partition_w64 { z(a); }
-        for a in &mut self.partition_w128 { z(a); }
-        for a in &mut self.tx_8x8 { z(a); }
-        for a in &mut self.tx_16x16 { z(a); }
-        for a in &mut self.tx_32x32 { z(a); }
-        for a in &mut self.tx_64x64 { z(a); }
-        for a in &mut self.txfm_split { z(a); }
+        for a in &mut self.partition_w8 {
+            z(a);
+        }
+        for a in &mut self.partition_w16 {
+            z(a);
+        }
+        for a in &mut self.partition_w32 {
+            z(a);
+        }
+        for a in &mut self.partition_w64 {
+            z(a);
+        }
+        for a in &mut self.partition_w128 {
+            z(a);
+        }
+        for a in &mut self.tx_8x8 {
+            z(a);
+        }
+        for a in &mut self.tx_16x16 {
+            z(a);
+        }
+        for a in &mut self.tx_32x32 {
+            z(a);
+        }
+        for a in &mut self.tx_64x64 {
+            z(a);
+        }
+        for a in &mut self.txfm_split {
+            z(a);
+        }
         z(&mut self.filter_intra_mode);
-        for a in &mut self.filter_intra { z(a); }
-        for a in &mut self.segment_id { z(a); }
-        for a in &mut self.segment_id_predicted { z(a); }
-        for a in &mut self.skip { z(a); }
-        for a in &mut self.skip_mode { z(a); }
-        for a in &mut self.is_inter { z(a); }
-        for a in &mut self.comp_mode { z(a); }
-        for a in &mut self.comp_ref_type { z(a); }
-        for a in &mut self.uni_comp_ref { for b in a { z(b); } }
-        for a in &mut self.comp_ref { for b in a { z(b); } }
-        for a in &mut self.comp_bwd_ref { for b in a { z(b); } }
-        for a in &mut self.single_ref { for b in a { z(b); } }
-        for a in &mut self.compound_mode { z(a); }
-        for a in &mut self.new_mv { z(a); }
-        for a in &mut self.zero_mv { z(a); }
-        for a in &mut self.ref_mv { z(a); }
-        for a in &mut self.drl_mode { z(a); }
-        for a in &mut self.interp_filter { z(a); }
-        for a in &mut self.motion_mode { z(a); }
-        for a in &mut self.use_obmc { z(a); }
-        for a in &mut self.inter_intra { z(a); }
-        for a in &mut self.inter_intra_mode { z(a); }
-        for a in &mut self.wedge_inter_intra { z(a); }
-        for a in &mut self.wedge_index { z(a); }
-        for a in &mut self.comp_group_idx { z(a); }
-        for a in &mut self.compound_idx { z(a); }
-        for a in &mut self.compound_type { z(a); }
+        for a in &mut self.filter_intra {
+            z(a);
+        }
+        for a in &mut self.segment_id {
+            z(a);
+        }
+        for a in &mut self.segment_id_predicted {
+            z(a);
+        }
+        for a in &mut self.skip {
+            z(a);
+        }
+        for a in &mut self.skip_mode {
+            z(a);
+        }
+        for a in &mut self.is_inter {
+            z(a);
+        }
+        for a in &mut self.comp_mode {
+            z(a);
+        }
+        for a in &mut self.comp_ref_type {
+            z(a);
+        }
+        for a in &mut self.uni_comp_ref {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.comp_ref {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.comp_bwd_ref {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.single_ref {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.compound_mode {
+            z(a);
+        }
+        for a in &mut self.new_mv {
+            z(a);
+        }
+        for a in &mut self.zero_mv {
+            z(a);
+        }
+        for a in &mut self.ref_mv {
+            z(a);
+        }
+        for a in &mut self.drl_mode {
+            z(a);
+        }
+        for a in &mut self.interp_filter {
+            z(a);
+        }
+        for a in &mut self.motion_mode {
+            z(a);
+        }
+        for a in &mut self.use_obmc {
+            z(a);
+        }
+        for a in &mut self.inter_intra {
+            z(a);
+        }
+        for a in &mut self.inter_intra_mode {
+            z(a);
+        }
+        for a in &mut self.wedge_inter_intra {
+            z(a);
+        }
+        for a in &mut self.wedge_index {
+            z(a);
+        }
+        for a in &mut self.comp_group_idx {
+            z(a);
+        }
+        for a in &mut self.compound_idx {
+            z(a);
+        }
+        for a in &mut self.compound_type {
+            z(a);
+        }
         for m in &mut self.mv_ctx {
             z(&mut m.mv_joint);
-            for a in &mut m.mv_class { z(a); }
-            for a in &mut m.mv_class0_bit { z(a); }
-            for a in &mut m.mv_class0_fr { for b in a { z(b); } }
-            for a in &mut m.mv_class0_hp { z(a); }
-            for a in &mut m.mv_fr { z(a); }
-            for a in &mut m.mv_hp { z(a); }
-            for a in &mut m.mv_sign { z(a); }
-            for a in &mut m.mv_bit { for b in a { z(b); } }
+            for a in &mut m.mv_class {
+                z(a);
+            }
+            for a in &mut m.mv_class0_bit {
+                z(a);
+            }
+            for a in &mut m.mv_class0_fr {
+                for b in a {
+                    z(b);
+                }
+            }
+            for a in &mut m.mv_class0_hp {
+                z(a);
+            }
+            for a in &mut m.mv_fr {
+                z(a);
+            }
+            for a in &mut m.mv_hp {
+                z(a);
+            }
+            for a in &mut m.mv_sign {
+                z(a);
+            }
+            for a in &mut m.mv_bit {
+                for b in a {
+                    z(b);
+                }
+            }
         }
         z(&mut self.cfl_sign);
-        for a in &mut self.cfl_alpha { z(a); }
+        for a in &mut self.cfl_alpha {
+            z(a);
+        }
         z(&mut self.delta_q);
         z(&mut self.delta_lf);
-        for a in &mut self.delta_lf_multi { z(a); }
+        for a in &mut self.delta_lf_multi {
+            z(a);
+        }
         z(&mut self.use_wiener);
         z(&mut self.use_sgrproj);
         z(&mut self.restoration_type);
-        for a in &mut self.palette_y_mode { for b in a { z(b); } }
-        for a in &mut self.palette_uv_mode { z(a); }
-        for a in &mut self.palette_y_size { z(a); }
-        for a in &mut self.palette_uv_size { z(a); }
-        for a in &mut self.palette_y_color_2 { z(a); }
-        for a in &mut self.palette_y_color_3 { z(a); }
-        for a in &mut self.palette_y_color_4 { z(a); }
-        for a in &mut self.palette_y_color_5 { z(a); }
-        for a in &mut self.palette_y_color_6 { z(a); }
-        for a in &mut self.palette_y_color_7 { z(a); }
-        for a in &mut self.palette_y_color_8 { z(a); }
-        for a in &mut self.palette_uv_color_2 { z(a); }
-        for a in &mut self.palette_uv_color_3 { z(a); }
-        for a in &mut self.palette_uv_color_4 { z(a); }
-        for a in &mut self.palette_uv_color_5 { z(a); }
-        for a in &mut self.palette_uv_color_6 { z(a); }
-        for a in &mut self.palette_uv_color_7 { z(a); }
-        for a in &mut self.palette_uv_color_8 { z(a); }
-        for a in &mut self.intra_tx_type_set1 { for b in a { z(b); } }
-        for a in &mut self.intra_tx_type_set2 { for b in a { z(b); } }
-        for a in &mut self.inter_tx_type_set1 { z(a); }
+        for a in &mut self.palette_y_mode {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.palette_uv_mode {
+            z(a);
+        }
+        for a in &mut self.palette_y_size {
+            z(a);
+        }
+        for a in &mut self.palette_uv_size {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_2 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_3 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_4 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_5 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_6 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_7 {
+            z(a);
+        }
+        for a in &mut self.palette_y_color_8 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_2 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_3 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_4 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_5 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_6 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_7 {
+            z(a);
+        }
+        for a in &mut self.palette_uv_color_8 {
+            z(a);
+        }
+        for a in &mut self.intra_tx_type_set1 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.intra_tx_type_set2 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.inter_tx_type_set1 {
+            z(a);
+        }
         z(&mut self.inter_tx_type_set2);
-        for a in &mut self.inter_tx_type_set3 { z(a); }
-        for a in &mut self.txb_skip { for b in a { z(b); } }
-        for a in &mut self.eob_pt_16 { for b in a { z(b); } }
-        for a in &mut self.eob_pt_32 { for b in a { z(b); } }
-        for a in &mut self.eob_pt_64 { for b in a { z(b); } }
-        for a in &mut self.eob_pt_128 { for b in a { z(b); } }
-        for a in &mut self.eob_pt_256 { for b in a { z(b); } }
-        for a in &mut self.eob_pt_512 { z(a); }
-        for a in &mut self.eob_pt_1024 { z(a); }
-        for a in &mut self.eob_extra { for b in a { for c in b { z(c); } } }
-        for a in &mut self.dc_sign { for b in a { z(b); } }
-        for a in &mut self.coeff_base_eob { for b in a { for c in b { z(c); } } }
-        for a in &mut self.coeff_base { for b in a { for c in b { z(c); } } }
-        for a in &mut self.coeff_br { for b in a { for c in b { z(c); } } }
+        for a in &mut self.inter_tx_type_set3 {
+            z(a);
+        }
+        for a in &mut self.txb_skip {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_16 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_32 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_64 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_128 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_256 {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.eob_pt_512 {
+            z(a);
+        }
+        for a in &mut self.eob_pt_1024 {
+            z(a);
+        }
+        for a in &mut self.eob_extra {
+            for b in a {
+                for c in b {
+                    z(c);
+                }
+            }
+        }
+        for a in &mut self.dc_sign {
+            for b in a {
+                z(b);
+            }
+        }
+        for a in &mut self.coeff_base_eob {
+            for b in a {
+                for c in b {
+                    z(c);
+                }
+            }
+        }
+        for a in &mut self.coeff_base {
+            for b in a {
+                for c in b {
+                    z(c);
+                }
+            }
+        }
+        for a in &mut self.coeff_br {
+            for b in a {
+                for c in b {
+                    z(c);
+                }
+            }
+        }
     }
 }
 
@@ -925,9 +1140,17 @@ fn av1_coeff_br_ctx(
     let offset = if row == 0 && col == 0 {
         0
     } else if tx_class == TX_CLASS_2D {
-        if row < 2 && col < 2 { 7 } else { 14 }
+        if row < 2 && col < 2 {
+            7
+        } else {
+            14
+        }
     } else if tx_class == TX_CLASS_HORIZ {
-        if col == 0 { 7 } else { 14 }
+        if col == 0 {
+            7
+        } else {
+            14
+        }
     } else if row == 0 {
         7
     } else {
@@ -950,7 +1173,12 @@ fn ref_count_ctx(counts0: usize, counts1: usize) -> usize {
 
 /// AV1 §5.11.6 `is_inter` neighbor context (`0..=3`).
 #[inline]
-fn is_inter_neighbor_ctx(avail_u: bool, above_intra: bool, avail_l: bool, left_intra: bool) -> usize {
+fn is_inter_neighbor_ctx(
+    avail_u: bool,
+    above_intra: bool,
+    avail_l: bool,
+    left_intra: bool,
+) -> usize {
     if avail_u && avail_l {
         if left_intra && above_intra {
             3
@@ -1011,7 +1239,11 @@ fn partition_edge_cdf(part_cdf: &[u16], split_or_horz: bool, bsize: usize) -> [u
             return 0;
         }
         let hi = u32::from(part_cdf[sym]);
-        let lo = if sym == 0 { 0 } else { u32::from(part_cdf[sym - 1]) };
+        let lo = if sym == 0 {
+            0
+        } else {
+            u32::from(part_cdf[sym - 1])
+        };
         hi.saturating_sub(lo)
     };
     let psum: u32 = if split_or_horz {
@@ -1080,7 +1312,11 @@ fn read_mv_component_8(
         };
         ((((1usize << mv_class) | d) << 3) | (fr << 1) | hp) as i32 + 1
     };
-    if sign != 0 { -mag } else { mag }
+    if sign != 0 {
+        -mag
+    } else {
+        mag
+    }
 }
 
 /// Convenience wrapper for unit tests (1/16-pel units = 2 * 1/8-pel).
@@ -1578,7 +1814,10 @@ impl<'a> TileContext<'a> {
         if plane == 0 {
             (0, 0)
         } else {
-            (usize::from(self.subsampling_x), usize::from(self.subsampling_y))
+            (
+                usize::from(self.subsampling_x),
+                usize::from(self.subsampling_y),
+            )
         }
     }
 
@@ -1642,7 +1881,14 @@ impl<'a> TileContext<'a> {
         }
     }
 
-    fn read_lr(&mut self, dec: &mut Av1SymbolDecoder<'_>, cdfs: &mut TileCdfs, sr: usize, sc: usize, sb_mi: usize) {
+    fn read_lr(
+        &mut self,
+        dec: &mut Av1SymbolDecoder<'_>,
+        cdfs: &mut TileCdfs,
+        sr: usize,
+        sc: usize,
+        sb_mi: usize,
+    ) {
         if self
             .frame
             .flags
@@ -1768,7 +2014,11 @@ impl<'a> TileContext<'a> {
             -1
         };
         let pred = if prev_u == -1 {
-            if prev_l == -1 { 0 } else { prev_l as usize }
+            if prev_l == -1 {
+                0
+            } else {
+                prev_l as usize
+            }
         } else if prev_l == -1 {
             prev_u as usize
         } else if prev_ul == prev_u {
@@ -1852,7 +2102,11 @@ impl<'a> TileContext<'a> {
                 .flags
                 .get(StdVideoDecodeAV1PictureInfoFlags::DELTA_LF_MULTI);
             let count = if multi {
-                if self.mono_chrome { 2usize } else { 4usize }
+                if self.mono_chrome {
+                    2usize
+                } else {
+                    4usize
+                }
             } else {
                 1usize
             };
@@ -1928,11 +2182,9 @@ impl<'a> TileContext<'a> {
             let size = BLOCK_WIDTH[bsize].max(BLOCK_HEIGHT[bsize]).min(64);
             let max_tx_sz = find_tx_size(size, size);
             let sqr_up = TX_SIZE_SQR_UP[tx_sz];
-            let ctx = (usize::from(sqr_up != max_tx_sz) * 3
-                + (5 - 1 - max_tx_sz) * 6
-                + above
-                + left)
-                .min(20);
+            let ctx =
+                (usize::from(sqr_up != max_tx_sz) * 3 + (5 - 1 - max_tx_sz) * 6 + above + left)
+                    .min(20);
             dec.read_symbol(&mut cdfs.txfm_split[ctx])
         };
         let w4 = TX_WIDTH[tx_sz] >> 2;
@@ -1996,7 +2248,13 @@ impl<'a> TileContext<'a> {
                 }
             }
         }
-        if s < 0 { 1 } else if s > 0 { 2 } else { 0 }
+        if s < 0 {
+            1
+        } else if s > 0 {
+            2
+        } else {
+            0
+        }
     }
 
     fn txb_skip_ctx(
@@ -2070,7 +2328,14 @@ impl<'a> TileContext<'a> {
         }
     }
 
-    fn reset_block_context(&mut self, mi_r: usize, mi_c: usize, bw4: usize, bh4: usize, has_chroma: bool) {
+    fn reset_block_context(
+        &mut self,
+        mi_r: usize,
+        mi_c: usize,
+        bw4: usize,
+        bh4: usize,
+        has_chroma: bool,
+    ) {
         let num_planes = if has_chroma { 3 } else { 1 };
         for plane in 0..num_planes {
             let (sx, sy) = self.plane_sub(plane);
@@ -2089,7 +2354,14 @@ impl<'a> TileContext<'a> {
         }
     }
 
-    fn intra_filter_type(&self, mi_r: usize, mi_c: usize, plane: usize, avail_u: bool, avail_l: bool) -> bool {
+    fn intra_filter_type(
+        &self,
+        mi_r: usize,
+        mi_c: usize,
+        plane: usize,
+        avail_u: bool,
+        avail_l: bool,
+    ) -> bool {
         let is_smooth_at = |r: usize, c: usize| -> bool {
             let idx = r * self.mi_w + c;
             if plane == 0 {
@@ -2190,7 +2462,9 @@ impl<'a> TileContext<'a> {
         uv_mode: u8,
         has_chroma: bool,
     ) -> (usize, [u16; 8], usize, [u16; 8], [u16; 8]) {
-        let bsize_ctx = (MI_WIDTH_LOG2[bsize] + MI_HEIGHT_LOG2[bsize]).saturating_sub(2).min(6);
+        let bsize_ctx = (MI_WIDTH_LOG2[bsize] + MI_HEIGHT_LOG2[bsize])
+            .saturating_sub(2)
+            .min(6);
         let bd = usize::from(self.bit_depth);
         let max_val = 1i32 << bd;
         let ceil_log2 = |x: i32| -> usize {
@@ -2481,7 +2755,15 @@ impl<'a> TileContext<'a> {
         bsize: usize,
         ref_frame: [i8; 2],
         is_compound: bool,
-    ) -> ([[[i32; 2]; 2]; 8], [usize; 8], usize, usize, usize, usize, [[i32; 2]; 2]) {
+    ) -> (
+        [[[i32; 2]; 2]; 8],
+        [usize; 8],
+        usize,
+        usize,
+        usize,
+        usize,
+        [[i32; 2]; 2],
+    ) {
         let bw4 = NUM_4X4_WIDE[bsize];
         let bh4 = NUM_4X4_HIGH[bsize];
         let mut stack = [[[0i32; 2]; 2]; 8];
@@ -2613,7 +2895,16 @@ impl<'a> TileContext<'a> {
                 if use_step16 {
                     len = len.max(4);
                 }
-                add_cand(r, c, len * 2, stack, weights, num_found, new_mv_cnt, &mut found);
+                add_cand(
+                    r,
+                    c,
+                    len * 2,
+                    stack,
+                    weights,
+                    num_found,
+                    new_mv_cnt,
+                    &mut found,
+                );
                 i += len;
             }
             found
@@ -2653,7 +2944,16 @@ impl<'a> TileContext<'a> {
                 if use_step16 {
                     len = len.max(4);
                 }
-                add_cand(r, c, len * 2, stack, weights, num_found, new_mv_cnt, &mut found);
+                add_cand(
+                    r,
+                    c,
+                    len * 2,
+                    stack,
+                    weights,
+                    num_found,
+                    new_mv_cnt,
+                    &mut found,
+                );
                 i += len;
             }
             found
@@ -2685,10 +2985,29 @@ impl<'a> TileContext<'a> {
             found
         };
 
-        let mut found_above = scan_row(-1, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt);
-        let mut found_left = scan_col(-1, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt);
+        let mut found_above = scan_row(
+            -1,
+            &mut stack,
+            &mut weights,
+            &mut num_found,
+            &mut new_mv_cnt,
+        );
+        let mut found_left = scan_col(
+            -1,
+            &mut stack,
+            &mut weights,
+            &mut num_found,
+            &mut new_mv_cnt,
+        );
         if bw4.max(bh4) <= 16
-            && scan_point(-1, bw4 as isize, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt)
+            && scan_point(
+                -1,
+                bw4 as isize,
+                &mut stack,
+                &mut weights,
+                &mut num_found,
+                &mut new_mv_cnt,
+            )
         {
             found_above = true;
         }
@@ -2707,7 +3026,11 @@ impl<'a> TileContext<'a> {
         {
             let step_w4 = if bw4 >= 16 { 4usize } else { 2usize };
             let step_h4 = if bh4 >= 16 { 4usize } else { 2usize };
-            let mut add_tpl = |dr: isize, dc: isize, stack: &mut [[[i32; 2]; 2]; 8], weights: &mut [usize; 8], num_found: &mut usize| {
+            let mut add_tpl = |dr: isize,
+                               dc: isize,
+                               stack: &mut [[[i32; 2]; 2]; 8],
+                               weights: &mut [usize; 8],
+                               num_found: &mut usize| {
                 let g_r = (self.mi_r0 + mi_r) as isize + dr;
                 let g_c = (self.mi_c0 + mi_c) as isize + dc;
                 if g_r < 0 || g_c < 0 {
@@ -2778,7 +3101,9 @@ impl<'a> TileContext<'a> {
                                 || (c1[1] - global_mvs[1][1]).abs() >= 16,
                         );
                     }
-                    if let Some(pos) = (0..*num_found).find(|&i| stack[i][0] == c0 && stack[i][1] == c1) {
+                    if let Some(pos) =
+                        (0..*num_found).find(|&i| stack[i][0] == c0 && stack[i][1] == c1)
+                    {
                         weights[pos] += 2;
                     } else if *num_found < 8 {
                         stack[*num_found][0] = c0;
@@ -2790,7 +3115,13 @@ impl<'a> TileContext<'a> {
             };
             for dr in (0..bh4.min(16)).step_by(step_h4) {
                 for dc in (0..bw4.min(16)).step_by(step_w4) {
-                    add_tpl(dr as isize, dc as isize, &mut stack, &mut weights, &mut num_found);
+                    add_tpl(
+                        dr as isize,
+                        dc as isize,
+                        &mut stack,
+                        &mut weights,
+                        &mut num_found,
+                    );
                 }
             }
             if (2..16).contains(&bh4) && (2..16).contains(&bw4) {
@@ -2810,19 +3141,54 @@ impl<'a> TileContext<'a> {
                 }
             }
         }
-        if scan_point(-1, -1, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt) {
+        if scan_point(
+            -1,
+            -1,
+            &mut stack,
+            &mut weights,
+            &mut num_found,
+            &mut new_mv_cnt,
+        ) {
             found_above = true;
         }
-        if scan_row(-3, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt) {
+        if scan_row(
+            -3,
+            &mut stack,
+            &mut weights,
+            &mut num_found,
+            &mut new_mv_cnt,
+        ) {
             found_above = true;
         }
-        if scan_col(-3, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt) {
+        if scan_col(
+            -3,
+            &mut stack,
+            &mut weights,
+            &mut num_found,
+            &mut new_mv_cnt,
+        ) {
             found_left = true;
         }
-        if bh4 > 1 && scan_row(-5, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt) {
+        if bh4 > 1
+            && scan_row(
+                -5,
+                &mut stack,
+                &mut weights,
+                &mut num_found,
+                &mut new_mv_cnt,
+            )
+        {
             found_above = true;
         }
-        if bw4 > 1 && scan_col(-5, &mut stack, &mut weights, &mut num_found, &mut new_mv_cnt) {
+        if bw4 > 1
+            && scan_col(
+                -5,
+                &mut stack,
+                &mut weights,
+                &mut num_found,
+                &mut new_mv_cnt,
+            )
+        {
             found_left = true;
         }
         let total_matches = usize::from(found_above) + usize::from(found_left);
@@ -2863,10 +3229,14 @@ impl<'a> TileContext<'a> {
                 let mut idx = 0usize;
                 while idx < num4x4 && num_found < 2 {
                     let (rr, cc) = if pass == 0 {
-                        if mi_r == 0 { break; }
+                        if mi_r == 0 {
+                            break;
+                        }
                         (mi_r - 1, mi_c + idx)
                     } else {
-                        if mi_c == 0 { break; }
+                        if mi_c == 0 {
+                            break;
+                        }
                         (mi_r + idx, mi_c - 1)
                     };
                     if rr >= self.mi_h || cc >= self.mi_w {
@@ -2906,7 +3276,11 @@ impl<'a> TileContext<'a> {
                         }
                     }
                     let sz = usize::from(self.mi_sizes[mi]);
-                    idx += if pass == 0 { NUM_4X4_WIDE[sz] } else { NUM_4X4_HIGH[sz] };
+                    idx += if pass == 0 {
+                        NUM_4X4_WIDE[sz]
+                    } else {
+                        NUM_4X4_HIGH[sz]
+                    };
                 }
             }
             if is_compound {
@@ -2929,9 +3303,8 @@ impl<'a> TileContext<'a> {
                     }
                 }
                 if num_found == 1 {
-                    let pick = usize::from(
-                        combined[0][0] == stack[0][0] && combined[0][1] == stack[0][1],
-                    );
+                    let pick =
+                        usize::from(combined[0][0] == stack[0][0] && combined[0][1] == stack[0][1]);
                     stack[1] = combined[pick];
                     weights[1] = 2;
                     num_found = 2;
@@ -2969,8 +3342,10 @@ impl<'a> TileContext<'a> {
         let num_lists = 1 + usize::from(is_compound);
         for list in 0..num_lists {
             for idx in 0..num_found {
-                stack[idx][list][0] = self.clamp_mv_row(stack[idx][list][0], mi_r, bh4, 128 + bh * 8);
-                stack[idx][list][1] = self.clamp_mv_col(stack[idx][list][1], mi_c, bw4, 128 + bw * 8);
+                stack[idx][list][0] =
+                    self.clamp_mv_row(stack[idx][list][0], mi_r, bh4, 128 + bh * 8);
+                stack[idx][list][1] =
+                    self.clamp_mv_col(stack[idx][list][1], mi_c, bw4, 128 + bw * 8);
             }
         }
         let (new_mv_ctx, ref_mv_ctx) = if close_matches == 0 {
@@ -2980,7 +3355,15 @@ impl<'a> TileContext<'a> {
         } else {
             (5 - num_new.min(1), 5)
         };
-        (stack, drl_ctx, num_found, new_mv_ctx, ref_mv_ctx, zero_mv_ctx, global_mvs)
+        (
+            stack,
+            drl_ctx,
+            num_found,
+            new_mv_ctx,
+            ref_mv_ctx,
+            zero_mv_ctx,
+            global_mvs,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3093,7 +3476,8 @@ impl<'a> TileContext<'a> {
                     ((sb_mi_r >> sy) + step_y) as isize,
                     (sb_mi_c >> sx) as isize - 1,
                 );
-                let filter_type = self.intra_filter_type(mi_r, mi_c, plane, avail_u_blk, avail_l_blk);
+                let filter_type =
+                    self.intra_filter_type(mi_r, mi_c, plane, avail_u_blk, avail_l_blk);
                 let angle_delta = if plane == 0 {
                     angle_delta_y
                 } else {
@@ -3171,9 +3555,13 @@ impl<'a> TileContext<'a> {
             if all_zero != 0 {
                 if plane == 0 {
                     for j in 0..h4 {
-                        if y4 + j >= self.mi_h { break; }
+                        if y4 + j >= self.mi_h {
+                            break;
+                        }
                         for i in 0..w4 {
-                            if x4 + i >= self.mi_w { break; }
+                            if x4 + i >= self.mi_w {
+                                break;
+                            }
                             self.tx_types[(y4 + j) * self.mi_w + (x4 + i)] = DCT_DCT;
                         }
                     }
@@ -3222,9 +3610,13 @@ impl<'a> TileContext<'a> {
                         DCT_DCT
                     };
                     for j in 0..h4 {
-                        if y4 + j >= self.mi_h { break; }
+                        if y4 + j >= self.mi_h {
+                            break;
+                        }
                         for i in 0..w4 {
-                            if x4 + i >= self.mi_w { break; }
+                            if x4 + i >= self.mi_w {
+                                break;
+                            }
                             self.tx_types[(y4 + j) * self.mi_w + (x4 + i)] = tx_type;
                         }
                     }
@@ -3239,10 +3631,18 @@ impl<'a> TileContext<'a> {
                     let lx4 = mi_c.max(x4 << 1).min(self.mi_w - 1);
                     let ly4 = mi_r.max(y4 << 1).min(self.mi_h - 1);
                     let t = self.tx_types[ly4 * self.mi_w + lx4];
-                    if TX_TYPE_IN_SET_INTER[set][usize::from(t)] { t } else { DCT_DCT }
+                    if TX_TYPE_IN_SET_INTER[set][usize::from(t)] {
+                        t
+                    } else {
+                        DCT_DCT
+                    }
                 } else {
                     let t = MODE_TO_TXFM[usize::from(uv_mode.min(13))];
-                    if TX_TYPE_IN_SET_INTRA[set][usize::from(t)] { t } else { DCT_DCT }
+                    if TX_TYPE_IN_SET_INTRA[set][usize::from(t)] {
+                        t
+                    } else {
+                        DCT_DCT
+                    }
                 };
 
                 let tx_class = get_tx_class(plane_tx_type);
@@ -3268,7 +3668,8 @@ impl<'a> TileContext<'a> {
                 };
                 if eob_pt >= 3 {
                     let eob_shift = eob_pt - 3;
-                    if dec.read_symbol(&mut cdfs.eob_extra[tx_sz_ctx][ptype][eob_shift.min(8)]) != 0 {
+                    if dec.read_symbol(&mut cdfs.eob_extra[tx_sz_ctx][ptype][eob_shift.min(8)]) != 0
+                    {
                         eob += 1usize << eob_shift;
                     }
                     for k in (0..eob_shift).rev() {
@@ -3306,7 +3707,8 @@ impl<'a> TileContext<'a> {
                     if level > 2 {
                         let br_ctx = av1_coeff_br_ctx(&quant, tx_class, r, col_p, cw, ch);
                         for _ in 0..4 {
-                            let br = dec.read_symbol(&mut cdfs.coeff_br[br_tx][ptype][br_ctx]) as i32;
+                            let br =
+                                dec.read_symbol(&mut cdfs.coeff_br[br_tx][ptype][br_ctx]) as i32;
                             level += br;
                             if br < 3 {
                                 break;
@@ -3343,7 +3745,12 @@ impl<'a> TileContext<'a> {
                 if eob > 0 {
                     let q_idx = self.get_qindex(false, seg_id);
                     let (dq_dc, dq_ac) = match plane {
-                        0 => get_dq_dc_ac(self.bit_depth, q_idx, self.frame.quantization.delta_qy_dc, 0),
+                        0 => get_dq_dc_ac(
+                            self.bit_depth,
+                            q_idx,
+                            self.frame.quantization.delta_qy_dc,
+                            0,
+                        ),
                         1 => get_dq_dc_ac(
                             self.bit_depth,
                             q_idx,
@@ -3482,16 +3889,168 @@ impl<'a> TileContext<'a> {
                 max_luma_h,
             );
         } else if w > h {
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x, start_y, w / 2, h, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x + w / 2, start_y, w / 2, h, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x,
+                start_y,
+                w / 2,
+                h,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x + w / 2,
+                start_y,
+                w / 2,
+                h,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
         } else if w < h {
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x, start_y, w, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x, start_y + h / 2, w, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x,
+                start_y,
+                w,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x,
+                start_y + h / 2,
+                w,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
         } else {
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x, start_y, w / 2, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x + w / 2, start_y, w / 2, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x, start_y + h / 2, w / 2, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
-            self.decode_transform_tree(dec, cdfs, mi_r, mi_c, bsize, start_x + w / 2, start_y + h / 2, w / 2, h / 2, avail_l, avail_u, skip, lossless, seg_id, y_mode, uv_mode, max_luma_w, max_luma_h);
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x,
+                start_y,
+                w / 2,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x + w / 2,
+                start_y,
+                w / 2,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x,
+                start_y + h / 2,
+                w / 2,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
+            self.decode_transform_tree(
+                dec,
+                cdfs,
+                mi_r,
+                mi_c,
+                bsize,
+                start_x + w / 2,
+                start_y + h / 2,
+                w / 2,
+                h / 2,
+                avail_l,
+                avail_u,
+                skip,
+                lossless,
+                seg_id,
+                y_mode,
+                uv_mode,
+                max_luma_w,
+                max_luma_h,
+            );
         }
     }
 
@@ -3679,10 +4238,9 @@ impl<'a> TileContext<'a> {
                     &mut cdfs.kf_y_mode[intra_mode_ctx(above_mode)][intra_mode_ctx(left_mode)],
                 ) as u8;
                 if bsize >= BLOCK_8X8 && is_directional_mode(y_mode) {
-                    angle_delta_y = dec.read_symbol(
-                        &mut cdfs.angle_delta[usize::from(y_mode - V_PRED)],
-                    ) as i32
-                        - 3;
+                    angle_delta_y =
+                        dec.read_symbol(&mut cdfs.angle_delta[usize::from(y_mode - V_PRED)]) as i32
+                            - 3;
                 }
                 if has_chroma {
                     let cfl_allowed = bw <= 32 && bh <= 32;
@@ -3707,9 +4265,9 @@ impl<'a> TileContext<'a> {
                         }
                     }
                     if bsize >= BLOCK_8X8 && is_directional_mode(uv_mode) {
-                        angle_delta_uv = dec.read_symbol(
-                            &mut cdfs.angle_delta[usize::from(uv_mode - V_PRED)],
-                        ) as i32
+                        angle_delta_uv = dec
+                            .read_symbol(&mut cdfs.angle_delta[usize::from(uv_mode - V_PRED)])
+                            as i32
                             - 3;
                     }
                 }
@@ -3723,7 +4281,11 @@ impl<'a> TileContext<'a> {
                     pal_u = pu;
                     pal_v = pv;
                 }
-                if self.enable_filter_intra && y_mode == DC_PRED && pal_size_y == 0 && bw.max(bh) <= 32 {
+                if self.enable_filter_intra
+                    && y_mode == DC_PRED
+                    && pal_size_y == 0
+                    && bw.max(bh) <= 32
+                {
                     use_filter_intra = dec.read_symbol(&mut cdfs.filter_intra[bsize]) != 0;
                     if use_filter_intra {
                         filter_intra_mode = dec.read_symbol(&mut cdfs.filter_intra_mode);
@@ -3849,10 +4411,9 @@ impl<'a> TileContext<'a> {
                 let sg = SIZE_GROUP[bsize];
                 y_mode = dec.read_symbol(&mut cdfs.y_mode[sg]) as u8;
                 if bsize >= BLOCK_8X8 && is_directional_mode(y_mode) {
-                    angle_delta_y = dec.read_symbol(
-                        &mut cdfs.angle_delta[usize::from(y_mode - V_PRED)],
-                    ) as i32
-                        - 3;
+                    angle_delta_y =
+                        dec.read_symbol(&mut cdfs.angle_delta[usize::from(y_mode - V_PRED)]) as i32
+                            - 3;
                 }
                 if has_chroma {
                     let cfl_allowed = bw <= 32 && bh <= 32;
@@ -3877,9 +4438,9 @@ impl<'a> TileContext<'a> {
                         }
                     }
                     if bsize >= BLOCK_8X8 && is_directional_mode(uv_mode) {
-                        angle_delta_uv = dec.read_symbol(
-                            &mut cdfs.angle_delta[usize::from(uv_mode - V_PRED)],
-                        ) as i32
+                        angle_delta_uv = dec
+                            .read_symbol(&mut cdfs.angle_delta[usize::from(uv_mode - V_PRED)])
+                            as i32
                             - 3;
                     }
                 }
@@ -3893,7 +4454,11 @@ impl<'a> TileContext<'a> {
                     pal_u = pu;
                     pal_v = pv;
                 }
-                if self.enable_filter_intra && y_mode == DC_PRED && pal_size_y == 0 && bw.max(bh) <= 32 {
+                if self.enable_filter_intra
+                    && y_mode == DC_PRED
+                    && pal_size_y == 0
+                    && bw.max(bh) <= 32
+                {
                     use_filter_intra = dec.read_symbol(&mut cdfs.filter_intra[bsize]) != 0;
                     if use_filter_intra {
                         filter_intra_mode = dec.read_symbol(&mut cdfs.filter_intra_mode);
@@ -3904,12 +4469,20 @@ impl<'a> TileContext<'a> {
                 let count_refs = |target: i8| -> usize {
                     let mut cnt = 0usize;
                     if avail_u {
-                        if above_ref[0] == target { cnt += 1; }
-                        if above_ref[1] == target { cnt += 1; }
+                        if above_ref[0] == target {
+                            cnt += 1;
+                        }
+                        if above_ref[1] == target {
+                            cnt += 1;
+                        }
                     }
                     if avail_l {
-                        if left_ref[0] == target { cnt += 1; }
-                        if left_ref[1] == target { cnt += 1; }
+                        if left_ref[0] == target {
+                            cnt += 1;
+                        }
+                        if left_ref[1] == target {
+                            cnt += 1;
+                        }
                     }
                     cnt
                 };
@@ -3931,7 +4504,9 @@ impl<'a> TileContext<'a> {
                     let comp_mode = if ref_sel && bw4.min(bh4) >= 2 {
                         let ctx = if avail_u && avail_l {
                             if above_single && left_single {
-                                usize::from(check_backward(above_ref[0]) ^ check_backward(left_ref[0]))
+                                usize::from(
+                                    check_backward(above_ref[0]) ^ check_backward(left_ref[0]),
+                                )
                             } else if above_single {
                                 2 + usize::from(check_backward(above_ref[0]) || above_intra)
                             } else if left_single {
@@ -3940,9 +4515,17 @@ impl<'a> TileContext<'a> {
                                 4
                             }
                         } else if avail_u {
-                            if above_single { usize::from(check_backward(above_ref[0])) } else { 3 }
+                            if above_single {
+                                usize::from(check_backward(above_ref[0]))
+                            } else {
+                                3
+                            }
                         } else if avail_l {
-                            if left_single { usize::from(check_backward(left_ref[0])) } else { 3 }
+                            if left_single {
+                                usize::from(check_backward(left_ref[0]))
+                            } else {
+                                3
+                            }
                         } else {
                             1
                         };
@@ -3955,16 +4538,25 @@ impl<'a> TileContext<'a> {
                         // Compound reference
                         let above_comp = avail_u && !above_intra && !above_single;
                         let left_comp = avail_l && !left_intra && !left_single;
-                        let above_uni = above_comp && is_samedir_ref_pair(above_ref[0], above_ref[1]);
+                        let above_uni =
+                            above_comp && is_samedir_ref_pair(above_ref[0], above_ref[1]);
                         let left_uni = left_comp && is_samedir_ref_pair(left_ref[0], left_ref[1]);
                         let crt_ctx = if avail_u && !above_intra && avail_l && !left_intra {
                             let samedir = is_samedir_ref_pair(above_ref[0], left_ref[0]);
                             if !above_comp && !left_comp {
                                 1 + 2 * usize::from(samedir)
                             } else if !above_comp {
-                                if !left_uni { 1 } else { 3 + usize::from(samedir) }
+                                if !left_uni {
+                                    1
+                                } else {
+                                    3 + usize::from(samedir)
+                                }
                             } else if !left_comp {
-                                if !above_uni { 1 } else { 3 + usize::from(samedir) }
+                                if !above_uni {
+                                    1
+                                } else {
+                                    3 + usize::from(samedir)
+                                }
                             } else if !above_uni && !left_uni {
                                 0
                             } else if !above_uni || !left_uni {
@@ -3992,11 +4584,16 @@ impl<'a> TileContext<'a> {
                         let comp_ref_type = dec.read_symbol(&mut cdfs.comp_ref_type[crt_ctx]);
                         if comp_ref_type == 0 {
                             // UNIDIR
-                            let fwd = count_refs(LAST_FRAME) + count_refs(LAST2_FRAME)
-                                + count_refs(LAST3_FRAME) + count_refs(GOLDEN_FRAME);
-                            let bwd = count_refs(BWDREF_FRAME) + count_refs(ALTREF2_FRAME)
+                            let fwd = count_refs(LAST_FRAME)
+                                + count_refs(LAST2_FRAME)
+                                + count_refs(LAST3_FRAME)
+                                + count_refs(GOLDEN_FRAME);
+                            let bwd = count_refs(BWDREF_FRAME)
+                                + count_refs(ALTREF2_FRAME)
                                 + count_refs(ALTREF_FRAME);
-                            if dec.read_symbol(&mut cdfs.uni_comp_ref[ref_count_ctx(fwd, bwd)][0]) != 0 {
+                            if dec.read_symbol(&mut cdfs.uni_comp_ref[ref_count_ctx(fwd, bwd)][0])
+                                != 0
+                            {
                                 ref_frame = [BWDREF_FRAME, ALTREF_FRAME];
                             } else {
                                 let p1_ctx = ref_count_ctx(
@@ -4024,14 +4621,18 @@ impl<'a> TileContext<'a> {
                                 count_refs(LAST3_FRAME) + count_refs(GOLDEN_FRAME),
                             );
                             if dec.read_symbol(&mut cdfs.comp_ref[c0][0]) == 0 {
-                                let c1 = ref_count_ctx(count_refs(LAST_FRAME), count_refs(LAST2_FRAME));
+                                let c1 =
+                                    ref_count_ctx(count_refs(LAST_FRAME), count_refs(LAST2_FRAME));
                                 ref_frame[0] = if dec.read_symbol(&mut cdfs.comp_ref[c1][1]) != 0 {
                                     LAST2_FRAME
                                 } else {
                                     LAST_FRAME
                                 };
                             } else {
-                                let c2 = ref_count_ctx(count_refs(LAST3_FRAME), count_refs(GOLDEN_FRAME));
+                                let c2 = ref_count_ctx(
+                                    count_refs(LAST3_FRAME),
+                                    count_refs(GOLDEN_FRAME),
+                                );
                                 ref_frame[0] = if dec.read_symbol(&mut cdfs.comp_ref[c2][2]) != 0 {
                                     GOLDEN_FRAME
                                 } else {
@@ -4043,21 +4644,28 @@ impl<'a> TileContext<'a> {
                                 count_refs(ALTREF_FRAME),
                             );
                             if dec.read_symbol(&mut cdfs.comp_bwd_ref[b0][0]) == 0 {
-                                let b1 = ref_count_ctx(count_refs(BWDREF_FRAME), count_refs(ALTREF2_FRAME));
-                                ref_frame[1] = if dec.read_symbol(&mut cdfs.comp_bwd_ref[b1][1]) != 0 {
-                                    ALTREF2_FRAME
-                                } else {
-                                    BWDREF_FRAME
-                                };
+                                let b1 = ref_count_ctx(
+                                    count_refs(BWDREF_FRAME),
+                                    count_refs(ALTREF2_FRAME),
+                                );
+                                ref_frame[1] =
+                                    if dec.read_symbol(&mut cdfs.comp_bwd_ref[b1][1]) != 0 {
+                                        ALTREF2_FRAME
+                                    } else {
+                                        BWDREF_FRAME
+                                    };
                             } else {
                                 ref_frame[1] = ALTREF_FRAME;
                             }
                         }
                     } else {
                         // Single reference
-                        let fwd = count_refs(LAST_FRAME) + count_refs(LAST2_FRAME)
-                            + count_refs(LAST3_FRAME) + count_refs(GOLDEN_FRAME);
-                        let bwd = count_refs(BWDREF_FRAME) + count_refs(ALTREF2_FRAME)
+                        let fwd = count_refs(LAST_FRAME)
+                            + count_refs(LAST2_FRAME)
+                            + count_refs(LAST3_FRAME)
+                            + count_refs(GOLDEN_FRAME);
+                        let bwd = count_refs(BWDREF_FRAME)
+                            + count_refs(ALTREF2_FRAME)
                             + count_refs(ALTREF_FRAME);
                         let p1 = dec.read_symbol(&mut cdfs.single_ref[ref_count_ctx(fwd, bwd)][0]);
                         ref_frame[0] = if p1 != 0 {
@@ -4066,7 +4674,10 @@ impl<'a> TileContext<'a> {
                                 count_refs(ALTREF_FRAME),
                             );
                             if dec.read_symbol(&mut cdfs.single_ref[p2_ctx][1]) == 0 {
-                                let p6_ctx = ref_count_ctx(count_refs(BWDREF_FRAME), count_refs(ALTREF2_FRAME));
+                                let p6_ctx = ref_count_ctx(
+                                    count_refs(BWDREF_FRAME),
+                                    count_refs(ALTREF2_FRAME),
+                                );
                                 if dec.read_symbol(&mut cdfs.single_ref[p6_ctx][5]) != 0 {
                                     ALTREF2_FRAME
                                 } else {
@@ -4081,14 +4692,18 @@ impl<'a> TileContext<'a> {
                                 count_refs(LAST3_FRAME) + count_refs(GOLDEN_FRAME),
                             );
                             if dec.read_symbol(&mut cdfs.single_ref[p3_ctx][2]) != 0 {
-                                let p5_ctx = ref_count_ctx(count_refs(LAST3_FRAME), count_refs(GOLDEN_FRAME));
+                                let p5_ctx = ref_count_ctx(
+                                    count_refs(LAST3_FRAME),
+                                    count_refs(GOLDEN_FRAME),
+                                );
                                 if dec.read_symbol(&mut cdfs.single_ref[p5_ctx][4]) != 0 {
                                     GOLDEN_FRAME
                                 } else {
                                     LAST3_FRAME
                                 }
                             } else {
-                                let p4_ctx = ref_count_ctx(count_refs(LAST_FRAME), count_refs(LAST2_FRAME));
+                                let p4_ctx =
+                                    ref_count_ctx(count_refs(LAST_FRAME), count_refs(LAST2_FRAME));
                                 if dec.read_symbol(&mut cdfs.single_ref[p4_ctx][3]) != 0 {
                                     LAST2_FRAME
                                 } else {
@@ -4110,7 +4725,8 @@ impl<'a> TileContext<'a> {
                     y_mode = GLOBALMV;
                 } else if is_compound {
                     let c_ctx = COMPOUND_MODE_CTX_MAP[(ref_mv_ctx >> 1).min(2)][new_mv_ctx.min(4)];
-                    y_mode = NEAREST_NEARESTMV + dec.read_symbol(&mut cdfs.compound_mode[c_ctx]) as u8;
+                    y_mode =
+                        NEAREST_NEARESTMV + dec.read_symbol(&mut cdfs.compound_mode[c_ctx]) as u8;
                 } else if dec.read_symbol(&mut cdfs.new_mv[new_mv_ctx]) == 0 {
                     y_mode = NEWMV;
                 } else if dec.read_symbol(&mut cdfs.zero_mv[zero_mv_ctx]) == 0 {
@@ -4174,7 +4790,9 @@ impl<'a> TileContext<'a> {
                     let pred_mv = if comp_mode == GLOBALMV {
                         global_mvs[list]
                     } else {
-                        let pos = if comp_mode == NEARESTMV || (comp_mode == NEWMV && num_mv_found <= 1) {
+                        let pos = if comp_mode == NEARESTMV
+                            || (comp_mode == NEWMV && num_mv_found <= 1)
+                        {
                             0
                         } else {
                             ref_mv_idx
@@ -4257,7 +4875,11 @@ impl<'a> TileContext<'a> {
                                     }
                                     let mr = mi_r as isize + dr;
                                     let mc = mi_c as isize + dc;
-                                    if mr < 0 || mc < 0 || (mr as usize) >= self.mi_h || (mc as usize) >= self.mi_w {
+                                    if mr < 0
+                                        || mc < 0
+                                        || (mr as usize) >= self.mi_h
+                                        || (mc as usize) >= self.mi_w
+                                    {
                                         return;
                                     }
                                     let idx = (mr as usize) * self.mi_w + (mc as usize);
@@ -4276,7 +4898,9 @@ impl<'a> TileContext<'a> {
                                     let cc = (mc as usize) & !(cw4 - 1);
                                     let cmv = self.mvs[cr * self.mi_w + cc][0];
                                     let thresh = (bw.max(bh) as i32).clamp(16, 112);
-                                    let valid = (cmv[0] - mvs[0][0]).abs() + (cmv[1] - mvs[0][1]).abs() <= thresh;
+                                    let valid = (cmv[0] - mvs[0][0]).abs()
+                                        + (cmv[1] - mvs[0][1]).abs()
+                                        <= thresh;
                                     num_scanned += 1;
                                     if valid {
                                         num_samples += 1;
@@ -4285,7 +4909,8 @@ impl<'a> TileContext<'a> {
                                 let mut do_tl = true;
                                 let mut do_tr = true;
                                 if avail_u {
-                                    let s0 = usize::from(self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c]);
+                                    let s0 =
+                                        usize::from(self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c]);
                                     let sw0 = NUM_4X4_WIDE[s0];
                                     if bw4 <= sw0 {
                                         let col_off = -((mi_c & (sw0 - 1)) as isize);
@@ -4300,7 +4925,9 @@ impl<'a> TileContext<'a> {
                                         let mut i = 0usize;
                                         let lim = bw4.min(self.mi_w - mi_c);
                                         while i < lim {
-                                            let s = usize::from(self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c + i]);
+                                            let s = usize::from(
+                                                self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c + i],
+                                            );
                                             let step = bw4.min(NUM_4X4_WIDE[s]);
                                             add_sample(-1, i as isize);
                                             i += step;
@@ -4308,7 +4935,8 @@ impl<'a> TileContext<'a> {
                                     }
                                 }
                                 if avail_l {
-                                    let s0 = usize::from(self.mi_sizes[mi_r * self.mi_w + (mi_c - 1)]);
+                                    let s0 =
+                                        usize::from(self.mi_sizes[mi_r * self.mi_w + (mi_c - 1)]);
                                     let sh0 = NUM_4X4_HIGH[s0];
                                     if bh4 <= sh0 {
                                         let row_off = -((mi_r & (sh0 - 1)) as isize);
@@ -4320,7 +4948,9 @@ impl<'a> TileContext<'a> {
                                         let mut i = 0usize;
                                         let lim = bh4.min(self.mi_h - mi_r);
                                         while i < lim {
-                                            let s = usize::from(self.mi_sizes[(mi_r + i) * self.mi_w + (mi_c - 1)]);
+                                            let s = usize::from(
+                                                self.mi_sizes[(mi_r + i) * self.mi_w + (mi_c - 1)],
+                                            );
                                             let step = bh4.min(NUM_4X4_HIGH[s]);
                                             add_sample(i as isize, -1);
                                             i += step;
@@ -4355,19 +4985,24 @@ impl<'a> TileContext<'a> {
                             let mut cg_ctx = 0usize;
                             if avail_u {
                                 if !above_single {
-                                    cg_ctx += usize::from(self.comp_group_idxs[(mi_r - 1) * self.mi_w + mi_c]);
+                                    cg_ctx += usize::from(
+                                        self.comp_group_idxs[(mi_r - 1) * self.mi_w + mi_c],
+                                    );
                                 } else if above_ref[0] == ALTREF_FRAME {
                                     cg_ctx += 3;
                                 }
                             }
                             if avail_l {
                                 if !left_single {
-                                    cg_ctx += usize::from(self.comp_group_idxs[mi_r * self.mi_w + (mi_c - 1)]);
+                                    cg_ctx += usize::from(
+                                        self.comp_group_idxs[mi_r * self.mi_w + (mi_c - 1)],
+                                    );
                                 } else if left_ref[0] == ALTREF_FRAME {
                                     cg_ctx += 3;
                                 }
                             }
-                            comp_group_idx = dec.read_symbol(&mut cdfs.comp_group_idx[cg_ctx.min(5)]) as u8;
+                            comp_group_idx =
+                                dec.read_symbol(&mut cdfs.comp_group_idx[cg_ctx.min(5)]) as u8;
                         }
                         if comp_group_idx == 0 {
                             if self.enable_jnt_comp {
@@ -4386,19 +5021,24 @@ impl<'a> TileContext<'a> {
                                 let mut ci_ctx = if fwd == bck { 3usize } else { 0usize };
                                 if avail_u {
                                     if !above_single {
-                                        ci_ctx += usize::from(self.compound_idxs[(mi_r - 1) * self.mi_w + mi_c]);
+                                        ci_ctx += usize::from(
+                                            self.compound_idxs[(mi_r - 1) * self.mi_w + mi_c],
+                                        );
                                     } else if above_ref[0] == ALTREF_FRAME {
                                         ci_ctx += 1;
                                     }
                                 }
                                 if avail_l {
                                     if !left_single {
-                                        ci_ctx += usize::from(self.compound_idxs[mi_r * self.mi_w + (mi_c - 1)]);
+                                        ci_ctx += usize::from(
+                                            self.compound_idxs[mi_r * self.mi_w + (mi_c - 1)],
+                                        );
                                     } else if left_ref[0] == ALTREF_FRAME {
                                         ci_ctx += 1;
                                     }
                                 }
-                                compound_idx = dec.read_symbol(&mut cdfs.compound_idx[ci_ctx.min(5)]) as u8;
+                                compound_idx =
+                                    dec.read_symbol(&mut cdfs.compound_idx[ci_ctx.min(5)]) as u8;
                                 compound_type = if compound_idx != 0 {
                                     COMPOUND_AVERAGE
                                 } else {
@@ -4410,7 +5050,8 @@ impl<'a> TileContext<'a> {
                         } else if WEDGE_BITS[bsize] == 0 {
                             compound_type = COMPOUND_DIFFWTD;
                         } else {
-                            compound_type = if dec.read_symbol(&mut cdfs.compound_type[bsize]) == 0 {
+                            compound_type = if dec.read_symbol(&mut cdfs.compound_type[bsize]) == 0
+                            {
                                 COMPOUND_WEDGE
                             } else {
                                 COMPOUND_DIFFWTD
@@ -4432,7 +5073,8 @@ impl<'a> TileContext<'a> {
                 }
 
                 // interp_filter
-                if self.frame.interpolation_filter == STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE {
+                if self.frame.interpolation_filter == STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE
+                {
                     let large = bw.min(bh) >= 8;
                     let needs_filt = !(skip_mode
                         || motion_mode == MOTION_LOCALWARP
@@ -4452,12 +5094,16 @@ impl<'a> TileContext<'a> {
                             if avail_l
                                 && (left_ref[0] == ref_frame[0] || left_ref[1] == ref_frame[0])
                             {
-                                left_t = usize::from(self.interp_filters[mi_r * self.mi_w + mi_c - 1][dir]);
+                                left_t = usize::from(
+                                    self.interp_filters[mi_r * self.mi_w + mi_c - 1][dir],
+                                );
                             }
                             if avail_u
                                 && (above_ref[0] == ref_frame[0] || above_ref[1] == ref_frame[0])
                             {
-                                above_t = usize::from(self.interp_filters[(mi_r - 1) * self.mi_w + mi_c][dir]);
+                                above_t = usize::from(
+                                    self.interp_filters[(mi_r - 1) * self.mi_w + mi_c][dir],
+                                );
                             }
                             ctx += if left_t == above_t {
                                 left_t
@@ -4468,7 +5114,8 @@ impl<'a> TileContext<'a> {
                             } else {
                                 3
                             };
-                            interp_filter[dir] = dec.read_symbol(&mut cdfs.interp_filter[ctx]) as u8;
+                            interp_filter[dir] =
+                                dec.read_symbol(&mut cdfs.interp_filter[ctx]) as u8;
                         } else {
                             interp_filter[dir] = STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP as u8;
                         }
@@ -4601,8 +5248,8 @@ impl<'a> TileContext<'a> {
         // Inter / IntraBC prediction (§5.11.33 compute_prediction)
         if is_inter {
             const II_WEIGHTS_1D: [i32; 32] = [
-                60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31,
-                30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20,
+                60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30,
+                29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20,
             ];
             let obmc_mask = |len: usize| -> &'static [i32] {
                 match len {
@@ -4613,8 +5260,8 @@ impl<'a> TileContext<'a> {
                         34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64,
                     ],
                     _ => &[
-                        33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55, 56, 57,
-                        58, 59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64,
+                        33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55, 56, 57, 58,
+                        59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64,
                     ],
                 }
             };
@@ -4647,8 +5294,16 @@ impl<'a> TileContext<'a> {
                     let sb_mask = if self.use_128x128 { 31usize } else { 15usize };
                     let sb_r = (mi_r & sb_mask) >> psy;
                     let sb_c = (mi_c & sb_mask) >> psx;
-                    let har = self.get_block_decoded(plane, sb_r as isize - 1, (sb_c + (pw >> 2)) as isize);
-                    let hbl = self.get_block_decoded(plane, (sb_r + (ph >> 2)) as isize, sb_c as isize - 1);
+                    let har = self.get_block_decoded(
+                        plane,
+                        sb_r as isize - 1,
+                        (sb_c + (pw >> 2)) as isize,
+                    );
+                    let hbl = self.get_block_decoded(
+                        plane,
+                        (sb_r + (ph >> 2)) as isize,
+                        sb_c as isize - 1,
+                    );
                     let ft = self.intra_filter_type(
                         mi_r,
                         mi_c,
@@ -4684,10 +5339,15 @@ impl<'a> TileContext<'a> {
                     );
                     intra_pred = vec![0i32; pw * ph];
                     for r in 0..ph {
-                        if base_y + r >= buf_h { break; }
+                        if base_y + r >= buf_h {
+                            break;
+                        }
                         for c in 0..pw {
-                            if base_x + c >= stride { break; }
-                            intra_pred[r * pw + c] = i32::from(buf[(base_y + r) * stride + (base_x + c)]);
+                            if base_x + c >= stride {
+                                break;
+                            }
+                            intra_pred[r * pw + c] =
+                                i32::from(buf[(base_y + r) * stride + (base_x + c)]);
                         }
                     }
                 }
@@ -4774,7 +5434,8 @@ impl<'a> TileContext<'a> {
                                 );
                             } else {
                                 let ref_name = (c_refs[list] - LAST_FRAME) as usize;
-                                let ref_slot = usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
+                                let ref_slot =
+                                    usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
                                 let ref_pic = self.refs[ref_slot].as_ref().ok_or_else(|| {
                                     format!("AV1 inter block references uninitialized reference buffer {ref_slot}")
                                 })?;
@@ -4829,7 +5490,9 @@ impl<'a> TileContext<'a> {
                                 for i in 0..3 {
                                     let c0 = QDW[i][ord];
                                     let c1 = QDW[i][1 - ord];
-                                    if (ord != 0 && d0 * c0 > d1 * c1) || (ord == 0 && d0 * c0 < d1 * c1) {
+                                    if (ord != 0 && d0 * c0 > d1 * c1)
+                                        || (ord == 0 && d0 * c0 < d1 * c1)
+                                    {
                                         idx = i;
                                         break;
                                     }
@@ -4846,7 +5509,8 @@ impl<'a> TileContext<'a> {
                             let diff_shift = u32::from(self.bit_depth - 8) + inter_post_round;
                             for r in 0..pred_h {
                                 for c in 0..pred_w {
-                                    let diff = (preds[0][r * pred_w + c] - preds[1][r * pred_w + c]).abs();
+                                    let diff =
+                                        (preds[0][r * pred_w + c] - preds[1][r * pred_w + c]).abs();
                                     let d = round2(diff, diff_shift);
                                     let m = (38 + d / 16).clamp(0, 64) as u8;
                                     luma_diffwtd_mask[(sy + r) * bw + (sx + c)] =
@@ -4871,30 +5535,46 @@ impl<'a> TileContext<'a> {
                             _ => &mut self.v_buf,
                         };
                         for r in 0..pred_h {
-                            if base_y + sy + r >= buf_h { break; }
+                            if base_y + sy + r >= buf_h {
+                                break;
+                            }
                             for c in 0..pred_w {
-                                if base_x + sx + c >= stride { break; }
+                                if base_x + sx + c >= stride {
+                                    break;
+                                }
                                 let p0 = preds[0][r * pred_w + c];
                                 let v = if c_comp {
                                     let p1 = preds[1][r * pred_w + c];
-                                    if compound_type == COMPOUND_DIFFWTD && !luma_diffwtd_mask.is_empty() {
+                                    if compound_type == COMPOUND_DIFFWTD
+                                        && !luma_diffwtd_mask.is_empty()
+                                    {
                                         let m = match (psx, psy) {
-                                            (0, 0) => i32::from(luma_diffwtd_mask[(sy + r) * bw + (sx + c)]),
+                                            (0, 0) => i32::from(
+                                                luma_diffwtd_mask[(sy + r) * bw + (sx + c)],
+                                            ),
                                             (1, 0) => {
                                                 let ly = (sy + r).min(bh - 1);
                                                 let lx = ((sx + c) * 2).min(bw.saturating_sub(2));
                                                 (i32::from(luma_diffwtd_mask[ly * bw + lx])
-                                                    + i32::from(luma_diffwtd_mask[ly * bw + lx + 1])
+                                                    + i32::from(
+                                                        luma_diffwtd_mask[ly * bw + lx + 1],
+                                                    )
                                                     + 1)
                                                     >> 1
                                             }
                                             _ => {
                                                 let ly = ((sy + r) * 2).min(bh.saturating_sub(2));
                                                 let lx = ((sx + c) * 2).min(bw.saturating_sub(2));
-                                                let m00 = i32::from(luma_diffwtd_mask[ly * bw + lx]);
-                                                let m01 = i32::from(luma_diffwtd_mask[ly * bw + lx + 1]);
-                                                let m10 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx]);
-                                                let m11 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx + 1]);
+                                                let m00 =
+                                                    i32::from(luma_diffwtd_mask[ly * bw + lx]);
+                                                let m01 =
+                                                    i32::from(luma_diffwtd_mask[ly * bw + lx + 1]);
+                                                let m10 = i32::from(
+                                                    luma_diffwtd_mask[(ly + 1) * bw + lx],
+                                                );
+                                                let m11 = i32::from(
+                                                    luma_diffwtd_mask[(ly + 1) * bw + lx + 1],
+                                                );
                                                 (m00 + m01 + m10 + m11 + 2) >> 2
                                             }
                                         };
@@ -4916,7 +5596,10 @@ impl<'a> TileContext<'a> {
                                         (1, 0) => {
                                             let ly = sy + r;
                                             let lx = (sx + c) * 2;
-                                            (ii_smooth_luma(ly, lx) + ii_smooth_luma(ly, lx + 1) + 1) >> 1
+                                            (ii_smooth_luma(ly, lx)
+                                                + ii_smooth_luma(ly, lx + 1)
+                                                + 1)
+                                                >> 1
                                         }
                                         _ => {
                                             let ly = (sy + r) * 2;
@@ -4966,13 +5649,24 @@ impl<'a> TileContext<'a> {
                             if nb_ref > INTRA_FRAME {
                                 nb_used += 1;
                                 let ref_name = (nb_ref - LAST_FRAME) as usize;
-                                let ref_slot = usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
+                                let ref_slot =
+                                    usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
                                 if let Some(ref_pic) = self.refs[ref_slot].as_ref() {
                                     let patch_w = ((step.min(lim_c - dx)) * 4) >> psx;
                                     if patch_w > 0 {
                                         let nb_mv = [
-                                            self.clamp_mv_row(self.mvs[nb_idx][0][0], mi_r, bh4, 128),
-                                            self.clamp_mv_col(self.mvs[nb_idx][0][1], mi_c, bw4, 128),
+                                            self.clamp_mv_row(
+                                                self.mvs[nb_idx][0][0],
+                                                mi_r,
+                                                bh4,
+                                                128,
+                                            ),
+                                            self.clamp_mv_col(
+                                                self.mvs[nb_idx][0][1],
+                                                mi_c,
+                                                bw4,
+                                                128,
+                                            ),
                                         ];
                                         let mv_y_16 = (nb_mv[0] * 2) >> psy;
                                         let mv_x_16 = (nb_mv[1] * 2) >> psx;
@@ -5014,7 +5708,8 @@ impl<'a> TileContext<'a> {
                                                 if base_x + px_off + c >= stride {
                                                     break;
                                                 }
-                                                let pos = (base_y + r) * stride + (base_x + px_off + c);
+                                                let pos =
+                                                    (base_y + r) * stride + (base_x + px_off + c);
                                                 let cur = i32::from(dst_buf[pos]);
                                                 let ov = ov_pred[r * patch_w + c];
                                                 dst_buf[pos] = clip1(
@@ -5053,13 +5748,24 @@ impl<'a> TileContext<'a> {
                             if nb_ref > INTRA_FRAME {
                                 nb_used += 1;
                                 let ref_name = (nb_ref - LAST_FRAME) as usize;
-                                let ref_slot = usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
+                                let ref_slot =
+                                    usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
                                 if let Some(ref_pic) = self.refs[ref_slot].as_ref() {
                                     let patch_h = ((step.min(lim_r - dy)) * 4) >> psy;
                                     if patch_h > 0 {
                                         let nb_mv = [
-                                            self.clamp_mv_row(self.mvs[nb_idx][0][0], mi_r, bh4, 128),
-                                            self.clamp_mv_col(self.mvs[nb_idx][0][1], mi_c, bw4, 128),
+                                            self.clamp_mv_row(
+                                                self.mvs[nb_idx][0][0],
+                                                mi_r,
+                                                bh4,
+                                                128,
+                                            ),
+                                            self.clamp_mv_col(
+                                                self.mvs[nb_idx][0][1],
+                                                mi_c,
+                                                bw4,
+                                                128,
+                                            ),
                                         ];
                                         let mv_y_16 = (nb_mv[0] * 2) >> psy;
                                         let mv_x_16 = (nb_mv[1] * 2) >> psx;
@@ -5101,7 +5807,8 @@ impl<'a> TileContext<'a> {
                                                     break;
                                                 }
                                                 let m = mask[c];
-                                                let pos = (base_y + py_off + r) * stride + (base_x + c);
+                                                let pos =
+                                                    (base_y + py_off + r) * stride + (base_x + c);
                                                 let cur = i32::from(dst_buf[pos]);
                                                 let ov = ov_pred[r * ov_w + c];
                                                 dst_buf[pos] = clip1(
@@ -5271,8 +5978,10 @@ impl<'a> TileContext<'a> {
         let has_cols = mi_c + half < self.mi_w;
 
         let bsl = MI_WIDTH_LOG2[bsize];
-        let above = mi_r > 0 && MI_WIDTH_LOG2[usize::from(self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c])] < bsl;
-        let left = mi_c > 0 && MI_HEIGHT_LOG2[usize::from(self.mi_sizes[mi_r * self.mi_w + (mi_c - 1)])] < bsl;
+        let above = mi_r > 0
+            && MI_WIDTH_LOG2[usize::from(self.mi_sizes[(mi_r - 1) * self.mi_w + mi_c])] < bsl;
+        let left = mi_c > 0
+            && MI_HEIGHT_LOG2[usize::from(self.mi_sizes[mi_r * self.mi_w + (mi_c - 1)])] < bsl;
         let pctx = usize::from(left) * 2 + usize::from(above);
 
         let part = if has_rows && has_cols {
@@ -5297,7 +6006,11 @@ impl<'a> TileContext<'a> {
             dec.disable_cdf_update = true;
             let sym = dec.read_symbol(&mut edge);
             dec.disable_cdf_update = prev;
-            if sym == 0 { PARTITION_HORZ } else { PARTITION_SPLIT }
+            if sym == 0 {
+                PARTITION_HORZ
+            } else {
+                PARTITION_SPLIT
+            }
         } else if has_rows {
             let base_cdf: &[u16] = match bsize {
                 BLOCK_128X128 => &cdfs.partition_w128[pctx],
@@ -5311,7 +6024,11 @@ impl<'a> TileContext<'a> {
             dec.disable_cdf_update = true;
             let sym = dec.read_symbol(&mut edge);
             dec.disable_cdf_update = prev;
-            if sym == 0 { PARTITION_VERT } else { PARTITION_SPLIT }
+            if sym == 0 {
+                PARTITION_VERT
+            } else {
+                PARTITION_SPLIT
+            }
         } else {
             PARTITION_SPLIT
         };
@@ -5435,8 +6152,12 @@ impl SoftwareAv1Decoder {
         let shared = disc_library::memory_budget::shared_config()
             .to_policy(disc_library::memory_budget::measure_cached());
         let policy = match shared.mode {
-            disc_library::memory_budget::ResourceMode::Standard => super::types::MemoryPolicy::Standard,
-            disc_library::memory_budget::ResourceMode::Performance => super::types::MemoryPolicy::Performance,
+            disc_library::memory_budget::ResourceMode::Standard => {
+                super::types::MemoryPolicy::Standard
+            }
+            disc_library::memory_budget::ResourceMode::Performance => {
+                super::types::MemoryPolicy::Performance
+            }
             disc_library::memory_budget::ResourceMode::Yolo => super::types::MemoryPolicy::Yolo,
         };
         let ceiling_override = if policy == super::types::MemoryPolicy::Yolo {
@@ -5633,7 +6354,11 @@ impl SoftwareAv1Decoder {
         } else {
             0
         };
-        let sb_bsize = if use_128x128 { BLOCK_128X128 } else { BLOCK_64X64 };
+        let sb_bsize = if use_128x128 {
+            BLOCK_128X128
+        } else {
+            BLOCK_64X64
+        };
         let sb_mi = if use_128x128 { 32usize } else { 16usize };
         let disable_cdf = coded
             .flags
@@ -5644,8 +6369,10 @@ impl SoftwareAv1Decoder {
         let ctx_update_tile_id = usize::from(coded.tile_info.context_update_tile_id);
 
         // Initial tile CDFs from primary_ref_frame or normative defaults (AV1 §5.11.2)
-        let init_cdfs: Box<TileCdfs> = if coded.primary_ref_frame != STD_VIDEO_AV1_PRIMARY_REF_NONE {
-            let slot = usize::from(coded.ref_frame_idx[usize::from(coded.primary_ref_frame).min(6)]);
+        let init_cdfs: Box<TileCdfs> = if coded.primary_ref_frame != STD_VIDEO_AV1_PRIMARY_REF_NONE
+        {
+            let slot =
+                usize::from(coded.ref_frame_idx[usize::from(coded.primary_ref_frame).min(6)]);
             self.refs_cdfs[slot]
                 .as_deref()
                 .cloned()
@@ -5684,12 +6411,14 @@ impl SoftwareAv1Decoder {
                 && coded.quantization.delta_qv_dc == 0
                 && coded.quantization.delta_qv_ac == 0;
         }
-        let prev_seg_ids: Option<&[u8]> = if coded.primary_ref_frame != STD_VIDEO_AV1_PRIMARY_REF_NONE {
-            let slot = usize::from(coded.ref_frame_idx[usize::from(coded.primary_ref_frame).min(6)]);
-            self.refs[slot].as_ref().map(|r| r.segment_ids.as_slice())
-        } else {
-            None
-        };
+        let prev_seg_ids: Option<&[u8]> =
+            if coded.primary_ref_frame != STD_VIDEO_AV1_PRIMARY_REF_NONE {
+                let slot =
+                    usize::from(coded.ref_frame_idx[usize::from(coded.primary_ref_frame).min(6)]);
+                self.refs[slot].as_ref().map(|r| r.segment_ids.as_slice())
+            } else {
+                None
+            };
 
         let mut lr_state = FrameLrState::try_new(
             &coded.loop_restoration,
@@ -5751,7 +6480,11 @@ impl SoftwareAv1Decoder {
                     }
                     out
                 };
-                let project_coord = |v8: i32, delta: i32, max8: i32, max_off8: i32| -> Option<usize> {
+                let project_coord = |v8: i32,
+                                     delta: i32,
+                                     max8: i32,
+                                     max_off8: i32|
+                 -> Option<usize> {
                     let base8 = (v8 >> 3) << 3;
                     let off8 = if delta >= 0 {
                         delta >> 6
@@ -5898,8 +6631,7 @@ impl SoftwareAv1Decoder {
                         .get(StdVideoAV1SequenceHeaderFlags::ENABLE_MASKED_COMPOUND),
                     enable_dual_filter: seq_flags
                         .get(StdVideoAV1SequenceHeaderFlags::ENABLE_DUAL_FILTER),
-                    enable_jnt_comp: seq_flags
-                        .get(StdVideoAV1SequenceHeaderFlags::ENABLE_JNT_COMP),
+                    enable_jnt_comp: seq_flags.get(StdVideoAV1SequenceHeaderFlags::ENABLE_JNT_COMP),
                     enable_order_hint,
                     order_hint_bits,
                     mf_mvs: mf_mvs_slice,
@@ -5924,12 +6656,24 @@ impl SoftwareAv1Decoder {
                     skips: try_vec_filled(false, tile_mi_len, "AV1 tile skips")?,
                     skip_modes: try_vec_filled(false, tile_mi_len, "AV1 tile skip_modes")?,
                     is_inters: try_vec_filled(false, tile_mi_len, "AV1 tile is_inters")?,
-                    ref_frames: try_vec_filled([INTRA_FRAME, NONE_FRAME], tile_mi_len, "AV1 tile ref_frames")?,
+                    ref_frames: try_vec_filled(
+                        [INTRA_FRAME, NONE_FRAME],
+                        tile_mi_len,
+                        "AV1 tile ref_frames",
+                    )?,
                     mvs: try_vec_filled([[0i32; 2]; 2], tile_mi_len, "AV1 tile mvs")?,
                     comp_group_idxs: try_vec_filled(0u8, tile_mi_len, "AV1 tile comp_group_idxs")?,
                     compound_idxs: try_vec_filled(1u8, tile_mi_len, "AV1 tile compound_idxs")?,
-                    interp_filters: try_vec_filled([0u8; 2], tile_mi_len, "AV1 tile interp_filters")?,
-                    inter_tx_sizes: try_vec_filled(TX_4X4 as u8, tile_mi_len, "AV1 tile inter_tx_sizes")?,
+                    interp_filters: try_vec_filled(
+                        [0u8; 2],
+                        tile_mi_len,
+                        "AV1 tile interp_filters",
+                    )?,
+                    inter_tx_sizes: try_vec_filled(
+                        TX_4X4 as u8,
+                        tile_mi_len,
+                        "AV1 tile inter_tx_sizes",
+                    )?,
                     lf_tx_sizes: [
                         try_vec_filled(TX_4X4 as u8, tile_mi_len, "AV1 tile lf_tx_sizes Y")?,
                         try_vec_filled(TX_4X4 as u8, tile_cmi_len, "AV1 tile lf_tx_sizes U")?,
@@ -5969,15 +6713,27 @@ impl SoftwareAv1Decoder {
                         try_vec_filled(0u8, cmi_h, "AV1 tile left_dc V")?,
                     ],
                     block_decoded: [
-                        try_vec_filled(false, sb_stride_y * sb_stride_y, "AV1 tile block_decoded Y")?,
                         try_vec_filled(
                             false,
-                            if mono_chrome { 0 } else { sb_stride_uv_x * sb_stride_uv_y },
+                            sb_stride_y * sb_stride_y,
+                            "AV1 tile block_decoded Y",
+                        )?,
+                        try_vec_filled(
+                            false,
+                            if mono_chrome {
+                                0
+                            } else {
+                                sb_stride_uv_x * sb_stride_uv_y
+                            },
                             "AV1 tile block_decoded U",
                         )?,
                         try_vec_filled(
                             false,
-                            if mono_chrome { 0 } else { sb_stride_uv_x * sb_stride_uv_y },
+                            if mono_chrome {
+                                0
+                            } else {
+                                sb_stride_uv_x * sb_stride_uv_y
+                            },
                             "AV1 tile block_decoded V",
                         )?,
                     ],
@@ -6028,12 +6784,16 @@ impl SoftwareAv1Decoder {
                 let mut ref_frames_0 = Vec::new();
                 ref_frames_0
                     .try_reserve_exact(ctx.ref_frames.len())
-                    .map_err(|_| "Memory allocation failed for AV1 tile ref_frames_0".to_string())?;
+                    .map_err(|_| {
+                        "Memory allocation failed for AV1 tile ref_frames_0".to_string()
+                    })?;
                 ref_frames_0.extend(ctx.ref_frames.iter().map(|r| r[0].max(0) as u8));
                 let mut saved_ref_frames = Vec::new();
                 saved_ref_frames
                     .try_reserve_exact(ctx.ref_frames.len())
-                    .map_err(|_| "Memory allocation failed for AV1 tile saved_ref_frames".to_string())?;
+                    .map_err(|_| {
+                        "Memory allocation failed for AV1 tile saved_ref_frames".to_string()
+                    })?;
                 saved_ref_frames.extend(ctx.ref_frames.iter().map(|r| r[0]));
                 let mut saved_mvs = Vec::new();
                 saved_mvs
@@ -6108,7 +6868,8 @@ impl SoftwareAv1Decoder {
             cdef_cols: f_cdef_cols,
         };
         let mut saved_end_cdfs = None;
-        let mut saved_ref_frames = try_vec_filled(INTRA_FRAME, frame_mi_len, "AV1 saved_ref_frames")?;
+        let mut saved_ref_frames =
+            try_vec_filled(INTRA_FRAME, frame_mi_len, "AV1 saved_ref_frames")?;
         let mut saved_mvs = try_vec_filled([0i32; 2], frame_mi_len, "AV1 saved_mvs")?;
 
         for tile_res in tile_results {
@@ -6212,9 +6973,7 @@ impl SoftwareAv1Decoder {
             );
             // §7.15 CDEF & §7.17 Loop Restoration
             let enable_cdef = seq_flags.get(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF);
-            let uses_lr = coded
-                .flags
-                .get(StdVideoDecodeAV1PictureInfoFlags::USES_LR);
+            let uses_lr = coded.flags.get(StdVideoDecodeAV1PictureInfoFlags::USES_LR);
             if enable_cdef && uses_lr {
                 let cdef_planes = apply_av1_cdef(
                     &planes,
@@ -6375,8 +7134,16 @@ impl RealAv1Encoder {
         let high_bd = u8::from(bit_depth > 8);
         let twelve_bit = u8::from(bit_depth == 12);
         let mono_bit = u8::from(mono_chrome);
-        let sub_x_bit = if mono_chrome { 1 } else { u8::from(subsampling_x) };
-        let sub_y_bit = if mono_chrome { 1 } else { u8::from(subsampling_y) };
+        let sub_x_bit = if mono_chrome {
+            1
+        } else {
+            u8::from(subsampling_x)
+        };
+        let sub_y_bit = if mono_chrome {
+            1
+        } else {
+            u8::from(subsampling_y)
+        };
         let mut av1c = Vec::with_capacity(4 + hdr.obu.len());
         av1c.push(0x81); // marker=1, version=1
         av1c.push(((seq_profile as u8 & 0x07) << 5) | (level_idx & 0x1F));
@@ -6456,7 +7223,14 @@ impl RealAv1Encoder {
         let y16: Vec<u16> = y.iter().map(|&b| u16::from(b)).collect();
         let u16p: Vec<u16> = u.iter().map(|&b| u16::from(b)).collect();
         let v16p: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
-        self.encode_yuv_u16(&y16, &u16p, &v16p, keyframe, show_frame, refresh_frame_flags)
+        self.encode_yuv_u16(
+            &y16,
+            &u16p,
+            &v16p,
+            keyframe,
+            show_frame,
+            refresh_frame_flags,
+        )
     }
 
     /// Encode one native-bit-depth (`8`, `10`, or `12`) YUV frame (`4:0:0`,
@@ -6542,53 +7316,73 @@ impl RealAv1Encoder {
             let mut above_dc = [vec![0u8; mi_w], vec![0u8; cmi_w], vec![0u8; cmi_w]];
             let mut left_dc = [vec![0u8; mi_h], vec![0u8; cmi_h], vec![0u8; cmi_h]];
 
-            let mut encode_block_16 =
-                |enc: &mut Av1SymbolEncoder,
-                 cdfs: &mut TileCdfs,
-                 bsize_w_log2: &mut [u8],
-                 bsize_h_log2: &mut [u8],
-                 bx: usize,
-                 by: usize| {
-                    let mi_r = by / 4;
-                    let mi_c = bx / 4;
-                    if bx == 0 && by % 64 == 0 {
-                        for p in 0..3 {
-                            left_level[p].fill(0);
-                            left_dc[p].fill(0);
-                        }
+            let mut encode_block_16 = |enc: &mut Av1SymbolEncoder,
+                                       cdfs: &mut TileCdfs,
+                                       bsize_w_log2: &mut [u8],
+                                       bsize_h_log2: &mut [u8],
+                                       bx: usize,
+                                       by: usize| {
+                let mi_r = by / 4;
+                let mi_c = bx / 4;
+                if bx == 0 && by % 64 == 0 {
+                    for p in 0..3 {
+                        left_level[p].fill(0);
+                        left_dc[p].fill(0);
                     }
-                    let avail_u = mi_r > 0;
-                    let avail_l = mi_c > 0;
-                    enc.write_symbol(0, &mut cdfs.skip[0]);
+                }
+                let avail_u = mi_r > 0;
+                let avail_l = mi_c > 0;
+                enc.write_symbol(0, &mut cdfs.skip[0]);
 
-                    if is_key {
-                        let above_mode = if avail_u {
-                            y_modes[(mi_r - 1) * mi_w + mi_c]
-                        } else {
-                            DC_PRED
-                        };
-                        let left_mode = if avail_l {
-                            y_modes[mi_r * mi_w + (mi_c - 1)]
-                        } else {
-                            DC_PRED
-                        };
-                        enc.write_symbol(
-                            usize::from(DC_PRED),
-                            &mut cdfs.kf_y_mode[intra_mode_ctx(above_mode)]
-                                [intra_mode_ctx(left_mode)],
-                        );
-                        if !mono {
-                            enc.write_symbol(usize::from(DC_PRED), &mut cdfs.uv_mode_cfl[0]);
-                        }
+                if is_key {
+                    let above_mode = if avail_u {
+                        y_modes[(mi_r - 1) * mi_w + mi_c]
+                    } else {
+                        DC_PRED
+                    };
+                    let left_mode = if avail_l {
+                        y_modes[mi_r * mi_w + (mi_c - 1)]
+                    } else {
+                        DC_PRED
+                    };
+                    enc.write_symbol(
+                        usize::from(DC_PRED),
+                        &mut cdfs.kf_y_mode[intra_mode_ctx(above_mode)][intra_mode_ctx(left_mode)],
+                    );
+                    if !mono {
+                        enc.write_symbol(usize::from(DC_PRED), &mut cdfs.uv_mode_cfl[0]);
+                    }
+                    predict_intra_plane(
+                        &mut ty_buf,
+                        tw,
+                        tw - 1,
+                        h - 1,
+                        bx,
+                        by,
+                        4,
+                        4,
+                        avail_l,
+                        avail_u,
+                        false,
+                        false,
+                        DC_PRED,
+                        0,
+                        false,
+                        0,
+                        false,
+                        false,
+                        bd,
+                    );
+                    if !mono {
                         predict_intra_plane(
-                            &mut ty_buf,
-                            tw,
-                            tw - 1,
-                            h - 1,
-                            bx,
-                            by,
-                            4,
-                            4,
+                            &mut tu_buf,
+                            tcw,
+                            tcw - 1,
+                            ch - 1,
+                            bx >> sx,
+                            by >> sy,
+                            c_log2_w,
+                            c_log2_h,
                             avail_l,
                             avail_u,
                             false,
@@ -6601,262 +7395,262 @@ impl RealAv1Encoder {
                             false,
                             bd,
                         );
-                        if !mono {
-                            predict_intra_plane(
-                                &mut tu_buf,
-                                tcw,
-                                tcw - 1,
-                                ch - 1,
-                                bx >> sx,
-                                by >> sy,
-                                c_log2_w,
-                                c_log2_h,
-                                avail_l,
-                                avail_u,
-                                false,
-                                false,
-                                DC_PRED,
-                                0,
-                                false,
-                                0,
-                                false,
-                                false,
-                                bd,
-                            );
-                            predict_intra_plane(
-                                &mut tv_buf,
-                                tcw,
-                                tcw - 1,
-                                ch - 1,
-                                bx >> sx,
-                                by >> sy,
-                                c_log2_w,
-                                c_log2_h,
-                                avail_l,
-                                avail_u,
-                                false,
-                                false,
-                                DC_PRED,
-                                0,
-                                false,
-                                0,
-                                false,
-                                false,
-                                bd,
-                            );
+                        predict_intra_plane(
+                            &mut tv_buf,
+                            tcw,
+                            tcw - 1,
+                            ch - 1,
+                            bx >> sx,
+                            by >> sy,
+                            c_log2_w,
+                            c_log2_h,
+                            avail_l,
+                            avail_u,
+                            false,
+                            false,
+                            DC_PRED,
+                            0,
+                            false,
+                            0,
+                            false,
+                            false,
+                            bd,
+                        );
+                    }
+                } else {
+                    enc.write_symbol(1, &mut cdfs.is_inter[0]);
+                    let nbr_last = usize::from(avail_u) + usize::from(avail_l);
+                    let ref_ctx = ref_count_ctx(nbr_last, 0);
+                    enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][0]);
+                    enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][2]);
+                    enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][3]);
+                    let new_mv_ctx = match nbr_last {
+                        0 => 0,
+                        1 => 3,
+                        _ => 5,
+                    };
+                    enc.write_symbol(1, &mut cdfs.new_mv[new_mv_ctx]);
+                    enc.write_symbol(0, &mut cdfs.zero_mv[0]);
+                    let ref_pic = self.refs[0].as_ref().unwrap();
+                    for r in 0..16 {
+                        for c in 0..16 {
+                            let idx = (by + r) * w + (tx0 + bx + c);
+                            ty_buf[(by + r) * tw + (bx + c)] = if bd > 8 {
+                                ref_pic.y16[idx]
+                            } else {
+                                u16::from(ref_pic.y[idx])
+                            };
                         }
-                    } else {
-                        enc.write_symbol(1, &mut cdfs.is_inter[0]);
-                        let nbr_last = usize::from(avail_u) + usize::from(avail_l);
-                        let ref_ctx = ref_count_ctx(nbr_last, 0);
-                        enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][0]);
-                        enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][2]);
-                        enc.write_symbol(0, &mut cdfs.single_ref[ref_ctx][3]);
-                        let new_mv_ctx = match nbr_last {
-                            0 => 0,
-                            1 => 3,
-                            _ => 5,
-                        };
-                        enc.write_symbol(1, &mut cdfs.new_mv[new_mv_ctx]);
-                        enc.write_symbol(0, &mut cdfs.zero_mv[0]);
-                        let ref_pic = self.refs[0].as_ref().unwrap();
-                        for r in 0..16 {
-                            for c in 0..16 {
-                                let idx = (by + r) * w + (tx0 + bx + c);
-                                ty_buf[(by + r) * tw + (bx + c)] = if bd > 8 {
-                                    ref_pic.y16[idx]
+                    }
+                    if !mono {
+                        for r in 0..c_bh {
+                            for c in 0..c_bw {
+                                let idx = ((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c);
+                                let dst = ((by >> sy) + r) * tcw + ((bx >> sx) + c);
+                                tu_buf[dst] = if bd > 8 {
+                                    ref_pic.u16_plane[idx]
                                 } else {
-                                    u16::from(ref_pic.y[idx])
+                                    u16::from(ref_pic.u[idx])
+                                };
+                                tv_buf[dst] = if bd > 8 {
+                                    ref_pic.v16_plane[idx]
+                                } else {
+                                    u16::from(ref_pic.v[idx])
                                 };
                             }
                         }
-                        if !mono {
-                            for r in 0..c_bh {
-                                for c in 0..c_bw {
-                                    let idx = ((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c);
-                                    let dst = ((by >> sy) + r) * tcw + ((bx >> sx) + c);
-                                    tu_buf[dst] = if bd > 8 {
-                                        ref_pic.u16_plane[idx]
-                                    } else {
-                                        u16::from(ref_pic.u[idx])
-                                    };
-                                    tv_buf[dst] = if bd > 8 {
-                                        ref_pic.v16_plane[idx]
-                                    } else {
-                                        u16::from(ref_pic.v[idx])
-                                    };
-                                }
-                            }
-                        }
                     }
+                }
 
-                    for r in mi_r..mi_r + 4 {
-                        for c in mi_c..mi_c + 4 {
-                            let idx = r * mi_w + c;
-                            y_modes[idx] = DC_PRED;
-                            bsize_w_log2[idx] = 2;
-                            bsize_h_log2[idx] = 2;
-                        }
+                for r in mi_r..mi_r + 4 {
+                    for c in mi_c..mi_c + 4 {
+                        let idx = r * mi_w + c;
+                        y_modes[idx] = DC_PRED;
+                        bsize_w_log2[idx] = 2;
+                        bsize_h_log2[idx] = 2;
                     }
+                }
 
-                    let dc_ctx_for = |above_dc_p: &[u8], left_dc_p: &[u8], x4: usize, y4: usize, w4: usize, h4: usize| -> usize {
-                        let mut s = 0i32;
-                        for k in 0..w4 {
-                            if x4 + k < above_dc_p.len() {
-                                match above_dc_p[x4 + k] {
-                                    1 => s -= 1,
-                                    2 => s += 1,
-                                    _ => {}
-                                }
+                let dc_ctx_for = |above_dc_p: &[u8],
+                                  left_dc_p: &[u8],
+                                  x4: usize,
+                                  y4: usize,
+                                  w4: usize,
+                                  h4: usize|
+                 -> usize {
+                    let mut s = 0i32;
+                    for k in 0..w4 {
+                        if x4 + k < above_dc_p.len() {
+                            match above_dc_p[x4 + k] {
+                                1 => s -= 1,
+                                2 => s += 1,
+                                _ => {}
                             }
-                        }
-                        for k in 0..h4 {
-                            if y4 + k < left_dc_p.len() {
-                                match left_dc_p[y4 + k] {
-                                    1 => s -= 1,
-                                    2 => s += 1,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if s < 0 { 1 } else if s > 0 { 2 } else { 0 }
-                    };
-
-                    // Luma 16x16 transform
-                    let mut res_y = [0i32; 256];
-                    for r in 0..16 {
-                        for c in 0..16 {
-                            res_y[r * 16 + c] = i32::from(y[(by + r) * w + (tx0 + bx + c)])
-                                - i32::from(ty_buf[(by + r) * tw + (bx + c)]);
                         }
                     }
-                    let mut coeff_y = [0i32; 256];
-                    let mut quant_y = [0i32; 256];
-                    forward_dct_2d(&res_y, 16, 16, &mut coeff_y);
-                    let y_dc_ctx = dc_ctx_for(&above_dc[0], &left_dc[0], mi_c, mi_r, 4, 4);
-                    let (y_cul, y_dc_sign) = encode_tx_block_coeffs(
-                        enc,
-                        cdfs,
-                        TX_16X16,
-                        0,
-                        0,
-                        y_dc_ctx,
-                        !is_key,
-                        DC_PRED,
-                        true,
-                        false,
-                        dq_y_dc,
-                        dq_y_ac,
-                        &coeff_y,
-                        &mut quant_y,
-                    );
-                    let y_dc_code = if y_dc_sign < 0 { 1u8 } else if y_dc_sign > 0 { 2u8 } else { 0u8 };
-                    for k in 0..4 {
-                        above_level[0][mi_c + k] = y_cul;
-                        above_dc[0][mi_c + k] = y_dc_code;
-                        left_level[0][mi_r + k] = y_cul;
-                        left_dc[0][mi_r + k] = y_dc_code;
-                    }
-                    if y_cul > 0 {
-                        reconstruct_tx_block(
-                            &mut ty_buf,
-                            tw,
-                            h,
-                            bx,
-                            by,
-                            TX_16X16,
-                            DCT_DCT,
-                            false,
-                            bd,
-                            dq_y_dc,
-                            dq_y_ac,
-                            &quant_y,
-                        );
-                    }
-
-                    // Chroma U & V transforms (8x8 for 4:2:0, 8x16 for 4:2:2, 16x16 for 4:4:4)
-                    if !mono {
-                        let cx4 = (bx >> sx) >> 2;
-                        let cy4 = (by >> sy) >> 2;
-                        let c_len = c_bw * c_bh;
-                        for (plane_idx, src_c, dst_c) in [
-                            (1usize, u, &mut tu_buf),
-                            (2usize, v, &mut tv_buf),
-                        ] {
-                            let mut res_c = vec![0i32; c_len];
-                            for r in 0..c_bh {
-                                for c in 0..c_bw {
-                                    res_c[r * c_bw + c] = i32::from(
-                                        src_c[((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c)],
-                                    ) - i32::from(
-                                        dst_c[((by >> sy) + r) * tcw + ((bx >> sx) + c)],
-                                    );
-                                }
-                            }
-                            let mut coeff_c = vec![0i32; c_len];
-                            let mut quant_c = vec![0i32; c_len];
-                            forward_dct_2d(&res_c, c_bw, c_bh, &mut coeff_c);
-                            let mut ab = 0u8;
-                            for k in 0..c_w4 {
-                                ab |= above_level[plane_idx][cx4 + k] | above_dc[plane_idx][cx4 + k];
-                            }
-                            let mut lf = 0u8;
-                            for k in 0..c_h4 {
-                                lf |= left_level[plane_idx][cy4 + k] | left_dc[plane_idx][cy4 + k];
-                            }
-                            let c_txb_ctx = usize::from(ab != 0) + usize::from(lf != 0) + 7;
-                            let c_dc_ctx = dc_ctx_for(
-                                &above_dc[plane_idx],
-                                &left_dc[plane_idx],
-                                cx4,
-                                cy4,
-                                c_w4,
-                                c_h4,
-                            );
-                            let (c_cul, c_dc_sign) = encode_tx_block_coeffs(
-                                enc,
-                                cdfs,
-                                c_tx_sz,
-                                1,
-                                c_txb_ctx,
-                                c_dc_ctx,
-                                !is_key,
-                                DC_PRED,
-                                true,
-                                false,
-                                dq_c_dc,
-                                dq_c_ac,
-                                &coeff_c,
-                                &mut quant_c,
-                            );
-                            let c_dc_code = if c_dc_sign < 0 { 1u8 } else if c_dc_sign > 0 { 2u8 } else { 0u8 };
-                            for k in 0..c_w4 {
-                                above_level[plane_idx][cx4 + k] = c_cul;
-                                above_dc[plane_idx][cx4 + k] = c_dc_code;
-                            }
-                            for k in 0..c_h4 {
-                                left_level[plane_idx][cy4 + k] = c_cul;
-                                left_dc[plane_idx][cy4 + k] = c_dc_code;
-                            }
-                            if c_cul > 0 {
-                                reconstruct_tx_block(
-                                    dst_c,
-                                    tcw,
-                                    ch,
-                                    bx >> sx,
-                                    by >> sy,
-                                    c_tx_sz,
-                                    DCT_DCT,
-                                    false,
-                                    bd,
-                                    dq_c_dc,
-                                    dq_c_ac,
-                                    &quant_c,
-                                );
+                    for k in 0..h4 {
+                        if y4 + k < left_dc_p.len() {
+                            match left_dc_p[y4 + k] {
+                                1 => s -= 1,
+                                2 => s += 1,
+                                _ => {}
                             }
                         }
+                    }
+                    if s < 0 {
+                        1
+                    } else if s > 0 {
+                        2
+                    } else {
+                        0
                     }
                 };
+
+                // Luma 16x16 transform
+                let mut res_y = [0i32; 256];
+                for r in 0..16 {
+                    for c in 0..16 {
+                        res_y[r * 16 + c] = i32::from(y[(by + r) * w + (tx0 + bx + c)])
+                            - i32::from(ty_buf[(by + r) * tw + (bx + c)]);
+                    }
+                }
+                let mut coeff_y = [0i32; 256];
+                let mut quant_y = [0i32; 256];
+                forward_dct_2d(&res_y, 16, 16, &mut coeff_y);
+                let y_dc_ctx = dc_ctx_for(&above_dc[0], &left_dc[0], mi_c, mi_r, 4, 4);
+                let (y_cul, y_dc_sign) = encode_tx_block_coeffs(
+                    enc,
+                    cdfs,
+                    TX_16X16,
+                    0,
+                    0,
+                    y_dc_ctx,
+                    !is_key,
+                    DC_PRED,
+                    true,
+                    false,
+                    dq_y_dc,
+                    dq_y_ac,
+                    &coeff_y,
+                    &mut quant_y,
+                );
+                let y_dc_code = if y_dc_sign < 0 {
+                    1u8
+                } else if y_dc_sign > 0 {
+                    2u8
+                } else {
+                    0u8
+                };
+                for k in 0..4 {
+                    above_level[0][mi_c + k] = y_cul;
+                    above_dc[0][mi_c + k] = y_dc_code;
+                    left_level[0][mi_r + k] = y_cul;
+                    left_dc[0][mi_r + k] = y_dc_code;
+                }
+                if y_cul > 0 {
+                    reconstruct_tx_block(
+                        &mut ty_buf,
+                        tw,
+                        h,
+                        bx,
+                        by,
+                        TX_16X16,
+                        DCT_DCT,
+                        false,
+                        bd,
+                        dq_y_dc,
+                        dq_y_ac,
+                        &quant_y,
+                    );
+                }
+
+                // Chroma U & V transforms (8x8 for 4:2:0, 8x16 for 4:2:2, 16x16 for 4:4:4)
+                if !mono {
+                    let cx4 = (bx >> sx) >> 2;
+                    let cy4 = (by >> sy) >> 2;
+                    let c_len = c_bw * c_bh;
+                    for (plane_idx, src_c, dst_c) in
+                        [(1usize, u, &mut tu_buf), (2usize, v, &mut tv_buf)]
+                    {
+                        let mut res_c = vec![0i32; c_len];
+                        for r in 0..c_bh {
+                            for c in 0..c_bw {
+                                res_c[r * c_bw + c] =
+                                    i32::from(
+                                        src_c[((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c)],
+                                    ) - i32::from(dst_c[((by >> sy) + r) * tcw + ((bx >> sx) + c)]);
+                            }
+                        }
+                        let mut coeff_c = vec![0i32; c_len];
+                        let mut quant_c = vec![0i32; c_len];
+                        forward_dct_2d(&res_c, c_bw, c_bh, &mut coeff_c);
+                        let mut ab = 0u8;
+                        for k in 0..c_w4 {
+                            ab |= above_level[plane_idx][cx4 + k] | above_dc[plane_idx][cx4 + k];
+                        }
+                        let mut lf = 0u8;
+                        for k in 0..c_h4 {
+                            lf |= left_level[plane_idx][cy4 + k] | left_dc[plane_idx][cy4 + k];
+                        }
+                        let c_txb_ctx = usize::from(ab != 0) + usize::from(lf != 0) + 7;
+                        let c_dc_ctx = dc_ctx_for(
+                            &above_dc[plane_idx],
+                            &left_dc[plane_idx],
+                            cx4,
+                            cy4,
+                            c_w4,
+                            c_h4,
+                        );
+                        let (c_cul, c_dc_sign) = encode_tx_block_coeffs(
+                            enc,
+                            cdfs,
+                            c_tx_sz,
+                            1,
+                            c_txb_ctx,
+                            c_dc_ctx,
+                            !is_key,
+                            DC_PRED,
+                            true,
+                            false,
+                            dq_c_dc,
+                            dq_c_ac,
+                            &coeff_c,
+                            &mut quant_c,
+                        );
+                        let c_dc_code = if c_dc_sign < 0 {
+                            1u8
+                        } else if c_dc_sign > 0 {
+                            2u8
+                        } else {
+                            0u8
+                        };
+                        for k in 0..c_w4 {
+                            above_level[plane_idx][cx4 + k] = c_cul;
+                            above_dc[plane_idx][cx4 + k] = c_dc_code;
+                        }
+                        for k in 0..c_h4 {
+                            left_level[plane_idx][cy4 + k] = c_cul;
+                            left_dc[plane_idx][cy4 + k] = c_dc_code;
+                        }
+                        if c_cul > 0 {
+                            reconstruct_tx_block(
+                                dst_c,
+                                tcw,
+                                ch,
+                                bx >> sx,
+                                by >> sy,
+                                c_tx_sz,
+                                DCT_DCT,
+                                false,
+                                bd,
+                                dq_c_dc,
+                                dq_c_ac,
+                                &quant_c,
+                            );
+                        }
+                    }
+                }
+            };
 
             let write_part = |enc: &mut Av1SymbolEncoder,
                               cdfs: &mut TileCdfs,
@@ -7241,8 +8035,12 @@ mod tests {
         let (y2, u2, v2) = make_yuv(2);
 
         let tu0 = enc.encode_yuv420p(&y0, &u0, &v0, true, true, 0xFF).unwrap();
-        let hidden = enc.encode_yuv420p(&y1, &u1, &v1, false, false, 1 << 2).unwrap();
-        let tu2 = enc.encode_yuv420p(&y2, &u2, &v2, false, true, 1 << 1).unwrap();
+        let hidden = enc
+            .encode_yuv420p(&y1, &u1, &v1, false, false, 1 << 2)
+            .unwrap();
+        let tu2 = enc
+            .encode_yuv420p(&y2, &u2, &v2, false, true, 1 << 1)
+            .unwrap();
         let tu3 = enc.encode_show_existing_frame(2);
 
         let mut dec = SoftwareAv1Decoder::from_av1c(&av1c).expect("av1C opens");
@@ -7250,13 +8048,20 @@ mod tests {
         assert_eq!(f0.len(), 1);
         assert_eq!(dec.last_tile_count(), 2);
 
-        let f_hidden = dec.decode_temporal_unit(&hidden).expect("hidden frame decodes");
-        assert!(f_hidden.is_empty(), "show_frame=0 emits no display frame yet");
+        let f_hidden = dec
+            .decode_temporal_unit(&hidden)
+            .expect("hidden frame decodes");
+        assert!(
+            f_hidden.is_empty(),
+            "show_frame=0 emits no display frame yet"
+        );
 
         let f2 = dec.decode_temporal_unit(&tu2).expect("inter frame decodes");
         assert_eq!(f2.len(), 1);
 
-        let f3 = dec.decode_temporal_unit(&tu3).expect("show_existing_frame decodes");
+        let f3 = dec
+            .decode_temporal_unit(&tu3)
+            .expect("show_existing_frame decodes");
         assert_eq!(f3.len(), 1);
 
         let mad = |a: &[u8], b: &[u8]| -> f64 {
@@ -7266,13 +8071,41 @@ mod tests {
                 .sum::<f64>()
                 / a.len() as f64
         };
-        assert!(mad(&f0[0].y, &y0) < 4.0, "keyframe luma MAD={:.2}", mad(&f0[0].y, &y0));
-        assert!(mad(&f0[0].u, &u0) < 4.0, "keyframe U MAD={:.2}", mad(&f0[0].u, &u0));
-        assert!(mad(&f0[0].v, &v0) < 4.0, "keyframe V MAD={:.2}", mad(&f0[0].v, &v0));
-        assert!(mad(&f2[0].y, &y2) < 4.0, "inter luma MAD={:.2}", mad(&f2[0].y, &y2));
-        assert!(mad(&f3[0].y, &y1) < 4.0, "show_existing luma MAD={:.2}", mad(&f3[0].y, &y1));
-        assert!(mad(&f3[0].u, &u1) < 4.0, "show_existing U MAD={:.2}", mad(&f3[0].u, &u1));
-        assert!(mad(&f3[0].v, &v1) < 4.0, "show_existing V MAD={:.2}", mad(&f3[0].v, &v1));
+        assert!(
+            mad(&f0[0].y, &y0) < 4.0,
+            "keyframe luma MAD={:.2}",
+            mad(&f0[0].y, &y0)
+        );
+        assert!(
+            mad(&f0[0].u, &u0) < 4.0,
+            "keyframe U MAD={:.2}",
+            mad(&f0[0].u, &u0)
+        );
+        assert!(
+            mad(&f0[0].v, &v0) < 4.0,
+            "keyframe V MAD={:.2}",
+            mad(&f0[0].v, &v0)
+        );
+        assert!(
+            mad(&f2[0].y, &y2) < 4.0,
+            "inter luma MAD={:.2}",
+            mad(&f2[0].y, &y2)
+        );
+        assert!(
+            mad(&f3[0].y, &y1) < 4.0,
+            "show_existing luma MAD={:.2}",
+            mad(&f3[0].y, &y1)
+        );
+        assert!(
+            mad(&f3[0].u, &u1) < 4.0,
+            "show_existing U MAD={:.2}",
+            mad(&f3[0].u, &u1)
+        );
+        assert!(
+            mad(&f3[0].v, &v1) < 4.0,
+            "show_existing V MAD={:.2}",
+            mad(&f3[0].v, &v1)
+        );
     }
 
     #[test]
@@ -7317,8 +8150,8 @@ mod tests {
         let mut off = 32usize;
         let mut frames = Vec::new();
         while off + 12 <= ivf.len() {
-            let sz = u32::from_le_bytes([ivf[off], ivf[off + 1], ivf[off + 2], ivf[off + 3]])
-                as usize;
+            let sz =
+                u32::from_le_bytes([ivf[off], ivf[off + 1], ivf[off + 2], ivf[off + 3]]) as usize;
             off += 12;
             frames.push(&ivf[off..off + sz]);
             off += sz;
@@ -7431,8 +8264,8 @@ mod tests {
 
         // Verify ALL SIX AV1 extended partition symbols (4..=9: HORZ_A..VERT_4) were decoded
         for sym in 4..=9 {
-            let delta = TEST_PART_COUNTS[sym].load(std::sync::atomic::Ordering::Relaxed)
-                - before[sym];
+            let delta =
+                TEST_PART_COUNTS[sym].load(std::sync::atomic::Ordering::Relaxed) - before[sym];
             assert!(
                 delta > 0,
                 "Expected real libaom/SVT-AV1 E2E suite to exercise extended partition symbol {sym}"
@@ -7513,7 +8346,8 @@ mod tests {
     }
 
     #[test]
-    fn software_av1_decoder_enforces_memory_budget_and_preserves_uncapped_yolo_with_fallible_alloc() {
+    fn software_av1_decoder_enforces_memory_budget_and_preserves_uncapped_yolo_with_fallible_alloc()
+    {
         use super::super::types::MemoryPolicy;
         // Build an untrusted 65536x65536 AV1 Main 4:2:0 sequence header OBU.
         let mut w = RbspWriter::new();
@@ -7613,7 +8447,11 @@ mod tests {
             let cw = w / 2;
             let ch = h / 2;
             let frame_bytes = w * h + 2 * cw * ch;
-            assert_eq!(frames.len() * frame_bytes, ref_yuv.len(), "{mp4_name} frame count/size");
+            assert_eq!(
+                frames.len() * frame_bytes,
+                ref_yuv.len(),
+                "{mp4_name} frame count/size"
+            );
             let mut total_abs = 0u64;
             let mut total_px = 0u64;
             let mut max_delta = 0u8;
@@ -7698,7 +8536,10 @@ mod tests {
                 saw_key_show_existing = true;
                 for slot_idx in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {
                     let slot = parser.ref_slot(slot_idx).expect("slot exists");
-                    assert!(slot.valid, "slot {slot_idx} must be valid after key show_existing");
+                    assert!(
+                        slot.valid,
+                        "slot {slot_idx} must be valid after key show_existing"
+                    );
                     assert_eq!(
                         slot.frame_type, STD_VIDEO_AV1_FRAME_TYPE_KEY as u8,
                         "slot {slot_idx} must carry KEY_FRAME type after key show_existing"
@@ -7735,12 +8576,20 @@ mod tests {
         }
         assert_eq!(frames.len(), 15);
         assert_eq!(
-            (fnv1a64(&frames[0].y), fnv1a64(&frames[0].u), fnv1a64(&frames[0].v)),
+            (
+                fnv1a64(&frames[0].y),
+                fnv1a64(&frames[0].u),
+                fnv1a64(&frames[0].v)
+            ),
             FNV_AOM_FWD_KF_64X64_F0,
             "frame 0 must match libdav1d bit-for-bit"
         );
         assert_eq!(
-            (fnv1a64(&frames[12].y), fnv1a64(&frames[12].u), fnv1a64(&frames[12].v)),
+            (
+                fnv1a64(&frames[12].y),
+                fnv1a64(&frames[12].u),
+                fnv1a64(&frames[12].v)
+            ),
             FNV_AOM_FWD_KF_64X64_F12,
             "displayed delayed keyframe (frame 12) must match libdav1d bit-for-bit"
         );
@@ -7783,24 +8632,38 @@ mod tests {
         let (y4, u4, v4) = make_solid(208, 176, 74); // Frame 4: inter from slot 0 (must now be bright!)
 
         let tu0 = enc.encode_yuv420p(&y0, &u0, &v0, true, true, 0xFF).unwrap();
-        let tu1_hidden_kf = enc.encode_yuv420p(&y1, &u1, &v1, true, false, 1 << 3).unwrap();
-        let tu2_inter = enc.encode_yuv420p(&y2, &u2, &v2, false, true, 1 << 0).unwrap();
+        let tu1_hidden_kf = enc
+            .encode_yuv420p(&y1, &u1, &v1, true, false, 1 << 3)
+            .unwrap();
+        let tu2_inter = enc
+            .encode_yuv420p(&y2, &u2, &v2, false, true, 1 << 0)
+            .unwrap();
         let tu3_show_kf = enc.encode_show_existing_frame(3);
-        let tu4_inter_after = enc.encode_yuv420p(&y4, &u4, &v4, false, true, 1 << 1).unwrap();
+        let tu4_inter_after = enc
+            .encode_yuv420p(&y4, &u4, &v4, false, true, 1 << 1)
+            .unwrap();
         let tu5_show_slot5 = enc.encode_show_existing_frame(5);
 
         let mut dec = SoftwareAv1Decoder::from_av1c(&av1c).expect("open CPU AV1");
         let f0 = dec.decode_temporal_unit(&tu0).expect("f0");
         assert_eq!(f0.len(), 1);
-        let f1 = dec.decode_temporal_unit(&tu1_hidden_kf).expect("f1 hidden key");
+        let f1 = dec
+            .decode_temporal_unit(&tu1_hidden_kf)
+            .expect("f1 hidden key");
         assert!(f1.is_empty());
         let f2 = dec.decode_temporal_unit(&tu2_inter).expect("f2 inter");
         assert_eq!(f2.len(), 1);
-        let f3 = dec.decode_temporal_unit(&tu3_show_kf).expect("f3 show_existing key");
+        let f3 = dec
+            .decode_temporal_unit(&tu3_show_kf)
+            .expect("f3 show_existing key");
         assert_eq!(f3.len(), 1);
-        let f4 = dec.decode_temporal_unit(&tu4_inter_after).expect("f4 inter after key refresh");
+        let f4 = dec
+            .decode_temporal_unit(&tu4_inter_after)
+            .expect("f4 inter after key refresh");
         assert_eq!(f4.len(), 1);
-        let f5 = dec.decode_temporal_unit(&tu5_show_slot5).expect("f5 show_existing slot 5");
+        let f5 = dec
+            .decode_temporal_unit(&tu5_show_slot5)
+            .expect("f5 show_existing slot 5");
         assert_eq!(f5.len(), 1);
 
         let mad = |a: &[u8], b: &[u8]| -> f64 {
@@ -7810,14 +8673,41 @@ mod tests {
                 .sum::<f64>()
                 / a.len() as f64
         };
-        assert!(mad(&f0[0].y, &y0) < 4.0, "f0 Y MAD={:.2}", mad(&f0[0].y, &y0));
-        assert!(mad(&f2[0].y, &y2) < 4.0, "f2 Y MAD={:.2}", mad(&f2[0].y, &y2));
-        assert!(mad(&f3[0].y, &y1) < 4.0, "f3 displayed key Y MAD={:.2}", mad(&f3[0].y, &y1));
-        assert!(mad(&f4[0].y, &y4) < 4.0, "f4 post-refresh inter Y MAD={:.2}", mad(&f4[0].y, &y4));
-        assert!(mad(&f4[0].u, &u4) < 4.0, "f4 post-refresh inter U MAD={:.2}", mad(&f4[0].u, &u4));
-        assert!(mad(&f4[0].v, &v4) < 4.0, "f4 post-refresh inter V MAD={:.2}", mad(&f4[0].v, &v4));
+        assert!(
+            mad(&f0[0].y, &y0) < 4.0,
+            "f0 Y MAD={:.2}",
+            mad(&f0[0].y, &y0)
+        );
+        assert!(
+            mad(&f2[0].y, &y2) < 4.0,
+            "f2 Y MAD={:.2}",
+            mad(&f2[0].y, &y2)
+        );
+        assert!(
+            mad(&f3[0].y, &y1) < 4.0,
+            "f3 displayed key Y MAD={:.2}",
+            mad(&f3[0].y, &y1)
+        );
+        assert!(
+            mad(&f4[0].y, &y4) < 4.0,
+            "f4 post-refresh inter Y MAD={:.2}",
+            mad(&f4[0].y, &y4)
+        );
+        assert!(
+            mad(&f4[0].u, &u4) < 4.0,
+            "f4 post-refresh inter U MAD={:.2}",
+            mad(&f4[0].u, &u4)
+        );
+        assert!(
+            mad(&f4[0].v, &v4) < 4.0,
+            "f4 post-refresh inter V MAD={:.2}",
+            mad(&f4[0].v, &v4)
+        );
         // Slot 5 was refreshed from slot 3 during TU 3, so showing slot 5 must yield bright keyframe y1.
-        assert_eq!(f5[0].y, f3[0].y, "slot 5 must match displayed delayed keyframe");
+        assert_eq!(
+            f5[0].y, f3[0].y,
+            "slot 5 must match displayed delayed keyframe"
+        );
         assert_eq!(f5[0].u, f3[0].u);
         assert_eq!(f5[0].v, f3[0].v);
     }
@@ -7858,8 +8748,8 @@ mod tests {
         let tu10 = enc10
             .encode_yuv_u16(&y10, &u10, &v10, true, true, 0xFF)
             .expect("encode 10-bit keyframe");
-        let mut dec10 = SoftwareAv1Decoder::from_av1c(&enc10.av1c_record())
-            .expect("decode Main 10-bit 4:2:0");
+        let mut dec10 =
+            SoftwareAv1Decoder::from_av1c(&enc10.av1c_record()).expect("decode Main 10-bit 4:2:0");
         let out10 = dec10.decode_temporal_unit(&tu10).expect("decode 10-bit TU");
         assert_eq!(out10.len(), 1);
         let f10 = &out10[0];
@@ -7894,22 +8784,93 @@ mod tests {
         // 2. High Profile (1) 10-bit 4:4:4 & Professional Profile (2) 8/10/12-bit 4:2:2,
         // 12-bit 4:2:0, 12-bit 4:4:4, and 8/10/12-bit Monochrome (4:0:0).
         let cases: &[(&str, u32, u8, bool, bool, bool, YuvChromaFormat)] = &[
-            ("High 8-bit 4:4:4", STD_VIDEO_AV1_PROFILE_HIGH, 8, false, false, false, YuvChromaFormat::Yuv444),
-            ("High 10-bit 4:4:4", STD_VIDEO_AV1_PROFILE_HIGH, 10, false, false, false, YuvChromaFormat::Yuv444),
-            ("Pro 8-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 8, false, true, false, YuvChromaFormat::Yuv422),
-            ("Pro 10-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 10, false, true, false, YuvChromaFormat::Yuv422),
-            ("Pro 12-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, true, false, YuvChromaFormat::Yuv422),
-            ("Pro 12-bit 4:2:0", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, true, true, YuvChromaFormat::Yuv420),
-            ("Pro 12-bit 4:4:4", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, false, false, YuvChromaFormat::Yuv444),
-            ("Main 8-bit 4:0:0", STD_VIDEO_AV1_PROFILE_MAIN, 8, true, true, true, YuvChromaFormat::Monochrome400),
-            ("Pro 12-bit 4:0:0", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, true, true, true, YuvChromaFormat::Monochrome400),
+            (
+                "High 8-bit 4:4:4",
+                STD_VIDEO_AV1_PROFILE_HIGH,
+                8,
+                false,
+                false,
+                false,
+                YuvChromaFormat::Yuv444,
+            ),
+            (
+                "High 10-bit 4:4:4",
+                STD_VIDEO_AV1_PROFILE_HIGH,
+                10,
+                false,
+                false,
+                false,
+                YuvChromaFormat::Yuv444,
+            ),
+            (
+                "Pro 8-bit 4:2:2",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                8,
+                false,
+                true,
+                false,
+                YuvChromaFormat::Yuv422,
+            ),
+            (
+                "Pro 10-bit 4:2:2",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                10,
+                false,
+                true,
+                false,
+                YuvChromaFormat::Yuv422,
+            ),
+            (
+                "Pro 12-bit 4:2:2",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                12,
+                false,
+                true,
+                false,
+                YuvChromaFormat::Yuv422,
+            ),
+            (
+                "Pro 12-bit 4:2:0",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                12,
+                false,
+                true,
+                true,
+                YuvChromaFormat::Yuv420,
+            ),
+            (
+                "Pro 12-bit 4:4:4",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                12,
+                false,
+                false,
+                false,
+                YuvChromaFormat::Yuv444,
+            ),
+            (
+                "Main 8-bit 4:0:0",
+                STD_VIDEO_AV1_PROFILE_MAIN,
+                8,
+                true,
+                true,
+                true,
+                YuvChromaFormat::Monochrome400,
+            ),
+            (
+                "Pro 12-bit 4:0:0",
+                STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+                12,
+                true,
+                true,
+                true,
+                YuvChromaFormat::Monochrome400,
+            ),
         ];
 
         for &(label, profile, bd, mono, sx, sy, expected_fmt) in cases {
-            let mut enc = RealAv1Encoder::new_with_profile(
-                w, h, 30, 1, 0, profile, bd, mono, sx, sy,
-            )
-            .unwrap_or_else(|e| panic!("{label}: encoder init failed: {e}"));
+            let mut enc =
+                RealAv1Encoder::new_with_profile(w, h, 30, 1, 0, profile, bd, mono, sx, sy)
+                    .unwrap_or_else(|e| panic!("{label}: encoder init failed: {e}"));
             let (cw, ch) = expected_fmt.chroma_dimensions(w, h);
             let shift = u32::from(bd - 8);
             let y_k: Vec<u16> = (0..w * h)
@@ -7924,7 +8885,9 @@ mod tests {
                 .map(|i| ((96u16 + ((i % cw.max(1)) / 8 * 8) as u16) << shift) + u16::from(bd > 8))
                 .collect();
             let v_k: Vec<u16> = (0..cw * ch)
-                .map(|i| ((160u16 - ((i / cw.max(1)) / 8 * 6) as u16) << shift) + u16::from(bd > 8) * 3)
+                .map(|i| {
+                    ((160u16 - ((i / cw.max(1)) / 8 * 6) as u16) << shift) + u16::from(bd > 8) * 3
+                })
                 .collect();
             let y_i: Vec<u16> = y_k.iter().map(|&v| v.saturating_add(4)).collect();
             let u_i: Vec<u16> = u_k.iter().map(|&v| v.saturating_add(2)).collect();
@@ -7958,11 +8921,21 @@ mod tests {
                 ("inter", &f_show[0], &y_i, &u_i, &v_i),
             ] {
                 assert_eq!(frame.bit_depth, bd, "{label} {tag}: bit_depth");
-                assert_eq!(frame.chroma_format, expected_fmt, "{label} {tag}: chroma_format");
-                assert_eq!(frame.chroma_dimensions(), (cw, ch), "{label} {tag}: chroma dims");
+                assert_eq!(
+                    frame.chroma_format, expected_fmt,
+                    "{label} {tag}: chroma_format"
+                );
+                assert_eq!(
+                    frame.chroma_dimensions(),
+                    (cw, ch),
+                    "{label} {tag}: chroma dims"
+                );
                 let max_tol = (1u32 << shift) as f64 * 2.0;
                 if bd > 8 {
-                    assert!(frame.is_high_bit_depth(), "{label} {tag}: high bit depth flag");
+                    assert!(
+                        frame.is_high_bit_depth(),
+                        "{label} {tag}: high bit depth flag"
+                    );
                     assert_eq!(frame.y16.len(), w * h);
                     let mad_y: f64 = frame
                         .y16
@@ -7971,7 +8944,10 @@ mod tests {
                         .map(|(&a, &b)| f64::from(a.abs_diff(b)))
                         .sum::<f64>()
                         / ey.len() as f64;
-                    assert!(mad_y <= max_tol, "{label} {tag}: Y16 MAD={mad_y:.3} > {max_tol}");
+                    assert!(
+                        mad_y <= max_tol,
+                        "{label} {tag}: Y16 MAD={mad_y:.3} > {max_tol}"
+                    );
                     if !mono {
                         let mad_u: f64 = frame
                             .u16_plane
@@ -7987,8 +8963,14 @@ mod tests {
                             .map(|(&a, &b)| f64::from(a.abs_diff(b)))
                             .sum::<f64>()
                             / ev.len() as f64;
-                        assert!(mad_u <= max_tol, "{label} {tag}: U16 MAD={mad_u:.3} > {max_tol}");
-                        assert!(mad_v <= max_tol, "{label} {tag}: V16 MAD={mad_v:.3} > {max_tol}");
+                        assert!(
+                            mad_u <= max_tol,
+                            "{label} {tag}: U16 MAD={mad_u:.3} > {max_tol}"
+                        );
+                        assert!(
+                            mad_v <= max_tol,
+                            "{label} {tag}: V16 MAD={mad_v:.3} > {max_tol}"
+                        );
                     } else {
                         assert!(frame.u16_plane.is_empty() && frame.v16_plane.is_empty());
                     }
@@ -8000,7 +8982,10 @@ mod tests {
                         .map(|(&a, &b)| f64::from(u16::from(a).abs_diff(b)))
                         .sum::<f64>()
                         / ey.len() as f64;
-                    assert!(mad_y <= max_tol, "{label} {tag}: Y8 MAD={mad_y:.3} > {max_tol}");
+                    assert!(
+                        mad_y <= max_tol,
+                        "{label} {tag}: Y8 MAD={mad_y:.3} > {max_tol}"
+                    );
                 }
                 // Verify color conversion works end-to-end for every profile & bit depth.
                 let rgb16 = frame

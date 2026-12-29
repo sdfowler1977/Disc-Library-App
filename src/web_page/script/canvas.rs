@@ -159,7 +159,10 @@ impl Canvas2dContext {
     }
 
     fn map_pt(&self, x: f64, y: f64) -> (f64, f64) {
-        (self.state.tx + x * self.state.sx, self.state.ty + y * self.state.sy)
+        (
+            self.state.tx + x * self.state.sx,
+            self.state.ty + y * self.state.sy,
+        )
     }
 
     pub fn clear_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
@@ -204,12 +207,7 @@ impl Canvas2dContext {
         };
         let (x0, y0) = self.map_pt(x, y);
         let (x1, y1) = self.map_pt(x + w, y + h);
-        let rect = Rect::new(
-            x0.min(x1),
-            y0.min(y1),
-            (x1 - x0).abs(),
-            (y1 - y0).abs(),
-        );
+        let rect = Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }

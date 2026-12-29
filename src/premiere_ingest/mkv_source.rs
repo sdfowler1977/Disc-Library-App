@@ -78,8 +78,8 @@ impl MkvIndex {
     /// Scan a Matroska file sequentially from disk with an explicit per-element
     /// metadata read limit (`None` lifts the software limit, e.g. in YOLO mode).
     pub fn open_with_limit(path: &Path, metadata_limit_bytes: Option<u64>) -> R<Self> {
-        let file =
-            File::open(path).map_err(|e| format!("Cannot open Matroska {}: {e}", path.display()))?;
+        let file = File::open(path)
+            .map_err(|e| format!("Cannot open Matroska {}: {e}", path.display()))?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("Cannot stat Matroska {}: {e}", path.display()))?
@@ -376,9 +376,10 @@ impl MkvVideoStream {
             display_timings.push((pts_ms, dur_ms));
         }
 
-        let (decoder, nal_len_size) = build_mkv_video_decoder(video, decode_to_rank, rank_to_decode, path)?;
-        let file =
-            File::open(path).map_err(|e| format!("Cannot open Matroska {}: {e}", path.display()))?;
+        let (decoder, nal_len_size) =
+            build_mkv_video_decoder(video, decode_to_rank, rank_to_decode, path)?;
+        let file = File::open(path)
+            .map_err(|e| format!("Cannot open Matroska {}: {e}", path.display()))?;
 
         let mut stream = Self {
             file,
@@ -571,7 +572,9 @@ fn build_mkv_video_decoder(
                 Some("apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x") => {
                     Ok((MkvVideoDecoderState::ProRes { rank_to_decode }, 4))
                 }
-                Some("AVdh" | "AVdn" | "AVds") => Ok((MkvVideoDecoderState::Dnxhr { rank_to_decode }, 4)),
+                Some("AVdh" | "AVdn" | "AVds") => {
+                    Ok((MkvVideoDecoderState::Dnxhr { rank_to_decode }, 4))
+                }
                 other => Err(format!(
                     "premiere_ingest: unsupported Matroska video fourcc {:?} ({}) in {}",
                     other,
@@ -756,8 +759,8 @@ fn read_exact_bounded(
             ));
         }
     }
-    let size = usize::try_from(len)
-        .map_err(|_| "Matroska metadata element size overflow".to_owned())?;
+    let size =
+        usize::try_from(len).map_err(|_| "Matroska metadata element size overflow".to_owned())?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(size)
         .map_err(|_| format!("Matroska metadata element ({size} bytes) could not be allocated"))?;
@@ -1000,11 +1003,8 @@ fn index_block_from_stream(
     for (idx, len) in lengths.into_iter().enumerate() {
         if len > 0 {
             if let Ok(len32) = u32::try_from(len) {
-                let pts = base_pts_ns.saturating_add(
-                    per_frame_dur
-                        .unwrap_or(0)
-                        .saturating_mul(idx as u64),
-                );
+                let pts = base_pts_ns
+                    .saturating_add(per_frame_dur.unwrap_or(0).saturating_mul(idx as u64));
                 list.push(IndexedMkvFrame {
                     file_offset: offset,
                     byte_len: len32,

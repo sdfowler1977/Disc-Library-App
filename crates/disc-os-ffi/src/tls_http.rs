@@ -136,7 +136,9 @@ impl TlsStream {
         #[cfg(target_os = "linux")]
         let inner = system_tls::LinuxTlsStream::from_tcp(name, socket)?;
         #[cfg(any(windows, target_os = "linux"))]
-        { Ok(Self { inner }) }
+        {
+            Ok(Self { inner })
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (name, socket);
@@ -423,8 +425,12 @@ mod win_schannel {
         let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) else {
             return Ok(None);
         };
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read SSL_CERT_FILE {}: {e}", std::path::Path::new(&path).display()))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "Cannot read SSL_CERT_FILE {}: {e}",
+                std::path::Path::new(&path).display()
+            )
+        })?;
         decode_pem_certificates(&text).map(Some)
     }
 
@@ -692,10 +698,7 @@ mod win_schannel {
             expiry: *mut i64,
         ) -> SecurityStatus;
 
-        fn CompleteAuthToken(
-            context: *mut SecHandle,
-            token: *mut SecBufferDesc,
-        ) -> SecurityStatus;
+        fn CompleteAuthToken(context: *mut SecHandle, token: *mut SecBufferDesc) -> SecurityStatus;
 
         fn QueryContextAttributesW(
             context: *mut SecHandle,
@@ -717,10 +720,7 @@ mod win_schannel {
             pf_qop: *mut u32,
         ) -> SecurityStatus;
 
-        fn ApplyControlToken(
-            context: *mut SecHandle,
-            input: *mut SecBufferDesc,
-        ) -> SecurityStatus;
+        fn ApplyControlToken(context: *mut SecHandle, input: *mut SecBufferDesc) -> SecurityStatus;
 
         fn FreeContextBuffer(context_buffer: *mut c_void) -> SecurityStatus;
         fn DeleteSecurityContext(context: *mut SecHandle) -> SecurityStatus;
@@ -906,7 +906,10 @@ mod win_schannel {
                 let (ctx_in, in_ptr) = if first {
                     (ptr::null_mut(), ptr::null_mut())
                 } else {
-                    (&mut self.ctx as *mut SecHandle, &mut in_desc as *mut SecBufferDesc)
+                    (
+                        &mut self.ctx as *mut SecHandle,
+                        &mut in_desc as *mut SecBufferDesc,
+                    )
                 };
                 // SAFETY: handles and descriptor arrays remain live for the duration of the call.
                 let status = unsafe {
@@ -1064,14 +1067,18 @@ mod win_schannel {
                     p_buffers: bufs.as_mut_ptr(),
                 };
                 // SAFETY: self.ctx is valid and bufs[0] points inside self.enc_in for its exact length.
-                let status = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, ptr::null_mut()) };
+                let status =
+                    unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, ptr::null_mut()) };
                 match status {
                     SEC_E_OK => {
                         let mut extra_len = 0usize;
                         let mut data_slice: Option<(usize, usize)> = None;
                         let base = self.enc_in.as_ptr() as usize;
                         for b in &bufs {
-                            if b.buffer_type == SECBUFFER_DATA && b.cb_buffer > 0 && !b.pv_buffer.is_null() {
+                            if b.buffer_type == SECBUFFER_DATA
+                                && b.cb_buffer > 0
+                                && !b.pv_buffer.is_null()
+                            {
                                 let off = (b.pv_buffer as usize).saturating_sub(base);
                                 let len = b.cb_buffer as usize;
                                 if off + len <= self.enc_in.len() {
@@ -1176,8 +1183,9 @@ mod win_schannel {
                     format!("Schannel EncryptMessage failed (0x{:08X})", status as u32),
                 ));
             }
-            let total =
-                bufs[0].cb_buffer as usize + bufs[1].cb_buffer as usize + bufs[2].cb_buffer as usize;
+            let total = bufs[0].cb_buffer as usize
+                + bufs[1].cb_buffer as usize
+                + bufs[2].cb_buffer as usize;
             self.socket.write_all(&wire[..total])?;
             Ok(chunk.len())
         }
@@ -1469,9 +1477,7 @@ mod winhttp {
                 while !done_ref.load(Ordering::Acquire) {
                     if cancel.load(Ordering::Relaxed) {
                         let raw = {
-                            let mut guard = shared_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut guard = shared_ref.lock().unwrap_or_else(|e| e.into_inner());
                             std::mem::replace(&mut *guard, 0)
                         };
                         if raw != 0 {
@@ -1490,9 +1496,7 @@ mod winhttp {
             outcome
         });
         let remaining = {
-            let mut guard = shared_handle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = shared_handle.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *guard, 0)
         };
         if remaining != 0 {
@@ -1840,15 +1844,14 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
 
         impl Fixture {
             fn new() -> Fixture {
-                let directory = std::env::temp_dir()
-                    .join(format!(
-                        "tls-http-{}-{}",
-                        std::process::id(),
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .subsec_nanos()
-                    ));
+                let directory = std::env::temp_dir().join(format!(
+                    "tls-http-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .subsec_nanos()
+                ));
                 fs::create_dir_all(&directory).expect("create the peer fixture folder");
                 fs::write(directory.join("certificate.pem"), CERTIFICATE)
                     .expect("write the peer certificate");
@@ -1922,7 +1925,6 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
             assert_eq!(reply.code, 200);
             assert_eq!(reply.body, b"hello");
         }
-
 
         #[test]
         fn an_untrusted_certificate_is_rejected() {
@@ -2120,7 +2122,11 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
                     }
                     req.extend_from_slice(&block[..n]);
                 }
-                assert_eq!(&req[head_end..head_end + 2], b"{}", "HTTPS POST body must be sent");
+                assert_eq!(
+                    &req[head_end..head_end + 2],
+                    b"{}",
+                    "HTTPS POST body must be sent"
+                );
                 let _ = ready_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 srv.shutdown();

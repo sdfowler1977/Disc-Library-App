@@ -1,29 +1,46 @@
-#[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)]
+mod disc_optical;
 pub use disc_library::overrides;
-#[allow(dead_code)] mod aacs;
+#[allow(dead_code)]
+mod aacs;
 pub use disc_library::pgs_subtitles;
-#[allow(dead_code)] mod disc;
-#[allow(dead_code)] mod bdmv_reader;
-#[allow(dead_code)] mod restoration;
+#[allow(dead_code)]
+mod bdmv_reader;
+#[allow(dead_code)]
+mod disc;
+#[allow(dead_code)]
+mod restoration;
 use restoration::Quality;
-mod detail;
-#[allow(dead_code)] mod mp4_mux;
-mod sr_engine;
-#[allow(dead_code)] mod temporal_vsr;
-#[allow(dead_code)] mod vsr_engine;
 mod accelerator;
+mod detail;
 mod frame_bench;
+#[allow(dead_code)]
+mod mp4_mux;
+mod sr_engine;
+#[allow(dead_code)]
+mod temporal_vsr;
+#[allow(dead_code)]
+mod vsr_engine;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
 // modules at this root; the worker itself does not call them.
-#[allow(dead_code)] mod memory_budget;
-#[allow(dead_code)] mod npu_scheduler;
-#[allow(dead_code)] mod accel_kernels;
-#[allow(dead_code)] mod grain_dither;
+#[allow(dead_code)]
+mod accel_kernels;
+#[allow(dead_code)]
+mod grain_dither;
+#[allow(dead_code)]
+mod memory_budget;
+#[allow(dead_code)]
+mod npu_scheduler;
 use disc_library::denoise_grain;
-#[allow(dead_code)] mod media_pipeline;
-#[allow(dead_code)] mod upscale_rust;
-#[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
-#[cfg(windows)] use restoration as quality;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod hw_encoder_tuning;
+#[allow(dead_code)]
+mod media_pipeline;
+#[allow(dead_code)]
+mod upscale_rust;
+#[cfg(windows)]
+use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};
 use serde_json::{json, Value as V};
@@ -118,25 +135,26 @@ fn probe(p: &Path) -> R<V> {
     )
 }
 fn worker_devices() -> Vec<V> {
-    accelerator::devices().into_iter().filter(|d| d["available"] == true).collect()
+    accelerator::devices()
+        .into_iter()
+        .filter(|d| d["available"] == true)
+        .collect()
 }
 
 static LANES: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-fn process(
-    task: &Task,
-    input: &Path,
-    dir: &Path,
-    params: &V,
-    weights: &Path,
-) -> R<()> {
+fn process(task: &Task, input: &Path, dir: &Path, params: &V, weights: &Path) -> R<()> {
     let mode = field(params, "engine")?;
     let quality = quality_request(params)?;
     let device = field(params, "device")?;
     // This thread handles one job. Its tile workers inherit the same device
     // without changing another job's settings or the process-wide defaults.
     disc_os_ffi::compute::JOB_DEVICE.set(Some(device.to_owned()));
-    let lane = LANES.lock().map_err(|_| "worker device lock unavailable")?
-        .entry(device.to_owned()).or_default().clone();
+    let lane = LANES
+        .lock()
+        .map_err(|_| "worker device lock unavailable")?
+        .entry(device.to_owned())
+        .or_default()
+        .clone();
     let _permit = loop {
         task.check()?;
         if let Ok(g) = lane.try_lock() {
@@ -260,15 +278,21 @@ fn process(
     let _ = mp4_mux::probe_mp4(&dest)?;
     fs::rename(dest, dir.join("result.mp4")).s()
 }
-fn quality_request(x:&V)->R<Quality>{
-    let value=|k:&str,d:&'static str|match x.get(k){None=>Ok(d),Some(v)=>v.as_str().ok_or("Expected a quality name")};
-    Quality::parse(value("bitrate","normal")?,value("cleanup","off")?)
+fn quality_request(x: &V) -> R<Quality> {
+    let value = |k: &str, d: &'static str| match x.get(k) {
+        None => Ok(d),
+        Some(v) => v.as_str().ok_or("Expected a quality name"),
+    };
+    Quality::parse(value("bitrate", "normal")?, value("cleanup", "off")?)
 }
-#[test] fn worker_quality_options(){
-    for b in restoration::RATES{for c in restoration::TEXTURES{
-        let q=quality_request(&json!({"bitrate":b,"cleanup":c})).unwrap();
-        assert_eq!((q.rate(),q.texture()),(b,c));
-    }}
+#[test]
+fn worker_quality_options() {
+    for b in restoration::RATES {
+        for c in restoration::TEXTURES {
+            let q = quality_request(&json!({"bitrate":b,"cleanup":c})).unwrap();
+            assert_eq!((q.rate(), q.texture()), (b, c));
+        }
+    }
     assert!(quality_request(&json!({"cleanup":false})).is_err());
     assert!(quality_request(&json!({"bitrate":"invalid"})).is_err());
 }
@@ -279,8 +303,10 @@ impl Node {
     fn begin(&self, x: &V) -> R<V> {
         let input = net::input(&self.root, field(x, "upload_id")?)?;
         let mode = field(x, "engine")?;
-        let quality=quality_request(x)?;
-        if !matches!(mode,"standard"|"adaptive"|"realesrgan"){return Err("Unknown engine".into())}
+        let quality = quality_request(x)?;
+        if !matches!(mode, "standard" | "adaptive" | "realesrgan") {
+            return Err("Unknown engine".into());
+        }
         if mode == "realesrgan" && !self.neural() && !ai_backend_configured() {
             return Err(
                 "Install general.safetensors beside disc-node or configure an AI backend".into(),
@@ -376,8 +402,14 @@ impl App for Node {
  ];
         for item in &mut tools {
             if let Some(field) = item["inputSchema"]["properties"].get_mut("device") {
-                field["enum"] = V::Array(worker_devices().into_iter().map(|d| d["id"].clone()).collect());
-                item["inputSchema"]["properties"]["engine"]["enum"] = json!(["standard", "adaptive", "realesrgan"]);
+                field["enum"] = V::Array(
+                    worker_devices()
+                        .into_iter()
+                        .map(|d| d["id"].clone())
+                        .collect(),
+                );
+                item["inputSchema"]["properties"]["engine"]["enum"] =
+                    json!(["standard", "adaptive", "realesrgan"]);
             }
         }
         tools
@@ -397,7 +429,11 @@ impl App for Node {
             "list_upscalers" | "get_configuration" => {
                 let neural = self.neural() || ai_backend_configured();
                 let devices = worker_devices();
-                let optional: Vec<_> = devices.iter().filter(|d| d["backend"] != "cpu").map(|d| &d["id"]).collect();
+                let optional: Vec<_> = devices
+                    .iter()
+                    .filter(|d| d["backend"] != "cpu")
+                    .map(|d| &d["id"])
+                    .collect();
                 Ok(
                     json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","devices":devices,"optional_devices":optional,"gpu_status":"See verified worker devices","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
                 )
@@ -429,33 +465,55 @@ impl App for Node {
     }
 }
 #[test]
-#[ignore="Use an isolated directory and an actual movie sample"]
-fn worker_roundtrip(){
-    let root=PathBuf::from(env::var_os("DISC_NODE_HOME").unwrap());
+#[ignore = "Use an isolated directory and an actual movie sample"]
+fn worker_roundtrip() {
+    let root = PathBuf::from(env::var_os("DISC_NODE_HOME").unwrap());
     fs::create_dir_all(root.join("jobs")).unwrap();
-    let node=Node{root:root.clone(),tasks:Mutex::new(BTreeMap::new()),weights:root.join("missing")};
-    let key=net::secret(&root.join("node.key")).unwrap();
-    let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let _server=net::listen(Arc::new(node),&key,port,None,false).unwrap();
-    let peer=root.join("local.peer");
-    fs::write(&peer,format!("127.0.0.1:{port}\n{key}\n")).unwrap();
-    let c=net::Client::load(&peer).unwrap();
-    let sample=PathBuf::from(env::var_os("DISC_LIBRARY_SAMPLE").unwrap());
-    let stop=AtomicBool::new(false);
-    for mode in ["standard","adaptive"]{
-        let out=root.join(format!("{mode}.mp4"));
-        c.render(&sample,&out,(640,360),mode,"cpu",Some(("high","balanced")),|_,_,_|Ok(()),&stop,&stop).unwrap();
-        let info=probe(&out).unwrap();
-        assert_eq!(info["width"],640);
-        assert_eq!(info["height"],360);
-        assert_eq!(info["audio"],"aac");
-        assert_eq!(info["video"],"h264");
+    let node = Node {
+        root: root.clone(),
+        tasks: Mutex::new(BTreeMap::new()),
+        weights: root.join("missing"),
+    };
+    let key = net::secret(&root.join("node.key")).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _server = net::listen(Arc::new(node), &key, port, None, false).unwrap();
+    let peer = root.join("local.peer");
+    fs::write(&peer, format!("127.0.0.1:{port}\n{key}\n")).unwrap();
+    let c = net::Client::load(&peer).unwrap();
+    let sample = PathBuf::from(env::var_os("DISC_LIBRARY_SAMPLE").unwrap());
+    let stop = AtomicBool::new(false);
+    for mode in ["standard", "adaptive"] {
+        let out = root.join(format!("{mode}.mp4"));
+        c.render(
+            &sample,
+            &out,
+            (640, 360),
+            mode,
+            "cpu",
+            Some(("high", "balanced")),
+            |_, _, _| Ok(()),
+            &stop,
+            &stop,
+        )
+        .unwrap();
+        let info = probe(&out).unwrap();
+        assert_eq!(info["width"], 640);
+        assert_eq!(info["height"], 360);
+        assert_eq!(info["audio"], "aac");
+        assert_eq!(info["video"], "h264");
     }
 }
 fn main() -> R<()> {
     overrides::apply_env_aliases();
     let args: Vec<_> = env::args().collect();
-    if args.iter().any(|arg| matches!(arg.as_str(), "--accel-probe" | "--accel-bench")) {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--accel-probe" | "--accel-bench"))
+    {
         println!("{}", frame_bench::cli(&args)?);
         return Ok(());
     }
@@ -479,7 +537,9 @@ fn main() -> R<()> {
             tasks.insert(id, j);
         }
     }
-    let bundled = env::current_exe().s()?.with_file_name("general.safetensors");
+    let bundled = env::current_exe()
+        .s()?
+        .with_file_name("general.safetensors");
     let node = Node {
         root,
         tasks: Mutex::new(tasks),
@@ -493,7 +553,11 @@ fn main() -> R<()> {
         },
     };
     let ip_str = overrides::resolve_node_ip(&extra).value;
-    let ip = if ip_str.is_empty() { None } else { Some(ip_str.parse().s()?) };
+    let ip = if ip_str.is_empty() {
+        None
+    } else {
+        Some(ip_str.parse().s()?)
+    };
     let _server = net::listen(
         Arc::new(node),
         &k,
@@ -517,11 +581,23 @@ mod node_alias_tests {
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFMPEG").map(|(_, v)| v), Some("C:\\neutral\\enc.exe".to_string()));
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_VLC").map(|(_, v)| v), Some("C:\\neutral\\reader.exe".to_string()));
-        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFPROBE").map(|(_, v)| v), Some("C:\\neutral\\probe.exe".to_string()));
+        assert_eq!(
+            overrides::engines_alias_value(&lines, "DISC_FFMPEG").map(|(_, v)| v),
+            Some("C:\\neutral\\enc.exe".to_string())
+        );
+        assert_eq!(
+            overrides::engines_alias_value(&lines, "DISC_VLC").map(|(_, v)| v),
+            Some("C:\\neutral\\reader.exe".to_string())
+        );
+        assert_eq!(
+            overrides::engines_alias_value(&lines, "DISC_FFPROBE").map(|(_, v)| v),
+            Some("C:\\neutral\\probe.exe".to_string())
+        );
         // Legacy-only files keep working.
         let legacy: Vec<String> = vec!["DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
-        assert_eq!(overrides::engines_alias_value(&legacy, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
+        assert_eq!(
+            overrides::engines_alias_value(&legacy, "DISC_FFMPEG"),
+            Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string()))
+        );
     }
 }

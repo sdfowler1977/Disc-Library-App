@@ -24,7 +24,13 @@ fn rate(num: u32, den: u32) -> FrameRate {
     FrameRate::new(num, den).expect("the check frame rate is valid")
 }
 
-fn make_source(frame_count: u64, num: u32, den: u32, gop_size: u64, first_keyframe: u64) -> SourceMedia {
+fn make_source(
+    frame_count: u64,
+    num: u32,
+    den: u32,
+    gop_size: u64,
+    first_keyframe: u64,
+) -> SourceMedia {
     SourceMedia::new(
         "check source",
         frame_count,
@@ -145,7 +151,13 @@ fn proxy_toggle_mapping_is_frame_across_rate_changes() {
             // The mapped proxy frame must hold the source frame's own
             // instant, checked independently of the module.
             assert!(
-                holds_instant(24, 1, mapping.media_frame, mapping.source_frame * 1001, 30_000),
+                holds_instant(
+                    24,
+                    1,
+                    mapping.media_frame,
+                    mapping.source_frame * 1001,
+                    30_000
+                ),
                 "proxy frame {} holds the instant of source frame {}",
                 mapping.media_frame,
                 mapping.source_frame
@@ -192,8 +204,9 @@ fn the_same_rate_mapping_is_the_identity_and_up_rates_stay_exact() {
     let source = make_source(1000, 24_000, 1001, 12, 0);
     let same = make_proxy(1000, 24_000, 1001);
     let edit = make_edit(&source, vec![kept(0, 1000)], Vec::new());
-    let mapper = ProxyToggleMapper::new(source.clone(), same, &edit, MediaSource::Proxy, Vec::new())
-        .expect("the mapper is valid");
+    let mapper =
+        ProxyToggleMapper::new(source.clone(), same, &edit, MediaSource::Proxy, Vec::new())
+            .expect("the mapper is valid");
     for output in [0u64, 1, 500, 999] {
         let mapping = mapper.map(output).expect("the mapping is in range");
         assert_eq!(mapping.media_frame, mapping.source_frame);
@@ -220,7 +233,11 @@ fn the_same_rate_mapping_is_the_identity_and_up_rates_stay_exact() {
             "the up-rate mapping of source frame {n} is exact"
         );
         assert!(holds_instant(
-            30_000, 1001, mapping.media_frame, n * 1001, 24_000
+            30_000,
+            1001,
+            mapping.media_frame,
+            n * 1001,
+            24_000
         ));
     }
 }
@@ -273,7 +290,13 @@ fn toggle_switches_take_effect_at_the_exact_output_frame() {
     assert!(beyond.is_err(), "a switch beyond the timeline is refused");
 
     // The proxy media that does not cover the edit is refused.
-    let short = ProxyToggleMapper::new(source.clone(), make_proxy(100, 24, 1), &edit, MediaSource::Original, Vec::new());
+    let short = ProxyToggleMapper::new(
+        source.clone(),
+        make_proxy(100, 24, 1),
+        &edit,
+        MediaSource::Original,
+        Vec::new(),
+    );
     assert!(short.is_err(), "a proxy shorter than the edit is refused");
 
     // The initial media serves every frame when no switch is set.
@@ -304,14 +327,16 @@ fn a_cut_on_gop_boundaries_is_pure_passthrough() {
     let edit = make_edit(&source, vec![kept(0, 60), kept(120, 240)], Vec::new());
     let plan = plan_segments(&source, &edit);
     assert_eq!(plan.segments.len(), 2);
-    assert_eq!(plan.reencode_frames, 0, "a cut on keyframes re-encodes nothing");
+    assert_eq!(
+        plan.reencode_frames, 0,
+        "a cut on keyframes re-encodes nothing"
+    );
     assert_eq!(plan.output_frames, 180);
     assert_eq!(plan.passthrough_frames, 180);
-    assert!(
-        plan.segments
-            .iter()
-            .all(|segment| segment.treatment == Treatment::Passthrough)
-    );
+    assert!(plan
+        .segments
+        .iter()
+        .all(|segment| segment.treatment == Treatment::Passthrough));
     assert_eq!(
         (plan.segments[0].source_start, plan.segments[0].source_end),
         (0, 60)
@@ -328,27 +353,20 @@ fn a_cut_on_gop_boundaries_is_pure_passthrough() {
     let edit = make_edit(&offset, vec![kept(0, 37), kept(112, 240)], Vec::new());
     let plan = plan_segments(&offset, &edit);
     assert_eq!(plan.reencode_frames, 0);
-    assert!(
-        plan.segments
-            .iter()
-            .all(|segment| segment.treatment == Treatment::Passthrough)
-    );
+    assert!(plan
+        .segments
+        .iter()
+        .all(|segment| segment.treatment == Treatment::Passthrough));
 
     // Measured keyframe positions behave the same.
-    let measured = make_explicit_source(
-        240,
-        24,
-        1,
-        (0..20u64).map(|k| 10 + 12 * k).collect(),
-    );
+    let measured = make_explicit_source(240, 24, 1, (0..20u64).map(|k| 10 + 12 * k).collect());
     let edit = make_edit(&measured, vec![kept(0, 34), kept(94, 240)], Vec::new());
     let plan = plan_segments(&measured, &edit);
     assert_eq!(plan.reencode_frames, 0);
-    assert!(
-        plan.segments
-            .iter()
-            .all(|segment| segment.treatment == Treatment::Passthrough)
-    );
+    assert!(plan
+        .segments
+        .iter()
+        .all(|segment| segment.treatment == Treatment::Passthrough));
 }
 
 #[test]
@@ -390,7 +408,10 @@ fn a_mid_gop_trim_reencodes_only_the_minimal_boundary_span() {
         (plan.segments[1].source_start, plan.segments[1].source_end),
         (130, 132)
     );
-    assert_eq!(reasons_of(&plan.segments[1]), vec![ReencodeReason::BoundaryAnchor]);
+    assert_eq!(
+        reasons_of(&plan.segments[1]),
+        vec![ReencodeReason::BoundaryAnchor]
+    );
     assert_eq!(plan.reencode_frames, 2, "the boundary span is minimal");
     assert_eq!(plan.segments[2].treatment, Treatment::Passthrough);
     assert_eq!(
@@ -403,12 +424,18 @@ fn a_mid_gop_trim_reencodes_only_the_minimal_boundary_span() {
     // No minimum span floors the re-encode.
     let edit = make_edit(&source, vec![kept(0, 100), kept(131, 240)], Vec::new());
     let plan = plan_segments(&source, &edit);
-    assert_eq!(plan.reencode_frames, 1, "a one-frame boundary span is not floored");
+    assert_eq!(
+        plan.reencode_frames, 1,
+        "a one-frame boundary span is not floored"
+    );
     assert_eq!(
         (plan.segments[1].source_start, plan.segments[1].source_end),
         (131, 132)
     );
-    assert_eq!(reasons_of(&plan.segments[1]), vec![ReencodeReason::BoundaryAnchor]);
+    assert_eq!(
+        reasons_of(&plan.segments[1]),
+        vec![ReencodeReason::BoundaryAnchor]
+    );
 
     // A tail trim at frame 105: the kept run starts on frame 0 and ends
     // mid-GOP; its frames reference only frames that stay, so nothing
@@ -452,13 +479,19 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
         (plan.segments[2].source_start, plan.segments[2].source_end),
         (96, 240)
     );
-    assert_eq!(plan.reencode_frames, 46, "the effect plus its GOP tail re-encode");
+    assert_eq!(
+        plan.reencode_frames, 46,
+        "the effect plus its GOP tail re-encode"
+    );
 
     // An effect that ends exactly on a keyframe carries no tail.
     let edit = make_edit(&source, vec![kept(0, 240)], vec![effect(60, 96, "color")]);
     let plan = plan_segments(&source, &edit);
     assert_eq!(plan.segments.len(), 3);
-    assert_eq!((plan.segments[1].source_start, plan.segments[1].source_end), (60, 96));
+    assert_eq!(
+        (plan.segments[1].source_start, plan.segments[1].source_end),
+        (60, 96)
+    );
     assert_eq!(
         plan.segments[1].effect_ranges,
         vec![EffectSpan { start: 60, end: 96 }]
@@ -466,7 +499,11 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
     assert_eq!(plan.reencode_frames, 36);
 
     // An effect that runs to the end of the media re-encodes to the end.
-    let edit = make_edit(&source, vec![kept(0, 240)], vec![effect(200, 240, "stabilize")]);
+    let edit = make_edit(
+        &source,
+        vec![kept(0, 240)],
+        vec![effect(200, 240, "stabilize")],
+    );
     let plan = plan_segments(&source, &edit);
     assert_eq!(plan.segments.len(), 2);
     assert_eq!(
@@ -484,7 +521,10 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
         (plan.segments[0].source_start, plan.segments[0].source_end),
         (5, 12)
     );
-    assert_eq!(reasons_of(&plan.segments[0]), vec![ReencodeReason::BoundaryAnchor]);
+    assert_eq!(
+        reasons_of(&plan.segments[0]),
+        vec![ReencodeReason::BoundaryAnchor]
+    );
     assert_eq!(plan.segments[1].treatment, Treatment::Passthrough);
     assert_eq!(
         (plan.segments[1].source_start, plan.segments[1].source_end),
@@ -494,7 +534,10 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
         (plan.segments[2].source_start, plan.segments[2].source_end),
         (50, 96)
     );
-    assert_eq!(reasons_of(&plan.segments[2]), vec![ReencodeReason::EffectCoverage]);
+    assert_eq!(
+        reasons_of(&plan.segments[2]),
+        vec![ReencodeReason::EffectCoverage]
+    );
     assert_eq!(plan.segments[3].treatment, Treatment::Passthrough);
 
     // Two overlapping effects merge into one re-encode run that carries
@@ -511,7 +554,10 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
     assert_eq!(reasons_of(affected), vec![ReencodeReason::EffectCoverage]);
     assert_eq!(
         affected.effect_ranges,
-        vec![EffectSpan { start: 50, end: 58 }, EffectSpan { start: 56, end: 70 }]
+        vec![
+            EffectSpan { start: 50, end: 58 },
+            EffectSpan { start: 56, end: 70 }
+        ]
     );
     assert_eq!(
         (plan.segments[2].source_start, plan.segments[2].source_end),
@@ -520,18 +566,28 @@ fn effect_ranges_reencode_their_span_and_the_gop_tail() {
 
     // An effect that starts before a kept run re-encodes the run's first
     // frames together with the boundary anchor, in canonical order.
-    let edit = make_edit(&source, vec![kept(100, 240)], vec![effect(50, 150, "denoise")]);
+    let edit = make_edit(
+        &source,
+        vec![kept(100, 240)],
+        vec![effect(50, 150, "denoise")],
+    );
     let plan = plan_segments(&source, &edit);
     assert_eq!(plan.segments.len(), 2);
     let affected = &plan.segments[0];
     assert_eq!((affected.source_start, affected.source_end), (100, 156));
     assert_eq!(
         reasons_of(affected),
-        vec![ReencodeReason::BoundaryAnchor, ReencodeReason::EffectCoverage]
+        vec![
+            ReencodeReason::BoundaryAnchor,
+            ReencodeReason::EffectCoverage
+        ]
     );
     assert_eq!(
         affected.effect_ranges,
-        vec![EffectSpan { start: 100, end: 150 }]
+        vec![EffectSpan {
+            start: 100,
+            end: 150
+        }]
     );
     assert_eq!(
         (plan.segments[1].source_start, plan.segments[1].source_end),
@@ -562,7 +618,10 @@ fn the_planner_imposes_no_artificial_segment_caps() {
         (plan.segments[0].source_start, plan.segments[0].source_end),
         (5, 12)
     );
-    assert_eq!(reasons_of(&plan.segments[0]), vec![ReencodeReason::BoundaryAnchor]);
+    assert_eq!(
+        reasons_of(&plan.segments[0]),
+        vec![ReencodeReason::BoundaryAnchor]
+    );
     assert_eq!(plan.segments[1].treatment, Treatment::Passthrough);
     assert_eq!(
         (plan.segments[1].source_start, plan.segments[1].source_end),
@@ -574,7 +633,10 @@ fn the_planner_imposes_no_artificial_segment_caps() {
     );
     let last = plan.segments.len() - 1;
     assert_eq!(
-        (plan.segments[last].source_start, plan.segments[last].source_end),
+        (
+            plan.segments[last].source_start,
+            plan.segments[last].source_end
+        ),
         (1_199_952, 1_199_975)
     );
     assert_eq!(plan.segments[last].treatment, Treatment::Passthrough);
@@ -587,7 +649,10 @@ fn the_planner_imposes_no_artificial_segment_caps() {
             segment.source_start >= previous_end,
             "the segments ascend without overlap"
         );
-        assert!(segment.source_end > segment.source_start, "every segment carries frames");
+        assert!(
+            segment.source_end > segment.source_start,
+            "every segment carries frames"
+        );
         previous_end = segment.source_end;
     }
     assert_eq!(plan.segments[0].source_start, 5);
@@ -596,7 +661,11 @@ fn the_planner_imposes_no_artificial_segment_caps() {
     // One unbroken run stays one segment however long it is.
     let full = make_edit(&source, vec![kept(0, 1_200_000)], Vec::new());
     let plan = plan_segments(&source, &full);
-    assert_eq!(plan.segments.len(), 1, "a long run is not split into chunks");
+    assert_eq!(
+        plan.segments.len(),
+        1,
+        "a long run is not split into chunks"
+    );
     assert_eq!(plan.segments[0].treatment, Treatment::Passthrough);
     assert_eq!(plan.output_frames, 1_200_000);
     assert_eq!(plan.passthrough_frames, 1_200_000);
@@ -610,7 +679,10 @@ fn the_workflow_ties_the_mapper_and_the_planner_together() {
     let workflow = ProxyWorkflow::new(source.clone(), proxy.clone(), edit.clone());
 
     let plan = workflow.render_plan();
-    assert_eq!(plan.reencode_frames, 53, "the boundary span plus the effect tail");
+    assert_eq!(
+        plan.reencode_frames, 53,
+        "the boundary span plus the effect tail"
+    );
     assert_eq!(plan.segments.len(), 4);
 
     let mapper = workflow
@@ -684,15 +756,7 @@ fn inputs_are_validated() {
     assert!(GopPlan::new_explicit(vec![10, 10, 20]).is_err());
     assert!(GopPlan::new_explicit(vec![20, 5]).is_err());
 
-    assert!(
-        SourceMedia::new(
-            "m",
-            0,
-            rate(24, 1),
-            GopPlan::new_regular(12, 0).unwrap()
-        )
-        .is_err()
-    );
+    assert!(SourceMedia::new("m", 0, rate(24, 1), GopPlan::new_regular(12, 0).unwrap()).is_err());
     assert!(
         SourceMedia::new(
             "m",
@@ -705,18 +769,40 @@ fn inputs_are_validated() {
     );
 
     let gop = GopPlan::new_regular(12, 0).unwrap();
-    assert!(
-        ProxyProfile::new("p", 0, 540, rate(24, 1), 100, gop.clone(), 4_000_000, "h264").is_err()
-    );
-    assert!(
-        ProxyProfile::new("p", 960, 0, rate(24, 1), 100, gop.clone(), 4_000_000, "h264").is_err()
-    );
-    assert!(
-        ProxyProfile::new("p", 960, 540, rate(24, 1), 0, gop.clone(), 4_000_000, "h264").is_err()
-    );
-    assert!(
-        ProxyProfile::new("p", 960, 540, rate(24, 1), 100, gop.clone(), 0, "h264").is_err()
-    );
+    assert!(ProxyProfile::new(
+        "p",
+        0,
+        540,
+        rate(24, 1),
+        100,
+        gop.clone(),
+        4_000_000,
+        "h264"
+    )
+    .is_err());
+    assert!(ProxyProfile::new(
+        "p",
+        960,
+        0,
+        rate(24, 1),
+        100,
+        gop.clone(),
+        4_000_000,
+        "h264"
+    )
+    .is_err());
+    assert!(ProxyProfile::new(
+        "p",
+        960,
+        540,
+        rate(24, 1),
+        0,
+        gop.clone(),
+        4_000_000,
+        "h264"
+    )
+    .is_err());
+    assert!(ProxyProfile::new("p", 960, 540, rate(24, 1), 100, gop.clone(), 0, "h264").is_err());
 
     let source = make_source(240, 24, 1, 12, 0);
     assert!(
@@ -755,7 +841,11 @@ fn the_plan_receipt_is_a_single_deterministic_line() {
     let second = plan_segments(&source, &edit);
     let receipt = first.receipt();
     assert!(!receipt.contains('\n'), "the receipt stays one line");
-    assert_eq!(receipt, second.receipt(), "the same inputs produce the same receipt");
+    assert_eq!(
+        receipt,
+        second.receipt(),
+        "the same inputs produce the same receipt"
+    );
     assert_eq!(
         receipt,
         "segment plan: 4 segments, 235 output frames, 182 passthrough frames, 53 re-encode frames"

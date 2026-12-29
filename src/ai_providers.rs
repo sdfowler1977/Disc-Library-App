@@ -236,9 +236,11 @@ impl OAuthToken {
             .ok_or("The token file has no access token")?;
         let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty());
         let token_type = v["token_type"].as_str().unwrap_or("Bearer").to_owned();
-        let expires_at = v["expires_at"]
-            .as_u64()
-            .or_else(|| v["expires_in"].as_u64().map(|secs| now().saturating_add(secs)));
+        let expires_at = v["expires_at"].as_u64().or_else(|| {
+            v["expires_in"]
+                .as_u64()
+                .map(|secs| now().saturating_add(secs))
+        });
         Ok(Self {
             access: Secret::new(access),
             refresh: refresh.map(Secret::new),
@@ -274,14 +276,8 @@ impl OAuthToken {
 /// How a peer is reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    Http {
-        url: String,
-        path: String,
-    },
-    Stdio {
-        program: String,
-        args: Vec<String>,
-    },
+    Http { url: String, path: String },
+    Stdio { program: String, args: Vec<String> },
 }
 
 /// The credential a peer needs.
@@ -786,9 +782,7 @@ fn string_at(value: &Value, path: &[&str]) -> Option<String> {
             other => other.get(*key)?,
         };
     }
-    node.as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    node.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
 
 fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
@@ -840,7 +834,9 @@ fn split_url(url: &str) -> R<(String, String, u16, String)> {
     };
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            let port = port.parse::<u16>().map_err(|_| "The endpoint port is not valid")?;
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| "The endpoint port is not valid")?;
             (host.to_owned(), port)
         }
         _ => (
@@ -970,10 +966,10 @@ fn http_call_cancellable(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    socket.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
     socket
-        .write_all(&request.body)
+        .write_all(head.as_bytes())
         .map_err(|e| e.to_string())?;
+    socket.write_all(&request.body).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let deadline = Instant::now() + PEER_TIMEOUT;
@@ -992,7 +988,12 @@ fn http_call_cancellable(
         match socket.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
                 continue;
             }
             Err(e) => return Err(e.to_string()),
@@ -1034,9 +1035,7 @@ impl Transport for StdioTransport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
         let program = match &provider.endpoint {
             Endpoint::Stdio { program, .. } => program.as_str(),
-            Endpoint::Http { .. } => {
-                return Err("This peer is reached over the network".into())
-            }
+            Endpoint::Http { .. } => return Err("This peer is reached over the network".into()),
         };
         let envelope = request
             .envelope
@@ -1045,9 +1044,7 @@ impl Transport for StdioTransport {
         crate::net::in_process(&envelope)
             .map(|answer| answer.to_string().into_bytes())
             .ok_or_else(|| {
-                format!(
-                    "The product's engine is not running to answer the local peer {program}"
-                )
+                format!("The product's engine is not running to answer the local peer {program}")
             })
     }
 }
@@ -1166,10 +1163,7 @@ impl Registry {
             .providers
             .iter()
             .filter(|p| {
-                p.enabled
-                    && p.supports(need)
-                    && p.negotiate().is_some()
-                    && p.transport_ready()
+                p.enabled && p.supports(need) && p.negotiate().is_some() && p.transport_ready()
             })
             .collect();
         found.sort_by_key(|p| {
@@ -1371,8 +1365,8 @@ fn parse_provider(value: &Value, base: &Path) -> R<Provider> {
             let mut caps = Vec::new();
             for item in items {
                 let name = item.as_str().unwrap_or("");
-                let capability = Capability::parse(name)
-                    .ok_or_else(|| format!("Unknown capability {name}"))?;
+                let capability =
+                    Capability::parse(name).ok_or_else(|| format!("Unknown capability {name}"))?;
                 if !caps.contains(&capability) {
                     caps.push(capability);
                 }
@@ -1425,7 +1419,9 @@ fn parse_auth(value: &Value, base: &Path) -> R<Auth> {
         return Ok(Auth::ApiKey(secret));
     }
     if let Some(token) = value["token"].as_object() {
-        return Ok(Auth::OAuth(OAuthToken::parse(&Value::Object(token.clone()))?));
+        return Ok(Auth::OAuth(OAuthToken::parse(&Value::Object(
+            token.clone(),
+        ))?));
     }
     if let Some(file) = value["token_file"].as_str().filter(|s| !s.is_empty()) {
         let path = base.join(file);
@@ -1503,9 +1499,10 @@ pub fn refresh_token_cancellable(
     let request = Request {
         verb: "POST".to_owned(),
         path: String::new(),
-        headers: vec![
-            ("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned()),
-        ],
+        headers: vec![(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        )],
         body: body.into_bytes(),
         envelope: None,
     };
@@ -1574,11 +1571,7 @@ fn write_atomic_secret(path: &Path, bytes: &[u8]) -> R<()> {
 /// either the provider's external `token_file` or its inline `token` object in
 /// `providers.json`) so rotating single-use refresh tokens survive across
 /// subsequent requests and process restarts.
-pub fn persist_oauth_token(
-    config_path: &Path,
-    provider_id: &str,
-    fresh: &OAuthToken,
-) -> R<()> {
+pub fn persist_oauth_token(config_path: &Path, provider_id: &str, fresh: &OAuthToken) -> R<()> {
     let _guard = PROVIDERS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1592,7 +1585,12 @@ pub fn persist_oauth_token(
     let entry = providers
         .iter_mut()
         .find(|item| item["id"].as_str() == Some(provider_id))
-        .ok_or_else(|| format!("Provider {provider_id} is not present in {}", config_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "Provider {provider_id} is not present in {}",
+                config_path.display()
+            )
+        })?;
     let base = config_path.parent().unwrap_or_else(|| Path::new("."));
     if let Some(file) = entry["token_file"]
         .as_str()
@@ -1600,8 +1598,7 @@ pub fn persist_oauth_token(
         .map(String::from)
     {
         let token_path = base.join(file);
-        let serialized = serde_json::to_vec_pretty(&fresh.to_json())
-            .map_err(|e| e.to_string())?;
+        let serialized = serde_json::to_vec_pretty(&fresh.to_json()).map_err(|e| e.to_string())?;
         return write_atomic_secret(&token_path, &serialized);
     }
     entry["token"] = fresh.to_json();
@@ -1670,13 +1667,7 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
     }
     if let Some(question) = question {
         return Some(ask_peer(
-            &registry,
-            config,
-            capability,
-            &question,
-            context,
-            tool,
-            session,
+            &registry, config, capability, &question, context, tool, session,
         ));
     }
     if refresh {
@@ -1965,8 +1956,8 @@ pub fn answer_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
     use std::net::{Shutdown, TcpListener};
+    use std::thread;
 
     fn provider(id: &str, kind: ProviderKind, url: &str, caps: &[Capability]) -> Provider {
         Provider {
@@ -2064,13 +2055,29 @@ mod tests {
     #[test]
     fn selection_is_stable_for_the_same_registry() {
         let registry = registry(vec![
-            provider("a", ProviderKind::Chat, "http://127.0.0.1:9000", &[Capability::Text]),
-            provider("b", ProviderKind::Mcp, "http://127.0.0.1:9001", &[Capability::ToolUse]),
+            provider(
+                "a",
+                ProviderKind::Chat,
+                "http://127.0.0.1:9000",
+                &[Capability::Text],
+            ),
+            provider(
+                "b",
+                ProviderKind::Mcp,
+                "http://127.0.0.1:9001",
+                &[Capability::ToolUse],
+            ),
         ]);
-        let first = registry.select(Capability::Text).provider_id().map(String::from);
+        let first = registry
+            .select(Capability::Text)
+            .provider_id()
+            .map(String::from);
         for _ in 0..8 {
             assert_eq!(
-                registry.select(Capability::Text).provider_id().map(String::from),
+                registry
+                    .select(Capability::Text)
+                    .provider_id()
+                    .map(String::from),
                 first
             );
         }
@@ -2322,7 +2329,10 @@ mod tests {
         );
         assert_eq!(registry.providers[1].auth.kind(), "oauth");
         assert_eq!(registry.providers[2].model.as_deref(), Some("local-model"));
-        assert_eq!(registry.providers[3].negotiate().as_deref(), Some("2025-06-18"));
+        assert_eq!(
+            registry.providers[3].negotiate().as_deref(),
+            Some("2025-06-18")
+        );
         assert_eq!(registry.providers[5].negotiate().as_deref(), Some("0.2"));
         assert!(registry.select(Capability::Text).is_ready());
         assert!(registry.select(Capability::ToolUse).is_ready());
@@ -2354,7 +2364,10 @@ mod tests {
         std::fs::write(dir.join("key"), "secret-value").unwrap();
         let text = r#"{"providers":[{"id":"x","kind":"api-key","url":"http://127.0.0.1:1","key_file":"key"}]}"#;
         let registry = Registry::parse(text, &dir).unwrap();
-        assert_eq!(registry.providers[0].auth.bearer().as_deref(), Some("secret-value"));
+        assert_eq!(
+            registry.providers[0].auth.bearer().as_deref(),
+            Some("secret-value")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2641,7 +2654,10 @@ mod tests {
                         } else if first_line.starts_with("POST /prompt ") {
                             let expected_auth = format!("Authorization: Bearer {active_access}");
                             if req.contains(&expected_auth) {
-                                ("200 OK", json!({"text": format!("ok-{active_access}")}).to_string())
+                                (
+                                    "200 OK",
+                                    json!({"text": format!("ok-{active_access}")}).to_string(),
+                                )
                             } else {
                                 ("401 Unauthorized", r#"{"error":"stale_token"}"#.to_owned())
                             }
@@ -2689,7 +2705,8 @@ mod tests {
         assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
 
         // Verify refreshed rotating tokens were persisted atomically back to providers.json.
-        let disk1: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let disk1: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(disk1["providers"][0]["token"]["access_token"], "access-2");
         assert_eq!(disk1["providers"][0]["token"]["refresh_token"], "refresh-2");
 
@@ -2702,12 +2719,17 @@ mod tests {
         // Force expiration again -> must rotate using persisted refresh-2 -> access-3 / refresh-3.
         let mut expired_again = disk1;
         expired_again["providers"][0]["token"]["expires_at"] = json!(10);
-        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&expired_again).unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&expired_again).unwrap(),
+        )
+        .unwrap();
         let reg3 = Registry::read(&cfg_path).unwrap();
         let ans3 = answer_cancellable(&reg3, Some(&cfg_path), "hello3", "", None, &never).unwrap();
         assert_eq!(ans3, "ok-access-3");
         assert_eq!(refresh_count.load(Ordering::Relaxed), 2);
-        let disk3: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let disk3: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(disk3["providers"][0]["token"]["access_token"], "access-3");
         assert_eq!(disk3["providers"][0]["token"]["refresh_token"], "refresh-3");
 

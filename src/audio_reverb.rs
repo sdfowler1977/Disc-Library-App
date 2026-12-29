@@ -591,7 +591,8 @@ fn diffusion_stages(diffusion: f64) -> usize {
 /// The number of early-reflection taps a diffusion asks for.
 fn diffusion_taps(diffusion: f64) -> usize {
     let diffusion = diffusion.clamp(0.0, 1.0);
-    let taps = MIN_EARLY_TAPS + ((MAX_EARLY_TAPS - MIN_EARLY_TAPS) as f64 * diffusion).round() as usize;
+    let taps =
+        MIN_EARLY_TAPS + ((MAX_EARLY_TAPS - MIN_EARLY_TAPS) as f64 * diffusion).round() as usize;
     taps.clamp(MIN_EARLY_TAPS, MAX_EARLY_TAPS)
 }
 
@@ -629,7 +630,11 @@ fn build_channel(rate: u32, config: &ReverbConfig, channel_index: usize) -> Chan
 /// Every tap is built; the diffusion decides how many of them run. A room
 /// with few taps answers with distinct echoes, a diffuse room with many
 /// answers with a dense cluster.
-fn build_early_reflections(rate: u32, config: &ReverbConfig, channel_index: usize) -> Vec<(usize, f64)> {
+fn build_early_reflections(
+    rate: u32,
+    config: &ReverbConfig,
+    channel_index: usize,
+) -> Vec<(usize, f64)> {
     let size_scale = 0.6 + 0.8 * config.room_size;
     let (stretch, trim) = match channel_index {
         0 => (1.0, 1.0),
@@ -643,7 +648,8 @@ fn build_early_reflections(rate: u32, config: &ReverbConfig, channel_index: usiz
         .iter()
         .zip(EARLY_GAINS.iter())
         .map(|(&milliseconds, &gain)| {
-            let delay = (((milliseconds * size_scale * stretch) / 1000.0) * f64::from(rate)).round();
+            let delay =
+                (((milliseconds * size_scale * stretch) / 1000.0) * f64::from(rate)).round();
             (delay.max(1.0) as usize, gain * trim)
         })
         .collect()
@@ -972,8 +978,7 @@ impl StreamConvolution {
                     self.future[q + index] += self.scratch_re[index];
                 }
                 let out_take = take.min(output.len().saturating_sub(written));
-                output[written..written + out_take]
-                    .copy_from_slice(&self.future[q..q + out_take]);
+                output[written..written + out_take].copy_from_slice(&self.future[q..q + out_take]);
                 written += take;
                 self.cur_block.extend_from_slice(sub);
                 if self.cur_block.len() == self.block {
@@ -1214,7 +1219,11 @@ fn reserve_for_policy(
 }
 
 /// Estimate the memory footprint of one channel's algorithmic delay network.
-fn estimated_algorithmic_channel_bytes(rate: u32, config: &ReverbConfig, channel_index: usize) -> u64 {
+fn estimated_algorithmic_channel_bytes(
+    rate: u32,
+    config: &ReverbConfig,
+    channel_index: usize,
+) -> u64 {
     let rate_scale = f64::from(rate) / 44_100.0;
     let size_scale = 0.7 + 0.5 * config.room_size;
     let spread = (STEREO_SPREAD as f64 * rate_scale).round() as usize;
@@ -1316,9 +1325,8 @@ impl ReverbChain {
         let channels = channels.max(1);
         let mut response: Option<Vec<Vec<f64>>> = None;
         if config.engine == Engine::Convolution {
-            let impulse = impulse.ok_or_else(|| {
-                "The convolution engine needs an impulse response".to_string()
-            })?;
+            let impulse = impulse
+                .ok_or_else(|| "The convolution engine needs an impulse response".to_string())?;
             response = Some(impulse_response_channels(impulse, rate)?);
         }
         let mut chain = Self {
@@ -1447,10 +1455,7 @@ impl ReverbChain {
                 .collect::<Vec<DelayLine>>();
             let early_gains = taps.iter().map(|(_, gain)| *gain).collect::<Vec<f64>>();
             let (network, convolution) = match config.engine {
-                Engine::Algorithmic => (
-                    Some(build_channel(self.rate, &config, index)),
-                    None,
-                ),
+                Engine::Algorithmic => (Some(build_channel(self.rate, &config, index)), None),
                 Engine::Convolution => {
                     let response = self.impulse.as_ref().ok_or_else(|| {
                         "The convolution engine needs an impulse response".to_string()
@@ -1769,11 +1774,7 @@ fn impulse_response_channels(impulse: &Soundtrack, rate: u32) -> R<Vec<Vec<f64>>
     let channels = impulse.channels.max(1);
     let mut out = Vec::with_capacity(channels);
     for index in 0..channels {
-        let raw: Vec<f64> = impulse
-            .channel(index)
-            .into_iter()
-            .map(f64::from)
-            .collect();
+        let raw: Vec<f64> = impulse.channel(index).into_iter().map(f64::from).collect();
         out.push(resample_impulse_channel(&raw, impulse.sample_rate, rate)?);
     }
     Ok(out)
@@ -1910,7 +1911,8 @@ impl ReverbMonitor {
             .and_then(|v| v.checked_add(chain_bytes))
             .ok_or_else(|| "Live room memory accounting overflow".to_string())?;
         let lease = reserve_for_policy(policy, total_bytes, "live reverb monitor")?;
-        let chain = ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
+        let chain =
+            ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
         let sink = AudioOutputSink::open(rate, allow_hardware);
         let owned = named_fields(config);
         let mut pcm = Vec::new();
@@ -2172,9 +2174,8 @@ fn estimate_chain_bytes(
             Ok(total)
         }
         Engine::Convolution => {
-            let impulse = impulse.ok_or_else(|| {
-                "The convolution engine needs an impulse response".to_string()
-            })?;
+            let impulse = impulse
+                .ok_or_else(|| "The convolution engine needs an impulse response".to_string())?;
             let src_frames = impulse.frames();
             if src_frames == 0 {
                 return Err("The impulse response carries no frames".to_string());
@@ -2253,9 +2254,8 @@ pub fn apply_with_policy(
     let expected_tail = match config.engine {
         Engine::Algorithmic => 0,
         Engine::Convolution => {
-            let imp = impulse.ok_or_else(|| {
-                "The convolution engine needs an impulse response".to_string()
-            })?;
+            let imp = impulse
+                .ok_or_else(|| "The convolution engine needs an impulse response".to_string())?;
             if imp.frames() == 0 {
                 return Err("The impulse response carries no frames".to_string());
             }
@@ -2293,7 +2293,8 @@ pub fn apply_with_policy(
     let _lease = reserve_for_policy(policy, working_bytes, "offline reverb render")?;
 
     let channel_workers = workers.max(1).clamp(1, channels);
-    let mut chain = ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
+    let mut chain =
+        ReverbChain::new_with_workers(rate, channels, config, impulse, channel_workers)?;
     let tail = chain.tail_frames();
     debug_assert_eq!(tail, expected_tail);
 
@@ -2304,9 +2305,7 @@ pub fn apply_with_policy(
 
     let window = ((MEASURE_WINDOW_SECONDS * f64::from(rate)).round() as usize).max(1);
     let num_windows = out_frames / window;
-    let mut window_sq: Vec<Vec<f64>> = (0..channels)
-        .map(|_| vec![0.0f64; num_windows])
-        .collect();
+    let mut window_sq: Vec<Vec<f64>> = (0..channels).map(|_| vec![0.0f64; num_windows]).collect();
 
     // Process independent channels in parallel across `channel_workers`
     // threads using the exact same `StreamRoom` chunked path as `ReverbChain`,
@@ -2558,7 +2557,9 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                 } else if value < 0.0 {
                     Err(format!("{key} carries {value}, which is negative"))
                 } else if value.fract() != 0.0 {
-                    Err(format!("{key} carries {value}, which is not a whole number"))
+                    Err(format!(
+                        "{key} carries {value}, which is not a whole number"
+                    ))
                 } else {
                     Ok(Some(value as u64))
                 }
@@ -2859,8 +2860,9 @@ fn request_of(input: &Value) -> R<Request> {
     let name_template = text_of(input, "name_template")?.unwrap_or_else(|| "{name}".to_owned());
     let bitrate_kbps = count_of(input, "bitrate_kbps")?.unwrap_or(192) as u32;
     let workers = match count_of(input, "workers")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("workers carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("workers carries {value}, which exceeds host addressable range")
+        })?,
         None => 0,
     };
     let resource_mode = match text_of(input, "resource_mode")? {
@@ -3092,7 +3094,9 @@ fn process_source(
             )
         })?;
     }
-    let bytes = std::fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(output)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     let document = json!({
         "source": source.display().to_string(),
         "output": output.display().to_string(),
@@ -3180,10 +3184,7 @@ fn run_batch(
         match result {
             Some(Ok(value)) => out.push(value),
             Some(Err(error)) => {
-                return Err(format!(
-                    "{}: {error}",
-                    request.sources[index].display()
-                ))
+                return Err(format!("{}: {error}", request.sources[index].display()))
             }
             None => return Err("a reverb worker produced no result".to_string()),
         }
@@ -3390,7 +3391,11 @@ mod tests {
         convolution.process(&signal, &mut fast);
         let mut tail = vec![0.0f64; impulse.len() - 1];
         let flushed = convolution.flush(&mut tail);
-        assert_eq!(flushed, impulse.len() - 1, "the tail is as long as the response");
+        assert_eq!(
+            flushed,
+            impulse.len() - 1,
+            "the tail is as long as the response"
+        );
         fast.extend_from_slice(&tail);
         for index in 0..signal.len() + impulse.len() - 1 {
             let mut expected = 0.0;
@@ -3590,11 +3595,8 @@ mod tests {
             .as_array()
             .expect("the operation declares fields");
         assert!(!specs.is_empty(), "the operation declares fields");
-        let entry = crate::operation_contract::tool(
-            "audio_reverb",
-            "Room acoustics and reverb",
-            "{}",
-        );
+        let entry =
+            crate::operation_contract::tool("audio_reverb", "Room acoustics and reverb", "{}");
         let fields = entry["inputSchema"]["properties"]
             .as_object()
             .expect("the request table publishes properties");
@@ -3606,10 +3608,7 @@ mod tests {
             );
         }
         for key in FIELDS {
-            assert!(
-                fields.contains_key(*key),
-                "the request table rejects {key}"
-            );
+            assert!(fields.contains_key(*key), "the request table rejects {key}");
         }
     }
 
@@ -3749,7 +3748,10 @@ mod tests {
         let short_ring = tail[8_192..]
             .iter()
             .fold(0.0f64, |peak, value| peak.max(value.abs()));
-        assert!(short_ring > 0.0, "the tail is still ringing after the change");
+        assert!(
+            short_ring > 0.0,
+            "the tail is still ringing after the change"
+        );
         assert!(
             short_ring < long_ring,
             "the shorter decay rings down faster: {short_ring} against {long_ring}"
@@ -3841,7 +3843,10 @@ mod tests {
         high_samples[960] = 1.0;
         let high_ir = Soundtrack::new(high_rate, 1, high_samples);
         let (rendered_dn, _) = apply(&programme, &config, Some(&high_ir)).unwrap();
-        assert_eq!(rendered_dn.frames(), programme.frames() + expected_ir_frames - 1);
+        assert_eq!(
+            rendered_dn.frames(),
+            programme.frames() + expected_ir_frames - 1
+        );
         let peak_idx_dn = rendered_dn
             .samples
             .iter()
@@ -3890,7 +3895,13 @@ mod tests {
         // Multi-partition impulse (> STREAM_CHUNK_FRAMES) is expensive for O(N*M)
         // direct sum, so test a 5,000-sample sparse impulse where direct sum is O(N*K).
         let mut impulse = vec![0.0f64; 5_000];
-        let taps = [(0usize, 0.8), (17, -0.4), (4_095, 0.35), (4_096, -0.25), (4_999, 0.5)];
+        let taps = [
+            (0usize, 0.8),
+            (17, -0.4),
+            (4_095, 0.35),
+            (4_096, -0.25),
+            (4_999, 0.5),
+        ];
         for &(pos, gain) in &taps {
             impulse[pos] = gain;
         }
@@ -4027,7 +4038,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_apply_enforces_memory_budget_and_per_request_override_without_mutating_global_state() {
+    fn offline_apply_enforces_memory_budget_and_per_request_override_without_mutating_global_state()
+    {
         let rate = 48_000u32;
         let programme = tone(0.5, rate, 2, 440.0);
         let config = ReverbConfig {
@@ -4059,9 +4071,8 @@ mod tests {
             0,
             crate::memory_budget::Ceiling::Bytes(64 * 1024),
         );
-        let (_, yolo_report) =
-            apply_with_policy(&programme, &config, None, &yolo_over_tight, 2)
-                .expect("per-request YOLO override lifts software ceiling");
+        let (_, yolo_report) = apply_with_policy(&programme, &config, None, &yolo_over_tight, 2)
+            .expect("per-request YOLO override lifts software ceiling");
         assert_eq!(yolo_report.resource_mode, "yolo");
         assert!(yolo_report.memory_budget_bytes > 64 * 1024);
 
@@ -4079,17 +4090,10 @@ mod tests {
         );
 
         // Live monitor also enforces a tight Standard ceiling and lifts it in YOLO.
-        let mon_err = ReverbMonitor::new_with_policy(
-            rate,
-            2,
-            &config,
-            None,
-            false,
-            &tight_standard,
-            2,
-        )
-        .err()
-        .expect("tight Standard ceiling must refuse live monitor");
+        let mon_err =
+            ReverbMonitor::new_with_policy(rate, 2, &config, None, false, &tight_standard, 2)
+                .err()
+                .expect("tight Standard ceiling must refuse live monitor");
         assert!(mon_err.contains("standard"), "{mon_err}");
         let mut mon_yolo =
             ReverbMonitor::new_with_policy(rate, 2, &config, None, false, &yolo_over_tight, 2)
@@ -4149,8 +4153,10 @@ mod tests {
         assert_eq!(serial_conv.samples, par_conv.samples);
 
         // Streaming ReverbChain::process and flush: workers=1 vs workers=4
-        let mut chain1 = ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 1).unwrap();
-        let mut chain4 = ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 4).unwrap();
+        let mut chain1 =
+            ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 1).unwrap();
+        let mut chain4 =
+            ReverbChain::new_with_workers(rate, channels, &conv_cfg, Some(&impulse), 4).unwrap();
         let mut blk1: Vec<f64> = programme.samples.iter().map(|&s| f64::from(s)).collect();
         let mut blk4 = blk1.clone();
         chain1.process(&mut blk1).unwrap();

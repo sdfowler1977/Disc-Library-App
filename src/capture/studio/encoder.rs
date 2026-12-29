@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::super::analysis::AudioChunk;
-use super::super::config::{StudioSettings, EncoderPreference};
+use super::super::config::{EncoderPreference, StudioSettings};
 use super::super::frame::R;
 
 use crate::hw_encoder_tuning::{
@@ -38,8 +38,7 @@ use crate::hw_encoder_tuning::{
 /// asks the machine for the best profile its writer can take and hands the
 /// picture over in the format that profile names, which is what keeps the
 /// receipt true.
-const PATH_CODECS: &[VideoCodec] =
-    &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+const PATH_CODECS: &[VideoCodec] = &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
 
 /// The depth the studio's own picture paths carry.
 const PATH_DEPTH: u32 = 10;
@@ -484,7 +483,8 @@ impl Packetizer {
         // caller allows, measured in both frames and presentation time.
         let bound = key_interval_seconds.saturating_mul(config.fps);
         let key_interval_frames = config.profile.keyframe_interval_frames.min(bound).max(1);
-        let profile_ms = (u64::from(key_interval_frames) * 1000 / u64::from(config.fps.max(1))).max(1);
+        let profile_ms =
+            (u64::from(key_interval_frames) * 1000 / u64::from(config.fps.max(1))).max(1);
         let key_interval_ms = u64::from(key_interval_seconds)
             .saturating_mul(1000)
             .min(profile_ms)
@@ -693,9 +693,10 @@ pub struct PacketFile {
 
 /// Read a packet file back, the round-trip half of [`PacketFileSink`].
 pub fn read_packet_file(path: &Path) -> R<PacketFile> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("Could not read the packet file: {e}"))?;
-    if bytes.len() < PACKET_FILE_MAGIC.len() || &bytes[..PACKET_FILE_MAGIC.len()] != PACKET_FILE_MAGIC {
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read the packet file: {e}"))?;
+    if bytes.len() < PACKET_FILE_MAGIC.len()
+        || &bytes[..PACKET_FILE_MAGIC.len()] != PACKET_FILE_MAGIC
+    {
         return Err("The file is not a capture packet file".into());
     }
     let mut index = PACKET_FILE_MAGIC.len();
@@ -757,8 +758,8 @@ impl PacketSink for MemorySink {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::super::config::StudioSettings;
+    use super::*;
 
     fn config() -> EncoderConfig {
         EncoderConfig::from_settings(&StudioSettings::default(), 1_920, 1_080).unwrap()
@@ -826,7 +827,10 @@ mod tests {
         assert_eq!(receipt.codec, config.profile.codec);
         assert_eq!(receipt.pixel_format, config.profile.pixel_format);
         assert_eq!(receipt.bit_depth, config.profile.bit_depth);
-        assert_eq!(receipt.bitrate_kbps, config.profile.rate.target_bitrate_kbps);
+        assert_eq!(
+            receipt.bitrate_kbps,
+            config.profile.rate.target_bitrate_kbps
+        );
         assert_eq!(receipt.rate_control, config.profile.rate.mode);
         // The recording states what it holds.
         let announcement = config.announcement();
@@ -942,9 +946,7 @@ mod tests {
         // Four luma samples and one chroma pair, four two zero.
         let nv12 = vec![0u8, 16, 64, 128, 32, 32];
         let mut picture = Vec::new();
-        profile
-            .prepare_picture(&nv12, 2, 2, &mut picture)
-            .unwrap();
+        profile.prepare_picture(&nv12, 2, 2, &mut picture).unwrap();
         // Every sample keeps its value and is placed in the top of a
         // sixteen bit word, which is where the format keeps it.
         let words: Vec<u16> = picture
@@ -972,9 +974,7 @@ mod tests {
         profile.bit_depth = 8;
         let nv12 = vec![0u8, 16, 64, 128, 32, 32];
         let mut picture = Vec::new();
-        profile
-            .prepare_picture(&nv12, 2, 2, &mut picture)
-            .unwrap();
+        profile.prepare_picture(&nv12, 2, 2, &mut picture).unwrap();
         assert_eq!(picture, nv12);
     }
 
@@ -994,7 +994,10 @@ mod tests {
                 "frame {index}"
             );
         }
-        assert_eq!(packetizer.next_video(66 + 59 * 33).unwrap(), PacketKind::KeyFrame);
+        assert_eq!(
+            packetizer.next_video(66 + 59 * 33).unwrap(),
+            PacketKind::KeyFrame
+        );
     }
 
     #[test]
@@ -1011,7 +1014,10 @@ mod tests {
                 "frame {index}"
             );
         }
-        assert_eq!(packetizer.next_video(66 + 29 * 33).unwrap(), PacketKind::KeyFrame);
+        assert_eq!(
+            packetizer.next_video(66 + 29 * 33).unwrap(),
+            PacketKind::KeyFrame
+        );
     }
 
     #[test]
@@ -1086,7 +1092,10 @@ mod tests {
                 "frame {i}"
             );
         }
-        assert_eq!(packetizer.next_video(66 + 59 * 33).unwrap(), PacketKind::KeyFrame);
+        assert_eq!(
+            packetizer.next_video(66 + 59 * 33).unwrap(),
+            PacketKind::KeyFrame
+        );
         assert_eq!(packetizer.video_packet_count(), 62);
         // Timestamps must only advance, on video and on audio alike.
         assert!(packetizer.next_video(66 + 59 * 33).is_err());
@@ -1214,7 +1223,9 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::write(&path, b"not a packet file at all, friend").unwrap();
-        assert!(read_packet_file(&path).unwrap_err().contains("not a capture packet file"));
+        assert!(read_packet_file(&path)
+            .unwrap_err()
+            .contains("not a capture packet file"));
         // A valid header with a truncated payload is caught.
         let mut bytes = PACKET_FILE_MAGIC.to_vec();
         bytes.extend_from_slice(&0u32.to_le_bytes());

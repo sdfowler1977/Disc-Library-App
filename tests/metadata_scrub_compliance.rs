@@ -34,58 +34,59 @@ use std::path::Path;
 // The encoder module reads the compute-thread resolution from the settings
 // resolver module, so the real resolver is pulled in by path as well; it
 // carries no crate:: references of its own.
-#[path = "../src/overrides.rs"]
-pub mod overrides;
-#[path = "../src/media_pipeline/types.rs"]
-mod types;
-#[path = "../src/media_pipeline/metadata.rs"]
-mod metadata;
-#[path = "../src/media_pipeline/compute.rs"]
-mod compute;
-#[path = "../src/media_pipeline/h264_cabac.rs"]
-mod h264_cabac;
-#[path = "../src/media_pipeline/h264_deblock.rs"]
-mod h264_deblock;
-#[path = "../src/media_pipeline/h264.rs"]
-mod h264;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+mod av1;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_cdf.rs"]
 mod av1_cdf;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_dsp.rs"]
 mod av1_dsp;
-#[allow(dead_code)]
-#[path = "../src/media_pipeline/av1.rs"]
-mod av1;
+#[path = "../src/media_pipeline/compute.rs"]
+mod compute;
+#[path = "../src/media_pipeline/h264.rs"]
+mod h264;
+#[path = "../src/media_pipeline/h264_cabac.rs"]
+mod h264_cabac;
+#[path = "../src/media_pipeline/h264_deblock.rs"]
+mod h264_deblock;
+#[path = "../src/media_pipeline/metadata.rs"]
+mod metadata;
+#[path = "../src/overrides.rs"]
+pub mod overrides;
+#[path = "../src/media_pipeline/types.rs"]
+mod types;
 // The hardware decoder travels with the analysis module it serves; this
 // harness exercises the analysis path, so the dead-code lint is scoped off
 // for this compilation of it.
+#[path = "../src/media_pipeline/ac3.rs"]
+mod ac3;
+#[path = "../src/media_pipeline/analysis.rs"]
+mod analysis;
+#[path = "../src/media_pipeline/containers.rs"]
+mod containers;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/hardware_decode.rs"]
 mod hardware_decode;
-#[path = "../src/media_pipeline/mp4.rs"]
-mod mp4;
-#[path = "../src/media_pipeline/mp2.rs"]
-mod mp2;
-#[path = "../src/media_pipeline/mpeg2.rs"]
-mod mpeg2;
-#[path = "../src/media_pipeline/ac3.rs"]
-mod ac3;
 #[path = "../src/media_pipeline/legacy.rs"]
 mod legacy;
-#[path = "../src/media_pipeline/transport.rs"] mod transport;
-#[path = "../src/media_pipeline/source.rs"]
-mod source;
-#[path = "../src/media_pipeline/profile.rs"]
-mod profile;
-#[path = "../src/media_pipeline/containers.rs"]
-mod containers;
+#[path = "../src/media_pipeline/mp2.rs"]
+mod mp2;
+#[path = "../src/media_pipeline/mp4.rs"]
+mod mp4;
+#[path = "../src/media_pipeline/mpeg2.rs"]
+mod mpeg2;
 #[path = "../src/media_pipeline/picture_clock.rs"]
 mod picture_clock;
+#[path = "../src/media_pipeline/profile.rs"]
+mod profile;
 #[path = "../src/media_pipeline/ps.rs"]
 mod ps;
-#[path = "../src/media_pipeline/analysis.rs"]
-mod analysis;
+#[path = "../src/media_pipeline/source.rs"]
+mod source;
+#[path = "../src/media_pipeline/transport.rs"]
+mod transport;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;
@@ -97,17 +98,17 @@ mod output_audit;
 // directory the product's tests call, copied from `src/media_pipeline.rs`,
 // which this test does not include.
 mod media_pipeline {
-    pub(crate) use crate::types;
-    pub(crate) use crate::metadata;
-    pub(crate) use crate::compute;
-    pub(crate) use crate::h264;
-    pub(crate) use crate::mp4;
-    pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
     pub(crate) use crate::analysis;
+    pub(crate) use crate::compute;
     pub(crate) use crate::containers;
+    pub(crate) use crate::h264;
+    pub(crate) use crate::metadata;
+    pub(crate) use crate::mp4;
+    pub(crate) use crate::mpeg2;
     pub(crate) use crate::ps;
     pub(crate) use crate::transport;
+    pub(crate) use crate::types;
 
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
@@ -128,8 +129,8 @@ use media_pipeline::h264::{
     strip_non_playback_sei, verify_avcc_sample_clean, H264EncoderConfig, RealH264Encoder,
 };
 use media_pipeline::metadata::{FORBIDDEN_MP4_BOXES, FORBIDDEN_STRINGS};
-use media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 use media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+use media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 use media_pipeline::scratch_dir;
 use media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy};
 use output_audit::{audit_file, AuditReceipt};
@@ -182,7 +183,12 @@ fn child_bodies(bytes: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, 
     while pos + 8 <= end {
         let size32 =
             u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let here = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let here = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
         let (header_len, box_size) = match size32 {
             1 => {
                 if pos + 16 > end {
@@ -416,20 +422,19 @@ fn write_clean_mp4(path: &Path) {
     )
     .expect("writer");
     writer.set_video_config(encoder.avcc_record());
-    let audio =
-        writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
+    let audio = writer.add_audio(AudioTrackSpec::aac(
+        "Stereo",
+        *b"eng",
+        48_000,
+        2,
+        [0x11, 0x90],
+    ));
     let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
     for index in 0..4u64 {
         let luma = vec![64u8; 64 * 32];
         let chroma = vec![128u8; 64 * 32 / 4];
-        let (sample, _) = encoder.encode_yuv420p(
-            &topo,
-            &luma,
-            &chroma,
-            &chroma,
-            index * 40_000,
-            index == 0,
-        );
+        let (sample, _) =
+            encoder.encode_yuv420p(&topo, &luma, &chroma, &chroma, index * 40_000, index == 0);
         writer
             .write_video_sample(&sample.avcc_sample, sample.keyframe)
             .expect("video");
@@ -592,10 +597,7 @@ fn an_encoded_by_box_is_refused_in_an_mp4() {
     fs::write(&file, &encoded).expect("write");
 
     let (fault, receipt) = through_both_gates(&file);
-    assert!(
-        fault.contains("forbidden MP4 metadata box"),
-        "{fault}"
-    );
+    assert!(fault.contains("forbidden MP4 metadata box"), "{fault}");
     assert!(fault.contains("too"), "{fault}");
     has_finding(&receipt, "forbidden MP4 metadata box");
 }
@@ -806,7 +808,10 @@ fn a_writing_app_is_refused_in_a_stream() {
         fault.contains("forbidden Matroska Info element found: WritingApp"),
         "{fault}"
     );
-    has_finding(&receipt, "forbidden Matroska Info element found: WritingApp");
+    has_finding(
+        &receipt,
+        "forbidden Matroska Info element found: WritingApp",
+    );
 }
 
 #[test]
@@ -848,7 +853,10 @@ fn a_segment_uid_is_refused_in_a_stream() {
         fault.contains("forbidden Matroska Info element found: SegmentUID"),
         "{fault}"
     );
-    has_finding(&receipt, "forbidden Matroska Info element found: SegmentUID");
+    has_finding(
+        &receipt,
+        "forbidden Matroska Info element found: SegmentUID",
+    );
 }
 
 #[test]

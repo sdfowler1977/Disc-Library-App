@@ -17,7 +17,8 @@ fn properties(name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
     match name {
         "webp_sequence" => {
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["prefix"]["description"] =
+                json!("Filename prefix without a path, drive or stream");
             props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
             for key in ["frame_start", "frame_count", "start_number", "digits"] {
                 let min = u32::from(matches!(key, "start_number" | "digits"));
@@ -29,7 +30,8 @@ fn properties(name: &str, props: &mut Value) {
             props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
             props["compression"]["enum"] = json!(["rle", "none"]);
             props["alpha"]["enum"] = json!(["keep", "discard"]);
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["prefix"]["description"] =
+                json!("Filename prefix without a path, drive or stream");
             for key in ["frame_start", "frame_count", "start_number", "digits"] {
                 let min = u32::from(matches!(key, "start_number" | "digits"));
                 let max = if key == "digits" { 250u32 } else { u32::MAX };
@@ -38,7 +40,8 @@ fn properties(name: &str, props: &mut Value) {
             props["overwrite"] = json!({"type":"boolean"});
         }
         "jpeg_sequence" => {
-            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["prefix"]["description"] =
+                json!("Filename prefix without a path, drive or stream");
             props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
             props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
             for key in ["frame_start", "frame_count", "start_number", "digits"] {
@@ -73,8 +76,10 @@ fn properties(name: &str, props: &mut Value) {
         }
         "web_page" => {
             props["schema"] = json!({"type":"string","minLength":1});
-            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
-            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["accepted_schemas"] =
+                json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["required_capabilities"] =
+                json!({"type":"array","items":{"type":"string","minLength":1}});
             props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
         }
         "capture_studio_widgets" => capture::properties(props),

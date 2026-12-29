@@ -95,9 +95,7 @@ impl LiveSettings {
             split_mode: registry
                 .get_text("output.split_mode")
                 .unwrap_or_else(|_| "none".to_owned()),
-            pause_enabled: registry
-                .get_bool("recording.pause_enabled")
-                .unwrap_or(true),
+            pause_enabled: registry.get_bool("recording.pause_enabled").unwrap_or(true),
         }
     }
 
@@ -332,9 +330,7 @@ fn check_fields(object: &Map<String, Value>, allowed: &[&str], required: &[&str]
     }
     for key in required {
         match object.get(*key) {
-            None | Some(Value::Null) => {
-                return Err(format!("The request carries no {key}"))
-            }
+            None | Some(Value::Null) => return Err(format!("The request carries no {key}")),
             Some(_) => {}
         }
     }
@@ -460,8 +456,7 @@ impl MarkerJournal {
             file.sync_all()
                 .map_err(|e| format!("{}: {e}", temporary.display()))?;
         }
-        fs::rename(&temporary, &self.path)
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        fs::rename(&temporary, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
         sync_directory(self.path.parent());
         Ok(())
     }
@@ -631,7 +626,10 @@ fn apply_journal_record(journal: &mut Journal, record: &Value, path: &Path) -> R
         }
         "final" => {
             journal.finalized = true;
-            journal.chapters = record.get("chapters").and_then(Value::as_u64).map(|n| n as usize);
+            journal.chapters = record
+                .get("chapters")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
         }
         other => {
             return Err(format!(
@@ -858,9 +856,7 @@ impl LiveMarkerSession {
                 }
             }
             if self.markers.iter().any(|existing| existing.at_ms == at_ms) {
-                return Err(format!(
-                    "A chapter marker already exists at {at_ms} ms"
-                ));
+                return Err(format!("A chapter marker already exists at {at_ms} ms"));
             }
         }
         let id = self.next_id;
@@ -1138,11 +1134,7 @@ impl LiveMarkerSession {
 
     /// The state of the live recording, as the control surface reports it.
     pub fn status(&self) -> Value {
-        let markers: Vec<Value> = self
-            .markers
-            .iter()
-            .map(Marker::to_json)
-            .collect();
+        let markers: Vec<Value> = self.markers.iter().map(Marker::to_json).collect();
         let pauses: Vec<Value> = self
             .pauses
             .iter()
@@ -1217,10 +1209,7 @@ pub fn clear_if_same(session: &SharedMarkers) {
 /// Bind a live marker session to the recording's [`PauseController`] so pause
 /// and resume transitions initiated from either `recording_pause` or
 /// `live_chapter_markers` keep both timelines, states, and journals in sync.
-pub fn attach_pause_controller(
-    session: &SharedMarkers,
-    controller: &Arc<Mutex<PauseController>>,
-) {
+pub fn attach_pause_controller(session: &SharedMarkers, controller: &Arc<Mutex<PauseController>>) {
     let weak_session = Arc::downgrade(session);
     let observer: PauseObserver = Arc::new(move |state| {
         let Some(live) = weak_session.upgrade() else {
@@ -1432,7 +1421,8 @@ pub fn clear_recording_identifiers(path: &Path) -> R<()> {
             // identifier and its data before changing the box type.
             std::io::copy(&mut std::io::repeat(0).take(size - header), &mut file)
                 .map_err(|e| e.to_string())?;
-            file.seek(SeekFrom::Start(at + 4)).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(at + 4))
+                .map_err(|e| e.to_string())?;
             file.write_all(b"free").map_err(|e| e.to_string())?;
         }
         at += size;
@@ -1466,7 +1456,8 @@ fn find_box_file(
 }
 
 fn read_exact_range(file: &mut File, start: u64, len: usize) -> R<Vec<u8>> {
-    file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; len];
     file.read_exact(&mut buf).map_err(|e| e.to_string())?;
     Ok(buf)
@@ -1475,11 +1466,7 @@ fn read_exact_range(file: &mut File, start: u64, len: usize) -> R<Vec<u8>> {
 /// Read one ISO box header `(header_len, box_size, tag)` from `file` at `at`,
 /// returning `Ok(None)` cleanly if the file ends inside a torn trailing box
 /// header or carries an invalid trailing size.
-fn iso_box_file_tolerant(
-    file: &mut File,
-    at: u64,
-    limit: u64,
-) -> R<Option<(u64, u64, [u8; 4])>> {
+fn iso_box_file_tolerant(file: &mut File, at: u64, limit: u64) -> R<Option<(u64, u64, [u8; 4])>> {
     if at + 8 > limit {
         return Ok(None);
     }
@@ -1754,22 +1741,24 @@ fn iso_fragmented_duration_ms(
                     let mdat_payload_start = pos + header;
                     let available_end = box_end.min(file_len);
                     for traf in trafs {
-                        let mut sample_cursor = traf
-                            .base_data_offset
-                            .unwrap_or(if traf.default_base_is_moof {
-                                moof_start
-                            } else {
-                                mdat_payload_start
-                            });
+                        let mut sample_cursor =
+                            traf.base_data_offset
+                                .unwrap_or(if traf.default_base_is_moof {
+                                    moof_start
+                                } else {
+                                    mdat_payload_start
+                                });
                         let mut surviving_ticks = 0u64;
                         let mut surviving_samples = 0usize;
                         for run in traf.runs {
                             if let Some(offset) = run.data_offset {
                                 let base = traf.base_data_offset.unwrap_or(moof_start);
-                                sample_cursor = (i128::from(base) + i128::from(offset)).max(0) as u64;
+                                sample_cursor =
+                                    (i128::from(base) + i128::from(offset)).max(0) as u64;
                             }
                             for (dur, sz) in run.samples {
-                                let Some(sample_end) = sample_cursor.checked_add(u64::from(sz)) else {
+                                let Some(sample_end) = sample_cursor.checked_add(u64::from(sz))
+                                else {
                                     break;
                                 };
                                 if sample_end > available_end {
@@ -1853,10 +1842,8 @@ fn iso_duration_ms_file(file: &mut File, file_len: u64) -> R<u64> {
     if timescale == 0 {
         return Err("The mvhd box carries a zero timescale".to_owned());
     }
-    let mvhd_ms = u64::try_from(
-        (u128::from(duration) * 1_000) / u128::from(timescale),
-    )
-    .unwrap_or(u64::MAX);
+    let mvhd_ms =
+        u64::try_from((u128::from(duration) * 1_000) / u128::from(timescale)).unwrap_or(u64::MAX);
     if mvhd_ms > 0 {
         return Ok(mvhd_ms);
     }
@@ -2148,11 +2135,8 @@ fn inspect_matroska_file(file: &mut File, file_len: u64) -> R<MatroskaInspection
             }
             0x1F_43_B675 => {
                 cluster_count += 1;
-                let need_cluster_scan = info_meta
-                    .as_ref()
-                    .and_then(|m| m.duration_ms)
-                    .unwrap_or(0)
-                    == 0;
+                let need_cluster_scan =
+                    info_meta.as_ref().and_then(|m| m.duration_ms).unwrap_or(0) == 0;
                 if need_cluster_scan {
                     let scale_ns = info_meta
                         .as_ref()
@@ -2188,8 +2172,9 @@ fn inspect_matroska_file(file: &mut File, file_len: u64) -> R<MatroskaInspection
                                 if let Some((track_num, rel_ts)) =
                                     read_matroska_block_header(file, cbody, cend)?
                                 {
-                                    let abs_ticks =
-                                        (i128::from(cluster_ts) + i128::from(rel_ts)).max(0) as u128;
+                                    let abs_ticks = (i128::from(cluster_ts) + i128::from(rel_ts))
+                                        .max(0)
+                                        as u128;
                                     let start_ns = abs_ticks * u128::from(scale_ns);
                                     let dur_ns = u128::from(
                                         track_default_ns.get(&track_num).copied().unwrap_or(0),
@@ -2218,14 +2203,10 @@ fn inspect_matroska_file(file: &mut File, file_len: u64) -> R<MatroskaInspection
                                         None => cend,
                                     };
                                     if bid == 0xA1 {
-                                        block_hdr =
-                                            read_matroska_block_header(file, bbody, bend)?;
+                                        block_hdr = read_matroska_block_header(file, bbody, bend)?;
                                     } else if bid == 0x9B && bend - bbody <= 8 {
-                                        let raw = read_exact_range(
-                                            file,
-                                            bbody,
-                                            (bend - bbody) as usize,
-                                        )?;
+                                        let raw =
+                                            read_exact_range(file, bbody, (bend - bbody) as usize)?;
                                         if let Ok(d) = ebml_uint(&raw, 0, raw.len()) {
                                             block_dur_ticks = Some(d);
                                         }
@@ -2236,8 +2217,9 @@ fn inspect_matroska_file(file: &mut File, file_len: u64) -> R<MatroskaInspection
                                     bg_pos = bend;
                                 }
                                 if let Some((track_num, rel_ts)) = block_hdr {
-                                    let abs_ticks =
-                                        (i128::from(cluster_ts) + i128::from(rel_ts)).max(0) as u128;
+                                    let abs_ticks = (i128::from(cluster_ts) + i128::from(rel_ts))
+                                        .max(0)
+                                        as u128;
                                     let start_ns = abs_ticks * u128::from(scale_ns);
                                     let dur_ns = match block_dur_ticks {
                                         Some(d) => u128::from(d) * u128::from(scale_ns),
@@ -2469,8 +2451,12 @@ fn iso_box_of(tag: &[u8; 4], body: &[u8]) -> R<Vec<u8>> {
         .len()
         .checked_add(8)
         .ok_or_else(|| "ISO box size overflow".to_owned())?;
-    let size = u32::try_from(total)
-        .map_err(|_| format!("ISO box {} exceeds 32-bit size field", String::from_utf8_lossy(tag)))?;
+    let size = u32::try_from(total).map_err(|_| {
+        format!(
+            "ISO box {} exceeds 32-bit size field",
+            String::from_utf8_lossy(tag)
+        )
+    })?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(tag);
@@ -2551,11 +2537,7 @@ fn copy_range_checked(
 }
 
 /// Write `chunk` to `dst` while scanning it for forbidden provenance strings.
-fn write_chunk_checked(
-    dst: &mut File,
-    chunk: &[u8],
-    scanner: &mut ProvenanceScanner,
-) -> R<()> {
+fn write_chunk_checked(dst: &mut File, chunk: &[u8], scanner: &mut ProvenanceScanner) -> R<()> {
     scanner.scan(chunk)?;
     dst.write_all(chunk).map_err(|e| e.to_string())
 }
@@ -2563,9 +2545,7 @@ fn write_chunk_checked(
 /// Find every `stco` / `co64` box inside `moov_bytes`, recording its ancestor
 /// box offsets so an `stco` that overflows `u32::MAX` can be upgraded cleanly
 /// to `co64` in place.
-fn collect_chunk_tables(
-    bytes: &[u8],
-) -> Vec<(usize, usize, usize, bool, Vec<usize>)> {
+fn collect_chunk_tables(bytes: &[u8]) -> Vec<(usize, usize, usize, bool, Vec<usize>)> {
     let mut stack: Vec<(usize, usize, Vec<usize>)> = vec![(0, bytes.len(), Vec::new())];
     let mut tables = Vec::new();
     while let Some((start, end, ancestors)) = stack.pop() {
@@ -2682,9 +2662,7 @@ fn shift_chunk_offsets(bytes: &mut [u8], shift_from: u64, delta: i64) -> R<()> {
                 write_u64(bytes, position, shifted);
             } else {
                 let narrow = u32::try_from(shifted).map_err(|_| {
-                    format!(
-                        "Chunk offset {shifted} overflows 32-bit stco after chapter embedding"
-                    )
+                    format!("Chunk offset {shifted} overflows 32-bit stco after chapter embedding")
                 })?;
                 write_u32(bytes, position, narrow);
             }
@@ -2696,12 +2674,7 @@ fn shift_chunk_offsets(bytes: &mut [u8], shift_from: u64, delta: i64) -> R<()> {
 
 /// Stream-embed chapters into an ISO MP4 / QuickTime file, loading only `moov`
 /// into memory while copying `mdat` and surrounding boxes in 64 KiB chunks.
-fn embed_iso_stream(
-    src: &mut File,
-    file_len: u64,
-    dst: &mut File,
-    chapters: &[Chapter],
-) -> R<()> {
+fn embed_iso_stream(src: &mut File, file_len: u64, dst: &mut File, chapters: &[Chapter]) -> R<()> {
     let chpl = interchange_atoms::write_chpl(chapters)?;
     // Scan top-level boxes: find `moov` and refuse any top-level provenance box.
     let mut moov_loc: Option<(u64, u64, u64)> = None;
@@ -2725,8 +2698,8 @@ fn embed_iso_stream(
         }
         pos = box_end;
     }
-    let (moov_at, _, moov_end) =
-        moov_loc.ok_or_else(|| "The recording carries no moov box to hold a chapter index".to_owned())?;
+    let (moov_at, _, moov_end) = moov_loc
+        .ok_or_else(|| "The recording carries no moov box to hold a chapter index".to_owned())?;
     let old_moov_len = moov_end - moov_at;
     let old_moov_usize = usize::try_from(old_moov_len)
         .map_err(|_| "The moov box is too large for host memory".to_owned())?;
@@ -2930,7 +2903,9 @@ fn ebml_read_id(bytes: &[u8], at: usize) -> R<(u32, usize)> {
     }
     let width = ebml_width(bytes[at])?;
     if width > 4 {
-        return Err(format!("An EBML identifier is {width} bytes wide, past the 4-byte limit"));
+        return Err(format!(
+            "An EBML identifier is {width} bytes wide, past the 4-byte limit"
+        ));
     }
     if at + width > bytes.len() {
         return Err("The file ends inside an EBML identifier".to_owned());
@@ -3010,9 +2985,7 @@ fn rewrite_matroska_seek_head(
                     let delta = shift_for(old_pos)?;
                     let moved = i128::from(old_pos) + i128::from(delta);
                     if moved < 0 || moved > i128::from(u64::MAX) {
-                        return Err(
-                            "A shifted Matroska SeekPosition moved out of range".to_owned(),
-                        );
+                        return Err("A shifted Matroska SeekPosition moved out of range".to_owned());
                     }
                     ebml_push_uint(&mut seek_out, EBML_SEEK_POSITION, moved as u64);
                 } else {
@@ -3037,10 +3010,7 @@ fn rewrite_matroska_seek_head(
 
 /// Rewrite a Matroska `Cues` element payload so every `CueClusterPosition`
 /// (`0xF1`) shifts according to `shift_for(old_rel)`.
-fn rewrite_matroska_cues(
-    cues_body: &[u8],
-    shift_for: &impl Fn(u64) -> R<i64>,
-) -> R<Vec<u8>> {
+fn rewrite_matroska_cues(cues_body: &[u8], shift_for: &impl Fn(u64) -> R<i64>) -> R<Vec<u8>> {
     let mut out_body = Vec::with_capacity(cues_body.len() + 32);
     let mut cursor = 0;
     while cursor < cues_body.len() {
@@ -3085,7 +3055,8 @@ fn rewrite_matroska_cues(
                         let tend = match tsz {
                             Some(sz) => tbody
                                 .checked_add(
-                                    usize::try_from(sz).map_err(|_| "CueTrack overflow".to_owned())?,
+                                    usize::try_from(sz)
+                                        .map_err(|_| "CueTrack overflow".to_owned())?,
                                 )
                                 .ok_or_else(|| "CueTrack overflow".to_owned())?,
                             None => pend,
@@ -3350,11 +3321,23 @@ fn embed_matroska_stream(
         if edit_start < written_up_to {
             return Err("Overlapping Matroska edits".to_owned());
         }
-        copy_range_checked(src, dst, written_up_to, edit_start - written_up_to, &mut scanner)?;
+        copy_range_checked(
+            src,
+            dst,
+            written_up_to,
+            edit_start - written_up_to,
+            &mut scanner,
+        )?;
         write_chunk_checked(dst, &replacement, &mut scanner)?;
         written_up_to = edit_end;
     }
-    copy_range_checked(src, dst, written_up_to, file_len - written_up_to, &mut scanner)?;
+    copy_range_checked(
+        src,
+        dst,
+        written_up_to,
+        file_len - written_up_to,
+        &mut scanner,
+    )?;
     Ok(())
 }
 
@@ -3539,7 +3522,9 @@ fn read_matroska_chapters(bytes: &[u8]) -> R<Vec<Chapter>> {
         let elem_end = match size {
             Some(sz) => {
                 let end = body
-                    .checked_add(usize::try_from(sz).map_err(|_| "Element size overflow".to_owned())?)
+                    .checked_add(
+                        usize::try_from(sz).map_err(|_| "Element size overflow".to_owned())?,
+                    )
                     .ok_or_else(|| "Element size overflow".to_owned())?;
                 if end > limit {
                     return Err("A Matroska element extends past the end of the file".to_owned());
@@ -3574,7 +3559,9 @@ fn read_chapter_atoms(bytes: &[u8], start: usize, end: usize) -> R<Vec<Chapter>>
         let elem_end = match size {
             Some(sz) => {
                 let end_pos = body
-                    .checked_add(usize::try_from(sz).map_err(|_| "Edition size overflow".to_owned())?)
+                    .checked_add(
+                        usize::try_from(sz).map_err(|_| "Edition size overflow".to_owned())?,
+                    )
                     .ok_or_else(|| "Edition size overflow".to_owned())?;
                 if end_pos > end {
                     return Err("A Matroska EditionEntry is truncated".to_owned());
@@ -3609,7 +3596,9 @@ fn read_edition_chapters(bytes: &[u8], start: usize, end: usize) -> R<Vec<Chapte
         let elem_end = match size {
             Some(sz) => {
                 let end_pos = body
-                    .checked_add(usize::try_from(sz).map_err(|_| "ChapterAtom size overflow".to_owned())?)
+                    .checked_add(
+                        usize::try_from(sz).map_err(|_| "ChapterAtom size overflow".to_owned())?,
+                    )
                     .ok_or_else(|| "ChapterAtom size overflow".to_owned())?;
                 if end_pos > end {
                     return Err("A Matroska ChapterAtom is truncated".to_owned());
@@ -3630,7 +3619,8 @@ fn read_edition_chapters(bytes: &[u8], start: usize, end: usize) -> R<Vec<Chapte
                     Some(sz) => {
                         let end_pos = inner_body
                             .checked_add(
-                                usize::try_from(sz).map_err(|_| "Chapter child overflow".to_owned())?,
+                                usize::try_from(sz)
+                                    .map_err(|_| "Chapter child overflow".to_owned())?,
                             )
                             .ok_or_else(|| "Chapter child overflow".to_owned())?;
                         if end_pos > elem_end {
@@ -3685,7 +3675,10 @@ fn read_edition_chapters(bytes: &[u8], start: usize, end: usize) -> R<Vec<Chapte
             }
             let at_ms = at_ms.ok_or_else(|| "A Matroska chapter names no start".to_owned())?;
             let label = label.ok_or_else(|| "A Matroska chapter names no label".to_owned())?;
-            chapters.push(Chapter { start_ms: at_ms, label });
+            chapters.push(Chapter {
+                start_ms: at_ms,
+                label,
+            });
         }
         if size.is_none() {
             break;
@@ -3761,14 +3754,13 @@ pub fn embed_chapters(source: &Path, output: &Path, chapters: &[Chapter]) -> R<V
     }
     let temporary = journal_temporary(output);
     let container = {
-        let mut dst = File::create(&temporary)
-            .map_err(|e| format!("{}: {e}", temporary.display()))?;
-        let res = embed_chapters_stream(source, &mut dst, chapters)
-            .and_then(|c| {
-                dst.sync_all()
-                    .map_err(|e| format!("{}: {e}", temporary.display()))?;
-                Ok(c)
-            });
+        let mut dst =
+            File::create(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
+        let res = embed_chapters_stream(source, &mut dst, chapters).and_then(|c| {
+            dst.sync_all()
+                .map_err(|e| format!("{}: {e}", temporary.display()))?;
+            Ok(c)
+        });
         match res {
             Ok(c) => c,
             Err(err) => {
@@ -3862,8 +3854,8 @@ pub fn embed_in_place(path: &Path, chapters: &[Chapter]) -> R<usize> {
     interchange_atoms::validate_chapters(chapters)?;
     let temporary = journal_temporary(path);
     {
-        let mut dst = File::create(&temporary)
-            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        let mut dst =
+            File::create(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
         let res = embed_chapters_stream(path, &mut dst, chapters).and_then(|_| {
             dst.sync_all()
                 .map_err(|e| format!("{}: {e}", temporary.display()))
@@ -4052,7 +4044,8 @@ fn salvage_iso_media(media: &Path) -> R<(u64, bool)> {
         // registered: verify surviving fragment duration and trim any torn tail
         // back to the last complete fragment boundary before embedding.
         let mut src = File::open(media).map_err(|e| format!("{}: {e}", media.display()))?;
-        let duration_ms = iso_fragmented_duration_ms(&mut src, last_complete_end, moov_start, moov_end)?;
+        let duration_ms =
+            iso_fragmented_duration_ms(&mut src, last_complete_end, moov_start, moov_end)?;
         if duration_ms == 0 {
             return Ok((0, false));
         }
@@ -4173,8 +4166,8 @@ fn salvage_matroska_media(media: &Path) -> R<(u64, bool)> {
 
     let temporary = journal_temporary(media);
     {
-        let mut dst = File::create(&temporary)
-            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        let mut dst =
+            File::create(&temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
         let res = (|| -> R<()> {
             let mut scanner = ProvenanceScanner::new();
             let mut written_up_to = 0u64;
@@ -4311,7 +4304,15 @@ fn offline_action(input: &Value) -> R<Value> {
         .ok_or_else(|| "The live chapter marker request must be an object".to_owned())?;
     check_fields(
         object,
-        &["action", "source", "output", "markers", "journal", "directory", "finalize"],
+        &[
+            "action",
+            "source",
+            "output",
+            "markers",
+            "journal",
+            "directory",
+            "finalize",
+        ],
         &["action"],
     )?;
     let action = object["action"].as_str().unwrap_or_default();
@@ -4425,11 +4426,12 @@ pub fn operation(input: &Value, live: Option<SharedMarkers>) -> R<Value> {
         "embed_chapters" | "recover" => offline_action(input),
         "add_marker" | "list_markers" | "rename_marker" | "remove_marker" | "split_now"
         | "status" | "pause" | "resume" => {
-            let session =
-                live.unwrap_or_else(|| LiveMarkerSession::idle(LiveSettings::default()));
+            let session = live.unwrap_or_else(|| LiveMarkerSession::idle(LiveSettings::default()));
             live_action(&session, action, object)
         }
-        other => Err(format!("The live chapter marker action {other:?} is not known")),
+        other => Err(format!(
+            "The live chapter marker action {other:?} is not known"
+        )),
     }
 }
 
@@ -4437,7 +4439,11 @@ pub fn operation(input: &Value, live: Option<SharedMarkers>) -> R<Value> {
 pub fn live_action(session: &SharedMarkers, action: &str, object: &Map<String, Value>) -> R<Value> {
     match action {
         "add_marker" => {
-            check_fields(object, &["action", "label", "metadata", "source"], &["action"])?;
+            check_fields(
+                object,
+                &["action", "label", "metadata", "source"],
+                &["action"],
+            )?;
             let label = match object.get("label") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(text)) => Some(text.as_str()),
@@ -4484,7 +4490,11 @@ pub fn live_action(session: &SharedMarkers, action: &str, object: &Map<String, V
             }))
         }
         "rename_marker" => {
-            check_fields(object, &["action", "id", "label"], &["action", "id", "label"])?;
+            check_fields(
+                object,
+                &["action", "id", "label"],
+                &["action", "id", "label"],
+            )?;
             let id = object["id"]
                 .as_u64()
                 .ok_or_else(|| "The rename request carries no marker id".to_owned())?;
@@ -4637,7 +4647,8 @@ mod tests {
         // whose ChapterDisplay claims 200 bytes past EOF.
         let truncated: Vec<u8> = vec![
             0x1A, 0x45, 0xDF, 0xA3, 0x80, // EBML empty
-            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Segment unknown
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, // Segment unknown
             0x10, 0x43, 0xA7, 0x70, 0x90, // Chapters (16 bytes declared, truncated)
             0x45, 0xB9, 0x8E, // EditionEntry
             0xB6, 0x8C, // ChapterAtom
@@ -4652,7 +4663,11 @@ mod tests {
     fn grow_box_preserves_eof_zero_size_box() {
         let mut box_bytes = vec![0, 0, 0, 0, b'm', b'o', b'o', b'v', 1, 2, 3, 4];
         grow_box(&mut box_bytes, 0, 40).expect("grow_box on size=0 succeeds");
-        assert_eq!(&box_bytes[0..4], &[0, 0, 0, 0], "size=0 box must remain size=0");
+        assert_eq!(
+            &box_bytes[0..4],
+            &[0, 0, 0, 0],
+            "size=0 box must remain size=0"
+        );
     }
 
     #[test]
@@ -4687,8 +4702,14 @@ mod tests {
             segments: Vec::new(),
             settings: LiveSettings::default(),
         };
-        let chapters = session.chapters_for(0, 1000).expect("chapters_for succeeds");
-        assert_eq!(chapters.len(), 2, "marker at exact end_ms must not be dropped");
+        let chapters = session
+            .chapters_for(0, 1000)
+            .expect("chapters_for succeeds");
+        assert_eq!(
+            chapters.len(),
+            2,
+            "marker at exact end_ms must not be dropped"
+        );
         assert_eq!(chapters[1].start_ms, 1000);
         session.recording = false;
     }
@@ -4706,10 +4727,34 @@ mod tests {
             pauses: Vec::new(),
             pause_controller: None,
             markers: vec![
-                Marker { id: 1, at_ms: 100, label: "Seg0".into(), source: MarkerSource::Rpc, metadata: None },
-                Marker { id: 2, at_ms: 500, label: "AtSplit".into(), source: MarkerSource::Rpc, metadata: None },
-                Marker { id: 3, at_ms: 520, label: "DuringIo".into(), source: MarkerSource::Rpc, metadata: None },
-                Marker { id: 4, at_ms: 1000, label: "AtEnd".into(), source: MarkerSource::Rpc, metadata: None },
+                Marker {
+                    id: 1,
+                    at_ms: 100,
+                    label: "Seg0".into(),
+                    source: MarkerSource::Rpc,
+                    metadata: None,
+                },
+                Marker {
+                    id: 2,
+                    at_ms: 500,
+                    label: "AtSplit".into(),
+                    source: MarkerSource::Rpc,
+                    metadata: None,
+                },
+                Marker {
+                    id: 3,
+                    at_ms: 520,
+                    label: "DuringIo".into(),
+                    source: MarkerSource::Rpc,
+                    metadata: None,
+                },
+                Marker {
+                    id: 4,
+                    at_ms: 1000,
+                    label: "AtEnd".into(),
+                    source: MarkerSource::Rpc,
+                    metadata: None,
+                },
             ],
             next_id: 5,
             segments: Vec::new(),
@@ -4720,9 +4765,27 @@ mod tests {
         assert_eq!(seg0.len(), 1);
         assert_eq!(seg0[0].label, "Seg0");
         assert_eq!(seg1.len(), 3);
-        assert_eq!(seg1[0], Chapter { start_ms: 0, label: "AtSplit".into() });
-        assert_eq!(seg1[1], Chapter { start_ms: 20, label: "DuringIo".into() });
-        assert_eq!(seg1[2], Chapter { start_ms: 500, label: "AtEnd".into() });
+        assert_eq!(
+            seg1[0],
+            Chapter {
+                start_ms: 0,
+                label: "AtSplit".into()
+            }
+        );
+        assert_eq!(
+            seg1[1],
+            Chapter {
+                start_ms: 20,
+                label: "DuringIo".into()
+            }
+        );
+        assert_eq!(
+            seg1[2],
+            Chapter {
+                start_ms: 500,
+                label: "AtEnd".into()
+            }
+        );
     }
 
     #[test]
@@ -4793,7 +4856,13 @@ mod tests {
         let media = dir.join("mf-early-err.mp4");
         let session = LiveMarkerSession::start(media.clone(), LiveSettings::default()).unwrap();
         register(session.clone());
-        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        let journal_path = session
+            .lock()
+            .unwrap()
+            .journal()
+            .unwrap()
+            .path()
+            .to_path_buf();
 
         let err: R<()> = (|| {
             let _guard = LiveSessionGuard::new(session.clone());
@@ -4812,8 +4881,14 @@ mod tests {
             !session.lock().unwrap().recording(),
             "LiveSessionGuard drop must mark session stopped"
         );
-        let held = MarkerJournal::open_path(&journal_path).unwrap().read().unwrap();
-        assert!(!held.finalized, "aborted session must leave journal unfinished for recovery");
+        let held = MarkerJournal::open_path(&journal_path)
+            .unwrap()
+            .read()
+            .unwrap();
+        assert!(
+            !held.finalized,
+            "aborted session must leave journal unfinished for recovery"
+        );
         assert_eq!(held.markers.len(), 1);
         assert_eq!(held.markers[0].label, "BeforeError");
         assert_eq!(held.markers[0].source, MarkerSource::Button);
@@ -4855,7 +4930,10 @@ mod tests {
             .unwrap()
             .add_marker(Some("DupAtPause"), None, MarkerSource::Rpc)
             .expect_err("second marker at same frozen paused timestamp must be refused");
-        assert!(dup_err.contains("while paused"), "unexpected dup error: {dup_err}");
+        assert!(
+            dup_err.contains("while paused"),
+            "unexpected dup error: {dup_err}"
+        );
 
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(
@@ -4888,7 +4966,10 @@ mod tests {
         }
         let disabled_err = operation(&json!({"action": "pause"}), Some(session.clone()))
             .expect_err("pause_enabled=false must refuse live_chapter_markers pause");
-        assert!(disabled_err.contains("recording.pause_enabled"), "{disabled_err}");
+        assert!(
+            disabled_err.contains("recording.pause_enabled"),
+            "{disabled_err}"
+        );
         {
             let mut held = session.lock().unwrap();
             let mut s = held.settings().clone();
@@ -5192,8 +5273,14 @@ mod tests {
             &src_path,
             &out1,
             &[
-                Chapter { start_ms: 0, label: "Opening Chapter Title".into() },
-                Chapter { start_ms: 2500, label: "Midpoint Chapter Title".into() },
+                Chapter {
+                    start_ms: 0,
+                    label: "Opening Chapter Title".into(),
+                },
+                Chapter {
+                    start_ms: 2500,
+                    label: "Midpoint Chapter Title".into(),
+                },
             ],
         )
         .unwrap();
@@ -5204,9 +5291,18 @@ mod tests {
             &out1,
             &out2,
             &[
-                Chapter { start_ms: 0, label: "Replacement Chapter One With Extra Text".into() },
-                Chapter { start_ms: 1500, label: "Replacement Chapter Two With Extra Text".into() },
-                Chapter { start_ms: 3500, label: "Replacement Chapter Three With Extra Text".into() },
+                Chapter {
+                    start_ms: 0,
+                    label: "Replacement Chapter One With Extra Text".into(),
+                },
+                Chapter {
+                    start_ms: 1500,
+                    label: "Replacement Chapter Two With Extra Text".into(),
+                },
+                Chapter {
+                    start_ms: 3500,
+                    label: "Replacement Chapter Three With Extra Text".into(),
+                },
             ],
         )
         .unwrap();
@@ -5247,7 +5343,10 @@ mod tests {
         let mut track_entry = Vec::new();
         ebml_push_uint(&mut track_entry, 0xD7, 1);
         ebml_push_uint(&mut track_entry, 0x23_E383, 33_333_333);
-        mkv.extend_from_slice(&ebml_element(0x16_54_AE6B, &ebml_element(0xAE, &track_entry)));
+        mkv.extend_from_slice(&ebml_element(
+            0x16_54_AE6B,
+            &ebml_element(0xAE, &track_entry),
+        ));
 
         let mut c1 = Vec::new();
         ebml_push_uint(&mut c1, 0xE7, 0);
@@ -5290,11 +5389,23 @@ mod tests {
         assert_eq!(
             read_chapters(&crashed_mkv).unwrap(),
             vec![
-                Chapter { start_ms: 100, label: "KeepOne".into() },
-                Chapter { start_ms: 1400, label: "KeepTwo".into() },
+                Chapter {
+                    start_ms: 100,
+                    label: "KeepOne".into()
+                },
+                Chapter {
+                    start_ms: 1400,
+                    label: "KeepTwo".into()
+                },
             ]
         );
-        assert!(MarkerJournal::open_path(&journal_path).unwrap().read().unwrap().finalized);
+        assert!(
+            MarkerJournal::open_path(&journal_path)
+                .unwrap()
+                .read()
+                .unwrap()
+                .finalized
+        );
 
         // 2. Zero-frame crashed MKV (header + Info=0.0, zero Clusters):
         //    salvage_recordings must NOT seal the journal with chapters: 0!
@@ -5316,7 +5427,10 @@ mod tests {
         let zero_res = salvage_recordings(&zero_dir).unwrap();
         assert_eq!(zero_res["finalized"][0]["recovered"], json!(false));
         assert_eq!(zero_res["finalized"][0]["chapters"], json!(0));
-        let held = MarkerJournal::open_path(&zero_journal).unwrap().read().unwrap();
+        let held = MarkerJournal::open_path(&zero_journal)
+            .unwrap()
+            .read()
+            .unwrap();
         assert!(
             !held.finalized,
             "zero-frame unrecoverable media must leave journal unfinished rather than sealing chapters=0"
@@ -5343,7 +5457,7 @@ mod tests {
         let ftyp = iso_box_of(b"ftyp", b"isom\x00\x00\x02\x00isomiso6mp41").unwrap();
         let mut mvhd_body = vec![0u8; 100];
         mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
-        // duration at 16..20 stays 0!
+                                                                   // duration at 16..20 stays 0!
         let mvhd = iso_box_of(b"mvhd", &mvhd_body).unwrap();
 
         let mut tkhd_body = vec![0u8; 84];
@@ -5371,51 +5485,52 @@ mod tests {
         let moov = iso_box_of(b"moov", &moov_body).unwrap();
 
         // Build one complete moof+mdat with 60 samples (60 / 30 = 2000 ms).
-        let build_frag = |seq: u32, tfdt_ticks: u64, sample_count: u32, payload_bytes: usize| -> Vec<u8> {
-            let mut mfhd = vec![0u8; 8];
-            mfhd[4..8].copy_from_slice(&seq.to_be_bytes());
-            let mfhd_box = iso_box_of(b"mfhd", &mfhd).unwrap();
+        let build_frag =
+            |seq: u32, tfdt_ticks: u64, sample_count: u32, payload_bytes: usize| -> Vec<u8> {
+                let mut mfhd = vec![0u8; 8];
+                mfhd[4..8].copy_from_slice(&seq.to_be_bytes());
+                let mfhd_box = iso_box_of(b"mfhd", &mfhd).unwrap();
 
-            let mut tfhd = vec![0u8; 8];
-            tfhd[1] = 0x02; // default-base-is-moof (0x020000)
-            tfhd[4..8].copy_from_slice(&1u32.to_be_bytes());
-            let tfhd_box = iso_box_of(b"tfhd", &tfhd).unwrap();
+                let mut tfhd = vec![0u8; 8];
+                tfhd[1] = 0x02; // default-base-is-moof (0x020000)
+                tfhd[4..8].copy_from_slice(&1u32.to_be_bytes());
+                let tfhd_box = iso_box_of(b"tfhd", &tfhd).unwrap();
 
-            let mut tfdt = vec![0u8; 12];
-            tfdt[0] = 1; // version 1
-            tfdt[4..12].copy_from_slice(&tfdt_ticks.to_be_bytes());
-            let tfdt_box = iso_box_of(b"tfdt", &tfdt).unwrap();
+                let mut tfdt = vec![0u8; 12];
+                tfdt[0] = 1; // version 1
+                tfdt[4..12].copy_from_slice(&tfdt_ticks.to_be_bytes());
+                let tfdt_box = iso_box_of(b"tfdt", &tfdt).unwrap();
 
-            // Probe trun size (flags = 0x000301: data_offset + duration + size).
-            let trun_len = 8 + 8 + 4 + (sample_count as usize) * 8;
-            let moof_len = 8 + mfhd_box.len() + 8 + tfhd_box.len() + tfdt_box.len() + trun_len;
-            let data_offset = (moof_len + 8) as i32;
+                // Probe trun size (flags = 0x000301: data_offset + duration + size).
+                let trun_len = 8 + 8 + 4 + (sample_count as usize) * 8;
+                let moof_len = 8 + mfhd_box.len() + 8 + tfhd_box.len() + tfdt_box.len() + trun_len;
+                let data_offset = (moof_len + 8) as i32;
 
-            let mut trun = Vec::with_capacity(8 + 4 + (sample_count as usize) * 8);
-            trun.extend_from_slice(&0x0000_0301u32.to_be_bytes());
-            trun.extend_from_slice(&sample_count.to_be_bytes());
-            trun.extend_from_slice(&data_offset.to_be_bytes());
-            for _ in 0..sample_count {
-                trun.extend_from_slice(&1u32.to_be_bytes()); // duration = 1
-                trun.extend_from_slice(&4u32.to_be_bytes()); // size = 4
-            }
-            let trun_box = iso_box_of(b"trun", &trun).unwrap();
-            let mut traf_body = tfhd_box;
-            traf_body.extend_from_slice(&tfdt_box);
-            traf_body.extend_from_slice(&trun_box);
-            let traf_box = iso_box_of(b"traf", &traf_body).unwrap();
-            let mut moof_body = mfhd_box;
-            moof_body.extend_from_slice(&traf_box);
-            let moof_box = iso_box_of(b"moof", &moof_body).unwrap();
-            assert_eq!(moof_box.len(), moof_len);
+                let mut trun = Vec::with_capacity(8 + 4 + (sample_count as usize) * 8);
+                trun.extend_from_slice(&0x0000_0301u32.to_be_bytes());
+                trun.extend_from_slice(&sample_count.to_be_bytes());
+                trun.extend_from_slice(&data_offset.to_be_bytes());
+                for _ in 0..sample_count {
+                    trun.extend_from_slice(&1u32.to_be_bytes()); // duration = 1
+                    trun.extend_from_slice(&4u32.to_be_bytes()); // size = 4
+                }
+                let trun_box = iso_box_of(b"trun", &trun).unwrap();
+                let mut traf_body = tfhd_box;
+                traf_body.extend_from_slice(&tfdt_box);
+                traf_body.extend_from_slice(&trun_box);
+                let traf_box = iso_box_of(b"traf", &traf_body).unwrap();
+                let mut moof_body = mfhd_box;
+                moof_body.extend_from_slice(&traf_box);
+                let moof_box = iso_box_of(b"moof", &moof_body).unwrap();
+                assert_eq!(moof_box.len(), moof_len);
 
-            let mut out = moof_box;
-            let declared_mdat = (8 + sample_count * 4) as u32;
-            out.extend_from_slice(&declared_mdat.to_be_bytes());
-            out.extend_from_slice(b"mdat");
-            out.extend(std::iter::repeat(0x42u8).take(payload_bytes));
-            out
-        };
+                let mut out = moof_box;
+                let declared_mdat = (8 + sample_count * 4) as u32;
+                out.extend_from_slice(&declared_mdat.to_be_bytes());
+                out.extend_from_slice(b"mdat");
+                out.extend(std::iter::repeat(0x42u8).take(payload_bytes));
+                out
+            };
 
         // 1. Complete 60-sample fragment (2000ms) + torn 2nd fragment where 15 of 30 samples fit (500ms) -> 2500ms.
         let mut torn_fmp4 = ftyp.clone();
@@ -5443,7 +5558,11 @@ mod tests {
         assert_eq!(zero_res["finalized"][0]["recovered"], json!(false));
         assert_eq!(zero_res["finalized"][0]["chapters"], json!(0));
         assert!(
-            !MarkerJournal::open_path(&zero_journal).unwrap().read().unwrap().finalized,
+            !MarkerJournal::open_path(&zero_journal)
+                .unwrap()
+                .read()
+                .unwrap()
+                .finalized,
             "zero-frame ISO MP4 must leave unfinished journal intact"
         );
 

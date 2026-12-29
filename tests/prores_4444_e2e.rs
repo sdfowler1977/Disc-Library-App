@@ -13,9 +13,7 @@ use disc_library::{
         decode_prores_frame, decoded_to_rgba16, first_slice_header_size,
         ProResProfile as UnifiedProfile,
     },
-    mezzanine_codecs::{
-        decode_prores_frame_within_budget, encode_prores_rgba16, ProResProfile,
-    },
+    mezzanine_codecs::{decode_prores_frame_within_budget, encode_prores_rgba16, ProResProfile},
     settings_registry,
 };
 use serde_json::{json, Value};
@@ -195,17 +193,8 @@ fn prores_4444_codes_full_width_chroma_and_a_coded_alpha_plane() {
     let (width, height) = (96usize, 64usize);
     let rgba = rgba_picture(width, height);
 
-    let frame = encode_prores_rgba16(
-        &rgba,
-        width,
-        height,
-        true,
-        ProResProfile::Yuv4444,
-        1,
-        1,
-        1,
-    )
-    .expect("ProRes 4444 encode");
+    let frame = encode_prores_rgba16(&rgba, width, height, true, ProResProfile::Yuv4444, 1, 1, 1)
+        .expect("ProRes 4444 encode");
 
     assert_eq!(
         frame_chroma_format(&frame),
@@ -223,9 +212,11 @@ fn prores_4444_codes_full_width_chroma_and_a_coded_alpha_plane() {
         "a ProRes 4444:4 slice header with alpha must be 8 bytes per SMPTE RDD 36"
     );
 
-    let decoded = decode_prores_frame_within_budget(&frame, 64 << 20)
-        .expect("ProRes 4444 decode");
-    assert!(decoded.has_alpha, "the decoded frame must report its alpha plane");
+    let decoded = decode_prores_frame_within_budget(&frame, 64 << 20).expect("ProRes 4444 decode");
+    assert!(
+        decoded.has_alpha,
+        "the decoded frame must report its alpha plane"
+    );
     assert_eq!(decoded.width as usize, width);
     assert_eq!(decoded.height as usize, height);
     assert_eq!(decoded.rgba16.len(), width * height * 4);
@@ -280,17 +271,8 @@ fn prores_4444_keeps_the_chroma_detail_that_422_averages_away() {
         (red, blue)
     };
 
-    let four44 = encode_prores_rgba16(
-        &rgba,
-        width,
-        height,
-        false,
-        ProResProfile::Yuv4444,
-        1,
-        1,
-        1,
-    )
-    .expect("ProRes 4444 encode");
+    let four44 = encode_prores_rgba16(&rgba, width, height, false, ProResProfile::Yuv4444, 1, 1, 1)
+        .expect("ProRes 4444 encode");
     assert_eq!(
         first_slice_header_size(&four44),
         Some(6),
@@ -304,17 +286,8 @@ fn prores_4444_keeps_the_chroma_detail_that_422_averages_away() {
         "the 4:4:4 decode must hold every saturated red and blue column (got {red44} red, {blue44} blue)"
     );
 
-    let four22 = encode_prores_rgba16(
-        &rgba,
-        width,
-        height,
-        false,
-        ProResProfile::Hq,
-        1,
-        1,
-        1,
-    )
-    .expect("ProRes 422 HQ encode");
+    let four22 = encode_prores_rgba16(&rgba, width, height, false, ProResProfile::Hq, 1, 1, 1)
+        .expect("ProRes 422 HQ encode");
     let decoded22 = decode_prores_frame_within_budget(&four22, 64 << 20).expect("422 decode");
     let (red22, blue22) = saturated(&decoded22.rgba16);
     assert!(
@@ -328,17 +301,8 @@ fn prores_4444_xq_codes_finer_than_4444_and_round_trips_the_same_picture() {
     let (width, height) = (96usize, 64usize);
     let rgba = rgba_picture(width, height);
 
-    let plain = encode_prores_rgba16(
-        &rgba,
-        width,
-        height,
-        true,
-        ProResProfile::Yuv4444,
-        1,
-        1,
-        1,
-    )
-    .expect("ProRes 4444 encode");
+    let plain = encode_prores_rgba16(&rgba, width, height, true, ProResProfile::Yuv4444, 1, 1, 1)
+        .expect("ProRes 4444 encode");
     let xq = encode_prores_rgba16(
         &rgba,
         width,
@@ -368,8 +332,8 @@ fn prores_4444_xq_codes_finer_than_4444_and_round_trips_the_same_picture() {
         0,
         "ProRes 4444 XQ must preserve 16-bit alpha losslessly"
     );
-    let decoded_plain = decode_prores_frame_within_budget(&plain, 64 << 20)
-        .expect("ProRes 4444 decode");
+    let decoded_plain =
+        decode_prores_frame_within_budget(&plain, 64 << 20).expect("ProRes 4444 decode");
     assert_eq!(
         alpha_max_error(&rgba, &decoded_plain.rgba16),
         0,
@@ -460,7 +424,11 @@ fn the_capture_codec_table_accepts_the_4444_profiles() {
     ] {
         let codec = EncodeVideoCodec::parse(name)
             .unwrap_or_else(|| panic!("the capture codec table must accept {name}"));
-        assert_eq!(codec.fourcc(), fourcc, "{name} must carry its QuickTime FourCC");
+        assert_eq!(
+            codec.fourcc(),
+            fourcc,
+            "{name} must carry its QuickTime FourCC"
+        );
     }
     assert!(EncodeVideoCodec::ALL
         .iter()
@@ -510,13 +478,11 @@ fn the_burn_in_operation_writes_a_4444_mov_that_decodes_back_against_the_source(
         2,
         "the source frame must be 4:2:2"
     );
-    let source_picture = decoded_to_rgba16(&decode_prores_frame(source_frame).expect("source decode"))
-        .expect("source picture");
+    let source_picture =
+        decoded_to_rgba16(&decode_prores_frame(source_frame).expect("source decode"))
+            .expect("source picture");
 
-    for (codec, fourcc) in [
-        ("prores_4444", b"ap4h"),
-        ("prores_4444_xq", b"ap4x"),
-    ] {
+    for (codec, fourcc) in [("prores_4444", b"ap4h"), ("prores_4444_xq", b"ap4x")] {
         let output = dir.path().join(format!("{codec}.mov"));
         let receipt = operation(
             dir.path(),
@@ -569,7 +535,10 @@ fn the_burn_in_operation_writes_a_4444_mov_that_decodes_back_against_the_source(
                 compared += 1;
             }
         }
-        assert!(compared > 0, "{codec}: the comparison must cover real pixels");
+        assert!(
+            compared > 0,
+            "{codec}: the comparison must cover real pixels"
+        );
         assert!(
             worst <= 1024,
             "{codec}: the decoded .mov must hold the source picture (got {worst} of 65535)"
@@ -600,7 +569,11 @@ fn prores_4444_and_4444_xq_preserve_full_16_bit_alpha_precision_without_10_bit_t
                 x as u16
             } else if y < 16 {
                 // Constant runs testing RLE.
-                if x < 40 { 65_535 } else { 0 }
+                if x < 40 {
+                    65_535
+                } else {
+                    0
+                }
             } else {
                 ((x as u32 * 733 + y as u32 * 1997) & 0xFFFF) as u16
             };
@@ -611,8 +584,16 @@ fn prores_4444_and_4444_xq_preserve_full_16_bit_alpha_precision_without_10_bit_t
         let frame = encode_prores_rgba16(&rgba, width, height, true, profile, 1, 1, 1)
             .unwrap_or_else(|e| panic!("{profile:?} encode failed: {e}"));
         assert_eq!(frame[11], 1, "{profile:?}: bitstream_version must be 1");
-        assert_eq!(frame_chroma_format(&frame), 3, "{profile:?}: chroma_format must be 3");
-        assert_eq!(frame_alpha_type(&frame), 2, "{profile:?}: alpha_channel_type must be 2");
+        assert_eq!(
+            frame_chroma_format(&frame),
+            3,
+            "{profile:?}: chroma_format must be 3"
+        );
+        assert_eq!(
+            frame_alpha_type(&frame),
+            2,
+            "{profile:?}: alpha_channel_type must be 2"
+        );
         assert_eq!(
             first_slice_header_size(&frame),
             Some(8),
@@ -639,6 +620,12 @@ fn the_unified_profile_table_names_the_4444_four_character_codes() {
     assert!(UnifiedProfile::ProRes4444.is_444());
     assert!(UnifiedProfile::ProRes4444Xq.is_444());
     assert!(!UnifiedProfile::Hq.is_444());
-    assert_eq!(UnifiedProfile::parse("ap4h"), Some(UnifiedProfile::ProRes4444));
-    assert_eq!(UnifiedProfile::parse("ap4x"), Some(UnifiedProfile::ProRes4444Xq));
+    assert_eq!(
+        UnifiedProfile::parse("ap4h"),
+        Some(UnifiedProfile::ProRes4444)
+    );
+    assert_eq!(
+        UnifiedProfile::parse("ap4x"),
+        Some(UnifiedProfile::ProRes4444Xq)
+    );
 }

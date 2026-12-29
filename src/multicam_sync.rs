@@ -388,10 +388,10 @@ impl Timecode {
     /// clock that skips numbers counts fewer frames than the wall clock has
     /// passed.
     pub fn frames_since_midnight(self) -> u64 {
-        let nominal = (u64::from(self.hours) * 3600 + u64::from(self.minutes) * 60
-            + u64::from(self.seconds))
-            * u64::from(self.rate.nominal_fps())
-            + u64::from(self.frames);
+        let nominal =
+            (u64::from(self.hours) * 3600 + u64::from(self.minutes) * 60 + u64::from(self.seconds))
+                * u64::from(self.rate.nominal_fps())
+                + u64::from(self.frames);
         if !self.rate.is_drop_frame() {
             return nominal;
         }
@@ -437,8 +437,7 @@ impl Timecode {
     pub fn elapsed_seconds(self) -> f64 {
         let rate = self.rate;
         if !rate.is_drop_frame() {
-            return self.frames_since_midnight() as f64 * f64::from(rate.den)
-                / f64::from(rate.num);
+            return self.frames_since_midnight() as f64 * f64::from(rate.den) / f64::from(rate.num);
         }
         let per_ten = rate.frames_per_ten_minutes();
         let full_minute = rate.nominal_frames_per_minute();
@@ -477,9 +476,9 @@ impl Timecode {
 
 /// Reads one part of a clock reading.
 fn field(text: &str, part: &str, whole: &str) -> Result<u32, SyncError> {
-    text.trim().parse::<u32>().map_err(|_| {
-        SyncError::Settings(format!("the reading {whole:?} has no {part}"))
-    })
+    text.trim()
+        .parse::<u32>()
+        .map_err(|_| SyncError::Settings(format!("the reading {whole:?} has no {part}")))
 }
 
 /// The number the clock counts with no numbers skipped, from the number of
@@ -890,10 +889,7 @@ impl AudioSolver {
                                 0.0
                             };
                             let absolute = from as i64 + best as i64;
-                            points.push((
-                                middle as f64,
-                                absolute as f64 + part - start as f64,
-                            ));
+                            points.push((middle as f64, absolute as f64 + part - start as f64));
                             if peak > correlation {
                                 correlation = peak;
                             }
@@ -979,8 +975,14 @@ fn fit_line(points: &[(f64, f64)]) -> (f64, f64, f64) {
     }
     let mean_x = points.iter().map(|(x, _)| x).sum::<f64>() / count;
     let mean_y = points.iter().map(|(_, y)| y).sum::<f64>() / count;
-    let covariance: f64 = points.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum();
-    let variance: f64 = points.iter().map(|(x, _)| (x - mean_x) * (x - mean_x)).sum();
+    let covariance: f64 = points
+        .iter()
+        .map(|(x, y)| (x - mean_x) * (y - mean_y))
+        .sum();
+    let variance: f64 = points
+        .iter()
+        .map(|(x, _)| (x - mean_x) * (x - mean_x))
+        .sum();
     let drift = if variance > 0.0 {
         covariance / variance
     } else {
@@ -1620,9 +1622,9 @@ impl SyncGroup {
         let master_rate = self.angles[self.master].rate;
         let mut offsets = Vec::with_capacity(self.angles.len());
         for angle in &self.angles {
-            let clock = angle
-                .timecode
-                .ok_or_else(|| SyncError::Group(format!("the angle {} has no clock", angle.name)))?;
+            let clock = angle.timecode.ok_or_else(|| {
+                SyncError::Group(format!("the angle {} has no clock", angle.name))
+            })?;
             let seconds = clock.seconds_from(master_clock);
             offsets.push((seconds * master_rate.exact_fps()).round() as i64);
         }
@@ -1714,7 +1716,10 @@ impl SyncGroup {
     /// drift between the two clocks; the lag becomes the offset of the angle
     /// in master frames, and the drift becomes the difference between the
     /// clock of the angle and the clock of the master.
-    pub fn align_by_audio(&mut self, settings: &SyncSettings) -> Result<&AudioAlignment, SyncError> {
+    pub fn align_by_audio(
+        &mut self,
+        settings: &SyncSettings,
+    ) -> Result<&AudioAlignment, SyncError> {
         if self.angles.is_empty() {
             return Err(SyncError::Group("the group holds no angle".to_string()));
         }
@@ -1765,28 +1770,31 @@ impl SyncGroup {
     /// The master frame that lines up with a frame of an angle.
     pub fn to_master(&self, angle: usize, frame: i64) -> Result<i64, SyncError> {
         let camera = self.angle(angle)?;
-        let offset = self.alignment.frame_offsets.get(angle).copied().ok_or_else(|| {
-            SyncError::Group("the group has not been lined up yet".to_string())
-        })?;
+        let offset = self
+            .alignment
+            .frame_offsets
+            .get(angle)
+            .copied()
+            .ok_or_else(|| SyncError::Group("the group has not been lined up yet".to_string()))?;
         let error = self.audio.rate_error.get(angle).copied().unwrap_or(0.0);
         let master_rate = self.angles[self.master].rate;
-        let scaled = frame as f64
-            * (1.0 + error)
-            * master_rate.exact_fps()
-            / camera.rate.exact_fps();
+        let scaled =
+            frame as f64 * (1.0 + error) * master_rate.exact_fps() / camera.rate.exact_fps();
         Ok(offset + scaled.round() as i64)
     }
 
     /// The frame of an angle that lines up with a master frame.
     pub fn to_angle(&self, angle: usize, master_frame: i64) -> Result<i64, SyncError> {
         let camera = self.angle(angle)?;
-        let offset = self.alignment.frame_offsets.get(angle).copied().ok_or_else(|| {
-            SyncError::Group("the group has not been lined up yet".to_string())
-        })?;
+        let offset = self
+            .alignment
+            .frame_offsets
+            .get(angle)
+            .copied()
+            .ok_or_else(|| SyncError::Group("the group has not been lined up yet".to_string()))?;
         let error = self.audio.rate_error.get(angle).copied().unwrap_or(0.0);
         let master_rate = self.angles[self.master].rate;
-        let scaled = (master_frame - offset) as f64
-            * camera.rate.exact_fps()
+        let scaled = (master_frame - offset) as f64 * camera.rate.exact_fps()
             / (master_rate.exact_fps() * (1.0 + error));
         Ok(scaled.round() as i64)
     }

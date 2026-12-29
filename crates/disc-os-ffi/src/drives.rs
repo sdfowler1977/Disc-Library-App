@@ -46,9 +46,9 @@ pub fn enumerate_optical_drives() -> Vec<OpticalDriveInfo> {
         let mut l = [0u16; 261];
         let mut serial = 0u32;
         // SAFETY: w is NUL-terminated, l has length 261, serial is a valid out-pointer, and 0 passes NULL for unused optional outputs.
-        let mounted =
-            unsafe { GetVolumeInformationW(w.as_ptr(), l.as_mut_ptr(), 261, &mut serial, 0, 0, 0, 0) }
-                != 0;
+        let mounted = unsafe {
+            GetVolumeInformationW(w.as_ptr(), l.as_mut_ptr(), 261, &mut serial, 0, 0, 0, 0)
+        } != 0;
         let label = if mounted {
             String::from_utf16_lossy(&l[..l.iter().position(|&c| c == 0).unwrap_or(260)])
         } else {
@@ -80,7 +80,10 @@ pub fn mci_send_string(command: &str) -> u32 {
 /// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR` / `CDROMEJECT`
 /// ioctls with zero external `eject` subprocess.
 #[cfg(target_os = "linux")]
-pub fn linux_eject_optical(dev: &std::path::Path, mount_root: Option<&std::path::Path>) -> Result<(), String> {
+pub fn linux_eject_optical(
+    dev: &std::path::Path,
+    mount_root: Option<&std::path::Path>,
+) -> Result<(), String> {
     eject_optical_device(dev, mount_root)
 }
 
@@ -188,7 +191,10 @@ pub fn eject_optical_device(
         // SAFETY: `fd` is an open optical block device fd and `hdr` pointers stay valid during `ioctl`.
         let rc = unsafe { ioctl(fd, SG_IO, &mut hdr as *mut SgIoHdr) };
         if rc < 0 {
-            return Err(format!("SG_IO ioctl failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "SG_IO ioctl failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         if hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
             return Err(format!(
@@ -202,6 +208,5 @@ pub fn eject_optical_device(
     let mut allow_removal = [0x1E, 0, 0, 0, 0, 0];
     let _ = send_scsi(&mut allow_removal);
     let mut start_stop_eject = [0x1B, 0, 0, 0, 0x02, 0];
-    send_scsi(&mut start_stop_eject)
-        .map_err(|e| format!("Please eject manually ({e})"))
+    send_scsi(&mut start_stop_eject).map_err(|e| format!("Please eject manually ({e})"))
 }

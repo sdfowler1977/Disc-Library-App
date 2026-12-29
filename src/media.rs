@@ -154,7 +154,9 @@ pub fn encode(
     r.decode()?;
     let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
         platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
-        format: crate::hw_encoder_tuning::PictureFormat::from_rational(size.0, size.1, fps.0, fps.1),
+        format: crate::hw_encoder_tuning::PictureFormat::from_rational(
+            size.0, size.1, fps.0, fps.1,
+        ),
         step: crate::hw_encoder_tuning::RateStep::from_index(quality.rate_id).unwrap_or_default(),
         hardware_preferred: hw,
         software_bitrate_kbps: quality.kbps(size.1, false),
@@ -392,7 +394,11 @@ pub struct PreviewAudio {
 }
 impl PreviewAudio {
     pub fn db(level: u32) -> f32 {
-        if level == 0 { -96.0 } else { 20.0 * (level as f32 / 32768.0).log10() }
+        if level == 0 {
+            -96.0
+        } else {
+            20.0 * (level as f32 / 32768.0).log10()
+        }
     }
 }
 

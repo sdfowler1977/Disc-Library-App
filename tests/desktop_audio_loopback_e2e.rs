@@ -140,7 +140,12 @@ impl CaptureSource for TestToneSource {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn decode_wav_f32_samples(raw: &[u8]) -> (disc_library::desktop_audio_loopback::WavHeaderSummary, Vec<f32>) {
+fn decode_wav_f32_samples(
+    raw: &[u8],
+) -> (
+    disc_library::desktop_audio_loopback::WavHeaderSummary,
+    Vec<f32>,
+) {
     let hdr = parse_wav_header(raw).expect("valid WAV/RF64 header");
     let end = (hdr.data_offset + hdr.data_size as usize).min(raw.len());
     let pcm = &raw[hdr.data_offset..end];
@@ -155,8 +160,9 @@ fn decode_wav_f32_samples(raw: &[u8]) -> (disc_library::desktop_audio_loopback::
         24 => {
             out.reserve(pcm.len() / 3);
             for chunk in pcm.chunks_exact(3) {
-                let s = ((chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i8 as i32) << 16))
-                    as f32
+                let s = ((chunk[0] as i32)
+                    | ((chunk[1] as i32) << 8)
+                    | ((chunk[2] as i8 as i32) << 16)) as f32
                     / 8_388_608.0;
                 out.push(s);
             }
@@ -167,13 +173,22 @@ fn decode_wav_f32_samples(raw: &[u8]) -> (disc_library::desktop_audio_loopback::
                 out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
             }
         }
-        _ => panic!("unsupported WAV format: tag={} bits={}", hdr.format_tag, hdr.bit_depth),
+        _ => panic!(
+            "unsupported WAV format: tag={} bits={}",
+            hdr.format_tag, hdr.bit_depth
+        ),
     }
     (hdr, out)
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn goertzel_power(samples: &[f32], channels: usize, channel: usize, rate: u32, freq_hz: f32) -> f64 {
+fn goertzel_power(
+    samples: &[f32],
+    channels: usize,
+    channel: usize,
+    rate: u32,
+    freq_hz: f32,
+) -> f64 {
     let n = samples.len() / channels;
     if n == 0 {
         return 0.0;
@@ -272,7 +287,8 @@ impl LiveServer {
     fn start(label: &str) -> Self {
         let scratch = Scratch::new(label);
         let data = scratch.data_dir();
-        let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+        let settings =
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
         fs::write(data.join("settings"), settings).expect("seed settings");
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
@@ -421,8 +437,8 @@ fn streaming_capture_rf64_resource_modes_and_native_multichannel_e2e() {
 
     // 1. Native 96 kHz 8-channel (7.1) 32-bit float capture streamed to RF64.
     let rf64_path = scratch.path().join("native_7_1_96k.rf64.wav");
-    let source = TestToneSource::multichannel_tones(0.5, 96_000, 8, 180.0, 0.7)
-        .with_chunk_frames(1_200);
+    let source =
+        TestToneSource::multichannel_tones(0.5, 96_000, 8, 180.0, 0.7).with_chunk_frames(1_200);
     let mut req = CaptureRequest::simple(rf64_path.clone(), 0, 0, 32, 0.0, "e2e-7-1");
     req.native_format = true;
     req.wav_format = WavFormatMode::Rf64;
@@ -443,7 +459,10 @@ fn streaming_capture_rf64_resource_modes_and_native_multichannel_e2e() {
     assert_eq!(report.frames, 12_000);
     assert_eq!(report.wav_format, "rf64");
     assert_eq!(report.resource_mode, "yolo");
-    assert_eq!(report.queue_limit_samples, None, "YOLO must keep queue uncapped");
+    assert_eq!(
+        report.queue_limit_samples, None,
+        "YOLO must keep queue uncapped"
+    );
 
     let raw = fs::read(&rf64_path).unwrap();
     let hdr = parse_wav_header(&raw).unwrap();
@@ -515,7 +534,10 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
             );
             break;
         }
-        assert!(Instant::now() < deadline, "timed session stayed running: {st}");
+        assert!(
+            Instant::now() < deadline,
+            "timed session stayed running: {st}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -564,7 +586,10 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
     .unwrap();
 
     let hdr2 = parse_wav_header(&fs::read(&out2).unwrap()).unwrap();
-    assert!(hdr2.data_size > 0, "first session must finalize before replacement");
+    assert!(
+        hdr2.data_size > 0,
+        "first session must finalize before replacement"
+    );
 
     std::thread::sleep(Duration::from_millis(30));
     let report3 = stop_session(&label).unwrap();
@@ -692,8 +717,18 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     let props = loopback_tool["inputSchema"]["properties"]
         .as_object()
         .unwrap();
-    for expected in ["action", "device", "native_format", "queue_limit_ms", "resource_mode", "wav_format"] {
-        assert!(props.contains_key(expected), "MCP schema missing {expected}");
+    for expected in [
+        "action",
+        "device",
+        "native_format",
+        "queue_limit_ms",
+        "resource_mode",
+        "wav_format",
+    ] {
+        assert!(
+            props.contains_key(expected),
+            "MCP schema missing {expected}"
+        );
     }
 
     let (code, call_select) = server.post_rpc(&json!({
@@ -710,7 +745,11 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
         }
     }));
     assert_eq!(code, 200, "{call_select}");
-    assert_ne!(call_select["result"]["isError"], json!(true), "{call_select}");
+    assert_ne!(
+        call_select["result"]["isError"],
+        json!(true),
+        "{call_select}"
+    );
 
     // A refused capture leaves this server, the selection and scene tools usable.
     let (code, failed) = server.post_rpc(&json!({
@@ -720,14 +759,18 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "label": "missing", "output": scratch.path().join("missing.wav")
         }}
     }));
-    assert!(code >= 400 || failed["result"]["isError"] == true || failed.get("error").is_some(), "{failed}");
+    assert!(
+        code >= 400 || failed["result"]["isError"] == true || failed.get("error").is_some(),
+        "{failed}"
+    );
     assert!(!scratch.path().join("missing.wav").exists());
     let (code, recovered) = server.post_rpc(&json!({
         "jsonrpc": "2.0", "id": 31, "method": "tools/call",
         "params": {"name": "desktop_audio_loopback", "arguments": {"action": "status"}}
     }));
     assert_eq!(code, 200, "{recovered}");
-    let status: Value = serde_json::from_str(recovered["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let status: Value =
+        serde_json::from_str(recovered["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status["studio_selection"]["resource_mode"], "performance");
     assert_eq!(status["sessions"], json!([]));
 
@@ -738,7 +781,10 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "kind": "app_audio", "layer": "MissingAudio"
         }}
     }));
-    assert!(code >= 400 || missing["result"]["isError"] == true || missing.get("error").is_some(), "{missing}");
+    assert!(
+        code >= 400 || missing["result"]["isError"] == true || missing.get("error").is_some(),
+        "{missing}"
+    );
 
     // Both endpoint IDs and application selectors must survive scene publication.
     let (code, sw_resp) = server.post_rpc(&json!({
@@ -757,12 +803,16 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{sw_resp}");
     assert_ne!(sw_resp["result"]["isError"], json!(true), "{sw_resp}");
 
-    let scene: Value = serde_json::from_str(sw_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let scene: Value =
+        serde_json::from_str(sw_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let layers = scene["layers"].as_array().unwrap();
     assert!(!layers.iter().any(|layer| layer["name"] == "MissingAudio"));
-    assert!(layers.iter().any(|layer| layer["name"] == "DesktopLoopback"
-        && layer["kind"] == "audio_output"
-        && layer["source"] == "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"), "{scene}");
+    assert!(
+        layers.iter().any(|layer| layer["name"] == "DesktopLoopback"
+            && layer["kind"] == "audio_output"
+            && layer["source"] == "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"),
+        "{scene}"
+    );
     let (code, app_resp) = server.post_rpc(&json!({
         "jsonrpc": "2.0",
         "id": 5,
@@ -779,10 +829,18 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{app_resp}");
     assert_ne!(app_resp["result"]["isError"], json!(true), "{app_resp}");
 
-    let scene: Value = serde_json::from_str(app_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(scene["layers"].as_array().unwrap().iter().any(|layer| layer["name"] == "GameAudio"
-        && layer["kind"] == "app_audio"
-        && layer["source"] == format!("pid:{}", std::process::id())), "{scene}");
+    let scene: Value =
+        serde_json::from_str(app_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        scene["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|layer| layer["name"] == "GameAudio"
+                && layer["kind"] == "app_audio"
+                && layer["source"] == format!("pid:{}", std::process::id())),
+        "{scene}"
+    );
 
     // Windows per-process loopback E2E via CLI & served MCP:
     // - dead PID surfaces an explicit error (never silently falls back to desktop monitor)
@@ -903,7 +961,10 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             stop_val["reserved_memory_bytes"].as_u64().unwrap_or(0) > 0,
             "unlimited queue capture must still report non-zero reserved_memory_bytes: {stop_val}"
         );
-        assert!(app_wav.exists(), "Windows per-process loopback WAV must be written");
+        assert!(
+            app_wav.exists(),
+            "Windows per-process loopback WAV must be written"
+        );
         let raw_wav = fs::read(&app_wav).unwrap();
         let (parsed, decoded) = decode_wav_f32_samples(&raw_wav);
         assert!(parsed.sample_rate >= 8_000);
@@ -1009,7 +1070,10 @@ fn real_windows_desktop_and_per_process_multichannel_capture_e2e() {
     assert_eq!(hdr_6ch.bit_depth, 32);
     assert!(samples_6ch.len() >= 6 * 2_000);
     let peak_6ch = samples_6ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    assert!(peak_6ch > 0.01, "real 6ch per-process WAV was silent: peak={peak_6ch}");
+    assert!(
+        peak_6ch > 0.01,
+        "real 6ch per-process WAV was silent: peak={peak_6ch}"
+    );
     let p_fl_440 = goertzel_power(&samples_6ch, 6, 0, 48_000, 440.0);
     let p_fl_off = goertzel_power(&samples_6ch, 6, 0, 48_000, 1750.0);
     assert!(
@@ -1065,7 +1129,10 @@ fn real_windows_desktop_and_per_process_multichannel_capture_e2e() {
     assert_eq!(hdr_8ch.bit_depth, 32);
     assert!(samples_8ch.len() >= 8 * 2_000);
     let peak_8ch = samples_8ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    assert!(peak_8ch > 0.01, "real 8ch per-process WAV was silent: peak={peak_8ch}");
+    assert!(
+        peak_8ch > 0.01,
+        "real 8ch per-process WAV was silent: peak={peak_8ch}"
+    );
 
     // 3. Real Windows desktop monitor multichannel capture via served MCP.
     let desktop_6ch_wav = scratch.path().join("real_desktop_6ch.wav");
@@ -1114,7 +1181,10 @@ fn real_windows_desktop_and_per_process_multichannel_capture_e2e() {
     assert_eq!(hdr_desk.bit_depth, 32);
     assert!(samples_desk.len() >= 6 * 2_000);
     let peak_desk = samples_desk.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    assert!(peak_desk > 0.01, "real desktop monitor 6ch WAV was silent: peak={peak_desk}");
+    assert!(
+        peak_desk > 0.01,
+        "real desktop monitor 6ch WAV was silent: peak={peak_desk}"
+    );
     let p_desk_440 = goertzel_power(&samples_desk, 6, 0, 48_000, 440.0);
     let p_desk_off = goertzel_power(&samples_desk, 6, 0, 48_000, 1750.0);
     assert!(
@@ -1152,11 +1222,9 @@ fn unlimited_queue_and_twelve_channel_native_format_e2e() {
     let min_burst_bytes = (burst_frames * usize::from(channels) * 4) as u64;
     let write_buffer_bytes =
         resolve_write_buffer_bytes(req.write_buffer_bytes, Some(ResourceMode::Standard)) as u64;
-    let chunk_frames =
-        resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
-    let expected_base = write_buffer_bytes
-        + (u64::from(channels) * 4)
-        + (chunk_frames * u64::from(channels) * 4);
+    let chunk_frames = resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
+    let expected_base =
+        write_buffer_bytes + (u64::from(channels) * 4) + (chunk_frames * u64::from(channels) * 4);
     let expected_exact_peak = expected_base + min_burst_bytes;
     assert_eq!(
         report.peak_memory_bytes, expected_exact_peak,
@@ -1199,9 +1267,9 @@ fn cli_select_persists_sample_rate_and_uncapped_channels_across_processes() {
     assert_eq!(saved["overrides"]["audio.sample_rate_hz"], json!(96000));
     assert_eq!(saved["overrides"]["audio.channels"], json!("surround_5_1"));
     assert!(saved["overrides"]["audio.sync_offset_ms"].is_null());
-    let selected: Value = serde_json::from_slice(
-        &fs::read(data.join("desktop_audio_selection.json")).unwrap(),
-    ).unwrap();
+    let selected: Value =
+        serde_json::from_slice(&fs::read(data.join("desktop_audio_selection.json")).unwrap())
+            .unwrap();
     assert_eq!(selected["sync_offset_ms"], json!(25.375));
 
     // 2. Above-8-channel selection (12 channels @ 96 kHz) persists cleanly without capping at 8.
@@ -1339,8 +1407,14 @@ fn cli_one_shot_start_completes_real_capture_and_never_fakes_success() {
     );
     let idle_report: Value = serde_json::from_slice(&idle_cli.stdout).unwrap();
     assert_eq!(idle_report["running"], json!(false));
-    assert!(idle_report["frames"].as_u64().unwrap_or(0) > 0, "{idle_report}");
-    assert!(idle_report["bytes"].as_u64().unwrap_or(0) > 44, "{idle_report}");
+    assert!(
+        idle_report["frames"].as_u64().unwrap_or(0) > 0,
+        "{idle_report}"
+    );
+    assert!(
+        idle_report["bytes"].as_u64().unwrap_or(0) > 44,
+        "{idle_report}"
+    );
     assert!(idle_wav.is_file());
     let idle_hdr = parse_wav_header(&fs::read(&idle_wav).unwrap()).unwrap();
     assert!(idle_hdr.data_size > 0);
@@ -1555,16 +1629,12 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
             samples.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.45);
             samples.push((2.0 * std::f32::consts::PI * 880.0 * t).sin() * 0.45);
         }
-        let mut writer = StreamingWavWriter::create(
-            &tone_path,
-            rate,
-            2,
-            16,
-            WavFormatMode::Wav,
-            64 * 1024,
-        )
-        .expect("create input tone WAV");
-        writer.write_samples(&samples).expect("write input tone WAV");
+        let mut writer =
+            StreamingWavWriter::create(&tone_path, rate, 2, 16, WavFormatMode::Wav, 64 * 1024)
+                .expect("create input tone WAV");
+        writer
+            .write_samples(&samples)
+            .expect("write input tone WAV");
         writer.finalize().expect("finalize input tone WAV");
     }
 
@@ -1626,9 +1696,10 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
                                 || o["info"]["props"]["node.name"] == "Desktop audio")
                     }) {
                         let props = &stream["info"]["props"];
-                        let capture_sink = props["stream.capture.sink"]
-                            .as_bool()
-                            .unwrap_or_else(|| props["stream.capture.sink"].as_str() == Some("true"));
+                        let capture_sink =
+                            props["stream.capture.sink"].as_bool().unwrap_or_else(|| {
+                                props["stream.capture.sink"].as_str() == Some("true")
+                            });
                         let target_obj = props["target.object"]
                             .as_u64()
                             .map(|v| v.to_string())
@@ -1695,7 +1766,11 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     assert_eq!(hdr.sample_rate, 48_000);
     assert_eq!(hdr.channels, 2);
     assert_eq!(hdr.bit_depth, 32);
-    assert!(samples.len() >= 2 * 20_000, "too few samples: {}", samples.len());
+    assert!(
+        samples.len() >= 2 * 20_000,
+        "too few samples: {}",
+        samples.len()
+    );
 
     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     assert!(peak > 0.05, "captured WAV is silent (peak={peak})");

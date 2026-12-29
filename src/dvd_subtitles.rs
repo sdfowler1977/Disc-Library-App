@@ -442,8 +442,8 @@ pub(crate) fn extract_subtitles_from_mpg(
     if catalog.tracks.is_empty() || !mpg_path.is_file() {
         return Ok(Vec::new());
     }
-    let file =
-        File::open(mpg_path).map_err(|e| format!("Cannot open {} for subtitles: {e}", mpg_path.display()))?;
+    let file = File::open(mpg_path)
+        .map_err(|e| format!("Cannot open {} for subtitles: {e}", mpg_path.display()))?;
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
     let mut sector = [0u8; 2048];
 
@@ -509,7 +509,8 @@ pub(crate) fn extract_subtitles_from_mpg(
                                         }
                                     }
                                 }
-                            } else if let Some((p, spu_size, mut buf)) = assembling.remove(&sub_id) {
+                            } else if let Some((p, spu_size, mut buf)) = assembling.remove(&sub_id)
+                            {
                                 let need = spu_size.saturating_sub(buf.len());
                                 let take = payload.len().min(need);
                                 buf.extend_from_slice(&payload[..take]);
@@ -639,29 +640,30 @@ mod tests {
 
         // Build a synthetic MPEG-2 PS with video PTS=90000 (1s) and two subtitle streams:
         // 0x20 (English) at t=2s (rel 1s) and 0x21 (Spanish) at t=3s (rel 2s).
-        let make_pack_with_pts = |sid: u8, pts_90k: u64, sub_id: Option<u8>, payload: &[u8]| -> [u8; 2048] {
-            let mut p = [0u8; 2048];
-            p[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
-            p[13] = 0; // stuffing = 0
-            let pos = 14;
-            p[pos..pos + 3].copy_from_slice(&[0x00, 0x00, 0x01]);
-            p[pos + 3] = sid;
-            let extra = usize::from(sub_id.is_some());
-            let pes_len = (3 + 5 + extra + payload.len()) as u16;
-            p[pos + 4..pos + 6].copy_from_slice(&pes_len.to_be_bytes());
-            p[pos + 6] = 0x80;
-            p[pos + 7] = 0x80; // PTS present
-            p[pos + 8] = 5;
-            let pts_bytes = crate::subtitles_chapters::encode_pts(pts_90k);
-            p[pos + 9..pos + 14].copy_from_slice(&pts_bytes);
-            let mut off = pos + 14;
-            if let Some(sub) = sub_id {
-                p[off] = sub;
-                off += 1;
-            }
-            p[off..off + payload.len()].copy_from_slice(payload);
-            p
-        };
+        let make_pack_with_pts =
+            |sid: u8, pts_90k: u64, sub_id: Option<u8>, payload: &[u8]| -> [u8; 2048] {
+                let mut p = [0u8; 2048];
+                p[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
+                p[13] = 0; // stuffing = 0
+                let pos = 14;
+                p[pos..pos + 3].copy_from_slice(&[0x00, 0x00, 0x01]);
+                p[pos + 3] = sid;
+                let extra = usize::from(sub_id.is_some());
+                let pes_len = (3 + 5 + extra + payload.len()) as u16;
+                p[pos + 4..pos + 6].copy_from_slice(&pes_len.to_be_bytes());
+                p[pos + 6] = 0x80;
+                p[pos + 7] = 0x80; // PTS present
+                p[pos + 8] = 5;
+                let pts_bytes = crate::subtitles_chapters::encode_pts(pts_90k);
+                p[pos + 9..pos + 14].copy_from_slice(&pts_bytes);
+                let mut off = pos + 14;
+                if let Some(sub) = sub_id {
+                    p[off] = sub;
+                    off += 1;
+                }
+                p[off..off + payload.len()].copy_from_slice(payload);
+                p
+            };
 
         let mut spu = vec![0u8; 20];
         spu[0..2].copy_from_slice(&(20u16).to_be_bytes());
@@ -704,13 +706,8 @@ mod tests {
         };
 
         // Pan's Labyrinth scenario: Spanish primary audio, English preferred -> English sub first & enabled!
-        let extracted = extract_subtitles_from_mpg(
-            &mpg,
-            &catalog,
-            &["eng".to_string()],
-            *b"spa",
-        )
-        .expect("extract");
+        let extracted = extract_subtitles_from_mpg(&mpg, &catalog, &["eng".to_string()], *b"spa")
+            .expect("extract");
         assert_eq!(extracted.len(), 2);
         assert_eq!(extracted[0].language, *b"eng");
         assert!(extracted[0].default_enabled);
@@ -729,7 +726,9 @@ mod tests {
         let v = vec![128u8; 32 * 32];
         for i in 0..4u64 {
             let (s, _) = enc.encode_yuv420p(&topo, &y, &u, &v, i * 41_666, i == 0);
-            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            writer
+                .write_video_sample(&s.avcc_sample, s.keyframe)
+                .unwrap();
         }
         for sub in &extracted {
             let idx = writer.add_subtitle(SubtitleTrackSpec {

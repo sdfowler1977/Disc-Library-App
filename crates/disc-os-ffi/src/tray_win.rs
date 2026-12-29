@@ -198,10 +198,10 @@ impl Drop for Tray {
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        wide, write_tip, MenuItemSpec, R, TrayCommand, TrayEvent, CS_HREDRAW, CS_VREDRAW,
+        wide, write_tip, MenuItemSpec, TrayCommand, TrayEvent, CS_HREDRAW, CS_VREDRAW,
         GWLP_USERDATA, IDI_APPLICATION, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, TRAY_CALLBACK_MESSAGE, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON,
+        NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, R, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TRAY_CALLBACK_MESSAGE,
     };
     // The message record and the six windowing symbols below are shared
     // with the platform module; reusing its declarations keeps one
@@ -427,7 +427,11 @@ mod windows_impl {
 
     impl LiveTray {
         /// Build the product side of a shown tray.
-        pub fn new(hwnd: HWND, command_tx: Sender<TrayCommand>, worker: JoinHandle<()>) -> LiveTray {
+        pub fn new(
+            hwnd: HWND,
+            command_tx: Sender<TrayCommand>,
+            worker: JoinHandle<()>,
+        ) -> LiveTray {
             LiveTray {
                 hwnd,
                 command_tx,
@@ -625,10 +629,9 @@ mod windows_impl {
         // running process.
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         if instance == 0 {
-            return Err(format!(
-                "GetModuleHandleW failed with error {}",
-                unsafe { GetLastError() }
-            ));
+            return Err(format!("GetModuleHandleW failed with error {}", unsafe {
+                GetLastError()
+            }));
         }
         // SAFETY: the class atom names the registered class, the window
         // name is null (the window is never shown), the geometry is zero
@@ -651,10 +654,9 @@ mod windows_impl {
             )
         };
         if hwnd == 0 {
-            return Err(format!(
-                "CreateWindowExW failed with error {}",
-                unsafe { GetLastError() }
-            ));
+            return Err(format!("CreateWindowExW failed with error {}", unsafe {
+                GetLastError()
+            }));
         }
         let state = Box::into_raw(Box::new(TrayState {
             events: event_tx,
@@ -674,10 +676,9 @@ mod windows_impl {
                 drop(Box::from_raw(state));
                 DestroyWindow(hwnd);
             }
-            return Err(format!(
-                "LoadIconW failed with error {}",
-                unsafe { GetLastError() }
-            ));
+            return Err(format!("LoadIconW failed with error {}", unsafe {
+                GetLastError()
+            }));
         }
         let icon_id = NEXT_ICON_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let mut notify = NotifyIconDataW {

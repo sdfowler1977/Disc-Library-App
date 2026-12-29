@@ -319,10 +319,7 @@ pub fn resolve_resource_mode(requested: Option<&str>) -> R<crate::memory_budget:
 /// the host's measured usable cores (1 on single-core hosts), with Standard's
 /// 50% resident memory ceiling enforced by the memory budget reservation
 /// rather than artificially halving CPU concurrency.
-pub fn worker_count_for_cores(
-    mode: crate::memory_budget::ResourceMode,
-    cores: usize,
-) -> usize {
+pub fn worker_count_for_cores(mode: crate::memory_budget::ResourceMode, cores: usize) -> usize {
     let cores = cores.max(1);
     match mode {
         crate::memory_budget::ResourceMode::Standard => cores,

@@ -292,7 +292,8 @@ fn read_track_info(bytes: &[u8], entry: &Elem) -> Option<MkvTrackInfo> {
             ID_TRACK_NUMBER => number = element_uint(bytes, child.body)?,
             ID_TRACK_TYPE => track_type = element_uint(bytes, child.body)?,
             ID_CODEC_ID => {
-                codec = Some(String::from_utf8_lossy(&bytes[child.body.0..child.body.1]).into_owned());
+                codec =
+                    Some(String::from_utf8_lossy(&bytes[child.body.0..child.body.1]).into_owned());
             }
             ID_CODEC_PRIVATE => {
                 codec_private = bytes[child.body.0..child.body.1].to_vec();
@@ -527,16 +528,10 @@ pub(crate) fn xiph_lace_packets(data: &[u8]) -> Option<Vec<&[u8]>> {
 fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
     match audio.codec.as_str() {
         "A_VORBIS" => {
-            let mut track = if let Some(headers) = xiph_lace_packets(&audio.codec_private)
-                .filter(|headers| headers.len() >= 3)
+            let mut track = if let Some(headers) =
+                xiph_lace_packets(&audio.codec_private).filter(|headers| headers.len() >= 3)
             {
-                ogg::decode_vorbis_packets(
-                    headers[0],
-                    headers[1],
-                    headers[2],
-                    packets,
-                    None,
-                )?
+                ogg::decode_vorbis_packets(headers[0], headers[1], headers[2], packets, None)?
             } else {
                 if packets.len() < 4 {
                     return Err("Matroska Vorbis track carries no audio packets".into());
@@ -602,9 +597,7 @@ fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
             }
             mpeg_audio::decode_mpeg_audio(&joined)
         }
-        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
-            decode_mkv_pcm(audio, packets)
-        }
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => decode_mkv_pcm(audio, packets),
         other => Err(format!(
             "Matroska audio codec {other:?} has no in-process decoder in this operation"
         )),
@@ -624,7 +617,9 @@ fn decode_mkv_pcm(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
     let bits = audio.bit_depth.unwrap_or(if is_float { 32 } else { 16 });
     let bytes_per_sample = usize::from(bits) / 8;
     if bytes_per_sample == 0 || usize::from(bits) % 8 != 0 {
-        return Err(format!("Matroska PCM track declares unsupported bit depth {bits}"));
+        return Err(format!(
+            "Matroska PCM track declares unsupported bit depth {bits}"
+        ));
     }
     let total_bytes: usize = packets.iter().map(Vec::len).sum();
     let frame_bytes = bytes_per_sample
@@ -662,7 +657,11 @@ fn decode_mkv_pcm(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
                         } else {
                             (raw[0] as i32) | ((raw[1] as i32) << 8) | ((raw[2] as i32) << 16)
                         };
-                        let signed = if v & 0x0080_0000 != 0 { v | !0x00FF_FFFF } else { v };
+                        let signed = if v & 0x0080_0000 != 0 {
+                            v | !0x00FF_FFFF
+                        } else {
+                            v
+                        };
                         signed as f32 / 8388608.0
                     }
                     32 => {
@@ -882,8 +881,9 @@ impl StreamPacketBuffer {
         cancel: &AtomicBool,
     ) -> R<&[u8]> {
         check_cancelled(cancel, "audio packet read")?;
-        let len_usize = usize::try_from(len)
-            .map_err(|_| format!("Matroska audio packet ({len} bytes) exceeds addressable memory"))?;
+        let len_usize = usize::try_from(len).map_err(|_| {
+            format!("Matroska audio packet ({len} bytes) exceeds addressable memory")
+        })?;
         if self.buf.capacity() > len_usize.saturating_mul(4).max(65_536) {
             self.buf = Vec::new();
             self.lease.release();
@@ -893,9 +893,9 @@ impl StreamPacketBuffer {
                 .map_err(|_| "Matroska audio packet byte count overflow".to_owned())?;
             self.lease.resize("mkv-audio-packet", needed, false)?;
             self.buf.clear();
-            self.buf
-                .try_reserve_exact(len_usize)
-                .map_err(|e| format!("Could not allocate Matroska audio packet ({len} bytes): {e}"))?;
+            self.buf.try_reserve_exact(len_usize).map_err(|e| {
+                format!("Could not allocate Matroska audio packet ({len} bytes): {e}")
+            })?;
             let live = u64::try_from(self.buf.capacity())
                 .map_err(|_| "Matroska audio packet capacity overflow".to_owned())?;
             self.lease.resize("mkv-audio-packet", live, false)?;
@@ -914,10 +914,7 @@ impl StreamPacketBuffer {
 /// Inspect a Matroska container's finalization state and declared tracks by
 /// streaming EBML headers directly from disk through the active R16 memory
 /// budget, never reading media clusters or loading the whole file.
-pub fn inspect_mkv_container_streaming(
-    path: &Path,
-    cancel: &AtomicBool,
-) -> R<MkvContainerSummary> {
+pub fn inspect_mkv_container_streaming(path: &Path, cancel: &AtomicBool) -> R<MkvContainerSummary> {
     check_cancelled(cancel, "header inspection")?;
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file_len = file
@@ -942,9 +939,7 @@ pub fn inspect_mkv_container_streaming(
         };
         if id == ID_SEGMENT {
             finalized = match size_opt {
-                Some(sz) if sz > 0 => data_pos
-                    .checked_add(sz)
-                    .is_some_and(|end| end <= file_len),
+                Some(sz) if sz > 0 => data_pos.checked_add(sz).is_some_and(|end| end <= file_len),
                 _ => false,
             };
             let seg_limit = match size_opt {
@@ -1106,11 +1101,8 @@ impl StreamingAudioDecoder {
                 if let Some(headers) =
                     xiph_lace_packets(&audio.codec_private).filter(|headers| headers.len() >= 3)
                 {
-                    let decoder = ogg::VorbisStreamDecoder::from_headers(
-                        headers[0],
-                        headers[1],
-                        headers[2],
-                    )?;
+                    let decoder =
+                        ogg::VorbisStreamDecoder::from_headers(headers[0], headers[1], headers[2])?;
                     Ok(Self::VorbisReady(decoder))
                 } else {
                     Ok(Self::VorbisHeaders {
@@ -1172,7 +1164,11 @@ impl StreamingAudioDecoder {
             Self::OpusReady(d) => d.sample_rate(),
             Self::Mpeg(d) => {
                 let r = d.sample_rate();
-                if r > 0 { r } else { fallback }
+                if r > 0 {
+                    r
+                } else {
+                    fallback
+                }
             }
             Self::Pcm { sample_rate, .. } => *sample_rate,
             Self::VorbisHeaders { .. } | Self::OpusAwaitingHead => fallback,
@@ -1187,7 +1183,11 @@ impl StreamingAudioDecoder {
             Self::OpusReady(d) => d.channels(),
             Self::Mpeg(d) => {
                 let c = d.channels();
-                if c > 0 { c } else { fallback }
+                if c > 0 {
+                    c
+                } else {
+                    fallback
+                }
             }
             Self::Pcm { channels, .. } => *channels,
             Self::VorbisHeaders { .. } | Self::OpusAwaitingHead => fallback,
@@ -1247,9 +1247,9 @@ impl StreamingAudioDecoder {
                     .map_err(|_| "Vorbis header length overflow".to_owned())?;
                 let lease = BudgetLease::reserve("mkv-audio-vorbis-header", pkt_len, false)?;
                 let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(packet.len())
-                    .map_err(|e| format!("Could not allocate Vorbis header ({pkt_len} bytes): {e}"))?;
+                owned.try_reserve_exact(packet.len()).map_err(|e| {
+                    format!("Could not allocate Vorbis header ({pkt_len} bytes): {e}")
+                })?;
                 owned.extend_from_slice(packet);
                 headers.push((owned, lease));
                 if headers.len() == 3 {
@@ -1289,8 +1289,8 @@ fn stream_verify_pcm_span(
     big_endian: bool,
     cancel: &AtomicBool,
 ) -> R<u64> {
-    let frame_bytes_u64 = u64::try_from(frame_bytes)
-        .map_err(|_| "Matroska PCM frame size overflow".to_owned())?;
+    let frame_bytes_u64 =
+        u64::try_from(frame_bytes).map_err(|_| "Matroska PCM frame size overflow".to_owned())?;
     let complete_frames = len / frame_bytes_u64;
     if complete_frames == 0 {
         return Ok(0);
@@ -1323,8 +1323,8 @@ fn stream_verify_pcm_span(
     while remaining > 0 {
         check_cancelled(cancel, "PCM audio verification")?;
         let step_u64 = remaining.min(chunk_bytes_u64);
-        let step = usize::try_from(step_u64)
-            .map_err(|_| "Matroska PCM chunk step overflow".to_owned())?;
+        let step =
+            usize::try_from(step_u64).map_err(|_| "Matroska PCM chunk step overflow".to_owned())?;
         let slice = &mut chunk[..step];
         reader
             .read_exact(slice)
@@ -1548,8 +1548,7 @@ fn parse_block_frame_spans_streaming(
             sizes.push(first_val)?;
             for _ in 1..frames - 1 {
                 check_cancelled(cancel, "EBML lacing parse")?;
-                let Some((_, raw_val, width, next_pos)) =
-                    read_vint_stream(reader, pos, block_end)?
+                let Some((_, raw_val, width, next_pos)) = read_vint_stream(reader, pos, block_end)?
                 else {
                     return Ok(AccountedVec::new("mkv-audio-block-spans", yolo));
                 };
@@ -1610,8 +1609,7 @@ fn stream_cluster_audio(
             break;
         }
         let elem_start = pos;
-        let Some((cid, csize, cdata)) =
-            read_element_header_stream(reader, pos, cluster_limit)?
+        let Some((cid, csize, cdata)) = read_element_header_stream(reader, pos, cluster_limit)?
         else {
             break;
         };
@@ -1633,13 +1631,8 @@ fn stream_cluster_audio(
             let spans =
                 parse_block_frame_spans_streaming(reader, cdata, cend, track_number, cancel)?;
             for &(frame_off, frame_len) in spans.as_slice() {
-                let frames = decoder.decode_disk_frame(
-                    reader,
-                    packet_buf,
-                    frame_off,
-                    frame_len,
-                    cancel,
-                )?;
+                let frames =
+                    decoder.decode_disk_frame(reader, packet_buf, frame_off, frame_len, cancel)?;
                 *total_frames = total_frames
                     .checked_add(frames)
                     .ok_or("Matroska audio frame count overflow")?;
@@ -1674,13 +1667,8 @@ fn stream_cluster_audio(
                         cancel,
                     )?;
                     for &(frame_off, frame_len) in spans.as_slice() {
-                        let frames = decoder.decode_disk_frame(
-                            reader,
-                            packet_buf,
-                            frame_off,
-                            frame_len,
-                            cancel,
-                        )?;
+                        let frames = decoder
+                            .decode_disk_frame(reader, packet_buf, frame_off, frame_len, cancel)?;
                         *total_frames = total_frames
                             .checked_add(frames)
                             .ok_or("Matroska audio frame count overflow")?;
@@ -1848,9 +1836,7 @@ pub fn verify_mkv_audio_playable_streaming(
                     pos = cend;
                 }
                 ID_CLUSTER => {
-                    if let (Some(audio), Some(dec)) =
-                        (selected_track.as_ref(), decoder.as_mut())
-                    {
+                    if let (Some(audio), Some(dec)) = (selected_track.as_ref(), decoder.as_mut()) {
                         pos = stream_cluster_audio(
                             &mut reader,
                             cdata,

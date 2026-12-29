@@ -296,8 +296,7 @@ fn parse_sample_format(text: &str) -> Result<SampleFormat, String> {
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-        || disc_os_ffi::fs::shutdown_requested()
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) || disc_os_ffi::fs::shutdown_requested()
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
@@ -394,9 +393,7 @@ so a time range cannot be resolved to frames"
             }
         }
         index = index.checked_add(step).ok_or_else(|| {
-            format!(
-                "{OPERATION_NAME}: frame index {index} plus step {step} overflows 64-bit range"
-            )
+            format!("{OPERATION_NAME}: frame index {index} plus step {step} overflows 64-bit range")
         })?;
     }
     Ok(frames)
@@ -440,10 +437,7 @@ fn render_naming(template: &str, stem: &str, index: u64) -> (String, bool) {
         };
         let tail = &rest[percent + 1..];
         let body = tail.strip_prefix('0').unwrap_or(tail);
-        let digits = body.len()
-            - body
-                .trim_start_matches(|c: char| c.is_ascii_digit())
-                .len();
+        let digits = body.len() - body.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if let Some(after_d) = body[digits..].strip_prefix('d') {
             let width = body[..digits].parse::<usize>().unwrap_or(0);
             out.push_str(&rest[..percent]);
@@ -492,11 +486,7 @@ fn worker_count(asked: u64) -> usize {
 
 /// Estimate the transient working-set memory required by one frame worker
 /// (decoded frame + quantized sample raster + strip & serialized output).
-fn estimate_per_worker_bytes(
-    width: u32,
-    height: u32,
-    channel_bits: &[u16],
-) -> Result<u64, String> {
+fn estimate_per_worker_bytes(width: u32, height: u32, channel_bits: &[u16]) -> Result<u64, String> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(|| format!("{OPERATION_NAME}: picture geometry overflows"))?;
@@ -900,13 +890,11 @@ pub fn export_with_cancel(
         Some(format) => format.samples() == 4,
         None => source_has_alpha,
     };
-    let format = options
-        .pixel_format
-        .unwrap_or(if alpha {
-            PixelFormat::Rgba
-        } else {
-            PixelFormat::Rgb
-        });
+    let format = options.pixel_format.unwrap_or(if alpha {
+        PixelFormat::Rgba
+    } else {
+        PixelFormat::Rgb
+    });
     let base_enc_opts = encode_options(options, 1);
     let resolved_bits = base_enc_opts
         .resolve_channel_bits(format.samples(), options.bits_per_sample)
@@ -976,16 +964,24 @@ available memory budget ({headroom} bytes in {} mode)",
             break;
         }
         let next = {
-            let mut guard = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.pop_front()
         };
-        let Some((index, destination)) = next else { break };
+        let Some((index, destination)) = next else {
+            break;
+        };
         let staging = staging_path_for(&destination, index);
         staged_paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(staging.clone());
-        let active_cancel = if cancel.is_some() { cancel } else { Some(&abort) };
+        let active_cancel = if cancel.is_some() {
+            cancel
+        } else {
+            Some(&abort)
+        };
         match stage_frame(
             &source,
             index,
@@ -1009,7 +1005,9 @@ available memory budget ({headroom} bytes in {} mode)",
             }
             Err(error) => {
                 abort.store(true, Ordering::Release);
-                let mut guard = failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if guard.is_none() {
                     *guard = Some(error);
                 }
@@ -1145,13 +1143,14 @@ fn parse_channel_bits(request: &Value) -> Result<Option<Vec<u16>>, String> {
                         ))
                     }
                 };
-                let bits = u16::try_from(raw).ok().filter(|&b| (1..=64).contains(&b)).ok_or_else(
-                    || {
+                let bits = u16::try_from(raw)
+                    .ok()
+                    .filter(|&b| (1..=64).contains(&b))
+                    .ok_or_else(|| {
                         format!(
                             "{OPERATION_NAME}: channel_bits entry {raw} must be between 1 and 64"
                         )
-                    },
-                )?;
+                    })?;
                 out.push(bits);
             }
             Ok(Some(out))
@@ -1302,7 +1301,8 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
     if options.channel_bits.is_none() && options.channel_sample_formats.is_none() {
         validate_sample_layout(options.bits_per_sample, options.sample_format)
             .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
-    } else if let (Some(bits), Some(fmts)) = (&options.channel_bits, &options.channel_sample_formats)
+    } else if let (Some(bits), Some(fmts)) =
+        (&options.channel_bits, &options.channel_sample_formats)
     {
         if bits.len() == fmts.len() {
             validate_channel_layouts(bits, fmts)
@@ -1310,8 +1310,8 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         }
     }
     if let Some(name) = text(request, "compression") {
-        options.compression = Compression::parse(&name)
-            .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
+        options.compression =
+            Compression::parse(&name).map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
     }
     options.compression_level = match whole(request, "compression_level")? {
         Some(level) if level <= 12 => level as u32,
@@ -1402,9 +1402,11 @@ fn whole(request: &Value, key: &str) -> Result<Option<u64>, String> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| format!("{OPERATION_NAME}: {key} is not a whole number")),
-        Some(Value::String(text)) => text.trim().parse::<u64>().map(Some).map_err(|_| {
-            format!("{OPERATION_NAME}: {key} is not a whole number, got {text:?}")
-        }),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{OPERATION_NAME}: {key} is not a whole number, got {text:?}")),
         Some(other) => Err(format!(
             "{OPERATION_NAME}: {key} is not a whole number, got {other}"
         )),
@@ -1537,11 +1539,11 @@ mod tests {
 
     #[test]
     fn a_request_refuses_a_field_and_a_value_it_does_not_know() {
-        let error = options_from_request(&json!({"source": "a.mp4", "colour": "red"}))
-            .unwrap_err();
+        let error = options_from_request(&json!({"source": "a.mp4", "colour": "red"})).unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
-        let error = options_from_request(&json!({"source": "a.mp4", "output": "d", "bits_per_sample": 10}))
-            .unwrap_err();
+        let error =
+            options_from_request(&json!({"source": "a.mp4", "output": "d", "bits_per_sample": 10}))
+                .unwrap_err();
         assert!(error.contains("bit depth"), "{error}");
         let error = options_from_request(&json!({"source": "a.mp4", "output": "d", "step": 0}))
             .unwrap_err();

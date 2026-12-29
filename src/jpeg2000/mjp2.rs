@@ -175,7 +175,11 @@ impl FrameSignature {
         Ok(())
     }
 
-    fn verify_matches_codestream(&self, cs: &CodestreamInfo, frame_idx: usize) -> Result<(), String> {
+    fn verify_matches_codestream(
+        &self,
+        cs: &CodestreamInfo,
+        frame_idx: usize,
+    ) -> Result<(), String> {
         if cs.width as u32 != self.width || cs.height as u32 != self.height {
             return Err(format!(
                 "Motion JPEG 2000 frame {frame_idx} codestream dimensions {}x{} do not match track dimensions {}x{}",
@@ -277,10 +281,7 @@ impl Mjp2Writer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let scratch_name = format!(
-            ".mjp2-stream-{}-{stamp}.tmp",
-            std::process::id()
-        );
+        let scratch_name = format!(".mjp2-stream-{}-{stamp}.tmp", std::process::id());
         let scratch_path = output_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -573,7 +574,7 @@ fn build_mvhd(timescale: u32, duration: u64) -> Vec<u8> {
     p.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
     p.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
     p.extend_from_slice(&[0u8; 10]); // reserved
-    // Unity 3x3 matrix
+                                     // Unity 3x3 matrix
     for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         p.extend_from_slice(&v.to_be_bytes());
     }
@@ -688,7 +689,7 @@ fn build_stsd_mjp2(width: u32, height: u32, has_alpha: bool, jp2h_payload: &[u8]
     let depth: u16 = if has_alpha { 0x0020 } else { 0x0018 };
     entry.extend_from_slice(&depth.to_be_bytes());
     entry.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined = -1
-    // Embedded ISO/IEC 15444-3 jp2h box
+                                                       // Embedded ISO/IEC 15444-3 jp2h box
     write_box(&mut entry, b"jp2h", jp2h_payload);
 
     let mut mjp2_box = Vec::new();
@@ -1081,7 +1082,12 @@ impl Mjp2Reader {
                     first.components.len()
                 ));
             }
-            for (c, (got, exp)) in cs.components.iter().zip(first.components.iter()).enumerate() {
+            for (c, (got, exp)) in cs
+                .components
+                .iter()
+                .zip(first.components.iter())
+                .enumerate()
+            {
                 if got.bit_depth != exp.bit_depth
                     || got.signed != exp.signed
                     || got.xrsiz != exp.xrsiz
@@ -1163,8 +1169,7 @@ impl Mjp2Reader {
         // Apply track-level jp2h metadata (colr / cdef) if the sample itself had only a raw codestream or jp2c box.
         if let Some(ref hdr) = self.jp2_header {
             if img.color_space == ColorSpace::Unspecified
-                || (hdr.color_space != ColorSpace::Unspecified
-                    && !super::jp2::is_jp2(&sample))
+                || (hdr.color_space != ColorSpace::Unspecified && !super::jp2::is_jp2(&sample))
             {
                 img.color_space = hdr.color_space.clone();
             }
@@ -1353,8 +1358,7 @@ fn parse_mjp2_track(
                     duration_ticks =
                         u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u64;
                 } else if body.len() >= 32 && body[0] == 1 {
-                    timescale =
-                        u32::from_be_bytes([body[20], body[21], body[22], body[23]]).max(1);
+                    timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]).max(1);
                     duration_ticks = u64::from_be_bytes(body[24..32].try_into().unwrap());
                 }
             }
@@ -1473,7 +1477,9 @@ fn parse_mjp2_track(
                             ));
                         }
                         let table_bytes = (count as u64)
-                            .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
+                            .checked_mul(
+                                (std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64,
+                            )
                             .ok_or("MP4/MOV sample table memory overflow")?;
                         sample_table_lease =
                             reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
@@ -1494,7 +1500,9 @@ fn parse_mjp2_track(
                             ));
                         }
                         let table_bytes = (count as u64)
-                            .checked_mul((std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64)
+                            .checked_mul(
+                                (std::mem::size_of::<u32>() + std::mem::size_of::<u64>()) as u64,
+                            )
                             .ok_or("MP4/MOV sample table memory overflow")?;
                         sample_table_lease =
                             reserve_decode_memory("jpeg2000.mjp2_stsz", table_bytes, yolo)?;
@@ -1558,9 +1566,8 @@ fn parse_mjp2_track(
                         .map_err(|e| format!("cannot allocate co64 table: {e}"))?;
                     for i in 0..count {
                         let off = 8 + i * 8;
-                        chunk_offsets.push(u64::from_be_bytes(
-                            body[off..off + 8].try_into().unwrap(),
-                        ));
+                        chunk_offsets
+                            .push(u64::from_be_bytes(body[off..off + 8].try_into().unwrap()));
                     }
                 }
             }
@@ -1700,11 +1707,8 @@ pub fn encode_frames_to_mjp2(
         frame.validate()?;
         validate_frame_metadata_compatible(first, frame, idx)?;
     }
-    let frame_working = super::estimate_frame_working_bytes(
-        first.width,
-        first.height,
-        first.components.len(),
-    );
+    let frame_working =
+        super::estimate_frame_working_bytes(first.width, first.height, first.components.len());
     let plan = super::compute_video_batch_plan(frame_working, frames.len(), params);
     let mut writer = Mjp2Writer::create_with_buffer_size(
         output_path,

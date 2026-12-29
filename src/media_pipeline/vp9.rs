@@ -147,7 +147,10 @@ impl<'a> MsbReader<'a> {
 
     fn read_bit(&mut self) -> Result<u32, String> {
         let idx = self.bit_pos >> 3;
-        let b = *self.data.get(idx).ok_or("Truncated VP9 uncompressed header")?;
+        let b = *self
+            .data
+            .get(idx)
+            .ok_or("Truncated VP9 uncompressed header")?;
         let bit = (b >> (7 - (self.bit_pos & 7))) & 1;
         self.bit_pos += 1;
         Ok(u32::from(bit))
@@ -357,8 +360,7 @@ impl BoolEncoder {
                     }
                 }
             }
-            self.out
-                .push(((self.low >> (24 - offset)) & 0xFF) as u8);
+            self.out.push(((self.low >> (24 - offset)) & 0xFF) as u8);
             self.low = self.low.wrapping_shl(offset);
             shift = self.count as u32;
             self.low &= 0x00FF_FFFF;
@@ -410,41 +412,35 @@ impl BoolEncoder {
 // ===========================================================================
 
 const DC_QLOOKUP_8: [i32; 256] = [
-    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19,
-    20, 21, 22, 23, 24, 25, 26, 26, 27, 28, 29, 30, 31, 32, 32, 33,
-    34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47,
-    48, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60,
-    61, 62, 62, 63, 64, 65, 66, 66, 67, 68, 69, 70, 70, 71, 72, 73,
-    74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85,
-    87, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110,
-    111, 113, 114, 116, 117, 118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138,
-    140, 142, 144, 146, 148, 150, 152, 154, 156, 158, 161, 164, 166, 169, 172, 174,
-    177, 180, 182, 185, 187, 190, 192, 195, 199, 202, 205, 208, 211, 214, 217, 220,
-    223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257, 261, 265, 269, 272, 276,
-    280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335, 340, 344,
-    349, 354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429,
-    435, 441, 447, 454, 461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549,
-    559, 569, 579, 590, 602, 614, 626, 640, 654, 668, 684, 700, 717, 736, 755, 775,
-    796, 819, 843, 869, 896, 925, 955, 988, 1022, 1058, 1098, 1139, 1184, 1232, 1282, 1336,
+    4, 8, 8, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 26, 27,
+    28, 29, 30, 31, 32, 32, 33, 34, 35, 36, 37, 38, 38, 39, 40, 41, 42, 43, 43, 44, 45, 46, 47, 48,
+    48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 57, 58, 59, 60, 61, 62, 62, 63, 64, 65, 66, 66, 67,
+    68, 69, 70, 70, 71, 72, 73, 74, 74, 75, 76, 77, 78, 78, 79, 80, 81, 81, 82, 83, 84, 85, 85, 87,
+    88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 107, 108, 110, 111, 113, 114, 116, 117,
+    118, 120, 121, 123, 125, 127, 129, 131, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154,
+    156, 158, 161, 164, 166, 169, 172, 174, 177, 180, 182, 185, 187, 190, 192, 195, 199, 202, 205,
+    208, 211, 214, 217, 220, 223, 226, 230, 233, 237, 240, 243, 247, 250, 253, 257, 261, 265, 269,
+    272, 276, 280, 284, 288, 292, 296, 300, 304, 309, 313, 317, 322, 326, 330, 335, 340, 344, 349,
+    354, 359, 364, 369, 374, 379, 384, 389, 395, 400, 406, 411, 417, 423, 429, 435, 441, 447, 454,
+    461, 467, 475, 482, 489, 497, 505, 513, 522, 530, 539, 549, 559, 569, 579, 590, 602, 614, 626,
+    640, 654, 668, 684, 700, 717, 736, 755, 775, 796, 819, 843, 869, 896, 925, 955, 988, 1022,
+    1058, 1098, 1139, 1184, 1232, 1282, 1336,
 ];
 
 const AC_QLOOKUP_8: [i32; 256] = [
-    4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
-    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
-    71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
-    87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
-    104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134,
-    136, 138, 140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173,
-    176, 179, 182, 185, 188, 191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227,
-    231, 235, 239, 243, 247, 251, 255, 260, 265, 270, 275, 280, 285, 290, 295, 300,
-    305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 366, 373, 380, 387, 394, 401,
-    408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501, 510, 520, 530, 540,
-    550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715, 729,
-    743, 757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988,
-    1007, 1026, 1046, 1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343,
-    1369, 1396, 1423, 1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
+    4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126, 128, 130, 132, 134, 136, 138,
+    140, 142, 144, 146, 148, 150, 152, 155, 158, 161, 164, 167, 170, 173, 176, 179, 182, 185, 188,
+    191, 194, 197, 200, 203, 207, 211, 215, 219, 223, 227, 231, 235, 239, 243, 247, 251, 255, 260,
+    265, 270, 275, 280, 285, 290, 295, 300, 305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 366,
+    373, 380, 387, 394, 401, 408, 416, 424, 432, 440, 448, 456, 465, 474, 483, 492, 501, 510, 520,
+    530, 540, 550, 560, 571, 582, 593, 604, 615, 627, 639, 651, 663, 676, 689, 702, 715, 729, 743,
+    757, 771, 786, 801, 816, 832, 848, 864, 881, 898, 915, 933, 951, 969, 988, 1007, 1026, 1046,
+    1066, 1087, 1108, 1129, 1151, 1173, 1196, 1219, 1243, 1267, 1292, 1317, 1343, 1369, 1396, 1423,
+    1451, 1479, 1508, 1537, 1567, 1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
 ];
 
 fn vp9_dc_q(q_idx: i32, bit_depth: u8) -> i32 {
@@ -479,9 +475,7 @@ const INTRA_MODE_TREE: [i8; 18] = [
 const INTER_MODE_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
 // VP9 Token tree for coefficients (0=ZERO, 1=ONE, 2=TWO, 3=THREE, 4=FOUR, 5..10=CAT1..CAT6, 11=EOB)
-const COEF_MORE_TREE: [i8; 16] = [
-    -2, 2, -3, 4, -4, 6, 8, 12, -5, 10, -6, -7, -8, 14, -9, -10,
-];
+const COEF_MORE_TREE: [i8; 16] = [-2, 2, -3, 4, -4, 6, 8, 12, -5, 10, -6, -7, -8, 14, -9, -10];
 
 const CAT1_PROB: &[u8] = &[159];
 const CAT2_PROB: &[u8] = &[165, 145];
@@ -501,17 +495,41 @@ const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
 // Standard VP9 default probabilities
 const DEFAULT_PARTITION_PROBS: [[u8; 3]; 16] = [
-    [199, 122, 141], [147, 63, 159], [148, 133, 118], [121, 104, 114],
-    [174, 73, 87], [92, 41, 83], [82, 99, 50], [53, 39, 39],
-    [177, 58, 59], [68, 26, 63], [52, 79, 25], [17, 14, 12],
-    [222, 34, 30], [72, 16, 44], [58, 32, 12], [10, 7, 6],
+    [199, 122, 141],
+    [147, 63, 159],
+    [148, 133, 118],
+    [121, 104, 114],
+    [174, 73, 87],
+    [92, 41, 83],
+    [82, 99, 50],
+    [53, 39, 39],
+    [177, 58, 59],
+    [68, 26, 63],
+    [52, 79, 25],
+    [17, 14, 12],
+    [222, 34, 30],
+    [72, 16, 44],
+    [58, 32, 12],
+    [10, 7, 6],
 ];
 
 const KF_PARTITION_PROBS: [[u8; 3]; 16] = [
-    [158, 97, 94], [93, 24, 99], [85, 119, 44], [62, 59, 67],
-    [149, 53, 53], [94, 20, 48], [83, 53, 24], [52, 18, 18],
-    [150, 40, 39], [78, 12, 26], [67, 33, 11], [24, 7, 5],
-    [174, 35, 49], [68, 11, 27], [57, 15, 9], [12, 3, 3],
+    [158, 97, 94],
+    [93, 24, 99],
+    [85, 119, 44],
+    [62, 59, 67],
+    [149, 53, 53],
+    [94, 20, 48],
+    [83, 53, 24],
+    [52, 18, 18],
+    [150, 40, 39],
+    [78, 12, 26],
+    [67, 33, 11],
+    [24, 7, 5],
+    [174, 35, 49],
+    [68, 11, 27],
+    [57, 15, 9],
+    [12, 3, 3],
 ];
 
 const DEFAULT_Y_MODE_PROBS: [[u8; 9]; 4] = [
@@ -537,8 +555,13 @@ const DEFAULT_UV_MODE_PROBS: [[u8; 9]; 10] = [
 const DEFAULT_SKIP_PROBS: [u8; 3] = [192, 128, 64];
 const DEFAULT_IS_INTER_PROBS: [u8; 4] = [9, 102, 187, 225];
 const DEFAULT_INTER_MODE_PROBS: [[u8; 3]; 7] = [
-    [2, 173, 34], [7, 145, 85], [7, 166, 63], [7, 94, 66],
-    [8, 64, 46], [17, 81, 31], [25, 29, 30],
+    [2, 173, 34],
+    [7, 145, 85],
+    [7, 166, 63],
+    [7, 94, 66],
+    [8, 64, 46],
+    [17, 81, 31],
+    [25, 29, 30],
 ];
 const DEFAULT_TX_PROBS_8X8: [[u8; 1]; 2] = [[100], [66]];
 const DEFAULT_TX_PROBS_16X16: [[u8; 2]; 2] = [[20, 152], [15, 101]];
@@ -548,9 +571,7 @@ const DEFAULT_COEF_BASE_PROBS: [u8; 3] = [180, 140, 160];
 
 const COEF_BANDS_4X4: [usize; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
 
-const DEFAULT_SCAN_4X4: [usize; 16] = [
-    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
-];
+const DEFAULT_SCAN_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 fn build_diagonal_scan(n: usize) -> Vec<usize> {
     if n == 4 {
@@ -867,7 +888,11 @@ pub fn parse_uncompressed_header(
             let _rh = br.read_bits(16)?;
         }
     } else {
-        intra_only = if !show_frame { br.read_bit()? != 0 } else { false };
+        intra_only = if !show_frame {
+            br.read_bit()? != 0
+        } else {
+            false
+        };
         reset_frame_context = if !error_resilient {
             br.read_bits(2)? as u8
         } else {
@@ -974,8 +999,7 @@ pub fn parse_uncompressed_header(
     let delta_q_y_dc = br.read_delta_q()?;
     let delta_q_uv_dc = br.read_delta_q()?;
     let delta_q_uv_ac = br.read_delta_q()?;
-    let lossless =
-        base_q_idx == 0 && delta_q_y_dc == 0 && delta_q_uv_dc == 0 && delta_q_uv_ac == 0;
+    let lossless = base_q_idx == 0 && delta_q_y_dc == 0 && delta_q_uv_dc == 0 && delta_q_uv_ac == 0;
 
     // Segmentation params
     let segmentation_enabled = br.read_bit()? != 0;
@@ -1367,7 +1391,11 @@ fn predict_intra_block(
                 3 => {
                     // D45_PRED (45 deg bottom-left to top-right)
                     let idx = (r + c).min(w + h - 2);
-                    (i32::from(above[idx]) + 2 * i32::from(above[idx + 1]) + i32::from(above[idx + 2]) + 2) >> 2
+                    (i32::from(above[idx])
+                        + 2 * i32::from(above[idx + 1])
+                        + i32::from(above[idx + 2])
+                        + 2)
+                        >> 2
                 }
                 4 => {
                     // D135_PRED (135 deg top-left to bottom-right)
@@ -1625,7 +1653,11 @@ fn idct_nxn_add(
                 if cv == 0 {
                     continue;
                 }
-                let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                let alpha = if k == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
                 let angle = PI * (2 * r + 1) as f64 * (k as f64) / (2 * n) as f64;
                 sum += alpha * (cv as f64) * angle.cos();
             }
@@ -1641,7 +1673,11 @@ fn idct_nxn_add(
                 if v == 0.0 {
                     continue;
                 }
-                let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                let alpha = if k == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    1.0
+                };
                 let angle = PI * (2 * c + 1) as f64 * (k as f64) / (2 * n) as f64;
                 sum += alpha * v * angle.cos();
             }
@@ -1664,7 +1700,11 @@ fn fdct4x4(residual: &[i32; 16]) -> [i32; 16] {
                 let angle = PI * (2 * c + 1) as f64 * (k as f64) / 8.0;
                 sum += (residual[r * 4 + c] as f64) * angle.cos();
             }
-            let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            let alpha = if k == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
             tmp[r * 4 + k] = sum * alpha * (0.5f64).sqrt();
         }
     }
@@ -1676,7 +1716,11 @@ fn fdct4x4(residual: &[i32; 16]) -> [i32; 16] {
                 let angle = PI * (2 * r + 1) as f64 * (k as f64) / 8.0;
                 sum += tmp[r * 4 + c] * angle.cos();
             }
-            let alpha = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            let alpha = if k == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
             out[k * 4 + c] = (sum * alpha * (0.5f64).sqrt() * 4.0).round() as i32;
         }
     }
@@ -1877,7 +1921,11 @@ fn read_mv_component(dec: &mut BoolDecoder<'_>, ctx: &Vp9Context, comp: usize, h
         };
     }
     let full = ((d << 3) | (fr << 1) | hp_bit) + 1;
-    if sign { -full } else { full }
+    if sign {
+        -full
+    } else {
+        full
+    }
 }
 
 fn read_mv(dec: &mut BoolDecoder<'_>, ctx: &Vp9Context, hp: bool) -> (i32, i32) {
@@ -1940,14 +1988,12 @@ impl Vp9Decoder {
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<Vp9Frame, String> {
         let hdr = parse_uncompressed_header(data, &self.refs)?;
         if hdr.show_existing_frame {
-            return self.refs[hdr.frame_to_show_map_idx]
-                .clone()
-                .ok_or_else(|| {
-                    format!(
-                        "VP9 show_existing_frame referenced empty slot {}",
-                        hdr.frame_to_show_map_idx
-                    )
-                });
+            return self.refs[hdr.frame_to_show_map_idx].clone().ok_or_else(|| {
+                format!(
+                    "VP9 show_existing_frame referenced empty slot {}",
+                    hdr.frame_to_show_map_idx
+                )
+            });
         }
 
         // Context reset rules per VP9 spec
@@ -1969,16 +2015,21 @@ impl Vp9Decoder {
         if ch_end > data.len() {
             return Err("Truncated VP9 compressed header".into());
         }
-        let ch = parse_compressed_header(
-            &data[hdr.compressed_header_offset..ch_end],
-            &hdr,
-            &mut ctx,
-        )?;
+        let ch =
+            parse_compressed_header(&data[hdr.compressed_header_offset..ch_end], &hdr, &mut ctx)?;
 
         let w = hdr.width;
         let h = hdr.height;
-        let cw = if hdr.subsampling_x != 0 { w.div_ceil(2) } else { w };
-        let ch_dim = if hdr.subsampling_y != 0 { h.div_ceil(2) } else { h };
+        let cw = if hdr.subsampling_x != 0 {
+            w.div_ceil(2)
+        } else {
+            w
+        };
+        let ch_dim = if hdr.subsampling_y != 0 {
+            h.div_ceil(2)
+        } else {
+            h
+        };
         let mid = 1u16 << (hdr.bit_depth - 1);
         let mut y_plane = vec![mid; w * h];
         let mut u_plane = vec![mid; cw * ch_dim];
@@ -2161,8 +2212,8 @@ impl Vp9Decoder {
         }
         if size <= 4 {
             return self.decode_block(
-                dec, hdr, ch, ctx, y0, x0, 4, 4, y_plane, u_plane, v_plane, cw, ch_dim,
-                above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v, last_mv,
+                dec, hdr, ch, ctx, y0, x0, 4, 4, y_plane, u_plane, v_plane, cw, ch_dim, above_nz_y,
+                left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v, last_mv,
             );
         }
         let half = size / 2;
@@ -2188,9 +2239,17 @@ impl Vp9Decoder {
         let part = if has_rows && has_cols {
             dec.read_tree(&PARTITION_TREE, probs)
         } else if !has_rows && has_cols {
-            if dec.read_bool(probs[2]) { 3 } else { 1 }
+            if dec.read_bool(probs[2]) {
+                3
+            } else {
+                1
+            }
         } else if has_rows && !has_cols {
-            if dec.read_bool(probs[2]) { 3 } else { 2 }
+            if dec.read_bool(probs[2]) {
+                3
+            } else {
+                2
+            }
         } else {
             3
         };
@@ -2209,9 +2268,26 @@ impl Vp9Decoder {
                 )?;
                 if has_rows {
                     self.decode_block(
-                        dec, hdr, ch, ctx, y0 + half, x0, size, half, y_plane, u_plane, v_plane,
-                        cw, ch_dim, above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v,
-                        left_nz_v, last_mv,
+                        dec,
+                        hdr,
+                        ch,
+                        ctx,
+                        y0 + half,
+                        x0,
+                        size,
+                        half,
+                        y_plane,
+                        u_plane,
+                        v_plane,
+                        cw,
+                        ch_dim,
+                        above_nz_y,
+                        left_nz_y,
+                        above_nz_u,
+                        left_nz_u,
+                        above_nz_v,
+                        left_nz_v,
+                        last_mv,
                     )?;
                 }
             }
@@ -2222,9 +2298,26 @@ impl Vp9Decoder {
                 )?;
                 if has_cols {
                     self.decode_block(
-                        dec, hdr, ch, ctx, y0, x0 + half, half, size, y_plane, u_plane, v_plane,
-                        cw, ch_dim, above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v,
-                        left_nz_v, last_mv,
+                        dec,
+                        hdr,
+                        ch,
+                        ctx,
+                        y0,
+                        x0 + half,
+                        half,
+                        size,
+                        y_plane,
+                        u_plane,
+                        v_plane,
+                        cw,
+                        ch_dim,
+                        above_nz_y,
+                        left_nz_y,
+                        above_nz_u,
+                        left_nz_u,
+                        above_nz_v,
+                        left_nz_v,
+                        last_mv,
                     )?;
                 }
             }
@@ -2235,19 +2328,73 @@ impl Vp9Decoder {
                     above_part, left_part, last_mv,
                 )?;
                 self.decode_partition(
-                    dec, hdr, ch, ctx, y0, x0 + half, half, y_plane, u_plane, v_plane, cw, ch_dim,
-                    above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v,
-                    above_part, left_part, last_mv,
+                    dec,
+                    hdr,
+                    ch,
+                    ctx,
+                    y0,
+                    x0 + half,
+                    half,
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    cw,
+                    ch_dim,
+                    above_nz_y,
+                    left_nz_y,
+                    above_nz_u,
+                    left_nz_u,
+                    above_nz_v,
+                    left_nz_v,
+                    above_part,
+                    left_part,
+                    last_mv,
                 )?;
                 self.decode_partition(
-                    dec, hdr, ch, ctx, y0 + half, x0, half, y_plane, u_plane, v_plane, cw, ch_dim,
-                    above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v,
-                    above_part, left_part, last_mv,
+                    dec,
+                    hdr,
+                    ch,
+                    ctx,
+                    y0 + half,
+                    x0,
+                    half,
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    cw,
+                    ch_dim,
+                    above_nz_y,
+                    left_nz_y,
+                    above_nz_u,
+                    left_nz_u,
+                    above_nz_v,
+                    left_nz_v,
+                    above_part,
+                    left_part,
+                    last_mv,
                 )?;
                 self.decode_partition(
-                    dec, hdr, ch, ctx, y0 + half, x0 + half, half, y_plane, u_plane, v_plane, cw,
-                    ch_dim, above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v,
-                    above_part, left_part, last_mv,
+                    dec,
+                    hdr,
+                    ch,
+                    ctx,
+                    y0 + half,
+                    x0 + half,
+                    half,
+                    y_plane,
+                    u_plane,
+                    v_plane,
+                    cw,
+                    ch_dim,
+                    above_nz_y,
+                    left_nz_y,
+                    above_nz_u,
+                    left_nz_u,
+                    above_nz_v,
+                    left_nz_v,
+                    above_part,
+                    left_part,
+                    last_mv,
                 )?;
             }
         }
@@ -2363,7 +2510,9 @@ impl Vp9Decoder {
                 32 => 2,
                 _ => 3,
             };
-            let y_mode = dec.read_tree(&INTRA_MODE_TREE, &ctx.y_mode_probs[sg]).min(9);
+            let y_mode = dec
+                .read_tree(&INTRA_MODE_TREE, &ctx.y_mode_probs[sg])
+                .min(9);
             let uv_mode = dec
                 .read_tree(&INTRA_MODE_TREE, &DEFAULT_UV_MODE_PROBS[y_mode])
                 .min(9);
@@ -2450,18 +2599,54 @@ impl Vp9Decoder {
                 if let Some(ref rf) = self.refs[slot_idx] {
                     let (rcw, rch) = rf.uv_dims();
                     predict_inter_plane(
-                        y_p, hdr.width, hdr.height, x0, y0, bw, bh, &rf.y, rf.width, rf.height,
-                        mv.0, mv.1, blend, hdr.bit_depth,
+                        y_p,
+                        hdr.width,
+                        hdr.height,
+                        x0,
+                        y0,
+                        bw,
+                        bh,
+                        &rf.y,
+                        rf.width,
+                        rf.height,
+                        mv.0,
+                        mv.1,
+                        blend,
+                        hdr.bit_depth,
                     );
                     let cmv_r = mv.0 >> hdr.subsampling_y;
                     let cmv_c = mv.1 >> hdr.subsampling_x;
                     predict_inter_plane(
-                        u_p, cw, ch_dim, uv_x0, uv_y0, uv_bw, uv_bh, &rf.u, rcw, rch, cmv_r,
-                        cmv_c, blend, hdr.bit_depth,
+                        u_p,
+                        cw,
+                        ch_dim,
+                        uv_x0,
+                        uv_y0,
+                        uv_bw,
+                        uv_bh,
+                        &rf.u,
+                        rcw,
+                        rch,
+                        cmv_r,
+                        cmv_c,
+                        blend,
+                        hdr.bit_depth,
                     );
                     predict_inter_plane(
-                        v_p, cw, ch_dim, uv_x0, uv_y0, uv_bw, uv_bh, &rf.v, rcw, rch, cmv_r,
-                        cmv_c, blend, hdr.bit_depth,
+                        v_p,
+                        cw,
+                        ch_dim,
+                        uv_x0,
+                        uv_y0,
+                        uv_bw,
+                        uv_bh,
+                        &rf.v,
+                        rcw,
+                        rch,
+                        cmv_r,
+                        cmv_c,
+                        blend,
+                        hdr.bit_depth,
                     );
                 }
             };
@@ -2538,15 +2723,7 @@ impl Vp9Decoder {
                     let a_nz = above_nz.get(bx).copied().unwrap_or(0);
                     let l_nz = left_nz.get(by).copied().unwrap_or(0);
                     let (coeffs, nz) = decode_vp9_tokens(
-                        dec,
-                        ctx,
-                        uv_tx_size,
-                        1,
-                        is_inter_i,
-                        uv_dc_q,
-                        uv_ac_q,
-                        a_nz,
-                        l_nz,
+                        dec, ctx, uv_tx_size, 1, is_inter_i, uv_dc_q, uv_ac_q, a_nz, l_nz,
                     );
                     if nz != 0 {
                         if hdr.lossless && uv_step == 4 {
@@ -2711,7 +2888,7 @@ pub fn encode_vp9_frame(
     uh.write_bit(false); // delta_q_uv_dc = 0
     uh.write_bit(false); // delta_q_uv_ac = 0
     uh.write_bit(false); // segmentation_enabled = 0
-    // Tile info: single tile (min_log2)
+                         // Tile info: single tile (min_log2)
     let sb64_cols = width.div_ceil(64).max(1);
     let mut min_log2 = 0usize;
     while (64usize << min_log2) < sb64_cols {
@@ -2810,10 +2987,34 @@ pub fn encode_vp9_frame(
             }
             for (dy, dx) in [(0, 0), (0, half), (half, 0), (half, half)] {
                 enc_part(
-                    enc, ctx, is_inter_frame, lossless, dc_q, ac_q, w, h, cw, ch, y_in, u_in,
-                    v_in, reference, y0 + dy, x0 + dx, half, recon_y, recon_u, recon_v,
-                    above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v,
-                    above_part, left_part,
+                    enc,
+                    ctx,
+                    is_inter_frame,
+                    lossless,
+                    dc_q,
+                    ac_q,
+                    w,
+                    h,
+                    cw,
+                    ch,
+                    y_in,
+                    u_in,
+                    v_in,
+                    reference,
+                    y0 + dy,
+                    x0 + dx,
+                    half,
+                    recon_y,
+                    recon_u,
+                    recon_v,
+                    above_nz_y,
+                    left_nz_y,
+                    above_nz_u,
+                    left_nz_u,
+                    above_nz_v,
+                    left_nz_v,
+                    above_part,
+                    left_part,
                 );
             }
             above_part[mi_c] = size as u8;
@@ -2832,9 +3033,33 @@ pub fn encode_vp9_frame(
             for (dy, dx) in [(0, 0), (0, 4), (4, 0), (4, 4)] {
                 if y0 + dy < h && x0 + dx < w {
                     enc_leaf(
-                        enc, ctx, is_inter_frame, lossless, dc_q, ac_q, w, h, cw, ch, y_in, u_in,
-                        v_in, reference, y0 + dy, x0 + dx, 4, 4, recon_y, recon_u, recon_v,
-                        above_nz_y, left_nz_y, above_nz_u, left_nz_u, above_nz_v, left_nz_v,
+                        enc,
+                        ctx,
+                        is_inter_frame,
+                        lossless,
+                        dc_q,
+                        ac_q,
+                        w,
+                        h,
+                        cw,
+                        ch,
+                        y_in,
+                        u_in,
+                        v_in,
+                        reference,
+                        y0 + dy,
+                        x0 + dx,
+                        4,
+                        4,
+                        recon_y,
+                        recon_u,
+                        recon_v,
+                        above_nz_y,
+                        left_nz_y,
+                        above_nz_u,
+                        left_nz_u,
+                        above_nz_v,
+                        left_nz_v,
                     );
                 }
             }
@@ -2844,9 +3069,33 @@ pub fn encode_vp9_frame(
         }
 
         enc_leaf(
-            enc, ctx, is_inter_frame, lossless, dc_q, ac_q, w, h, cw, ch, y_in, u_in, v_in,
-            reference, y0, x0, 8, 8, recon_y, recon_u, recon_v, above_nz_y, left_nz_y,
-            above_nz_u, left_nz_u, above_nz_v, left_nz_v,
+            enc,
+            ctx,
+            is_inter_frame,
+            lossless,
+            dc_q,
+            ac_q,
+            w,
+            h,
+            cw,
+            ch,
+            y_in,
+            u_in,
+            v_in,
+            reference,
+            y0,
+            x0,
+            8,
+            8,
+            recon_y,
+            recon_u,
+            recon_v,
+            above_nz_y,
+            left_nz_y,
+            above_nz_u,
+            left_nz_u,
+            above_nz_v,
+            left_nz_v,
         );
         above_part[mi_c] = size as u8;
         left_part[mi_r] = size as u8;
@@ -2901,8 +3150,26 @@ pub fn encode_vp9_frame(
             );
         } else {
             predict_intra_block(recon_y, w, x0, y0, bw.min(w - x0), bh.min(h - y0), 0, 8);
-            predict_intra_block(recon_u, cw, uv_x0, uv_y0, uv_bw.min(cw - uv_x0), uv_bh.min(ch - uv_y0), 0, 8);
-            predict_intra_block(recon_v, cw, uv_x0, uv_y0, uv_bw.min(cw - uv_x0), uv_bh.min(ch - uv_y0), 0, 8);
+            predict_intra_block(
+                recon_u,
+                cw,
+                uv_x0,
+                uv_y0,
+                uv_bw.min(cw - uv_x0),
+                uv_bh.min(ch - uv_y0),
+                0,
+                8,
+            );
+            predict_intra_block(
+                recon_v,
+                cw,
+                uv_x0,
+                uv_y0,
+                uv_bw.min(cw - uv_x0),
+                uv_bh.min(ch - uv_y0),
+                0,
+                8,
+            );
         }
 
         // Write skip=false, is_inter, mode
@@ -2933,10 +3200,15 @@ pub fn encode_vp9_frame(
                 let yy = (by_px + r).min(ph - 1);
                 for c in 0..4 {
                     let xx = (bx_px + c).min(stride - 1);
-                    res[r * 4 + c] = i32::from(src[yy * stride + xx]) - i32::from(recon[yy * stride + xx]);
+                    res[r * 4 + c] =
+                        i32::from(src[yy * stride + xx]) - i32::from(recon[yy * stride + xx]);
                 }
             }
-            let tr = if lossless { fwht4x4(&res) } else { fdct4x4(&res) };
+            let tr = if lossless {
+                fwht4x4(&res)
+            } else {
+                fdct4x4(&res)
+            };
             let mut qc = [0i32; 16];
             let mut deq = [0i32; 16];
             for k in 0..16 {
@@ -3093,7 +3365,10 @@ mod tests {
             .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
             .max()
             .unwrap();
-        assert!(max_err_0 <= 12, "VP9 keyframe luma max error too high: {max_err_0}");
+        assert!(
+            max_err_0 <= 12,
+            "VP9 keyframe luma max error too high: {max_err_0}"
+        );
 
         // 2. Inter P-frame predicting from keyframe in slot 0 with shifted gradient
         let mut y1 = y0.clone();
@@ -3113,14 +3388,21 @@ mod tests {
             .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
             .max()
             .unwrap();
-        assert!(max_err_1 <= 12, "VP9 inter P-frame luma max error too high: {max_err_1}");
+        assert!(
+            max_err_1 <= 12,
+            "VP9 inter P-frame luma max error too high: {max_err_1}"
+        );
 
         // 3. Exact bit-accurate lossless keyframe (base_q_idx = 0, WHT)
         let ll_pkt = encode_vp9_frame(w, h, &y0, &u0, &v0, 0, None).unwrap();
         let mut dec2 = Vp9Decoder::new();
         let f_ll = dec2.decode_packet(&ll_pkt).unwrap();
         for i in 0..(w * h) {
-            assert_eq!(f_ll.y[i], u16::from(y0[i]), "lossless VP9 pixel {i} mismatch");
+            assert_eq!(
+                f_ll.y[i],
+                u16::from(y0[i]),
+                "lossless VP9 pixel {i} mismatch"
+            );
         }
     }
 }

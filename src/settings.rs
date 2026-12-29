@@ -19,8 +19,8 @@ use super::config::{default_audio_track, parse_audio_tracks, AudioTrackChoice, E
 use super::engine::EngineMode;
 use crate::overrides::{self, ExtraSettings};
 use disc_os_ffi::encode_settings::{
-    AudioTrackSettings, EncodeAudioCodec, EncodePixelFormat, EncodeRateControl,
-    EncodeVideoCodec, VideoEncodeSettings,
+    AudioTrackSettings, EncodeAudioCodec, EncodePixelFormat, EncodeRateControl, EncodeVideoCodec,
+    VideoEncodeSettings,
 };
 
 /// The capture-settings file's name as it appears in an override source.
@@ -77,8 +77,16 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
     promote_str(&mut s.stream_endpoint, "", &extra.capture_stream);
-    promote_u32(&mut b.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
-    promote_u32(&mut s.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
+    promote_u32(
+        &mut b.video_bitrate_kbps,
+        8_000,
+        &extra.capture_video_bitrate_kbps,
+    );
+    promote_u32(
+        &mut s.video_bitrate_kbps,
+        8_000,
+        &extra.capture_video_bitrate_kbps,
+    );
     promote_u32(&mut b.fps, 30, &extra.capture_fps);
     promote_u32(&mut s.fps, 30, &extra.capture_fps);
     promote_str(&mut b.rate_control, "vbr", &extra.capture_rate_control);
@@ -124,10 +132,11 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     {
         s.container = "mp4".to_owned();
     }
-    let gui_container = match crate::container_recording::RecordingContainer::parse(&extra.capture_container) {
-        Some(c) => c.key(),
-        None => "",
-    };
+    let gui_container =
+        match crate::container_recording::RecordingContainer::parse(&extra.capture_container) {
+            Some(c) => c.key(),
+            None => "",
+        };
     promote_str(&mut b.container, "mp4", gui_container);
     promote_str(&mut s.container, "mp4", gui_container);
     promote_audio(engine, extra);
@@ -184,19 +193,31 @@ pub fn apply_studio(
     engine: &mut EngineSettings,
     registry: &crate::settings_registry::SettingsRegistry,
 ) -> Result<(), String> {
-    use crate::settings_registry::{Origin, SettingValue};
     use super::config::EncoderPreference;
+    use crate::settings_registry::{Origin, SettingValue};
 
     // Existing manual Studio sessions keep their scene and timing unless
     // automation is selected. Standard guided sessions use the same keys.
     if engine.guided.is_some() || registry.mode() == crate::settings_registry::Mode::Professional {
         engine.automation = super::config::CaptureAutomation {
-            grab: registry.get_bool("capture.auto_grab").map_err(|e| e.to_string())?,
-            crop: registry.get_bool("capture.auto_crop").map_err(|e| e.to_string())?,
-            upscale: registry.get_bool("capture.auto_upscale").map_err(|e| e.to_string())?,
-            start: registry.get_bool("capture.auto_start").map_err(|e| e.to_string())?,
-            levels: registry.get_bool("capture.auto_levels").map_err(|e| e.to_string())?,
-            calculate: registry.get_bool("capture.auto_calculate").map_err(|e| e.to_string())?,
+            grab: registry
+                .get_bool("capture.auto_grab")
+                .map_err(|e| e.to_string())?,
+            crop: registry
+                .get_bool("capture.auto_crop")
+                .map_err(|e| e.to_string())?,
+            upscale: registry
+                .get_bool("capture.auto_upscale")
+                .map_err(|e| e.to_string())?,
+            start: registry
+                .get_bool("capture.auto_start")
+                .map_err(|e| e.to_string())?,
+            levels: registry
+                .get_bool("capture.auto_levels")
+                .map_err(|e| e.to_string())?,
+            calculate: registry
+                .get_bool("capture.auto_calculate")
+                .map_err(|e| e.to_string())?,
         };
     }
     for (key, value) in [
@@ -204,8 +225,10 @@ pub fn apply_studio(
         ("cap.basic.auto_stop", &mut engine.basic.auto_stop),
         ("cap.basic.auto_crop", &mut engine.basic.auto_crop),
     ] {
-        if let Ok((SettingValue::Bool(v), Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession)) =
-            registry.get_with_origin(key)
+        if let Ok((
+            SettingValue::Bool(v),
+            Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession,
+        )) = registry.get_with_origin(key)
         {
             *value = v;
         }
@@ -217,7 +240,10 @@ pub fn apply_studio(
     if let Ok((SettingValue::Text(c), origin)) = registry.get_with_origin("output.container") {
         if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&c) {
             let key = parsed.key().to_owned();
-            if matches!(origin, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession) {
+            if matches!(
+                origin,
+                Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
+            ) {
                 engine.basic.container = key.clone();
                 engine.studio.container = key;
             } else {
@@ -246,7 +272,11 @@ pub fn apply_studio(
 
     // Broadcast / Output / Video / Audio / Stream / NLE settings from `studio.json`
     if let Some(SettingValue::Text(v)) = is_explicit("output.video_encoder") {
-        let mapped = if v.eq_ignore_ascii_case("auto") { "h264".to_owned() } else { v };
+        let mapped = if v.eq_ignore_ascii_case("auto") {
+            "h264".to_owned()
+        } else {
+            v
+        };
         if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some()
             || crate::container_recording::RecordingVideoCodec::parse(&mapped).is_ok()
         {
@@ -261,7 +291,9 @@ pub fn apply_studio(
             "cqp" => "cqp",
             "cbr" => "cbr",
             "abr" | "vbr" | "vbr_1pass" | "vbr1pass" | "1pass" => "vbr",
-            "vbr_2pass" | "vbr2" | "vbr-2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => "vbr_2pass",
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => {
+                "vbr_2pass"
+            }
             "lossless" => "lossless",
             other => other,
         };
@@ -432,19 +464,21 @@ pub fn apply_studio(
             }
             ("capture.region", SettingValue::Text(v)) => {
                 let trimmed = v.trim();
-                engine.basic.capture_region = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(
-                        super::config::parse_region_tuple(trimmed)
-                            .ok_or_else(|| format!("studio.json: {key}: invalid region '{trimmed}'"))?,
-                    )
-                };
+                engine.basic.capture_region =
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(super::config::parse_region_tuple(trimmed).ok_or_else(|| {
+                            format!("studio.json: {key}: invalid region '{trimmed}'")
+                        })?)
+                    };
             }
             ("capture.region_mode", SettingValue::Text(v)) => {
                 let mode = v.trim();
                 if !matches!(mode, "manual" | "ai") {
-                    return Err(format!("studio.json: {key}: expected manual or ai, not '{mode}'"));
+                    return Err(format!(
+                        "studio.json: {key}: expected manual or ai, not '{mode}'"
+                    ));
                 }
                 engine.basic.region_mode = mode.to_owned();
             }
@@ -461,15 +495,25 @@ pub fn apply_studio(
             }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
-            ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
-            ("cap.pro.audio_kbps", SettingValue::Int(v)) => studio.audio_bitrate_kbps = pixels_or_rate(key, v)?,
-            ("cap.pro.output_height", SettingValue::Int(v)) => studio.output_height = pixels_or_rate(key, v)?,
-            ("cap.pro.upscale_height", SettingValue::Int(v)) => studio.upscale_target = (v != 0).then_some(pixels_or_rate(key, v)?),
-            ("cap.pro.encoder", SettingValue::Text(v)) => studio.encoder = match v.as_str() {
-                "software" => EncoderPreference::Software,
-                "hardware" => EncoderPreference::Hardware,
-                _ => EncoderPreference::Auto,
-            },
+            ("cap.pro.video_kbps", SettingValue::Int(v)) => {
+                studio.video_bitrate_kbps = pixels_or_rate(key, v)?
+            }
+            ("cap.pro.audio_kbps", SettingValue::Int(v)) => {
+                studio.audio_bitrate_kbps = pixels_or_rate(key, v)?
+            }
+            ("cap.pro.output_height", SettingValue::Int(v)) => {
+                studio.output_height = pixels_or_rate(key, v)?
+            }
+            ("cap.pro.upscale_height", SettingValue::Int(v)) => {
+                studio.upscale_target = (v != 0).then_some(pixels_or_rate(key, v)?)
+            }
+            ("cap.pro.encoder", SettingValue::Text(v)) => {
+                studio.encoder = match v.as_str() {
+                    "software" => EncoderPreference::Software,
+                    "hardware" => EncoderPreference::Hardware,
+                    _ => EncoderPreference::Auto,
+                }
+            }
             ("cap.pro.record", SettingValue::Bool(v)) => studio.record = v,
             ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
             ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
@@ -478,13 +522,19 @@ pub fn apply_studio(
             ("cap.pro.sdi_key_device", SettingValue::Text(v)) => studio.sdi_key_device = v,
             ("cap.pro.sdi_input_format", SettingValue::Text(v)) => studio.sdi_input_format = v,
             ("cap.pro.sdi_timecode", SettingValue::Bool(v)) => studio.sdi_timecode = v,
-            ("cap.pro.sdi_timecode_source", SettingValue::Text(v)) => studio.sdi_timecode_source = v,
-            ("cap.pro.sdi_timecode_drop_frame", SettingValue::Text(v)) => studio.sdi_timecode_drop_frame = v,
+            ("cap.pro.sdi_timecode_source", SettingValue::Text(v)) => {
+                studio.sdi_timecode_source = v
+            }
+            ("cap.pro.sdi_timecode_drop_frame", SettingValue::Text(v)) => {
+                studio.sdi_timecode_drop_frame = v
+            }
             ("cap.pro.sdi_key_fill", SettingValue::Bool(v)) => studio.sdi_key_fill = v,
             ("cap.pro.sdi_key_fill_mode", SettingValue::Text(v)) => studio.sdi_key_fill_mode = v,
             ("cap.pro.sdi_audio_channels", SettingValue::Text(v)) => studio.sdi_audio_channels = v,
             ("cap.pro.sdi_fixture_path", SettingValue::Text(v)) => studio.sdi_fixture_path = v,
-            ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => studio.sdi_key_fixture_path = v,
+            ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => {
+                studio.sdi_key_fixture_path = v
+            }
             ("cap.pro.sdi_workers", SettingValue::Int(v)) => studio.sdi_workers = v.max(0) as usize,
             ("cap.pro.sdi_yolo", SettingValue::Bool(v)) => studio.sdi_yolo = v,
             ("cap.pro.sdi_key_fill_max_skew_ms", SettingValue::Int(v)) => {
@@ -604,8 +654,13 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             _ => {}
         }
     }
-    if let Some(v) = top_layer("capture_window_method", "DISC_CAPTURE_WINDOW_METHOD")
-        .or_else(|| top_layer("capture_window_method", "DISC_LIBRARY_CAPTURE_WINDOW_METHOD"))
+    if let Some(v) =
+        top_layer("capture_window_method", "DISC_CAPTURE_WINDOW_METHOD").or_else(|| {
+            top_layer(
+                "capture_window_method",
+                "DISC_LIBRARY_CAPTURE_WINDOW_METHOD",
+            )
+        })
     {
         if let Ok(parsed) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v) {
             b.window_method = parsed.as_str().to_owned();
@@ -732,7 +787,13 @@ mod tests {
     #[test]
     fn an_uncapped_rate_and_frame_rate_reach_the_encoder_settings() {
         let engine = basic_engine();
-        let video = video_settings(&engine, EngineMode::Standard, 3840, 2160, EncodePixelFormat::Nv12);
+        let video = video_settings(
+            &engine,
+            EngineMode::Standard,
+            3840,
+            2160,
+            EncodePixelFormat::Nv12,
+        );
         // 250,000 kbps is far beyond any product ceiling and is carried whole.
         assert_eq!(video.bitrate_bps, 250_000_000);
         assert_eq!(video.bitrate_attr(), 250_000_000);
@@ -800,7 +861,13 @@ mod tests {
         assert_eq!(engine.basic.rate_control, "lossless");
         assert_eq!(engine.basic.video_codec, "av1");
         assert_eq!(engine.basic.audio_tracks.len(), 2);
-        let video = video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12);
+        let video = video_settings(
+            &engine,
+            EngineMode::Standard,
+            1920,
+            1080,
+            EncodePixelFormat::Nv12,
+        );
         assert_eq!(video.bitrate_bps, 60_000_000);
         assert_eq!(video.fps, 120);
         assert_eq!(video.rate_control, EncodeRateControl::Lossless);
@@ -977,13 +1044,25 @@ mod tests {
         assert_eq!(engine.basic.rate_control, "crf");
         assert_eq!(engine.studio.rate_control, "crf");
         assert_eq!(
-            video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12)
-                .rate_control,
+            video_settings(
+                &engine,
+                EngineMode::Standard,
+                1920,
+                1080,
+                EncodePixelFormat::Nv12
+            )
+            .rate_control,
             EncodeRateControl::ConstantRateFactor
         );
         assert_eq!(
-            video_settings(&engine, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
-                .rate_control,
+            video_settings(
+                &engine,
+                EngineMode::Studio,
+                1920,
+                1080,
+                EncodePixelFormat::Nv12
+            )
+            .rate_control,
             EncodeRateControl::ConstantRateFactor
         );
 
@@ -994,20 +1073,35 @@ mod tests {
         assert_eq!(engine_cqp.basic.rate_control, "cqp");
         assert_eq!(engine_cqp.studio.rate_control, "cqp");
         assert_eq!(
-            video_settings(&engine_cqp, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
-                .rate_control,
+            video_settings(
+                &engine_cqp,
+                EngineMode::Studio,
+                1920,
+                1080,
+                EncodePixelFormat::Nv12
+            )
+            .rate_control,
             EncodeRateControl::ConstantQuantizer
         );
 
-        reg.set_user("output.rate_control", SettingValue::Text("vbr_2pass".into()))
-            .expect("set output.rate_control=vbr_2pass");
+        reg.set_user(
+            "output.rate_control",
+            SettingValue::Text("vbr_2pass".into()),
+        )
+        .expect("set output.rate_control=vbr_2pass");
         let mut engine_vbr2 = EngineSettings::default();
         apply_studio(&mut engine_vbr2, &reg).expect("apply_studio vbr_2pass");
         assert_eq!(engine_vbr2.basic.rate_control, "vbr_2pass");
         assert_eq!(engine_vbr2.studio.rate_control, "vbr_2pass");
         assert_eq!(
-            video_settings(&engine_vbr2, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
-                .rate_control,
+            video_settings(
+                &engine_vbr2,
+                EngineMode::Studio,
+                1920,
+                1080,
+                EncodePixelFormat::Nv12
+            )
+            .rate_control,
             EncodeRateControl::VariableBitrate2Pass
         );
     }

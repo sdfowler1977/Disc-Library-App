@@ -171,9 +171,7 @@ fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut hull: Vec<(f32, f32)> = Vec::with_capacity(2 * count);
     // The lower hull, from the lowest point to the highest.
     for point in &sorted {
-        while hull.len() >= 2
-            && turn(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.0
-        {
+        while hull.len() >= 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.0 {
             hull.pop();
         }
         hull.push(*point);
@@ -181,8 +179,7 @@ fn convex_hull(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     // The upper hull, back from the highest point to the lowest.
     let lower = hull.len() + 1;
     for point in sorted.iter().rev().skip(1) {
-        while hull.len() >= lower
-            && turn(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.0
+        while hull.len() >= lower && turn(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.0
         {
             hull.pop();
         }
@@ -290,7 +287,7 @@ impl NitDistribution {
     pub fn percentile(&self, percent: f32) -> R<f32> {
         if !(percent > 0.0) || percent > 100.0 {
             return Err(
-                "the share must be greater than zero and no more than one hundred".to_string()
+                "the share must be greater than zero and no more than one hundred".to_string(),
             );
         }
         Ok(histogram_percentile(&self.counts, self.top, percent))
@@ -371,7 +368,10 @@ pub fn analyse_scene(frames: &[FrameSamples<'_>]) -> R<SceneLight> {
             scene_peak = peak;
         }
     }
-    let max_frame_average = frame_light.iter().map(|frame| frame.average).fold(0.0, f32::max);
+    let max_frame_average = frame_light
+        .iter()
+        .map(|frame| frame.average)
+        .fold(0.0, f32::max);
 
     // How the light of the scene spreads across its range. The buckets run
     // from black to the highest light of the scene, so they are exact at the

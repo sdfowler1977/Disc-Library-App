@@ -35,12 +35,10 @@ use std::collections::BTreeMap;
 // ---------------------------------------------------------------------------
 
 /// The file the tone map declaration is read from.
-pub const HDR_TONEMAP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.hdr-tonemap.dzv3";
+pub const HDR_TONEMAP_WIDGET_FILE: &str = "design/widgets/widget.disc-library.hdr-tonemap.dzv3";
 
 /// The file the replay clip declaration is read from.
-pub const REPLAY_CLIP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.replay-clip.dzv3";
+pub const REPLAY_CLIP_WIDGET_FILE: &str = "design/widgets/widget.disc-library.replay-clip.dzv3";
 
 /// The tone map declaration as this tree ships it.
 pub const HDR_TONEMAP_SOURCE: &str =
@@ -146,11 +144,7 @@ impl JsonParser {
         for wanted in word.chars() {
             match self.next() {
                 Some(character) if character == wanted => {}
-                found => {
-                    return Err(format!(
-                        "the document expected {word:?}, found {found:?}"
-                    ))
-                }
+                found => return Err(format!("the document expected {word:?}, found {found:?}")),
             }
         }
         Ok(match word {
@@ -168,9 +162,7 @@ impl JsonParser {
             Some('t') => self.literal("true"),
             Some('f') => self.literal("false"),
             Some('n') => self.literal("null"),
-            Some(character) if character == '-' || character.is_ascii_digit() => {
-                self.number()
-            }
+            Some(character) if character == '-' || character.is_ascii_digit() => self.number(),
             Some(character) => Err(format!(
                 "the document carries the unexpected character {character:?}"
             )),
@@ -251,57 +243,48 @@ impl JsonParser {
         loop {
             match self.next() {
                 Some('"') => return Ok(out),
-                Some('\\') => {
-                    match self.next() {
-                        Some('"') => out.push('"'),
-                        Some('\\') => out.push('\\'),
-                        Some('/') => out.push('/'),
-                        Some('b') => out.push('\u{8}'),
-                        Some('f') => out.push('\u{c}'),
-                        Some('n') => out.push('\n'),
-                        Some('r') => out.push('\r'),
-                        Some('t') => out.push('\t'),
-                        Some('u') => {
-                            let high = self.hex_four()?;
-                            if (0xD800..0xDC00).contains(&high) {
-                                if self.next() != Some('\\')
-                                    || self.next() != Some('u')
-                                {
-                                    return Err(
-                                        "a high surrogate is not followed by a low surrogate"
-                                            .to_owned()
-                                    );
-                                }
-                                let low = self.hex_four()?;
-                                if !(0xDC00..0xE000).contains(&low) {
-                                    return Err(
-                                        "a high surrogate is not followed by a low surrogate"
-                                            .to_owned()
-                                    );
-                                }
-                                let combined = 0x10000
-                                    + ((high - 0xD800) as u32) * 0x400
-                                    + (low - 0xDC00) as u32;
-                                out.push(
-                                    char::from_u32(combined)
-                                        .ok_or("the escape does not name a character")?,
-                                );
-                            } else if (0xDC00..0xE000).contains(&high) {
-                                return Err("a low surrogate stands alone".to_owned());
-                            } else {
-                                out.push(
-                                    char::from_u32(high as u32)
-                                        .ok_or("the escape does not name a character")?,
-                                );
+                Some('\\') => match self.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('b') => out.push('\u{8}'),
+                    Some('f') => out.push('\u{c}'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('u') => {
+                        let high = self.hex_four()?;
+                        if (0xD800..0xDC00).contains(&high) {
+                            if self.next() != Some('\\') || self.next() != Some('u') {
+                                return Err("a high surrogate is not followed by a low surrogate"
+                                    .to_owned());
                             }
-                        }
-                        found => {
-                            return Err(format!(
-                                "the string carries the unexpected escape {found:?}"
-                            ))
+                            let low = self.hex_four()?;
+                            if !(0xDC00..0xE000).contains(&low) {
+                                return Err("a high surrogate is not followed by a low surrogate"
+                                    .to_owned());
+                            }
+                            let combined =
+                                0x10000 + ((high - 0xD800) as u32) * 0x400 + (low - 0xDC00) as u32;
+                            out.push(
+                                char::from_u32(combined)
+                                    .ok_or("the escape does not name a character")?,
+                            );
+                        } else if (0xDC00..0xE000).contains(&high) {
+                            return Err("a low surrogate stands alone".to_owned());
+                        } else {
+                            out.push(
+                                char::from_u32(high as u32)
+                                    .ok_or("the escape does not name a character")?,
+                            );
                         }
                     }
-                }
+                    found => {
+                        return Err(format!(
+                            "the string carries the unexpected escape {found:?}"
+                        ))
+                    }
+                },
                 None => return Err("a string is not closed".to_owned()),
                 Some(character) => out.push(character),
             }
@@ -456,21 +439,20 @@ fn write_float(value: f64, out: &mut String) {
 /// The SHA-256 digest of a sequence of bytes, in lower case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const ROUND_CONSTANTS: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-        0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let mut data = bytes.to_vec();
@@ -495,9 +477,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
             let lower = schedule[index - 15];
             let s0 = lower.rotate_right(7) ^ lower.rotate_right(18) ^ (lower >> 3);
             let upper = schedule[index - 2];
-            let s1 = upper.rotate_right(17)
-                ^ upper.rotate_right(19)
-                ^ (upper >> 10);
+            let s1 = upper.rotate_right(17) ^ upper.rotate_right(19) ^ (upper >> 10);
             schedule[index] = schedule[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(schedule[index - 7])
@@ -517,9 +497,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
             let s0 = working[0].rotate_right(2)
                 ^ working[0].rotate_right(13)
                 ^ working[0].rotate_right(22);
-            let majority = (working[0] & working[1])
-                ^ (working[0] & working[2])
-                ^ (working[1] & working[2]);
+            let majority =
+                (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
             let t2 = s0.wrapping_add(majority);
             working[7] = working[6];
             working[6] = working[5];
@@ -699,10 +678,7 @@ impl Declaration {
 
     /// Every child bound to one of the declaration's slots, in order.
     pub fn slot_children(&self, slot: &str) -> Vec<&Node> {
-        self.nodes
-            .iter()
-            .filter(|node| node.slot == slot)
-            .collect()
+        self.nodes.iter().filter(|node| node.slot == slot).collect()
     }
 
     /// The node a declared identifier names.
@@ -744,10 +720,7 @@ pub fn parse_declaration_runtime(source: &str, expected_id: &str) -> Result<Decl
 }
 
 /// Check one parsed declaration against the catalog it claims.
-pub fn parse_json_declaration(
-    document: &Json,
-    expected_id: &str,
-) -> Result<Declaration, String> {
+pub fn parse_json_declaration(document: &Json, expected_id: &str) -> Result<Declaration, String> {
     parse_json_declaration_inner(document, expected_id, true)
 }
 
@@ -767,7 +740,10 @@ fn parse_json_declaration_inner(
     )?;
     check(
         json_str(object, "format") == Some(SOURCE_FORMAT),
-        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", get(object, "format")),
+        &format!(
+            "{id} declares format {:?}, not {SOURCE_FORMAT}",
+            get(object, "format")
+        ),
     )?;
     check(
         json_str(object, "declaration_kind") == Some("widget"),
@@ -781,14 +757,14 @@ fn parse_json_declaration_inner(
         ),
     )?;
 
-    let host = get(object, "host_contract")
-        .ok_or_else(|| format!("{id} declares no host contract"))?;
+    let host =
+        get(object, "host_contract").ok_or_else(|| format!("{id} declares no host contract"))?;
     check(
         json_str(host, "surface_identity") == Some(id.as_str()),
         &format!("{id} and its host contract disagree on the surface identity"),
     )?;
-    let slot_catalog = get(host, "slot_catalog")
-        .ok_or_else(|| format!("{id} declares no slot catalog"))?;
+    let slot_catalog =
+        get(host, "slot_catalog").ok_or_else(|| format!("{id} declares no slot catalog"))?;
     check(
         json_str(slot_catalog, "catalog") == Some(WIDGET_CATALOG_NAME),
         &format!(
@@ -798,16 +774,13 @@ fn parse_json_declaration_inner(
     )?;
     check(
         json_i64(slot_catalog, "schema_version") == Some(WIDGET_CATALOG_SCHEMA),
-        &format!(
-            "{id} claims a slot catalog schema that is not {WIDGET_CATALOG_SCHEMA}"
-        ),
+        &format!("{id} claims a slot catalog schema that is not {WIDGET_CATALOG_SCHEMA}"),
     )?;
 
     let slots = parse_slots(object)?;
     let mut nodes = Vec::new();
     let mut labels = Vec::new();
-    let tree = get(object, "object_tree")
-        .ok_or_else(|| format!("{id} declares no object tree"))?;
+    let tree = get(object, "object_tree").ok_or_else(|| format!("{id} declares no object tree"))?;
     let root = build_node(tree, &mut nodes, &mut labels)?;
 
     let empty: Vec<Json> = Vec::new();
@@ -841,14 +814,15 @@ fn parse_json_declaration_inner(
                 .collect()
         })
         .unwrap_or_default();
-    check(!state_matrix.is_empty(), &format!("{id} declares no state matrix"))?;
+    check(
+        !state_matrix.is_empty(),
+        &format!("{id} declares no state matrix"),
+    )?;
 
     for label in &labels {
         check(
             forbidden_label(label).is_none(),
-            &format!(
-                "{id} carries the label {label:?}, which is not a neutral domain label"
-            ),
+            &format!("{id} carries the label {label:?}, which is not a neutral domain label"),
         )?;
         check(
             version_number(label).is_none(),
@@ -937,11 +911,9 @@ fn parse_slots(object: &Json) -> Result<Vec<Slot>, String> {
             .iter()
             .map(|item| match item {
                 Json::Str(text) => Ok(text.clone()),
-                _ => {
-                    Err(format!(
-                        "slot {id} declares a nesting class that is not text"
-                    ))
-                }
+                _ => Err(format!(
+                    "slot {id} declares a nesting class that is not text"
+                )),
             })
             .collect::<Result<_, String>>()?;
         check(
@@ -979,8 +951,7 @@ fn build_node(
     let slot = required_text(tree, "slot")?;
     let kind = required_text(tree, "type")?;
     let widget_class = required_text(tree, "widget_class")?;
-    let layout = get(tree, "layout")
-        .ok_or_else(|| format!("{id} declares no layout"))?;
+    let layout = get(tree, "layout").ok_or_else(|| format!("{id} declares no layout"))?;
     if !matches!(layout, Json::Object(_)) {
         return Err(format!("{id} declares a layout that is not an object"));
     }
@@ -1112,15 +1083,10 @@ fn check_stable_id(id: &str, stable_id: &str) -> Result<(), String> {
             && [8, 13, 18, 23]
                 .iter()
                 .all(|index| characters[*index] == '-')
-            && characters
-                .iter()
-                .enumerate()
-                .all(|(index, character)| {
-                    matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
-                }),
-        &format!(
-            "{id} carries the stable identifier {stable_id}, which is not an identifier"
-        ),
+            && characters.iter().enumerate().all(|(index, character)| {
+                matches!(index, 8 | 13 | 18 | 23) || character.is_ascii_hexdigit()
+            }),
+        &format!("{id} carries the stable identifier {stable_id}, which is not an identifier"),
     )?;
     Ok(())
 }
@@ -1455,7 +1421,11 @@ impl ToneMapControls {
         self.gamut = match mode {
             GAMUT_MODE_STANDARD => hdr_gainmap::Gamut::StandardDefinition,
             GAMUT_MODE_WIDE => hdr_gainmap::Gamut::WideGamut,
-            _ => return Err(TonemapError::UnknownGamut { mode: mode.to_owned() }),
+            _ => {
+                return Err(TonemapError::UnknownGamut {
+                    mode: mode.to_owned(),
+                })
+            }
         };
         Ok(())
     }
@@ -1516,14 +1486,11 @@ impl ToneMapControls {
         let mut gains = Vec::with_capacity(stated);
         for row in 0..height {
             for column in 0..width {
-                gains.push(
-                    map.gain_at(column, row)
-                        .map_err(TonemapError::Conversion)? as f32,
-                );
+                gains.push(map.gain_at(column, row).map_err(TonemapError::Conversion)? as f32);
             }
         }
-        let encoded =
-            hdr_gainmap::encode_gain_map(&gains, map.max_gain()).map_err(TonemapError::Conversion)?;
+        let encoded = hdr_gainmap::encode_gain_map(&gains, map.max_gain())
+            .map_err(TonemapError::Conversion)?;
         self.state = TonemapState::Mapped;
         Ok(GainMapMeasurement {
             width,
@@ -1555,12 +1522,9 @@ impl ToneMapControls {
                 stated,
             });
         }
-        let expanded = hdr_gainmap::expand_sdr_to_hdr10(
-            samples,
-            self.source_peak_nits,
-            self.target_peak_nits,
-        )
-        .map_err(TonemapError::Conversion)?;
+        let expanded =
+            hdr_gainmap::expand_sdr_to_hdr10(samples, self.source_peak_nits, self.target_peak_nits)
+                .map_err(TonemapError::Conversion)?;
         let (samples, gamut) = match self.gamut {
             hdr_gainmap::Gamut::WideGamut => (expanded, hdr_gainmap::Gamut::WideGamut),
             hdr_gainmap::Gamut::StandardDefinition => {
@@ -1938,8 +1902,7 @@ mod tests {
 
     #[test]
     fn the_json_reader_reads_every_escape() {
-        let document =
-            parse_json(r#"{"s": "a\"b\\c\/d\be\ff\ng\rh\ti\u0041"}"#).unwrap();
+        let document = parse_json(r#"{"s": "a\"b\\c\/d\be\ff\ng\rh\ti\u0041"}"#).unwrap();
         assert_eq!(
             json_str(&document, "s"),
             Some("a\"b\\c/d\u{8}e\u{c}f\ng\rh\tiA")
@@ -1979,10 +1942,8 @@ mod tests {
 
     #[test]
     fn the_canonical_form_sorts_keys_and_drops_whitespace() {
-        let document = parse_json(
-            r#"{ "b": 1, "a": { "d": true, "c": [ 1, 2 ] }, "s": "x\"y" }"#,
-        )
-        .unwrap();
+        let document =
+            parse_json(r#"{ "b": 1, "a": { "d": true, "c": [ 1, 2 ] }, "s": "x\"y" }"#).unwrap();
         assert_eq!(
             canonical_json(&document),
             r#"{"a":{"c":[1,2],"d":true},"b":1,"s":"x\"y"}"#
@@ -2071,11 +2032,17 @@ mod tests {
         let declaration = replay_clip_declaration();
         assert_eq!(declaration.id, REPLAY_CLIP_WIDGET_ID);
         assert_eq!(declaration.title, "Replay Clip");
-        let ids: Vec<&str> = ReplayClipState::all().iter().map(|state| state.id()).collect();
+        let ids: Vec<&str> = ReplayClipState::all()
+            .iter()
+            .map(|state| state.id())
+            .collect();
         assert_eq!(declaration.state_matrix, ids);
         assert_eq!(
             declaration.commands(),
-            vec![REPLAY_SAVE_COMMAND.to_owned(), REPLAY_CLEAR_COMMAND.to_owned()]
+            vec![
+                REPLAY_SAVE_COMMAND.to_owned(),
+                REPLAY_CLEAR_COMMAND.to_owned()
+            ]
         );
         assert_eq!(declaration.slots.len(), WIDGET_CATALOG.len());
         for (index, slot) in declaration.slots.iter().enumerate() {
@@ -2180,10 +2147,7 @@ mod tests {
         if let Json::Object(map) = &mut document {
             if let Json::Object(host) = map.get_mut("host_contract").unwrap() {
                 if let Json::Object(slot_catalog) = host.get_mut("slot_catalog").unwrap() {
-                    slot_catalog.insert(
-                        "schema_version".to_owned(),
-                        Json::Int(3),
-                    );
+                    slot_catalog.insert("schema_version".to_owned(), Json::Int(3));
                 }
             }
         }
@@ -2296,8 +2260,8 @@ mod tests {
     #[test]
     fn an_undeclared_slot_binding_is_refused() {
         let mut document = shipped_document(HDR_TONEMAP_SOURCE);
-        let status = find_node_mut(&mut document, "widget.disc-library.hdr-tonemap.status")
-            .unwrap();
+        let status =
+            find_node_mut(&mut document, "widget.disc-library.hdr-tonemap.status").unwrap();
         set_text(status, "slot", "sidebar");
         let error = parse_json_declaration(&document, HDR_TONEMAP_WIDGET_ID).unwrap_err();
         assert!(error.contains("undeclared slot sidebar"), "{error}");
@@ -2306,8 +2270,8 @@ mod tests {
     #[test]
     fn a_repeated_node_id_is_refused() {
         let mut document = shipped_document(HDR_TONEMAP_SOURCE);
-        let status = find_node_mut(&mut document, "widget.disc-library.hdr-tonemap.status")
-            .unwrap();
+        let status =
+            find_node_mut(&mut document, "widget.disc-library.hdr-tonemap.status").unwrap();
         set_text(status, "id", "widget.disc-library.hdr-tonemap.content");
         let error = parse_json_declaration(&document, HDR_TONEMAP_WIDGET_ID).unwrap_err();
         assert!(error.contains("twice"), "{error}");
@@ -2411,7 +2375,9 @@ mod tests {
         assert_eq!(controls.gamut(), hdr_gainmap::Gamut::WideGamut);
         assert_eq!(
             controls.set_gamut("other"),
-            Err(TonemapError::UnknownGamut { mode: "other".to_owned() })
+            Err(TonemapError::UnknownGamut {
+                mode: "other".to_owned()
+            })
         );
     }
 
@@ -2441,13 +2407,13 @@ mod tests {
         let tone_knee = controls.tone_map_knee_nits();
         let roll_knee = controls.roll_off_knee_nits();
         let ceiling = controls.roll_off_ceiling_nits();
-        assert!(hdr_gainmap::inverse_tone_map(tone_knee - 1.0, sdr, hdr)
-            == tone_knee - 1.0);
-        assert!(hdr_gainmap::inverse_tone_map(tone_knee + 1.0, sdr, hdr)
-            > tone_knee + 1.0);
-        assert_eq!(hdr_gainmap::roll_off(roll_knee - 1.0, roll_knee, ceiling), roll_knee - 1.0);
-        assert!(hdr_gainmap::roll_off(roll_knee + 1.0, roll_knee, ceiling)
-            < roll_knee + 1.0);
+        assert!(hdr_gainmap::inverse_tone_map(tone_knee - 1.0, sdr, hdr) == tone_knee - 1.0);
+        assert!(hdr_gainmap::inverse_tone_map(tone_knee + 1.0, sdr, hdr) > tone_knee + 1.0);
+        assert_eq!(
+            hdr_gainmap::roll_off(roll_knee - 1.0, roll_knee, ceiling),
+            roll_knee - 1.0
+        );
+        assert!(hdr_gainmap::roll_off(roll_knee + 1.0, roll_knee, ceiling) < roll_knee + 1.0);
     }
 
     #[test]
@@ -2460,7 +2426,11 @@ mod tests {
         assert_eq!(measurement.encoded_bytes, 32);
         // The white of the picture at the source peak carries the expansion
         // to the target peak: a gain of ten.
-        assert!((measurement.max_gain - 10.0).abs() < 1e-3, "the white carries the largest gain: {}", measurement.max_gain);
+        assert!(
+            (measurement.max_gain - 10.0).abs() < 1e-3,
+            "the white carries the largest gain: {}",
+            measurement.max_gain
+        );
         assert_eq!(controls.state(), TonemapState::Mapped);
     }
 
@@ -2536,7 +2506,10 @@ mod tests {
         // The white lands just below the ceiling of the expansion.
         let white = hdr_gainmap::pq_to_light(picture.samples[3] as f64);
         assert!(white > 500.0, "the white carries light: {white}");
-        assert!(white <= 1000.0, "the white stays under the ceiling: {white}");
+        assert!(
+            white <= 1000.0,
+            "the white stays under the ceiling: {white}"
+        );
     }
 
     #[test]
@@ -2561,7 +2534,11 @@ mod tests {
     // -- the replay clip binding --
 
     /// One packet of a given kind, timestamp and size.
-    fn packet(kind: replay_buffer::PacketKind, pts_ms: u64, size: usize) -> replay_buffer::ReplayPacket {
+    fn packet(
+        kind: replay_buffer::PacketKind,
+        pts_ms: u64,
+        size: usize,
+    ) -> replay_buffer::ReplayPacket {
         replay_buffer::ReplayPacket {
             kind,
             pts_ms,
@@ -2573,9 +2550,18 @@ mod tests {
     fn the_ring_starts_empty_at_the_default_settings() {
         let binding = ReplayClipBinding::new();
         assert_eq!(binding.state(), ReplayClipState::Empty);
-        assert_eq!(binding.retention_window_ms(), replay_buffer::DEFAULT_RETENTION_MS);
-        assert_eq!(binding.memory_budget_bytes(), replay_buffer::DEFAULT_BUDGET_BYTES);
-        assert_eq!(binding.config().mode(), replay_buffer::CaptureMode::Standard);
+        assert_eq!(
+            binding.retention_window_ms(),
+            replay_buffer::DEFAULT_RETENTION_MS
+        );
+        assert_eq!(
+            binding.memory_budget_bytes(),
+            replay_buffer::DEFAULT_BUDGET_BYTES
+        );
+        assert_eq!(
+            binding.config().mode(),
+            replay_buffer::CaptureMode::Standard
+        );
         assert!(binding.receipt().is_none());
     }
 
@@ -2739,12 +2725,8 @@ mod tests {
         let expected_items = p1.resident_bytes() + p2.resident_bytes();
         let budget = expected_items + replay_buffer::PACKET_ALLOCATION_OVERHEAD_BYTES + 50;
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Standard,
-                60_000,
-                budget,
-            )
-            .unwrap(),
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 60_000, budget)
+                .unwrap(),
         );
         binding.push(p1).unwrap();
         binding.push(p2).unwrap();
@@ -2758,12 +2740,8 @@ mod tests {
     #[test]
     fn a_packet_over_the_budget_is_refused() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Standard,
-                60_000,
-                100,
-            )
-            .unwrap(),
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 60_000, 100)
+                .unwrap(),
         );
         let oversized = packet(replay_buffer::PacketKind::KeyFrame, 0, 200);
         let expected_charge =

@@ -737,8 +737,7 @@ pub fn read_clip_file(path: &Path) -> Result<Vec<ReplayPacket>, ClipError> {
         if bytes.len() - offset < 16 {
             return Err(ClipError::Truncated);
         }
-        let pts_ms =
-            u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"));
+        let pts_ms = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"));
         offset += 8;
         let length = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"));
         offset += 8;
@@ -876,9 +875,9 @@ impl ReplaySaveAdapter {
     pub fn save_to_file(&mut self, path: &Path) -> Result<SavedClip, ClipError> {
         let end_ms = self.ring.newest_pts_ms();
         let window_ms = self.ring.config().retention_ms();
-        let clip = self
-            .ring
-            .flush_after(end_ms, window_ms, |snapshot| write_clip_file(path, snapshot))?;
+        let clip = self.ring.flush_after(end_ms, window_ms, |snapshot| {
+            write_clip_file(path, snapshot)
+        })?;
         Ok(SavedClip {
             path: path.to_path_buf(),
             clip,
@@ -897,7 +896,10 @@ impl ClipError {
     /// are configuration and budget failures; a save surfaces them as clip
     /// failures because the save is the caller's boundary.
     fn from_replay(error: ReplayError) -> ClipError {
-        ClipError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+        ClipError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error.to_string(),
+        ))
     }
 }
 
@@ -1586,8 +1588,8 @@ impl ReplayTapChannel {
         }
         let budget = q.budget_bytes;
         if budget != u64::MAX {
-            let min_needed =
-                FRAME_OBS_METADATA_BYTES.saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES);
+            let min_needed = FRAME_OBS_METADATA_BYTES
+                .saturating_add(replay_ring::PACKET_ALLOCATION_OVERHEAD_BYTES);
             if min_needed > budget {
                 q.dropped_observations = q.dropped_observations.saturating_add(1);
                 return true;
@@ -1660,11 +1662,7 @@ impl ReplayTapChannel {
     fn wait_for_work(&self) -> bool {
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         while q.packets.is_empty() && q.observations.is_empty() && !q.closed {
-            q = self
-                .inner
-                .wake
-                .wait(q)
-                .unwrap_or_else(|p| p.into_inner());
+            q = self.inner.wake.wait(q).unwrap_or_else(|p| p.into_inner());
         }
         !q.packets.is_empty() || !q.observations.is_empty() || !q.closed
     }
@@ -1672,7 +1670,14 @@ impl ReplayTapChannel {
     /// Non-blocking batch extraction used under the FIFO drain gate. Moves
     /// queued data out, releases empty `VecDeque` capacity immediately, and
     /// accounts the extracted batch in `in_flight_bytes` until ingestion ends.
-    fn try_take_batch(&self) -> (VecDeque<ReplayPacket>, VecDeque<FrameObservation>, u64, bool) {
+    fn try_take_batch(
+        &self,
+    ) -> (
+        VecDeque<ReplayPacket>,
+        VecDeque<FrameObservation>,
+        u64,
+        bool,
+    ) {
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         let batch_bytes = q.queued_bytes();
         let packets = std::mem::take(&mut q.packets);
@@ -1721,13 +1726,11 @@ impl ReplayTapDrainer {
         let gate_worker = drain_gate.clone();
         let worker = thread::Builder::new()
             .name("disc-tray-replay-drain".to_string())
-            .spawn(move || {
-                loop {
-                    let keep_going = tap_worker.wait_for_work();
-                    let closed = Self::drain_once(&tap_worker, &ctrl_worker, &gate_worker);
-                    if closed || !keep_going {
-                        break;
-                    }
+            .spawn(move || loop {
+                let keep_going = tap_worker.wait_for_work();
+                let closed = Self::drain_once(&tap_worker, &ctrl_worker, &gate_worker);
+                if closed || !keep_going {
+                    break;
                 }
             })
             .map_err(|e| format!("failed to start tray replay drain thread: {e}"))?;
@@ -2054,7 +2057,9 @@ mod tests {
         restarted
             .ingest(packet(PacketKind::KeyFrame, 2_000, 64))
             .expect("restarted session key frame admits");
-        let third = restarted.save_replay().expect("restarted session save succeeds");
+        let third = restarted
+            .save_replay()
+            .expect("restarted session save succeeds");
         assert_ne!(third.path, first.path);
         assert_ne!(third.path, second.path);
         let third_name = third.path.file_name().unwrap().to_string_lossy();
@@ -2112,7 +2117,9 @@ mod tests {
         let directory = scratch_directory("many-audio-tracks");
         let mut controller = running_controller();
         controller.set_save_directory(directory.path().to_path_buf());
-        controller.ingest(packet(PacketKind::KeyFrame, 0, 32)).unwrap();
+        controller
+            .ingest(packet(PacketKind::KeyFrame, 0, 32))
+            .unwrap();
         for index in [0u32, 1, 5, 6, 256, 1024] {
             controller
                 .ingest(packet(PacketKind::audio_for_track(index).unwrap(), 20, 8))
@@ -2136,7 +2143,10 @@ mod tests {
         buffer.extend_from_slice(&[1, 0, 0, 0]);
         let truncated = directory.path().join("truncated.dclip");
         std::fs::write(&truncated, &buffer).expect("the truncated file writes");
-        assert!(matches!(read_clip_file(&truncated), Err(ClipError::Truncated)));
+        assert!(matches!(
+            read_clip_file(&truncated),
+            Err(ClipError::Truncated)
+        ));
     }
 
     #[test]
@@ -2158,7 +2168,10 @@ mod tests {
         assert_eq!(change.to, EncodeTier::Reduced);
         assert!(!change.step_up);
         assert_eq!(controller.tier(), EncodeTier::Reduced);
-        assert_eq!(controller.tooltip(), "Disc Library - capturing (reduced quality)");
+        assert_eq!(
+            controller.tooltip(),
+            "Disc Library - capturing (reduced quality)"
+        );
 
         // Nine headroom frames: not yet the full streak.
         for index in 0..9 {
@@ -2190,12 +2203,7 @@ mod tests {
         assert_eq!(before, 20);
         // Three late frames: the tier steps down mid stream.
         for index in 0..3 {
-            controller.observe_frame(FrameObservation::new(
-                700 + index * 33,
-                120,
-                33,
-                false,
-            ));
+            controller.observe_frame(FrameObservation::new(700 + index * 33, 120, 33, false));
         }
         assert_eq!(controller.tier(), EncodeTier::Reduced);
         // The ring is untouched by the controller.
@@ -2231,12 +2239,7 @@ mod tests {
         // nothing panics.
         for index in 0..9 {
             assert!(controller
-                .observe_frame(FrameObservation::new(
-                    5_000 + index * 33,
-                    120,
-                    33,
-                    false
-                ))
+                .observe_frame(FrameObservation::new(5_000 + index * 33, 120, 33, false))
                 .is_none());
         }
         assert_eq!(controller.tier(), EncodeTier::Minimal);
@@ -2421,7 +2424,9 @@ mod tests {
         assert_eq!(adapter.ring().resident_bytes(), pending_bytes);
 
         // The next KeyFrame pairs with the preserved pending Config.
-        adapter.ingest(packet(PacketKind::KeyFrame, 20, 64)).unwrap();
+        adapter
+            .ingest(packet(PacketKind::KeyFrame, 20, 64))
+            .unwrap();
         assert!(!adapter.ring().inspect().pending_configuration);
         let clip = adapter.save(20, 30_000).unwrap();
         assert_eq!(clip.packet_count, 2);
@@ -2439,12 +2444,18 @@ mod tests {
         let mut adapter = ReplaySaveAdapter::new(CaptureMode::Standard, 60_000, 1 << 20).unwrap();
         adapter.ingest(packet(PacketKind::Config, 0, 16)).unwrap();
         adapter.ingest(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
-        adapter.ingest(packet(PacketKind::DeltaFrame, 33, 32)).unwrap();
+        adapter
+            .ingest(packet(PacketKind::DeltaFrame, 33, 32))
+            .unwrap();
         let before = adapter.ring().inspect();
-        assert!(adapter.save_to_file(&missing_dir.join("clip.dclip")).is_err());
+        assert!(adapter
+            .save_to_file(&missing_dir.join("clip.dclip"))
+            .is_err());
         assert_eq!(adapter.ring().inspect(), before);
         let ok_path = directory.path().join("adapter-ok.dclip");
-        let saved = adapter.save_to_file(&ok_path).expect("adapter retry succeeds");
+        let saved = adapter
+            .save_to_file(&ok_path)
+            .expect("adapter retry succeeds");
         assert_eq!(saved.clip.packet_count, 3);
         assert!(adapter.ring().is_empty());
         assert_eq!(read_clip_file(&ok_path).unwrap(), saved.clip.packets);
@@ -2453,9 +2464,15 @@ mod tests {
         // and saved_count when publication fails, then succeed after recovery.
         let mut controller = running_controller();
         controller.set_save_directory(missing_dir);
-        controller.ingest(packet(PacketKind::Config, 0, 16)).unwrap();
-        controller.ingest(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
-        controller.ingest(packet(PacketKind::Audio, 20, 48)).unwrap();
+        controller
+            .ingest(packet(PacketKind::Config, 0, 16))
+            .unwrap();
+        controller
+            .ingest(packet(PacketKind::KeyFrame, 0, 64))
+            .unwrap();
+        controller
+            .ingest(packet(PacketKind::Audio, 20, 48))
+            .unwrap();
         let tray_before = controller.status().window;
 
         controller.dispatch_tray_event(TrayEvent::Menu(MENU_SAVE_REPLAY));
@@ -2475,7 +2492,10 @@ mod tests {
             is_compliant_clip_filename(&file_name),
             "tray save name must be compliant: {file_name}"
         );
-        assert_eq!(read_clip_file(&tray_saved.path).unwrap(), tray_saved.clip.packets);
+        assert_eq!(
+            read_clip_file(&tray_saved.path).unwrap(),
+            tray_saved.clip.packets
+        );
         assert_eq!(controller.status().window.packet_count, 0);
     }
 
@@ -2483,17 +2503,32 @@ mod tests {
     fn extended_multitrack_dclip_preserves_legacy_and_high_track_ids() {
         let directory = scratch_directory("extended-multitrack-dclip");
         let path = directory.path().join("multitrack.dclip");
-        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 1 << 20).unwrap();
+        let mut adapter =
+            ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 1 << 20).unwrap();
         adapter.ingest(packet(PacketKind::Config, 0, 12)).unwrap();
         adapter.ingest(packet(PacketKind::KeyFrame, 0, 48)).unwrap();
         adapter.ingest(packet(PacketKind::Audio, 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(1), 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(5), 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(6), 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(126), 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(127), 10, 32)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(512), 10, 32)).unwrap();
-        let saved = adapter.save_to_file(&path).expect("save extended multitrack clip");
+        adapter
+            .ingest(packet(PacketKind::AudioAux(1), 10, 32))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(5), 10, 32))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(6), 10, 32))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(126), 10, 32))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(127), 10, 32))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(512), 10, 32))
+            .unwrap();
+        let saved = adapter
+            .save_to_file(&path)
+            .expect("save extended multitrack clip");
         let read_back = read_clip_file(&path).expect("read extended multitrack clip");
         assert_eq!(read_back, saved.clip.packets);
         assert_eq!(
@@ -2519,7 +2554,10 @@ mod tests {
             );
         }
         let st = bounded_tap.stats();
-        assert!(st.dropped_packets >= 8, "excess packets must be evicted under tight budget: {st:?}");
+        assert!(
+            st.dropped_packets >= 8,
+            "excess packets must be evicted under tight budget: {st:?}"
+        );
         assert!(st.queued_packets <= 2);
 
         // 2. YOLO mode (u64::MAX) imposes no artificial cap while accounting every queued byte.
@@ -2535,8 +2573,8 @@ mod tests {
         // 3. Continuous ReplayTapDrainer drains packets and frame observations
         //    in the background without any caller poll/RPC invocation.
         let controller = Arc::new(Mutex::new(running_controller()));
-        let (drainer, tap) = ReplayTapDrainer::start(controller.clone(), 1 << 20)
-            .expect("start continuous drainer");
+        let (drainer, tap) =
+            ReplayTapDrainer::start(controller.clone(), 1 << 20).expect("start continuous drainer");
         assert!(tap.push_packet(packet(PacketKind::Config, 0, 16)));
         assert!(tap.push_packet(packet(PacketKind::KeyFrame, 0, 64)));
         assert!(tap.push_packet(packet(PacketKind::AudioAux(9), 10, 32)));
@@ -2569,7 +2607,12 @@ mod tests {
     fn directory_entries(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .expect("read scratch directory")
-            .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
         names.sort();
         names
@@ -2579,11 +2622,19 @@ mod tests {
         let mut adapter = ReplaySaveAdapter::new(CaptureMode::Professional, 60_000, 4 << 20)
             .expect("build sample adapter");
         adapter.ingest(packet(PacketKind::Config, 0, 24)).unwrap();
-        adapter.ingest(packet(PacketKind::KeyFrame, 0, 512)).unwrap();
-        adapter.ingest(packet(PacketKind::DeltaFrame, 33, 192)).unwrap();
+        adapter
+            .ingest(packet(PacketKind::KeyFrame, 0, 512))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::DeltaFrame, 33, 192))
+            .unwrap();
         adapter.ingest(packet(PacketKind::Audio, 10, 256)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(1), 10, 256)).unwrap();
-        adapter.ingest(packet(PacketKind::AudioAux(130), 20, 128)).unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(1), 10, 256))
+            .unwrap();
+        adapter
+            .ingest(packet(PacketKind::AudioAux(130), 20, 128))
+            .unwrap();
         adapter.save(33, 60_000).expect("flush sample clip")
     }
 
@@ -2645,8 +2696,14 @@ mod tests {
             },
         )
         .expect("hard_link fallback succeeds when atomic move is unsupported");
-        assert!(fallback_invoked.get(), "hard_link fallback must run on Unsupported");
-        assert_eq!(read_clip_file(&hardlink_fallback_path).unwrap(), clip.packets);
+        assert!(
+            fallback_invoked.get(),
+            "hard_link fallback must run on Unsupported"
+        );
+        assert_eq!(
+            read_clip_file(&hardlink_fallback_path).unwrap(),
+            clip.packets
+        );
         assert_eq!(
             directory_entries(hardlink_fallback_dir.path()),
             vec!["hardlink-fallback.dclip".to_string()],
@@ -2733,7 +2790,10 @@ mod tests {
                 |src, dst| std::fs::hard_link(src, dst),
             )
         });
-        assert!(failed.is_err(), "simulated staging flush failure must return Err");
+        assert!(
+            failed.is_err(),
+            "simulated staging flush failure must return Err"
+        );
         assert!(
             !target_path.exists(),
             "failed staging flush must never create or leave a partial destination"
@@ -2798,7 +2858,9 @@ mod tests {
         for pkt in &clip.packets {
             controller.ingest(pkt.clone()).unwrap();
         }
-        let saved = controller.save_replay().expect("tray save succeeds cleanly");
+        let saved = controller
+            .save_replay()
+            .expect("tray save succeeds cleanly");
         assert_eq!(read_clip_file(&saved.path).unwrap(), clip.packets);
         assert_eq!(directory_entries(unsupported_dir.path()).len(), 1);
     }
@@ -2865,7 +2927,10 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         let observed = reader.join().expect("reader thread clean");
-        assert!(observed >= 1, "reader must observe the published clip cleanly");
+        assert!(
+            observed >= 1,
+            "reader must observe the published clip cleanly"
+        );
         assert_eq!(read_clip_file(&target).unwrap(), expected_packets);
         assert_eq!(
             directory_entries(dir.path()),

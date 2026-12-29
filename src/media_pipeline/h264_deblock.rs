@@ -16,37 +16,78 @@
 
 /// Table 8-16: indexA -> alpha
 const ALPHA_TABLE: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28,
-    32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182,
-    203, 226, 255, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20,
+    22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226,
+    255, 255,
 ];
 
 /// Table 8-16: indexB -> beta
 const BETA_TABLE: [i32; 52] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
-    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16,
-    17, 17, 18, 18,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
 ];
 
 /// Table 8-16: (indexA, bS - 1) -> tC0
 const TC0_TABLE: [[i32; 3]; 52] = [
-    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0],
-    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0],
-    [0, 0, 0], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 1, 1], [0, 1, 1], [1, 1, 1],
-    [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 2], [1, 1, 2], [1, 1, 2], [1, 1, 2], [1, 2, 3],
-    [1, 2, 3], [2, 2, 3], [2, 2, 4], [2, 3, 4], [2, 3, 4], [3, 3, 5], [3, 4, 6], [3, 4, 6],
-    [4, 5, 7], [4, 5, 8], [4, 6, 9], [5, 7, 10], [6, 8, 11], [6, 8, 13], [7, 10, 14], [8, 11, 16],
-    [9, 12, 18], [10, 13, 20], [11, 15, 23], [13, 17, 25],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 1, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 2, 3],
+    [1, 2, 3],
+    [2, 2, 3],
+    [2, 2, 4],
+    [2, 3, 4],
+    [2, 3, 4],
+    [3, 3, 5],
+    [3, 4, 6],
+    [3, 4, 6],
+    [4, 5, 7],
+    [4, 5, 8],
+    [4, 6, 9],
+    [5, 7, 10],
+    [6, 8, 11],
+    [6, 8, 13],
+    [7, 10, 14],
+    [8, 11, 16],
+    [9, 12, 18],
+    [10, 13, 20],
+    [11, 15, 23],
+    [13, 17, 25],
 ];
 
 /// Table 8-15: QPy -> QPc
 const QPC_TABLE: [u8; 52] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 29, 30,
-    31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38,
-    39, 39, 39, 39,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39,
+    39, 39,
 ];
 
 /// Per-macroblock metadata needed for exact ITU-T H.264 §8.7.2.1 boundary strength (bS).
@@ -192,9 +233,11 @@ fn compute_bs(
     let same_direct = p_mb.ref_l0 == q_mb.ref_l0
         && p_mb.ref_l1 == q_mb.ref_l1
         && (p_mb.ref_l0 < 0
-            || ((p_mb.mv_l0.0 - q_mb.mv_l0.0).abs() < 4 && (p_mb.mv_l0.1 - q_mb.mv_l0.1).abs() < 4))
+            || ((p_mb.mv_l0.0 - q_mb.mv_l0.0).abs() < 4
+                && (p_mb.mv_l0.1 - q_mb.mv_l0.1).abs() < 4))
         && (p_mb.ref_l1 < 0
-            || ((p_mb.mv_l1.0 - q_mb.mv_l1.0).abs() < 4 && (p_mb.mv_l1.1 - q_mb.mv_l1.1).abs() < 4));
+            || ((p_mb.mv_l1.0 - q_mb.mv_l1.0).abs() < 4
+                && (p_mb.mv_l1.1 - q_mb.mv_l1.1).abs() < 4));
     if same_direct {
         return 0;
     }
@@ -202,10 +245,16 @@ fn compute_bs(
         && p_mb.ref_l1 == q_mb.ref_l0
         && p_mb.ref_l0 != p_mb.ref_l1
         && (p_mb.ref_l0 < 0
-            || ((p_mb.mv_l0.0 - q_mb.mv_l1.0).abs() < 4 && (p_mb.mv_l0.1 - q_mb.mv_l1.1).abs() < 4))
+            || ((p_mb.mv_l0.0 - q_mb.mv_l1.0).abs() < 4
+                && (p_mb.mv_l0.1 - q_mb.mv_l1.1).abs() < 4))
         && (p_mb.ref_l1 < 0
-            || ((p_mb.mv_l1.0 - q_mb.mv_l0.0).abs() < 4 && (p_mb.mv_l1.1 - q_mb.mv_l0.1).abs() < 4));
-    if same_swapped { 0 } else { 1 }
+            || ((p_mb.mv_l1.0 - q_mb.mv_l0.0).abs() < 4
+                && (p_mb.mv_l1.1 - q_mb.mv_l0.1).abs() < 4));
+    if same_swapped {
+        0
+    } else {
+        1
+    }
 }
 
 #[inline]
@@ -351,12 +400,26 @@ pub fn deblock_frame_yuv420p(
                     if bs == 0 {
                         continue;
                     }
-                    let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                    let tc0 = if bs < 4 {
+                        TC0_TABLE[idx_a][(bs - 1) as usize]
+                    } else {
+                        0
+                    };
                     for dy in 0..4usize {
                         let py = mby * 16 + blk_y * 4 + dy;
                         let row = py * w;
-                        let mut p = [y[row + x_edge - 1], y[row + x_edge - 2], y[row + x_edge - 3], y[row + x_edge - 4]];
-                        let mut q = [y[row + x_edge], y[row + x_edge + 1], y[row + x_edge + 2], y[row + x_edge + 3]];
+                        let mut p = [
+                            y[row + x_edge - 1],
+                            y[row + x_edge - 2],
+                            y[row + x_edge - 3],
+                            y[row + x_edge - 4],
+                        ];
+                        let mut q = [
+                            y[row + x_edge],
+                            y[row + x_edge + 1],
+                            y[row + x_edge + 2],
+                            y[row + x_edge + 3],
+                        ];
                         filter_luma_edge_sample(&mut p, &mut q, bs, alpha, beta, tc0);
                         y[row + x_edge - 1] = p[0];
                         y[row + x_edge - 2] = p[1];
@@ -380,21 +443,40 @@ pub fn deblock_frame_yuv420p(
                     let cx_edge = mbx * 8 + (edge / 2) * 4;
                     for blk_y in 0..4usize {
                         let p_bx = if is_mb_edge { 3 } else { edge - 1 };
-                        let bs = compute_bs(p_mb, q_mb, blk_y * 4 + p_bx, blk_y * 4 + edge, is_mb_edge);
+                        let bs =
+                            compute_bs(p_mb, q_mb, blk_y * 4 + p_bx, blk_y * 4 + edge, is_mb_edge);
                         if bs == 0 {
                             continue;
                         }
-                        let c_tc0 = if bs < 4 { TC0_TABLE[c_idx_a][(bs - 1) as usize] } else { 0 };
+                        let c_tc0 = if bs < 4 {
+                            TC0_TABLE[c_idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         for dy in 0..2usize {
                             let cy = mby * 8 + blk_y * 2 + dy;
                             let crow = cy * cw;
-                            let (mut up0, up1, mut uq0, uq1) = (u[crow + cx_edge - 1], u[crow + cx_edge - 2], u[crow + cx_edge], u[crow + cx_edge + 1]);
-                            filter_chroma_edge_sample(&mut up0, up1, &mut uq0, uq1, bs, c_alpha, c_beta, c_tc0);
+                            let (mut up0, up1, mut uq0, uq1) = (
+                                u[crow + cx_edge - 1],
+                                u[crow + cx_edge - 2],
+                                u[crow + cx_edge],
+                                u[crow + cx_edge + 1],
+                            );
+                            filter_chroma_edge_sample(
+                                &mut up0, up1, &mut uq0, uq1, bs, c_alpha, c_beta, c_tc0,
+                            );
                             u[crow + cx_edge - 1] = up0;
                             u[crow + cx_edge] = uq0;
 
-                            let (mut vp0, vp1, mut vq0, vq1) = (v[crow + cx_edge - 1], v[crow + cx_edge - 2], v[crow + cx_edge], v[crow + cx_edge + 1]);
-                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0);
+                            let (mut vp0, vp1, mut vq0, vq1) = (
+                                v[crow + cx_edge - 1],
+                                v[crow + cx_edge - 2],
+                                v[crow + cx_edge],
+                                v[crow + cx_edge + 1],
+                            );
+                            filter_chroma_edge_sample(
+                                &mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0,
+                            );
                             v[crow + cx_edge - 1] = vp0;
                             v[crow + cx_edge] = vq0;
                         }
@@ -429,7 +511,11 @@ pub fn deblock_frame_yuv420p(
                     if bs == 0 {
                         continue;
                     }
-                    let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                    let tc0 = if bs < 4 {
+                        TC0_TABLE[idx_a][(bs - 1) as usize]
+                    } else {
+                        0
+                    };
                     for dx in 0..4usize {
                         let px = mbx * 16 + blk_x * 4 + dx;
                         let mut p = [
@@ -467,11 +553,16 @@ pub fn deblock_frame_yuv420p(
                     let cy_edge = mby * 8 + (edge / 2) * 4;
                     for blk_x in 0..4usize {
                         let p_by = if is_mb_edge { 3 } else { edge - 1 };
-                        let bs = compute_bs(p_mb, q_mb, p_by * 4 + blk_x, edge * 4 + blk_x, is_mb_edge);
+                        let bs =
+                            compute_bs(p_mb, q_mb, p_by * 4 + blk_x, edge * 4 + blk_x, is_mb_edge);
                         if bs == 0 {
                             continue;
                         }
-                        let c_tc0 = if bs < 4 { TC0_TABLE[c_idx_a][(bs - 1) as usize] } else { 0 };
+                        let c_tc0 = if bs < 4 {
+                            TC0_TABLE[c_idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         for dx in 0..2usize {
                             let cx = mbx * 8 + blk_x * 2 + dx;
                             let (mut up0, up1, mut uq0, uq1) = (
@@ -480,7 +571,9 @@ pub fn deblock_frame_yuv420p(
                                 u[cy_edge * cw + cx],
                                 u[(cy_edge + 1) * cw + cx],
                             );
-                            filter_chroma_edge_sample(&mut up0, up1, &mut uq0, uq1, bs, c_alpha, c_beta, c_tc0);
+                            filter_chroma_edge_sample(
+                                &mut up0, up1, &mut uq0, uq1, bs, c_alpha, c_beta, c_tc0,
+                            );
                             u[(cy_edge - 1) * cw + cx] = up0;
                             u[cy_edge * cw + cx] = uq0;
 
@@ -490,7 +583,9 @@ pub fn deblock_frame_yuv420p(
                                 v[cy_edge * cw + cx],
                                 v[(cy_edge + 1) * cw + cx],
                             );
-                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0);
+                            filter_chroma_edge_sample(
+                                &mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0,
+                            );
                             v[(cy_edge - 1) * cw + cx] = vp0;
                             v[cy_edge * cw + cx] = vq0;
                         }
@@ -554,7 +649,11 @@ fn compute_bs_subblock(
     strong_intra_edge: bool,
 ) -> u8 {
     if p_mb.is_intra || q_mb.is_intra {
-        return if is_mb_edge && strong_intra_edge { 4 } else { 3 };
+        return if is_mb_edge && strong_intra_edge {
+            4
+        } else {
+            3
+        };
     }
     let p_nz = (p_mb.nz_luma_mask >> p_blk) & 1 != 0;
     let q_nz = (q_mb.nz_luma_mask >> q_blk) & 1 != 0;
@@ -587,7 +686,11 @@ fn compute_bs_subblock(
         && pr1 >= 0
         && mv_close(pm0, qm1)
         && mv_close(pm1, qm0);
-    if same_swapped { 0 } else { 1 }
+    if same_swapped {
+        0
+    } else {
+        1
+    }
 }
 
 /// Apply ITU-T H.264 §8.7 deblocking to a decoded frame or field picture, including MBAFF pairs.
@@ -661,7 +764,11 @@ pub fn deblock_decoded_picture(
                         if bs == 0 {
                             continue;
                         }
-                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        let tc0 = if bs < 4 {
+                            TC0_TABLE[idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         for dy in 0..4usize {
                             let py = mby * 16 + blk_y * 4 + dy;
                             let row = py * w;
@@ -718,8 +825,16 @@ pub fn deblock_decoded_picture(
                             if bs == 0 {
                                 continue;
                             }
-                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
-                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            let u_tc0 = if bs < 4 {
+                                TC0_TABLE[u_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
+                            let v_tc0 = if bs < 4 {
+                                TC0_TABLE[v_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
                             for dy in 0..2usize {
                                 let cy = mby * 8 + blk_y * 2 + dy;
                                 let crow = cy * cw;
@@ -798,7 +913,11 @@ pub fn deblock_decoded_picture(
                         if bs == 0 {
                             continue;
                         }
-                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        let tc0 = if bs < 4 {
+                            TC0_TABLE[idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         for dx in 0..4usize {
                             let px = mbx * 16 + blk_x * 4 + dx;
                             let mut p = [
@@ -854,8 +973,16 @@ pub fn deblock_decoded_picture(
                             if bs == 0 {
                                 continue;
                             }
-                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
-                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            let u_tc0 = if bs < 4 {
+                                TC0_TABLE[u_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
+                            let v_tc0 = if bs < 4 {
+                                TC0_TABLE[v_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
                             for dx in 0..2usize {
                                 let cx = mbx * 8 + blk_x * 2 + dx;
                                 let (mut up0, up1, mut uq0, uq1) = (
@@ -947,7 +1074,11 @@ pub fn deblock_decoded_picture(
                     let is_mb_edge = edge == 0;
                     let x_edge = px_pair * 16 + edge * 4;
                     for dy in 0..16usize {
-                        let y_in_pair = if is_field { 2 * dy + bot } else { bot * 16 + dy };
+                        let y_in_pair = if is_field {
+                            2 * dy + bot
+                        } else {
+                            bot * 16 + dy
+                        };
                         let fy = py_pair * 32 + y_in_pair;
                         if fy >= h {
                             continue;
@@ -958,7 +1089,8 @@ pub fn deblock_decoded_picture(
                             (q_addr, dy / 4)
                         };
                         let p_mb = &mbs[p_addr];
-                        if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id {
+                        if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id
+                        {
                             continue;
                         }
                         let p_bx = if is_mb_edge { 3 } else { edge - 1 };
@@ -977,7 +1109,11 @@ pub fn deblock_decoded_picture(
                             ((i32::from(p_mb.qp) + i32::from(q_mb.qp) + 1) >> 1).clamp(0, 51);
                         let idx_a = (qp_av + alpha_offset).clamp(0, 51) as usize;
                         let idx_b = (qp_av + beta_offset).clamp(0, 51) as usize;
-                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        let tc0 = if bs < 4 {
+                            TC0_TABLE[idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         let row = fy * w;
                         let mut p = [
                             y[row + x_edge - 1],
@@ -1012,7 +1148,11 @@ pub fn deblock_decoded_picture(
                     if has_chroma && (edge == 0 || edge == 2) {
                         let cx_edge = px_pair * 8 + (edge / 2) * 4;
                         for cdy in 0..8usize {
-                            let cy_in_pair = if is_field { 2 * cdy + bot } else { bot * 8 + cdy };
+                            let cy_in_pair = if is_field {
+                                2 * cdy + bot
+                            } else {
+                                bot * 8 + cdy
+                            };
                             let fcy = py_pair * 16 + cy_in_pair;
                             if fcy >= ch {
                                 continue;
@@ -1056,8 +1196,16 @@ pub fn deblock_decoded_picture(
                             let u_ib = (qpc_u + beta_offset).clamp(0, 51) as usize;
                             let v_ia = (qpc_v + alpha_offset).clamp(0, 51) as usize;
                             let v_ib = (qpc_v + beta_offset).clamp(0, 51) as usize;
-                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
-                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            let u_tc0 = if bs < 4 {
+                                TC0_TABLE[u_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
+                            let v_tc0 = if bs < 4 {
+                                TC0_TABLE[v_ia][(bs - 1) as usize]
+                            } else {
+                                0
+                            };
                             let crow = fcy * cw;
                             let (mut up0, up1, mut uq0, uq1) = (
                                 u[crow + cx_edge - 1],
@@ -1142,7 +1290,11 @@ pub fn deblock_decoded_picture(
                         if bs == 0 {
                             continue;
                         }
-                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        let tc0 = if bs < 4 {
+                            TC0_TABLE[idx_a][(bs - 1) as usize]
+                        } else {
+                            0
+                        };
                         for dx in 0..4usize {
                             let px = px_pair * 16 + blk_x * 4 + dx;
                             let mut p = [
@@ -1210,10 +1362,16 @@ pub fn deblock_decoded_picture(
                                 if bs == 0 {
                                     continue;
                                 }
-                                let u_tc0 =
-                                    if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
-                                let v_tc0 =
-                                    if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                                let u_tc0 = if bs < 4 {
+                                    TC0_TABLE[u_ia][(bs - 1) as usize]
+                                } else {
+                                    0
+                                };
+                                let v_tc0 = if bs < 4 {
+                                    TC0_TABLE[v_ia][(bs - 1) as usize]
+                                } else {
+                                    0
+                                };
                                 for dx in 0..2usize {
                                     let cx = px_pair * 8 + blk_x * 2 + dx;
                                     let (mut up0, up1, mut uq0, uq1) = (
@@ -1279,8 +1437,16 @@ mod tests {
             }
         }
         let info = vec![
-            MbDeblockInfo { is_intra: true, qp: 30, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 30, ..MbDeblockInfo::default() },
+            MbDeblockInfo {
+                is_intra: true,
+                qp: 30,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: true,
+                qp: 30,
+                ..MbDeblockInfo::default()
+            },
         ];
         deblock_frame_yuv420p(&mut y, &mut u, &mut v, w, h, &info, 0, 0);
         assert!(y[15] > 100, "p0 should increase: {}", y[15]);
@@ -1291,10 +1457,30 @@ mod tests {
     #[test]
     fn the_side_data_extraction_maps_the_qp_map_and_the_motion_field() {
         let blocks = [
-            MbDeblockInfo { is_intra: true, qp: 28, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 34, mv_l0: (12, -8), ref_l0: 0, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 31, mv_l0: (0, 0), ref_l0: 1, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 22, ..MbDeblockInfo::default() },
+            MbDeblockInfo {
+                is_intra: true,
+                qp: 28,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 34,
+                mv_l0: (12, -8),
+                ref_l0: 0,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 31,
+                mv_l0: (0, 0),
+                ref_l0: 1,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: true,
+                qp: 22,
+                ..MbDeblockInfo::default()
+            },
         ];
         let side = extract_side_data(32, 32, 16, 16, &blocks);
         assert_eq!((side.block_w, side.block_h), (16, 16));
@@ -1319,9 +1505,23 @@ mod tests {
         // past the picture edge the same way, and the blocks past the end
         // of the record list take the empty record.
         let blocks = [
-            MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (4, 4), ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: true, qp: 26, ..MbDeblockInfo::default() },
-            MbDeblockInfo { is_intra: false, qp: 33, mv_l0: (-4, 0), ..MbDeblockInfo::default() },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 30,
+                mv_l0: (4, 4),
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: true,
+                qp: 26,
+                ..MbDeblockInfo::default()
+            },
+            MbDeblockInfo {
+                is_intra: false,
+                qp: 33,
+                mv_l0: (-4, 0),
+                ..MbDeblockInfo::default()
+            },
             MbDeblockInfo::default(),
         ];
         let side = extract_side_data(80, 48, 32, 32, &blocks);
@@ -1329,7 +1529,11 @@ mod tests {
         assert_eq!(side.qp, vec![30, 26, 33, 0, 0, 0]);
         assert_eq!(side.mv_at(31, 0), (4, 4));
         assert_eq!(side.qp_at(65, 0), 33);
-        assert_eq!(side.qp_at(79, 47), 0, "the missing record fills the last block");
+        assert_eq!(
+            side.qp_at(79, 47),
+            0,
+            "the missing record fills the last block"
+        );
         assert!(side.intra_at(32, 0));
     }
 }

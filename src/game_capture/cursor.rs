@@ -7,9 +7,8 @@
 
 /// The arrow bitmap as row masks, sixteen bits per row, twenty-four rows.
 const ARROW_ROWS: &[u16; 24] = &[
-    0x8000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8040, 0x8020, 0x8010, 0x8008,
-    0x8004, 0x8002, 0xC001, 0xF000, 0xFC00, 0xFE00, 0xFF00, 0x3F80, 0x07C0, 0x01E0, 0x00F0,
-    0x0078, 0x0030,
+    0x8000, 0x9000, 0x8800, 0x8400, 0x8200, 0x8100, 0x8080, 0x8040, 0x8020, 0x8010, 0x8008, 0x8004,
+    0x8002, 0xC001, 0xF000, 0xFC00, 0xFE00, 0xFF00, 0x3F80, 0x07C0, 0x01E0, 0x00F0, 0x0078, 0x0030,
 ];
 
 /// Draw the pointer with its hot spot at `(x, y)` inside the frame.
@@ -66,7 +65,10 @@ mod tests {
     fn a_pointer_inside_the_frame_is_drawn() {
         let mut frame = crate::screen_capture::frame::Frame::new(64, 64, 0);
         draw(&mut frame, 4, 4);
-        assert!(frame.bgra.windows(4).any(|pixel| pixel == [245, 245, 245, 255]));
+        assert!(frame
+            .bgra
+            .windows(4)
+            .any(|pixel| pixel == [245, 245, 245, 255]));
         assert!(frame.bgra.windows(4).any(|pixel| pixel == [8, 8, 8, 255]));
     }
 

@@ -95,9 +95,7 @@ pub fn profile(path: &Path) -> R<Profile> {
         }
         SourceKind::Avi => profile_container(path, super::containers::probe_avi(path)?),
         SourceKind::Asf => profile_container(path, super::containers::probe_asf(path)?),
-        SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => {
-            profile_elementary(path)
-        }
+        SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => profile_elementary(path),
         SourceKind::TransportStream => {
             let (info, audio_count, sub_count) = source::probe_transport_detail(path)?;
             let duration = if info.ticks > 0 {
@@ -345,10 +343,7 @@ fn profile_mp4(path: &Path) -> R<Profile> {
                 profile.video = video_name(track.codec.as_bytes());
                 profile.format = picture_format(&track.codec, &track.avcc_record);
                 profile.interlaced = read_sequence_interlaced(&track.avcc_record).unwrap_or(false);
-                profile.frame_rate = Some((
-                    track.timescale / track.sample_delta.max(1),
-                    1,
-                ));
+                profile.frame_rate = Some((track.timescale / track.sample_delta.max(1), 1));
                 if let Some((colour, aspect)) = video_colour(&mut file, moov)? {
                     profile.colour = colour;
                     profile.pixel_aspect = aspect;
@@ -449,7 +444,9 @@ fn movie_duration(file: &mut File, mvhd: &Box) -> R<Option<f64>> {
         }
         (
             u32::from_be_bytes(body[12..16].try_into().unwrap_or([0; 4])),
-            u64::from(u32::from_be_bytes(body[16..20].try_into().unwrap_or([0; 4]))),
+            u64::from(u32::from_be_bytes(
+                body[16..20].try_into().unwrap_or([0; 4]),
+            )),
         )
     };
     if timescale == 0 {
@@ -591,10 +588,7 @@ fn read_sequence_depth(avcc: &[u8]) -> R<u32> {
     reader.byte()?;
     reader.byte()?;
     reader.ue()?;
-    if matches!(
-        profile,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128
-    ) {
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
         let chroma = reader.ue()?;
         if chroma == 3 {
             reader.bit()?;
@@ -620,10 +614,7 @@ fn read_sequence_interlaced(avcc: &[u8]) -> R<bool> {
     reader.byte()?;
     reader.byte()?;
     reader.ue()?;
-    if matches!(
-        profile,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128
-    ) {
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
         let chroma = reader.ue()?;
         if chroma == 3 {
             reader.bit()?;
@@ -747,7 +738,13 @@ mod tests {
         writer.set_video_config(vec![
             1, 66, 0xC0, 42, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xC0, 0x1F, 1, 0, 0, 0xF0,
         ]);
-        writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
+        writer.add_audio(AudioTrackSpec::aac(
+            "Stereo",
+            *b"eng",
+            48_000,
+            2,
+            [0x11, 0x90],
+        ));
         writer.finish().expect("finish");
 
         let profile = profile(&path).expect("profile");

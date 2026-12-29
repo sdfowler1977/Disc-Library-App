@@ -147,7 +147,10 @@ impl Config {
     }
     pub fn validate(&self) -> R<()> {
         if self.queen && (!matches!(self.height, 1080 | 2160) || self.remote || self.detail) {
-            return Err("Choose 1080p or 4K for the AI DVD mode and disable other enhancement modes.".into());
+            return Err(
+                "Choose 1080p or 4K for the AI DVD mode and disable other enhancement modes."
+                    .into(),
+            );
         }
         if self.dest.is_empty() || !Path::new(&self.dest).is_absolute() {
             return Err("Choose a movie folder first".into());
@@ -202,7 +205,11 @@ pub(crate) fn drive_title(root: &Path, label: &str, drive: &Drive) -> String {
     }
     if drive.kind == "DVD" {
         if let Some(names) = crate::disc_optical::ifo::read_dvd_text_names(root) {
-            for text in names.disc.into_iter().chain(names.titles.into_iter().flatten()) {
+            for text in names
+                .disc
+                .into_iter()
+                .chain(names.titles.into_iter().flatten())
+            {
                 let title = clean(&text);
                 if !title.is_empty() && !crate::disc_identity::reads_generic(&title) {
                     return title;
@@ -276,7 +283,8 @@ pub struct ExistingCopyAudit {
 impl ExistingCopyAudit {
     pub fn duplicate_message(&self) -> String {
         if self.is_dir {
-            return "Existing title or folder preserved. Rename or Save side-by-side to keep both.".into();
+            return "Existing title or folder preserved. Rename or Save side-by-side to keep both."
+                .into();
         }
         if let Some(reason) = &self.upgrade_or_defect_reason {
             return format!(
@@ -445,7 +453,7 @@ pub struct Job {
     pub expected: u64,
     pub remote_id: String,
     pub donor: Option<PathBuf>,
-    pub program: Option<(usize,usize)>,
+    pub program: Option<(usize, usize)>,
     pub duplicate_resolution: DuplicateResolution,
 }
 impl Job {
@@ -462,10 +470,10 @@ impl Job {
         };
         Self {
             id: id(),
-            name: if d
-                .as_ref()
-                .is_some_and(|drive| drive.key == "abed7703-ALICE_IN_WONDERLAND" || (cfg!(target_os="linux") && drive.label=="ALICE_IN_WONDERLAND"))
-                && lookup(&label) == guess(&label)
+            name: if d.as_ref().is_some_and(|drive| {
+                drive.key == "abed7703-ALICE_IN_WONDERLAND"
+                    || (cfg!(target_os = "linux") && drive.label == "ALICE_IN_WONDERLAND")
+            }) && lookup(&label) == guess(&label)
             {
                 "Alice in Wonderland (1951)".into()
             } else if let Some(drive) = d.as_ref() {
@@ -484,17 +492,30 @@ impl Job {
     // Keep the original job details. Never dismiss a failed edition, a
     // partially read movie, or a failure on a different volume.
     pub fn resolved_menu<'a>(&self, jobs: &'a [Job]) -> Option<&'a Job> {
-        if self.phase != "Needs selection" && (self.phase != "Attention" || !(self.note.starts_with("Menu action did not open")
-            || self.note.starts_with("Play did not select a feature"))) { return None; }
+        if self.phase != "Needs selection"
+            && (self.phase != "Attention"
+                || !(self.note.starts_with("Menu action did not open")
+                    || self.note.starts_with("Play did not select a feature")))
+        {
+            return None;
+        }
         let disc = self.drive.as_ref()?;
-        if disc.key.is_empty() || disc.kind != "DVD" { return None; }
+        if disc.key.is_empty() || disc.kind != "DVD" {
+            return None;
+        }
         let stamp = |id: &str| id.split('-').next()?.parse::<u128>().ok();
         let failed = stamp(&self.id)?;
-        jobs.iter().find(|j| j.phase == "Saved" && stamp(&j.id).is_some_and(|t| t > failed)
-            && j.drive.as_ref().is_some_and(|d| d.key == disc.key && d.kind == disc.kind))
+        jobs.iter().find(|j| {
+            j.phase == "Saved"
+                && stamp(&j.id).is_some_and(|t| t > failed)
+                && j.drive
+                    .as_ref()
+                    .is_some_and(|d| d.key == disc.key && d.kind == disc.kind)
+        })
     }
     pub fn needs_review(&self, jobs: &[Job]) -> bool {
-        !self.active() && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
+        !self.active()
+            && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
             && self.resolved_menu(jobs).is_none()
     }
     pub fn active(&self) -> bool {
@@ -515,8 +536,12 @@ impl Job {
         )
     }
     pub fn local(&self) -> PathBuf {
-        let root=home().join("cache").join(&self.id);
-        if let Some((i,_))=self.program{root.join("programs").join(i.to_string())}else{root}
+        let root = home().join("cache").join(&self.id);
+        if let Some((i, _)) = self.program {
+            root.join("programs").join(i.to_string())
+        } else {
+            root
+        }
     }
     pub fn title(&self) -> String {
         if self.name.is_empty() {
@@ -530,7 +555,9 @@ impl Job {
         }
     }
     pub fn playable(&self) -> PathBuf {
-        if let Some(p)=self.recovery_preview(){return p}
+        if let Some(p) = self.recovery_preview() {
+            return p;
+        }
         if !self.saved.as_os_str().is_empty() {
             return self.saved.clone();
         }
@@ -546,13 +573,17 @@ impl Job {
     fn check(&self) -> R<()> {
         while !self.stop.load(Ordering::Relaxed) {
             if !self.worker.is_empty() {
-                if self.signal("stop").exists() {return Err("Stopped by user".into())}
+                if self.signal("stop").exists() {
+                    return Err("Stopped by user".into());
+                }
                 if self.signal("pause").exists() {
                     thread::sleep(Duration::from_millis(200));
                     continue;
                 }
             }
-            if !self.paused.load(Ordering::Relaxed) {break;}
+            if !self.paused.load(Ordering::Relaxed) {
+                break;
+            }
             thread::sleep(Duration::from_millis(100))
         }
         if self.stop.load(Ordering::Relaxed) {
@@ -588,22 +619,24 @@ impl Job {
     }
     fn event(&mut self, tx: &Sender<Job>, phase: &str, pct: f32, note: &str) {
         let transition = phase != self.phase;
-        if transition {crate::reliability::phase(self,phase,note);}
+        if transition {
+            crate::reliability::phase(self, phase, note);
+        }
         self.phase = phase.into();
         self.pct = pct;
         self.note = note.into();
-        if let Some((idx,total))=self.program{
-            if self.active(){
-                let mut progress=self.clone();
-                progress.note=format!("{idx}/{total}  ·  {}  ·  {note}",self.name);
-                progress.program=None;
+        if let Some((idx, total)) = self.program {
+            if self.active() {
+                let mut progress = self.clone();
+                progress.note = format!("{idx}/{total}  ·  {}  ·  {note}", self.name);
+                progress.program = None;
                 progress.publish_status(transition);
-                let _=tx.send(progress);
+                let _ = tx.send(progress);
             }
             return;
         }
         self.publish_status(transition);
-        crate::reliability::progress(self,transition);
+        crate::reliability::progress(self, transition);
         if transition && self.drive.is_some() && !self.id.is_empty() {
             // Append small stage records separately from the current job.
             // A subsequent retry must not erase the previous failure.
@@ -611,8 +644,11 @@ impl Job {
                 "phase": phase, "message": note,
                 "time": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
             });
-            if let Ok(mut history) = fs::OpenOptions::new().create(true).append(true)
-                .open(self.local().join("stages.jsonl")) {
+            if let Ok(mut history) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.local().join("stages.jsonl"))
+            {
                 let _ = writeln!(history, "{record}");
             }
         }
@@ -621,11 +657,11 @@ impl Job {
     pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
         thread::spawn(move || {
             let _owner = match self.own_job() {
-                Ok(v)=>v,
-                Err(e)=>{
-                    self.phase="Attention".into();
-                    self.note=e;
-                    let _=tx.send(background_job(&self.local()).unwrap_or(self));
+                Ok(v) => v,
+                Err(e) => {
+                    self.phase = "Attention".into();
+                    self.note = e;
+                    let _ = tx.send(background_job(&self.local()).unwrap_or(self));
                     return;
                 }
             };
@@ -635,16 +671,21 @@ impl Job {
                 let _ = tx.send(done);
                 return;
             }
-            crate::reliability::begin(&mut self,&cfg,approve);
+            crate::reliability::begin(&mut self, &cfg, approve);
             // Record the attempt before any drive, network, or engine access.
             if let Err(e) = self.persist() {
-                self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
+                self.event(
+                    &tx,
+                    "Attention",
+                    0.,
+                    &format!("Cannot write local job history. {e}"),
+                );
                 crate::reliability::finish(&self);
                 return;
             }
             let outcome = self.run(&tx, &cfg, approve);
             if let Err(e) = outcome {
-                let phase = if self.check().is_err() || e=="DVD menu cancelled" {
+                let phase = if self.check().is_err() || e == "DVD menu cancelled" {
                     "Stopped"
                 } else if e.contains("-2147286263") || e.contains("Protected") {
                     "Needs file"
@@ -661,10 +702,15 @@ impl Job {
                     &e
                 };
                 let idle;
-                let msg=if phase=="Attention" && msg.starts_with("Incomplete DVD") && self.recovery_preview_path().is_some(){
-                    idle=format!("{msg} Safe to eject.");
+                let msg = if phase == "Attention"
+                    && msg.starts_with("Incomplete DVD")
+                    && self.recovery_preview_path().is_some()
+                {
+                    idle = format!("{msg} Safe to eject.");
                     &idle
-                }else{msg};
+                } else {
+                    msg
+                };
                 self.event(&tx, phase, 0.0, msg)
             }
             let _ = self.persist();
@@ -675,33 +721,52 @@ impl Job {
     }
     fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
         self.check()?;
-        if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
-            return self.restore_sound(tx,cfg,&d);
+        if let Some(d) = self.drive.clone().filter(|d| {
+            self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)
+        }) {
+            return self.restore_sound(tx, cfg, &d);
         }
-        if self.trigger=="auto" && !self.manual.load(Ordering::Relaxed) && self.donor.is_none()
-            && self.ready.as_os_str().is_empty() {
-            if let Some(d)=self.drive.clone().filter(|d|crate::playback::bonus_disc(d)) {
+        if self.trigger == "auto"
+            && !self.manual.load(Ordering::Relaxed)
+            && self.donor.is_none()
+            && self.ready.as_os_str().is_empty()
+        {
+            if let Some(d) = self
+                .drive
+                .clone()
+                .filter(|d| crate::playback::bonus_disc(d))
+            {
                 self.check()?;
                 if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
-                    let mut note="Insert the movie disc. This DVD contains special features.";
+                    let mut note = "Insert the movie disc. This DVD contains special features.";
                     if cfg.eject {
-                        let result=release_disc(&d);
-                        crate::reliability::step(self,result,"");
-                        if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                        let result = release_disc(&d);
+                        crate::reliability::step(self, result, "");
+                        if matches!(result, "eject_busy" | "eject_failed") {
+                            note = "Bonus DVD. Eject it and insert the movie disc.";
+                        }
                     }
-                    self.event(tx,"Bonus disc",0.,note);
-                    return Ok(())
+                    self.event(tx, "Bonus disc", 0., note);
+                    return Ok(());
                 }
             }
         }
-        if let Some(folder)=self.donor.take(){
-            self.repair_from_folder(tx,cfg,&folder)?;
+        if let Some(folder) = self.donor.take() {
+            self.repair_from_folder(tx, cfg, &folder)?;
             if cfg.queen {
-                let drive=self.drive.as_ref().ok_or("Missing original disc identity")?;
-                if self.reusable_dvd(cfg,drive).is_none(){return Err("Repaired source did not match job settings".into())}
+                let drive = self
+                    .drive
+                    .as_ref()
+                    .ok_or("Missing original disc identity")?;
+                if self.reusable_dvd(cfg, drive).is_none() {
+                    return Err("Repaired source did not match job settings".into());
+                }
             }
         }
-        if cfg.queen && self.drive.as_ref().is_some_and(|d|d.kind=="DVD") && self.ready.as_os_str().is_empty() {
+        if cfg.queen
+            && self.drive.as_ref().is_some_and(|d| d.kind == "DVD")
+            && self.ready.as_os_str().is_empty()
+        {
             return self.queen_dvd(tx, cfg);
         }
         if self.ready.as_os_str().is_empty() {
@@ -741,7 +806,7 @@ impl Job {
                 return Err("Enter a valid movie title".into());
             }
             cfg.validate()?;
-            self.check_destination(tx,cfg)?;
+            self.check_destination(tx, cfg)?;
             if is_disc {
                 self.event(tx, "Queued", 0.0, "Waiting for the disc reader");
                 let _permit = READER.lock().map_err(|_| "Drive worker interrupted")?;
@@ -756,9 +821,9 @@ impl Job {
                 let p = self.local().join(format!("source-{}.{}", id(), t.ext));
                 self.event(tx, "Reading", 0.0, &t.summary());
                 let mut last = Instant::now();
-                let pending=t.ext=="vob" && self.local().join("recovery").is_dir();
+                let pending = t.ext == "vob" && self.local().join("recovery").is_dir();
                 if pending {
-                    self.standard_recovery(tx,&t,&p)?;
+                    self.standard_recovery(tx, &t, &p)?;
                 } else if let Err(e) = stage(&t, &p, |f, n| {
                     self.check()?;
                     if last.elapsed().as_millis() > 200 {
@@ -767,15 +832,24 @@ impl Job {
                     }
                     Ok(())
                 }) {
-                    if t.ext=="vob" && e.starts_with("Read failed") {
+                    if t.ext == "vob" && e.starts_with("Read failed") {
                         self.check()?;
-                        if self.drive.as_ref().is_some_and(|d|!drives().contains(d)){return Err("Disc changed during recovery".into())}
-                        let prefix=self.local().join("prefix-current.part");
-                        let key=self.drive.as_ref().map(|d|d.key.as_str()).unwrap_or("folder");
-                        save(&self.local().join("prefix.id"),&recovery::fingerprint(&t,key)?)?;
-                        fs::rename(&p,&prefix).msg()?;
-                        self.standard_recovery(tx,&t,&p)?;
-                        let _=fs::remove_file(prefix);
+                        if self.drive.as_ref().is_some_and(|d| !drives().contains(d)) {
+                            return Err("Disc changed during recovery".into());
+                        }
+                        let prefix = self.local().join("prefix-current.part");
+                        let key = self
+                            .drive
+                            .as_ref()
+                            .map(|d| d.key.as_str())
+                            .unwrap_or("folder");
+                        save(
+                            &self.local().join("prefix.id"),
+                            &recovery::fingerprint(&t, key)?,
+                        )?;
+                        fs::rename(&p, &prefix).msg()?;
+                        self.standard_recovery(tx, &t, &p)?;
+                        let _ = fs::remove_file(prefix);
                     } else {
                         let _ = fs::remove_file(&p);
                         return Err(e);
@@ -793,7 +867,7 @@ impl Job {
         if self.name.is_empty() {
             return Err("Enter a movie name".into());
         }
-        self.check_destination(tx,cfg)?;
+        self.check_destination(tx, cfg)?;
         self.persist()?;
         let dir = self.local();
         let guided = self.trigger == "guided_digitize";
@@ -803,13 +877,18 @@ impl Job {
             crate::planner::pipeline_steps(None)?
         };
         let editing = steps.as_array().is_some_and(|s| !s.is_empty());
-        if !guided && !editing && self.preserve_source(tx,cfg,&dir)? {
+        if !guided && !editing && self.preserve_source(tx, cfg, &dir)? {
             self.clean_recovery();
-            if self.source!=self.ready && self.ready.parent()==Some(&dir) &&
-                self.ready.file_name().is_some_and(|n|n.to_string_lossy().starts_with("source-")){
-                let _=fs::remove_file(&self.ready);
+            if self.source != self.ready
+                && self.ready.parent() == Some(&dir)
+                && self
+                    .ready
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("source-"))
+            {
+                let _ = fs::remove_file(&self.ready);
             }
-            return Ok(())
+            return Ok(());
         }
         let mut local = dir.join(format!("render-{}.mp4", id()));
         let stamp = self.ready.metadata().msg()?;
@@ -830,7 +909,8 @@ impl Job {
         let match_key = rows.next() == Some(key.as_str());
         let name = rows.next().unwrap_or("");
         let cached = dir.join(name);
-        let resume = !editing && match_key
+        let resume = !editing
+            && match_key
             && name.starts_with("render-")
             && name.ends_with(".mp4")
             && name
@@ -862,7 +942,9 @@ impl Job {
             self.check()?;
             info = media::probe(&path)?;
             Some(working)
-        } else { None };
+        } else {
+            None
+        };
         let effective_height = effective_target_height(&info, cfg.height);
         let h = if cfg.remote { 0 } else { effective_height };
         self.event(
@@ -880,10 +962,7 @@ impl Job {
             let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
                 platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
                 format: crate::hw_encoder_tuning::PictureFormat::from_rational(
-                    target.0,
-                    target.1,
-                    info.fps.0,
-                    info.fps.1,
+                    target.0, target.1, info.fps.0, info.fps.1,
                 ),
                 step: crate::hw_encoder_tuning::RateStep::from_index(cfg.quality.rate_id)
                     .unwrap_or_default(),
@@ -899,7 +978,9 @@ impl Job {
                     .saturating_mul(plan.reservation_bitrate_kbps() as u64 * 140 + 100_000),
             )?;
             let mut note = String::new();
-            let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
+            let input = edited
+                .as_ref()
+                .map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
             let in_process = guided || cfg!(not(windows)) || cfg.quality.cleanup();
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
@@ -922,8 +1003,15 @@ impl Job {
                 };
                 let result = if guided {
                     crate::quality::encode_using(
-                        &input, &local, &info, effective_height, cfg.quality, cfg.detail,
-                        None, &mut notify, crate::guided::encode_dvd,
+                        &input,
+                        &local,
+                        &info,
+                        effective_height,
+                        cfg.quality,
+                        cfg.detail,
+                        None,
+                        &mut notify,
+                        crate::guided::encode_dvd,
                     )
                 } else if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
@@ -964,16 +1052,18 @@ impl Job {
                     }
                 }
             }
-            if !editing { save(
-                &receipt,
-                &format!(
-                    "{}\n{}\n{}\n{}",
-                    key,
-                    local.file_name().unwrap().to_string_lossy(),
-                    local.metadata().msg()?.len(),
-                    note
-                ),
-            )?; }
+            if !editing {
+                save(
+                    &receipt,
+                    &format!(
+                        "{}\n{}\n{}\n{}",
+                        key,
+                        local.file_name().unwrap().to_string_lossy(),
+                        local.metadata().msg()?.len(),
+                        note
+                    ),
+                )?;
+            }
             note
         };
         self.check()?;
@@ -1035,7 +1125,8 @@ impl Job {
                     expected,
                     "realesrgan",
                     &cfg.device,
-                    (cfg.quality!=Default::default()).then_some((cfg.quality.rate(),cfg.quality.texture())),
+                    (cfg.quality != Default::default())
+                        .then_some((cfg.quality.rate(), cfg.quality.texture())),
                     |phase, f, n| {
                         if phase != "Waiting" {
                             self.check()?
@@ -1117,7 +1208,9 @@ impl Job {
             let _ = fs::remove_file(mkv_path);
         }
         let _ = fs::remove_file(local);
-        if !editing { let _ = fs::remove_file(receipt); }
+        if !editing {
+            let _ = fs::remove_file(receipt);
+        }
         Ok(())
     }
     pub(crate) fn deliver(
@@ -1129,16 +1222,21 @@ impl Job {
     ) -> R<()> {
         for n in 0..=3 {
             self.check()?;
-            match self.deliver_once(tx,cfg,src,msg) {
-                Err(e) if n<3 && self.drive.is_some() && self.saved.as_os_str().is_empty() && temporary_destination(&e) => {
-                    self.wait_destination(tx,n,&e)?;
+            match self.deliver_once(tx, cfg, src, msg) {
+                Err(e)
+                    if n < 3
+                        && self.drive.is_some()
+                        && self.saved.as_os_str().is_empty()
+                        && temporary_destination(&e) =>
+                {
+                    self.wait_destination(tx, n, &e)?;
                 }
-                result=>return result
+                result => return result,
             }
         }
         unreachable!()
     }
-    fn deliver_once(&mut self, tx:&Sender<Job>,cfg:&Config,src:&Path,msg:&str)->R<()>{
+    fn deliver_once(&mut self, tx: &Sender<Job>, cfg: &Config, src: &Path, msg: &str) -> R<()> {
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
@@ -1194,26 +1292,34 @@ impl Job {
         } else {
             msg.to_owned()
         };
-        if self.trigger!="episode" {
-            match crate::library::on_save(Path::new(&cfg.dest),&self.saved){
-                Ok(Some(p))=>self.saved=p,
-                Ok(None)=>(),
-                Err(e)=>{note.push_str(" · Library review needed");crate::reliability::step(self,"organize_pending",&e);}
+        if self.trigger != "episode" {
+            match crate::library::on_save(Path::new(&cfg.dest), &self.saved) {
+                Ok(Some(p)) => self.saved = p,
+                Ok(None) => (),
+                Err(e) => {
+                    note.push_str(" · Library review needed");
+                    crate::reliability::step(self, "organize_pending", &e);
+                }
             }
         }
-        if let Some(d)=self.drive.clone().filter(|_|cfg.eject) {
+        if let Some(d) = self.drive.clone().filter(|_| cfg.eject) {
             // Record publication before invoking an OS tray command. An
             // interruption during ejection must never resubmit the movie.
-            let mut receipt=self.clone();
-            receipt.phase="Saved".into();
-            receipt.note=msg.to_owned();
+            let mut receipt = self.clone();
+            receipt.phase = "Saved".into();
+            receipt.note = msg.to_owned();
             receipt.persist()?;
             // Keep this drive occupied until the verified save and tray check
             // are both finished. The next insertion must get its own job.
-            self.event(tx,"Saving",1.,"Movie verified · Ejecting the original disc");
-            let result=release_disc(&d);
-            crate::reliability::step(self,result,"");
-            if matches!(result,"eject_failed"|"eject_busy"){
+            self.event(
+                tx,
+                "Saving",
+                1.,
+                "Movie verified · Ejecting the original disc",
+            );
+            let result = release_disc(&d);
+            crate::reliability::step(self, result, "");
+            if matches!(result, "eject_failed" | "eject_busy") {
                 note.push_str(" · Saved. Please check the drive tray.");
             }
         }
@@ -1223,21 +1329,21 @@ impl Job {
     }
 }
 static READER: Mutex<()> = Mutex::new(());
-#[path="recovery.rs"]
+#[path = "recovery.rs"]
 mod recovery;
-pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
+pub(crate) use recovery::{check_sector_receipt, verify_sector_bytes};
 include!("dvd_queue.rs");
 include!("english_repair.rs");
 #[cfg(test)]
-#[path="english_repair_tests.rs"]
+#[path = "english_repair_tests.rs"]
 mod english_repair_tests;
 include!("batch.rs");
 include!("preserve.rs");
-#[cfg(test)]
-#[path="library_tests.rs"]
-mod library_tests;
-#[path="chapter_rescue.rs"]
+#[path = "chapter_rescue.rs"]
 mod chapter_rescue;
+#[cfg(test)]
+#[path = "library_tests.rs"]
+mod library_tests;
 pub use chapter_rescue::resume_chapters;
 include!("job_status.rs");
 fn read_job(dir: &Path) -> Option<Job> {
@@ -1271,21 +1377,27 @@ fn read_job(dir: &Path) -> Option<Job> {
             kind: next(),
         });
     }
-    if j.phase.is_empty() { return None; }
+    if j.phase.is_empty() {
+        return None;
+    }
     if j.phase == "Saved" {
-        if !j.saved.is_absolute() { return None; }
+        if !j.saved.is_absolute() {
+            return None;
+        }
         j.pct = 1.0;
     }
     Some(j)
 }
-pub(crate) fn moved(from:&Path,to:&Path){
-    if let Ok(entries)=fs::read_dir(home().join("cache")){
-        for entry in entries.flatten(){
-            if let Some(mut j)=saved_job(&entry.path()).filter(|j| j.saved==from){
-                j.saved=to.into();
-                if let Err(e)=j.persist(){eprintln!("Updating movie history: {e}")}
+pub(crate) fn moved(from: &Path, to: &Path) {
+    if let Ok(entries) = fs::read_dir(home().join("cache")) {
+        for entry in entries.flatten() {
+            if let Some(mut j) = saved_job(&entry.path()).filter(|j| j.saved == from) {
+                j.saved = to.into();
+                if let Err(e) = j.persist() {
+                    eprintln!("Updating movie history: {e}")
+                }
             }
-            relocate_batch(&entry.path(),from,to);
+            relocate_batch(&entry.path(), from, to);
         }
     }
 }
@@ -1294,36 +1406,61 @@ fn saved_job(dir: &Path) -> Option<Job> {
 }
 // Reconcile successful saves from another worker without resetting live jobs,
 // in-memory review choices or the pause/cancel flags of a running conversion.
-pub fn sync_saved(jobs:&mut Vec<Job>)->bool {
-    let mut changed=false;
-    let known: std::collections::HashMap<_,_> = jobs.iter().enumerate()
-        .map(|(i,j)| (j.id.clone(),i)).collect();
-    let Ok(entries)=fs::read_dir(home().join("cache")) else {return false;};
-    for entry in entries.flatten(){
-        let key=entry.file_name();
-        let Some(id)=key.to_str() else {continue};
-        let previous=known.get(id).copied();
-        if previous.is_some_and(|i| jobs[i].active() && !jobs[i].external){continue;}
-        if let Some(i)=previous.filter(|&i|jobs[i].phase=="Saved"){
-            if let Some(sample)=saved_job(&entry.path()).filter(|j|j.saved!=jobs[i].saved){
-                jobs[i].saved=sample.saved;changed=true;
+pub fn sync_saved(jobs: &mut Vec<Job>) -> bool {
+    let mut changed = false;
+    let known: std::collections::HashMap<_, _> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| (j.id.clone(), i))
+        .collect();
+    let Ok(entries) = fs::read_dir(home().join("cache")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let key = entry.file_name();
+        let Some(id) = key.to_str() else { continue };
+        let previous = known.get(id).copied();
+        if previous.is_some_and(|i| jobs[i].active() && !jobs[i].external) {
+            continue;
+        }
+        if let Some(i) = previous.filter(|&i| jobs[i].phase == "Saved") {
+            if let Some(sample) = saved_job(&entry.path()).filter(|j| j.saved != jobs[i].saved) {
+                jobs[i].saved = sample.saved;
+                changed = true;
             }
             continue;
         }
-        let dir=entry.path();
-        let result=saved_job(&dir).or_else(||background_job(&dir)).or_else(||{
-            if !previous.is_some_and(|i|jobs[i].external){return None;}
-            let mut stopped=read_job(&dir)?;
-            if stopped.active(){stopped.phase="Stopped".into();stopped.note="Background worker exited. Retry to resume.".into();}
-            Some(stopped)
-        });
-        if let Some(done)=result {
-            if let Some(i)=previous{
-                if jobs[i].external && done.external && jobs[i].phase==done.phase && jobs[i].note==done.note
-                    && jobs[i].pct==done.pct && jobs[i].worker==done.worker && jobs[i].paused.load(Ordering::Relaxed)==done.paused.load(Ordering::Relaxed) { continue; }
-                jobs[i]=done;
-            }else{jobs.push(done);}
-            changed=true;
+        let dir = entry.path();
+        let result = saved_job(&dir)
+            .or_else(|| background_job(&dir))
+            .or_else(|| {
+                if !previous.is_some_and(|i| jobs[i].external) {
+                    return None;
+                }
+                let mut stopped = read_job(&dir)?;
+                if stopped.active() {
+                    stopped.phase = "Stopped".into();
+                    stopped.note = "Background worker exited. Retry to resume.".into();
+                }
+                Some(stopped)
+            });
+        if let Some(done) = result {
+            if let Some(i) = previous {
+                if jobs[i].external
+                    && done.external
+                    && jobs[i].phase == done.phase
+                    && jobs[i].note == done.note
+                    && jobs[i].pct == done.pct
+                    && jobs[i].worker == done.worker
+                    && jobs[i].paused.load(Ordering::Relaxed) == done.paused.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                jobs[i] = done;
+            } else {
+                jobs.push(done);
+            }
+            changed = true;
         }
     }
     changed
@@ -1333,18 +1470,28 @@ pub fn history() -> Vec<Job> {
     if let Ok(entries) = fs::read_dir(home().join("cache")) {
         for entry in entries.flatten() {
             if let Some(mut j) = read_job(&entry.path()) {
-                if j.phase!="Saved" {
-                    if let Some(active)=background_job(&entry.path()){out.push(active);continue;}
+                if j.phase != "Saved" {
+                    if let Some(active) = background_job(&entry.path()) {
+                        out.push(active);
+                        continue;
+                    }
                 }
                 if j.active() {
                     j.phase = "Stopped".into();
                     j.note = "Interrupted. Retry to resume from the last complete step.".into()
                 }
-                if matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped")
-                    && (j.note == "Reinsert the original DVD" || j.note == "Stopped by user"
-                        || j.note.starts_with("Title duration mismatch"))
+                if matches!(
+                    j.phase.as_str(),
+                    "Attention" | "Needs selection" | "Stopped"
+                ) && (j.note == "Reinsert the original DVD"
+                    || j.note == "Stopped by user"
+                    || j.note.starts_with("Title duration mismatch"))
                 {
-                    if let Some(reason) = j.drive.as_ref().and_then(|d| last_read_problem(&entry.path(), d)) {
+                    if let Some(reason) = j
+                        .drive
+                        .as_ref()
+                        .and_then(|d| last_read_problem(&entry.path(), d))
+                    {
                         j.note = reason;
                     }
                 }
@@ -1485,7 +1632,10 @@ pub fn sync_folder_saved(jobs: &mut Vec<Job>, dest: &Path) -> bool {
     // Deduplicate existing Saved entries pointing to the same file path,
     // preferring richer cached jobs over folder-only placeholders.
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for j in jobs.iter().filter(|j| j.phase == "Saved" && !j.id.starts_with("folder:")) {
+    for j in jobs
+        .iter()
+        .filter(|j| j.phase == "Saved" && !j.id.starts_with("folder:"))
+    {
         if !j.saved.as_os_str().is_empty() {
             seen_paths.insert(normalize_media_key(&j.saved));
         }
@@ -1605,7 +1755,10 @@ fn preflight_for_job(
         match mode {
             DuplicateResolution::ReplaceExisting => {
                 if existing.is_dir() {
-                    return Err("Existing folder preserved. Rename or Save side-by-side to keep both.".into());
+                    return Err(
+                        "Existing folder preserved. Rename or Save side-by-side to keep both."
+                            .into(),
+                    );
                 }
                 return Ok((root.join(format!("{name}.{ext}")), Some(existing)));
             }
@@ -1639,7 +1792,11 @@ fn transfer(src: &Path, dst: &Path, f: impl FnMut(f32) -> R<()>) -> R<()> {
     result
 }
 fn copy_and_verify(
-    src: &Path, dst: &Path, mut a: File, mut b: File, len: u64,
+    src: &Path,
+    dst: &Path,
+    mut a: File,
+    mut b: File,
+    len: u64,
     mut f: impl FnMut(f32) -> R<()>,
 ) -> R<()> {
     let mut block = vec![0; 2 * 1024 * 1024];
@@ -1675,7 +1832,7 @@ fn copy_and_verify(
     Ok(())
 }
 
-#[cfg(target_os="linux")]
+#[cfg(target_os = "linux")]
 include!("linux_fs.rs");
 #[cfg(windows)]
 pub(crate) fn publish(part: &Path, end: &Path) -> R<()> {
@@ -1705,7 +1862,10 @@ mod movie_delivery_tests {
         assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
         let root = home().join(id());
         fs::create_dir_all(&root).unwrap();
-        let cfg = Config { dest: root.display().to_string(), ..Config::load() };
+        let cfg = Config {
+            dest: root.display().to_string(),
+            ..Config::load()
+        };
         let src = home().join(format!("{}.mp4", id()));
         fs::write(&src, b"complete movie").unwrap();
         let mut j = Job::new(src.clone(), None);
@@ -1761,15 +1921,23 @@ mod movie_delivery_tests {
         );
 
         // 2. SaveSideBySide picks clean "(AI 1080p)" and then "(Copy 2)" without touching original.
-        let (s1, rep1) =
-            preflight_for_job(&cfg, "Book Of Life", "mp4", DuplicateResolution::SaveSideBySide)
-                .unwrap();
+        let (s1, rep1) = preflight_for_job(
+            &cfg,
+            "Book Of Life",
+            "mp4",
+            DuplicateResolution::SaveSideBySide,
+        )
+        .unwrap();
         assert_eq!(rep1, None);
         assert_eq!(s1, root.join("Book Of Life (AI 1080p).mp4"));
         fs::write(&s1, b"ai-copy").unwrap();
-        let (s2, _) =
-            preflight_for_job(&cfg, "Book Of Life", "mp4", DuplicateResolution::SaveSideBySide)
-                .unwrap();
+        let (s2, _) = preflight_for_job(
+            &cfg,
+            "Book Of Life",
+            "mp4",
+            DuplicateResolution::SaveSideBySide,
+        )
+        .unwrap();
         assert_eq!(s2, root.join("Book Of Life (Copy 2).mp4"));
 
         // 3. ReplaceExisting returns the exact target + old file and delivers atomically.
@@ -1779,7 +1947,8 @@ mod movie_delivery_tests {
         job.name = "Book Of Life".into();
         job.duplicate_resolution = DuplicateResolution::ReplaceExisting;
         let (tx, _rx) = std::sync::mpsc::channel();
-        job.deliver(&tx, &cfg, &new_src, "16:9 · 1080p · AI").unwrap();
+        job.deliver(&tx, &cfg, &new_src, "16:9 · 1080p · AI")
+            .unwrap();
         assert_eq!(job.saved, existing);
         assert_eq!(fs::read(&existing).unwrap(), b"new-verified-1080p-movie");
         assert!(job.note.contains("Replaced previous copy"));
@@ -1790,20 +1959,31 @@ mod movie_delivery_tests {
 
     #[test]
     fn later_save_resolves_only_an_earlier_menu_failure_on_the_same_disc() {
-        let mut failed = Job { id:"1-1".into(), phase:"Attention".into(),
-            note:"Menu action did not open a feature".into(),
-            drive:Some(Drive{kind:"DVD".into(),key:"disc-1".into(), ..Default::default()}),
-            ..Default::default() };
-        let saved = Job { id:"2-1".into(),phase:"Saved".into(),..failed.clone() };
+        let mut failed = Job {
+            id: "1-1".into(),
+            phase: "Attention".into(),
+            note: "Menu action did not open a feature".into(),
+            drive: Some(Drive {
+                kind: "DVD".into(),
+                key: "disc-1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let saved = Job {
+            id: "2-1".into(),
+            phase: "Saved".into(),
+            ..failed.clone()
+        };
         let jobs = [saved];
         assert!(!failed.needs_review(&jobs));
-        failed.id="3-1".into();
+        failed.id = "3-1".into();
         assert!(failed.needs_review(&jobs));
-        failed.id="1-1".into();
-        failed.drive.as_mut().unwrap().key="disc-2".into();
+        failed.id = "1-1".into();
+        failed.drive.as_mut().unwrap().key = "disc-2".into();
         assert!(failed.needs_review(&jobs));
-        failed.drive.as_mut().unwrap().key="disc-1".into();
-        failed.note="DVD read failed".into();
+        failed.drive.as_mut().unwrap().key = "disc-1".into();
+        failed.note = "DVD read failed".into();
         assert!(failed.needs_review(&jobs));
     }
 
@@ -1942,7 +2122,10 @@ fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
         r#"{"overrides":{"memory_budget.mode":"yolo"}}"#,
     )
     .unwrap();
-    assert_eq!(parallel_encode_slots(), crate::memory_budget::host_cpu_cores());
+    assert_eq!(
+        parallel_encode_slots(),
+        crate::memory_budget::host_cpu_cores()
+    );
 
     fs::write(
         data.path.join("studio.json"),
@@ -2049,7 +2232,10 @@ mod eject_path_tests {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("eject-default");
         assert!(!dir.path.join("settings").exists());
-        assert!(!Config::load().eject, "default for a missing settings file is eject Off");
+        assert!(
+            !Config::load().eject,
+            "default for a missing settings file is eject Off"
+        );
         settings_with_eject(&dir.path, "false");
         assert!(!Config::load().eject, "an explicit saved choice is kept");
         settings_with_eject(&dir.path, "true");
@@ -2104,7 +2290,10 @@ mod eject_path_tests {
         for f in ["dvd_queue.rs", "queue.rs"] {
             let s = source(f);
             let s = s.split("mod eject_path_tests").next().unwrap().to_string();
-            assert!(!s.contains("cfg.eject=false") && !s.contains("cfg.eject = false"), "{f}");
+            assert!(
+                !s.contains("cfg.eject=false") && !s.contains("cfg.eject = false"),
+                "{f}"
+            );
         }
     }
 
@@ -2126,7 +2315,6 @@ mod eject_path_tests {
     }
 }
 
-
 #[cfg(test)]
 mod settings_default_tests {
     use super::*;
@@ -2138,7 +2326,11 @@ mod settings_default_tests {
         let mut checked = Vec::new();
         macro_rules! row {
             ($n:expr, $ok:expr) => {{
-                assert!($ok, "{case}: inventory row {} differs from the baseline default", $n);
+                assert!(
+                    $ok,
+                    "{case}: inventory row {} differs from the baseline default",
+                    $n
+                );
                 checked.push($n);
             }};
         }
@@ -2161,7 +2353,10 @@ mod settings_default_tests {
         row!(51, ex.ffmpeg_path.is_empty());
         row!(52, ex.vlc_path.is_empty());
         row!(53, ex.ffprobe_path.is_empty());
-        row!(54, ex.planner_runner.is_empty() && ex.planner_home.is_empty());
+        row!(
+            54,
+            ex.planner_runner.is_empty() && ex.planner_home.is_empty()
+        );
         row!(55, ex.planner_peer.is_empty());
         row!(56, !ex.sequential);
         row!(57, !ex.force_software);
@@ -2169,8 +2364,17 @@ mod settings_default_tests {
         row!(59, ex.mount_roots.is_empty());
         row!(60, ex.search_peer.is_empty());
         row!(61, ex.titles_tsv.is_empty());
-        row!(62, ex.catalog_overrides.is_empty() && ex.specials_overrides.is_empty());
-        row!(63, ex.node_home.is_empty() && ex.node_weights.is_empty() && ex.node_ip.is_empty() && !ex.node_advertise);
+        row!(
+            62,
+            ex.catalog_overrides.is_empty() && ex.specials_overrides.is_empty()
+        );
+        row!(
+            63,
+            ex.node_home.is_empty()
+                && ex.node_weights.is_empty()
+                && ex.node_ip.is_empty()
+                && !ex.node_advertise
+        );
         row!(64, ex.serve_port.is_none());
         row!(65, ex.import_source.is_empty());
         row!(66, ex.queen_dvd_source.is_empty());
@@ -2224,7 +2428,11 @@ mod settings_default_tests {
         c2.dest.clear();
         assert_baseline_defaults(&c2, "missing settings lines");
         // Blank lines are missing values too.
-        fs::write(dir.path.join("settings"), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n").unwrap();
+        fs::write(
+            dir.path.join("settings"),
+            "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+        )
+        .unwrap();
         assert_baseline_defaults(&Config::load(), "blank settings lines");
     }
 
@@ -2232,9 +2440,17 @@ mod settings_default_tests {
     fn saved_eject_choice_is_kept() {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("defaults-saved-eject");
-        fs::write(dir.path.join("settings"), "movies\n1080\ntrue\ntrue\ntrue\nfalse\n").unwrap();
+        fs::write(
+            dir.path.join("settings"),
+            "movies\n1080\ntrue\ntrue\ntrue\nfalse\n",
+        )
+        .unwrap();
         assert!(Config::load().eject);
-        fs::write(dir.path.join("settings"), "movies\n1080\ntrue\nfalse\ntrue\nfalse\n").unwrap();
+        fs::write(
+            dir.path.join("settings"),
+            "movies\n1080\ntrue\nfalse\ntrue\nfalse\n",
+        )
+        .unwrap();
         assert!(!Config::load().eject);
     }
 
@@ -2359,7 +2575,10 @@ mod settings_default_tests {
         assert_eq!(cleared, 2);
         assert!(!home().join("cache").join(&done.id).exists());
         assert!(!home().join("cache").join(&failed.id).exists());
-        assert!(kept.is_file(), "clear_finished_jobs must never delete movie files");
+        assert!(
+            kept.is_file(),
+            "clear_finished_jobs must never delete movie files"
+        );
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].saved, kept);
         assert!(jobs[0].id.starts_with("folder:"));

@@ -745,7 +745,9 @@ fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
     if code == 0 {
         Ok(())
     } else if super::npu_lock::is_contention_status(code) {
-        Err(format!("{trace}; {name} failed with {code:#x} (NPU contention)"))
+        Err(format!(
+            "{trace}; {name} failed with {code:#x} (NPU contention)"
+        ))
     } else {
         Err(format!("{trace}; {name} failed with {code:#x}"))
     }
@@ -789,14 +791,7 @@ fn tensor_with_ptr(
     }
 }
 #[cfg(windows)]
-fn tensor(
-    name: &[u8],
-    kind: u32,
-    ty: u32,
-    dims: &mut [u32],
-    data: Raw,
-    bytes: u32,
-) -> Tensor {
+fn tensor(name: &[u8], kind: u32, ty: u32, dims: &mut [u32], data: Raw, bytes: u32) -> Tensor {
     tensor_with_ptr(
         name.as_ptr().cast(),
         kind,
@@ -849,10 +844,7 @@ fn op(
 /// `QnnInterface_getProviders`, and every slot must point at a live
 /// `Provider`-shaped `QnnInterface_t` that stays loaded for the lifetime
 /// the caller gives the returned reference.
-unsafe fn provider_entry<'a>(
-    list: *const *const ProviderHeader,
-    selected: usize,
-) -> &'a Provider {
+unsafe fn provider_entry<'a>(list: *const *const ProviderHeader, selected: usize) -> &'a Provider {
     // SAFETY: the caller guarantees `list` holds `selected` live provider
     // slots; the slot holds the selected provider's entry pointer.
     let entry = unsafe { *list.add(selected) };
@@ -921,8 +913,8 @@ pub(super) fn execute(
     // Resolve QNN provider package and CDSP transport paths outside
     // `NpuSessionLock` whenever no active scoped session is open yet so
     // registry/SetupAPI enumeration never extends the cross-process mutex hold.
-    let need_prepare = session_scope_depth() == 0
-        || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+    let need_prepare =
+        session_scope_depth() == 0 || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
     let mut prepared = if need_prepare {
         Some(super::npu_package::prepare()?)
     } else {
@@ -966,7 +958,9 @@ pub(super) fn execute_model_into(
                 .prelu
                 .is_some_and(|alpha| alpha.len() != 1 && alpha.len() != layer.out_channels)
         {
-            return Err(format!("NPU model layer {index} has invalid tensor lengths"));
+            return Err(format!(
+                "NPU model layer {index} has invalid tensor lengths"
+            ));
         }
     }
     if count(&shape)? != input.len() {
@@ -988,8 +982,8 @@ pub(super) fn execute_model_into(
         output_bytes: bytes(output_len)?,
         key,
     };
-    let need_prepare = session_scope_depth() == 0
-        || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+    let need_prepare =
+        session_scope_depth() == 0 || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
     let mut prepared = if need_prepare {
         Some(super::npu_package::prepare()?)
     } else {
@@ -1459,9 +1453,8 @@ impl NpuSession {
         }
         let power =
             unsafe { super::npu_power::burst(get_infra) }.map_err(|e| format!("{trace}; {e}"))?;
-        trace.push_str(
-            "; deviceGetInfrastructure=0x0; createPowerConfigId=0x0; setPowerConfig=0x0",
-        );
+        trace
+            .push_str("; deviceGetInfrastructure=0x0; createPowerConfigId=0x0; setPowerConfig=0x0");
         check(
             "contextCreate",
             unsafe { context_create(h.backend, h.device, null(), &mut h.context) },
@@ -2615,9 +2608,13 @@ mod tests {
         assert!(has_printf_specifier(
             "Graph %s failed in execution with err %d"
         ));
-        assert!(has_printf_specifier("[ERROR] context %p size %zu status %#x"));
+        assert!(has_printf_specifier(
+            "[ERROR] context %p size %zu status %#x"
+        ));
         assert!(!has_printf_specifier("plain message 100%% ok"));
-        assert!(!has_printf_specifier("unexpected GraphHtpSettings option 66"));
+        assert!(!has_printf_specifier(
+            "unexpected GraphHtpSettings option 66"
+        ));
 
         let sanitized = unsafe {
             format_log_line(
@@ -2632,7 +2629,10 @@ mod tests {
         };
         assert!(!sanitized.contains("%d"), "leaked %d: {sanitized}");
         assert!(!sanitized.contains("%s"), "leaked %s: {sanitized}");
-        assert!(!sanitized.ends_with('\n'), "trailing newline: {sanitized:?}");
+        assert!(
+            !sanitized.ends_with('\n'),
+            "trailing newline: {sanitized:?}"
+        );
         assert!(
             sanitized.contains("Unable to import dspqueue on skel"),
             "lost contention text: {sanitized}"
@@ -2655,10 +2655,7 @@ mod tests {
             "sanitized line must still classify as NPU contention: {graph_sanitized}"
         );
 
-        assert_eq!(
-            sanitize_unexpanded_format("done 100%%"),
-            "done 100%"
-        );
+        assert_eq!(sanitize_unexpanded_format("done 100%%"), "done 100%");
     }
 
     #[test]
@@ -2766,9 +2763,7 @@ mod tests {
             ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3800; 100]),
             ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3400; 100]),
         ];
-        fn key_of(
-            e: &([u32; 4], [u32; 4], u32, Vec<u16>),
-        ) -> ([u32; 4], [u32; 4], u32, &[u16]) {
+        fn key_of(e: &([u32; 4], [u32; 4], u32, Vec<u16>)) -> ([u32; 4], [u32; 4], u32, &[u16]) {
             (e.0, e.1, e.2, e.3.as_slice())
         }
 

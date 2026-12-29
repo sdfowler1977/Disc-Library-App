@@ -241,8 +241,12 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
     let start = format
         .iter()
         .position(|name| name.eq_ignore_ascii_case("Start"));
-    let end = format.iter().position(|name| name.eq_ignore_ascii_case("End"));
-    let text = format.iter().position(|name| name.eq_ignore_ascii_case("Text"));
+    let end = format
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("End"));
+    let text = format
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("Text"));
     let (Some(start), Some(end), Some(text)) = (start, end, text) else {
         out.events = document.events.clone();
         return out;
@@ -397,10 +401,10 @@ fn write_document(path: &Path, document: &Document) -> R<u64> {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!("cannot write {}: {e}", path.display()));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read back {}: {e}", path.display()))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read back {}: {e}", path.display()))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
     let cues = match document.format() {
         "vtt" => parse_vtt(&text)?,
         "ass" => parse_ass(&text)?.to_cues(),
@@ -424,7 +428,10 @@ fn output_format(input: &Value, output: &Path) -> R<&'static str> {
         .unwrap_or("srt")
         .trim()
         .to_ascii_lowercase();
-    if !matches!(wanted.as_str(), "srt" | "vtt" | "ass" | "ttml" | "scc" | "mcc") {
+    if !matches!(
+        wanted.as_str(),
+        "srt" | "vtt" | "ass" | "ttml" | "scc" | "mcc"
+    ) {
         return Err(format!("Unknown caption format {wanted:?}"));
     }
     let extension = output
@@ -461,7 +468,10 @@ fn output_format(input: &Value, output: &Path) -> R<&'static str> {
 /// Only a JSON `true` counts: a missing, null or non-boolean field leaves the
 /// output protected.
 fn overwrite_flag(input: &Value) -> bool {
-    input.get("overwrite").and_then(Value::as_bool).unwrap_or(false)
+    input
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Compare two filesystem paths semantically (resolving symlinks, `.`,
@@ -535,10 +545,7 @@ fn check_output(output: &Path, source: &Path, overwrite: bool) -> R<()> {
             "the output {} is a symlink and cannot be overwritten",
             output.display()
         )),
-        Ok(meta) if meta.is_dir() => Err(format!(
-            "the output {} is a directory",
-            output.display()
-        )),
+        Ok(meta) if meta.is_dir() => Err(format!("the output {} is a directory", output.display())),
         Ok(_) if !overwrite => Err(format!(
             "the output {} already exists; pass overwrite to replace it",
             output.display()
@@ -604,8 +611,7 @@ fn frame_rate(input: &Value, key: &str, fallback: &str) -> R<FrameRate> {
         .and_then(Value::as_str)
         .unwrap_or(fallback)
         .trim();
-    FrameRate::from_label(label)
-        .ok_or_else(|| format!("{key} is not a frame rate: {label:?}"))
+    FrameRate::from_label(label).ok_or_else(|| format!("{key} is not a frame rate: {label:?}"))
 }
 
 /// The timing offset in milliseconds from the settings.
@@ -823,7 +829,13 @@ fn report(input: &Value) -> R<Value> {
 }
 
 /// Run one writing action and report what landed.
-fn finish(input: &Value, action: &str, document: &Document, cues: &[Cue], extra: Value) -> R<Value> {
+fn finish(
+    input: &Value,
+    action: &str,
+    document: &Document,
+    cues: &[Cue],
+    extra: Value,
+) -> R<Value> {
     let output = path_field(input, &["output"])?;
     let source = path_field(input, &["source"])?;
     let format = output_format(input, &output)?;
@@ -1033,8 +1045,7 @@ struct CeaStream {
 /// Extract CEA-608/708 packets from an MPEG-TS or MP4 file using bounded
 /// streaming reads compliant with the active memory budget policy.
 fn extract_cea_stream(path: &Path) -> R<CeaStream> {
-    let mut file =
-        File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut sniff = vec![0u8; SNIFF_BYTES];
     let mut sniff_len = 0usize;
     while sniff_len < sniff.len() {
@@ -1132,14 +1143,16 @@ fn extract_ts_cea(
 
             if pid == 0 {
                 for table in ts_table_sections(pid, start, payload, &mut tables) {
-                    if table[0] == 0 && table.len() >= 12 && (table[5] & 1) != 0 && pmt_pid.is_none()
+                    if table[0] == 0
+                        && table.len() >= 12
+                        && (table[5] & 1) != 0
+                        && pmt_pid.is_none()
                     {
                         for entry in table[8..table.len() - 4].chunks_exact(4) {
                             let program = u16::from_be_bytes([entry[0], entry[1]]);
                             if program != 0 {
-                                pmt_pid = Some(
-                                    (u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]),
-                                );
+                                pmt_pid =
+                                    Some((u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]));
                                 break;
                             }
                         }
@@ -1150,15 +1163,14 @@ fn extract_ts_cea(
                     if table[0] != 2 || table.len() < 16 || (table[5] & 1) == 0 {
                         continue;
                     }
-                    let info_len =
-                        (usize::from(table[10] & 0x0F) << 8) | usize::from(table[11]);
+                    let info_len = (usize::from(table[10] & 0x0F) << 8) | usize::from(table[11]);
                     let mut pos = 12 + info_len;
                     while pos + 5 <= table.len() - 4 {
                         let kind = table[pos];
-                        let stream_pid = (u16::from(table[pos + 1] & 0x1F) << 8)
-                            | u16::from(table[pos + 2]);
-                        let desc_len = (usize::from(table[pos + 3] & 0x0F) << 8)
-                            | usize::from(table[pos + 4]);
+                        let stream_pid =
+                            (u16::from(table[pos + 1] & 0x1F) << 8) | u16::from(table[pos + 2]);
+                        let desc_len =
+                            (usize::from(table[pos + 3] & 0x0F) << 8) | usize::from(table[pos + 4]);
                         let end = pos + 5 + desc_len;
                         if end > table.len() - 4 {
                             break;
@@ -1179,13 +1191,7 @@ fn extract_ts_cea(
                 if start {
                     if let Some(previous) = pending_pes.get_mut(&pid) {
                         if !previous.is_empty() {
-                            flush_pes_captions(
-                                pid,
-                                codec,
-                                previous,
-                                &mut last_pts_ms,
-                                &mut frames,
-                            );
+                            flush_pes_captions(pid, codec, previous, &mut last_pts_ms, &mut frames);
                             previous.clear();
                         }
                     }
@@ -1329,8 +1335,7 @@ fn extract_mp4_cea(path: &Path) -> R<Vec<RawCaptionFrame>> {
         usize::MAX
     };
 
-    let mut file =
-        File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let tracks = mp4::read_tracks(path)?;
     let mut saw_video = false;
     let mut sample_buf = Vec::new();
@@ -1366,8 +1371,7 @@ fn extract_mp4_cea(path: &Path) -> R<Vec<RawCaptionFrame>> {
             let ctts = track.composition_offsets.get(index).copied().unwrap_or(0);
             let pts_ticks = (i128::from(ticks) + i128::from(ctts)).max(0) as u128;
             let at_ms = (pts_ticks * 1000 / scale).min(u128::from(u64::MAX)) as u64;
-            let triplets =
-                extract_length_prefixed_sei_triplets(&sample_buf, length_size, is_hevc);
+            let triplets = extract_length_prefixed_sei_triplets(&sample_buf, length_size, is_hevc);
             if !triplets.is_empty() {
                 frames.push(RawCaptionFrame { at_ms, triplets });
             }
@@ -1461,7 +1465,11 @@ fn assemble_cea_stream(mut raw_frames: Vec<RawCaptionFrame>) -> CeaStream {
                 3 => {
                     // DTVCC_PACKET_START: d1 = (seq<<6) | packet_size_code, d2 = first payload byte.
                     let size_code = usize::from(d1 & 0x3F);
-                    dtv_expected = if size_code == 0 { 127 } else { size_code * 2 - 1 };
+                    dtv_expected = if size_code == 0 {
+                        127
+                    } else {
+                        size_code * 2 - 1
+                    };
                     dtv_buf.clear();
                     dtv_buf.push(d2);
                     dtv_pts_ms = frame.at_ms;
@@ -1477,12 +1485,7 @@ fn assemble_cea_stream(mut raw_frames: Vec<RawCaptionFrame>) -> CeaStream {
                             dtv_buf.push(d2);
                         }
                         if dtv_buf.len() >= dtv_expected {
-                            flush_dtvcc(
-                                &mut dtv_buf,
-                                &mut dtv_expected,
-                                dtv_pts_ms,
-                                &mut cea708,
-                            );
+                            flush_dtvcc(&mut dtv_buf, &mut dtv_expected, dtv_pts_ms, &mut cea708);
                         }
                     }
                 }

@@ -11,9 +11,7 @@ pub(crate) fn publish_live_recorder_vcam_frame(
     pts_ms: u64,
     bgra: &[u8],
 ) -> R<LiveVcamPublishReceipt> {
-    streaming_outputs::publish_live_recorder_vcam_frame(
-        sequence, width, height, fps, pts_ms, bgra,
-    )
+    streaming_outputs::publish_live_recorder_vcam_frame(sequence, width, height, fps, pts_ms, bgra)
 }
 
 /// Publish a recorder frame with an explicit ring capacity through the shared

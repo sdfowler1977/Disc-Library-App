@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::capture_studio_widgets::{validate_declaration, BindingError};
+use disc_library::settings_registry::{
+    setting_category, Mode, Origin, SettingValue, SettingsRegistry, MODE_KEY,
+};
 use disc_library::studio_shell::{
     pro_studio_workspace_declaration, settings_page_declaration, settings_studio_json_declaration,
     studio_header_chrome_declaration, studio_page_declaration, validate_page_declaration,
@@ -19,9 +22,6 @@ use disc_library::studio_shell::{
     SETTINGS_PAGE_SOURCE, SETTINGS_STUDIO_JSON_COMMANDS, SETTINGS_STUDIO_JSON_SOURCE,
     SETTINGS_STUDIO_JSON_WIDGET, STUDIO_HEADER_CHROME_COMMANDS, STUDIO_HEADER_CHROME_SOURCE,
     STUDIO_HEADER_CHROME_WIDGET, STUDIO_PAGE_ID, STUDIO_PAGE_SOURCE,
-};
-use disc_library::settings_registry::{
-    setting_category, Mode, Origin, SettingValue, SettingsRegistry, MODE_KEY,
 };
 use serde_json::Value;
 
@@ -90,7 +90,9 @@ fn shipped_studio_shell_widgets_and_pages_validate_cleanly() {
     assert_eq!(settings_page["title"], "Settings");
     let settings_desc = settings_page["description"].as_str().unwrap();
     assert!(settings_desc.contains("studio.json"));
-    assert!(!settings_desc.to_ascii_lowercase().contains(concat!("live", " config")));
+    assert!(!settings_desc
+        .to_ascii_lowercase()
+        .contains(concat!("live", " config")));
     for category in SETTINGS_CATEGORIES {
         let cats = settings_page["layout"]["categories"].as_array().unwrap();
         assert!(
@@ -172,11 +174,7 @@ fn settings_registry_covers_full_broadcast_nle_and_disc_library_union() {
         "expected comprehensive settings union, found {}",
         reg.descriptors().len()
     );
-    assert!(
-        reg.audit().is_empty(),
-        "audit findings: {:?}",
-        reg.audit()
-    );
+    assert!(reg.audit().is_empty(), "audit findings: {:?}", reg.audit());
     for desc in reg.descriptors() {
         let cat = setting_category(&desc.key);
         assert!(
@@ -293,8 +291,11 @@ fn settings_registry_covers_full_broadcast_nle_and_disc_library_union() {
     // User overrides across all three domains round-trip through JSON and clear cleanly.
     reg.set_user("output.container", SettingValue::Text("mov".into()))
         .unwrap();
-    reg.set_user("nle.interchange_format", SettingValue::Text("fcpxml".into()))
-        .unwrap();
+    reg.set_user(
+        "nle.interchange_format",
+        SettingValue::Text("fcpxml".into()),
+    )
+    .unwrap();
     reg.set_user("vhs.chroma_shift_x", SettingValue::Int(-3))
         .unwrap();
     reg.set_user("disc.optical_read_retries", SettingValue::Int(12))
@@ -392,7 +393,8 @@ fn cli_settings_round_trip_and_studio_status_workspace_parity() {
 
     // 4. Start headless --serve on the SAME studio.json and verify RPC parity on
     // studio_status["workspace"] and get_configuration.
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(temp.path.join("settings"), settings).expect("seed mcp settings");
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -450,7 +452,10 @@ fn cli_settings_round_trip_and_studio_status_workspace_parity() {
         serde_json::from_str(text).expect("tool json payload")
     };
 
-    let status = rpc("tools/call", serde_json::json!({ "name": "studio_status", "arguments": {} }));
+    let status = rpc(
+        "tools/call",
+        serde_json::json!({ "name": "studio_status", "arguments": {} }),
+    );
     assert_eq!(status["workspace"]["mode"], "professional");
     assert_eq!(status["workspace"]["layout"], "edit_color");
     assert_eq!(status["workspace"]["container"], "hybrid_mp4");
@@ -463,7 +468,10 @@ fn cli_settings_round_trip_and_studio_status_workspace_parity() {
             >= 200
     );
 
-    let cfg = rpc("tools/call", serde_json::json!({ "name": "get_configuration", "arguments": {} }));
+    let cfg = rpc(
+        "tools/call",
+        serde_json::json!({ "name": "get_configuration", "arguments": {} }),
+    );
     assert_eq!(cfg["capture_mode"], "professional");
     assert_eq!(cfg["workspace_layout"], "edit_color");
 

@@ -74,7 +74,9 @@ fn command(data: &Path, args: &[&str]) -> Command {
 }
 
 fn run_cli(data: &Path, args: &[&str]) -> std::process::Output {
-    command(data, args).output().expect("the product binary runs")
+    command(data, args)
+        .output()
+        .expect("the product binary runs")
 }
 
 fn combined(output: &std::process::Output) -> String {
@@ -180,7 +182,11 @@ struct BitOut {
 
 impl BitOut {
     fn new() -> Self {
-        Self { bytes: Vec::new(), cur: 0, bits: 0 }
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
     }
 
     fn write_bit(&mut self, b: bool) {
@@ -266,7 +272,14 @@ fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
 /// A genuine CAVLC I_PCM Baseline H.264 MP4: one solid `(y, cb, cr)`
 /// `width`x`height` picture per sample, so the product decoder and encoder
 /// both work on real NAL data.
-fn build_ipcm_h264_mp4(width: usize, height: usize, y_val: u8, cb_val: u8, cr_val: u8, pictures: usize) -> Vec<u8> {
+fn build_ipcm_h264_mp4(
+    width: usize,
+    height: usize,
+    y_val: u8,
+    cb_val: u8,
+    cr_val: u8,
+    pictures: usize,
+) -> Vec<u8> {
     assert_eq!(width % 16, 0);
     assert_eq!(height % 16, 0);
     let mb_w = (width / 16) as u32;
@@ -473,7 +486,11 @@ fn write_test_wave(path: &Path) {
     data.extend_from_slice(b"data");
     data.extend_from_slice(&bytes.to_le_bytes());
     for index in 0..samples {
-        let sample = if (index / 100) % 2 == 0 { 4000i16 } else { -4000i16 };
+        let sample = if (index / 100) % 2 == 0 {
+            4000i16
+        } else {
+            -4000i16
+        };
         data.extend_from_slice(&sample.to_le_bytes());
     }
     fs::write(path, data).expect("the test wave is written");
@@ -667,9 +684,8 @@ impl FakeRenderer {
                                 Ok(0) => break,
                                 Ok(read) => {
                                     raw.extend_from_slice(&chunk[..read]);
-                                    let headers_done = raw
-                                        .windows(4)
-                                        .any(|window| window == b"\r\n\r\n");
+                                    let headers_done =
+                                        raw.windows(4).any(|window| window == b"\r\n\r\n");
                                     if headers_done {
                                         let head = String::from_utf8_lossy(&raw).to_string();
                                         let head_end = head.find("\r\n\r\n").unwrap_or(0);
@@ -726,18 +742,13 @@ impl FakeRenderer {
                                     continue;
                                 };
                                 let text = String::from_utf8_lossy(&buffer[..size]).to_string();
-                                if !text
-                                    .to_ascii_uppercase()
-                                    .starts_with("M-SEARCH")
-                                {
+                                if !text.to_ascii_uppercase().starts_with("M-SEARCH") {
                                     continue;
                                 }
                                 searches.fetch_add(1, Ordering::SeqCst);
                                 let target = text
                                     .lines()
-                                    .find(|line| {
-                                        line.to_ascii_uppercase().starts_with("ST:")
-                                    })
+                                    .find(|line| line.to_ascii_uppercase().starts_with("ST:"))
                                     .and_then(|line| line.split_once(':').map(|(_, v)| v.trim()))
                                     .unwrap_or("upnp:rootdevice")
                                     .to_owned();
@@ -827,7 +838,10 @@ fn serve_fake_request(
     let soap_action = head
         .lines()
         .find(|line| line.to_ascii_uppercase().starts_with("SOAPACTION:"))
-        .and_then(|line| line.split_once(':').map(|(_, v)| v.trim().trim_matches('"')))
+        .and_then(|line| {
+            line.split_once(':')
+                .map(|(_, v)| v.trim().trim_matches('"'))
+        })
         .unwrap_or_default()
         .to_owned();
     if method == "GET" && (path == "/desc.xml" || path == "/description.xml") {
@@ -842,11 +856,7 @@ fn serve_fake_request(
         if let Ok(mut log) = received.lock() {
             log.push(body.to_owned());
         }
-        let action = soap_action
-            .split('#')
-            .nth(1)
-            .unwrap_or("Action")
-            .to_owned();
+        let action = soap_action.split('#').nth(1).unwrap_or("Action").to_owned();
         if fail_action.is_some_and(|failing| failing == action) {
             let fault = "<?xml version=\"1.0\"?>\
                  <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
@@ -884,7 +894,10 @@ fn serve_fake_request(
         let _ = write!(stream, "HTTP/1.1 200 OK\r\n{headers}\r\n{response}");
         return;
     }
-    let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n"
+    );
 }
 
 /// Write the renderer registry the discovery would have produced, for the
@@ -912,7 +925,10 @@ fn seed_renderer_registry(data: &Path, renderer: &FakeRenderer) {
 /// seeded registry when the host holds the multicast port.
 fn discover_renderer(data: &Path, renderer: &FakeRenderer) -> Value {
     if renderer.multicast {
-        cli_ok(data, &["--dlna", r#"{"action":"discover","timeout_ms":4000}"#])
+        cli_ok(
+            data,
+            &["--dlna", r#"{"action":"discover","timeout_ms":4000}"#],
+        )
     } else {
         seed_renderer_registry(data, renderer);
         cli_ok(data, &["--dlna", r#"{"action":"renderers"}"#])
@@ -937,14 +953,23 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     let description = http(port, "GET", "/description.xml", &[], &[]);
     assert_eq!(description.status, 200);
     let document = description.text();
-    assert!(document.contains("urn:schemas-upnp-org:device:MediaServer:1"), "{document}");
+    assert!(
+        document.contains("urn:schemas-upnp-org:device:MediaServer:1"),
+        "{document}"
+    );
     assert!(document.contains(CONTENT_DIRECTORY), "{document}");
     assert!(document.contains("urn:schemas-upnp-org:service:ConnectionManager:1"));
     assert!(document.contains("/ctl/ContentDirectory"));
     assert!(document.contains("/ctl/ConnectionManager"));
-    assert!(!document.contains("::ms"), "UDN must not use ::ms suffix: {document}");
+    assert!(
+        !document.contains("::ms"),
+        "UDN must not use ::ms suffix: {document}"
+    );
     let udn_start = document.find("<UDN>").expect("UDN opening tag") + 5;
-    let udn_end = udn_start + document[udn_start..].find("</UDN>").expect("UDN closing tag");
+    let udn_end = udn_start
+        + document[udn_start..]
+            .find("</UDN>")
+            .expect("UDN closing tag");
     let udn = &document[udn_start..udn_end];
     let uuid = udn.strip_prefix("uuid:").expect("uuid: prefix");
     let groups: Vec<usize> = uuid.split('-').map(str::len).collect();
@@ -956,8 +981,14 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     assert_eq!(scpd.status, 200);
     let scpd_text = scpd.text();
     assert!(scpd_text.contains("<argumentList>"), "{scpd_text}");
-    assert!(scpd_text.contains("<direction>in</direction>"), "{scpd_text}");
-    assert!(scpd_text.contains("<direction>out</direction>"), "{scpd_text}");
+    assert!(
+        scpd_text.contains("<direction>in</direction>"),
+        "{scpd_text}"
+    );
+    assert!(
+        scpd_text.contains("<direction>out</direction>"),
+        "{scpd_text}"
+    );
     for action in [
         "GetSearchCapabilities",
         "GetSortCapabilities",
@@ -972,13 +1003,21 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
             "the SCPD names {action}"
         );
     }
-    for argument in ["ObjectID", "BrowseFlag", "ContainerID", "Filter", "UpdateID"] {
+    for argument in [
+        "ObjectID",
+        "BrowseFlag",
+        "ContainerID",
+        "Filter",
+        "UpdateID",
+    ] {
         assert!(
             scpd_text.contains(&format!("<stateVariable><name>{argument}</name>")),
             "the state table carries {argument}"
         );
         assert!(
-            scpd_text.contains(&format!("<relatedStateVariable>{argument}</relatedStateVariable>")),
+            scpd_text.contains(&format!(
+                "<relatedStateVariable>{argument}</relatedStateVariable>"
+            )),
             "the argument {argument} resolves to its state variable"
         );
     }
@@ -1001,8 +1040,14 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     assert_eq!(manager.status, 200);
     let manager_text = manager.text();
     assert!(manager_text.contains("<argumentList>"), "{manager_text}");
-    assert!(manager_text.contains("<direction>in</direction>"), "{manager_text}");
-    assert!(manager_text.contains("<direction>out</direction>"), "{manager_text}");
+    assert!(
+        manager_text.contains("<direction>in</direction>"),
+        "{manager_text}"
+    );
+    assert!(
+        manager_text.contains("<direction>out</direction>"),
+        "{manager_text}"
+    );
     for action in [
         "GetProtocolInfo",
         "PrepareForConnection",
@@ -1034,7 +1079,9 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(sort_caps.status, 200, "{}", sort_caps.text());
     assert!(
-        sort_caps.text().contains("<SortCaps>dc:title,upnp:class</SortCaps>"),
+        sort_caps
+            .text()
+            .contains("<SortCaps>dc:title,upnp:class</SortCaps>"),
         "{}",
         sort_caps.text()
     );
@@ -1066,9 +1113,18 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(paged_browse.status, 200, "{}", paged_browse.text());
     let paged_text = paged_browse.text();
-    assert!(paged_text.contains("<NumberReturned>1</NumberReturned>"), "{paged_text}");
-    assert!(paged_text.contains("<TotalMatches>3</TotalMatches>"), "{paged_text}");
-    assert!(paged_text.contains(">movies<"), "middle item in descending order is movies: {paged_text}");
+    assert!(
+        paged_text.contains("<NumberReturned>1</NumberReturned>"),
+        "{paged_text}"
+    );
+    assert!(
+        paged_text.contains("<TotalMatches>3</TotalMatches>"),
+        "{paged_text}"
+    );
+    assert!(
+        paged_text.contains(">movies<"),
+        "middle item in descending order is movies: {paged_text}"
+    );
 
     // ConnectionManager real connection tracking across multiple SOAP requests.
     const CONNECTION_MANAGER: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
@@ -1080,7 +1136,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "",
     );
     assert_eq!(empty_ids.status, 200, "{}", empty_ids.text());
-    assert!(empty_ids.text().contains("<ConnectionIDs></ConnectionIDs>"), "{}", empty_ids.text());
+    assert!(
+        empty_ids.text().contains("<ConnectionIDs></ConnectionIDs>"),
+        "{}",
+        empty_ids.text()
+    );
 
     let missing_info = soap(
         port,
@@ -1090,7 +1150,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "<ConnectionID>0</ConnectionID>",
     );
     assert_eq!(missing_info.status, 500, "{}", missing_info.text());
-    assert!(missing_info.text().contains("<errorCode>706</errorCode>"), "{}", missing_info.text());
+    assert!(
+        missing_info.text().contains("<errorCode>706</errorCode>"),
+        "{}",
+        missing_info.text()
+    );
 
     let prep1 = soap(
         port,
@@ -1103,9 +1167,21 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
          <Direction>Output</Direction>",
     );
     assert_eq!(prep1.status, 200, "{}", prep1.text());
-    assert!(prep1.text().contains("<ConnectionID>1</ConnectionID>"), "{}", prep1.text());
-    assert!(prep1.text().contains("<AVTransportID>-1</AVTransportID>"), "{}", prep1.text());
-    assert!(prep1.text().contains("<RcsID>-1</RcsID>"), "{}", prep1.text());
+    assert!(
+        prep1.text().contains("<ConnectionID>1</ConnectionID>"),
+        "{}",
+        prep1.text()
+    );
+    assert!(
+        prep1.text().contains("<AVTransportID>-1</AVTransportID>"),
+        "{}",
+        prep1.text()
+    );
+    assert!(
+        prep1.text().contains("<RcsID>-1</RcsID>"),
+        "{}",
+        prep1.text()
+    );
 
     let prep2 = soap(
         port,
@@ -1118,7 +1194,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
          <Direction>Input</Direction>",
     );
     assert_eq!(prep2.status, 200, "{}", prep2.text());
-    assert!(prep2.text().contains("<ConnectionID>2</ConnectionID>"), "{}", prep2.text());
+    assert!(
+        prep2.text().contains("<ConnectionID>2</ConnectionID>"),
+        "{}",
+        prep2.text()
+    );
 
     let active_ids = soap(
         port,
@@ -1128,7 +1208,13 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "",
     );
     assert_eq!(active_ids.status, 200, "{}", active_ids.text());
-    assert!(active_ids.text().contains("<ConnectionIDs>1,2</ConnectionIDs>"), "{}", active_ids.text());
+    assert!(
+        active_ids
+            .text()
+            .contains("<ConnectionIDs>1,2</ConnectionIDs>"),
+        "{}",
+        active_ids.text()
+    );
 
     let info1 = soap(
         port,
@@ -1139,10 +1225,22 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(info1.status, 200, "{}", info1.text());
     let info1_text = info1.text();
-    assert!(info1_text.contains("<ProtocolInfo>http-get:*:video/mp4:*</ProtocolInfo>"), "{info1_text}");
-    assert!(info1_text.contains("<PeerConnectionManager>uuid:renderer-a/CM</PeerConnectionManager>"), "{info1_text}");
-    assert!(info1_text.contains("<PeerConnectionID>11</PeerConnectionID>"), "{info1_text}");
-    assert!(info1_text.contains("<Direction>Output</Direction>"), "{info1_text}");
+    assert!(
+        info1_text.contains("<ProtocolInfo>http-get:*:video/mp4:*</ProtocolInfo>"),
+        "{info1_text}"
+    );
+    assert!(
+        info1_text.contains("<PeerConnectionManager>uuid:renderer-a/CM</PeerConnectionManager>"),
+        "{info1_text}"
+    );
+    assert!(
+        info1_text.contains("<PeerConnectionID>11</PeerConnectionID>"),
+        "{info1_text}"
+    );
+    assert!(
+        info1_text.contains("<Direction>Output</Direction>"),
+        "{info1_text}"
+    );
     assert!(info1_text.contains("<Status>OK</Status>"), "{info1_text}");
 
     let complete1 = soap(
@@ -1161,9 +1259,16 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "GetCurrentConnectionIDs",
         "",
     );
-    assert_eq!(after_complete_ids.status, 200, "{}", after_complete_ids.text());
+    assert_eq!(
+        after_complete_ids.status,
+        200,
+        "{}",
+        after_complete_ids.text()
+    );
     assert!(
-        after_complete_ids.text().contains("<ConnectionIDs>2</ConnectionIDs>"),
+        after_complete_ids
+            .text()
+            .contains("<ConnectionIDs>2</ConnectionIDs>"),
         "{}",
         after_complete_ids.text()
     );
@@ -1176,7 +1281,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "<ConnectionID>1</ConnectionID>",
     );
     assert_eq!(gone_info.status, 500, "{}", gone_info.text());
-    assert!(gone_info.text().contains("<errorCode>706</errorCode>"), "{}", gone_info.text());
+    assert!(
+        gone_info.text().contains("<errorCode>706</errorCode>"),
+        "{}",
+        gone_info.text()
+    );
 
     let prep3 = soap(
         port,
@@ -1189,7 +1298,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
          <Direction>Output</Direction>",
     );
     assert_eq!(prep3.status, 200, "{}", prep3.text());
-    assert!(prep3.text().contains("<ConnectionID>3</ConnectionID>"), "{}", prep3.text());
+    assert!(
+        prep3.text().contains("<ConnectionID>3</ConnectionID>"),
+        "{}",
+        prep3.text()
+    );
 
     // BrowseMetadata for root returns the root container, not its children.
     let browse_root_meta = soap(
@@ -1202,7 +1315,10 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(browse_root_meta.status, 200);
     let root_meta_text = browse_root_meta.text();
-    assert!(root_meta_text.contains("<container id=\"0\""), "{root_meta_text}");
+    assert!(
+        root_meta_text.contains("<container id=\"0\""),
+        "{root_meta_text}"
+    );
     assert!(
         root_meta_text.contains("<NumberReturned>1</NumberReturned>"),
         "{root_meta_text}"
@@ -1231,7 +1347,10 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     assert!(browse_text.contains("clip"), "{browse_text}");
     assert!(browse_text.contains("movies"), "{browse_text}");
     assert!(browse_text.contains("tone"), "{browse_text}");
-    assert!(browse_text.contains("<NumberReturned>3</NumberReturned>"), "{browse_text}");
+    assert!(
+        browse_text.contains("<NumberReturned>3</NumberReturned>"),
+        "{browse_text}"
+    );
 
     // Search reaches every depth of the subtree.
     let search = soap(
@@ -1244,7 +1363,10 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(search.status, 200);
     let search_text = search.text();
-    assert!(search_text.contains("<NumberReturned>1</NumberReturned>"), "{search_text}");
+    assert!(
+        search_text.contains("<NumberReturned>1</NumberReturned>"),
+        "{search_text}"
+    );
     assert!(search_text.contains("second"), "{search_text}");
 
     // An unknown browse flag is a SOAP fault, not a raw error string.
@@ -1256,7 +1378,11 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         "<ObjectID>0</ObjectID><BrowseFlag>BrowseSideways</BrowseFlag>",
     );
     assert_eq!(fault.status, 500);
-    assert!(fault.text().contains("<errorCode>402</errorCode>"), "{}", fault.text());
+    assert!(
+        fault.text().contains("<errorCode>402</errorCode>"),
+        "{}",
+        fault.text()
+    );
     assert!(fault.text().contains("Invalid BrowseFlag"));
 
     // The full item and its byte ranges.
@@ -1286,7 +1412,13 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     );
     assert_eq!(suffix.body, clip_bytes[total - 5..]);
 
-    let unsatisfiable = http(port, "GET", "/content/1", &[("Range", "bytes=999999-")], &[]);
+    let unsatisfiable = http(
+        port,
+        "GET",
+        "/content/1",
+        &[("Range", "bytes=999999-")],
+        &[],
+    );
     assert_eq!(unsatisfiable.status, 416);
 
     // A reversed byte range returns a scoped 416 without panicking or dropping the server.
@@ -1313,20 +1445,17 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
         port,
         "POST",
         "/evt/ContentDirectory",
-        &[("CALLBACK", "<http://127.0.0.1:9/notify>"), ("NT", "upnp:event")],
+        &[
+            ("CALLBACK", "<http://127.0.0.1:9/notify>"),
+            ("NT", "upnp:event"),
+        ],
         &[],
     );
     assert_eq!(subscribe.status, 200);
     let sid = subscribe.header("sid");
     assert!(!sid.is_empty(), "the subscription carries an id");
     assert!(subscribe.header("timeout").contains("1800"));
-    let unsubscribe = http(
-        port,
-        "POST",
-        "/evt/ContentDirectory",
-        &[("SID", &sid)],
-        &[],
-    );
+    let unsubscribe = http(port, "POST", "/evt/ContentDirectory", &[("SID", &sid)], &[]);
     assert_eq!(unsubscribe.status, 200);
     let event = http(port, "GET", "/evt/ContentDirectory", &[], &[]);
     assert_eq!(event.status, 200);
@@ -1382,7 +1511,9 @@ fn discovery_send_and_control_run_across_processes() {
         .as_array()
         .expect("the sink protocols");
     assert!(
-        sinks.iter().any(|sink| sink.as_str() == Some("http-get:*:video/mp4:*")),
+        sinks
+            .iter()
+            .any(|sink| sink.as_str() == Some("http-get:*:video/mp4:*")),
         "{sinks:?}"
     );
     if renderer.multicast {
@@ -1391,7 +1522,10 @@ fn discovery_send_and_control_run_across_processes() {
             "the renderer saw the multicast search"
         );
     }
-    assert!(data.join("dlna-renderers.json").is_file(), "the registry persists");
+    assert!(
+        data.join("dlna-renderers.json").is_file(),
+        "the registry persists"
+    );
 
     // A separate process sends the library item to the discovered renderer.
     let send_payload = json!({
@@ -1404,7 +1538,10 @@ fn discovery_send_and_control_run_across_processes() {
     assert_eq!(sent["status"].as_str(), Some("playing"), "{sent}");
     assert_eq!(sent["converted"].as_bool(), Some(false), "{sent}");
     assert!(
-        sent["url"].as_str().unwrap_or("").ends_with(&format!("/content/1")),
+        sent["url"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with(&format!("/content/1")),
         "{sent}"
     );
     assert!(
@@ -1418,7 +1555,9 @@ fn discovery_send_and_control_run_across_processes() {
     // The renderer received the URI and the play command.
     let actions = renderer.actions();
     assert!(
-        actions.iter().any(|action| action.starts_with("SetAVTransportURI")),
+        actions
+            .iter()
+            .any(|action| action.starts_with("SetAVTransportURI")),
         "{actions:?}"
     );
     assert!(
@@ -1452,12 +1591,18 @@ fn discovery_send_and_control_run_across_processes() {
     // Playback control runs over the same registry.
     let paused = cli_ok(
         &data,
-        &["--dlna", r#"{"action":"control","renderer":"Fake TV","command":"pause"}"#],
+        &[
+            "--dlna",
+            r#"{"action":"control","renderer":"Fake TV","command":"pause"}"#,
+        ],
     );
     assert_eq!(paused["status"].as_str(), Some("ok"));
     let louder = cli_ok(
         &data,
-        &["--dlna", r#"{"action":"control","renderer":"Fake TV","command":"volume","volume":40}"#],
+        &[
+            "--dlna",
+            r#"{"action":"control","renderer":"Fake TV","command":"volume","volume":40}"#,
+        ],
     );
     assert_eq!(louder["status"].as_str(), Some("ok"));
     let received = renderer
@@ -1466,7 +1611,10 @@ fn discovery_send_and_control_run_across_processes() {
         .expect("the received log locks")
         .join("\n");
     assert!(received.contains("u:Pause"), "{received}");
-    assert!(received.contains("<DesiredVolume>40</DesiredVolume>"), "{received}");
+    assert!(
+        received.contains("<DesiredVolume>40</DesiredVolume>"),
+        "{received}"
+    );
 
     // The delivered item is the library file itself.
     let served = http(port, "GET", "/content/1", &[], &[]);
@@ -1495,9 +1643,9 @@ fn conversion_produces_a_file_the_renderer_carries() {
 
     let found = discover_renderer(&data, &renderer);
     assert!(
-        found["renderers"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|r| r["friendly_name"].as_str() == Some("Fake TV"))),
+        found["renderers"].as_array().is_some_and(|list| list
+            .iter()
+            .any(|r| r["friendly_name"].as_str() == Some("Fake TV"))),
         "Fake TV must be discovered: {found}"
     );
 
@@ -1533,7 +1681,9 @@ fn conversion_produces_a_file_the_renderer_carries() {
     // metadata describes the actual served converted MP4 resource with its URL.
     let actions = renderer.actions();
     assert!(
-        actions.iter().any(|action| action.starts_with("SetAVTransportURI")),
+        actions
+            .iter()
+            .any(|action| action.starts_with("SetAVTransportURI")),
         "{actions:?}"
     );
     let received = renderer
@@ -1565,10 +1715,8 @@ fn soap_fault_stops_playback_and_reports_error() {
     let data = scratch.data();
     let library = scratch.library();
     let (clip, _tone, _clip_bytes) = populate_library(&library);
-    let renderer = FakeRenderer::start_with_fault(
-        &["http-get:*:video/mp4:*"],
-        Some("SetAVTransportURI"),
-    );
+    let renderer =
+        FakeRenderer::start_with_fault(&["http-get:*:video/mp4:*"], Some("SetAVTransportURI"));
     let server = ServerChild::start(&data, &library);
     discover_renderer(&data, &renderer);
 
@@ -1630,7 +1778,11 @@ fn request_body_limit_is_runtime_configurable_and_uncapped_in_yolo() {
         &" ".repeat(256),
     );
     assert_eq!(yolo_reply.status, 200, "{}", yolo_reply.text());
-    assert!(yolo_reply.text().contains("<Id>1</Id>"), "{}", yolo_reply.text());
+    assert!(
+        yolo_reply.text().contains("<Id>1</Id>"),
+        "{}",
+        yolo_reply.text()
+    );
     yolo_server.stop(&data);
 }
 
@@ -1717,7 +1869,11 @@ fn mcp_same_process_start_status_and_stop_succeed() {
 
     let started = call(json!({"action": "start"}));
     assert_eq!(started["status"].as_str(), Some("running"), "{started}");
-    assert_eq!(started["resource_mode"].as_str(), Some("standard"), "{started}");
+    assert_eq!(
+        started["resource_mode"].as_str(),
+        Some("standard"),
+        "{started}"
+    );
     assert!(started["max_connections"].as_u64().is_some(), "{started}");
     let status_running = call(json!({"action": "status"}));
     assert_eq!(
@@ -1756,7 +1912,9 @@ fn raw_status(port: u16, request: &str) -> (u16, String) {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("the read timeout is set");
-    stream.write_all(request.as_bytes()).expect("the request is sent");
+    stream
+        .write_all(request.as_bytes())
+        .expect("the request is sent");
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
@@ -1856,7 +2014,10 @@ fn hold_admitted(port: u16, count: usize) -> Vec<TcpStream> {
         if held.len() == count {
             return held;
         }
-        assert!(Instant::now() < deadline, "the server never admitted {count} connections");
+        assert!(
+            Instant::now() < deadline,
+            "the server never admitted {count} connections"
+        );
     }
 }
 
@@ -1869,7 +2030,10 @@ fn standard_connection_budget_is_enforced_on_the_running_server_and_yolo_lifts_i
 
     // Standard with a runtime-configured budget of two connection workers
     // (held within the measured one-per-core budget on a single-core host).
-    let slots = thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(2);
+    let slots = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(2);
     settings_set(&data, "memory_budget.mode=standard");
     settings_set(&data, "dlna.max_connections=2");
     let server = ServerChild::start(&data, &library);
@@ -1885,9 +2049,18 @@ fn standard_connection_budget_is_enforced_on_the_running_server_and_yolo_lifts_i
     let ranged = loop {
         let (status, _) = raw_status(server.http_port, "HEAD /content/1 HTTP/1.1\r\n\r\n");
         if status == 200 {
-            break http(server.http_port, "GET", "/content/1", &[("Range", "bytes=0-9")], &[]);
+            break http(
+                server.http_port,
+                "GET",
+                "/content/1",
+                &[("Range", "bytes=0-9")],
+                &[],
+            );
         }
-        assert!(Instant::now() < deadline, "the server never released its slots");
+        assert!(
+            Instant::now() < deadline,
+            "the server never released its slots"
+        );
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(ranged.status, 206);
@@ -1954,12 +2127,28 @@ fn ssdp_bind_failure_is_reported_in_cli_start_and_cross_process_status_while_htt
         .unwrap_or_else(|e| panic!("start stdout is JSON: {e}: {first_line:?}"));
     assert_eq!(started["status"].as_str(), Some("degraded"), "{started}");
     assert_eq!(started["degraded"].as_bool(), Some(true), "{started}");
-    assert_eq!(started["http_status"].as_str(), Some("running"), "{started}");
+    assert_eq!(
+        started["http_status"].as_str(),
+        Some("running"),
+        "{started}"
+    );
     assert_eq!(started["ssdp_status"].as_str(), Some("failed"), "{started}");
     assert_eq!(started["ssdp_bound"].as_bool(), Some(false), "{started}");
-    assert_eq!(started["discovery_available"].as_bool(), Some(false), "{started}");
-    assert_eq!(started["http_port"].as_u64(), Some(http_port as u64), "{started}");
-    assert_eq!(started["ssdp_port"].as_u64(), Some(ssdp_port as u64), "{started}");
+    assert_eq!(
+        started["discovery_available"].as_bool(),
+        Some(false),
+        "{started}"
+    );
+    assert_eq!(
+        started["http_port"].as_u64(),
+        Some(http_port as u64),
+        "{started}"
+    );
+    assert_eq!(
+        started["ssdp_port"].as_u64(),
+        Some(ssdp_port as u64),
+        "{started}"
+    );
     let ssdp_error = started["ssdp_error"]
         .as_str()
         .expect("start result carries ssdp_error");
@@ -1976,13 +2165,25 @@ fn ssdp_bind_failure_is_reported_in_cli_start_and_cross_process_status_while_htt
 
     // A separate CLI process sees the exact degraded state and SSDP error.
     let status = cli_ok(&data, &["--dlna", r#"{"action":"status"}"#]);
-    assert_eq!(status["status"].as_str(), Some("degraded_elsewhere"), "{status}");
+    assert_eq!(
+        status["status"].as_str(),
+        Some("degraded_elsewhere"),
+        "{status}"
+    );
     assert_eq!(status["degraded"].as_bool(), Some(true), "{status}");
     assert_eq!(status["http_status"].as_str(), Some("running"), "{status}");
     assert_eq!(status["ssdp_status"].as_str(), Some("failed"), "{status}");
     assert_eq!(status["ssdp_bound"].as_bool(), Some(false), "{status}");
-    assert_eq!(status["discovery_available"].as_bool(), Some(false), "{status}");
-    assert_eq!(status["ssdp_port"].as_u64(), Some(ssdp_port as u64), "{status}");
+    assert_eq!(
+        status["discovery_available"].as_bool(),
+        Some(false),
+        "{status}"
+    );
+    assert_eq!(
+        status["ssdp_port"].as_u64(),
+        Some(ssdp_port as u64),
+        "{status}"
+    );
     assert_eq!(status["ssdp_error"].as_str(), Some(ssdp_error), "{status}");
 
     // Failure stays scoped to discovery: HTTP description, SOAP browse, real
@@ -1998,9 +2199,19 @@ fn ssdp_bind_failure_is_reported_in_cli_start_and_cross_process_status_while_htt
          <StartingIndex>0</StartingIndex><RequestedCount>0</RequestedCount>",
     );
     assert_eq!(browse_soap.status, 200);
-    assert!(browse_soap.text().contains("clip"), "{}", browse_soap.text());
+    assert!(
+        browse_soap.text().contains("clip"),
+        "{}",
+        browse_soap.text()
+    );
 
-    let ranged = http(http_port, "GET", "/content/1", &[("Range", "bytes=0-15")], &[]);
+    let ranged = http(
+        http_port,
+        "GET",
+        "/content/1",
+        &[("Range", "bytes=0-15")],
+        &[],
+    );
     assert_eq!(ranged.status, 206);
     assert_eq!(ranged.body, clip_bytes[..16]);
 
@@ -2030,7 +2241,10 @@ fn ssdp_bind_failure_is_reported_in_cli_start_and_cross_process_status_while_htt
         let _ = stderr.read_to_string(&mut stderr_text);
     }
     let exit_status = child.0.wait().expect("server child exits");
-    assert!(exit_status.success(), "server exited cleanly: {stderr_text}");
+    assert!(
+        exit_status.success(),
+        "server exited cleanly: {stderr_text}"
+    );
     assert!(
         stderr_text.contains(&ssdp_port.to_string()),
         "CLI stderr must report the SSDP bind failure: {stderr_text:?}"
@@ -2125,12 +2339,36 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
     .expect("parsed start JSON");
     let started_struct = &start_res["structuredContent"];
     assert_eq!(&started_text, started_struct);
-    assert_eq!(started_struct["status"].as_str(), Some("degraded"), "{started_struct}");
-    assert_eq!(started_struct["degraded"].as_bool(), Some(true), "{started_struct}");
-    assert_eq!(started_struct["http_status"].as_str(), Some("running"), "{started_struct}");
-    assert_eq!(started_struct["ssdp_status"].as_str(), Some("failed"), "{started_struct}");
-    assert_eq!(started_struct["ssdp_bound"].as_bool(), Some(false), "{started_struct}");
-    assert_eq!(started_struct["discovery_available"].as_bool(), Some(false), "{started_struct}");
+    assert_eq!(
+        started_struct["status"].as_str(),
+        Some("degraded"),
+        "{started_struct}"
+    );
+    assert_eq!(
+        started_struct["degraded"].as_bool(),
+        Some(true),
+        "{started_struct}"
+    );
+    assert_eq!(
+        started_struct["http_status"].as_str(),
+        Some("running"),
+        "{started_struct}"
+    );
+    assert_eq!(
+        started_struct["ssdp_status"].as_str(),
+        Some("failed"),
+        "{started_struct}"
+    );
+    assert_eq!(
+        started_struct["ssdp_bound"].as_bool(),
+        Some(false),
+        "{started_struct}"
+    );
+    assert_eq!(
+        started_struct["discovery_available"].as_bool(),
+        Some(false),
+        "{started_struct}"
+    );
     let ssdp_error = started_struct["ssdp_error"]
         .as_str()
         .expect("RPC start carries ssdp_error");
@@ -2145,8 +2383,16 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
     }));
     let mcp_sc = &status_mcp["result"]["structuredContent"];
     assert_eq!(mcp_sc["status"].as_str(), Some("degraded"), "{status_mcp}");
-    assert_eq!(mcp_sc["ssdp_status"].as_str(), Some("failed"), "{status_mcp}");
-    assert_eq!(mcp_sc["ssdp_error"].as_str(), Some(ssdp_error), "{status_mcp}");
+    assert_eq!(
+        mcp_sc["ssdp_status"].as_str(),
+        Some("failed"),
+        "{status_mcp}"
+    );
+    assert_eq!(
+        mcp_sc["ssdp_error"].as_str(),
+        Some(ssdp_error),
+        "{status_mcp}"
+    );
 
     let status_direct = post_rpc(json!({
         "jsonrpc": "2.0",
@@ -2155,9 +2401,21 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
         "params": {"action": "status"}
     }));
     let direct_res = &status_direct["result"];
-    assert_eq!(direct_res["status"].as_str(), Some("degraded"), "{status_direct}");
-    assert_eq!(direct_res["ssdp_status"].as_str(), Some("failed"), "{status_direct}");
-    assert_eq!(direct_res["ssdp_error"].as_str(), Some(ssdp_error), "{status_direct}");
+    assert_eq!(
+        direct_res["status"].as_str(),
+        Some("degraded"),
+        "{status_direct}"
+    );
+    assert_eq!(
+        direct_res["ssdp_status"].as_str(),
+        Some("failed"),
+        "{status_direct}"
+    );
+    assert_eq!(
+        direct_res["ssdp_error"].as_str(),
+        Some(ssdp_error),
+        "{status_direct}"
+    );
 
     // Media serving, DLNA browse, and unrelated RPC tools remain fully operational.
     let served = http(http_port, "GET", "/content/1", &[], &[]);
@@ -2170,7 +2428,11 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
         "method": "dlna",
         "params": {"action": "browse", "object_id": "0"}
     }));
-    assert_eq!(browse_rpc["result"]["count"].as_u64(), Some(3), "{browse_rpc}");
+    assert_eq!(
+        browse_rpc["result"]["count"].as_u64(),
+        Some(3),
+        "{browse_rpc}"
+    );
 
     let unrelated = post_rpc(json!({
         "jsonrpc": "2.0",
@@ -2178,7 +2440,11 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
         "method": "tools/call",
         "params": {"name": "settings_get", "arguments": {"key": "dlna.ssdp_port"}}
     }));
-    assert_eq!(unrelated["result"]["isError"].as_bool(), Some(false), "{unrelated}");
+    assert_eq!(
+        unrelated["result"]["isError"].as_bool(),
+        Some(false),
+        "{unrelated}"
+    );
 
     // Stop cleanly through RPC.
     let stopped = post_rpc(json!({
@@ -2187,7 +2453,11 @@ fn rpc_and_mcp_surface_ssdp_bind_failure_while_preserving_http_and_other_tools()
         "method": "dlna",
         "params": {"action": "stop"}
     }));
-    assert_eq!(stopped["result"]["status"].as_str(), Some("stopped"), "{stopped}");
+    assert_eq!(
+        stopped["result"]["status"].as_str(),
+        Some("stopped"),
+        "{stopped}"
+    );
     drop(occupied);
 }
 
@@ -2218,14 +2488,42 @@ fn resource_parameters_are_configurable_via_cli_settings_and_yolo_lifts_caps() {
 
     let server = ServerChild::start(&data, &library);
     let status = cli_ok(&data, &["--dlna", r#"{"action":"status"}"#]);
-    assert_eq!(status["connection_stack_bytes"].as_u64(), Some(3 * 1024 * 1024), "{status}");
-    assert_eq!(status["connection_io_buffer_bytes"].as_u64(), Some(131_072), "{status}");
-    assert_eq!(status["header_working_set_bytes"].as_u64(), Some(512), "{status}");
+    assert_eq!(
+        status["connection_stack_bytes"].as_u64(),
+        Some(3 * 1024 * 1024),
+        "{status}"
+    );
+    assert_eq!(
+        status["connection_io_buffer_bytes"].as_u64(),
+        Some(131_072),
+        "{status}"
+    );
+    assert_eq!(
+        status["header_working_set_bytes"].as_u64(),
+        Some(512),
+        "{status}"
+    );
     assert_eq!(status["read_timeout_ms"].as_u64(), Some(15_000), "{status}");
-    assert_eq!(status["write_timeout_ms"].as_u64(), Some(20_000), "{status}");
-    assert_eq!(status["ssdp_read_timeout_ms"].as_u64(), Some(250), "{status}");
-    assert_eq!(status["request_buffer_bytes"].as_u64(), Some(1024), "{status}");
-    assert_eq!(status["request_chunk_bytes"].as_u64(), Some(256), "{status}");
+    assert_eq!(
+        status["write_timeout_ms"].as_u64(),
+        Some(20_000),
+        "{status}"
+    );
+    assert_eq!(
+        status["ssdp_read_timeout_ms"].as_u64(),
+        Some(250),
+        "{status}"
+    );
+    assert_eq!(
+        status["request_buffer_bytes"].as_u64(),
+        Some(1024),
+        "{status}"
+    );
+    assert_eq!(
+        status["request_chunk_bytes"].as_u64(),
+        Some(256),
+        "{status}"
+    );
 
     // Real media streaming still delivers exact bytes with custom I/O buffer & chunk size.
     let served = http(server.http_port, "GET", "/content/1", &[], &[]);

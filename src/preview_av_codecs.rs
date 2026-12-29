@@ -5,7 +5,6 @@
 //! 100% pure Rust (zero `unsafe`, zero external binaries, R1 compliant).
 
 use crate::hevc_av1;
-use crate::mezzanine_codecs;
 use crate::media_pipeline::{
     av1::Av1Decoder,
     h264::BaselineH264Decoder,
@@ -13,6 +12,7 @@ use crate::media_pipeline::{
     mpeg2::Mpeg2Reader,
     vp9::{self, Vp9Decoder},
 };
+use crate::mezzanine_codecs;
 use crate::preview_media_io::{
     check_preview_allocation, checked_byte_buffer, checked_u16_buffer, format_smpte_timecode,
     parse_smpte_timecode, yuv420p_to_rgba16_public, ColorMetadata, FrameData, FrameSelector,
@@ -40,7 +40,10 @@ impl<'a> MsbBits<'a> {
 
     fn read_bit(&mut self) -> Result<u32, String> {
         let idx = self.bit_pos >> 3;
-        let b = *self.data.get(idx).ok_or("Truncated video bitstream header")?;
+        let b = *self
+            .data
+            .get(idx)
+            .ok_or("Truncated video bitstream header")?;
         let bit = (b >> (7 - (self.bit_pos & 7))) & 1;
         self.bit_pos += 1;
         Ok(u32::from(bit))
@@ -258,7 +261,11 @@ fn planar_yuv16_to_rgba16(
     resident: usize,
 ) -> Result<Vec<u16>, String> {
     let cw = if sub_x != 0 { width.div_ceil(2) } else { width };
-    let ch = if sub_y != 0 { height.div_ceil(2) } else { height };
+    let ch = if sub_y != 0 {
+        height.div_ceil(2)
+    } else {
+        height
+    };
     let samples = width
         .checked_mul(height)
         .and_then(|p| p.checked_mul(4))
@@ -512,7 +519,8 @@ pub fn parse_av1_obus(data: &[u8]) -> Result<(Option<Av1SeqMeta>, Vec<(u8, &[u8]
                 color.transfer = transfer.to_owned();
                 color.matrix = matrix.to_owned();
                 color.range = if full_range { "full" } else { "limited" }.to_owned();
-                color.hdr = matches!(transfer, "pq" | "hlg") || primaries == "bt2020" || sh.bit_depth >= 10;
+                color.hdr =
+                    matches!(transfer, "pq" | "hlg") || primaries == "bt2020" || sh.bit_depth >= 10;
                 color.content_peak_nits = if color.hdr { 1000.0 } else { 100.0 };
                 color.display_peak_nits = color.content_peak_nits;
                 color.target_space = color.space.clone();
@@ -692,7 +700,8 @@ pub fn decode_via_os_media_reader(
         range: "limited".to_owned(),
         ..Default::default()
     });
-    let rgba16 = yuv420p_to_rgba16_public(y_plane, &u_plane, &v_plane, w_us, h_us, &color, resident)?;
+    let rgba16 =
+        yuv420p_to_rgba16_public(y_plane, &u_plane, &v_plane, w_us, h_us, &color, resident)?;
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let frame_count = cadence.frame_at(duration_ms).max(target_frame + 1);
     let media = MediaMetadata {
@@ -791,12 +800,13 @@ pub fn read_ivf_frame(
         ..Default::default()
     };
 
-    let read_packet = |f: &mut std::fs::File, off: u64, sz: usize, cur_res: usize| -> Result<Vec<u8>, String> {
-        let mut pkt = checked_byte_buffer(sz, cur_res)?;
-        f.seek(SeekFrom::Start(off)).map_err(io_err)?;
-        f.read_exact(&mut pkt).map_err(io_err)?;
-        Ok(pkt)
-    };
+    let read_packet =
+        |f: &mut std::fs::File, off: u64, sz: usize, cur_res: usize| -> Result<Vec<u8>, String> {
+            let mut pkt = checked_byte_buffer(sz, cur_res)?;
+            f.seek(SeekFrom::Start(off)).map_err(io_err)?;
+            f.read_exact(&mut pkt).map_err(io_err)?;
+            Ok(pkt)
+        };
 
     let (w, h, bit_depth, color_out, rgba16, codec_label) = match &fourcc {
         b"VP80" => {
@@ -856,9 +866,23 @@ pub fn read_ivf_frame(
                     &c,
                     resident,
                 )?;
-                (frame.width as u32, frame.height as u32, frame.bit_depth, c, r, "vp9")
+                (
+                    frame.width as u32,
+                    frame.height as u32,
+                    frame.bit_depth,
+                    c,
+                    r,
+                    "vp9",
+                )
             } else {
-                return decode_via_os_media_reader(path, selector, Some(color), "ivf", "vp9", resident);
+                return decode_via_os_media_reader(
+                    path,
+                    selector,
+                    Some(color),
+                    "ivf",
+                    "vp9",
+                    resident,
+                );
             }
         }
         b"AV01" => {
@@ -899,9 +923,23 @@ pub fn read_ivf_frame(
                     &c,
                     resident,
                 )?;
-                (frame.width as u32, frame.height as u32, frame.bit_depth, c, r, "av1")
+                (
+                    frame.width as u32,
+                    frame.height as u32,
+                    frame.bit_depth,
+                    c,
+                    r,
+                    "av1",
+                )
             } else {
-                return decode_via_os_media_reader(path, selector, Some(color), "ivf", "av1", resident);
+                return decode_via_os_media_reader(
+                    path,
+                    selector,
+                    Some(color),
+                    "ivf",
+                    "av1",
+                    resident,
+                );
             }
         }
         other => {
@@ -965,7 +1003,10 @@ pub fn read_y4m_frame(
             height = h.parse().map_err(|_| "Invalid Y4M height")?;
         } else if let Some(f) = tok.strip_prefix('F') {
             if let Some((n, d)) = f.split_once(':') {
-                fps = (n.parse().unwrap_or(24).max(1), d.parse().unwrap_or(1).max(1));
+                fps = (
+                    n.parse().unwrap_or(24).max(1),
+                    d.parse().unwrap_or(1).max(1),
+                );
             }
         } else if let Some(a) = tok.strip_prefix('A') {
             if let Some((n, d)) = a.split_once(':') {
@@ -1156,9 +1197,15 @@ pub fn read_disctape_frame(
     if width < 2 || height < 2 || count == 0 {
         return Err("Invalid DISCTAPE1 geometry or empty tape".into());
     }
-    let fps = if height >= 576 { (25, 1) } else { (30_000, 1_001) };
+    let fps = if height >= 576 {
+        (25, 1)
+    } else {
+        (30_000, 1_001)
+    };
     let idx = resolve_idx(selector, fps, count)?;
-    let y_len = width.checked_mul(height).ok_or("Tape frame dimensions overflow")?;
+    let y_len = width
+        .checked_mul(height)
+        .ok_or("Tape frame dimensions overflow")?;
     let c_len = (width / 2)
         .checked_mul(height / 2)
         .ok_or("Tape chroma dimensions overflow")?;
@@ -1166,7 +1213,11 @@ pub fn read_disctape_frame(
         .checked_add(c_len.checked_mul(2).ok_or("Tape frame size overflow")?)
         .ok_or("Tape frame size overflow")?;
     let seek_pos = 49u64
-        .checked_add((idx as u64).checked_mul(frame_bytes as u64).ok_or("Tape offset overflow")?)
+        .checked_add(
+            (idx as u64)
+                .checked_mul(frame_bytes as u64)
+                .ok_or("Tape offset overflow")?,
+        )
         .ok_or("Tape offset overflow")?;
     f.seek(SeekFrom::Start(seek_pos))
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1312,12 +1363,10 @@ pub fn read_avi_frame(
             } else if id == b"strf" && *current_is_vids && sz >= 40 && sz <= 65_536 {
                 let mut body = vec![0u8; sz as usize];
                 if file.read_exact(&mut body).is_ok() {
-                    *width =
-                        i32::from_le_bytes([body[4], body[5], body[6], body[7]]).unsigned_abs()
-                            as usize;
-                    *height =
-                        i32::from_le_bytes([body[8], body[9], body[10], body[11]]).unsigned_abs()
-                            as usize;
+                    *width = i32::from_le_bytes([body[4], body[5], body[6], body[7]]).unsigned_abs()
+                        as usize;
+                    *height = i32::from_le_bytes([body[8], body[9], body[10], body[11]])
+                        .unsigned_abs() as usize;
                     *bit_count = u16::from_le_bytes([body[14], body[15]]);
                     fourcc.copy_from_slice(&body[16..20]);
                 }
@@ -1393,7 +1442,11 @@ pub fn read_avi_frame(
                 rgba16[d] = u16::from(row[x * bpp + 2]) * 257;
                 rgba16[d + 1] = u16::from(row[x * bpp + 1]) * 257;
                 rgba16[d + 2] = u16::from(row[x * bpp]) * 257;
-                rgba16[d + 3] = if has_alpha { u16::from(row[x * bpp + 3]) * 257 } else { 65_535 };
+                rgba16[d + 3] = if has_alpha {
+                    u16::from(row[x * bpp + 3]) * 257
+                } else {
+                    65_535
+                };
             }
         }
         FrameData::from_rgba16(
@@ -1507,7 +1560,8 @@ pub fn read_avi_frame(
         let mut cursor = 0usize;
         for &(foff, fsz) in &frame_index[..=idx] {
             file.seek(SeekFrom::Start(foff)).map_err(io_err)?;
-            file.read_exact(&mut concat[cursor..cursor + fsz]).map_err(io_err)?;
+            file.read_exact(&mut concat[cursor..cursor + fsz])
+                .map_err(io_err)?;
             cursor += fsz;
         }
         let mut dec = BaselineH264Decoder::from_annexb(&concat)?;
@@ -1672,7 +1726,9 @@ pub fn read_flv_frame(
             last_pic = Some(dec.decode_avcc_sample(&pkt)?);
         }
         let pic = last_pic.ok_or("FLV H.264 decoder produced no frame")?;
-        let rgba16 = yuv420p_to_rgba16_public(&pic.y, &pic.u, &pic.v, pic.width, pic.height, &color, resident)?;
+        let rgba16 = yuv420p_to_rgba16_public(
+            &pic.y, &pic.u, &pic.v, pic.width, pic.height, &color, resident,
+        )?;
         (pic.width as u32, pic.height as u32, rgba16, "h264")
     } else if let Some(ref cfg) = hvcc {
         let mut pkts = Vec::with_capacity(idx + 1);
@@ -1695,7 +1751,14 @@ pub fn read_flv_frame(
         }
         (w as u32, h as u32, rgba16, "hevc")
     } else {
-        return decode_via_os_media_reader(path, selector, Some(color), "flv", "flv_video", resident);
+        return decode_via_os_media_reader(
+            path,
+            selector,
+            Some(color),
+            "flv",
+            "flv_video",
+            resident,
+        );
     };
 
     let media = MediaMetadata {
@@ -1865,7 +1928,9 @@ pub fn decode_mpeg2_packets_frame(
     }
     let idx = resolve_idx(selector, fps, frames.len())?;
     let pic = &frames[idx];
-    let rgba16 = yuv420p_to_rgba16_public(&pic.y, &pic.cb, &pic.cr, pic.width, pic.height, &color, resident)?;
+    let rgba16 = yuv420p_to_rgba16_public(
+        &pic.y, &pic.cb, &pic.cr, pic.width, pic.height, &color, resident,
+    )?;
     let cadence = Cadence::from_parts(fps.0, fps.1);
     let media = MediaMetadata {
         kind: "video".to_owned(),
@@ -1883,7 +1948,15 @@ pub fn decode_mpeg2_packets_frame(
         timecode: format_smpte_timecode(idx as u64, fps),
         interlaced,
     };
-    FrameData::from_rgba16(pic.width as u32, pic.height as u32, rgba16, bit_depth, false, color, media)
+    FrameData::from_rgba16(
+        pic.width as u32,
+        pic.height as u32,
+        rgba16,
+        bit_depth,
+        false,
+        color,
+        media,
+    )
 }
 
 fn resolve_idx(selector: &FrameSelector, fps: (u32, u32), count: usize) -> Result<usize, String> {

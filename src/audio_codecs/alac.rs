@@ -900,7 +900,7 @@ impl AlacStreamDecoder {
                 if bits > pkt.len().saturating_mul(8).saturating_sub(br.bit_pos) {
                     return Err("Truncated ALAC raw samples".into());
                 }
-            let mut chs = vec![Vec::new(); ch_count];
+                let mut chs = vec![Vec::new(); ch_count];
                 for ch in &mut chs {
                     ch.try_reserve_exact(n)
                         .map_err(|_| "ALAC channel allocation failed")?;

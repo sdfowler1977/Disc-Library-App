@@ -396,11 +396,7 @@ pub fn stabilize_pitch(
     let frame_rate = sample_rate / hop as f64;
     let wobble_rate = zero_crossing_rate(&correction, frame_rate);
     let x = std::f64::consts::PI * wobble_rate * frame as f64 / sample_rate;
-    let attenuation = if x.abs() < 1e-9 {
-        1.0
-    } else {
-        x.sin() / x
-    };
+    let attenuation = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
     let undo = if attenuation > 1e-9 {
         (1.0 / attenuation).clamp(1.0, MAX_UNDO_ATTENUATION)
     } else {
@@ -521,13 +517,19 @@ fn cubic_sample(signal: &[f64], position: f64) -> f64 {
     // At the ends of the signal the kernel extrapolates the missing
     // neighbour along the line through the two samples it has, so the
     // kernel stays exact on a straight line at every position.
-    let y0 = if base == 0 { 2.0 * y1 - y2 } else { at(base - 1) };
-    let y3 = if base + 2 >= n { 2.0 * y2 - y1 } else { at(base + 2) };
-    y1
-        + 0.5
-            * t
-            * (y2 - y0
-                + t * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + t * (3.0 * (y1 - y2) + y3 - y0)))
+    let y0 = if base == 0 {
+        2.0 * y1 - y2
+    } else {
+        at(base - 1)
+    };
+    let y3 = if base + 2 >= n {
+        2.0 * y2 - y1
+    } else {
+        at(base + 2)
+    };
+    y1 + 0.5
+        * t
+        * (y2 - y0 + t * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + t * (3.0 * (y1 - y2) + y3 - y0)))
 }
 
 /// The tempo trend of `values`: a global least-squares line plus the mean of
@@ -901,11 +903,7 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
             let mags = (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt();
             let held = floor[bin].max(1e-12);
             let target = (mags - oversub * held).max(floor_fraction * held);
-            let scale = if mags > 1e-12 {
-                target / mags
-            } else {
-                0.0
-            };
+            let scale = if mags > 1e-12 { target / mags } else { 0.0 };
             real[bin] *= scale;
             imag[bin] *= scale;
         }
@@ -946,7 +944,10 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
 /// frequencies land in the first half of the buffer.
 fn fft(real: &mut [f64], imag: &mut [f64]) {
     let n = real.len();
-    assert!(n.is_power_of_two(), "The transform length is a power of two");
+    assert!(
+        n.is_power_of_two(),
+        "The transform length is a power of two"
+    );
     assert_eq!(n, imag.len());
     // Bit-reverse the order first so the butterflies can run in place.
     let mut bits = 0;
@@ -1035,10 +1036,7 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         level_out: level_in,
     };
     if samples.is_empty() || rate < MIN_RATE || rate > MAX_RATE {
-        return Repaired {
-            samples,
-            report,
-        };
+        return Repaired { samples, report };
     }
     if settings.de_click {
         report.clicks = de_click(
@@ -1079,7 +1077,9 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
             rate,
             hertz,
             settings.hum_bandwidth_hz,
-            settings.hum_harmonics.clamp(MIN_HUM_HARMONIC, MAX_HUM_HARMONIC),
+            settings
+                .hum_harmonics
+                .clamp(MIN_HUM_HARMONIC, MAX_HUM_HARMONIC),
         );
         report.hum_hz = if applied == 0 { 0.0 } else { hertz };
     }
@@ -1088,10 +1088,7 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         samples = cleaned;
     }
     report.level_out = rms_of(&samples);
-    Repaired {
-        samples,
-        report,
-    }
+    Repaired { samples, report }
 }
 
 /// The root-mean-square level of a sample slice.
@@ -1290,7 +1287,10 @@ mod tests {
             short_burst[i] = 0.8;
         }
         let clicks_short = de_click(&mut short_burst, 0.35, 8, 6);
-        assert_eq!(clicks_short, 0, "A 7-sample run exceeds max_run=6 and must stay untouched");
+        assert_eq!(
+            clicks_short, 0,
+            "A 7-sample run exceeds max_run=6 and must stay untouched"
+        );
         for i in 100..107 {
             assert!(
                 (short_burst[i] - 0.8).abs() < 1e-12,
@@ -1488,7 +1488,9 @@ mod tests {
             );
         }
         // In the interior the trend is the centred moving average.
-        let wobbled: Vec<f64> = (0..40).map(|i| 5.0 + 3.0 * (i as f64 * 0.2).sin()).collect();
+        let wobbled: Vec<f64> = (0..40)
+            .map(|i| 5.0 + 3.0 * (i as f64 * 0.2).sin())
+            .collect();
         let trend = tempo_trend(&wobbled, 9);
         for i in 4..36 {
             let mean: f64 = wobbled[i - 4..=i + 4].iter().sum::<f64>() / 9.0;
@@ -1772,7 +1774,10 @@ mod tests {
     fn hiss_reduction_keeps_a_short_signal_intact() {
         let samples = tone(128, 48_000.0, 1_000.0, 0.4);
         let (cleaned, floor) = reduce_hiss(&samples, &Settings::default());
-        assert_eq!(cleaned, samples, "A signal shorter than one frame passes through");
+        assert_eq!(
+            cleaned, samples,
+            "A signal shorter than one frame passes through"
+        );
         assert!(floor.is_empty());
     }
 
@@ -1900,9 +1905,7 @@ mod tests {
         let mut samples = Vec::with_capacity(count);
         for i in 0..count {
             let t = i as f64 / rate;
-            samples.push(
-                0.3 * (TWO_PI * 60.0 * t).sin() + 0.3 * (TWO_PI * 1_000.0 * t).sin(),
-            );
+            samples.push(0.3 * (TWO_PI * 60.0 * t).sin() + 0.3 * (TWO_PI * 1_000.0 * t).sin());
         }
         let track = Track {
             sample_rate: rate,

@@ -23,8 +23,8 @@ mod media_organizer;
 use media_organizer::{
     auto_tag, auto_tag_stem, canonical_stem, compare_quality, identity_key, is_media,
     is_reserved_disc_structure, is_upgrade, normalized_file_name, plan_batch, preset_satisfies,
-    CATALOG_FORMAT, HdrFormat, IngestScheduler, MediaCatalog, MediaKind, ObservedFile, Preset,
-    QualityFacts, VideoCodec, WatchFolder, WatchPolicy,
+    HdrFormat, IngestScheduler, MediaCatalog, MediaKind, ObservedFile, Preset, QualityFacts,
+    VideoCodec, WatchFolder, WatchPolicy, CATALOG_FORMAT,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -430,7 +430,10 @@ fn duplicate_detection_groups_copies_of_one_identity() {
         identity_key(&auto_tag_stem("Show.Name.S01E02.1080p.x264"))
     );
     // The higher quality copy is the keeper.
-    assert_eq!(groups[0].keeper().file_name, "show_name_s01e02_2160p_x265.mkv");
+    assert_eq!(
+        groups[0].keeper().file_name,
+        "show_name_s01e02_2160p_x265.mkv"
+    );
 
     // Adding the same name twice replaces the entry instead of
     // duplicating it.
@@ -445,7 +448,9 @@ fn duplicate_detection_groups_copies_of_one_identity() {
     assert_eq!(catalog.len(), before);
 
     // A name that carries a directory is refused.
-    assert!(catalog.add("folder/a.mkv", auto_tag_stem("a"), None).is_err());
+    assert!(catalog
+        .add("folder/a.mkv", auto_tag_stem("a"), None)
+        .is_err());
     assert!(catalog.add("", auto_tag_stem("a"), None).is_err());
 
     // Removal goes by identity key and file name, and an empty catalog is
@@ -503,11 +508,46 @@ fn quality_ranking_keeps_the_higher_quality_copy() {
         Some(HdrFormat::Hdr10),
     );
     assert!(is_upgrade(&dv, &hdr10));
-    let av1 = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::Av1), Some(2), None);
-    let hevc = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::Hevc), Some(2), None);
-    let vp9 = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::Vp9), Some(2), None);
-    let h264 = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::H264), Some(2), None);
-    let mpeg2 = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::Mpeg2), Some(2), None);
+    let av1 = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::Av1),
+        Some(2),
+        None,
+    );
+    let hevc = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::Hevc),
+        Some(2),
+        None,
+    );
+    let vp9 = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::Vp9),
+        Some(2),
+        None,
+    );
+    let h264 = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
+    let mpeg2 = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::Mpeg2),
+        Some(2),
+        None,
+    );
     assert!(is_upgrade(&av1, &hevc));
     assert!(is_upgrade(&hevc, &vp9));
     assert!(is_upgrade(&vp9, &h264));
@@ -515,14 +555,56 @@ fn quality_ranking_keeps_the_higher_quality_copy() {
 
     // Channels, then bitrate, then size break the remaining ties. An
     // absent measurement ranks below every present one.
-    let five_one = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::H264), Some(6), None);
-    let stereo = facts(1_000, Some(1080), Some(1_000), Some(VideoCodec::H264), Some(2), None);
+    let five_one = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::H264),
+        Some(6),
+        None,
+    );
+    let stereo = facts(
+        1_000,
+        Some(1080),
+        Some(1_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
     assert!(is_upgrade(&five_one, &stereo));
-    let fast = facts(1_000, Some(1080), Some(8_000), Some(VideoCodec::H264), Some(2), None);
-    let slow = facts(1_000, Some(1080), Some(4_000), Some(VideoCodec::H264), Some(2), None);
+    let fast = facts(
+        1_000,
+        Some(1080),
+        Some(8_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
+    let slow = facts(
+        1_000,
+        Some(1080),
+        Some(4_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
     assert!(is_upgrade(&fast, &slow));
-    let big = facts(9_000, Some(1080), Some(4_000), Some(VideoCodec::H264), Some(2), None);
-    let small = facts(1_000, Some(1080), Some(4_000), Some(VideoCodec::H264), Some(2), None);
+    let big = facts(
+        9_000,
+        Some(1080),
+        Some(4_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
+    let small = facts(
+        1_000,
+        Some(1080),
+        Some(4_000),
+        Some(VideoCodec::H264),
+        Some(2),
+        None,
+    );
     assert!(is_upgrade(&big, &small));
     assert!(!is_upgrade(&small, &big));
 
@@ -564,10 +646,19 @@ fn quality_ranking_keeps_the_higher_quality_copy() {
 
 #[test]
 fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
-    let target = preset("streaming", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr);
-    let mut scheduler =
-        IngestScheduler::new(vec![folder("/media/inbox", policy(60, 120, target.clone()))])
-            .unwrap();
+    let target = preset(
+        "streaming",
+        1080,
+        VideoCodec::H264,
+        4_000,
+        2,
+        HdrFormat::Sdr,
+    );
+    let mut scheduler = IngestScheduler::new(vec![folder(
+        "/media/inbox",
+        policy(60, 120, target.clone()),
+    )])
+    .unwrap();
 
     let show = observed("/media/inbox/Show.Name.S01E02.1080p.x264.mkv", 100, 111);
     let show_changed = observed("/media/inbox/Show.Name.S01E02.1080p.x264.mkv", 150, 999);
@@ -616,7 +707,9 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
     assert!(report.enqueued.is_empty());
     assert_eq!(
         report.held,
-        vec![PathBuf::from("/media/inbox/Other.Name.S01E03.720p.x264.mkv")]
+        vec![PathBuf::from(
+            "/media/inbox/Other.Name.S01E03.720p.x264.mkv"
+        )]
     );
     let report = scheduler
         .observe(0, seconds(240), &[show.clone(), other.clone()])
@@ -627,18 +720,27 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
         .observe(0, seconds(300), &[show.clone(), other.clone()])
         .unwrap();
     assert_eq!(report.enqueued.len(), 1);
-    assert_eq!(report.enqueued[0].file_name, "Other.Name.S01E03.720p.x264.mkv");
+    assert_eq!(
+        report.enqueued[0].file_name,
+        "Other.Name.S01E03.720p.x264.mkv"
+    );
     assert_eq!(scheduler.queue().len(), 2);
 
     // The second file changes and a third appears: the changed file leaves
     // the queue and waits for a fresh window, the new file is held, and the
     // queued first file is untouched.
     let report = scheduler
-        .observe(0, seconds(360), &[show.clone(), other_changed.clone(), third.clone()])
+        .observe(
+            0,
+            seconds(360),
+            &[show.clone(), other_changed.clone(), third.clone()],
+        )
         .unwrap();
     assert_eq!(
         report.removed,
-        vec![PathBuf::from("/media/inbox/Other.Name.S01E03.720p.x264.mkv")]
+        vec![PathBuf::from(
+            "/media/inbox/Other.Name.S01E03.720p.x264.mkv"
+        )]
     );
     assert_eq!(
         report.held,
@@ -649,7 +751,11 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
     );
     assert_eq!(scheduler.queue().len(), 1);
     let report = scheduler
-        .observe(0, seconds(420), &[show.clone(), other_changed.clone(), third.clone()])
+        .observe(
+            0,
+            seconds(420),
+            &[show.clone(), other_changed.clone(), third.clone()],
+        )
         .unwrap();
     assert!(report.enqueued.is_empty());
     assert_eq!(report.held.len(), 2);
@@ -660,17 +766,20 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
         .observe(0, seconds(480), &[show.clone(), other_changed.clone()])
         .unwrap();
     assert_eq!(report.enqueued.len(), 1);
-    assert_eq!(report.enqueued[0].file_name, "Other.Name.S01E03.720p.x264.mkv");
+    assert_eq!(
+        report.enqueued[0].file_name,
+        "Other.Name.S01E03.720p.x264.mkv"
+    );
     assert_eq!(
         report.removed,
-        vec![PathBuf::from("/media/inbox/Third.Name.S01E04.720p.x264.mkv")]
+        vec![PathBuf::from(
+            "/media/inbox/Third.Name.S01E04.720p.x264.mkv"
+        )]
     );
     assert_eq!(scheduler.queue().len(), 2);
 
     // An ingested file stays out of the queue across observations.
-    assert!(scheduler.mark_ingested(Path::new(
-        "/media/inbox/Show.Name.S01E02.1080p.x264.mkv"
-    )));
+    assert!(scheduler.mark_ingested(Path::new("/media/inbox/Show.Name.S01E02.1080p.x264.mkv")));
     assert_eq!(scheduler.queue().len(), 1);
     assert_eq!(
         scheduler.queue()[0].file_name,
@@ -686,14 +795,24 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
 
     // A change re-opens the ingested file for a fresh window.
     let report = scheduler
-        .observe(0, seconds(600), &[show_changed.clone(), other_changed.clone()])
+        .observe(
+            0,
+            seconds(600),
+            &[show_changed.clone(), other_changed.clone()],
+        )
         .unwrap();
     assert_eq!(
         report.held,
-        vec![PathBuf::from("/media/inbox/Show.Name.S01E02.1080p.x264.mkv")]
+        vec![PathBuf::from(
+            "/media/inbox/Show.Name.S01E02.1080p.x264.mkv"
+        )]
     );
     let report = scheduler
-        .observe(0, seconds(660), &[show_changed.clone(), other_changed.clone()])
+        .observe(
+            0,
+            seconds(660),
+            &[show_changed.clone(), other_changed.clone()],
+        )
         .unwrap();
     assert!(report.enqueued.is_empty());
     let report = scheduler
@@ -708,12 +827,18 @@ fn watch_folder_ingest_waits_for_stability_and_honours_the_poll_interval() {
 
 #[test]
 fn the_scheduler_caps_nothing_and_validates_every_configured_value() {
-    let target = preset("streaming", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr);
+    let target = preset(
+        "streaming",
+        1080,
+        VideoCodec::H264,
+        4_000,
+        2,
+        HdrFormat::Sdr,
+    );
 
     // No queue cap: three hundred files all enter the queue.
     let mut scheduler =
-        IngestScheduler::new(vec![folder("/media/inbox", policy(60, 60, target.clone()))])
-            .unwrap();
+        IngestScheduler::new(vec![folder("/media/inbox", policy(60, 60, target.clone()))]).unwrap();
     let files: Vec<ObservedFile> = (0..300)
         .map(|index| observed(&format!("/media/inbox/file-{index:03}.mkv"), 100, 111))
         .collect();
@@ -759,9 +884,17 @@ fn the_scheduler_caps_nothing_and_validates_every_configured_value() {
     assert!(folder("/x", invalid).validate().is_err());
     let invalid = policy(60, 0, target.clone());
     assert!(folder("/x", invalid).validate().is_err());
-    let invalid = policy(60, 60, preset("", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr));
+    let invalid = policy(
+        60,
+        60,
+        preset("", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr),
+    );
     assert!(folder("/x", invalid).validate().is_err());
-    let invalid = policy(60, 60, preset("name", 0, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr));
+    let invalid = policy(
+        60,
+        60,
+        preset("name", 0, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr),
+    );
     assert!(folder("/x", invalid).validate().is_err());
     assert!(IngestScheduler::new(vec![]).is_err());
     assert!(IngestScheduler::new(vec![folder("/x", policy(0, 60, target))]).is_err());
@@ -809,8 +942,22 @@ fn the_batch_matrix_plans_keepers_against_the_presets_they_do_not_meet() {
         .add("unmeasured.mkv", auto_tag_stem("Unmeasured.Movie"), None)
         .unwrap();
 
-    let streaming = preset("streaming", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr);
-    let archive = preset("archive", 2160, VideoCodec::Av1, 12_000, 8, HdrFormat::DolbyVision);
+    let streaming = preset(
+        "streaming",
+        1080,
+        VideoCodec::H264,
+        4_000,
+        2,
+        HdrFormat::Sdr,
+    );
+    let archive = preset(
+        "archive",
+        2160,
+        VideoCodec::Av1,
+        12_000,
+        8,
+        HdrFormat::DolbyVision,
+    );
 
     // The high copy meets the streaming preset on every dimension; the
     // archive preset outranks it on channels.
@@ -874,14 +1021,23 @@ fn the_batch_matrix_plans_keepers_against_the_presets_they_do_not_meet() {
     assert_eq!(plan, again);
 
     // An invalid preset is refused before any job is planned.
-    assert!(
-        plan_batch(&catalog, &[preset("", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr)])
-            .is_err()
-    );
-    assert!(
-        plan_batch(&catalog, &[preset("name", 0, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr)])
-            .is_err()
-    );
+    assert!(plan_batch(
+        &catalog,
+        &[preset("", 1080, VideoCodec::H264, 4_000, 2, HdrFormat::Sdr)]
+    )
+    .is_err());
+    assert!(plan_batch(
+        &catalog,
+        &[preset(
+            "name",
+            0,
+            VideoCodec::H264,
+            4_000,
+            2,
+            HdrFormat::Sdr
+        )]
+    )
+    .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -927,7 +1083,10 @@ fn the_catalog_round_trips_through_a_readable_format_marker() {
     let loaded = MediaCatalog::load(&path).unwrap();
     assert_eq!(loaded.len(), 3);
     assert_eq!(loaded.entries(), catalog.entries());
-    assert_eq!(loaded.duplicate_groups().len(), catalog.duplicate_groups().len());
+    assert_eq!(
+        loaded.duplicate_groups().len(),
+        catalog.duplicate_groups().len()
+    );
 
     // The stored document carries the readable format marker and nothing
     // but the format and the entries.
@@ -1155,10 +1314,22 @@ fn reserved_disc_structures_and_full_path_duplicates_behave_honestly() {
         );
     }
 
-    assert_eq!(normalized_file_name(Path::new("VIDEO_TS.IFO")), "VIDEO_TS.IFO");
-    assert_eq!(normalized_file_name(Path::new("VIDEO_TS.BUP")), "VIDEO_TS.BUP");
-    assert_eq!(normalized_file_name(Path::new("VTS_01_0.IFO")), "VTS_01_0.IFO");
-    assert_eq!(normalized_file_name(Path::new("VTS_01_1.VOB")), "VTS_01_1.VOB");
+    assert_eq!(
+        normalized_file_name(Path::new("VIDEO_TS.IFO")),
+        "VIDEO_TS.IFO"
+    );
+    assert_eq!(
+        normalized_file_name(Path::new("VIDEO_TS.BUP")),
+        "VIDEO_TS.BUP"
+    );
+    assert_eq!(
+        normalized_file_name(Path::new("VTS_01_0.IFO")),
+        "VTS_01_0.IFO"
+    );
+    assert_eq!(
+        normalized_file_name(Path::new("VTS_01_1.VOB")),
+        "VTS_01_1.VOB"
+    );
     assert_eq!(normalized_file_name(Path::new("index.bdmv")), "index.bdmv");
 
     // Full-path catalog entries keep distinct copies that share the same filename across folders,
@@ -1173,26 +1344,52 @@ fn reserved_disc_structures_and_full_path_duplicates_behave_honestly() {
         .add_path(
             p_a,
             auto_tag_stem("Solaris 1972 1080p x264"),
-            Some(facts(2_000_000_000, Some(1080), Some(4_000), Some(VideoCodec::H264), Some(2), None)),
+            Some(facts(
+                2_000_000_000,
+                Some(1080),
+                Some(4_000),
+                Some(VideoCodec::H264),
+                Some(2),
+                None,
+            )),
         )
         .unwrap();
     catalog
         .add_path(
             p_b,
             auto_tag_stem("Solaris 1972 2160p HEVC"),
-            Some(facts(8_000_000_000, Some(2160), Some(18_000), Some(VideoCodec::Hevc), Some(6), Some(HdrFormat::Hdr10))),
+            Some(facts(
+                8_000_000_000,
+                Some(2160),
+                Some(18_000),
+                Some(VideoCodec::Hevc),
+                Some(6),
+                Some(HdrFormat::Hdr10),
+            )),
         )
         .unwrap();
     catalog
-        .add_path(vmg_ifo, auto_tag_stem("VIDEO_TS"), Some(facts(12_288, None, None, None, None, None)))
+        .add_path(
+            vmg_ifo,
+            auto_tag_stem("VIDEO_TS"),
+            Some(facts(12_288, None, None, None, None, None)),
+        )
         .unwrap();
     catalog
-        .add_path(vmg_bup, auto_tag_stem("VIDEO_TS"), Some(facts(12_288, None, None, None, None, None)))
+        .add_path(
+            vmg_bup,
+            auto_tag_stem("VIDEO_TS"),
+            Some(facts(12_288, None, None, None, None, None)),
+        )
         .unwrap();
 
     assert_eq!(catalog.len(), 4);
     let groups = catalog.duplicate_groups();
-    assert_eq!(groups.len(), 1, "VIDEO_TS.IFO/.BUP must never form a duplicate group");
+    assert_eq!(
+        groups.len(),
+        1,
+        "VIDEO_TS.IFO/.BUP must never form a duplicate group"
+    );
     assert_eq!(groups[0].entries.len(), 2);
     assert_eq!(
         groups[0].keeper().path.as_deref(),
@@ -1223,18 +1420,8 @@ fn check_no_identity(value: &Value, allowed: &[&str]) {
                 );
                 let lower = key.to_lowercase();
                 for token in [
-                    "user",
-                    "host",
-                    "machine",
-                    "author",
-                    "owner",
-                    "creator",
-                    "time",
-                    "date",
-                    "stamp",
-                    "serial",
-                    "uuid",
-                    "created",
+                    "user", "host", "machine", "author", "owner", "creator", "time", "date",
+                    "stamp", "serial", "uuid", "created",
                 ] {
                     assert!(
                         !lower.contains(token),

@@ -7,11 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 #[allow(dead_code)]
-fn disc_url(root:&Path)->String{
+fn disc_url(root: &Path) -> String {
     let name = root.to_string_lossy().replace('\\', "/");
-    name.trim_start_matches('/').replace('%',"%25").replace('#',"%23").replace('?',"%3F").replace(' ',"%20")
+    name.trim_start_matches('/')
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20")
 }
-#[allow(dead_code)] fn cs(s: &str) -> R<CString> {
+#[allow(dead_code)]
+fn cs(s: &str) -> R<CString> {
     CString::new(s).map_err(|e| e.to_string())
 }
 pub fn word(v: &[u8], p: usize, n: usize) -> R<usize> {
@@ -24,30 +29,42 @@ fn bcd(n: usize) -> usize {
 }
 // DVD cells are physical, but alternate angles occupy the same slot in
 // the movie clock. Follow angle one and verify that path in the reader log.
-fn feature_cells(a:&[u8], table:usize, count:usize, angles:usize)->R<Vec<usize>> {
-    if !(1..=9).contains(&angles) { return Err("Invalid DVD angle count".into()); }
-    let mut path=Vec::new();
-    let mut i=0;
-    while i<count {
-        let pos=table+24*i;
-        path.push(i+1);
-        match word(a,pos,1)? & 0xf0 {
-            0 => i+=1,
-            0x50 if angles>1 && i+angles<=count => {
+fn feature_cells(a: &[u8], table: usize, count: usize, angles: usize) -> R<Vec<usize>> {
+    if !(1..=9).contains(&angles) {
+        return Err("Invalid DVD angle count".into());
+    }
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let pos = table + 24 * i;
+        path.push(i + 1);
+        match word(a, pos, 1)? & 0xf0 {
+            0 => i += 1,
+            0x50 if angles > 1 && i + angles <= count => {
                 for offset in 0..angles {
-                    let cell=pos+24*offset;
-                    let flag=if offset==0 {0x50} else if offset+1==angles {0xd0} else {0x90};
-                    if word(a,cell,1)? & 0xf0 != flag || word(a,cell+4,4)?!=word(a,pos+4,4)?
-                        || word(a,cell+3,1)?!=0 {
+                    let cell = pos + 24 * offset;
+                    let flag = if offset == 0 {
+                        0x50
+                    } else if offset + 1 == angles {
+                        0xd0
+                    } else {
+                        0x90
+                    };
+                    if word(a, cell, 1)? & 0xf0 != flag
+                        || word(a, cell + 4, 4)? != word(a, pos + 4, 4)?
+                        || word(a, cell + 3, 1)? != 0
+                    {
                         return Err("Inconsistent DVD angle block".into());
                     }
                 }
-                i+=angles;
+                i += angles;
             }
             _ => return Err("Unsupported DVD branch".into()),
         }
     }
-    if angles>1 && path.len()==count { return Err("Missing DVD angle block".into()); }
+    if angles > 1 && path.len() == count {
+        return Err("Missing DVD angle block".into());
+    }
     Ok(path)
 }
 fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
@@ -59,7 +76,7 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
     let set = word(&vm, r + 6, 1)?;
     let tt = word(&vm, r + 7, 1)?;
     let chapters = word(&vm, r + 2, 2)?;
-    let angles = word(vm,r+1,1)?;
+    let angles = word(vm, r + 1, 1)?;
     if tt == 0 || chapters == 0 {
         return Err("Invalid DVD feature".into());
     }
@@ -77,20 +94,20 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
     let mut starts = Vec::new();
     let mut cells = Vec::new();
     let mut program_cells = Vec::new();
-    let mut chapter_sectors=Vec::new();
+    let mut chapter_sectors = Vec::new();
     let mut ticks = 0usize;
     let mut sectors = 0usize;
     let pal = word(&a, c + 7, 1)? >> 6 == 1;
     let rate = if pal { 25 } else { 30 };
     let mut first = 0;
-    let path=feature_cells(a,table,count,angles)?;
+    let path = feature_cells(a, table, count, angles)?;
     for &number in &path {
-        let i=number-1;
+        let i = number - 1;
         let pos = table + 24 * i;
         if i == 0 {
             first = word(&a, pos + 8, 4)?
         }
-        let cell_start=sectors;
+        let cell_start = sectors;
         sectors += 1 + word(&a, pos + 20, 4)?
             .checked_sub(word(&a, pos + 8, 4)?)
             .ok_or("Invalid DVD cell")?;
@@ -105,7 +122,7 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
             }
             if word(&a, map + pn - 1, 1)? == i + 1 {
                 starts.push(ticks);
-                program_cells.push(i+1);
+                program_cells.push(i + 1);
                 chapter_sectors.push(cell_start);
             }
         }
@@ -114,14 +131,14 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
                 + bcd(word(&a, pos + 5, 1)?) * 60
                 + bcd(word(&a, pos + 6, 1)?))
             + bcd(word(&a, pos + 7, 1)? & 63);
-        cells.push((ticks,word(a,pos+3,1)?));
+        cells.push((ticks, word(a, pos + 3, 1)?));
     }
     if starts.len() != chapters || starts.first() != Some(&0) {
         return Err("Incomplete DVD chapter map".into());
     }
     let ms = |n: usize| if pal { n * 40 } else { (n * 1001 + 15) / 30 };
     let duration = ms(ticks);
-    let last_start=starts.last().copied().map(ms);
+    let last_start = starts.last().copied().map(ms);
     let marks: Vec<_> = starts
         .into_iter()
         .map(ms)
@@ -163,50 +180,69 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
         }
         ordinal += 1;
     }
-    let mut result=json!({"title":title,"set":set,"chapter_count":chapters,"start_ms":marks,"expected_ms":duration,"sectors":sectors,"first_sector":first,"pal":pal,"wide":word(a,512,1)?&12==12,"tracks":tracks});
-    result["chapter_sectors"]=json!(chapter_sectors);
-    result["audio_channels"]=channels;
-    if marks.len()+1==chapters {
-        result["exit_ms"]=json!(last_start);
+    let mut result = json!({"title":title,"set":set,"chapter_count":chapters,"start_ms":marks,"expected_ms":duration,"sectors":sectors,"first_sector":first,"pal":pal,"wide":word(a,512,1)?&12==12,"tracks":tracks});
+    result["chapter_sectors"] = json!(chapter_sectors);
+    result["audio_channels"] = channels;
+    if marks.len() + 1 == chapters {
+        result["exit_ms"] = json!(last_start);
     }
-    if duration>=900_000 && angles==1 {
-        if let Some(layout)=cell_layout(a,c,table,count){
-            result["cell_layout"]=json!(layout);
-            let mut spans=Vec::new();
-            for i in 0..count{
-                let off=table+i*24;
-                spans.push([word(a,off+8,4)?,word(a,off+20,4)?,word(a,off+4,4)?]);
+    if duration >= 900_000 && angles == 1 {
+        if let Some(layout) = cell_layout(a, c, table, count) {
+            result["cell_layout"] = json!(layout);
+            let mut spans = Vec::new();
+            for i in 0..count {
+                let off = table + i * 24;
+                spans.push([
+                    word(a, off + 8, 4)?,
+                    word(a, off + 20, 4)?,
+                    word(a, off + 4, 4)?,
+                ]);
             }
-            result["ordered_cells"]=json!(spans);
-            if layout=="branched"{
-                let mut seen=std::collections::BTreeSet::new();
-                let mut duplicate=false;
-                for i in 0..count{
-                    if !seen.insert((word(a,table+i*24+8,4)?,word(a,table+i*24+20,4)?)){duplicate=true;}
+            result["ordered_cells"] = json!(spans);
+            if layout == "branched" {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut duplicate = false;
+                for i in 0..count {
+                    if !seen.insert((
+                        word(a, table + i * 24 + 8, 4)?,
+                        word(a, table + i * 24 + 20, 4)?,
+                    )) {
+                        duplicate = true;
+                    }
                 }
-                result["duplicate_cells"]=json!(duplicate);
+                result["duplicate_cells"] = json!(duplicate);
                 // Only the very last program may jump to a tiny shared exit.
-                if !duplicate && count>=4 && chapters>=4 && program_cells.last()==Some(&count)
-                    && marks.len()==chapters && duration-marks[chapters-1]<=2000
-                    && sectors-chapter_sectors[chapters-1]<=256 && cells.iter().all(|x|x.1==0) {
-                    let last=word(a,table+(count-1)*24+8,4)?;
-                    let body=chapter_sectors[chapters-1];
-                    if (last>first+body || last+sectors-body<=first) && (1..count-1).all(|i|
-                        word(a,table+i*24+8,4).ok()==word(a,table+(i-1)*24+20,4).ok().map(|n|n+1)){
-                        result["exit_sector"]=json!(last);
-                        result["episode_sectors"]=json!(body);
+                if !duplicate
+                    && count >= 4
+                    && chapters >= 4
+                    && program_cells.last() == Some(&count)
+                    && marks.len() == chapters
+                    && duration - marks[chapters - 1] <= 2000
+                    && sectors - chapter_sectors[chapters - 1] <= 256
+                    && cells.iter().all(|x| x.1 == 0)
+                {
+                    let last = word(a, table + (count - 1) * 24 + 8, 4)?;
+                    let body = chapter_sectors[chapters - 1];
+                    if (last > first + body || last + sectors - body <= first)
+                        && (1..count - 1).all(|i| {
+                            word(a, table + i * 24 + 8, 4).ok()
+                                == word(a, table + (i - 1) * 24 + 20, 4).ok().map(|n| n + 1)
+                        })
+                    {
+                        result["exit_sector"] = json!(last);
+                        result["episode_sectors"] = json!(body);
                     }
                 }
             }
         }
     }
-    if angles>1 {
-        result["angle_count"]=json!(angles);
-        result["angle_path"]=json!(path);
-    } else if cells.iter().any(|v|v.1!=0) {
-        result["program_cells"]=json!(program_cells);
-        result["cell_ends"]=json!(cells.iter().map(|v|ms(v.0)).collect::<Vec<_>>());
-        result["commands"]=json!(cells.iter().map(|v|v.1).collect::<Vec<_>>());
+    if angles > 1 {
+        result["angle_count"] = json!(angles);
+        result["angle_path"] = json!(path);
+    } else if cells.iter().any(|v| v.1 != 0) {
+        result["program_cells"] = json!(program_cells);
+        result["cell_ends"] = json!(cells.iter().map(|v| ms(v.0)).collect::<Vec<_>>());
+        result["commands"] = json!(cells.iter().map(|v| v.1).collect::<Vec<_>>());
     }
     Ok(result)
 }
@@ -227,17 +263,17 @@ fn edition(idx: &serde_json::Value) -> Option<Edition> {
 fn titles(root: &Path) -> R<Vec<serde_json::Value>> {
     Ok(title_inventory(root)?.0)
 }
-pub(crate) fn title_inventory(root:&Path)->R<(Vec<serde_json::Value>,Option<u64>)>{
+pub(crate) fn title_inventory(root: &Path) -> R<(Vec<serde_json::Value>, Option<u64>)> {
     let d = root.join("VIDEO_TS");
     let vm = fs::read(d.join("VIDEO_TS.IFO")).msg()?;
     let t = word(&vm, 196, 4)? * 2048;
-    let mut unindexed=Some(0);
+    let mut unindexed = Some(0);
     let mut sets = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for title in 1..=word(&vm, t, 2)?.min(99) {
         let set = word(&vm, t + 8 + 12 * (title - 1) + 6, 1)?;
         if !(1..=99).contains(&set) {
-            unindexed=None;
+            unindexed = None;
             continue;
         }
         let a = sets
@@ -247,17 +283,23 @@ pub(crate) fn title_inventory(root:&Path)->R<(Vec<serde_json::Value>,Option<u64>
             if let Ok(idx) = index(&vm, a, title) {
                 out.push(idx);
             } else {
-                unindexed=unindexed.zip(title_runtime(&vm,a,t+8+12*(title-1))).map(|(x,y)|x.max(y));
+                unindexed = unindexed
+                    .zip(title_runtime(&vm, a, t + 8 + 12 * (title - 1)))
+                    .map(|(x, y)| x.max(y));
             }
-        } else {unindexed=None;}
+        } else {
+            unindexed = None;
+        }
     }
-    Ok((out,unindexed))
+    Ok((out, unindexed))
 }
 include!("auto_feature.rs");
 include!("cell_map.rs");
 include!("supplement.rs");
-pub(crate) fn single_feature(all:&[serde_json::Value],unknown:Option<u64>)->bool{
-    auto_feature(all,unknown).is_some()||mapped_feature(all,unknown).is_some()||menu_pair(all).is_some()
+pub(crate) fn single_feature(all: &[serde_json::Value], unknown: Option<u64>) -> bool {
+    auto_feature(all, unknown).is_some()
+        || mapped_feature(all, unknown).is_some()
+        || menu_pair(all).is_some()
 }
 pub(crate) fn feature_title_number(root: &Path) -> Option<u16> {
     let parent = if root.join("VIDEO_TS").is_dir() {
@@ -273,7 +315,9 @@ pub(crate) fn feature_title_number(root: &Path) -> Option<u16> {
         .or_else(|| menu_pair(&all))?;
     u16::try_from(target).ok()
 }
-pub(crate) fn paired_editions(all:&[serde_json::Value],unknown:Option<u64>)->bool{menu_pair(all).is_some()||mapped_feature(all,unknown).is_some()}
+pub(crate) fn paired_editions(all: &[serde_json::Value], unknown: Option<u64>) -> bool {
+    menu_pair(all).is_some() || mapped_feature(all, unknown).is_some()
+}
 include!("batch_reader.rs");
 fn counterpart<'a>(
     all: &'a [serde_json::Value],
@@ -350,65 +394,109 @@ fn select(all: &[serde_json::Value], title: usize, audio: i32) -> R<serde_json::
     });
     Ok(selected)
 }
-fn plausible_feature(all:&[serde_json::Value],base:&serde_json::Value,now:i64,chapter:i32)->bool{
-    let ms=base["expected_ms"].as_u64().unwrap_or(0);
-    let longest=all.iter().filter_map(|v|v["expected_ms"].as_u64()).max().unwrap_or(0);
-    (0..=15000).contains(&now) && (0..=1).contains(&chapter) && ms>=2_400_000
-        && ms>=longest.saturating_sub(longest/10)
-        && base["chapter_count"].as_u64().unwrap_or(0)>=3
+fn plausible_feature(
+    all: &[serde_json::Value],
+    base: &serde_json::Value,
+    now: i64,
+    chapter: i32,
+) -> bool {
+    let ms = base["expected_ms"].as_u64().unwrap_or(0);
+    let longest = all
+        .iter()
+        .filter_map(|v| v["expected_ms"].as_u64())
+        .max()
+        .unwrap_or(0);
+    (0..=15000).contains(&now)
+        && (0..=1).contains(&chapter)
+        && ms >= 2_400_000
+        && ms >= longest.saturating_sub(longest / 10)
+        && base["chapter_count"].as_u64().unwrap_or(0) >= 3
 }
-fn menu_features(all:&[serde_json::Value])->Vec<i32>{
-    let mut options:Vec<_>=all.iter().filter_map(|v|{
-        let ms=v["expected_ms"].as_u64()?;
-        let title=v["title"].as_i64()?;
-        if !(1..=99).contains(&title) || ms<60_000 || v["tracks"].as_array()?.is_empty() {return None;}
-        Some((ms,v["wide"]==true,title as i32))
-    }).collect();
-    let long=options.iter().any(|v|v.0>=1_200_000);
-    options.retain(|v|!long || v.0>=1_200_000);
-    options.sort_by_key(|v|(std::cmp::Reverse(v.0/60000),!v.1,std::cmp::Reverse(v.0),v.2));
-    options.into_iter().map(|v|v.2).collect()
+fn menu_features(all: &[serde_json::Value]) -> Vec<i32> {
+    let mut options: Vec<_> = all
+        .iter()
+        .filter_map(|v| {
+            let ms = v["expected_ms"].as_u64()?;
+            let title = v["title"].as_i64()?;
+            if !(1..=99).contains(&title) || ms < 60_000 || v["tracks"].as_array()?.is_empty() {
+                return None;
+            }
+            Some((ms, v["wide"] == true, title as i32))
+        })
+        .collect();
+    let long = options.iter().any(|v| v.0 >= 1_200_000);
+    options.retain(|v| !long || v.0 >= 1_200_000);
+    options.sort_by_key(|v| {
+        (
+            std::cmp::Reverse(v.0 / 60000),
+            !v.1,
+            std::cmp::Reverse(v.0),
+            v.2,
+        )
+    });
+    options.into_iter().map(|v| v.2).collect()
 }
-#[allow(dead_code)] fn manual_title(all:&[serde_json::Value], t:i32, len:i64, audio:i32) -> R<serde_json::Value>{
-    if t<=0 || len<=0 { return Err("Choose Play on the disc menu.".into()); }
-    let base=all.iter().find(|v|v["title"]==t).ok_or("This title has an unsupported DVD layout.")?;
-    let duration=base["expected_ms"].as_i64().ok_or("Missing title duration.")?;
-    if duration<60_000 || (len-duration).abs()>duration/350+2000 {
+#[allow(dead_code)]
+fn manual_title(all: &[serde_json::Value], t: i32, len: i64, audio: i32) -> R<serde_json::Value> {
+    if t <= 0 || len <= 0 {
+        return Err("Choose Play on the disc menu.".into());
+    }
+    let base = all
+        .iter()
+        .find(|v| v["title"] == t)
+        .ok_or("This title has an unsupported DVD layout.")?;
+    let duration = base["expected_ms"]
+        .as_i64()
+        .ok_or("Missing title duration.")?;
+    if duration < 60_000 || (len - duration).abs() > duration / 350 + 2000 {
         return Err("Wait for the selected title to begin playing.".into());
     }
-    if audio<0 || !(128..=135).contains(&(audio&255)) ||
-      !base["tracks"].as_array().is_some_and(|tracks| tracks.iter().any(|a| a["stream"]==(audio&7))){
+    if audio < 0
+        || !(128..=135).contains(&(audio & 255))
+        || !base["tracks"]
+            .as_array()
+            .is_some_and(|tracks| tracks.iter().any(|a| a["stream"] == (audio & 7)))
+    {
         return Err("Choose a Dolby Digital track on the DVD menu.".into());
     }
     // An explicit user selection wins over automatic widescreen preference.
-    let mut value=select(std::slice::from_ref(base), t as usize,audio)?;
-    value["manual_menu"]=json!(true);
-    value["menu_length_ms"]=json!(len);
+    let mut value = select(std::slice::from_ref(base), t as usize, audio)?;
+    value["manual_menu"] = json!(true);
+    value["menu_length_ms"] = json!(len);
     Ok(value)
 }
 // A mounted volume can report title zero for minutes while the player
 // enumerates the disc. Do not spend the menu or Play timeout in that state.
-#[allow(dead_code)] fn player_ready(titles:i32,length:i64,elapsed:u64)->R<bool>{
-    if titles>0 || length>0 { return Ok(true); }
-    if elapsed>=360 { return Err("DVD player could not finish opening the disc".into()); }
+#[allow(dead_code)]
+fn player_ready(titles: i32, length: i64, elapsed: u64) -> R<bool> {
+    if titles > 0 || length > 0 {
+        return Ok(true);
+    }
+    if elapsed >= 360 {
+        return Err("DVD player could not finish opening the disc".into());
+    }
     Ok(false)
 }
 // A cold optical drive can take longer than the menu animation itself.
 // A still DVD menu can have a zero clock forever, so wait for picture
 // evidence instead of requiring a nonzero playback time.
 #[derive(Default)]
-#[allow(dead_code)] struct MenuPicture {
+#[allow(dead_code)]
+struct MenuPicture {
     next_probe: u64,
     seen: Option<u64>,
 }
-#[allow(dead_code)] impl MenuPicture {
+#[allow(dead_code)]
+impl MenuPicture {
     fn ready(&mut self, elapsed: u64, mut picture: impl FnMut() -> bool) -> bool {
         if let Some(first) = self.seen {
             return elapsed >= 14 && elapsed.saturating_sub(first) >= 3;
         }
         if elapsed >= self.next_probe {
             self.next_probe = elapsed + 3;
-            if picture() { self.seen = Some(elapsed); }
+            if picture() {
+                self.seen = Some(elapsed);
+            }
         }
         false
     }
@@ -416,12 +504,14 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
 
 // A long animated lead-in can ignore Enter until its buttons go live.
 // Permit one more activation only on a continuously advancing menu.
-#[allow(dead_code)] struct MenuAttempt {
+#[allow(dead_code)]
+struct MenuAttempt {
     length: i64,
     first: i64,
     last: i64,
 }
-#[allow(dead_code)] impl MenuAttempt {
+#[allow(dead_code)]
+impl MenuAttempt {
     fn observe(&mut self, title: i32, length: i64, now: i64) -> bool {
         if title != 0 || length != self.length || now < 0 || now + 500 < self.last {
             self.length = 0;
@@ -432,12 +522,14 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
 }
 
 #[derive(Default)]
-#[allow(dead_code)] struct Preview {
+#[allow(dead_code)]
+struct Preview {
     since: Option<Instant>,
     stopped: bool,
 }
-#[allow(dead_code)] impl Preview {
-    fn update(&mut self, ready:bool, stop:bool, now:Instant) -> Option<bool> {
+#[allow(dead_code)]
+impl Preview {
+    fn update(&mut self, ready: bool, stop: bool, now: Instant) -> Option<bool> {
         let pause = if ready {
             let start = *self.since.get_or_insert(now);
             self.stopped || stop || now.duration_since(start) >= Duration::from_secs(10)
@@ -445,12 +537,20 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
             self.since = None;
             false
         };
-        if self.stopped == pause {return None}
-        self.stopped=pause;
+        if self.stopped == pause {
+            return None;
+        }
+        self.stopped = pause;
         Some(pause)
     }
 }
-fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, label: &str) -> R<serde_json::Value> {
+fn menu(
+    _dir: &Path,
+    root: &Path,
+    _job: &Path,
+    interactive: bool,
+    label: &str,
+) -> R<serde_json::Value> {
     let all = titles(root)?;
     if interactive {
         let (title, audio) = crate::dvd_remote_window::run_interactive_menu(root, label, &all)?;
@@ -473,8 +573,7 @@ fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, label: &str) -
             tracks
                 .iter()
                 .find(|t| {
-                    t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64)
-                        && t["role"] == 1
+                    t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64) && t["role"] == 1
                 })
                 .or_else(|| {
                     tracks
@@ -491,15 +590,17 @@ fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, label: &str) -
 }
 // VLC can exit successfully at a read failure, sometimes even logging EOF.
 // An incomplete title must never be released to the encoder as complete.
-fn reader_status(text: &str) -> R<()> { reader_end(text,false) }
-fn reader_end(text: &str, menu_return:bool) -> R<()> {
+fn reader_status(text: &str) -> R<()> {
+    reader_end(text, false)
+}
+fn reader_end(text: &str, menu_return: bool) -> R<()> {
     let mut skipped = false;
     let mut eof = false;
-    let mut title_count=None;
-    let mut last_title=None;
-    let mut next_missing=None;
-    let mut no_device=false;
-    let mut opened=false;
+    let mut title_count = None;
+    let mut last_title = None;
+    let mut next_missing = None;
+    let mut no_device = false;
+    let mut opened = false;
     for line in text.lines() {
         let line = line.to_ascii_lowercase();
         if line.contains("dvdread error: read failed") || line.contains("dvdread could not read") {
@@ -513,20 +614,32 @@ fn reader_end(text: &str, menu_return:bool) -> R<()> {
         // Some readers probe title N+1 after extracting the last title on both OSes.
         // A folder source also has no underlying device name. Accept these
         // messages only with a successful open, last title and confirmed EOF.
-        if let Some(n)=line.split_once("dvdread debug: number of titles: "){
-            title_count=n.1.trim().parse::<u32>().ok();
+        if let Some(n) = line.split_once("dvdread debug: number of titles: ") {
+            title_count = n.1.trim().parse::<u32>().ok();
         }
-        if line.contains("dvdread debug: open vts "){
-            last_title=line.split_once("for title ").and_then(|(_,n)|n.trim().parse::<u32>().ok());
-            opened=true;
+        if line.contains("dvdread debug: open vts ") {
+            last_title = line
+                .split_once("for title ")
+                .and_then(|(_, n)| n.trim().parse::<u32>().ok());
+            opened = true;
         }
-        if cfg!(any(target_os="linux",test)) && line.trim().ends_with("dvdread error: couldn't find device name.") && !opened{
-            no_device=true;
+        if cfg!(any(target_os = "linux", test))
+            && line
+                .trim()
+                .ends_with("dvdread error: couldn't find device name.")
+            && !opened
+        {
+            no_device = true;
             continue;
         }
-        if let Some((_,v))=line.split_once("dvdread error: failed next title, trying another: "){
+        if let Some((_, v)) = line.split_once("dvdread error: failed next title, trying another: ")
+        {
             if opened && next_missing.is_none() {
-                next_missing=Some(v.trim().parse::<u32>().map_err(|_|"Invalid DVD title boundary")?);
+                next_missing = Some(
+                    v.trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Invalid DVD title boundary")?,
+                );
                 continue;
             }
         }
@@ -536,8 +649,11 @@ fn reader_end(text: &str, menu_return:bool) -> R<()> {
         skipped |= line.contains("dvdread") && line.contains("skipping cell");
         eof |= line.contains("eof reached");
     }
-    if no_device && !opened || next_missing.is_some_and(|n| !eof || n==0 || Some(n)!=title_count || Some(n)!=last_title) {
-        return Err("DVD reader could not open the complete title".into())
+    if no_device && !opened
+        || next_missing
+            .is_some_and(|n| !eof || n == 0 || Some(n) != title_count || Some(n) != last_title)
+    {
+        return Err("DVD reader could not open the complete title".into());
     }
     if skipped {
         return Err("DVD reader skipped part of the movie. Clean the disc and retry.".into());
@@ -550,287 +666,466 @@ fn reader_end(text: &str, menu_return:bool) -> R<()> {
 // A cell command may replace the sub-second end marker with its own
 // one-cell program chain. Require the entire feature in order, right
 // through its last sector, before treating that reset as an ending.
-fn terminal_program(idx:&serde_json::Value, log:&str, cells:&[u64], programs:&[u64])->Option<u64>{
-    let map=idx["program_cells"].as_array()?;
-    let ends=idx["cell_ends"].as_array()?;
-    let commands=idx["commands"].as_array()?;
-    let n=ends.len();
-    if n<3 || cells.len()!=n || programs.len()!=n || commands.len()!=n
-        || map.len()<3 || map.len() as u64!=idx["chapter_count"].as_u64()?
-        || idx["start_ms"].as_array()?.len()+1!=map.len() || idx["angle_path"].is_array()
-        || map.first()?!=1 || map.last()?.as_u64()?!=n as u64 || commands[n-2].as_u64()?==0
-        || cells[n-1]!=1 || programs[n-1]!=1 || idx["navigation"]!=true {return None}
-    let starts:Vec<_>=map.iter().map(|v|v.as_u64()).collect::<Option<_>>()?;
-    if starts.windows(2).any(|p|p[0]>=p[1]) {return None}
-    for i in 0..n-1 {
-        if cells[i]!=i as u64+1 || programs[i]!=starts.partition_point(|&c| c<=cells[i]) as u64 {return None}
+fn terminal_program(
+    idx: &serde_json::Value,
+    log: &str,
+    cells: &[u64],
+    programs: &[u64],
+) -> Option<u64> {
+    let map = idx["program_cells"].as_array()?;
+    let ends = idx["cell_ends"].as_array()?;
+    let commands = idx["commands"].as_array()?;
+    let n = ends.len();
+    if n < 3
+        || cells.len() != n
+        || programs.len() != n
+        || commands.len() != n
+        || map.len() < 3
+        || map.len() as u64 != idx["chapter_count"].as_u64()?
+        || idx["start_ms"].as_array()?.len() + 1 != map.len()
+        || idx["angle_path"].is_array()
+        || map.first()? != 1
+        || map.last()?.as_u64()? != n as u64
+        || commands[n - 2].as_u64()? == 0
+        || cells[n - 1] != 1
+        || programs[n - 1] != 1
+        || idx["navigation"] != true
+    {
+        return None;
     }
-    let end=ends[n-2].as_u64()?;
-    let ms=ends[n-1].as_u64()?.checked_sub(end)?;
-    let (before,tail)=log.rsplit_once("DVDNAV_CELL_CHANGE")?;
-    let (_,last)=before.rsplit_once("DVDNAV_CELL_CHANGE")?;
-    let field=|part:&str,key:&str|->Option<u64>{
-        let mut values=part.lines().filter(|l|l.starts_with("dvdnav debug:"))
-            .filter_map(|l|l.split_once(key).map(|v|v.1));
-        let value=values.next()?.trim().parse().ok()?;
+    let starts: Vec<_> = map.iter().map(|v| v.as_u64()).collect::<Option<_>>()?;
+    if starts.windows(2).any(|p| p[0] >= p[1]) {
+        return None;
+    }
+    for i in 0..n - 1 {
+        if cells[i] != i as u64 + 1
+            || programs[i] != starts.partition_point(|&c| c <= cells[i]) as u64
+        {
+            return None;
+        }
+    }
+    let end = ends[n - 2].as_u64()?;
+    let ms = ends[n - 1].as_u64()?.checked_sub(end)?;
+    let (before, tail) = log.rsplit_once("DVDNAV_CELL_CHANGE")?;
+    let (_, last) = before.rsplit_once("DVDNAV_CELL_CHANGE")?;
+    let field = |part: &str, key: &str| -> Option<u64> {
+        let mut values = part
+            .lines()
+            .filter(|l| l.starts_with("dvdnav debug:"))
+            .filter_map(|l| l.split_once(key).map(|v| v.1));
+        let value = values.next()?.trim().parse().ok()?;
         values.next().is_none().then_some(value)
     };
-    let len=field(tail,"- cell_length=")?;
-    let ticks=field(tail,"- pgc_length=")?;
-    if !(1..=1000).contains(&ms) || idx["expected_ms"]!=ends[n-1]
-        || ticks==0 || ticks>90000 || ticks.abs_diff(ms*90)>180
-        || field(last,"- cell_length=")?!=idx["sectors"].as_u64()?
-        || len==0 || idx["first_sector"]!=len || field(tail,"- pg_length=")?!=len
-        || field(tail,"- cell_start=")?!=0 || field(tail,"- pg_start=")?!=0
-        || !tail.contains("main debug: EOF reached") || reader_status(log).is_err(){return None}
+    let len = field(tail, "- cell_length=")?;
+    let ticks = field(tail, "- pgc_length=")?;
+    if !(1..=1000).contains(&ms)
+        || idx["expected_ms"] != ends[n - 1]
+        || ticks == 0
+        || ticks > 90000
+        || ticks.abs_diff(ms * 90) > 180
+        || field(last, "- cell_length=")? != idx["sectors"].as_u64()?
+        || len == 0
+        || idx["first_sector"] != len
+        || field(tail, "- pg_length=")? != len
+        || field(tail, "- cell_start=")? != 0
+        || field(tail, "- pg_start=")? != 0
+        || !tail.contains("main debug: EOF reached")
+        || reader_status(log).is_err()
+    {
+        return None;
+    }
     Some(end)
 }
 
 // A DVD can direct the player across alternative cells inside a chapter.
 // Only a logged jump from a cell with an authored command can change timing.
-fn navigation_timeline(idx:&serde_json::Value, log:&str)->R<serde_json::Value>{
-    let mut result=idx.clone();
-    let log=if let Some((main,end))=terminal_exit(idx,log){
-        result["terminal_program"]=json!(true);
-        result["terminal_exit"]=json!(true);
-        result["expected_ms"]=json!(end);
+fn navigation_timeline(idx: &serde_json::Value, log: &str) -> R<serde_json::Value> {
+    let mut result = idx.clone();
+    let log = if let Some((main, end)) = terminal_exit(idx, log) {
+        result["terminal_program"] = json!(true);
+        result["terminal_exit"] = json!(true);
+        result["expected_ms"] = json!(end);
         main
-    }else if let Some((main,end))=trailing_vts_exit(idx,log){
-        result["terminal_exit"]=json!(true);
-        if let Some(end_ms)=end {
-            result["terminal_program"]=json!(true);
-            result["expected_ms"]=json!(end_ms);
+    } else if let Some((main, end)) = trailing_vts_exit(idx, log) {
+        result["terminal_exit"] = json!(true);
+        if let Some(end_ms) = end {
+            result["terminal_program"] = json!(true);
+            result["expected_ms"] = json!(end_ms);
         }
         main
-    }else{log};
-    let mut cells=Vec::new();
-    let mut programs=Vec::new();
-    let mut matched=false;
-    let mut domain=false;
-    let mut opened=false;
-    let title=idx["title"].as_u64().ok_or("Missing navigation title")?;
-    let chapters=idx["chapter_count"].as_u64().ok_or("Missing navigation chapters")?;
+    } else {
+        log
+    };
+    let mut cells = Vec::new();
+    let mut programs = Vec::new();
+    let mut matched = false;
+    let mut domain = false;
+    let mut opened = false;
+    let title = idx["title"].as_u64().ok_or("Missing navigation title")?;
+    let chapters = idx["chapter_count"]
+        .as_u64()
+        .ok_or("Missing navigation chapters")?;
     for line in log.lines() {
-        if line.contains("successfully opened") && line.contains(&format!("#{title}:1-{title}:{chapters}'")) {opened=true;}
-        if !line.starts_with("dvdnav "){continue;}
-        if line.starts_with("dvdnav error:") && (opened || !(line.contains("Unable to open device file") || line.contains("This is probably an Arccos Protected DVD"))) {
+        if line.contains("successfully opened")
+            && line.contains(&format!("#{title}:1-{title}:{chapters}'"))
+        {
+            opened = true;
+        }
+        if !line.starts_with("dvdnav ") {
+            continue;
+        }
+        if line.starts_with("dvdnav error:")
+            && (opened
+                || !(line.contains("Unable to open device file")
+                    || line.contains("This is probably an Arccos Protected DVD")))
+        {
             return Err("DVD playback reported a navigation error".into());
         }
-        let number=|tag:&str|line.split_once(tag).and_then(|(_,s)|s.trim().parse::<u64>().ok());
-        if let Some(v)=number("- vtsN=") {
-            if idx["set"]!=v {return Err("DVD playback changed title set".into())}
-            matched=true;
+        let number = |tag: &str| {
+            line.split_once(tag)
+                .and_then(|(_, s)| s.trim().parse::<u64>().ok())
+        };
+        if let Some(v) = number("- vtsN=") {
+            if idx["set"] != v {
+                return Err("DVD playback changed title set".into());
+            }
+            matched = true;
         }
-        if let Some(v)=number("- domain=") {
-            if v!=2{return Err("DVD playback returned to the menu".into())}
-            domain=true;
+        if let Some(v) = number("- domain=") {
+            if v != 2 {
+                return Err("DVD playback returned to the menu".into());
+            }
+            domain = true;
         }
-        if let Some(v)=number("- cellN="){cells.push(v);}
-        if let Some(v)=number("- pgN="){programs.push(v);}
+        if let Some(v) = number("- cellN=") {
+            cells.push(v);
+        }
+        if let Some(v) = number("- pgN=") {
+            programs.push(v);
+        }
     }
-    if let Some(end)=terminal_program(idx,log,&cells,&programs) {
+    if let Some(end) = terminal_program(idx, log, &cells, &programs) {
         cells.pop();
         programs.pop();
-        result["terminal_program"]=json!(true);
-        result["expected_ms"]=json!(end);
+        result["terminal_program"] = json!(true);
+        result["expected_ms"] = json!(end);
     }
-    if !opened || !matched || !domain || cells.first()!=Some(&1) || cells.len()!=programs.len()
-        || programs.first()!=Some(&1) || programs.windows(2).any(|p|p[1]<p[0] || p[1]>p[0]+1)
-        || programs.last().copied().unwrap_or(0) < idx["start_ms"].as_array().ok_or("Missing DVD chapters")?.len() as u64 {
-        return Err("DVD playback did not reach every chapter".into())
+    if !opened
+        || !matched
+        || !domain
+        || cells.first() != Some(&1)
+        || cells.len() != programs.len()
+        || programs.first() != Some(&1)
+        || programs.windows(2).any(|p| p[1] < p[0] || p[1] > p[0] + 1)
+        || programs.last().copied().unwrap_or(0)
+            < idx["start_ms"]
+                .as_array()
+                .ok_or("Missing DVD chapters")?
+                .len() as u64
+    {
+        return Err("DVD playback did not reach every chapter".into());
     }
     if idx["angle_path"].is_array() {
-        if idx["angle_path"]!=json!(cells) {
+        if idx["angle_path"] != json!(cells) {
             return Err("DVD playback did not follow the selected angle".into());
         }
         return Ok(result);
     }
-    let mut jumps=Vec::new();
+    let mut jumps = Vec::new();
     for pair in cells.windows(2) {
-        if pair[1]==pair[0]+1 {continue}
-        let from=pair[0] as usize;
-        let to=pair[1] as usize;
-        let end=|n:usize|idx["cell_ends"][n-1].as_u64().ok_or("Invalid navigation cell");
-        if to<=from || idx["commands"][from-1].as_u64().unwrap_or(0)==0
-            || idx["program_cells"].as_array().is_none_or(|p|p.iter().any(|v|v.as_u64().is_some_and(|n|n>from as u64 && n<to as u64))) {
-            return Err("DVD playback missed a required cell".into())
+        if pair[1] == pair[0] + 1 {
+            continue;
         }
-        let start=end(from)?;
-        let next=end(to-1)?;
+        let from = pair[0] as usize;
+        let to = pair[1] as usize;
+        let end = |n: usize| {
+            idx["cell_ends"][n - 1]
+                .as_u64()
+                .ok_or("Invalid navigation cell")
+        };
+        if to <= from
+            || idx["commands"][from - 1].as_u64().unwrap_or(0) == 0
+            || idx["program_cells"].as_array().is_none_or(|p| {
+                p.iter()
+                    .any(|v| v.as_u64().is_some_and(|n| n > from as u64 && n < to as u64))
+            })
+        {
+            return Err("DVD playback missed a required cell".into());
+        }
+        let start = end(from)?;
+        let next = end(to - 1)?;
         end(to)?;
-        if next<=start || next-start>15000 {return Err("Unsupported DVD navigation jump".into())}
-        jumps.push((start,next));
+        if next <= start || next - start > 15000 {
+            return Err("Unsupported DVD navigation jump".into());
+        }
+        jumps.push((start, next));
     }
-    let offset=|t:u64|jumps.iter().filter(|v|v.1<=t).map(|v|v.1-v.0).sum::<u64>();
-    for mark in result["start_ms"].as_array_mut().ok_or("Invalid chapters")? {
-        let ms=mark.as_u64().ok_or("Invalid chapter time")?;
-        *mark=json!(ms.checked_sub(offset(ms)).ok_or("Invalid chapter offset")?);
+    let offset = |t: u64| {
+        jumps
+            .iter()
+            .filter(|v| v.1 <= t)
+            .map(|v| v.1 - v.0)
+            .sum::<u64>()
+    };
+    for mark in result["start_ms"]
+        .as_array_mut()
+        .ok_or("Invalid chapters")?
+    {
+        let ms = mark.as_u64().ok_or("Invalid chapter time")?;
+        *mark = json!(ms.checked_sub(offset(ms)).ok_or("Invalid chapter offset")?);
     }
-    let duration=result["expected_ms"].as_u64().ok_or("Missing duration")?;
-    result["expected_ms"]=json!(duration.checked_sub(offset(duration)).ok_or("Invalid DVD clock")?);
-    if let Some(&(start,_))=jumps.first().filter(|j|j.0<=2000) {
-        result["opening_ms"]=json!(start);
+    let duration = result["expected_ms"].as_u64().ok_or("Missing duration")?;
+    result["expected_ms"] = json!(duration
+        .checked_sub(offset(duration))
+        .ok_or("Invalid DVD clock")?);
+    if let Some(&(start, _)) = jumps.first().filter(|j| j.0 <= 2000) {
+        result["opening_ms"] = json!(start);
         // Count the cells actually played before audio appeared. Several
         // black leader cells may follow a menu-controlled jump. A skipped
         // branch contributes no picture time, even if it has its own clock.
-        if let Some((before,_))=log.split_once("adding a new sout input for `a52") {
-            let count=before.lines().filter(|l|l.starts_with("dvdnav ") && l.contains(" - cellN=")).count();
-            if count>=2 && count<=cells.len() && programs[count-1]==1 {
-                let end=cells[count-2] as usize;
-                if let Some(clock)=end.checked_sub(1).and_then(|i|idx["cell_ends"][i].as_u64()){
-                    let played=clock.saturating_sub(offset(clock));
-                    if (start..=2000).contains(&played) {result["opening_ms"]=json!(played);}
+        if let Some((before, _)) = log.split_once("adding a new sout input for `a52") {
+            let count = before
+                .lines()
+                .filter(|l| l.starts_with("dvdnav ") && l.contains(" - cellN="))
+                .count();
+            if count >= 2 && count <= cells.len() && programs[count - 1] == 1 {
+                let end = cells[count - 2] as usize;
+                if let Some(clock) = end
+                    .checked_sub(1)
+                    .and_then(|i| idx["cell_ends"][i].as_u64())
+                {
+                    let played = clock.saturating_sub(offset(clock));
+                    if (start..=2000).contains(&played) {
+                        result["opening_ms"] = json!(played);
+                    }
                 }
             }
         }
     }
     Ok(result)
 }
-pub fn played_index(job:&Path,idx:&serde_json::Value)->R<serde_json::Value>{
-    if idx["navigation"]!=true {return Ok(idx.clone());}
-    let log=fs::read(job.join("reader.log")).msg()?;
-    let raw=String::from_utf8_lossy(&log);
-    navigation_timeline(idx,feature_log(&raw).unwrap_or(&raw))
+pub fn played_index(job: &Path, idx: &serde_json::Value) -> R<serde_json::Value> {
+    if idx["navigation"] != true {
+        return Ok(idx.clone());
+    }
+    let log = fs::read(job.join("reader.log")).msg()?;
+    let raw = String::from_utf8_lossy(&log);
+    navigation_timeline(idx, feature_log(&raw).unwrap_or(&raw))
 }
 // Menus can loop forever after the last chapter. Keep the entire reader
 // transcript. Only the transition from title playback to a menu may end it.
-pub(crate) fn feature_log(log:&str)->Option<&str>{
-    let at=log.find(" - domain=2")?;
-    let after=at+log[at..].find("dvdnav debug: DVDNAV_VTS_CHANGE")?;
-    let boundary=log[after..].lines().take(5).find_map(|s|s.split_once(" - domain=").map(|x|x.1.trim()))?;
-    matches!(boundary,"4"|"8").then_some(&log[..after])
+pub(crate) fn feature_log(log: &str) -> Option<&str> {
+    let at = log.find(" - domain=2")?;
+    let after = at + log[at..].find("dvdnav debug: DVDNAV_VTS_CHANGE")?;
+    let boundary = log[after..]
+        .lines()
+        .take(5)
+        .find_map(|s| s.split_once(" - domain=").map(|x| x.1.trim()))?;
+    matches!(boundary, "4" | "8").then_some(&log[..after])
 }
-fn menu_complete(idx:&serde_json::Value,log:&str)->R<serde_json::Value>{
-    if idx["navigation"]!=true{return Err("Missing playback selection".into())}
-    let feature=feature_log(log).ok_or("No menu return")?;
-    reader_end(feature,true)?;
-    let played=navigation_timeline(idx,feature)?;
-    let last=feature.lines().rev().find_map(|line|line.split_once("- pgN=").and_then(|v|v.1.trim().parse::<u64>().ok()));
-    if last!=idx["chapter_count"].as_u64(){return Err("DVD returned to its menu before the last chapter".into())}
+fn menu_complete(idx: &serde_json::Value, log: &str) -> R<serde_json::Value> {
+    if idx["navigation"] != true {
+        return Err("Missing playback selection".into());
+    }
+    let feature = feature_log(log).ok_or("No menu return")?;
+    reader_end(feature, true)?;
+    let played = navigation_timeline(idx, feature)?;
+    let last = feature.lines().rev().find_map(|line| {
+        line.split_once("- pgN=")
+            .and_then(|v| v.1.trim().parse::<u64>().ok())
+    });
+    if last != idx["chapter_count"].as_u64() {
+        return Err("DVD returned to its menu before the last chapter".into());
+    }
     Ok(played)
 }
 // Locate a new MPEG sequence at the end of the selected feature. Require a
 // clock discontinuity and a stream change together, then check frame and audio counts
 // against the authored timeline again in the verifier.
-pub(crate) fn menu_cut(path:&Path,idx:&serde_json::Value)->R<u64>{
-    use std::io::{BufReader,Read};
-    let mut f=BufReader::with_capacity(2*1024*1024,fs::File::open(path).msg()?);
-    let mut packet=[0u8;65536];
-    let mut at=0u64;
-    let mut fields=0u64;
-    let mut audio_pts=None;
-    let mut audio_rate=None;
-    let mut video_aspect=None;
-    let mut video_rate=None;
+pub(crate) fn menu_cut(path: &Path, idx: &serde_json::Value) -> R<u64> {
+    use std::io::{BufReader, Read};
+    let mut f = BufReader::with_capacity(2 * 1024 * 1024, fs::File::open(path).msg()?);
+    let mut packet = [0u8; 65536];
+    let mut at = 0u64;
+    let mut fields = 0u64;
+    let mut audio_pts = None;
+    let mut audio_rate = None;
+    let mut video_aspect = None;
+    let mut video_rate = None;
     // Some menus run on a later clock with the same aspect ratio. Hold
     // the first sequence until a matching audio discontinuity confirms it.
-    let mut forward:Option<(u64,u64)>=None;
-    let mut video_pts=None;
-    let mut candidate=None;
-    let expected=idx["expected_ms"].as_u64().ok_or("Missing DVD duration")?;
-    let mut tail=Vec::with_capacity(65550);
-    let audio=reader_audio(idx).ok_or("Missing audio selection")? as u8;
-    while f.read_exact(&mut packet[..6]).is_ok(){
-        if packet[..3]!=[0,0,1]{break}
-        let kind=packet[3];
-        if kind==0xba{
-            f.read_exact(&mut packet[..8]).msg()?;
-            let extra=(packet[7]&7) as usize;
-            f.read_exact(&mut packet[..extra]).msg()?;
-            at+=14+extra as u64;continue
+    let mut forward: Option<(u64, u64)> = None;
+    let mut video_pts = None;
+    let mut candidate = None;
+    let expected = idx["expected_ms"].as_u64().ok_or("Missing DVD duration")?;
+    let mut tail = Vec::with_capacity(65550);
+    let audio = reader_audio(idx).ok_or("Missing audio selection")? as u8;
+    while f.read_exact(&mut packet[..6]).is_ok() {
+        if packet[..3] != [0, 0, 1] {
+            break;
         }
-        let size=u16::from_be_bytes([packet[4],packet[5]]) as usize;
+        let kind = packet[3];
+        if kind == 0xba {
+            f.read_exact(&mut packet[..8]).msg()?;
+            let extra = (packet[7] & 7) as usize;
+            f.read_exact(&mut packet[..extra]).msg()?;
+            at += 14 + extra as u64;
+            continue;
+        }
+        let size = u16::from_be_bytes([packet[4], packet[5]]) as usize;
         f.read_exact(&mut packet[..size]).msg()?;
-        let position=at;
-        at+=6+size as u64;
-        if !matches!(kind,0xe0|0xbd) || size<8 {continue}
-        let Some(data)=packet[..size].get(3+packet[2] as usize..) else {break};
-        let ts=(packet[1]&128!=0).then(||{
-            let a=&packet[3..8];
-            (((a[0] as u64>>1)&7)<<30)|((a[1] as u64)<<22)|((a[2] as u64>>1)<<15)|((a[3] as u64)<<7)|(a[4] as u64>>1)
+        let position = at;
+        at += 6 + size as u64;
+        if !matches!(kind, 0xe0 | 0xbd) || size < 8 {
+            continue;
+        }
+        let Some(data) = packet[..size].get(3 + packet[2] as usize..) else {
+            break;
+        };
+        let ts = (packet[1] & 128 != 0).then(|| {
+            let a = &packet[3..8];
+            (((a[0] as u64 >> 1) & 7) << 30)
+                | ((a[1] as u64) << 22)
+                | ((a[2] as u64 >> 1) << 15)
+                | ((a[3] as u64) << 7)
+                | (a[4] as u64 >> 1)
         });
-        let ms=(fields*1001+30)/60;
-        let near=if idx["pal"]==true{(fields*20).abs_diff(expected)<=1200}else{ms.abs_diff(expected)<=1200};
-        if kind==0xbd && data.len()>=9 && data[0]==audio && data[4..6]==[11,119]{
-            let rate=data[8]>>1;
-            if let Some((cut,clock))=forward {
-                if near && position-cut<524288 && audio_rate.is_some_and(|v|v!=rate)
-                    && ts.zip(audio_pts).is_some_and(|(a,b)|a>b+90000 && a.abs_diff(clock)<22500) {
+        let ms = (fields * 1001 + 30) / 60;
+        let near = if idx["pal"] == true {
+            (fields * 20).abs_diff(expected) <= 1200
+        } else {
+            ms.abs_diff(expected) <= 1200
+        };
+        if kind == 0xbd && data.len() >= 9 && data[0] == audio && data[4..6] == [11, 119] {
+            let rate = data[8] >> 1;
+            if let Some((cut, clock)) = forward {
+                if near
+                    && position - cut < 524288
+                    && audio_rate.is_some_and(|v| v != rate)
+                    && ts
+                        .zip(audio_pts)
+                        .is_some_and(|(a, b)| a > b + 90000 && a.abs_diff(clock) < 22500)
+                {
                     return Ok(cut);
                 }
             }
-            if near && ts.zip(audio_pts).is_some_and(|(a,b)|a+22500<b) && audio_rate!=Some(rate){
-                candidate=Some(position);
+            if near
+                && ts.zip(audio_pts).is_some_and(|(a, b)| a + 22500 < b)
+                && audio_rate != Some(rate)
+            {
+                candidate = Some(position);
             }
-            audio_rate=Some(rate);
-            if ts.is_some(){audio_pts=ts}
+            audio_rate = Some(rate);
+            if ts.is_some() {
+                audio_pts = ts
+            }
         }
-        if kind!=0xe0 {continue}
-        if data.starts_with(&[0,0,1,179]) && data.len()>=8{
-            let aspect=data[7]>>4;
-            let rate=data.get(8..11).map(|x|u32::from_be_bytes([0,x[0],x[1],x[2]])>>6);
-            forward=match (ts,video_pts,video_rate,rate) {
-                (Some(a),Some(b),Some(old),Some(new)) if near && a>b+90000 && old!=new => Some((position,a)),
-                _=>None
+        if kind != 0xe0 {
+            continue;
+        }
+        if data.starts_with(&[0, 0, 1, 179]) && data.len() >= 8 {
+            let aspect = data[7] >> 4;
+            let rate = data
+                .get(8..11)
+                .map(|x| u32::from_be_bytes([0, x[0], x[1], x[2]]) >> 6);
+            forward = match (ts, video_pts, video_rate, rate) {
+                (Some(a), Some(b), Some(old), Some(new)) if near && a > b + 90000 && old != new => {
+                    Some((position, a))
+                }
+                _ => None,
             };
-            video_rate=rate;
-            if near && ts.zip(video_pts).is_some_and(|(a,b)|a+22500<b)
-                && (video_aspect!=Some(aspect)||candidate.is_some_and(|n|position-n<65536)) {
-                return Ok(candidate.filter(|&n|position-n<65536).unwrap_or(position));
+            video_rate = rate;
+            if near
+                && ts.zip(video_pts).is_some_and(|(a, b)| a + 22500 < b)
+                && (video_aspect != Some(aspect) || candidate.is_some_and(|n| position - n < 65536))
+            {
+                return Ok(candidate
+                    .filter(|&n| position - n < 65536)
+                    .unwrap_or(position));
             }
-            video_aspect=Some(aspect);
+            video_aspect = Some(aspect);
         }
-        if ts.is_some(){video_pts=ts;}
+        if ts.is_some() {
+            video_pts = ts;
+        }
         tail.extend_from_slice(data);
-        for s in tail.windows(8){
-            if s[..4]==[0,0,1,181] && s[4]>>4==8 {fields+=2+((s[7]>>1)&1) as u64;}
+        for s in tail.windows(8) {
+            if s[..4] == [0, 0, 1, 181] && s[4] >> 4 == 8 {
+                fields += 2 + ((s[7] >> 1) & 1) as u64;
+            }
         }
-        let keep=tail.len().min(7);
-        let n=tail.len();tail.copy_within(n-keep..,0);tail.truncate(keep);
+        let keep = tail.len().min(7);
+        let n = tail.len();
+        tail.copy_within(n - keep.., 0);
+        tail.truncate(keep);
     }
     Err("DVD menu boundary could not be verified".into())
 }
-pub fn close_menu_read(job:&Path)->R<u64>{
-    use std::io::{Read,Seek,SeekFrom};
-    let idx:serde_json::Value=serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?).map_err(|e|e.to_string())?;
-    let raw=fs::read(job.join("reader.log")).msg()?;
-    let played=menu_complete(&idx,&String::from_utf8_lossy(&raw))?;
-    let path=job.join("feature.mpg");
-    let mut f=fs::OpenOptions::new().read(true).write(true).open(&path).msg()?;
-    let original=f.metadata().msg()?.len();
-    let cut=menu_cut(&path,&played)?;
-    if cut<idx["sectors"].as_u64().ok_or("Missing size")?*1024 || cut>=original{return Err("Invalid menu boundary".into())}
+pub fn close_menu_read(job: &Path) -> R<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let idx: serde_json::Value =
+        serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?)
+            .map_err(|e| e.to_string())?;
+    let raw = fs::read(job.join("reader.log")).msg()?;
+    let played = menu_complete(&idx, &String::from_utf8_lossy(&raw))?;
+    let path = job.join("feature.mpg");
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .msg()?;
+    let original = f.metadata().msg()?.len();
+    let cut = menu_cut(&path, &played)?;
+    if cut < idx["sectors"].as_u64().ok_or("Missing size")? * 1024 || cut >= original {
+        return Err("Invalid menu boundary".into());
+    }
     f.seek(SeekFrom::Start(cut)).msg()?;
-    let mut suffix=fs::File::create_new(job.join("menu-tail.bin")).msg()?;
-    if std::io::copy(&mut (&mut f).take(original-cut),&mut suffix).msg()?!=original-cut{return Err("Menu boundary changed".into())}
+    let mut suffix = fs::File::create_new(job.join("menu-tail.bin")).msg()?;
+    if std::io::copy(&mut (&mut f).take(original - cut), &mut suffix).msg()? != original - cut {
+        return Err("Menu boundary changed".into());
+    }
     suffix.sync_all().msg()?;
-    crate::queue::save(&job.join("menu-end.json"),&json!({"cut":cut,"original":original,"title":idx["title"],"identity":idx["identity"]}).to_string())?;
+    crate::queue::save(
+        &job.join("menu-end.json"),
+        &json!({"cut":cut,"original":original,"title":idx["title"],"identity":idx["identity"]})
+            .to_string(),
+    )?;
     f.set_len(cut).msg()?;
     f.sync_all().msg()?;
     check_reader(job)?;
-    crate::queue::save(&job.join("complete"),&cut.to_string())?;
+    crate::queue::save(&job.join("complete"), &cut.to_string())?;
     Ok(cut)
 }
-pub fn recover_terminal(job:&Path,idx:&serde_json::Value)->R<()> {
-    let size=||job.join("feature.mpg").metadata().msg().map(|m|m.len());
-    let bytes=size()?;
-    if bytes==0 || bytes/1024<idx["sectors"].as_u64().ok_or("Missing sectors")?
-        || !matches!(fs::read_to_string(job.join("navigation.log")).msg()?.lines().last(),
-            Some("DVD playback did not reach every chapter"|"DVD playback changed title set"))
-        || played_index(job,idx)?["terminal_program"]!=true {
-        return Err("Unconfirmed DVD end program".into())
+pub fn recover_terminal(job: &Path, idx: &serde_json::Value) -> R<()> {
+    let size = || job.join("feature.mpg").metadata().msg().map(|m| m.len());
+    let bytes = size()?;
+    if bytes == 0
+        || bytes / 1024 < idx["sectors"].as_u64().ok_or("Missing sectors")?
+        || !matches!(
+            fs::read_to_string(job.join("navigation.log"))
+                .msg()?
+                .lines()
+                .last(),
+            Some("DVD playback did not reach every chapter" | "DVD playback changed title set")
+        )
+        || played_index(job, idx)?["terminal_program"] != true
+    {
+        return Err("Unconfirmed DVD end program".into());
     }
     check_reader(job)?;
-    if size()?!=bytes || job.join("complete").exists(){return Err("Recording changed".into())}
-    crate::queue::save(&job.join("complete"),&bytes.to_string())
+    if size()? != bytes || job.join("complete").exists() {
+        return Err("Recording changed".into());
+    }
+    crate::queue::save(&job.join("complete"), &bytes.to_string())
 }
 pub fn check_reader(job: &Path) -> R<()> {
-    if job.join("sectors.json").exists(){
+    if job.join("sectors.json").exists() {
         return crate::queue::check_sector_receipt(job);
     }
     if job.join("dvd-read.json").is_file() {
-        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(job.join("dvd-read.json")).msg()?)
-            .map_err(|e| e.to_string())?;
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(job.join("dvd-read.json")).msg()?)
+                .map_err(|e| e.to_string())?;
         if receipt["scrambled_remaining"].as_u64() != Some(0) {
             return Err("DVD read left scrambled packs".into());
         }
@@ -848,38 +1143,58 @@ pub fn check_reader(job: &Path) -> R<()> {
         return Ok(());
     }
     let log = fs::read(job.join("reader.log")).map_err(|_| "Missing DVD read log")?;
-    let text=String::from_utf8_lossy(&log);
-    if let Ok(bytes)=fs::read(job.join("selection.json")){
-        if let Ok(idx)=serde_json::from_slice::<serde_json::Value>(&bytes){
-            if idx["multi_audio"]==true {
-                let inputs=text.matches("ps debug: adding input codec=a52").count();
-                if inputs==0 {return Err("Expected at least one Dolby track in multi-track capture. Check the DVD soundtrack.".into())}
-            } else if idx["reader_audio"]==128 {
-                let inputs=text.matches("ps debug: adding input codec=a52").count();
-                if inputs!=1 {return Err(format!("Expected one selected Dolby track, found {inputs}. Check the DVD soundtrack."))}
+    let text = String::from_utf8_lossy(&log);
+    if let Ok(bytes) = fs::read(job.join("selection.json")) {
+        if let Ok(idx) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if idx["multi_audio"] == true {
+                let inputs = text.matches("ps debug: adding input codec=a52").count();
+                if inputs == 0 {
+                    return Err("Expected at least one Dolby track in multi-track capture. Check the DVD soundtrack.".into());
+                }
+            } else if idx["reader_audio"] == 128 {
+                let inputs = text.matches("ps debug: adding input codec=a52").count();
+                if inputs != 1 {
+                    return Err(format!("Expected one selected Dolby track, found {inputs}. Check the DVD soundtrack."));
+                }
             }
         }
     }
-    if job.join("menu-end.json").is_file(){
-        let value=|name:&str|->R<serde_json::Value>{serde_json::from_slice(&fs::read(job.join(name)).msg()?).map_err(|e|e.to_string())};
-        let idx=value("selection.json")?;
-        let end=value("menu-end.json")?;
-        menu_complete(&idx,&text)?;
-        let size=job.join("feature.mpg").metadata().msg()?.len();
-        if end["identity"]!=idx["identity"] || end["title"]!=idx["title"] || end["cut"]!=size || end["original"].as_u64().is_none_or(|x|x<=size){return Err("DVD menu receipt mismatch".into())}
-        return Ok(())
+    if job.join("menu-end.json").is_file() {
+        let value = |name: &str| -> R<serde_json::Value> {
+            serde_json::from_slice(&fs::read(job.join(name)).msg()?).map_err(|e| e.to_string())
+        };
+        let idx = value("selection.json")?;
+        let end = value("menu-end.json")?;
+        menu_complete(&idx, &text)?;
+        let size = job.join("feature.mpg").metadata().msg()?.len();
+        if end["identity"] != idx["identity"]
+            || end["title"] != idx["title"]
+            || end["cut"] != size
+            || end["original"].as_u64().is_none_or(|x| x <= size)
+        {
+            return Err("DVD menu receipt mismatch".into());
+        }
+        return Ok(());
     }
     reader_status(&text)?;
     if text.contains("DVDNAV_CELL_CHANGE") || job.join("navigation.read").exists() {
-        let idx:serde_json::Value=serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?).map_err(|e|e.to_string())?;
-        navigation_timeline(&idx,&text)?;
+        let idx: serde_json::Value =
+            serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?)
+                .map_err(|e| e.to_string())?;
+        navigation_timeline(&idx, &text)?;
     }
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     if text.to_ascii_lowercase().contains("dvdread error:") {
-        let idx:serde_json::Value=serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?).map_err(|e|e.to_string())?;
-        let ms=idx["expected_ms"].as_u64().ok_or("Missing title duration")?;
-        let info=crate::media::probe(&job.join("feature.mpg"))?;
-        if (info.ticks/10000).abs_diff(ms)>1200{return Err("DVD title ended before all frames were read".into())}
+        let idx: serde_json::Value =
+            serde_json::from_slice(&fs::read(job.join("selection.json")).msg()?)
+                .map_err(|e| e.to_string())?;
+        let ms = idx["expected_ms"]
+            .as_u64()
+            .ok_or("Missing title duration")?;
+        let info = crate::media::probe(&job.join("feature.mpg"))?;
+        if (info.ticks / 10000).abs_diff(ms) > 1200 {
+            return Err("DVD title ended before all frames were read".into());
+        }
     }
     Ok(())
 }
@@ -903,8 +1218,11 @@ pub(crate) fn verified_owned_read(job: &Path) -> bool {
 pub fn complete_read(job: &Path) -> R<u64> {
     check_reader(job)?;
     let bytes = job.join("feature.mpg").metadata().msg()?.len();
-    if bytes == 0 || fs::read_to_string(job.join("complete")).ok()
-        .and_then(|s| s.trim().parse::<u64>().ok()) != Some(bytes)
+    if bytes == 0
+        || fs::read_to_string(job.join("complete"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            != Some(bytes)
     {
         return Err("Incomplete DVD read. Insert the original disc and retry.".into());
     }
@@ -912,35 +1230,71 @@ pub fn complete_read(job: &Path) -> R<u64> {
 }
 
 pub(crate) fn menu_needs_help(error: &str) -> bool {
-    matches!(error, "Menu action did not open a feature" |
-        "Play did not select a feature. No output published." | "Unsupported DVD feature" |
-        "A Dolby Digital DVD track must be selected.") || error.starts_with("Play boundary mismatch")
+    matches!(
+        error,
+        "Menu action did not open a feature"
+            | "Play did not select a feature. No output published."
+            | "Unsupported DVD feature"
+            | "A Dolby Digital DVD track must be selected."
+    ) || error.starts_with("Play boundary mismatch")
 }
 
-pub(crate) fn sector_title(root:&Path,idx:&serde_json::Value,key:&str)->R<crate::disc::Title>{
-    let d=root.join("VIDEO_TS");
-    let vm=fs::read(d.join("VIDEO_TS.IFO")).msg()?;
-    let title=idx["title"].as_u64().filter(|n|(1..=99).contains(n)).ok_or("Invalid title")? as usize;
-    let r=word(&vm,196,4)?*2048+8+12*(title-1);
-    let set=word(&vm,r+6,1)?;
-    let tt=word(&vm,r+7,1)?;
-    if tt==0 || !(1..=99).contains(&set){return Err("Invalid DVD set".into())}
-    let a=fs::read(d.join(format!("VTS_{set:02}_0.IFO"))).msg()?;
-    let checked=index(&vm,&a,title)?;
-    if !confirmed_title(&[checked],idx,key){return Err("Disc changed before recovery".into())}
-    let ptt=word(&a,200,4)?*2048;
-    let chain=word(&a,ptt+word(&a,ptt+8+(tt-1)*4,4)?,2)?;
-    let t=crate::disc::recovery_title(root,set,chain,&a).ok_or("DVD requires navigation")?;
-    if idx["sectors"]!=t.len()/2048 || t.edition.as_ref().is_none_or(|e|idx["expected_ms"]!=e.duration_ms){
-        return Err("DVD recovery layout mismatch".into())
+pub(crate) fn sector_title(
+    root: &Path,
+    idx: &serde_json::Value,
+    key: &str,
+) -> R<crate::disc::Title> {
+    let d = root.join("VIDEO_TS");
+    let vm = fs::read(d.join("VIDEO_TS.IFO")).msg()?;
+    let title = idx["title"]
+        .as_u64()
+        .filter(|n| (1..=99).contains(n))
+        .ok_or("Invalid title")? as usize;
+    let r = word(&vm, 196, 4)? * 2048 + 8 + 12 * (title - 1);
+    let set = word(&vm, r + 6, 1)?;
+    let tt = word(&vm, r + 7, 1)?;
+    if tt == 0 || !(1..=99).contains(&set) {
+        return Err("Invalid DVD set".into());
+    }
+    let a = fs::read(d.join(format!("VTS_{set:02}_0.IFO"))).msg()?;
+    let checked = index(&vm, &a, title)?;
+    if !confirmed_title(&[checked], idx, key) {
+        return Err("Disc changed before recovery".into());
+    }
+    let ptt = word(&a, 200, 4)? * 2048;
+    let chain = word(&a, ptt + word(&a, ptt + 8 + (tt - 1) * 4, 4)?, 2)?;
+    let t = crate::disc::recovery_title(root, set, chain, &a).ok_or("DVD requires navigation")?;
+    if idx["sectors"] != t.len() / 2048
+        || t.edition
+            .as_ref()
+            .is_none_or(|e| idx["expected_ms"] != e.duration_ms)
+    {
+        return Err("DVD recovery layout mismatch".into());
     }
     Ok(t)
 }
 fn confirmed_title(all: &[serde_json::Value], saved: &serde_json::Value, key: &str) -> bool {
-    saved["identity"] == key && !key.is_empty() && saved["title"].as_u64().is_some_and(|v| (1..=99).contains(&v))
-        && all.iter().any(|v| ["title","set","chapter_count","expected_ms","start_ms",
-            "first_sector","sectors","wide","pal","tracks"].iter().all(|&field|
-                !v[field].is_null() && v[field] == saved[field]))
+    saved["identity"] == key
+        && !key.is_empty()
+        && saved["title"]
+            .as_u64()
+            .is_some_and(|v| (1..=99).contains(&v))
+        && all.iter().any(|v| {
+            [
+                "title",
+                "set",
+                "chapter_count",
+                "expected_ms",
+                "start_ms",
+                "first_sector",
+                "sectors",
+                "wide",
+                "pal",
+                "tracks",
+            ]
+            .iter()
+            .all(|&field| !v[field].is_null() && v[field] == saved[field])
+        })
 }
 
 include!("audio_route.rs");
@@ -965,7 +1319,11 @@ pub(crate) fn dvd_extract_segment(
     // idx angle_path is one-based cell numbers; ExtractOptions is zero-based.
     let angle_cells = idx["angle_path"].as_array().map(|arr| {
         arr.iter()
-            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)))
+            .filter_map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| n.checked_sub(1))
+            })
             .collect::<Vec<_>>()
     });
     let opts = crate::dvd_reader::ExtractOptions {
@@ -989,28 +1347,31 @@ pub(crate) fn dvd_extract_segment(
         ..Default::default()
     };
     let target = job.join("feature.mpg");
-    let stats = match crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress) {
-        Ok(stats) => stats,
-        Err(e) => {
-            // If a second scratch stopped extraction mid-segment after writing
-            // usable footage, record a partial reader log so chapter rescue can
-            // still validate the readable portion up to that scratch.
-            if fs::metadata(&target).is_ok_and(|m| m.len() >= 1_000_000) {
-                let mut log = owned_navigation_log_range(
-                    root,
-                    idx,
-                    &pgc,
-                    &[],
-                    start_chapter,
-                    end_chapter,
-                    false,
-                );
-                log.push_str(&format!("dvd-reader: read failed: {e}\n-- logger module stopped --\n"));
-                let _ = crate::queue::save(&job.join("reader.log"), &log);
+    let stats =
+        match crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress) {
+            Ok(stats) => stats,
+            Err(e) => {
+                // If a second scratch stopped extraction mid-segment after writing
+                // usable footage, record a partial reader log so chapter rescue can
+                // still validate the readable portion up to that scratch.
+                if fs::metadata(&target).is_ok_and(|m| m.len() >= 1_000_000) {
+                    let mut log = owned_navigation_log_range(
+                        root,
+                        idx,
+                        &pgc,
+                        &[],
+                        start_chapter,
+                        end_chapter,
+                        false,
+                    );
+                    log.push_str(&format!(
+                        "dvd-reader: read failed: {e}\n-- logger module stopped --\n"
+                    ));
+                    let _ = crate::queue::save(&job.join("reader.log"), &log);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-    };
+        };
     let _ = crate::queue::save(
         &job.join("reader.log"),
         &owned_navigation_log_range(
@@ -1072,7 +1433,9 @@ fn owned_navigation_log_range(
     } else {
         String::from("dvd-reader: partial\n")
     };
-    log.push_str(&format!("dvdread debug: open VTS {set}, for title {title}\n"));
+    log.push_str(&format!(
+        "dvdread debug: open VTS {set}, for title {title}\n"
+    ));
     log.push_str(&format!(
         "main debug: dvd://{base}/#{title}:{start_chapter}-{title}:{end_chapter}' successfully opened\n"
     ));
@@ -1120,7 +1483,10 @@ pub(crate) fn ensure_owned_navigation_log(root: &Path, job: &Path) -> R<()> {
     let ifo = fs::read(&ifo_path).map_err(|e| format!("Read {}: {e}", ifo_path.display()))?;
     let pgc = crate::dvd_reader::parse_vts_pgc(&ifo, set, pgc_num)?;
     let cells: Vec<u32> = if let Some(arr) = idx["angle_path"].as_array() {
-        arr.iter().filter_map(|v| v.as_u64()).map(|n| n as u32).collect()
+        arr.iter()
+            .filter_map(|v| v.as_u64())
+            .map(|n| n as u32)
+            .collect()
     } else if idx["range_start"].is_null() && idx["range_end"].is_null() {
         (1..=pgc.cells.len() as u32).collect()
     } else {
@@ -1132,8 +1498,10 @@ pub(crate) fn ensure_owned_navigation_log(root: &Path, job: &Path) -> R<()> {
     )
 }
 
-pub(crate) fn same_feature(root:&Path,idx:&serde_json::Value,key:&str)->R<()>{
-    if !confirmed_title(&titles(root)?,idx,key){return Err("DVD or selected title changed".into())}
+pub(crate) fn same_feature(root: &Path, idx: &serde_json::Value, key: &str) -> R<()> {
+    if !confirmed_title(&titles(root)?, idx, key) {
+        return Err("DVD or selected title changed".into());
+    }
     Ok(())
 }
 
@@ -1148,86 +1516,138 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
         return Err("Use a fresh project folder".into());
     }
     let dir = Path::new(".");
-    let label=crate::queue::lookup(&drive.label);
-    let label=if label.is_empty(){"DVD menu"}else{&label};
-    let request=job.join("manual.request");
+    let label = crate::queue::lookup(&drive.label);
+    let label = if label.is_empty() { "DVD menu" } else { &label };
+    let request = job.join("manual.request");
     let repeat = job.join("repeat.json");
-    let automatic=if !repeat.is_file() && !request.exists() && !job.join("retry-menu").exists()
-        && crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none(){
-        title_inventory(root).ok().and_then(|(all,unknown)|indexed_movie(&all,unknown,&drive.key))
-    }else{None};
-    let mut idx = if let Some(choice)=automatic.filter(|_|!request.exists()) {
-        eprintln!("DVD map selected title {} with matching cells and main audio",choice["title"]);
+    let automatic = if !repeat.is_file()
+        && !request.exists()
+        && !job.join("retry-menu").exists()
+        && crate::overrides::resolve_play_up(&crate::queue::Config::load().extra)
+            .value
+            .is_none()
+    {
+        title_inventory(root)
+            .ok()
+            .and_then(|(all, unknown)| indexed_movie(&all, unknown, &drive.key))
+    } else {
+        None
+    };
+    let mut idx = if let Some(choice) = automatic.filter(|_| !request.exists()) {
+        eprintln!(
+            "DVD map selected title {} with matching cells and main audio",
+            choice["title"]
+        );
         choice
     } else if repeat.is_file() && !request.exists() {
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&repeat).msg()?)
-            .map_err(|e| e.to_string())?;
-        let all=titles(root)?;
-        if saved["batch"]==true{
-            let mut checked=recheck_batch(&all,&saved,&drive.key)?;
-            if saved["auto_feature"]==true {checked["auto_feature"]=json!(true);}
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&repeat).msg()?).map_err(|e| e.to_string())?;
+        let all = titles(root)?;
+        if saved["batch"] == true {
+            let mut checked = recheck_batch(&all, &saved, &drive.key)?;
+            if saved["auto_feature"] == true {
+                checked["auto_feature"] = json!(true);
+            }
             checked
-        }else{
-        if !confirmed_title(&all, &saved, &drive.key) {
-            return Err("DVD or title changed. Select Play again.".into());
-        }
-        let mut fresh=saved;
-        let base=all.iter().find(|v|v["title"]==fresh["title"]).ok_or("DVD title unavailable")?;
-        for k in ["audio_channels","program_cells","cell_ends","commands","angle_count","angle_path","chapter_sectors"] {
-            if !base[k].is_null(){fresh[k]=base[k].clone();}
-        }
-        fresh
+        } else {
+            if !confirmed_title(&all, &saved, &drive.key) {
+                return Err("DVD or title changed. Select Play again.".into());
+            }
+            let mut fresh = saved;
+            let base = all
+                .iter()
+                .find(|v| v["title"] == fresh["title"])
+                .ok_or("DVD title unavailable")?;
+            for k in [
+                "audio_channels",
+                "program_cells",
+                "cell_ends",
+                "commands",
+                "angle_count",
+                "angle_path",
+                "chapter_sectors",
+            ] {
+                if !base[k].is_null() {
+                    fresh[k] = base[k].clone();
+                }
+            }
+            fresh
         }
     } else {
-        let automatic = if request.exists() { None } else { Some(menu(dir,root,&job,false,label)) };
+        let automatic = if request.exists() {
+            None
+        } else {
+            Some(menu(dir, root, &job, false, label))
+        };
         // Only the user's DVD menu action can start an interactive player.
         match automatic {
             Some(value) if !request.exists() => value?,
             other => {
-                if let Some(Err(error)) = other { eprintln!("Automatic selection stopped. {error}"); }
-                if !drives().contains(&drive) { return Err("Disc changed before menu".into()); }
+                if let Some(Err(error)) = other {
+                    eprintln!("Automatic selection stopped. {error}");
+                }
+                if !drives().contains(&drive) {
+                    return Err("Disc changed before menu".into());
+                }
                 fs::write(job.join("manual.open"), "1").msg()?;
-                menu(dir,root,&job,true,label)?
+                menu(dir, root, &job, true, label)?
             }
         }
     };
-    idx.as_object_mut().ok_or("Invalid selection")?.remove("reader_audio");
-    if !request.exists() && !job.join("manual.open").exists(){prefer_english(&mut idx);}
+    idx.as_object_mut()
+        .ok_or("Invalid selection")?
+        .remove("reader_audio");
+    if !request.exists() && !job.join("manual.open").exists() {
+        prefer_english(&mut idx);
+    }
     idx["disc"] = json!(drive.label);
     idx["identity"] = json!(drive.key);
-    let navigate=(repeat.is_file() && !job.join("sound-only").exists() && (idx["batch"]!=true || idx["retry_navigation"]==true)) || idx["commands"].is_array() || idx["angle_path"].is_array();
+    let navigate = (repeat.is_file()
+        && !job.join("sound-only").exists()
+        && (idx["batch"] != true || idx["retry_navigation"] == true))
+        || idx["commands"].is_array()
+        || idx["angle_path"].is_array();
     if navigate {
-        idx["navigation"]=json!(true);
-        crate::queue::save(&job.join("navigation.read"),"1")?;
+        idx["navigation"] = json!(true);
+        crate::queue::save(&job.join("navigation.read"), "1")?;
     }
     eprintln!("Play confirmed {idx}");
     crate::queue::save(&job.join("selection.json"), &idx.to_string())?;
     if !drives().contains(&drive) {
         return Err("Disc changed".into());
     }
-    if idx["batch"]==true && !navigate && !job.join("sound-only").exists() {
-        match direct_program(root,&job,&idx,&drive.key){
-            Ok(bytes)=>{
-                if !drives().contains(&drive){return Err("Disc changed during program read".into())}
-                crate::queue::save(&job.join("complete"),&bytes.to_string())?;
-                return Ok(format!("Read {bytes} program bytes from the DVD map"))
-            }
-            Err(e)=>{
-                eprintln!("Direct program read unavailable: {e}");
-                for name in ["program.tmp","program-prefix.mpg","program-suffix.mpg"] {
-                    if job.join(name).is_file(){fs::remove_file(job.join(name)).msg()?;}
+    if idx["batch"] == true && !navigate && !job.join("sound-only").exists() {
+        match direct_program(root, &job, &idx, &drive.key) {
+            Ok(bytes) => {
+                if !drives().contains(&drive) {
+                    return Err("Disc changed during program read".into());
                 }
-                if job.join("feature.mpg").exists()||!drives().contains(&drive){return Err(e)}
+                crate::queue::save(&job.join("complete"), &bytes.to_string())?;
+                return Ok(format!("Read {bytes} program bytes from the DVD map"));
+            }
+            Err(e) => {
+                eprintln!("Direct program read unavailable: {e}");
+                for name in ["program.tmp", "program-prefix.mpg", "program-suffix.mpg"] {
+                    if job.join(name).is_file() {
+                        fs::remove_file(job.join(name)).msg()?;
+                    }
+                }
+                if job.join("feature.mpg").exists() || !drives().contains(&drive) {
+                    return Err(e);
+                }
             }
         }
     }
     let title = idx["title"].as_u64().unwrap();
-    let start=idx["range_start"].as_u64().unwrap_or(1);
-    let end=idx["range_end"].as_u64().unwrap_or(idx["chapter_count"].as_u64().unwrap());
-    let protocol=if navigate {"dvd"} else {"dvdsimple"};
-    let keep_all_audio = !job.join("sound-only").exists() && idx["tracks"].as_array().is_some_and(|t| t.len()>1);
+    let start = idx["range_start"].as_u64().unwrap_or(1);
+    let end = idx["range_end"]
+        .as_u64()
+        .unwrap_or(idx["chapter_count"].as_u64().unwrap());
+    let protocol = if navigate { "dvd" } else { "dvdsimple" };
+    let keep_all_audio =
+        !job.join("sound-only").exists() && idx["tracks"].as_array().is_some_and(|t| t.len() > 1);
     if keep_all_audio {
-        idx["multi_audio"]=json!(true);
+        idx["multi_audio"] = json!(true);
     }
     if !job.join("sound-only").exists() {
         crate::dvd_subtitles::save_catalog_on_selection(root, &mut idx);
@@ -1285,12 +1705,25 @@ mod read_tests {
             "program_cells": [1, 3, 5], "commands": [0, 0, 1, 0, 0]
         });
         let cell = |first: u32, last: u32| crate::dvd_reader::IfoCell {
-            vob_id: 1, cell_id: 0, first_sector: first, last_sector: last, duration_ms: 1000,
+            vob_id: 1,
+            cell_id: 0,
+            first_sector: first,
+            last_sector: last,
+            duration_ms: 1000,
         };
         let pgc = crate::dvd_reader::IfoPgc {
-            title_set: 1, pgc_number: 1, duration_ms: 5000,
-            cells: vec![cell(0, 11), cell(12, 23), cell(24, 35), cell(36, 47), cell(48, 59)],
-            program_cells: vec![1, 3, 5], audio_tracks: vec![],
+            title_set: 1,
+            pgc_number: 1,
+            duration_ms: 5000,
+            cells: vec![
+                cell(0, 11),
+                cell(12, 23),
+                cell(24, 35),
+                cell(36, 47),
+                cell(48, 59),
+            ],
+            program_cells: vec![1, 3, 5],
+            audio_tracks: vec![],
         };
         let log = owned_navigation_log(std::path::Path::new("D:\\"), &idx, &pgc, &[1, 2, 3, 4, 5]);
         let played = navigation_timeline(&idx, &log).unwrap();
@@ -1301,54 +1734,78 @@ mod read_tests {
     // Anonymized playback events only. No movie data, file locations or drive IDs.
     #[test]
     fn recorded_dvd_boundaries_and_read_failures() {
-        let mut totals=[0;3];
-        for (n,line) in include_str!("reader_cases.jsonl").lines().enumerate() {
-            let x:serde_json::Value=serde_json::from_str(line).unwrap();
-            let idx=&x["idx"];
-            let log=x["log"].as_str().unwrap();
-            let validate=|s:&str| -> R<()> {
-                if x["menu"]==true {menu_complete(idx,s)?;}
-                else {
+        let mut totals = [0; 3];
+        for (n, line) in include_str!("reader_cases.jsonl").lines().enumerate() {
+            let x: serde_json::Value = serde_json::from_str(line).unwrap();
+            let idx = &x["idx"];
+            let log = x["log"].as_str().unwrap();
+            let validate = |s: &str| -> R<()> {
+                if x["menu"] == true {
+                    menu_complete(idx, s)?;
+                } else {
                     reader_status(s)?;
-                    if idx["navigation"]==true {navigation_timeline(idx,s)?;}
+                    if idx["navigation"] == true {
+                        navigation_timeline(idx, s)?;
+                    }
                 }
                 Ok(())
             };
-            let result=validate(log);
-            assert_eq!(result.is_ok(),x["ok"]==true,"reader case {}: {result:?}",n+1);
-            if result.is_err(){totals[0]+=1;continue;}
-            totals[1]+=1;
-            let fault=format!("dvdread error: read failed\n{log}");
+            let result = validate(log);
+            assert_eq!(
+                result.is_ok(),
+                x["ok"] == true,
+                "reader case {}: {result:?}",
+                n + 1
+            );
+            if result.is_err() {
+                totals[0] += 1;
+                continue;
+            }
+            totals[1] += 1;
+            let fault = format!("dvdread error: read failed\n{log}");
             assert!(validate(&fault).is_err());
-            if idx["navigation"]==true {
-                totals[2]+=1;
-                let cut=feature_log(log).unwrap_or(log).rfind("dvdnav debug: DVDNAV_CELL_CHANGE").unwrap();
+            if idx["navigation"] == true {
+                totals[2] += 1;
+                let cut = feature_log(log)
+                    .unwrap_or(log)
+                    .rfind("dvdnav debug: DVDNAV_CELL_CHANGE")
+                    .unwrap();
                 assert!(validate(&log[..cut]).is_err());
             }
         }
-        assert_eq!(totals,[7,15,5]);
+        assert_eq!(totals, [7, 15, 5]);
     }
     #[test]
     fn end_program_requires_every_cell_and_confirmed_end() {
-        let mut idx=json!({"navigation":true,"title":2,"set":1,"chapter_count":3,
+        let mut idx = json!({"navigation":true,"title":2,"set":1,"chapter_count":3,
             "start_ms":[0,20000],"expected_ms":40500,"first_sector":100,"sectors":20400,
             "program_cells":[1,3,4],"cell_ends":[10000,20000,40000,40500],"commands":[0,0,1,0]});
         let mut log="main debug: dvd:///D:/#2:1-2:3' successfully opened\ndvdnav debug: - vtsN=1\ndvdnav debug: - domain=2\n".to_string();
-        for (cell,pg,len) in [(1,1,1000),(2,1,11000),(3,2,20400),(1,1,100)]{
+        for (cell, pg, len) in [(1, 1, 1000), (2, 1, 11000), (3, 2, 20400), (1, 1, 100)] {
             log+=&format!("dvdnav debug: DVDNAV_CELL_CHANGE\ndvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\ndvdnav debug: - cell_length={len}\n");
         }
         log+="dvdnav debug: - pg_length=100\ndvdnav debug: - pgc_length=45000\ndvdnav debug: - cell_start=0\ndvdnav debug: - pg_start=0\nmain debug: EOF reached\n";
-        let played=navigation_timeline(&idx,&log).unwrap();
-        assert_eq!(played["expected_ms"],40000);
-        assert_eq!(played["start_ms"],idx["start_ms"]);
-        for (from,to) in [("EOF reached","stopped"),("cellN=2","cellN=3"),("20400","20399"),
-            ("45000","450000"),("pgN=2","pgN=1"),("pg_start=0","pg_start=1"),
-            ("domain=2","domain=8"),("pg_length=100","pg_length=101")]{
-            assert!(navigation_timeline(&idx,&log.replace(from,to)).is_err(),"{from}");
+        let played = navigation_timeline(&idx, &log).unwrap();
+        assert_eq!(played["expected_ms"], 40000);
+        assert_eq!(played["start_ms"], idx["start_ms"]);
+        for (from, to) in [
+            ("EOF reached", "stopped"),
+            ("cellN=2", "cellN=3"),
+            ("20400", "20399"),
+            ("45000", "450000"),
+            ("pgN=2", "pgN=1"),
+            ("pg_start=0", "pg_start=1"),
+            ("domain=2", "domain=8"),
+            ("pg_length=100", "pg_length=101"),
+        ] {
+            assert!(
+                navigation_timeline(&idx, &log.replace(from, to)).is_err(),
+                "{from}"
+            );
         }
-        assert!(navigation_timeline(&idx,&format!("{log}dvdread error: read failed")).is_err());
-        idx["commands"][2]=json!(0);
-        assert!(navigation_timeline(&idx,&log).is_err());
+        assert!(navigation_timeline(&idx, &format!("{log}dvdread error: read failed")).is_err());
+        idx["commands"][2] = json!(0);
+        assert!(navigation_timeline(&idx, &log).is_err());
     }
 
     #[test]
@@ -1358,163 +1815,249 @@ mod read_tests {
         let all = [title.clone()];
         assert!(confirmed_title(&all, &title, "A"));
         assert!(!confirmed_title(&all, &title, "B"));
-        for field in ["title", "set", "chapter_count", "wide", "start_ms", "sectors", "tracks"] {
+        for field in [
+            "title",
+            "set",
+            "chapter_count",
+            "wide",
+            "start_ms",
+            "sectors",
+            "tracks",
+        ] {
             let mut changed = title.clone();
             changed[field] = json!(99);
             assert!(!confirmed_title(&all, &changed, "A"));
         }
     }
     #[test]
-    fn forward_menu_requires_matching_changed_audio_and_video(){
-        fn pes(kind:u8,t:u64,data:&[u8])->Vec<u8>{
-            let mut packet=vec![0,0,1,kind,0,(data.len()+8) as u8,128,128,5,
-                33|((t>>29) as u8&14),(t>>22) as u8,1|(t>>14) as u8,
-                (t>>7) as u8,1|(t<<1) as u8];
+    fn forward_menu_requires_matching_changed_audio_and_video() {
+        fn pes(kind: u8, t: u64, data: &[u8]) -> Vec<u8> {
+            let mut packet = vec![
+                0,
+                0,
+                1,
+                kind,
+                0,
+                (data.len() + 8) as u8,
+                128,
+                128,
+                5,
+                33 | ((t >> 29) as u8 & 14),
+                (t >> 22) as u8,
+                1 | (t >> 14) as u8,
+                (t >> 7) as u8,
+                1 | (t << 1) as u8,
+            ];
             packet.extend_from_slice(data);
             packet
         }
         // Unique per call: PID plus a timestamp and a process-wide counter, so
         // two calls in one process or concurrent processes never share a file.
         static DISC_MENU_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
             "disc-menu-{}-{}-{}.mpg",
             std::process::id(),
             nonce,
             DISC_MENU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let video=|t,rate|pes(224,t,&[0,0,1,179,45,1,224,36,rate,1,0]);
-        let audio=|t,rate|pes(189,t,&[128,0,0,0,11,119,0,0,rate]);
-        let opening=[video(90000,17),audio(90000,30)].concat();
-        let idx=json!({"expected_ms":0,"audio_id":128,"pal":false});
-        for (v,a,ts,accept) in [(19,20,999999,true),(17,20,999999,false),(19,30,999999,false),
-            (19,20,92000,false),(19,20,500000,false)] {
-            fs::write(&path,[opening.clone(),video(1000000,v),audio(ts,a)].concat()).unwrap();
-            assert_eq!(menu_cut(&path,&idx).ok(),accept.then_some(opening.len() as u64));
-            assert!(menu_cut(&path,&json!({"expected_ms":60000,"audio_id":128})).is_err());
+        let video = |t, rate| pes(224, t, &[0, 0, 1, 179, 45, 1, 224, 36, rate, 1, 0]);
+        let audio = |t, rate| pes(189, t, &[128, 0, 0, 0, 11, 119, 0, 0, rate]);
+        let opening = [video(90000, 17), audio(90000, 30)].concat();
+        let idx = json!({"expected_ms":0,"audio_id":128,"pal":false});
+        for (v, a, ts, accept) in [
+            (19, 20, 999999, true),
+            (17, 20, 999999, false),
+            (19, 30, 999999, false),
+            (19, 20, 92000, false),
+            (19, 20, 500000, false),
+        ] {
+            fs::write(
+                &path,
+                [opening.clone(), video(1000000, v), audio(ts, a)].concat(),
+            )
+            .unwrap();
+            assert_eq!(
+                menu_cut(&path, &idx).ok(),
+                accept.then_some(opening.len() as u64)
+            );
+            assert!(menu_cut(&path, &json!({"expected_ms":60000,"audio_id":128})).is_err());
         }
         fs::remove_file(path).unwrap();
     }
     #[test]
     fn return_to_menu_requires_the_last_chapter_and_correct_domain() {
-        let idx=json!({"navigation":true,"title":2,"set":1,"chapter_count":2,"expected_ms":40000,"start_ms":[0,20000]});
+        let idx = json!({"navigation":true,"title":2,"set":1,"chapter_count":2,"expected_ms":40000,"start_ms":[0,20000]});
         let log="main debug: `dvd:///D:/#2:1-2:2' successfully opened\ndvdnav debug: - vtsN=1\ndvdnav debug: - domain=2\ndvdnav debug: - cellN=1\ndvdnav debug: - pgN=1\ndvdnav debug: - cellN=2\ndvdnav debug: - pgN=2\ndvdnav debug: DVDNAV_VTS_CHANGE\ndvdnav debug: - vtsN=4\ndvdnav debug: - domain=8\n";
-        assert!(menu_complete(&idx,log).is_ok());
-        for bad in [log.replace("pgN=2","pgN=1"),log.replace("domain=8","domain=2"),log.replace("- cellN=2","- cellN=3"),log.replace(" - pgN=2"," - pgN=2\ndvdnav error: read failed")]{assert!(menu_complete(&idx,&bad).is_err());}
+        assert!(menu_complete(&idx, log).is_ok());
+        for bad in [
+            log.replace("pgN=2", "pgN=1"),
+            log.replace("domain=8", "domain=2"),
+            log.replace("- cellN=2", "- cellN=3"),
+            log.replace(" - pgN=2", " - pgN=2\ndvdnav error: read failed"),
+        ] {
+            assert!(menu_complete(&idx, &bad).is_err());
+        }
     }
     #[test]
-    #[ignore="Read-only boundary check against a captured menu return"]
-    fn inspect_menu_return(){
-        let job=std::path::PathBuf::from(std::env::var_os("DISC_MENU_PROOF").unwrap());
-        let idx=serde_json::from_slice(&fs::read(job.join("selection.json")).unwrap()).unwrap();
-        let log=fs::read_to_string(job.join("reader.log")).unwrap();
-        let played=menu_complete(&idx,&log).unwrap();
-        let pos=menu_cut(&job.join("feature.mpg"),&played).unwrap();
-        eprintln!("End position {pos}, duration {}",played["expected_ms"]);
-        assert_eq!(pos,std::env::var("DISC_MENU_EXPECTED").unwrap().parse::<u64>().unwrap());
+    #[ignore = "Read-only boundary check against a captured menu return"]
+    fn inspect_menu_return() {
+        let job = std::path::PathBuf::from(std::env::var_os("DISC_MENU_PROOF").unwrap());
+        let idx = serde_json::from_slice(&fs::read(job.join("selection.json")).unwrap()).unwrap();
+        let log = fs::read_to_string(job.join("reader.log")).unwrap();
+        let played = menu_complete(&idx, &log).unwrap();
+        let pos = menu_cut(&job.join("feature.mpg"), &played).unwrap();
+        eprintln!("End position {pos}, duration {}", played["expected_ms"]);
+        assert_eq!(
+            pos,
+            std::env::var("DISC_MENU_EXPECTED")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        );
     }
     #[test]
-    fn angles_share_one_time_slot_and_only_the_selected_path_is_accepted(){
-        let mut table=[0u8;24*5];
-        for (i,flag) in [0x57,0x97,0xd7,0x08,0x0a].into_iter().enumerate(){
-            table[i*24]=flag;
-            table[i*24+6]=10;
+    fn angles_share_one_time_slot_and_only_the_selected_path_is_accepted() {
+        let mut table = [0u8; 24 * 5];
+        for (i, flag) in [0x57, 0x97, 0xd7, 0x08, 0x0a].into_iter().enumerate() {
+            table[i * 24] = flag;
+            table[i * 24 + 6] = 10;
         }
-        let path=feature_cells(&table,0,5,3).unwrap();
-        assert_eq!(path,vec![1,4,5]);
-        for (count,angles) in [(5,1),(5,2),(2,3),(5,4)]{
-            assert!(feature_cells(&table,0,count,angles).is_err());
+        let path = feature_cells(&table, 0, 5, 3).unwrap();
+        assert_eq!(path, vec![1, 4, 5]);
+        for (count, angles) in [(5, 1), (5, 2), (2, 3), (5, 4)] {
+            assert!(feature_cells(&table, 0, count, angles).is_err());
         }
-        table[24+6]=9;
-        assert!(feature_cells(&table,0,5,3).is_err());
-        let idx=json!({"title":1,"set":1,"chapter_count":2,"start_ms":[0,10000],"expected_ms":30000,"angle_path":path});
+        table[24 + 6] = 9;
+        assert!(feature_cells(&table, 0, 5, 3).is_err());
+        let idx = json!({"title":1,"set":1,"chapter_count":2,"start_ms":[0,10000],"expected_ms":30000,"angle_path":path});
         let mut log="main debug: `dvd:///D:/#1:1-1:2' successfully opened\ndvdnav debug: - vtsN=1\ndvdnav debug: - domain=2\n".to_string();
-        for (cell,pg) in [(1,1),(4,2),(5,2)] {
-            assert!(navigation_timeline(&idx,&log).is_err());
-            log+=&format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
+        for (cell, pg) in [(1, 1), (4, 2), (5, 2)] {
+            assert!(navigation_timeline(&idx, &log).is_err());
+            log += &format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
         }
-        assert_eq!(navigation_timeline(&idx,&log).unwrap(),idx);
-        assert!(navigation_timeline(&idx,&log.replace("cellN=4","cellN=2")).is_err());
+        assert_eq!(navigation_timeline(&idx, &log).unwrap(), idx);
+        assert!(navigation_timeline(&idx, &log.replace("cellN=4", "cellN=2")).is_err());
     }
     #[test]
     fn opening_counts_only_played_cells_before_first_audio() {
-        let idx=json!({"title":1,"set":1,"chapter_count":2,"start_ms":[0,248248],"expected_ms":410110,
+        let idx = json!({"title":1,"set":1,"chapter_count":2,"start_ms":[0,248248],"expected_ms":410110,
             "commands":[1,0,2,0,0,0],"cell_ends":[567,1068,1635,2202,248248,410110],"program_cells":[1,6]});
         let mut log="main debug: `dvd:///D:/#1:1-1:2' successfully opened\ndvdnav debug: - vtsN=1\ndvdnav debug: - domain=2\n".to_string();
-        for cell in [1,3,4,5,6] {
-            let pg=if cell==6 {2}else{1};
-            log+=&format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
-            if cell==5{log+="main debug: adding a new sout input for `a52 \n";}
+        for cell in [1, 3, 4, 5, 6] {
+            let pg = if cell == 6 { 2 } else { 1 };
+            log += &format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
+            if cell == 5 {
+                log += "main debug: adding a new sout input for `a52 \n";
+            }
         }
-        let played=navigation_timeline(&idx,&log).unwrap();
-        assert_eq!(played["opening_ms"],1701);
-        assert_eq!(played["start_ms"],json!([0,247747]));
-        assert_eq!(navigation_timeline(&idx,&log.replace("a52","spu")).unwrap()["opening_ms"],567);
-        assert!(navigation_timeline(&idx,&log.replace("cellN=4","cellN=2")).is_err());
+        let played = navigation_timeline(&idx, &log).unwrap();
+        assert_eq!(played["opening_ms"], 1701);
+        assert_eq!(played["start_ms"], json!([0, 247747]));
+        assert_eq!(
+            navigation_timeline(&idx, &log.replace("a52", "spu")).unwrap()["opening_ms"],
+            567
+        );
+        assert!(navigation_timeline(&idx, &log.replace("cellN=4", "cellN=2")).is_err());
     }
     #[test]
     fn authored_jump_keeps_chapters_and_rejects_incomplete_playback() {
-        let idx=json!({"title":49,"set":16,"chapter_count":2,"start_ms":[0,12400],"expected_ms":21000,
+        let idx = json!({"title":49,"set":16,"chapter_count":2,"start_ms":[0,12400],"expected_ms":21000,
             "commands":[1,2,0,0,0],"cell_ends":[400,800,3200,12400,21000],"program_cells":[1,5]});
         let mut log="main debug: `dvd:///D:/#49:1-49:2' successfully opened\ndvdnav debug: - vtsN=16\ndvdnav debug: - domain=2\n".to_string();
-        for (cell,pg) in [(1,1),(2,1),(4,1),(5,2)] {
-            assert!(navigation_timeline(&idx,&log).is_err());
-            log+=&format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
+        for (cell, pg) in [(1, 1), (2, 1), (4, 1), (5, 2)] {
+            assert!(navigation_timeline(&idx, &log).is_err());
+            log += &format!("dvdnav debug: - cellN={cell}\ndvdnav debug: - pgN={pg}\n");
         }
-        let played=navigation_timeline(&idx,&log).unwrap();
-        assert_eq!(played["start_ms"],json!([0,10000]));
-        assert_eq!(played["expected_ms"],18600);
-        assert_eq!(played["opening_ms"],800);
-        for bad in [log.replace("vtsN=16","vtsN=17"),log.replace("pgN=2","pgN=3"),log.replace("49:1","49:2"),
-            format!("{log}dvdnav error: read failed")] {assert!(navigation_timeline(&idx,&bad).is_err());}
-        let mut plain=idx.clone();
-        plain["commands"]=json!([0,0,0,0,0]);
-        assert!(navigation_timeline(&plain,&log).is_err());
+        let played = navigation_timeline(&idx, &log).unwrap();
+        assert_eq!(played["start_ms"], json!([0, 10000]));
+        assert_eq!(played["expected_ms"], 18600);
+        assert_eq!(played["opening_ms"], 800);
+        for bad in [
+            log.replace("vtsN=16", "vtsN=17"),
+            log.replace("pgN=2", "pgN=3"),
+            log.replace("49:1", "49:2"),
+            format!("{log}dvdnav error: read failed"),
+        ] {
+            assert!(navigation_timeline(&idx, &bad).is_err());
+        }
+        let mut plain = idx.clone();
+        plain["commands"] = json!([0, 0, 0, 0, 0]);
+        assert!(navigation_timeline(&plain, &log).is_err());
     }
     #[test]
     fn preview_stops_once_and_releases_for_navigation() {
-        let mut preview=Preview::default();
-        let now=Instant::now();
-        assert_eq!(preview.update(false,true,now),None);
-        assert_eq!(preview.update(true,false,now),None);
-        assert_eq!(preview.update(true,false,now+Duration::from_secs(9)),None);
-        assert_eq!(preview.update(true,false,now+Duration::from_secs(10)),Some(true));
-        assert_eq!(preview.update(true,true,now+Duration::from_secs(11)),None);
-        assert_eq!(preview.update(false,false,now+Duration::from_secs(12)),Some(false));
-        assert_eq!(preview.update(true,true,now+Duration::from_secs(13)),Some(true));
-        assert_eq!(preview.update(true,false,now+Duration::from_secs(14)),None);
+        let mut preview = Preview::default();
+        let now = Instant::now();
+        assert_eq!(preview.update(false, true, now), None);
+        assert_eq!(preview.update(true, false, now), None);
+        assert_eq!(
+            preview.update(true, false, now + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            preview.update(true, false, now + Duration::from_secs(10)),
+            Some(true)
+        );
+        assert_eq!(
+            preview.update(true, true, now + Duration::from_secs(11)),
+            None
+        );
+        assert_eq!(
+            preview.update(false, false, now + Duration::from_secs(12)),
+            Some(false)
+        );
+        assert_eq!(
+            preview.update(true, true, now + Duration::from_secs(13)),
+            Some(true)
+        );
+        assert_eq!(
+            preview.update(true, false, now + Duration::from_secs(14)),
+            None
+        );
     }
     #[test]
     fn menu_waits_for_picture_even_on_slow_drives() {
-        let mut state=MenuPicture::default();
-        let mut probes=0;
+        let mut state = MenuPicture::default();
+        let mut probes = 0;
         for second in 0..=75 {
-            assert_eq!(state.ready(second, || { probes+=1; second>=72 }),second==75);
+            assert_eq!(
+                state.ready(second, || {
+                    probes += 1;
+                    second >= 72
+                }),
+                second == 75
+            );
         }
-        assert_eq!(probes,25);
-        let mut blank=MenuPicture::default();
+        assert_eq!(probes, 25);
+        let mut blank = MenuPicture::default();
         assert!(!(0..=90).any(|second| blank.ready(second, || false)));
     }
     #[test]
-    fn alternate_menu_choice_cannot_select_an_extra_or_later_chapter(){
-        let film=json!({"expected_ms":7800000,"chapter_count":26});
-        let extra=json!({"expected_ms":2900000,"chapter_count":9});
-        let all=[film.clone(),extra.clone()];
-        assert!(plausible_feature(&all,&film,1200,0));
-        assert!(!plausible_feature(&all,&extra,1200,0));
-        assert!(!plausible_feature(&all,&film,34000,0));
-        assert!(!plausible_feature(&all,&film,200,2));
+    fn alternate_menu_choice_cannot_select_an_extra_or_later_chapter() {
+        let film = json!({"expected_ms":7800000,"chapter_count":26});
+        let extra = json!({"expected_ms":2900000,"chapter_count":9});
+        let all = [film.clone(), extra.clone()];
+        assert!(plausible_feature(&all, &film, 1200, 0));
+        assert!(!plausible_feature(&all, &extra, 1200, 0));
+        assert!(!plausible_feature(&all, &film, 34000, 0));
+        assert!(!plausible_feature(&all, &film, 200, 2));
     }
     #[test]
     fn slow_disc_open_does_not_spend_the_play_timeout() {
-        for sec in [0,90,150,280,359] {assert_eq!(player_ready(0,0,sec),Ok(false));}
-        assert_eq!(player_ready(100,0,281),Ok(true));
-        assert_eq!(player_ready(-1,400,281),Ok(true));
-        assert!(player_ready(-1,0,360).is_err());
+        for sec in [0, 90, 150, 280, 359] {
+            assert_eq!(player_ready(0, 0, sec), Ok(false));
+        }
+        assert_eq!(player_ready(100, 0, 281), Ok(true));
+        assert_eq!(player_ready(-1, 400, 281), Ok(true));
+        assert!(player_ready(-1, 0, 360).is_err());
     }
     #[test]
     fn still_menu_with_zero_clock_uses_picture_and_settle_time() {
-        let mut state=MenuPicture::default();
+        let mut state = MenuPicture::default();
         assert!(!state.ready(0, || true));
         assert!(!state.ready(13, || false));
         assert!(state.ready(14, || false));
@@ -1528,20 +2071,29 @@ mod read_tests {
     }
     #[test]
     fn animated_menu_requires_continuous_playback() {
-        let intro = || MenuAttempt { length: 58066, first: 14000, last: 14000 };
+        let intro = || MenuAttempt {
+            length: 58066,
+            first: 14000,
+            last: 14000,
+        };
         let mut menu = intro();
         assert!(!menu.observe(0, 58066, 14000));
         assert!(!menu.observe(0, 58066, 31000));
         assert!(menu.observe(0, 58066, 36900));
         assert!(!menu.observe(0, 58066, 57900));
-        for (title, len, ms) in [(1, 58066, 20000), (0, 40000, 20000), (0, 58066, 0), (0, 58066, -1)] {
+        for (title, len, ms) in [
+            (1, 58066, 20000),
+            (0, 40000, 20000),
+            (0, 58066, 0),
+            (0, 58066, -1),
+        ] {
             let mut menu = intro();
             assert!(!menu.observe(title, len, ms));
             assert!(!menu.observe(0, 58066, 36900));
         }
     }
     #[test]
-    #[ignore="Opt-in physical disc test. Automatic navigation only, without copying or ejecting"]
+    #[ignore = "Opt-in physical disc test. Automatic navigation only, without copying or ejecting"]
     fn physical_menu_auto() {
         let dir = std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
         let root = std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
@@ -1593,45 +2145,56 @@ mod read_tests {
         );
     }
     #[test]
-    #[ignore="Opt-in physical disc test. Navigate only, without copying or ejecting"]
+    #[ignore = "Opt-in physical disc test. Navigate only, without copying or ejecting"]
     fn physical_menu() {
-        let dir=std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
-        let root=std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
-        let job=std::path::PathBuf::from(std::env::var_os("DISC_TEST_MENU_PATH").unwrap());
+        let dir = std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
+        let root = std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
+        let job = std::path::PathBuf::from(std::env::var_os("DISC_TEST_MENU_PATH").unwrap());
         fs::create_dir_all(&job).unwrap();
-        let result=menu(&dir,&root,&job,true,"DVD control test");
-        if std::env::var("DISC_TEST_MENU").unwrap()=="cancel" {
-            assert_eq!(result.unwrap_err(),"DVD menu cancelled");
-        }else{
-            let idx=result.unwrap();
-            assert_eq!(idx["manual_menu"],true);
-            assert!(idx["expected_ms"].as_u64().unwrap()>1200000);
-            fs::write(job.join("manual-selection.json"),idx.to_string()).unwrap();
+        let result = menu(&dir, &root, &job, true, "DVD control test");
+        if std::env::var("DISC_TEST_MENU").unwrap() == "cancel" {
+            assert_eq!(result.unwrap_err(), "DVD menu cancelled");
+        } else {
+            let idx = result.unwrap();
+            assert_eq!(idx["manual_menu"], true);
+            assert!(idx["expected_ms"].as_u64().unwrap() > 1200000);
+            fs::write(job.join("manual-selection.json"), idx.to_string()).unwrap();
         }
     }
     #[test]
     fn manual_choice_keeps_selected_edition_and_checks_track() {
-        let full=json!({"title":1,"wide":false,"expected_ms":7000000,"start_ms":[0,1000000,2000000],
+        let full = json!({"title":1,"wide":false,"expected_ms":7000000,"start_ms":[0,1000000,2000000],
             "pal":false,"tracks":[{"stream":0,"lang":25966,"role":1}]});
-        let mut wide=full.clone();wide["wide"]=json!(true);wide["title"]=json!(2);
-        let all=[full,wide];
-        assert_eq!(menu_features(&all),vec![2,1]);
-        let mut trailer=all[0].clone();trailer["expected_ms"]=json!(71000);trailer["title"]=json!(3);
-        assert_eq!(menu_features(&[all[0].clone(),trailer]),vec![1]);
-        let selected=manual_title(&all,1,6993000,48512).unwrap();
-        assert_eq!(selected["title"],1);
-        assert_eq!(selected["wide"],false);
-        assert_eq!(selected["manual_menu"],true);
-        assert!(manual_title(&all,0,0,-1).is_err());
-        assert!(manual_title(&all,1,10000,48512).is_err());
-        assert!(manual_title(&all,1,6993000,48513).is_err());
-        assert!(manual_title(&all,3,6993000,48512).is_err());
+        let mut wide = full.clone();
+        wide["wide"] = json!(true);
+        wide["title"] = json!(2);
+        let all = [full, wide];
+        assert_eq!(menu_features(&all), vec![2, 1]);
+        let mut trailer = all[0].clone();
+        trailer["expected_ms"] = json!(71000);
+        trailer["title"] = json!(3);
+        assert_eq!(menu_features(&[all[0].clone(), trailer]), vec![1]);
+        let selected = manual_title(&all, 1, 6993000, 48512).unwrap();
+        assert_eq!(selected["title"], 1);
+        assert_eq!(selected["wide"], false);
+        assert_eq!(selected["manual_menu"], true);
+        assert!(manual_title(&all, 0, 0, -1).is_err());
+        assert!(manual_title(&all, 1, 10000, 48512).is_err());
+        assert!(manual_title(&all, 1, 6993000, 48513).is_err());
+        assert!(manual_title(&all, 3, 6993000, 48512).is_err());
     }
     #[test]
-    fn last_title_probe_requires_complete_navigation(){
+    fn last_title_probe_requires_complete_navigation() {
         let log="dvdread error: Couldn't find device name.\ndvdread debug: number of titles: 1\ndvdread debug: open VTS 1, for title 1\ndvdread error: Failed next title, trying another: 1\nmain debug: EOF reached";
         assert!(reader_status(log).is_ok());
-        for changed in [log.replace("number of titles: 1","number of titles: 2"),log.replace("EOF reached","paused"),log.replace("for title 1","for title 2"),format!("{log}\ndvdread error: read failed")]{assert!(reader_status(&changed).is_err())}
+        for changed in [
+            log.replace("number of titles: 1", "number of titles: 2"),
+            log.replace("EOF reached", "paused"),
+            log.replace("for title 1", "for title 2"),
+            format!("{log}\ndvdread error: read failed"),
+        ] {
+            assert!(reader_status(&changed).is_err())
+        }
     }
     #[test]
     fn read_error_overrides_eof() {

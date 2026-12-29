@@ -251,16 +251,16 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
         let name = value
             .as_str()
             .ok_or("row_order must name the order the rows are written in")?;
-        config.row_order = RowOrder::from_name(name)
-            .ok_or_else(|| format!("row_order {name} is not a row order; use top_down or bottom_up"))?;
+        config.row_order = RowOrder::from_name(name).ok_or_else(|| {
+            format!("row_order {name} is not a row order; use top_down or bottom_up")
+        })?;
     }
     if let Some(value) = fields.get("alpha") {
         let name = value
             .as_str()
             .ok_or("alpha must name where the alpha plane comes from")?;
-        config.alpha = AlphaMode::from_name(name).ok_or_else(|| {
-            format!("alpha {name} is not an alpha mode; use source or opaque")
-        })?;
+        config.alpha = AlphaMode::from_name(name)
+            .ok_or_else(|| format!("alpha {name} is not an alpha mode; use source or opaque"))?;
     }
     if let Some(value) = fields.get("frame_start") {
         config.frame_start = value
@@ -281,7 +281,9 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
                     .parse::<u64>()
                     .map_err(|_| format!("frame_end {text:?} is not the number of a frame"))?,
             ),
-            _ => return Err("frame_end must be the number of the last frame of the sequence".into()),
+            _ => {
+                return Err("frame_end must be the number of the last frame of the sequence".into())
+            }
         };
     }
     if let Some(value) = fields.get("fps") {
@@ -327,21 +329,25 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
             return Err("digits must be greater than zero".to_owned());
         }
         if digits > u32::MAX as u64 {
-            return Err(format!("digits {digits} is larger than the file name can carry"));
+            return Err(format!(
+                "digits {digits} is larger than the file name can carry"
+            ));
         }
         config.digits = digits as u32;
     }
     if let Some(value) = fields.get("overwrite") {
-        config.overwrite = value
-            .as_bool()
-            .ok_or("overwrite must say whether a file that is already there may be written again")?;
+        config.overwrite = value.as_bool().ok_or(
+            "overwrite must say whether a file that is already there may be written again",
+        )?;
     }
     if let Some(value) = fields.get("workers") {
         let workers = value
             .as_u64()
             .ok_or("workers must be the number of threads that write the frames")?;
         if workers > usize::MAX as u64 {
-            return Err(format!("workers {workers} is larger than this machine can hold"));
+            return Err(format!(
+                "workers {workers} is larger than this machine can hold"
+            ));
         }
         config.workers = workers as usize;
     }
@@ -420,7 +426,9 @@ pub fn encode_bmp(
         BitDepth::Bgra32 => 108,
     };
     let offset = 14usize + header_size;
-    let total = offset.checked_add(span).ok_or("the picture is too large to write")?;
+    let total = offset
+        .checked_add(span)
+        .ok_or("the picture is too large to write")?;
     if total > u32::MAX as usize {
         return Err("the picture is too large for the bitmap format".to_owned());
     }
@@ -518,8 +526,8 @@ struct Reader {
 impl Reader {
     /// Opens a source and reads its header.
     fn open(path: &Path) -> Result<Reader, String> {
-        let reader = PrecisionVideoReader::open(path, 8)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let reader =
+            PrecisionVideoReader::open(path, 8).map_err(|e| format!("{}: {e}", path.display()))?;
         let header = reader.header().clone();
         if header.frame_count == 0 {
             return Err(format!("{} holds no picture", path.display()));
@@ -561,18 +569,14 @@ impl Reader {
 
 /// The frame of a source that a frame of the sequence falls on.
 fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
-    let numerator = sequence as u128
-        * u128::from(sequence_rate.1)
-        * u128::from(source_rate.0);
+    let numerator = sequence as u128 * u128::from(sequence_rate.1) * u128::from(source_rate.0);
     let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
     (numerator / denominator) as u64
 }
 
 /// The number of frames of the sequence that a source of the given length holds.
 fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> u64 {
-    let numerator = source_frames as u128
-        * u128::from(source_rate.1)
-        * u128::from(sequence_rate.0);
+    let numerator = source_frames as u128 * u128::from(source_rate.1) * u128::from(sequence_rate.0);
     let denominator = u128::from(source_rate.0) * u128::from(sequence_rate.1);
     (numerator / denominator) as u64
 }
@@ -654,8 +658,7 @@ fn write_sequence(
             u64::MAX
         ));
     }
-    fs::create_dir_all(output)
-        .map_err(|e| format!("{}: {e}", output.display()))?;
+    fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
     let workers = worker_count(config).max(1).min(count.max(1) as usize);
     let (sender, receiver) = mpsc::sync_channel::<Frame>(workers * 2);
     let receiver = Mutex::new(receiver);
@@ -741,7 +744,10 @@ fn write_sequence(
     if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
         return Err(error);
     }
-    let mut list = written.lock().expect("the written list is not poisoned").clone();
+    let mut list = written
+        .lock()
+        .expect("the written list is not poisoned")
+        .clone();
     list.sort_by_key(|(index, _, _)| *index);
     if list.is_empty() {
         return Err("no frame was written".to_owned());
@@ -828,11 +834,7 @@ fn read_timeline(text: &str, rate: Rational) -> Result<Timeline, String> {
 }
 
 /// Writes the frames of a source into the output folder.
-fn export_source(
-    config: &SequenceConfig,
-    source: &Path,
-    output: &Path,
-) -> Result<Value, String> {
+fn export_source(config: &SequenceConfig, source: &Path, output: &Path) -> Result<Value, String> {
     if !source.is_file() {
         return Err(format!("{} is not a file", source.display()));
     }
@@ -907,9 +909,9 @@ fn export_timeline(
             if readers.contains_key(&clip.reel) {
                 continue;
             }
-            let path = sources.get(&clip.reel).ok_or_else(|| {
-                format!("the reel {} has no source file", clip.reel)
-            })?;
+            let path = sources
+                .get(&clip.reel)
+                .ok_or_else(|| format!("the reel {} has no source file", clip.reel))?;
             let reader = Reader::open(path)?;
             width = width.max(reader.width);
             height = height.max(reader.height);
@@ -921,7 +923,10 @@ fn export_timeline(
         return Err("the timeline holds no picture on a picture track".to_owned());
     }
     let sequence_rate = if config.fps_num == 0 {
-        (timeline.frame_rate.num() as u32, timeline.frame_rate.den() as u32)
+        (
+            timeline.frame_rate.num() as u32,
+            timeline.frame_rate.den() as u32,
+        )
     } else {
         config.rate()
     };
@@ -1058,9 +1063,7 @@ pub fn operation(request: &Value) -> Result<Value, String> {
     let allowed = allowed_fields_for_action(&action)?;
     for key in fields.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(format!(
-                "the {action} action does not read the field {key}"
-            ));
+            return Err(format!("the {action} action does not read the field {key}"));
         }
     }
     let config = config_from_request(fields)?;
@@ -1169,15 +1172,34 @@ mod tests {
     fn a_thirty_two_bit_bitmap_carries_the_channel_masks() {
         let rgb = picture(2, 2, [1, 2, 3]);
         let alpha = vec![7u8; 4];
-        let bytes = encode_bmp(2, 2, &rgb, Some(&alpha), BitDepth::Bgra32, RowOrder::BottomUp)
-            .expect("the picture is written");
+        let bytes = encode_bmp(
+            2,
+            2,
+            &rgb,
+            Some(&alpha),
+            BitDepth::Bgra32,
+            RowOrder::BottomUp,
+        )
+        .expect("the picture is written");
         assert_eq!(u32::from_le_bytes(bytes[14..18].try_into().unwrap()), 108);
         assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 32);
         assert_eq!(u32::from_le_bytes(bytes[30..34].try_into().unwrap()), 3);
-        assert_eq!(u32::from_le_bytes(bytes[54..58].try_into().unwrap()), 0x00FF_0000);
-        assert_eq!(u32::from_le_bytes(bytes[58..62].try_into().unwrap()), 0x0000_FF00);
-        assert_eq!(u32::from_le_bytes(bytes[62..66].try_into().unwrap()), 0x0000_00FF);
-        assert_eq!(u32::from_le_bytes(bytes[66..70].try_into().unwrap()), 0xFF00_0000);
+        assert_eq!(
+            u32::from_le_bytes(bytes[54..58].try_into().unwrap()),
+            0x00FF_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[58..62].try_into().unwrap()),
+            0x0000_FF00
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[62..66].try_into().unwrap()),
+            0x0000_00FF
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[66..70].try_into().unwrap()),
+            0xFF00_0000
+        );
         let offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
         assert_eq!(&bytes[offset..offset + 4], &[3, 2, 1, 7]);
     }
@@ -1219,7 +1241,10 @@ mod tests {
         let mut fields = Map::new();
         fields.insert("bit_depth".into(), json!(16));
         let error = config_from_request(&fields).expect_err("the bit depth is refused");
-        assert!(error.contains("bit_depth 16"), "the refusal names the depth: {error}");
+        assert!(
+            error.contains("bit_depth 16"),
+            "the refusal names the depth: {error}"
+        );
     }
 
     #[test]
@@ -1227,7 +1252,10 @@ mod tests {
         let mut fields = Map::new();
         fields.insert("prefix".into(), json!("a/b"));
         let error = config_from_request(&fields).expect_err("the prefix is refused");
-        assert!(error.contains("path separator"), "the refusal names the reason: {error}");
+        assert!(
+            error.contains("path separator"),
+            "the refusal names the reason: {error}"
+        );
     }
 
     #[test]
@@ -1265,6 +1293,9 @@ mod tests {
         let mut config = SequenceConfig::default();
         config.frame_start = 12;
         let error = frame_range(&config, 10).expect_err("the range is refused");
-        assert!(error.contains("holds no frame"), "the refusal names the range: {error}");
+        assert!(
+            error.contains("holds no frame"),
+            "the refusal names the range: {error}"
+        );
     }
 }

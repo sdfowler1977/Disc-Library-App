@@ -118,7 +118,10 @@ impl MonitorFocus {
                         return MonitorFocus::Window(id);
                     }
                 }
-                other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default()
+                other
+                    .parse::<u16>()
+                    .map(MonitorFocus::Index)
+                    .unwrap_or_default()
             }
         }
     }
@@ -537,12 +540,24 @@ impl EngineSettings {
         out.push_str(&format!("cap.basic.auto_start={}\n", b.auto_start));
         out.push_str(&format!("cap.basic.auto_stop={}\n", b.auto_stop));
         out.push_str(&format!("cap.basic.auto_crop={}\n", b.auto_crop));
-        out.push_str(&format!("cap.basic.inpaint_overlays={}\n", b.inpaint_overlays));
-        out.push_str(&format!("cap.basic.keep_screen_awake={}\n", b.keep_screen_awake));
-        out.push_str(&format!("cap.basic.suppress_hotkeys={}\n", b.suppress_hotkeys));
+        out.push_str(&format!(
+            "cap.basic.inpaint_overlays={}\n",
+            b.inpaint_overlays
+        ));
+        out.push_str(&format!(
+            "cap.basic.keep_screen_awake={}\n",
+            b.keep_screen_awake
+        ));
+        out.push_str(&format!(
+            "cap.basic.suppress_hotkeys={}\n",
+            b.suppress_hotkeys
+        ));
         out.push_str(&format!("cap.basic.focus={}\n", b.focus.serialize()));
         out.push_str(&format!("cap.basic.fps={}\n", b.fps));
-        out.push_str(&format!("cap.basic.motion_threshold={}\n", b.motion_threshold));
+        out.push_str(&format!(
+            "cap.basic.motion_threshold={}\n",
+            b.motion_threshold
+        ));
         out.push_str(&format!("cap.basic.black_luma={}\n", b.black_luma));
         out.push_str(&format!("cap.basic.min_area={}\n", b.min_area_fraction));
         out.push_str(&format!("cap.basic.silent_seconds={}\n", b.silent_seconds));
@@ -555,7 +570,10 @@ impl EngineSettings {
         out.push_str(&format!("cap.basic.rate_control={}\n", b.rate_control));
         out.push_str(&format!("cap.basic.lookahead={}\n", b.lookahead_frames));
         out.push_str(&format!("cap.basic.bframes={}\n", b.bframes));
-        out.push_str(&format!("cap.basic.keyframes={}\n", b.keyframe_interval_frames));
+        out.push_str(&format!(
+            "cap.basic.keyframes={}\n",
+            b.keyframe_interval_frames
+        ));
         out.push_str(&format!("cap.basic.timing={}\n", b.timing));
         out.push_str(&format!("cap.basic.container={}\n", b.container));
         if let Some((rx, ry, rw, rh)) = b.capture_region {
@@ -594,7 +612,10 @@ impl EngineSettings {
         out.push_str(&format!("cap.adv.rate_control={}\n", a.rate_control));
         out.push_str(&format!("cap.adv.lookahead={}\n", a.lookahead_frames));
         out.push_str(&format!("cap.adv.bframes={}\n", a.bframes));
-        out.push_str(&format!("cap.adv.keyframes={}\n", a.keyframe_interval_frames));
+        out.push_str(&format!(
+            "cap.adv.keyframes={}\n",
+            a.keyframe_interval_frames
+        ));
         out.push_str(&format!("cap.adv.timing={}\n", a.timing));
         out.push_str(&format!("cap.adv.container={}\n", a.container));
         out.push_str(&format!("cap.adv.camera_effects={}\n", a.camera_effects));
@@ -606,27 +627,48 @@ impl EngineSettings {
             out.push_str(&format!("cap.adv.sdi_key_device={}\n", a.sdi_key_device));
         }
         if a.sdi_input_format != "auto" {
-            out.push_str(&format!("cap.adv.sdi_input_format={}\n", a.sdi_input_format));
+            out.push_str(&format!(
+                "cap.adv.sdi_input_format={}\n",
+                a.sdi_input_format
+            ));
         }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
         if a.sdi_timecode_source != "auto" {
-            out.push_str(&format!("cap.adv.sdi_timecode_source={}\n", a.sdi_timecode_source));
+            out.push_str(&format!(
+                "cap.adv.sdi_timecode_source={}\n",
+                a.sdi_timecode_source
+            ));
         }
         if a.sdi_timecode_drop_frame != "auto" {
-            out.push_str(&format!("cap.adv.sdi_timecode_drop_frame={}\n", a.sdi_timecode_drop_frame));
+            out.push_str(&format!(
+                "cap.adv.sdi_timecode_drop_frame={}\n",
+                a.sdi_timecode_drop_frame
+            ));
         }
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
         if a.sdi_key_fill_mode != "external_key_fill" {
-            out.push_str(&format!("cap.adv.sdi_key_fill_mode={}\n", a.sdi_key_fill_mode));
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_mode={}\n",
+                a.sdi_key_fill_mode
+            ));
         }
         if a.sdi_audio_channels != "1+2" {
-            out.push_str(&format!("cap.adv.sdi_audio_channels={}\n", a.sdi_audio_channels));
+            out.push_str(&format!(
+                "cap.adv.sdi_audio_channels={}\n",
+                a.sdi_audio_channels
+            ));
         }
         if !a.sdi_fixture_path.is_empty() {
-            out.push_str(&format!("cap.adv.sdi_fixture_path={}\n", a.sdi_fixture_path));
+            out.push_str(&format!(
+                "cap.adv.sdi_fixture_path={}\n",
+                a.sdi_fixture_path
+            ));
         }
         if !a.sdi_key_fixture_path.is_empty() {
-            out.push_str(&format!("cap.adv.sdi_key_fixture_path={}\n", a.sdi_key_fixture_path));
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fixture_path={}\n",
+                a.sdi_key_fixture_path
+            ));
         }
         if a.sdi_workers > 0 {
             out.push_str(&format!("cap.adv.sdi_workers={}\n", a.sdi_workers));
@@ -696,15 +738,19 @@ impl EngineSettings {
                 "cap.basic.lookahead" => {
                     self.basic.lookahead_frames = v.parse().unwrap_or(self.basic.lookahead_frames)
                 }
-                "cap.basic.bframes" => {
-                    self.basic.bframes = v.parse().unwrap_or(self.basic.bframes)
-                }
+                "cap.basic.bframes" => self.basic.bframes = v.parse().unwrap_or(self.basic.bframes),
                 "cap.basic.keyframes" => {
                     self.basic.keyframe_interval_frames =
                         v.parse().unwrap_or(self.basic.keyframe_interval_frames)
                 }
                 "cap.basic.timing" => self.basic.timing = v.to_owned(),
-                "cap.basic.container" => self.basic.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
+                "cap.basic.container" => {
+                    self.basic.container = if v.eq_ignore_ascii_case("wmv") {
+                        "mp4".into()
+                    } else {
+                        v.to_owned()
+                    }
+                }
                 "cap.basic.region" => {
                     self.basic.capture_region = parse_region_tuple(v);
                 }
@@ -720,9 +766,7 @@ impl EngineSettings {
                     }
                 }
                 "cap.basic.capture_cursor" => self.basic.capture_cursor = parse_truthy(v),
-                "cap.basic.audio_tracks" => {
-                    self.basic.audio_tracks = parse_audio_tracks(v)
-                }
+                "cap.basic.audio_tracks" => self.basic.audio_tracks = parse_audio_tracks(v),
                 "cap.adv.fps" => self.studio.fps = v.parse().unwrap_or(self.studio.fps),
                 "cap.adv.record" => self.studio.record = parse_truthy(v),
                 "cap.adv.endpoint" => self.studio.stream_endpoint = v.to_owned(),
@@ -750,7 +794,13 @@ impl EngineSettings {
                         v.parse().unwrap_or(self.studio.keyframe_interval_frames)
                 }
                 "cap.adv.timing" => self.studio.timing = v.to_owned(),
-                "cap.adv.container" => self.studio.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
+                "cap.adv.container" => {
+                    self.studio.container = if v.eq_ignore_ascii_case("wmv") {
+                        "mp4".into()
+                    } else {
+                        v.to_owned()
+                    }
+                }
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
@@ -758,7 +808,9 @@ impl EngineSettings {
                 "cap.adv.sdi_input_format" => self.studio.sdi_input_format = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
                 "cap.adv.sdi_timecode_source" => self.studio.sdi_timecode_source = v.to_owned(),
-                "cap.adv.sdi_timecode_drop_frame" => self.studio.sdi_timecode_drop_frame = v.to_owned(),
+                "cap.adv.sdi_timecode_drop_frame" => {
+                    self.studio.sdi_timecode_drop_frame = v.to_owned()
+                }
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
                 "cap.adv.sdi_key_fill_mode" => self.studio.sdi_key_fill_mode = v.to_owned(),
                 "cap.adv.sdi_audio_channels" => self.studio.sdi_audio_channels = v.to_owned(),
@@ -835,8 +887,20 @@ impl EngineSettings {
         }
         disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&self.basic.window_method)
             .map_err(|e| format!("Invalid basic window capture method: {e}"))?;
-        validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
-        validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
+        validate_encode_choices(
+            "basic",
+            &self.basic.video_codec,
+            &self.basic.rate_control,
+            &self.basic.timing,
+            &self.basic.container,
+        )?;
+        validate_encode_choices(
+            "studio",
+            &self.studio.video_codec,
+            &self.studio.rate_control,
+            &self.studio.timing,
+            &self.studio.container,
+        )?;
         validate_audio_tracks(&self.basic.audio_tracks)?;
         validate_audio_tracks(&self.studio.audio_tracks)?;
         let endpoint = self.studio.stream_endpoint.trim();
@@ -846,9 +910,7 @@ impl EngineSettings {
                 || endpoint.starts_with("srt://")
                 || endpoint.starts_with("rist://"))
         {
-            return Err(
-                "The stream endpoint must be an rtmp, rtmps, srt or rist address".into(),
-            );
+            return Err("The stream endpoint must be an rtmp, rtmps, srt or rist address".into());
         }
         Ok(())
     }
@@ -920,10 +982,16 @@ fn validate_audio_tracks(tracks: &[AudioTrackChoice]) -> R<()> {
     use disc_os_ffi::encode_settings::EncodeAudioCodec;
     for (i, track) in tracks.iter().enumerate() {
         if track.sample_rate == 0 {
-            return Err(format!("Audio track {} must have a positive sample rate", i + 1));
+            return Err(format!(
+                "Audio track {} must have a positive sample rate",
+                i + 1
+            ));
         }
         if track.channels == 0 {
-            return Err(format!("Audio track {} must have a positive channel count", i + 1));
+            return Err(format!(
+                "Audio track {} must have a positive channel count",
+                i + 1
+            ));
         }
         if track.bits_per_sample == 0 || track.bits_per_sample % 8 != 0 {
             return Err(format!(
@@ -939,7 +1007,10 @@ fn validate_audio_tracks(tracks: &[AudioTrackChoice]) -> R<()> {
             ));
         }
         if track.codec == "aac" && track.bitrate_kbps == 0 {
-            return Err(format!("Audio track {} must have a positive bitrate", i + 1));
+            return Err(format!(
+                "Audio track {} must have a positive bitrate",
+                i + 1
+            ));
         }
     }
     Ok(())
@@ -1026,7 +1097,11 @@ mod tests {
         s.studio.audio_bitrate_kbps = 192;
         s.studio.stream_endpoint = "http://example.invalid/live".into();
         assert!(s.validate().is_err());
-        for good in ["rtmp://localhost/live", "rtmps://localhost/live", "srt://localhost:1234"] {
+        for good in [
+            "rtmp://localhost/live",
+            "rtmps://localhost/live",
+            "srt://localhost:1234",
+        ] {
             s.studio.stream_endpoint = good.into();
             assert!(s.validate().is_ok(), "{good} should validate");
         }
@@ -1163,17 +1238,20 @@ mod tests {
 
     #[test]
     fn saved_wmv_selection_migrates_without_changing_other_capture_choices() {
-        let mut settings=EngineSettings::default();
-        settings.load_from_lines([
-            "cap.basic.container=WMV",
-            "cap.adv.container=wmv",
-            "cap.basic.fps=47",
-            "cap.adv.video_kbps=12345",
-        ].into_iter());
-        assert_eq!(settings.basic.container,"mp4");
-        assert_eq!(settings.studio.container,"mp4");
-        assert_eq!(settings.basic.fps,47);
-        assert_eq!(settings.studio.video_bitrate_kbps,12345);
+        let mut settings = EngineSettings::default();
+        settings.load_from_lines(
+            [
+                "cap.basic.container=WMV",
+                "cap.adv.container=wmv",
+                "cap.basic.fps=47",
+                "cap.adv.video_kbps=12345",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(settings.basic.container, "mp4");
+        assert_eq!(settings.studio.container, "mp4");
+        assert_eq!(settings.basic.fps, 47);
+        assert_eq!(settings.studio.video_bitrate_kbps, 12345);
         assert!(settings.validate().is_ok());
         assert!(!settings.serialize_lines().contains("container=wmv"));
     }

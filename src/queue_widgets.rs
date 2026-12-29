@@ -33,25 +33,49 @@ use crate::scene_qc::{Borders, Finding, Picture, Review, ReviewFacts, SceneAdvis
 /// Text rows for the render queue panel, derived from the current operation response.
 pub fn render_lines(response: &serde_json::Value) -> Vec<String> {
     let queue = response.get("queue").unwrap_or(&serde_json::Value::Null);
-    let depth = queue.get("depth").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let depth = queue
+        .get("depth")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let mut lines = vec![format!("Render queue: {depth} active")];
-    if let Some(rate) = queue.get("throughput_per_hour").and_then(serde_json::Value::as_f64) {
+    if let Some(rate) = queue
+        .get("throughput_per_hour")
+        .and_then(serde_json::Value::as_f64)
+    {
         lines.push(format!("Measured throughput: {rate:.1} jobs per hour"));
     }
     if let Some(eta) = queue.get("eta_ms").and_then(serde_json::Value::as_u64) {
-        lines.push(format!("Estimated remaining: {}", format_duration(Duration::from_millis(eta))));
+        lines.push(format!(
+            "Estimated remaining: {}",
+            format_duration(Duration::from_millis(eta))
+        ));
     }
     let jobs = response.get("jobs").and_then(serde_json::Value::as_array);
     for job in jobs.into_iter().flatten() {
-        let id = job.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let state = job.get("state").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        let id = job
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let state = job
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
         let progress = job.get("progress").and_then(serde_json::Value::as_f64);
-        let output = job.get("output").and_then(serde_json::Value::as_str).unwrap_or("");
+        let output = job
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         let mut line = format!("{id}: {state}");
-        if let Some(progress) = progress { line.push_str(&format!(" {:.0}%", progress * 100.0)); }
-        if !output.is_empty() { line.push_str(&format!(" → {output}")); }
+        if let Some(progress) = progress {
+            line.push_str(&format!(" {:.0}%", progress * 100.0));
+        }
+        if !output.is_empty() {
+            line.push_str(&format!(" → {output}"));
+        }
         if let Some(error) = job.get("error").and_then(serde_json::Value::as_str) {
-            if !error.is_empty() { line.push_str(&format!(" — {error}")); }
+            if !error.is_empty() {
+                line.push_str(&format!(" — {error}"));
+            }
         }
         lines.push(line);
     }
@@ -77,7 +101,10 @@ pub const SCENE_QC_ID: &str = "widget.disc-library.scene-qc";
 /// [`BatchQueueSurface`] and back, and the tests pin the list both ways.
 pub const BATCH_QUEUE_COMMANDS: [(&str, &str); 8] = [
     ("action.disc-library.batch_queue.add_titles", "add_titles"),
-    ("action.disc-library.batch_queue.clear_finished", "clear_finished"),
+    (
+        "action.disc-library.batch_queue.clear_finished",
+        "clear_finished",
+    ),
     ("action.disc-library.batch_queue.pause", "pause"),
     ("action.disc-library.batch_queue.resume", "resume"),
     ("control.disc-library.batch_queue.row_hold", "hold_release"),
@@ -99,7 +126,10 @@ pub const SCENE_QC_COMMANDS: [(&str, &str); 4] = [
     ("action.disc-library.scene_qc.apply_crop", "apply_crop"),
     ("action.disc-library.scene_qc.run_review", "run_review"),
     ("control.disc-library.scene_qc.strip_back", "strip_back"),
-    ("control.disc-library.scene_qc.strip_forward", "strip_forward"),
+    (
+        "control.disc-library.scene_qc.strip_forward",
+        "strip_forward",
+    ),
 ];
 
 /// The batch queue widget declaration.
@@ -109,13 +139,8 @@ pub const SCENE_QC_COMMANDS: [(&str, &str); 4] = [
 pub fn batch_queue() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse_runtime(
-            BATCH_QUEUE_SOURCE,
-            &WIDGET,
-            WIDGET_CATALOG,
-            "widget",
-        )
-        .unwrap_or_else(|error| panic!("the batch queue declaration is unreadable: {error}"))
+        crate::design_widgets::parse_runtime(BATCH_QUEUE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| panic!("the batch queue declaration is unreadable: {error}"))
     })
 }
 
@@ -126,13 +151,8 @@ pub fn batch_queue() -> &'static Declaration {
 pub fn scene_review() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse_runtime(
-            SCENE_QC_SOURCE,
-            &WIDGET,
-            WIDGET_CATALOG,
-            "widget",
-        )
-        .unwrap_or_else(|error| panic!("the scene review declaration is unreadable: {error}"))
+        crate::design_widgets::parse_runtime(SCENE_QC_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| panic!("the scene review declaration is unreadable: {error}"))
     })
 }
 
@@ -260,7 +280,9 @@ impl QueueStatus {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![
             match self.eta {
-                Some(duration) => format!("Estimated time remaining: {}.", format_duration(duration)),
+                Some(duration) => {
+                    format!("Estimated time remaining: {}.", format_duration(duration))
+                }
                 None => "Estimated time remaining: unknown.".to_owned(),
             },
             match self.throughput_per_hour {
@@ -726,16 +748,14 @@ mod tests {
         forbidden_label, parse, version_number, CATALOG_SCHEMA_VERSION, VIEWPORT_WIDGET,
         VIEWPORT_WIDGET_CATALOG,
     };
-    use crate::scene_qc::{Run, SceneMark, TitleMark, ChapterMark};
+    use crate::scene_qc::{ChapterMark, Run, SceneMark, TitleMark};
 
     /// A scratch queue under the shared scratch root, keyed by the process and
     /// the test name so concurrent runs never share a checkpoint.
     fn scratch_queue(name: &str) -> BatchQueue {
         let _env_read = crate::overrides::test_env_read_lock();
-        let root = std::env::temp_dir().join(format!(
-            "disc-queue-widgets-{}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("disc-queue-widgets-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         BatchQueue::open_with(&root.join("queue.json"), Policy::default())
             .expect("the scratch queue opens")
@@ -802,8 +822,21 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.catalog, WIDGET_CATALOG);
         assert_eq!(declaration.schema_version, CATALOG_SCHEMA_VERSION);
-        let slots: Vec<&str> = declaration.slots.iter().map(|slot| slot.id.as_str()).collect();
-        assert_eq!(slots, ["content", "decoration", "status", "actions", "future_extensions"]);
+        let slots: Vec<&str> = declaration
+            .slots
+            .iter()
+            .map(|slot| slot.id.as_str())
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                "content",
+                "decoration",
+                "status",
+                "actions",
+                "future_extensions"
+            ]
+        );
         let content = declaration.slot_children("content");
         let decoration = declaration.slot_children("decoration");
         let status = declaration.slot_children("status");
@@ -822,8 +855,21 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.catalog, WIDGET_CATALOG);
         assert_eq!(declaration.schema_version, CATALOG_SCHEMA_VERSION);
-        let slots: Vec<&str> = declaration.slots.iter().map(|slot| slot.id.as_str()).collect();
-        assert_eq!(slots, ["content", "decoration", "status", "actions", "future_extensions"]);
+        let slots: Vec<&str> = declaration
+            .slots
+            .iter()
+            .map(|slot| slot.id.as_str())
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                "content",
+                "decoration",
+                "status",
+                "actions",
+                "future_extensions"
+            ]
+        );
         let content = declaration.slot_children("content");
         let decoration = declaration.slot_children("decoration");
         let status = declaration.slot_children("status");
@@ -851,7 +897,11 @@ mod tests {
                         node.slot
                     );
                 }
-                assert!(!node.id.is_empty(), "a node without an id in {}", declaration.id);
+                assert!(
+                    !node.id.is_empty(),
+                    "a node without an id in {}",
+                    declaration.id
+                );
                 assert!(
                     node.kind.starts_with("component.v3.") || node.kind.starts_with("resource."),
                     "{}: node {} carries the kind {}",
@@ -888,10 +938,8 @@ mod tests {
 
     #[test]
     fn a_digest_that_does_not_match_the_document_is_refused() {
-        let broken = BATCH_QUEUE_SOURCE.replace(
-            "\"title\": \"Batch queue\"",
-            "\"title\": \"Renamed queue\"",
-        );
+        let broken = BATCH_QUEUE_SOURCE
+            .replace("\"title\": \"Batch queue\"", "\"title\": \"Renamed queue\"");
         let error = parse(&broken, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a renamed title leaves the digest behind");
         assert!(error.contains("digest"), "{error}");
@@ -909,8 +957,13 @@ mod tests {
     fn a_declaration_read_against_another_catalog_is_refused() {
         // The viewport catalog carries a sixth slot the widget catalog does
         // not, so the declaration's five slots cannot bind to it.
-        let error = parse(BATCH_QUEUE_SOURCE, &VIEWPORT_WIDGET, WIDGET_CATALOG, "widget")
-            .expect_err("the batch queue declaration read against the viewport slots is refused");
+        let error = parse(
+            BATCH_QUEUE_SOURCE,
+            &VIEWPORT_WIDGET,
+            WIDGET_CATALOG,
+            "widget",
+        )
+        .expect_err("the batch queue declaration read against the viewport slots is refused");
         assert!(error.contains("slots"), "{error}");
 
         let error = parse(
@@ -1116,7 +1169,10 @@ mod tests {
             .finish(&file, Outcome::fail("The copy could not be verified"))
             .expect("the item fails");
         let rows = surface.rows();
-        let failed = rows.iter().find(|row| row.item_id == file).expect("the row");
+        let failed = rows
+            .iter()
+            .find(|row| row.item_id == file)
+            .expect("the row");
         assert_eq!(failed.badge, SaveBadge::Failed);
         assert_eq!(failed.last_error, "The copy could not be verified");
         assert_eq!(surface.badge(&file), Some(SaveBadge::Failed));
@@ -1127,16 +1183,33 @@ mod tests {
     fn the_priority_controls_reorder_the_dispatch() {
         let mut surface = surface_with("priority");
         let first = surface.add_disc("First", "SR-8X", "FIRST").expect("queues");
-        let second = surface.add_disc("Second", "SR-8X", "SECOND").expect("queues");
-        let pending: Vec<String> = surface.queue().pending().iter().map(|item| item.id.clone()).collect();
+        let second = surface
+            .add_disc("Second", "SR-8X", "SECOND")
+            .expect("queues");
+        let pending: Vec<String> = surface
+            .queue()
+            .pending()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         assert_eq!(pending, vec![first.clone(), second.clone()]);
 
         surface.priority_raise(&second).expect("raises");
-        let pending: Vec<String> = surface.queue().pending().iter().map(|item| item.id.clone()).collect();
+        let pending: Vec<String> = surface
+            .queue()
+            .pending()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         assert_eq!(pending, vec![second.clone(), first.clone()]);
 
         surface.priority_lower(&second).expect("lowers");
-        let pending: Vec<String> = surface.queue().pending().iter().map(|item| item.id.clone()).collect();
+        let pending: Vec<String> = surface
+            .queue()
+            .pending()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         assert_eq!(pending, vec![first, second]);
 
         assert!(surface.priority_raise("missing").is_err());
@@ -1186,11 +1259,21 @@ mod tests {
     fn pause_and_resume_are_scoped_to_the_queue() {
         let mut surface = surface_with("pause");
         let item = surface.add_disc("Kept", "SR-8X", "KEPT").expect("queues");
-        let before: Vec<String> = surface.queue().pending().iter().map(|item| item.id.clone()).collect();
+        let before: Vec<String> = surface
+            .queue()
+            .pending()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
 
         surface.pause().expect("pauses");
         assert!(surface.queue().paused());
-        let after: Vec<String> = surface.queue().pending().iter().map(|item| item.id.clone()).collect();
+        let after: Vec<String> = surface
+            .queue()
+            .pending()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         assert_eq!(before, after);
 
         surface.resume().expect("resumes");
@@ -1202,7 +1285,9 @@ mod tests {
     fn clear_finished_removes_the_terminal_rows() {
         let mut surface = surface_with("clear");
         let done = surface.add_disc("Done", "SR-8X", "DONE").expect("queues");
-        let queued = surface.add_disc("Queued", "SR-8X", "QUEUED").expect("queues");
+        let queued = surface
+            .add_disc("Queued", "SR-8X", "QUEUED")
+            .expect("queues");
         surface.start(&done).expect("starts");
         surface.finish(&done, Outcome::done()).expect("completes");
         assert_eq!(surface.rows().len(), 2);
@@ -1228,11 +1313,15 @@ mod tests {
         assert_eq!(lines.len(), 3);
 
         let mut surface = surface_with("status-measured");
-        let item = surface.add_disc("Measured", "SR-8X", "MEASURED").expect("queues");
+        let item = surface
+            .add_disc("Measured", "SR-8X", "MEASURED")
+            .expect("queues");
         surface.start(&item).expect("starts");
         surface.finish(&item, Outcome::done()).expect("completes");
         std::thread::sleep(Duration::from_millis(5));
-        let second = surface.add_disc("Second", "SR-8X", "SECOND").expect("queues");
+        let second = surface
+            .add_disc("Second", "SR-8X", "SECOND")
+            .expect("queues");
         surface.start(&second).expect("starts");
         surface.finish(&second, Outcome::done()).expect("completes");
 
@@ -1251,20 +1340,26 @@ mod tests {
     #[test]
     fn the_surface_runs_every_command_the_widget_declares() {
         let mut surface = surface_with("commands");
-        let item = surface.add_disc("Commanded", "SR-8X", "COMMANDED").expect("queues");
+        let item = surface
+            .add_disc("Commanded", "SR-8X", "COMMANDED")
+            .expect("queues");
         for (_, command) in BATCH_QUEUE_COMMANDS {
             match command {
                 "add_titles" => {
                     let error = surface.run(command, None).expect_err("the pickers answer");
                     assert!(error.contains("pickers"), "{error}");
                 }
-                "pause" | "resume" | "clear_finished" => {
-                    surface.run(command, None).expect("the queue-level command runs")
-                }
-                _ => surface.run(command, Some(&item)).expect("the row command runs"),
+                "pause" | "resume" | "clear_finished" => surface
+                    .run(command, None)
+                    .expect("the queue-level command runs"),
+                _ => surface
+                    .run(command, Some(&item))
+                    .expect("the row command runs"),
             }
         }
-        let error = surface.run("nonsense", None).expect_err("an undeclared command");
+        let error = surface
+            .run("nonsense", None)
+            .expect_err("an undeclared command");
         assert!(error.contains("declares no command"), "{error}");
     }
 
@@ -1298,7 +1393,10 @@ mod tests {
             frames: 8,
             findings: vec![
                 Finding::FrozenFrames {
-                    run: Run { first: 0, frames: 8 },
+                    run: Run {
+                        first: 0,
+                        frames: 8,
+                    },
                     difference: 0,
                 },
                 Finding::CropBounds {
@@ -1319,7 +1417,13 @@ mod tests {
         let flags = qc_flags(&facts);
         assert_eq!(flags.len(), 2);
         assert_eq!(flags[0].defect, "frozen-frames");
-        assert_eq!(flags[0].run, Some(Run { first: 0, frames: 8 }));
+        assert_eq!(
+            flags[0].run,
+            Some(Run {
+                first: 0,
+                frames: 8
+            })
+        );
         assert!(flags[0].receipt.contains("holds still"), "{:?}", flags[0]);
         assert_eq!(flags[1].defect, "crop-bounds");
         assert_eq!(flags[1].run, None);
@@ -1340,7 +1444,10 @@ mod tests {
                 },
             ],
             titles: vec![TitleMark {
-                run: Run { first: 0, frames: 4 },
+                run: Run {
+                    first: 0,
+                    frames: 4,
+                },
                 title: None,
             }],
             chapters: vec![
@@ -1408,15 +1515,24 @@ mod tests {
         for marker in &markers {
             match marker.kind {
                 MarkerKind::SceneStart => assert!(
-                    review.scenes.iter().any(|scene| scene.start == marker.frame),
+                    review
+                        .scenes
+                        .iter()
+                        .any(|scene| scene.start == marker.frame),
                     "a marker sits at a picture the review did not measure"
                 ),
                 MarkerKind::TitleCard => assert!(
-                    review.titles.iter().any(|title| title.run.first == marker.frame),
+                    review
+                        .titles
+                        .iter()
+                        .any(|title| title.run.first == marker.frame),
                     "a marker sits at a run the review did not measure"
                 ),
                 MarkerKind::ChapterMarker => assert!(
-                    review.chapters.iter().any(|chapter| chapter.start == marker.frame),
+                    review
+                        .chapters
+                        .iter()
+                        .any(|chapter| chapter.start == marker.frame),
                     "a marker sits at a picture the review did not measure"
                 ),
             }

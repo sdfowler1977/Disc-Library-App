@@ -26,7 +26,8 @@ pub fn create_exclusive_output(path: &Path) -> std::io::Result<std::fs::File> {
     use std::path::Component;
     if path.file_name().is_none() || path.components().any(|c| c == Component::ParentDir) {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput, "invalid output path or parent traversal",
+            std::io::ErrorKind::InvalidInput,
+            "invalid output path or parent traversal",
         ));
     }
     create_output_at(path)
@@ -37,7 +38,10 @@ fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::{c_char, c_int, CString};
     use std::fs::File;
     use std::io;
-    use std::os::unix::{ffi::OsStrExt, io::{AsRawFd, FromRawFd}};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        io::{AsRawFd, FromRawFd},
+    };
     use std::path::Component;
 
     extern "C" {
@@ -75,11 +79,17 @@ fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
             return Ok(file);
         }
         if !file.metadata()?.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "linked or invalid output directory"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "linked or invalid output directory",
+            ));
         }
         parent = Some(file);
     }
-    Err(io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "missing output filename",
+    ))
 }
 
 #[cfg(windows)]
@@ -91,8 +101,12 @@ fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid or linked output path");
     for part in path.components() {
         match part {
-            Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => return Err(invalid()),
-            Component::Normal(name) if name.to_string_lossy().contains(':') => return Err(invalid()),
+            Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => {
+                return Err(invalid())
+            }
+            Component::Normal(name) if name.to_string_lossy().contains(':') => {
+                return Err(invalid())
+            }
             _ => {}
         }
     }
@@ -100,12 +114,21 @@ fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
     // Open the reparse points themselves, holding all directories without
     // FILE_SHARE_DELETE until the exclusive leaf creation finishes.
     let mut held = Vec::new();
-    for dir in path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev() {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         if !dir.has_root() {
             continue;
         }
-        let entry = OpenOptions::new().access_mode(0x80).share_mode(3)
-            .custom_flags(0x02000000 | 0x00200000).open(dir)?;
+        let entry = OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(3)
+            .custom_flags(0x02000000 | 0x00200000)
+            .open(dir)?;
         let meta = entry.metadata()?;
         if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
             return Err(invalid());
@@ -117,7 +140,10 @@ fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn create_output_at(_path: &Path) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "exclusive output unavailable"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exclusive output unavailable",
+    ))
 }
 
 /// Atomically publish part to end without replacing an existing file.
@@ -165,7 +191,13 @@ pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     extern "C" {
-        fn renameat2(d1: i32, a: *const std::ffi::c_char, d2: i32, b: *const std::ffi::c_char, flags: u32) -> i32;
+        fn renameat2(
+            d1: i32,
+            a: *const std::ffi::c_char,
+            d2: i32,
+            b: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
     }
     let a = CString::new(part.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let b = CString::new(end.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -214,7 +246,10 @@ pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
     // leaf may not exist yet, or may itself be a link that must not be followed.
     let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
         let name = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-        let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = p
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let path = parent.canonicalize()?.join(name);
         let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
         if units.contains(&0) {
@@ -454,8 +489,7 @@ mod linux_dbus {
     pub(crate) fn encode_file_uri(bytes: &[u8]) -> String {
         let mut uri = String::from("file://");
         for &b in bytes {
-            let safe =
-                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+            let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
             if safe {
                 uri.push(b as char);
             } else {
@@ -747,7 +781,9 @@ pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
         .write_all(b"BEGIN\r\n")
         .map_err(|e| format!("Cannot open folder: D-Bus BEGIN failed ({e})"))?;
 
-    let read_reply_for = |reader: &mut BufReader<UnixStream>, expected_serial: u32| -> Result<(), String> {
+    let read_reply_for = |reader: &mut BufReader<UnixStream>,
+                          expected_serial: u32|
+     -> Result<(), String> {
         for _ in 0..16 {
             let mut fixed = [0u8; 16];
             reader
@@ -776,8 +812,12 @@ pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
             }
             return match hdr.msg_type {
                 2 => Ok(()), // METHOD_RETURN
-                3 => Err("Cannot open folder: desktop FileManager1 service returned an error".into()),
-                other => Err(format!("Cannot open folder: unexpected D-Bus reply type {other}")),
+                3 => {
+                    Err("Cannot open folder: desktop FileManager1 service returned an error".into())
+                }
+                other => Err(format!(
+                    "Cannot open folder: unexpected D-Bus reply type {other}"
+                )),
             };
         }
         Err("Cannot open folder: timed out waiting for desktop FileManager1 reply".into())
@@ -880,8 +920,8 @@ const _: () = {
 /// Snapshot all active Windows `(pid, parent_pid)` pairs via Toolhelp32.
 #[cfg(windows)]
 fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
-    use core::ffi::c_void;
     use crate::win_kernel::CloseHandle;
+    use core::ffi::c_void;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -937,8 +977,8 @@ fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
 /// in the tree rooted at `root_pid`.
 #[cfg(windows)]
 pub fn kill_process_group(root_pid: u32) {
-    use core::ffi::c_void;
     use crate::win_kernel::CloseHandle;
+    use core::ffi::c_void;
     use std::time::{Duration, Instant};
 
     if root_pid == 0 {
@@ -1193,7 +1233,7 @@ pub fn bind_child_to_parent_job(pid: u32) {
         }
         let mut info = ExtendedLimitInfo::default();
         info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        // SAFETY: JobObjectExtendedLimitInformation (9) matches ExtendedLimitInfo.
+                                         // SAFETY: JobObjectExtendedLimitInformation (9) matches ExtendedLimitInfo.
         let ok = unsafe {
             SetInformationJobObject(
                 h,
@@ -1549,7 +1589,8 @@ fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
     let mut needed = 0u32;
     // SAFETY: passing null buffer with zero length queries the required byte length.
     unsafe {
-        let _ = GetLogicalProcessorInformationEx(RELATION_CACHE, core::ptr::null_mut(), &mut needed);
+        let _ =
+            GetLogicalProcessorInformationEx(RELATION_CACHE, core::ptr::null_mut(), &mut needed);
     }
     if needed == 0 || needed > 4 * 1024 * 1024 {
         return Vec::new();
@@ -1567,25 +1608,19 @@ fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
     let mut off = 0usize;
     while off + 24 <= limit {
         let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        let size = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        let size =
+            u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
         if size < 24 || off + size > limit {
             break;
         }
         if rel == RELATION_CACHE {
             let level = buf[off + 8];
             let line_size = u16::from_le_bytes([buf[off + 10], buf[off + 11]]) as u32;
-            let cache_size = u32::from_le_bytes([
-                buf[off + 12],
-                buf[off + 13],
-                buf[off + 14],
-                buf[off + 15],
-            ]) as u64;
-            let kind_code = u32::from_le_bytes([
-                buf[off + 16],
-                buf[off + 17],
-                buf[off + 18],
-                buf[off + 19],
-            ]);
+            let cache_size =
+                u32::from_le_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]])
+                    as u64;
+            let kind_code =
+                u32::from_le_bytes([buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]]);
             let kind = match kind_code {
                 0 => "unified",
                 1 => "instruction",
@@ -1594,20 +1629,24 @@ fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
                 _ => "other",
             };
             if level > 0 && cache_size > 0 {
-                *grouped.entry((level, kind, cache_size, line_size)).or_insert(0) += 1;
+                *grouped
+                    .entry((level, kind, cache_size, line_size))
+                    .or_insert(0) += 1;
             }
         }
         off += size;
     }
     grouped
         .into_iter()
-        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
-            level,
-            kind: kind.to_owned(),
-            size_bytes,
-            line_size_bytes,
-            count,
-        })
+        .map(
+            |((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+                level,
+                kind: kind.to_owned(),
+                size_bytes,
+                line_size_bytes,
+                count,
+            },
+        )
         .collect()
 }
 
@@ -1637,24 +1676,30 @@ fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(64);
         if level > 0 && size_bytes > 0 {
-            *out.entry((level, kind, size_bytes, line_size_bytes)).or_insert(0) += 1;
+            *out.entry((level, kind, size_bytes, line_size_bytes))
+                .or_insert(0) += 1;
         }
     }
     out.into_iter()
-        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
-            level,
-            kind,
-            size_bytes,
-            line_size_bytes,
-            count,
-        })
+        .map(
+            |((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+                level,
+                kind,
+                size_bytes,
+                line_size_bytes,
+                count,
+            },
+        )
         .collect()
 }
 
 #[cfg(target_os = "linux")]
 fn parse_sysfs_cache_size(raw: &str) -> Option<u64> {
     if let Some(num) = raw.strip_suffix('K').or_else(|| raw.strip_suffix('k')) {
-        num.trim().parse::<u64>().ok().map(|v| v.saturating_mul(1024))
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|v| v.saturating_mul(1024))
     } else if let Some(num) = raw.strip_suffix('M').or_else(|| raw.strip_suffix('m')) {
         num.trim()
             .parse::<u64>()
@@ -1686,10 +1731,16 @@ mod tests {
             assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 568);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwSize), 0);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID), 8);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID), 16);
+            assert_eq!(
+                core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID),
+                16
+            );
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID), 24);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads), 28);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID), 32);
+            assert_eq!(
+                core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID),
+                32
+            );
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase), 36);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags), 40);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile), 44);
@@ -1792,7 +1843,13 @@ mod tests {
             grandchild_handle: core::ptr::null_mut(),
         };
         let parent_pid = guard.parent.as_ref().unwrap().id();
-        let stdout = guard.parent.as_mut().unwrap().stdout.take().expect("piped stdout");
+        let stdout = guard
+            .parent
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("piped stdout");
         let mut reader = BufReader::new(stdout);
         let mut grandchild_pid = None;
         let mut line = String::new();
@@ -1853,12 +1910,7 @@ mod tests {
             WAIT_OBJECT_0,
             "grandchild process {grandchild_pid} remained alive after kill_process_group({parent_pid})"
         );
-        let parent_status = guard
-            .parent
-            .as_mut()
-            .unwrap()
-            .wait()
-            .expect("wait parent");
+        let parent_status = guard.parent.as_mut().unwrap().wait().expect("wait parent");
         assert!(
             !parent_status.success(),
             "parent process should have been terminated, got {parent_status}"

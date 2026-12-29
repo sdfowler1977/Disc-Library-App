@@ -22,9 +22,7 @@ pub(super) fn source_rate(scale: u32, durations: &[u32]) -> R<(u32, u32)> {
     }
     // Check whether adjacent ticks (+/-1 around modal delta) express a fractional
     // rate like 24000/1001 on a 90 kHz clock ([3754, 3754, 3753, 3754]).
-    let has_neighbor = counts
-        .keys()
-        .any(|&d| d != delta && d.abs_diff(delta) == 1);
+    let has_neighbor = counts.keys().any(|&d| d != delta && d.abs_diff(delta) == 1);
     if !has_neighbor {
         return Ok(Clock::new((scale, delta), None)?.fps);
     }
@@ -371,7 +369,9 @@ impl Sequence {
             for _ in 0..track.channels {
                 index += 1;
                 let file_ref = if audio_only && index == 1 {
-                    format!(r#"<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{xml_frames}</duration><media>{audio}</media></file>"#)
+                    format!(
+                        r#"<file id="media"><name>{name}</name><pathurl>{url}</pathurl>{rate}<duration>{xml_frames}</duration><media>{audio}</media></file>"#
+                    )
                 } else {
                     r#"<file id="media"/>"#.to_owned()
                 };
@@ -477,7 +477,10 @@ mod tests {
         let hfr_ntsc = Clock::new((120000, 1001), None).unwrap();
         assert_eq!(hfr_ntsc.fps, (120000, 1001));
         assert!(hfr_ntsc.drop);
-        assert_eq!((hfr_ntsc.timebase, hfr_ntsc.ntsc, hfr_ntsc.unit_scale), (120, true, 1));
+        assert_eq!(
+            (hfr_ntsc.timebase, hfr_ntsc.ntsc, hfr_ntsc.unit_scale),
+            (120, true, 1)
+        );
     }
 
     #[test]
@@ -510,7 +513,10 @@ mod tests {
                 "input rate {input:?}"
             );
             let (xml_num, xml_den) = if c.ntsc {
-                (u128::from(c.timebase) * 1000, 1001u128 * u128::from(c.unit_scale))
+                (
+                    u128::from(c.timebase) * 1000,
+                    1001u128 * u128::from(c.unit_scale),
+                )
             } else {
                 (u128::from(c.timebase), u128::from(c.unit_scale))
             };
@@ -540,7 +546,10 @@ mod tests {
             }],
         };
         let (doc, manifest_str) = seq.render(Path::new("clip.mov"), &json!({})).unwrap();
-        assert!(doc.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"), "{doc}");
+        assert!(
+            doc.contains("<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>"),
+            "{doc}"
+        );
         assert!(!doc.contains("<timebase>13</timebase>"), "{doc}");
         assert!(doc.contains("<duration>20</duration>"), "{doc}");
         assert!(doc.contains("<frame>10</frame>"), "{doc}");

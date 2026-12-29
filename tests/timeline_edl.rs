@@ -24,25 +24,13 @@ fn sample_timeline() -> Timeline {
     timeline
         .add_clip(
             picture,
-            Clip::new(
-                "Scene One",
-                "REEL01",
-                seconds(0),
-                seconds(10),
-                seconds(0),
-            ),
+            Clip::new("Scene One", "REEL01", seconds(0), seconds(10), seconds(0)),
         )
         .expect("the clip fits");
     timeline
         .add_clip(
             picture,
-            Clip::new(
-                "Scene Two",
-                "REEL02",
-                seconds(10),
-                seconds(20),
-                seconds(10),
-            ),
+            Clip::new("Scene Two", "REEL02", seconds(10), seconds(20), seconds(10)),
         )
         .expect("the clip fits");
     let sound = timeline.add_track(
@@ -75,7 +63,10 @@ fn a_fraction_is_kept_exact() {
     assert_eq!(Rational::new(5, 2).round(), 3);
     assert_eq!(Rational::new(3, 2).round(), 2);
     assert_eq!(Rational::new(-3, 2).round(), -2);
-    assert_eq!(Rational::new(1, 3) / Rational::new(2, 3), Rational::new(1, 2));
+    assert_eq!(
+        Rational::new(1, 3) / Rational::new(2, 3),
+        Rational::new(1, 2)
+    );
 }
 
 #[test]
@@ -129,14 +120,16 @@ fn a_skipping_clock_skips_the_numbers_it_must() {
         1800
     );
     // A number the skipping clock never reaches is refused.
-    assert!(
-        base.index_of(Timecode::parse("00:01:00;00").expect("the reading parses"))
-            .is_err()
-    );
+    assert!(base
+        .index_of(Timecode::parse("00:01:00;00").expect("the reading parses"))
+        .is_err());
     // A clock that skips nothing holds the plain numbering.
     let plain = Timebase::new(Rational::new(30, 1));
     assert_eq!(
-        plain.timecode(1800).expect("the clock reads").to_text(false),
+        plain
+            .timecode(1800)
+            .expect("the clock reads")
+            .to_text(false),
         "00:01:00:00"
     );
 }
@@ -224,7 +217,9 @@ fn a_ripple_trim_moves_the_material_after_it() {
 #[test]
 fn a_roll_edit_moves_the_edit_point_only() {
     let mut timeline = sample_timeline();
-    timeline.roll_edit(0, 0, seconds(2)).expect("the roll holds");
+    timeline
+        .roll_edit(0, 0, seconds(2))
+        .expect("the roll holds");
     let clips = &timeline.tracks[0].clips;
     // The clip before the point grew, the clip after it gave the room back,
     // and the point itself moved.
@@ -234,16 +229,15 @@ fn a_roll_edit_moves_the_edit_point_only() {
     assert_eq!(clips[1].timeline_in, seconds(12));
     assert_eq!(clips[1].source_out, seconds(20));
     // The length of the cut did not change.
-    assert_eq!(
-        clips[1].timeline_out() - clips[0].timeline_in,
-        seconds(20)
-    );
+    assert_eq!(clips[1].timeline_out() - clips[0].timeline_in, seconds(20));
 }
 
 #[test]
 fn a_slip_edit_moves_the_material_inside_the_source() {
     let mut timeline = sample_timeline();
-    timeline.slip_edit(0, 1, seconds(2)).expect("the slip holds");
+    timeline
+        .slip_edit(0, 1, seconds(2))
+        .expect("the slip holds");
     let clip = &timeline.tracks[0].clips[1];
     // The clip holds its place and its length, and the source it draws from
     // moved under it.
@@ -258,7 +252,9 @@ fn a_slip_edit_moves_the_material_inside_the_source() {
 #[test]
 fn a_slide_edit_moves_the_clip_and_the_clip_before_it() {
     let mut timeline = sample_timeline();
-    timeline.slide_edit(0, 1, seconds(2)).expect("the slide holds");
+    timeline
+        .slide_edit(0, 1, seconds(2))
+        .expect("the slide holds");
     let clips = &timeline.tracks[0].clips;
     // The clip moved later along the timeline and kept its length and the
     // material it shows.
@@ -289,7 +285,9 @@ fn a_split_cut_makes_a_j_cut_and_an_l_cut() {
 
     let mut other = sample_timeline();
     // The sound changes two seconds after the picture does: the sound follows.
-    other.split_clip(1, 0, seconds(12)).expect("the split is inside the clip");
+    other
+        .split_clip(1, 0, seconds(12))
+        .expect("the split is inside the clip");
     let offset = other
         .cut_offset(0, 1, 0)
         .expect("the two tracks share the edit point");
@@ -318,16 +316,8 @@ fn a_split_clip_keeps_the_source_and_the_label() {
 #[test]
 fn a_curve_runs_straight_between_its_keys() {
     let mut curve = Curve::new("Opacity");
-    curve.add_key(Keyframe::new(
-        seconds(0),
-        0.0,
-        Interpolation::linear(),
-    ));
-    curve.add_key(Keyframe::new(
-        seconds(10),
-        100.0,
-        Interpolation::linear(),
-    ));
+    curve.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::linear()));
+    curve.add_key(Keyframe::new(seconds(10), 100.0, Interpolation::linear()));
     assert_eq!(curve.value_at(seconds(5)), Some(50.0));
     assert_eq!(curve.value_at(seconds(2)), Some(20.0));
     // Outside the curve the value of the nearest key holds.
@@ -340,16 +330,8 @@ fn a_curve_runs_straight_between_its_keys() {
 #[test]
 fn a_curve_follows_its_handles() {
     let mut curve = Curve::new("Opacity");
-    curve.add_key(Keyframe::new(
-        seconds(0),
-        0.0,
-        Interpolation::ease_in_out(),
-    ));
-    curve.add_key(Keyframe::new(
-        seconds(10),
-        100.0,
-        Interpolation::linear(),
-    ));
+    curve.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::ease_in_out()));
+    curve.add_key(Keyframe::new(seconds(10), 100.0, Interpolation::linear()));
     // The ease starts slowly and ends slowly, so a quarter of the way along
     // the segment the value has not reached a quarter of the change, and
     // three quarters of the way it has passed it.
@@ -391,7 +373,11 @@ fn an_edit_list_is_written_and_read_back() {
         read.tracks[1].kind,
         TrackKind::Audio(AudioChannel::Mono { group: 1, index: 1 })
     );
-    for (held, back) in timeline.tracks[0].clips.iter().zip(read.tracks[0].clips.iter()) {
+    for (held, back) in timeline.tracks[0]
+        .clips
+        .iter()
+        .zip(read.tracks[0].clips.iter())
+    {
         assert_eq!(held.name, back.name);
         assert_eq!(held.reel, back.reel);
         assert_eq!(held.source_in, back.source_in);
@@ -441,7 +427,11 @@ fn an_edit_list_reads_the_clock_it_declares() {
     assert_eq!(list.events[0].source_in.to_text(true), "01:00:00;00");
     assert_eq!(list.events[0].record_out.to_text(true), "01:00:10;00");
     // A list that declares no clock cannot be read.
-    assert!(Edl::parse("TITLE: None\n\n001  REEL01   V     C  00:00:00:00 00:00:10:00 00:00:00:00 00:00:10:00\n", Rational::new(25, 1)).is_err());
+    assert!(Edl::parse(
+        "TITLE: None\n\n001  REEL01   V     C  00:00:00:00 00:00:10:00 00:00:00:00 00:00:10:00\n",
+        Rational::new(25, 1)
+    )
+    .is_err());
 }
 
 #[test]
@@ -451,16 +441,8 @@ fn an_interchange_document_is_written_and_read_back() {
     marker.range = Some((seconds(2), seconds(8)));
     timeline.add_marker(marker);
     let mut curve = Curve::new("Opacity");
-    curve.add_key(Keyframe::new(
-        seconds(0),
-        0.0,
-        Interpolation::ease_in_out(),
-    ));
-    curve.add_key(Keyframe::new(
-        seconds(10),
-        100.0,
-        Interpolation::linear(),
-    ));
+    curve.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::ease_in_out()));
+    curve.add_key(Keyframe::new(seconds(10), 100.0, Interpolation::linear()));
     timeline.add_curve(curve);
 
     let document = timeline.to_xml().expect("the document is written");
@@ -480,20 +462,23 @@ fn an_interchange_document_is_written_and_read_back() {
     assert_eq!(read.markers, timeline.markers);
     assert_eq!(read.curves, timeline.curves);
     // The document reads back as the same text.
-    assert_eq!(
-        read.to_xml().expect("the document is written"),
-        document
-    );
+    assert_eq!(read.to_xml().expect("the document is written"), document);
 }
 
 #[test]
 fn a_document_that_carries_another_format_is_refused() {
     let document = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<timeline format=\"timeline.other\" title=\"X\" frame-rate=\"25/1\"/>\n";
     let refused = Timeline::from_xml(document);
-    assert!(refused.is_err(), "a document of another format must be refused");
+    assert!(
+        refused.is_err(),
+        "a document of another format must be refused"
+    );
     // And the refusal says which format it carries.
     let message = refused.expect_err("the document is refused").to_string();
-    assert!(message.contains("timeline.other"), "the refusal reads {message}");
+    assert!(
+        message.contains("timeline.other"),
+        "the refusal reads {message}"
+    );
 }
 
 #[test]
@@ -530,7 +515,11 @@ fn the_documents_carry_no_record_of_who_made_them() {
     }
     // The title of the cut is a label and never a path.
     let mut titled = Timeline::new("/home/someone/Movies/holiday.mov", Rational::new(25, 1));
-    titled.add_track(TrackKind::Video, "Picture", Timebase::new(Rational::new(25, 1)));
+    titled.add_track(
+        TrackKind::Video,
+        "Picture",
+        Timebase::new(Rational::new(25, 1)),
+    );
     assert_eq!(titled.title, "holiday.mov");
     let document = titled.to_xml().expect("the document is written");
     assert!(!document.contains("/home/someone"));
@@ -539,7 +528,14 @@ fn the_documents_carry_no_record_of_who_made_them() {
 #[test]
 fn the_engine_reads_no_clock_and_no_machine() {
     let source = std::fs::read_to_string("src/timeline_edl.rs").expect("the engine is there");
-    for needle in ["std::env", "SystemTime", "Instant", "std::fs", "std::process", "unsafe"] {
+    for needle in [
+        "std::env",
+        "SystemTime",
+        "Instant",
+        "std::fs",
+        "std::process",
+        "unsafe",
+    ] {
         assert!(
             !source.contains(needle),
             "the engine names {needle}, and it must name nothing outside itself"
@@ -550,7 +546,13 @@ fn the_engine_reads_no_clock_and_no_machine() {
 #[test]
 fn the_engine_sets_no_ceiling_on_the_cut() {
     let source = std::fs::read_to_string("src/timeline_edl.rs").expect("the engine is there");
-    for needle in ["const MAX", "const LIMIT", "const CAP", "MAX_TRACKS", "MAX_CLIPS"] {
+    for needle in [
+        "const MAX",
+        "const LIMIT",
+        "const CAP",
+        "MAX_TRACKS",
+        "MAX_CLIPS",
+    ] {
         assert!(
             !source.contains(needle),
             "the engine sets the ceiling {needle}"
@@ -560,11 +562,7 @@ fn the_engine_sets_no_ceiling_on_the_cut() {
     let mut timeline = Timeline::new("Wide", Rational::new(25, 1));
     let base = Timebase::new(Rational::new(25, 1));
     for track_number in 0..64 {
-        let slot = timeline.add_track(
-            TrackKind::Video,
-            &format!("Picture {track_number}"),
-            base,
-        );
+        let slot = timeline.add_track(TrackKind::Video, &format!("Picture {track_number}"), base);
         for clip_number in 0..128 {
             let start = seconds(clip_number * 10);
             timeline
@@ -600,9 +598,18 @@ fn the_engine_hands_back_what_it_was_given() {
     let base = Timebase::new(Rational::new(25, 1));
     // The track hands back its frame, the timeline hands back its tracks, its
     // clips and its curves.
-    assert_eq!(timeline.track(0).expect("the track is there").frame_duration(), base.frame_duration());
+    assert_eq!(
+        timeline
+            .track(0)
+            .expect("the track is there")
+            .frame_duration(),
+        base.frame_duration()
+    );
     assert_eq!(timeline.track(99), None);
-    assert_eq!(timeline.clip(0, 0).expect("the clip is there").name, "Scene One");
+    assert_eq!(
+        timeline.clip(0, 0).expect("the clip is there").name,
+        "Scene One"
+    );
     assert_eq!(timeline.clip(0, 9), None);
     let mut curve = Curve::new("Opacity");
     curve.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::ease_in()));
@@ -637,7 +644,10 @@ fn discrete_audio_channels_round_trip_beyond_eight_without_collisions() {
         let mut timeline = Timeline::new(&format!("Discrete{count}"), Rational::new(30, 1));
         let v = timeline.add_track(TrackKind::Video, "V1", base);
         timeline
-            .add_clip(v, Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)))
+            .add_clip(
+                v,
+                Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)),
+            )
             .expect("video clip fits");
 
         let mut expected = Vec::with_capacity(count);
@@ -653,7 +663,10 @@ fn discrete_audio_channels_round_trip_beyond_eight_without_collisions() {
             expected.push(ch);
             let slot = timeline.add_track(TrackKind::Audio(ch), &format!("A{}", i + 1), base);
             timeline
-                .add_clip(slot, Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)))
+                .add_clip(
+                    slot,
+                    Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)),
+                )
                 .expect("audio clip fits");
         }
 

@@ -48,7 +48,8 @@ impl Drop for Scratch {
 fn scratch_directory(label: &str) -> Scratch {
     let root = Path::new(option_env!("CARGO_MANIFEST_DIR").unwrap_or("."));
     let path = root
-        .join("bloat").join("tmp")
+        .join("bloat")
+        .join("tmp")
         .join("capture-tray-replay-checks-scratch")
         .join(format!(
             "{label}-{}-{}",
@@ -109,16 +110,14 @@ fn the_whole_headless_path_runs_end_to_end() {
     // The overload steps in mid stream: three late frames step the encode
     // tier down, and the replay buffer survives the step untouched.
     for index in 0..3 {
-        controller.observe_frame(FrameObservation::new(
-            21_000 + index * 33,
-            120,
-            33,
-            false,
-        ));
+        controller.observe_frame(FrameObservation::new(21_000 + index * 33, 120, 33, false));
     }
     assert_eq!(controller.tier(), EncodeTier::Reduced);
     assert_eq!(controller.status().window.packet_count, fed);
-    assert_eq!(controller.tooltip(), "Disc Library - capturing (reduced quality)");
+    assert_eq!(
+        controller.tooltip(),
+        "Disc Library - capturing (reduced quality)"
+    );
 
     // The feed keeps running through the step down.
     controller
@@ -129,12 +128,7 @@ fn the_whole_headless_path_runs_end_to_end() {
     // The headroom returns: ten good frames step the tier back up, and the
     // tooltip carries no note again.
     for index in 0..10 {
-        controller.observe_frame(FrameObservation::new(
-            30_000 + index * 33,
-            5,
-            33,
-            false,
-        ));
+        controller.observe_frame(FrameObservation::new(30_000 + index * 33, 5, 33, false));
     }
     assert_eq!(controller.tier(), EncodeTier::Full);
     assert_eq!(controller.tooltip(), "Disc Library - capturing");
@@ -239,12 +233,8 @@ fn a_step_down_mid_stream_keeps_the_buffer_and_the_feed_alive() {
     // Three late frames step the tier down; the ring is untouched and the
     // feed keeps admitting.
     for index in 0..3 {
-        let change = controller.observe_frame(FrameObservation::new(
-            11_000 + index * 33,
-            200,
-            33,
-            true,
-        ));
+        let change =
+            controller.observe_frame(FrameObservation::new(11_000 + index * 33, 200, 33, true));
         if index == 2 {
             let change = change.expect("the third late frame steps down");
             assert_eq!(change.from, EncodeTier::Full);
@@ -262,12 +252,7 @@ fn a_step_down_mid_stream_keeps_the_buffer_and_the_feed_alive() {
 
     // Ten frames with headroom recover the tier.
     for index in 0..10 {
-        controller.observe_frame(FrameObservation::new(
-            12_000 + index * 33,
-            10,
-            33,
-            false,
-        ));
+        controller.observe_frame(FrameObservation::new(12_000 + index * 33, 10, 33, false));
     }
     assert_eq!(controller.tier(), EncodeTier::Full);
 

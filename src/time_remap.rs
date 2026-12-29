@@ -756,11 +756,15 @@ impl Picture {
             .checked_mul(height as usize)
             .ok_or_else(|| invalid("picture dimensions overflow"))?;
         if pixels.len() != expected {
-            return Err(mismatch("pixel buffer length does not match picture dimensions"));
+            return Err(mismatch(
+                "pixel buffer length does not match picture dimensions",
+            ));
         }
         if let Some(ref plane) = alpha {
             if plane.len() != expected {
-                return Err(mismatch("alpha plane length does not match picture dimensions"));
+                return Err(mismatch(
+                    "alpha plane length does not match picture dimensions",
+                ));
             }
         }
         Ok(Picture {
@@ -790,7 +794,9 @@ impl Picture {
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| invalid("RGB24 size overflow"))?;
         if rgb.len() != expected {
-            return Err(mismatch("RGB24 buffer length does not match picture dimensions"));
+            return Err(mismatch(
+                "RGB24 buffer length does not match picture dimensions",
+            ));
         }
         let mut pixels = Vec::with_capacity(width * height);
         for px in rgb.chunks_exact(3) {
@@ -1146,10 +1152,7 @@ fn pyramid_with_conv(
         .map(|level| level.width >= 8 && level.height >= 8)
         == Some(true)
     {
-        let reduced = reduce_with_conv(
-            levels.last().expect("the last level is there"),
-            conv,
-        );
+        let reduced = reduce_with_conv(levels.last().expect("the last level is there"), conv);
         levels.push(reduced);
     }
     levels
@@ -1268,7 +1271,8 @@ pub fn estimate_motion_with_smoother(
     if first.width == 0 || first.height == 0 {
         return Err(invalid("a picture must hold at least one pixel"));
     }
-    let first_levels = pyramid_with_smoother(first.brightness(), first.width, first.height, smoother);
+    let first_levels =
+        pyramid_with_smoother(first.brightness(), first.width, first.height, smoother);
     let second_levels =
         pyramid_with_smoother(second.brightness(), second.width, second.height, smoother);
     Ok(estimate_through_levels(
@@ -1529,7 +1533,13 @@ fn match_block(
     for dy in range(centre_y, base_y, second.height) {
         for dx in range(centre_x, base_x, second.width) {
             let cost = block_cost(
-                first, second, centre_x, centre_y, base_x + dx, base_y + dy, window,
+                first,
+                second,
+                centre_x,
+                centre_y,
+                base_x + dx,
+                base_y + dy,
+                window,
             );
             let distance = (
                 i128::from(dx).pow(2) + i128::from(dy).pow(2),
@@ -1920,25 +1930,15 @@ pub fn synthesize(
             pixels.push(colour);
             if let Some(ref mut a_buf) = alpha_out {
                 let first_a = match &first.alpha {
-                    Some(plane) => sample_plane_u16(
-                        plane,
-                        first.width,
-                        first.height,
-                        from_x,
-                        from_y,
-                        65535.0,
-                    ),
+                    Some(plane) => {
+                        sample_plane_u16(plane, first.width, first.height, from_x, from_y, 65535.0)
+                    }
                     None => first_colour.map(|_| 65535),
                 };
                 let second_a = match &second.alpha {
-                    Some(plane) => sample_plane_u16(
-                        plane,
-                        second.width,
-                        second.height,
-                        to_x,
-                        to_y,
-                        65535.0,
-                    ),
+                    Some(plane) => {
+                        sample_plane_u16(plane, second.width, second.height, to_x, to_y, 65535.0)
+                    }
                     None => second_colour.map(|_| 65535),
                 };
                 let a = if total > 0.0 {
@@ -2070,7 +2070,9 @@ pub fn render_samples_with_smoother(
         .map_err(|_| invalid("cannot allocate output pictures"))?;
     for sample in samples {
         let picture = |index: u64| {
-            usize::try_from(index).ok().and_then(|i| pictures.get(i))
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| pictures.get(i))
                 .ok_or_else(|| invalid("source frame is out of range"))
         };
         let first = picture(sample.source_frame)?;
@@ -2242,7 +2244,9 @@ impl YuvPicture {
         }
         if let Some(ref a) = alpha {
             if a.len() != luma_len {
-                return Err(mismatch("YUV alpha plane size does not match luma geometry"));
+                return Err(mismatch(
+                    "YUV alpha plane size does not match luma geometry",
+                ));
             }
         }
         Ok(Self {
@@ -2379,8 +2383,8 @@ impl YuvPicture {
             let mut out = Vec::with_capacity(dw * dh);
             let max_v = f64::from(((1u32 << dst_bd) - 1) as u16);
             for dy in 0..dh {
-                let sy = ((dy as f64 + 0.5) * (sh as f64 / dh as f64) - 0.5)
-                    .clamp(0.0, (sh - 1) as f64);
+                let sy =
+                    ((dy as f64 + 0.5) * (sh as f64 / dh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
                 let y0 = sy.floor() as usize;
                 let y1 = (y0 + 1).min(sh - 1);
                 let fy = sy - y0 as f64;
@@ -2430,9 +2434,9 @@ impl YuvPicture {
             _ => 10,
         };
         let (kr, kb) = match color.matrix_coefficients {
-            1 => (0.2126, 0.0722),        // BT.709
-            9 | 10 => (0.2627, 0.0593),   // BT.2020
-            _ => (0.299, 0.114),          // BT.601
+            1 => (0.2126, 0.0722),      // BT.709
+            9 | 10 => (0.2627, 0.0593), // BT.2020
+            _ => (0.299, 0.114),        // BT.601
         };
         let kg = 1.0 - kr - kb;
         let max_v = f64::from(((1u32 << bd) - 1) as u16);
@@ -2538,7 +2542,11 @@ impl YuvPicture {
         let alpha = self.alpha.as_ref().map(|plane| {
             plane
                 .iter()
-                .map(|&v| ((f64::from(v) / max_v) * 65535.0).round().clamp(0.0, 65535.0) as u16)
+                .map(|&v| {
+                    ((f64::from(v) / max_v) * 65535.0)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16
+                })
                 .collect()
         });
         Picture {
@@ -2572,7 +2580,9 @@ pub fn blend_yuv(
         || first.bit_depth != second.bit_depth
         || first.chroma != second.chroma
     {
-        return Err(mismatch("the two YUV pictures do not share geometry, depth, and chroma"));
+        return Err(mismatch(
+            "the two YUV pictures do not share geometry, depth, and chroma",
+        ));
     }
     let share = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)
@@ -2662,7 +2672,9 @@ pub fn synthesize_yuv(
         || first.bit_depth != second.bit_depth
         || first.chroma != second.chroma
     {
-        return Err(mismatch("the two YUV pictures do not share geometry, depth, and chroma"));
+        return Err(mismatch(
+            "the two YUV pictures do not share geometry, depth, and chroma",
+        ));
     }
     if motion.forward.width != first.width || motion.forward.height != first.height {
         return Err(mismatch("the motion was measured on another picture"));
@@ -2771,8 +2783,12 @@ pub fn synthesize_yuv(
             let from_cy = cy as f64 - share * cdy;
             let to_cx = cx as f64 + (1.0 - share) * cdx;
             let to_cy = cy as f64 + (1.0 - share) * cdy;
-            let from_lx = (lx - share * dx).round().clamp(0.0, first.width as f64 - 1.0) as u32;
-            let from_ly = (ly - share * dy).round().clamp(0.0, first.height as f64 - 1.0) as u32;
+            let from_lx = (lx - share * dx)
+                .round()
+                .clamp(0.0, first.width as f64 - 1.0) as u32;
+            let from_ly = (ly - share * dy)
+                .round()
+                .clamp(0.0, first.height as f64 - 1.0) as u32;
             let to_lx = (lx + (1.0 - share) * dx)
                 .round()
                 .clamp(0.0, second.width as f64 - 1.0) as u32;
@@ -2961,7 +2977,9 @@ pub fn plan_stretch(
     }
     let exact_output = (input.len() as f64 * ratio).round();
     if !exact_output.is_finite() || exact_output < 0.0 || exact_output >= usize::MAX as f64 {
-        return Err(invalid("the stretched audio length overflows addressable samples"));
+        return Err(invalid(
+            "the stretched audio length overflows addressable samples",
+        ));
     }
     let output_samples = exact_output as usize;
     let hop = frame / 2;
@@ -3620,7 +3638,9 @@ fn synthesize_wsola_profile(
         let output_offset = index * hop;
         let share = (output_offset as f64 / seg_out_len.max(1) as f64).clamp(0.0, 1.0);
         let place = profile.place_at_share(share, mean);
-        let nominal = (place * last_source as f64).round().clamp(0.0, last_source as f64) as usize;
+        let nominal = (place * last_source as f64)
+            .round()
+            .clamp(0.0, last_source as f64) as usize;
         let chosen = match previous {
             None => nominal,
             Some(prev_offset) => {
@@ -3757,7 +3777,9 @@ pub fn stretch_audio_layout(
     let pieces = layout.layout_segments();
     let piece_count = pieces.len();
     for (piece_idx, (base, length, segment)) in pieces.into_iter().enumerate() {
-        let out_start = (base * sample_rate).round().clamp(0.0, output_frames as f64) as usize;
+        let out_start = (base * sample_rate)
+            .round()
+            .clamp(0.0, output_frames as f64) as usize;
         let out_end = if piece_idx + 1 == piece_count {
             output_frames
         } else {
@@ -3786,8 +3808,7 @@ pub fn stretch_audio_layout(
                 profile,
             } => {
                 let src_lo = (start * sample_rate).floor().clamp(0.0, last) as usize;
-                let src_hi = ((end * sample_rate).ceil() as usize)
-                    .clamp(src_lo + 1, input.len());
+                let src_hi = ((end * sample_rate).ceil() as usize).clamp(src_lo + 1, input.len());
                 let seg_src = &input[src_lo..src_hi];
                 let mut rendered = match mode {
                     AudioStretchMode::Phase => {
@@ -3854,9 +3875,11 @@ mod phase_profile_tests {
 
     #[test]
     fn phase_profile_handles_empty_short_and_long_segments() {
-        assert!(synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5))
-            .unwrap()
-            .is_empty());
+        assert!(
+            synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             synthesize_phase_profile(&[], 7, SpeedProfile::Constant(0.5)).unwrap(),
             vec![0.0; 7]
@@ -3916,8 +3939,11 @@ mod phase_profile_tests {
             profile: SpeedProfile::Constant(1.0),
         })
         .unwrap();
-        ramp.push(RampSegment::Hold { at: 16.0, seconds: 8.0 })
-            .unwrap();
+        ramp.push(RampSegment::Hold {
+            at: 16.0,
+            seconds: 8.0,
+        })
+        .unwrap();
         ramp.push(RampSegment::Play {
             start: 16.0,
             end: 24.0,
@@ -3925,14 +3951,9 @@ mod phase_profile_tests {
             profile: SpeedProfile::Constant(0.5),
         })
         .unwrap();
-        let rendered = stretch_audio_layout(
-            &source,
-            1.0,
-            &ramp.layout(),
-            28,
-            AudioStretchMode::Phase,
-        )
-        .unwrap();
+        let rendered =
+            stretch_audio_layout(&source, 1.0, &ramp.layout(), 28, AudioStretchMode::Phase)
+                .unwrap();
         assert_eq!(rendered.len(), 28);
         assert!(rendered.iter().all(|sample| sample.is_finite()));
         assert!(rendered[16..24].iter().all(|sample| *sample == 0.0));

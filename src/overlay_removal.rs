@@ -359,30 +359,76 @@ impl Settings {
     pub fn validate(&self) -> R<()> {
         let refuse = |field: &str, bad: bool| -> R<()> {
             if bad {
-                Err(format!("overlay_removal: the setting {field} is out of range"))
+                Err(format!(
+                    "overlay_removal: the setting {field} is out of range"
+                ))
             } else {
                 Ok(())
             }
         };
-        refuse("change_threshold", !(self.change_threshold.is_finite() && self.change_threshold >= 0.0))?;
-        refuse("relative_change", !(self.relative_change.is_finite() && self.relative_change > 0.0 && self.relative_change <= 1.0))?;
-        refuse("ring_noise_floor", !(self.ring_noise_floor.is_finite() && self.ring_noise_floor >= 0.0))?;
+        refuse(
+            "change_threshold",
+            !(self.change_threshold.is_finite() && self.change_threshold >= 0.0),
+        )?;
+        refuse(
+            "relative_change",
+            !(self.relative_change.is_finite()
+                && self.relative_change > 0.0
+                && self.relative_change <= 1.0),
+        )?;
+        refuse(
+            "ring_noise_floor",
+            !(self.ring_noise_floor.is_finite() && self.ring_noise_floor >= 0.0),
+        )?;
         refuse("min_region_area", self.min_region_area < 1)?;
-        refuse("max_region_fraction", !(self.max_region_fraction.is_finite() && self.max_region_fraction > 0.0 && self.max_region_fraction <= 1.0))?;
+        refuse(
+            "max_region_fraction",
+            !(self.max_region_fraction.is_finite()
+                && self.max_region_fraction > 0.0
+                && self.max_region_fraction <= 1.0),
+        )?;
         refuse("dilate_radius", self.dilate_radius > 64)?;
         refuse("ring_margin", self.ring_margin < 1)?;
-        refuse("corner_margin_fraction", !(self.corner_margin_fraction.is_finite() && self.corner_margin_fraction > 0.0 && self.corner_margin_fraction < 1.0))?;
-        refuse("ticker_activity", !(self.ticker_activity.is_finite() && self.ticker_activity >= 0.0))?;
+        refuse(
+            "corner_margin_fraction",
+            !(self.corner_margin_fraction.is_finite()
+                && self.corner_margin_fraction > 0.0
+                && self.corner_margin_fraction < 1.0),
+        )?;
+        refuse(
+            "ticker_activity",
+            !(self.ticker_activity.is_finite() && self.ticker_activity >= 0.0),
+        )?;
         refuse("ticker_min_rows", self.ticker_min_rows < 1)?;
-        refuse("ticker_max_height_fraction", !(self.ticker_max_height_fraction.is_finite() && self.ticker_max_height_fraction > 0.0 && self.ticker_max_height_fraction <= 1.0))?;
-        refuse("intermittent_shift", !(self.intermittent_shift.is_finite() && self.intermittent_shift >= 1.0))?;
-        refuse("intermittent_band", !(self.intermittent_band.is_finite() && self.intermittent_band >= 0.5))?;
+        refuse(
+            "ticker_max_height_fraction",
+            !(self.ticker_max_height_fraction.is_finite()
+                && self.ticker_max_height_fraction > 0.0
+                && self.ticker_max_height_fraction <= 1.0),
+        )?;
+        refuse(
+            "intermittent_shift",
+            !(self.intermittent_shift.is_finite() && self.intermittent_shift >= 1.0),
+        )?;
+        refuse(
+            "intermittent_band",
+            !(self.intermittent_band.is_finite() && self.intermittent_band >= 0.5),
+        )?;
         refuse("intermittent_min_frames", self.intermittent_min_frames < 2)?;
-        refuse("temporal_half_life", !(self.temporal_half_life.is_finite() && self.temporal_half_life > 0.0))?;
+        refuse(
+            "temporal_half_life",
+            !(self.temporal_half_life.is_finite() && self.temporal_half_life > 0.0),
+        )?;
         refuse("inpaint_radius", self.inpaint_radius < 1)?;
         refuse("inpaint_iterations", self.inpaint_iterations < 1)?;
-        refuse("inpaint_conductance", !(self.inpaint_conductance.is_finite() && self.inpaint_conductance > 0.0))?;
-        refuse("inpaint_epsilon", !(self.inpaint_epsilon.is_finite() && self.inpaint_epsilon > 0.0))?;
+        refuse(
+            "inpaint_conductance",
+            !(self.inpaint_conductance.is_finite() && self.inpaint_conductance > 0.0),
+        )?;
+        refuse(
+            "inpaint_epsilon",
+            !(self.inpaint_epsilon.is_finite() && self.inpaint_epsilon > 0.0),
+        )?;
         Ok(())
     }
 }
@@ -770,9 +816,7 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
             mask[*p] = true;
         }
         let ring_mask = dilate(&mask, width, height, settings.ring_margin);
-        let ring: Vec<usize> = (0..count)
-            .filter(|p| ring_mask[*p] && !mask[*p])
-            .collect();
+        let ring: Vec<usize> = (0..count).filter(|p| ring_mask[*p] && !mask[*p]).collect();
         let core: Vec<usize> = pixels.iter().copied().filter(|p| candidate[*p]).collect();
         if core.is_empty() || ring.is_empty() {
             continue;
@@ -818,10 +862,7 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         }
     }
     let pairs = (frames_total - 1) as f64;
-    let row_activity: Vec<f64> = row_acc
-        .iter()
-        .map(|v| v / (width as f64 * pairs))
-        .collect();
+    let row_activity: Vec<f64> = row_acc.iter().map(|v| v / (width as f64 * pairs)).collect();
 
     let mut claimed_rows = vec![false; height];
     let active_rows = row_activity
@@ -853,7 +894,12 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
             );
             regions.push(Region {
                 kind: RegionKind::Ticker,
-                bounds: Bounds { x0: 0, y0: band.0, x1: width - 1, y1: band.1 },
+                bounds: Bounds {
+                    x0: 0,
+                    y0: band.0,
+                    x1: width - 1,
+                    y1: band.1,
+                },
                 opacity: 255,
                 pixel_count: claimed,
                 mean_change: mean_change as f32,
@@ -917,7 +963,12 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
             );
             regions.push(Region {
                 kind: RegionKind::Ticker,
-                bounds: Bounds { x0: band.0, y0: 0, x1: band.1, y1: height - 1 },
+                bounds: Bounds {
+                    x0: band.0,
+                    y0: 0,
+                    x1: band.1,
+                    y1: height - 1,
+                },
                 opacity: 255,
                 pixel_count: claimed,
                 mean_change: mean_change as f32,
@@ -948,8 +999,12 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
             && outliers < clean
             && clean >= 2;
     }
-    let closed_intermittent =
-        close(&intermittent_candidate, width, height, settings.dilate_radius);
+    let closed_intermittent = close(
+        &intermittent_candidate,
+        width,
+        height,
+        settings.dilate_radius,
+    );
     for pixels in components(&closed_intermittent, width, height) {
         if pixels.len() < settings.min_region_area {
             continue;
@@ -1065,13 +1120,7 @@ fn band_strip(
 /// the gradient at the neighbour, so the fill stops at strong edges instead
 /// of smearing across them. The sweep direction alternates every pass, which
 /// keeps the result independent of where the fill started.
-fn diffuse(
-    values: &mut [f64],
-    known: &[bool],
-    width: usize,
-    height: usize,
-    settings: &Settings,
-) {
+fn diffuse(values: &mut [f64], known: &[bool], width: usize, height: usize, settings: &Settings) {
     let count = width.saturating_mul(height);
     // Seed every open pixel with the nearest known value so the first sweep
     // has something to read even deep inside a large hole.
@@ -1181,9 +1230,17 @@ fn diffuse(
                         // The gradient at the neighbour, central differences
                         // clamped at the picture edge.
                         let xm = if nx > 0 { nx - 1 } else { 0 } as usize;
-                        let xp = if nx + 1 < width as i64 { nx + 1 } else { width as i64 - 1 } as usize;
+                        let xp = if nx + 1 < width as i64 {
+                            nx + 1
+                        } else {
+                            width as i64 - 1
+                        } as usize;
                         let ym = if ny > 0 { ny - 1 } else { 0 } as usize;
-                        let yp = if ny + 1 < height as i64 { ny + 1 } else { height as i64 - 1 } as usize;
+                        let yp = if ny + 1 < height as i64 {
+                            ny + 1
+                        } else {
+                            height as i64 - 1
+                        } as usize;
                         let gx = (values[nyu * width + xp] - values[nyu * width + xm]) * 0.5;
                         let gy = (values[yp * width + nxu] - values[ym * width + nxu]) * 0.5;
                         let g2 = gx * gx + gy * gy;
@@ -1258,7 +1315,8 @@ pub fn reconstruct(
         let mut overlay = vec![0.0f64; count];
         for p in 0..count {
             if mask[p] {
-                overlay[p] = ((temporal_mean[p] - (1.0 - alpha) * ring_mean) / alpha).clamp(0.0, 255.0);
+                overlay[p] =
+                    ((temporal_mean[p] - (1.0 - alpha) * ring_mean) / alpha).clamp(0.0, 255.0);
             }
         }
         unmix_overlay[index] = overlay;
@@ -1354,10 +1412,7 @@ pub struct Removal {
 pub fn remove_overlays(frames: &[LumaFrame], settings: &Settings) -> R<Removal> {
     let clip = detect(frames, settings)?;
     let out = reconstruct(frames, &clip, settings)?;
-    Ok(Removal {
-        clip,
-        frames: out,
-    })
+    Ok(Removal { clip, frames: out })
 }
 
 #[cfg(test)]
@@ -1473,8 +1528,7 @@ mod tests {
                         after += (out[index].samples[p] as f64 - truth).abs();
                     } else {
                         assert_eq!(
-                            out[index].samples[p],
-                            frame.samples[p],
+                            out[index].samples[p], frame.samples[p],
                             "a pixel outside the bug moved at {x},{y}"
                         );
                     }
@@ -1532,10 +1586,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            after < before,
-            "the unmixing went from {before} to {after}"
-        );
+        assert!(after < before, "the unmixing went from {before} to {after}");
     }
 
     #[test]
@@ -1571,11 +1622,8 @@ mod tests {
         for frame_index in 0..frame_count {
             for y in 0..height {
                 for x in 0..width {
-                    let expected = covered.contains(&frame_index)
-                        && x >= x0
-                        && x <= x1
-                        && y >= y0
-                        && y <= y1;
+                    let expected =
+                        covered.contains(&frame_index) && x >= x0 && x <= x1 && y >= y0 && y <= y1;
                     assert_eq!(
                         clip.is_overlay(frame_index, x, y),
                         expected,
@@ -1619,12 +1667,11 @@ mod tests {
         for (frame_index, frame) in frames.iter_mut().enumerate() {
             for y in band_y0..=band_y1 {
                 for x in 0..width {
-                    frame.samples[y * width + x] =
-                        if (x * 13 + y * 29 + frame_index * 17) % 5 < 2 {
-                            235
-                        } else {
-                            30
-                        };
+                    frame.samples[y * width + x] = if (x * 13 + y * 29 + frame_index * 17) % 5 < 2 {
+                        235
+                    } else {
+                        30
+                    };
                 }
             }
         }
@@ -1663,8 +1710,7 @@ mod tests {
                         after += (out[index].samples[p] as f64 - truth).abs();
                     } else {
                         assert_eq!(
-                            out[index].samples[p],
-                            frame.samples[p],
+                            out[index].samples[p], frame.samples[p],
                             "a pixel above the band moved at {x},{y}"
                         );
                     }
@@ -1688,12 +1734,11 @@ mod tests {
         for (frame_index, frame) in frames.iter_mut().enumerate() {
             for y in 0..height {
                 for x in band_x0..=band_x1 {
-                    frame.samples[y * width + x] =
-                        if (x * 13 + y * 29 + frame_index * 17) % 5 < 2 {
-                            235
-                        } else {
-                            30
-                        };
+                    frame.samples[y * width + x] = if (x * 13 + y * 29 + frame_index * 17) % 5 < 2 {
+                        235
+                    } else {
+                        30
+                    };
                 }
             }
         }
@@ -1731,8 +1776,7 @@ mod tests {
                         after += (out[index].samples[p] as f64 - truth).abs();
                     } else {
                         assert_eq!(
-                            out[index].samples[p],
-                            frame.samples[p],
+                            out[index].samples[p], frame.samples[p],
                             "a pixel beside the band moved at {x},{y}"
                         );
                     }
@@ -1784,10 +1828,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            after < before,
-            "the refill went from {before} to {after}"
-        );
+        assert!(after < before, "the refill went from {before} to {after}");
     }
 
     #[test]
@@ -1860,12 +1901,11 @@ mod tests {
             }
             for y in 42..=47 {
                 for x in 0..width {
-                    frame.samples[y * width + x] =
-                        if (x * 13 + y * 29 + index * 17) % 5 < 2 {
-                            235
-                        } else {
-                            30
-                        };
+                    frame.samples[y * width + x] = if (x * 13 + y * 29 + index * 17) % 5 < 2 {
+                        235
+                    } else {
+                        30
+                    };
                 }
             }
         }
@@ -1881,10 +1921,7 @@ mod tests {
     fn the_measurement_helpers_agree_with_hand_computed_values() {
         // The opacity read: half the variance through is half the layer.
         let alpha = opacity_from_spreads(15.5, 31.0, 2.0);
-        assert!(
-            (alpha - 0.5).abs() < 0.01,
-            "the measured alpha was {alpha}"
-        );
+        assert!((alpha - 0.5).abs() < 0.01, "the measured alpha was {alpha}");
         assert_eq!(opacity_from_spreads(0.0, 31.0, 2.0), 1.0);
         assert_eq!(opacity_from_spreads(40.0, 31.0, 2.0), 0.0);
         // A ring below the floor answers the opaque end.
@@ -1910,11 +1947,17 @@ mod tests {
         // The densest cluster reads the majority level, not the extremes.
         let mut values: Vec<u8> = vec![10, 10, 10, 200, 201, 202];
         let (cluster, count) = densest_cluster(&mut values, 3.0);
-        assert!((cluster - 10.0).abs() < 1e-9, "the cluster carried {cluster}");
+        assert!(
+            (cluster - 10.0).abs() < 1e-9,
+            "the cluster carried {cluster}"
+        );
         assert_eq!(count, 3);
         let mut spread: Vec<u8> = vec![10, 12, 14, 200];
         let (cluster, count) = densest_cluster(&mut spread, 3.0);
-        assert!((cluster - 12.0).abs() < 1e-9, "the cluster carried {cluster}");
+        assert!(
+            (cluster - 12.0).abs() < 1e-9,
+            "the cluster carried {cluster}"
+        );
         assert_eq!(count, 3);
 
         // The median holds its middle and the mean its balance.
@@ -2096,7 +2139,10 @@ mod tests {
         assert!(settings.validate().unwrap_err().contains("min_region_area"));
         settings = Settings::default();
         settings.max_region_fraction = 0.0;
-        assert!(settings.validate().unwrap_err().contains("max_region_fraction"));
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .contains("max_region_fraction"));
         settings = Settings::default();
         settings.temporal_half_life = 0.0;
         assert!(settings
@@ -2120,10 +2166,7 @@ mod tests {
             .contains("presence planes"));
 
         // A one-pixel picture survives the whole path.
-        let tiny = vec![
-            LumaFrame::solid(1, 1, 10),
-            LumaFrame::solid(1, 1, 200),
-        ];
+        let tiny = vec![LumaFrame::solid(1, 1, 10), LumaFrame::solid(1, 1, 200)];
         let clip = detect(&tiny, &Settings::default()).unwrap();
         assert!(clip.regions.is_empty());
         let out = reconstruct(&tiny, &clip, &Settings::default()).unwrap();
@@ -2137,7 +2180,10 @@ mod tests {
         let tape = Settings::tape_restoration();
         screen.validate().unwrap();
         tape.validate().unwrap();
-        assert_eq!(screen.change_threshold, Settings::default().change_threshold);
+        assert_eq!(
+            screen.change_threshold,
+            Settings::default().change_threshold
+        );
         assert_eq!(screen.inpaint_radius, Settings::default().inpaint_radius);
         assert!(tape.change_threshold > screen.change_threshold);
         assert!(tape.ring_noise_floor > screen.ring_noise_floor);

@@ -182,7 +182,10 @@ fn write_decoy(path: &Path, mark: &Path) {
     }
     #[cfg(windows)]
     {
-        let script = format!("@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n", mark.display());
+        let script = format!(
+            "@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n",
+            mark.display()
+        );
         std::fs::write(path.with_extension("bat"), script).expect("decoy");
     }
     #[cfg(not(any(unix, windows)))]

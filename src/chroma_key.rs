@@ -118,9 +118,7 @@ pub fn parse_bitrate_kbps(request: &Value) -> R<u32> {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&n| n > 0)
             .ok_or_else(|| {
-                format!(
-                    "bitrate_kbps carries {value}, which must be a positive whole number"
-                )
+                format!("bitrate_kbps carries {value}, which must be a positive whole number")
             }),
     }
 }
@@ -664,11 +662,11 @@ impl KeyReport {
             matte_mean: 0.0,
             matte_minimum: 0.0,
             matte_maximum: 0.0,
-            key: settings.keys.first().copied().unwrap_or(KeyColor {
-                r: 0,
-                g: 0,
-                b: 0,
-            }),
+            key: settings
+                .keys
+                .first()
+                .copied()
+                .unwrap_or(KeyColor { r: 0, g: 0, b: 0 }),
             space: settings.space,
             preview: settings.preview,
             workers: 0,
@@ -839,8 +837,7 @@ fn distance(space: KeySpace, pixel: &Pixel, key: &KeyColor) -> f64 {
             ((delta * delta + ds * ds) / 2.0).sqrt()
         }
         KeySpace::Luma => {
-            let key_luma =
-                0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+            let key_luma = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
             (pixel.luma() - key_luma).abs()
         }
         KeySpace::Chebyshev => {
@@ -933,7 +930,11 @@ fn forward_extremes_into(
     for (index, value) in values.iter().enumerate() {
         while head < window.len() {
             let back = values[window[window.len() - 1]];
-            let dominated = if minimum { back >= *value } else { back <= *value };
+            let dominated = if minimum {
+                back >= *value
+            } else {
+                back <= *value
+            };
             if !dominated {
                 break;
             }
@@ -969,7 +970,13 @@ impl ExtremesScratch {
         })
     }
 
-    fn centred_extremes_into(&mut self, values: &[f64], radius: usize, minimum: bool, out: &mut [f64]) {
+    fn centred_extremes_into(
+        &mut self,
+        values: &[f64],
+        radius: usize,
+        minimum: bool,
+        out: &mut [f64],
+    ) {
         let count = values.len();
         if count == 0 {
             return;
@@ -1165,7 +1172,9 @@ impl<'a> PlaneRef<'a> {
 
     fn subslice(self, start_pixel: usize, pixel_count: usize) -> Self {
         match self {
-            PlaneRef::Pixels(slice) => PlaneRef::Pixels(&slice[start_pixel..start_pixel + pixel_count]),
+            PlaneRef::Pixels(slice) => {
+                PlaneRef::Pixels(&slice[start_pixel..start_pixel + pixel_count])
+            }
             PlaneRef::Bytes { data, bgra } => PlaneRef::Bytes {
                 data: &data[start_pixel * 4..(start_pixel + pixel_count) * 4],
                 bgra,
@@ -1413,15 +1422,7 @@ fn key_direct_slice(mut band: PlaneMut<'_>, settings: &Settings) -> Measurement 
     for index in 0..len {
         let mut pixel = band.read_pixel(index);
         let (level, best) = measure_pixel(
-            &pixel,
-            keys,
-            space,
-            similarity,
-            smoothness,
-            invert,
-            clip_black,
-            clip_white,
-            shadow,
+            &pixel, keys, space, similarity, smoothness, invert, clip_black, clip_white, shadow,
             highlight,
         );
         apply_pixel(
@@ -1459,9 +1460,11 @@ fn key_direct_bands(
             handles.push(scope.spawn(move || key_direct_slice(band, settings)));
         }
         for handle in handles {
-            parts.push(handle.join().unwrap_or_else(|_| {
-                panic!("a keying worker died on a {height} row picture")
-            }));
+            parts.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("a keying worker died on a {height} row picture")),
+            );
         }
     });
     let mut total = Measurement::default();
@@ -1524,9 +1527,11 @@ fn key_constant_level_bands(
             handles.push(scope.spawn(move || run_band(band)));
         }
         for handle in handles {
-            parts.push(handle.join().unwrap_or_else(|_| {
-                panic!("a keying worker died on a {height} row picture")
-            }));
+            parts.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("a keying worker died on a {height} row picture")),
+            );
         }
     });
     let mut total = Measurement::default();
@@ -1558,15 +1563,7 @@ fn global_matte_min(
         for i in 0..len {
             let px = sub.read_pixel(i);
             let (level, _) = measure_pixel(
-                &px,
-                keys,
-                space,
-                similarity,
-                smoothness,
-                invert,
-                clip_black,
-                clip_white,
-                shadow,
+                &px, keys, space, similarity, smoothness, invert, clip_black, clip_white, shadow,
                 highlight,
             );
             best = best.min(level);
@@ -1590,9 +1587,11 @@ fn global_matte_min(
             handles.push(scope.spawn(move || scan(sub, rows * width)));
         }
         for handle in handles {
-            mins.push(handle.join().unwrap_or_else(|_| {
-                panic!("a keying worker died on a {height} row picture")
-            }));
+            mins.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("a keying worker died on a {height} row picture")),
+            );
         }
     });
     mins.into_iter().fold(f64::INFINITY, f64::min)
@@ -1623,16 +1622,8 @@ fn global_matte_mean(
             for x in 0..width {
                 let px = sub.read_pixel(row_base + x);
                 let (level, _) = measure_pixel(
-                    &px,
-                    keys,
-                    space,
-                    similarity,
-                    smoothness,
-                    invert,
-                    clip_black,
-                    clip_white,
-                    shadow,
-                    highlight,
+                    &px, keys, space, similarity, smoothness, invert, clip_black, clip_white,
+                    shadow, highlight,
                 );
                 row_sum += level;
             }
@@ -1641,34 +1632,41 @@ fn global_matte_mean(
         sum_of_row_means
     };
     let bands = bands.clamp(1, height.max(1));
-    let total_row_means = if bands == 1 {
-        scan(plane, height)
-    } else {
-        let base = height / bands;
-        let extra = height % bands;
-        let mut sums = Vec::with_capacity(bands);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(bands);
-            let mut row = 0usize;
-            for i in 0..bands {
-                let rows = base + usize::from(i < extra);
-                let sub = plane.subslice(row * width, rows * width);
-                row += rows;
-                handles.push(scope.spawn(move || scan(sub, rows)));
-            }
-            for handle in handles {
-                sums.push(handle.join().unwrap_or_else(|_| {
-                    panic!("a keying worker died on a {height} row picture")
-                }));
-            }
-        });
-        sums.into_iter().sum()
-    };
+    let total_row_means =
+        if bands == 1 {
+            scan(plane, height)
+        } else {
+            let base = height / bands;
+            let extra = height % bands;
+            let mut sums = Vec::with_capacity(bands);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(bands);
+                let mut row = 0usize;
+                for i in 0..bands {
+                    let rows = base + usize::from(i < extra);
+                    let sub = plane.subslice(row * width, rows * width);
+                    row += rows;
+                    handles.push(scope.spawn(move || scan(sub, rows)));
+                }
+                for handle in handles {
+                    sums.push(handle.join().unwrap_or_else(|_| {
+                        panic!("a keying worker died on a {height} row picture")
+                    }));
+                }
+            });
+            sums.into_iter().sum()
+        };
     (total_row_means / height as f64).clamp(0.0, 1.0)
 }
 
 /// Measure one row of raw matte values from `plane` into `out_row`.
-fn measure_row_into(plane: PlaneRef<'_>, row: usize, width: usize, settings: &Settings, out_row: &mut [f64]) {
+fn measure_row_into(
+    plane: PlaneRef<'_>,
+    row: usize,
+    width: usize,
+    settings: &Settings,
+    out_row: &mut [f64],
+) {
     let keys: &[KeyColor] = &settings.keys;
     let space = settings.space;
     let similarity = f64::from(settings.similarity);
@@ -1682,15 +1680,7 @@ fn measure_row_into(plane: PlaneRef<'_>, row: usize, width: usize, settings: &Se
     for x in 0..width {
         let px = plane.read_pixel(base + x);
         let (level, _) = measure_pixel(
-            &px,
-            keys,
-            space,
-            similarity,
-            smoothness,
-            invert,
-            clip_black,
-            clip_white,
-            shadow,
+            &px, keys, space, similarity, smoothness, invert, clip_black, clip_white, shadow,
             highlight,
         );
         out_row[x] = level;
@@ -1884,17 +1874,17 @@ fn apply_strip_bands(
     let mut parts = Vec::with_capacity(bands);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(bands);
-        for ((band, matte_band), nearest_band) in plane_bands
-            .into_iter()
-            .zip(matte_bands)
-            .zip(nearest_bands)
+        for ((band, matte_band), nearest_band) in
+            plane_bands.into_iter().zip(matte_bands).zip(nearest_bands)
         {
             handles.push(scope.spawn(move || run_band(band, matte_band, nearest_band)));
         }
         for handle in handles {
-            parts.push(handle.join().unwrap_or_else(|_| {
-                panic!("a keying worker died on a {strip_rows} row strip")
-            }));
+            parts.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panic!("a keying worker died on a {strip_rows} row strip")),
+            );
         }
     });
     let mut total = Measurement::default();
@@ -2373,11 +2363,11 @@ fn key_plane(
 ) -> R<KeyReport> {
     let started = Instant::now();
     let count = plane.pixel_len();
-    let key = settings.keys.first().copied().unwrap_or(KeyColor {
-        r: 0,
-        g: 0,
-        b: 0,
-    });
+    let key = settings
+        .keys
+        .first()
+        .copied()
+        .unwrap_or(KeyColor { r: 0, g: 0, b: 0 });
     let mut report = KeyReport {
         pixels: count,
         keyed: 0,
@@ -2652,7 +2642,11 @@ mod tests {
     use super::*;
 
     fn pixel(r: u8, g: u8, b: u8) -> Pixel {
-        Pixel::opaque(f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0)
+        Pixel::opaque(
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+        )
     }
 
     #[test]
@@ -2909,11 +2903,15 @@ mod tests {
                 feather: value,
                 ..Settings::default()
             };
-            feather_settings.validate().expect("finite feather is valid");
+            feather_settings
+                .validate()
+                .expect("finite feather is valid");
             let mut feathered = base.clone();
             let report = key(&mut feathered, width, height, &feather_settings);
             assert_eq!(report.pixels, width * height);
-            assert!(feathered.iter().all(|p| p.a.is_finite() && p.a > 0.0 && p.a < 1.0));
+            assert!(feathered
+                .iter()
+                .all(|p| p.a.is_finite() && p.a > 0.0 && p.a < 1.0));
         }
     }
 
@@ -3015,17 +3013,32 @@ mod tests {
             ("unknown field", json!({"bogus": 1})),
             ("bad key_color", json!({"key_color": "nothex"})),
             ("null key_color", json!({"key_color": null})),
-            ("bad key_colors entry", json!({"key_colors": ["#00ff00", "#12345"]})),
+            (
+                "bad key_colors entry",
+                json!({"key_colors": ["#00ff00", "#12345"]}),
+            ),
             ("null key_colors", json!({"key_colors": null})),
-            ("clip inversion", json!({"clip_black": 0.8, "clip_white": 0.2})),
-            ("disabled with clip inversion", json!({"enabled": false, "clip_black": 0.9, "clip_white": 0.1})),
-            ("disabled with bad similarity", json!({"enabled": false, "similarity": 1.5})),
-            ("bad spill masked by spill_strength", json!({"spill": 1.5, "spill_strength": 0.2})),
+            (
+                "clip inversion",
+                json!({"clip_black": 0.8, "clip_white": 0.2}),
+            ),
+            (
+                "disabled with clip inversion",
+                json!({"enabled": false, "clip_black": 0.9, "clip_white": 0.1}),
+            ),
+            (
+                "disabled with bad similarity",
+                json!({"enabled": false, "similarity": 1.5}),
+            ),
+            (
+                "bad spill masked by spill_strength",
+                json!({"spill": 1.5, "spill_strength": 0.2}),
+            ),
             ("negative choke", json!({"choke": -0.1})),
             ("unknown space", json!({"space": "cmyk"})),
         ] {
-            let err = validate_defaults(&bad)
-                .expect_err(&format!("{label} ({bad}) must be refused"));
+            let err =
+                validate_defaults(&bad).expect_err(&format!("{label} ({bad}) must be refused"));
             assert!(!err.is_empty(), "{label} error must be non-empty");
         }
     }
@@ -3054,7 +3067,10 @@ mod tests {
         // 1. Direct streaming path (choke = 0, feather = 0).
         let mut pixels = vec![pixel(100, 140, 230)];
         let report = try_key(&mut pixels, 1, 1, &direct_settings).expect("direct key");
-        assert_eq!(report.spill_corrected, 1, "blue spill at index 65536 must be corrected");
+        assert_eq!(
+            report.spill_corrected, 1,
+            "blue spill at index 65536 must be corrected"
+        );
         assert!(
             pixels[0].b < 230.0 / 255.0,
             "blue channel must be suppressed using key index 65536, got b={}",
@@ -3074,8 +3090,8 @@ mod tests {
 
         // 3. Zero-copy byte and 16-bit sample paths.
         let mut rgba = vec![100u8, 140, 230, 255];
-        let bytes_report = try_key_bytes(&mut rgba, 1, 1, false, &direct_settings)
-            .expect("byte key");
+        let bytes_report =
+            try_key_bytes(&mut rgba, 1, 1, false, &direct_settings).expect("byte key");
         assert_eq!(bytes_report.spill_corrected, 1);
         assert!(rgba[2] < 230, "blue byte must drop, got {}", rgba[2]);
 
@@ -3085,8 +3101,8 @@ mod tests {
             b: 230 * 257,
             a: 65535,
         }];
-        let samples_report = try_key_samples(&mut samples, 1, 1, &direct_settings)
-            .expect("sample key");
+        let samples_report =
+            try_key_samples(&mut samples, 1, 1, &direct_settings).expect("sample key");
         assert_eq!(samples_report.spill_corrected, 1);
         assert!(samples[0].b < 230 * 257);
     }
@@ -3133,14 +3149,11 @@ mod tests {
             ..Settings::default()
         };
 
-        let full_plan = spatial_working_bytes(
-            width, height, height, true, 2, 0.5, true, 3, 0.5, true,
-        )
-        .expect("full plan");
-        let strip1_plan = spatial_working_bytes(
-            width, height, 1, true, 2, 0.5, true, 3, 0.5, true,
-        )
-        .expect("strip1 plan");
+        let full_plan =
+            spatial_working_bytes(width, height, height, true, 2, 0.5, true, 3, 0.5, true)
+                .expect("full plan");
+        let strip1_plan = spatial_working_bytes(width, height, 1, true, 2, 0.5, true, 3, 0.5, true)
+            .expect("strip1 plan");
         assert!(
             strip1_plan.bytes < full_plan.bytes,
             "tiled plan ({}) must require strictly less memory than full-frame ({})",
@@ -3158,9 +3171,8 @@ mod tests {
         );
 
         let mut ref_pixels = source.clone();
-        let ref_report =
-            try_key_with_policy(&mut ref_pixels, width, height, &settings, &generous)
-                .expect("generous run");
+        let ref_report = try_key_with_policy(&mut ref_pixels, width, height, &settings, &generous)
+            .expect("generous run");
 
         let mut tiled_pixels = source;
         let tiled_report =
@@ -3184,7 +3196,8 @@ mod tests {
     }
 
     #[test]
-    fn memory_policy_refuses_below_minimum_tile_in_standard_and_performance_but_keeps_yolo_uncapped() {
+    fn memory_policy_refuses_below_minimum_tile_in_standard_and_performance_but_keeps_yolo_uncapped(
+    ) {
         let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
 
@@ -3205,55 +3218,37 @@ mod tests {
         };
 
         let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
-        let too_small_std = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
-        let too_small_perf = BudgetPolicy::with_ceiling(
-            ResourceMode::Performance,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
-        let yolo_same_ceiling = BudgetPolicy::with_ceiling(
-            ResourceMode::Yolo,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
+        let too_small_std =
+            BudgetPolicy::with_ceiling(ResourceMode::Standard, cap, 0, Ceiling::Bytes(1024));
+        let too_small_perf =
+            BudgetPolicy::with_ceiling(ResourceMode::Performance, cap, 0, Ceiling::Bytes(1024));
+        let yolo_same_ceiling =
+            BudgetPolicy::with_ceiling(ResourceMode::Yolo, cap, 0, Ceiling::Bytes(1024));
 
         let before = rgba.clone();
-        let err_std = try_key_bytes_with_policy(
-            &mut rgba,
-            width,
-            height,
-            false,
-            &settings,
-            &too_small_std,
-        )
-        .expect_err("Standard policy below min tile must fail");
+        let err_std =
+            try_key_bytes_with_policy(&mut rgba, width, height, false, &settings, &too_small_std)
+                .expect_err("Standard policy below min tile must fail");
         assert!(
             err_std.contains("Standard") && err_std.contains("ceiling"),
             "unexpected Standard error: {err_std}"
         );
-        assert_eq!(rgba, before, "failed Standard reservation must leave pixels untouched");
+        assert_eq!(
+            rgba, before,
+            "failed Standard reservation must leave pixels untouched"
+        );
 
-        let err_perf = try_key_bytes_with_policy(
-            &mut rgba,
-            width,
-            height,
-            false,
-            &settings,
-            &too_small_perf,
-        )
-        .expect_err("Performance policy below min tile must fail");
+        let err_perf =
+            try_key_bytes_with_policy(&mut rgba, width, height, false, &settings, &too_small_perf)
+                .expect_err("Performance policy below min tile must fail");
         assert!(
             err_perf.contains("Performance") && err_perf.contains("ceiling"),
             "unexpected Performance error: {err_perf}"
         );
-        assert_eq!(rgba, before, "failed Performance reservation must leave pixels untouched");
+        assert_eq!(
+            rgba, before,
+            "failed Performance reservation must leave pixels untouched"
+        );
 
         // YOLO lifts the configured 1024-byte ceiling and succeeds uncapped.
         let yolo_report = try_key_bytes_with_policy(
@@ -3270,7 +3265,10 @@ mod tests {
 
     #[test]
     fn bitrate_kbps_defaults_to_8000_accepts_positive_values_and_refuses_invalid() {
-        assert_eq!(parse_bitrate_kbps(&json!({})).unwrap(), DEFAULT_BITRATE_KBPS);
+        assert_eq!(
+            parse_bitrate_kbps(&json!({})).unwrap(),
+            DEFAULT_BITRATE_KBPS
+        );
         assert_eq!(DEFAULT_BITRATE_KBPS, 8000);
         for valid in [1u32, 250, 2500, 8000, 250_000] {
             assert_eq!(
@@ -3306,30 +3304,25 @@ mod tests {
 
         // 2,048 key colours require 6,144 bytes (exceeding a 1 KiB ceiling).
         let colours: Vec<Value> = (0..2048u32)
-            .map(|i| json!(format!("#{:02x}{:02x}{:02x}", (i & 0xff) as u8, ((i >> 4) & 0xff) as u8, 0x00)))
+            .map(|i| {
+                json!(format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (i & 0xff) as u8,
+                    ((i >> 4) & 0xff) as u8,
+                    0x00
+                ))
+            })
             .collect();
         let req = json!({"key_colors": colours});
 
         let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
-        let too_small_std = BudgetPolicy::with_ceiling(
-            ResourceMode::Standard,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
-        let too_small_perf = BudgetPolicy::with_ceiling(
-            ResourceMode::Performance,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
+        let too_small_std =
+            BudgetPolicy::with_ceiling(ResourceMode::Standard, cap, 0, Ceiling::Bytes(1024));
+        let too_small_perf =
+            BudgetPolicy::with_ceiling(ResourceMode::Performance, cap, 0, Ceiling::Bytes(1024));
         let generous_std = BudgetPolicy::new(ResourceMode::Standard, cap);
-        let yolo_same_ceiling = BudgetPolicy::with_ceiling(
-            ResourceMode::Yolo,
-            cap,
-            0,
-            Ceiling::Bytes(1024),
-        );
+        let yolo_same_ceiling =
+            BudgetPolicy::with_ceiling(ResourceMode::Yolo, cap, 0, Ceiling::Bytes(1024));
 
         let err_std = Settings::from_json_with_policy(&req, &too_small_std)
             .expect_err("Standard 1 KiB ceiling must refuse 6,144-byte key_colors list");
@@ -3407,7 +3400,9 @@ mod tests {
         let mut valid_px = vec![pixel(0, 255, 0)];
         let failed_settings = key(&mut valid_px, 1, 1, &bad_settings);
         assert!(!failed_settings.is_ok());
-        assert!(failed_settings.error().is_some_and(|e| e.contains("similarity")));
+        assert!(failed_settings
+            .error()
+            .is_some_and(|e| e.contains("similarity")));
         assert!(try_key(&mut valid_px, 1, 1, &bad_settings).is_err());
 
         // 6. Empty key list while enabled and invalid settings on 0x0 geometry
@@ -3419,13 +3414,17 @@ mod tests {
         };
         let failed_empty = key(&mut valid_px, 1, 1, &empty_keys);
         assert!(!failed_empty.is_ok());
-        assert!(failed_empty.error().is_some_and(|e| e.contains("key colour")));
+        assert!(failed_empty
+            .error()
+            .is_some_and(|e| e.contains("key colour")));
         assert!(try_key(&mut valid_px, 1, 1, &empty_keys).is_err());
 
         let mut zero_px: Vec<Pixel> = Vec::new();
         let failed_zero = key(&mut zero_px, 0, 0, &bad_settings);
         assert!(!failed_zero.is_ok());
-        assert!(failed_zero.error().is_some_and(|e| e.contains("similarity")));
+        assert!(failed_zero
+            .error()
+            .is_some_and(|e| e.contains("similarity")));
         assert!(try_key(&mut zero_px, 0, 0, &bad_settings).is_err());
     }
 }

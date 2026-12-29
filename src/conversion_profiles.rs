@@ -208,7 +208,9 @@ impl Profile {
             ingest::Clock::new(fps, self.drop_frame)?;
         }
         if self.drift_ppm <= -1_000_000 {
-            return Err("Audio drift must be greater than -1000000 ppm (positive playback clock)".into());
+            return Err(
+                "Audio drift must be greater than -1000000 ppm (positive playback clock)".into(),
+            );
         }
         let mut names = std::collections::HashSet::new();
         for stem in &self.stems {
@@ -589,35 +591,33 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
                         let req_ref = &req;
                         let next_ref = &next_idx;
                         let cancelled_ref = &cancelled;
-                        scope.spawn(move || {
-                            loop {
-                                if cancelled_ref.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let idx = next_ref.fetch_add(1, Ordering::AcqRel);
-                                if idx >= sources_ref.len() {
-                                    break;
-                                }
-                                let path = &sources_ref[idx];
-                                let out = &outputs_ref[idx];
-                                let label = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let _ = tx.send(BatchMsg::Progress(idx, 0.0, label.clone()));
-                                let res = transcode::run(path, out, p_ref, req_ref, |f| {
-                                    if cancelled_ref.load(Ordering::Acquire) {
-                                        return Err("cancelled".into());
-                                    }
-                                    let _ = tx.send(BatchMsg::Progress(
-                                        idx,
-                                        f.clamp(0.0, 1.0),
-                                        label.clone(),
-                                    ));
-                                    Ok(())
-                                });
-                                let _ = tx.send(BatchMsg::Done(idx, res));
+                        scope.spawn(move || loop {
+                            if cancelled_ref.load(Ordering::Acquire) {
+                                break;
                             }
+                            let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                            if idx >= sources_ref.len() {
+                                break;
+                            }
+                            let path = &sources_ref[idx];
+                            let out = &outputs_ref[idx];
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let _ = tx.send(BatchMsg::Progress(idx, 0.0, label.clone()));
+                            let res = transcode::run(path, out, p_ref, req_ref, |f| {
+                                if cancelled_ref.load(Ordering::Acquire) {
+                                    return Err("cancelled".into());
+                                }
+                                let _ = tx.send(BatchMsg::Progress(
+                                    idx,
+                                    f.clamp(0.0, 1.0),
+                                    label.clone(),
+                                ));
+                                Ok(())
+                            });
+                            let _ = tx.send(BatchMsg::Done(idx, res));
                         });
                     }
                     drop(tx);
@@ -868,10 +868,16 @@ mod tests {
     fn batch_output_paths_disambiguates_collisions_deterministically() {
         let out_dir = Path::new("edits");
         // Unique stems stay untouched so existing names and overwrite protection are preserved.
-        let unique = vec![PathBuf::from("in/first.mp4"), PathBuf::from("in/second.mp4")];
+        let unique = vec![
+            PathBuf::from("in/first.mp4"),
+            PathBuf::from("in/second.mp4"),
+        ];
         assert_eq!(
             batch_output_paths(&unique, out_dir, "mov"),
-            vec![PathBuf::from("edits/first.mov"), PathBuf::from("edits/second.mov")]
+            vec![
+                PathBuf::from("edits/first.mov"),
+                PathBuf::from("edits/second.mov")
+            ]
         );
 
         // Same stem with different extensions disambiguates deterministically by extension,

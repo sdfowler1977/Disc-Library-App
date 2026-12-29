@@ -174,10 +174,12 @@ fn padded_size(
             if width >= scaled.0
                 && height >= scaled.1
                 && (width > scaled.0 || height > scaled.1) =>
-        (
-            (width & !1, height & !1),
-            Some((width as usize, height as usize)),
-        ),
+        {
+            (
+                (width & !1, height & !1),
+                Some((width as usize, height as usize)),
+            )
+        }
         _ => (scaled, None),
     }
 }
@@ -198,7 +200,11 @@ pub struct PictureState<'a> {
 }
 
 impl<'a> PictureState<'a> {
-    pub fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub fn new(
+        detail: bool,
+        grain: Option<grain_dither::Settings>,
+        neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    ) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
@@ -335,10 +341,7 @@ fn apply_mixed_ntsc_field_clock(
     if rate_den != 1001 || !(rate_num == 24_000 || rate_num == 30_000) || frame_fields.is_empty() {
         return Ok(false);
     }
-    let total_fields: u64 = frame_fields
-        .iter()
-        .map(|&f| u64::from(f.clamp(2, 3)))
-        .sum();
+    let total_fields: u64 = frame_fields.iter().map(|&f| u64::from(f.clamp(2, 3))).sum();
     let field_ms = (total_fields * 1001 + 30) / 60;
     let cfr_ms = (frame_fields.len() as u64 * 1001 * 1000) / u64::from(rate_num);
     let mut needs_vfr = field_ms.abs_diff(cfr_ms) > 60;
@@ -423,8 +426,8 @@ pub fn prepare<'s>(
     };
     // Avoid pre-upscale sharpening halos when upscaling (neural SR or HD/4K CAS
     // restores crisp edges cleanly at the target resolution after scaling).
-    let post_cas_active =
-        cleanup.sharpen > 0.0 && (state.neural.is_some() || (height >= 720 && width > source_width));
+    let post_cas_active = cleanup.sharpen > 0.0
+        && (state.neural.is_some() || (height >= 720 && width > source_width));
     let mut effective_cleanup = *cleanup;
     if state.neural.is_some() || post_cas_active {
         effective_cleanup.sharpen = 0.0;
@@ -490,7 +493,13 @@ pub fn prepare<'s>(
             } else {
                 color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
             };
-            let raised = neural(&rgb, source_width, source_height, active_width, active_height)?;
+            let raised = neural(
+                &rgb,
+                source_width,
+                source_height,
+                active_width,
+                active_height,
+            )?;
             if raised.len() != active_width * active_height * 3 {
                 return Err("The neural engine returned the wrong picture size".into());
             }
@@ -656,13 +665,15 @@ pub fn prepare<'s>(
         let mut active = vec![0u8; width * height];
         for row in 0..height {
             let src_off = (off_y + row) * final_w + off_x;
-            active[row * width..(row + 1) * width].copy_from_slice(&out_y[src_off..src_off + width]);
+            active[row * width..(row + 1) * width]
+                .copy_from_slice(&out_y[src_off..src_off + width]);
         }
         let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
         cleanup::cas_luma(&mut active, width, height, cas_strength);
         for row in 0..height {
             let dst_off = (off_y + row) * final_w + off_x;
-            out_y[dst_off..dst_off + width].copy_from_slice(&active[row * width..(row + 1) * width]);
+            out_y[dst_off..dst_off + width]
+                .copy_from_slice(&active[row * width..(row + 1) * width]);
         }
     }
     Ok((&state.out_y, &state.out_u, &state.out_v))
@@ -732,7 +743,11 @@ fn pad_picture(
                 let to = (row + offset_y) * padded_width + offset_x;
                 // SAFETY: row bands [y0..y1) write disjoint rows in padded_luma.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(luma.as_ptr().add(from), dst_ptr.offset(to), width);
+                    std::ptr::copy_nonoverlapping(
+                        luma.as_ptr().add(from),
+                        dst_ptr.offset(to),
+                        width,
+                    );
                 }
             }
         });
@@ -781,8 +796,10 @@ fn pad_picture(
         for row in 0..source_chroma_height {
             let from = row * source_chroma_width;
             let to = (row + chroma_y) * chroma_width + chroma_x;
-            padded_cb[to..to + source_chroma_width].copy_from_slice(&cb[from..from + source_chroma_width]);
-            padded_cr[to..to + source_chroma_width].copy_from_slice(&cr[from..from + source_chroma_width]);
+            padded_cb[to..to + source_chroma_width]
+                .copy_from_slice(&cb[from..from + source_chroma_width]);
+            padded_cr[to..to + source_chroma_width]
+                .copy_from_slice(&cr[from..from + source_chroma_width]);
         }
     }
     (padded_luma, padded_cb, padded_cr)
@@ -846,12 +863,7 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
 /// The measurement starts at the given place in the source and uses the
 /// given number of pictures, so the part of the film that is known to be the
 /// worst can be looked at on its own.
-fn calibrate_block_in_stream(
-    source: &Path,
-    step: usize,
-    offset: u64,
-    frames: usize,
-) -> R<usize> {
+fn calibrate_block_in_stream(source: &Path, step: usize, offset: u64, frames: usize) -> R<usize> {
     let es = read_video(source)?;
     let start = (offset as usize).min(es.len());
     let mut reader = Mpeg2Reader::new();
@@ -912,7 +924,11 @@ fn measure_block(samples: &mut Vec<u8>, luma: &[u8], width: usize, height: usize
 /// Cut a luma plane out of a picture at the place the measurement uses.///
 /// The cut is placed on a multiple of eight so that the block boundaries of
 /// the source stay in step with the picture that is measured.
-fn crop_luma(picture: &mpeg2::DecodedFrame, width: usize, height: usize) -> Option<(Vec<u8>, usize, usize)> {
+fn crop_luma(
+    picture: &mpeg2::DecodedFrame,
+    width: usize,
+    height: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
     if picture.width < width || picture.height < height {
         return None;
     }
@@ -1044,7 +1060,9 @@ pub fn remux(request: &mut EncodeRequest) -> R<String> {
         SourceKind::Mp4 => remux_mp4(request),
         SourceKind::Matroska => {
             let tags = request.tags.clone();
-            mkv::remux_mkv_to_mp4(request.source, request.output, &tags, |f| request.progress(f))
+            mkv::remux_mkv_to_mp4(request.source, request.output, &tags, |f| {
+                request.progress(f)
+            })
         }
         SourceKind::TransportStream => {
             let tags = request.tags.clone();
@@ -1310,30 +1328,19 @@ pub(crate) fn encode_program_stream(
     }
 
     let topology = active_topology(crate::overrides::accelerators_enabled());
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
+    let mut enc_cfg =
+        H264EncoderConfig::new(width as usize, height as usize, fps, request.bitrate_kbps);
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
-    let mut writer = Mp4Writer::create(
-        request.output,
-        width,
-        height,
-        fps,
-        &tags,
-        &request.chapters,
-    )?;
+    let mut writer =
+        Mp4Writer::create(request.output, width, height, fps, &tags, &request.chapters)?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
     let mut pre_synced_ac3 = false;
     if let Some(restore) = sound.filter(|_| audio_info.has_ac3) {
-        let synced = ps::extract_synced_ac3_stream_opt(
-            request.source, effective_audio_stream, None, false,
-        )?;
+        let synced =
+            ps::extract_synced_ac3_stream_opt(request.source, effective_audio_stream, None, false)?;
         let split = ac3::split_syncframes(&synced.bytes);
         drop(synced);
         (restore.ac3)(&mut writer, &split.frames)?;
@@ -1442,9 +1449,19 @@ pub(crate) fn encode_program_stream(
                                 }
                                 decoded_any = true;
                                 for picture in decoded {
-                                    if let Some((y, cb, cr, width, height, fields)) = pictures.push(picture) {
+                                    if let Some((y, cb, cr, width, height, fields)) =
+                                        pictures.push(picture)
+                                    {
                                         if source_tx
-                                            .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes })
+                                            .send(StreamItem::Video {
+                                                y,
+                                                cb,
+                                                cr,
+                                                width,
+                                                height,
+                                                fields,
+                                                bytes,
+                                            })
                                             .is_err()
                                         {
                                             return Ok(());
@@ -1474,7 +1491,15 @@ pub(crate) fn encode_program_stream(
                     for picture in decoded {
                         if let Some((y, cb, cr, width, height, fields)) = pictures.push(picture) {
                             if source_tx
-                                .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes: last_bytes })
+                                .send(StreamItem::Video {
+                                    y,
+                                    cb,
+                                    cr,
+                                    width,
+                                    height,
+                                    fields,
+                                    bytes: last_bytes,
+                                })
                                 .is_err()
                             {
                                 return Ok(());
@@ -1484,7 +1509,15 @@ pub(crate) fn encode_program_stream(
                 }
                 if let Some((y, cb, cr, width, height, fields)) = pictures.flush() {
                     if source_tx
-                        .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes: last_bytes })
+                        .send(StreamItem::Video {
+                            y,
+                            cb,
+                            cr,
+                            width,
+                            height,
+                            fields,
+                            bytes: last_bytes,
+                        })
                         .is_err()
                     {
                         return Ok(());
@@ -1505,7 +1538,8 @@ pub(crate) fn encode_program_stream(
     let mut audio_pending: Vec<u8> = Vec::new();
     let mut audio_file = match request.audio_out {
         Some(path) => Some(
-            std::fs::File::create(path).map_err(|e| format!("Cannot write the sound track: {e}"))?,
+            std::fs::File::create(path)
+                .map_err(|e| format!("Cannot write the sound track: {e}"))?,
         ),
         None => None,
     };
@@ -1551,14 +1585,8 @@ pub(crate) fn encode_program_stream(
             },
         }
         enum CompletedItem {
-            Video {
-                seq: u64,
-                item: PendingVideo,
-            },
-            Audio {
-                seq: u64,
-                data: Vec<u8>,
-            },
+            Video { seq: u64, item: PendingVideo },
+            Audio { seq: u64, data: Vec<u8> },
             Error(String),
         }
 
@@ -1574,7 +1602,8 @@ pub(crate) fn encode_program_stream(
         };
         let temporal_span = pool.temporal_vsr_span;
         let in_flight_limit = temporal_span.map_or((pool.worker_count() * 2).max(4), |s| s + 8);
-        let work_queue = std::sync::Mutex::new((std::collections::VecDeque::<SrTask>::new(), false));
+        let work_queue =
+            std::sync::Mutex::new((std::collections::VecDeque::<SrTask>::new(), false));
         let not_empty = std::sync::Condvar::new();
         let in_flight = std::sync::Mutex::new(0usize);
         let in_flight_cv = std::sync::Condvar::new();
@@ -1639,9 +1668,8 @@ pub(crate) fn encode_program_stream(
                         ) {
                             Ok(output) => {
                                 let sd_rgb = task.keep_sd.then_some((task.rgb, task.sw, task.sh));
-                                let diffusion_detail = task
-                                    .diffusion_detail
-                                    .map(|dm| (dm, task.sw, task.sh));
+                                let diffusion_detail =
+                                    task.diffusion_detail.map(|dm| (dm, task.sw, task.sh));
                                 if tx
                                     .send(CompletedItem::Video {
                                         seq: task.seq,
@@ -1681,22 +1709,23 @@ pub(crate) fn encode_program_stream(
                 let mut next_seq = 0u64;
 
                 let flush_audio_up_to = |limit_seq: u64,
-                                         pending_audio: &mut std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
+                                         pending_audio: &mut std::collections::BTreeMap<
+                    u64,
+                    Vec<Vec<u8>>,
+                >,
                                          writer_ref: &mut Mp4Writer,
                                          mp2_ref: &mut Option<(
-                                             mp2::Mp2Decoder,
-                                             aac::AacPcmStream,
-                                             u32,
-                                             usize,
-                                             Vec<f32>,
-                                         )>,
+                    mp2::Mp2Decoder,
+                    aac::AacPcmStream,
+                    u32,
+                    usize,
+                    Vec<f32>,
+                )>,
                                          audio_file_ref: &mut Option<std::fs::File>,
                                          audio_pending_ref: &mut Vec<u8>|
                  -> R<()> {
-                    let keys: Vec<u64> = pending_audio
-                        .range(..=limit_seq)
-                        .map(|(&k, _)| k)
-                        .collect();
+                    let keys: Vec<u64> =
+                        pending_audio.range(..=limit_seq).map(|(&k, _)| k).collect();
                     for k in keys {
                         if let Some(chunks) = pending_audio.remove(&k) {
                             let Some(track) = audio_track else {
@@ -1732,19 +1761,17 @@ pub(crate) fn encode_program_stream(
                                                     );
                                                 }
                                             } else if in_ch == 1 && *out_ch == 2 {
-                                                let v = (sample_frame[0].clamp(-1.0, 1.0)
-                                                    * 32767.0)
+                                                let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0)
                                                     .round()
                                                     as i16;
                                                 pcm_i16.push(v);
                                                 pcm_i16.push(v);
                                             } else {
-                                                let avg =
-                                                    sample_frame.iter().copied().sum::<f32>()
-                                                        / in_ch as f32;
-                                                pcm_i16.push(
-                                                    (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-                                                );
+                                                let avg = sample_frame.iter().copied().sum::<f32>()
+                                                    / in_ch as f32;
+                                                pcm_i16
+                                                    .push((avg.clamp(-1.0, 1.0) * 32767.0).round()
+                                                        as i16);
                                             }
                                         }
                                         if info.sample_rate != *out_rate {
@@ -1857,16 +1884,17 @@ pub(crate) fn encode_program_stream(
                                 pts_us,
                                 keyframe,
                             } => {
-                                let mut synth = crate::temporal_vsr::synthesize_propagated_frame_with_crop(
-                                    &cur_rgb,
-                                    sw,
-                                    sh,
-                                    sw_target,
-                                    sh_target,
-                                    &anchor_detail,
-                                    &flow,
-                                    pool.pro.letterbox_crop,
-                                );
+                                let mut synth =
+                                    crate::temporal_vsr::synthesize_propagated_frame_with_crop(
+                                        &cur_rgb,
+                                        sw,
+                                        sh,
+                                        sw_target,
+                                        sh_target,
+                                        &anchor_detail,
+                                        &flow,
+                                        pool.pro.letterbox_crop,
+                                    );
                                 crate::denoise_grain::process_rgb24(
                                     sw_target,
                                     sh_target,
@@ -1978,9 +2006,10 @@ pub(crate) fn encode_program_stream(
                         );
                         let mut cluma = cleaned.luma;
                         if state.detail_enabled {
-                            let _ = state
-                                .detail
-                                .process_plane(&mut cluma, source_width, source_height);
+                            let _ =
+                                state
+                                    .detail
+                                    .process_plane(&mut cluma, source_width, source_height);
                         }
                         let rgb = match if source_height >= 720 {
                             color::yuv420p_bt709_to_rgb24(
@@ -2054,7 +2083,9 @@ pub(crate) fn encode_program_stream(
                                         source_height,
                                         prev_flow.as_ref(),
                                     );
-                                    if !flow.needs_fresh_anchor_with_threshold(pool.pro.motion_threshold) {
+                                    if !flow.needs_fresh_anchor_with_threshold(
+                                        pool.pro.motion_threshold,
+                                    ) {
                                         frames_since_anchor += 1;
                                         prev_flow = Some(flow.clone());
                                         Some(flow)
@@ -2235,9 +2266,9 @@ pub(crate) fn encode_program_stream(
                                     for sample_frame in pcm_buf.chunks_exact(in_ch) {
                                         if in_ch == *out_ch {
                                             for &s in sample_frame {
-                                                pcm_i16.push(
-                                                    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-                                                );
+                                                pcm_i16
+                                                    .push((s.clamp(-1.0, 1.0) * 32767.0).round()
+                                                        as i16);
                                             }
                                         } else if in_ch == 1 && *out_ch == 2 {
                                             let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0)
@@ -2249,7 +2280,7 @@ pub(crate) fn encode_program_stream(
                                             let avg = sample_frame.iter().copied().sum::<f32>()
                                                 / in_ch as f32;
                                             pcm_i16.push(
-                                                (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                                (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16
                                             );
                                         }
                                     }
@@ -2441,26 +2472,21 @@ pub(crate) fn encode_program_stream(
                             if let Some(restore) = sound {
                                 (restore.pcm)(pcm_buf, info.sample_rate, in_ch)?;
                             }
-                            let mut pcm_i16 =
-                                Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                            let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
                             for sample_frame in pcm_buf.chunks_exact(in_ch) {
                                 if in_ch == *out_ch {
                                     for &s in sample_frame {
-                                        pcm_i16.push(
-                                            (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-                                        );
+                                        pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
                                     }
                                 } else if in_ch == 1 && *out_ch == 2 {
-                                    let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round()
-                                        as i16;
+                                    let v =
+                                        (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
                                     pcm_i16.push(v);
                                     pcm_i16.push(v);
                                 } else {
-                                    let avg = sample_frame.iter().copied().sum::<f32>()
-                                        / in_ch as f32;
-                                    pcm_i16.push(
-                                        (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-                                    );
+                                    let avg =
+                                        sample_frame.iter().copied().sum::<f32>() / in_ch as f32;
+                                    pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
                                 }
                             }
                             if info.sample_rate != *out_rate {
@@ -2501,12 +2527,8 @@ pub(crate) fn encode_program_stream(
     }
 
     if producer.join().is_err() {
-
         return Err("The decode thread stopped unexpectedly".into());
-
     }
-
-
 
     if let (Some(track), Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf))) =
         (audio_track, mp2_transcode.as_mut())
@@ -2548,8 +2570,7 @@ pub(crate) fn encode_program_stream(
                     }
                 }
                 if info.sample_rate != *out_rate {
-                    pcm_i16 =
-                        aac::resample_pcm_i16(&pcm_i16, *out_ch, info.sample_rate, *out_rate);
+                    pcm_i16 = aac::resample_pcm_i16(&pcm_i16, *out_ch, info.sample_rate, *out_rate);
                 }
                 for encoded in aac_stream.push(&pcm_i16) {
                     writer.set_audio_frame_samples(track, encoded.samples_per_channel);
@@ -2601,23 +2622,13 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
+    let mut enc_cfg =
+        H264EncoderConfig::new(width as usize, height as usize, fps, request.bitrate_kbps);
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
-    let mut writer = Mp4Writer::create(
-        request.output,
-        width,
-        height,
-        fps,
-        &tags,
-        &request.chapters,
-    )?;
+    let mut writer =
+        Mp4Writer::create(request.output, width, height, fps, &tags, &request.chapters)?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
 
@@ -2628,13 +2639,10 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
     let mut frame_fields: Vec<u8> = Vec::new();
-    let mut file = std::fs::File::open(request.source).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut file =
+        std::fs::File::open(request.source).map_err(|e| format!("Cannot open the source: {e}"))?;
     let mut buffer = vec![0u8; 4 << 20];
-    let total = file
-        .metadata()
-        .map(|m| m.len())
-        .unwrap_or(0)
-        .max(1);
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0).max(1);
     let mut read_total = 0u64;
     // The clean-up and the resampler are carried as values, so the draining
     // step below holds no borrow of the request and the progress of the read
@@ -2685,7 +2693,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
                 &mut state,
             )?;
             let keyframe = frame_index % 48 == 0;
-            let pts_us = (frame_index * 1_000_000 * u64::from(rate_den)) / u64::from(rate_num.max(1));
+            let pts_us =
+                (frame_index * 1_000_000 * u64::from(rate_den)) / u64::from(rate_num.max(1));
             let (sample, _receipt) =
                 encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
@@ -2750,19 +2759,12 @@ fn encode_movie(
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
     }
-    let fps = frame_rate((
-        video.timescale.max(1),
-        video.sample_delta.max(1),
-    ));
+    let fps = frame_rate((video.timescale.max(1), video.sample_delta.max(1)));
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
+    let mut enc_cfg =
+        H264EncoderConfig::new(width as usize, height as usize, fps, request.bitrate_kbps);
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
@@ -2771,14 +2773,7 @@ fn encode_movie(
     } else {
         request.chapters.clone()
     };
-    let mut writer = Mp4Writer::create(
-        request.output,
-        width,
-        height,
-        fps,
-        &tags,
-        &src_chapters,
-    )?;
+    let mut writer = Mp4Writer::create(request.output, width, height, fps, &tags, &src_chapters)?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
     let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
@@ -2818,8 +2813,8 @@ fn encode_movie(
         mp2_aac_encoders.push(mp2_aac_encoder);
         audio_tracks.push(writer.add_audio(spec));
     }
-    let mut file = std::fs::File::open(request.source)
-        .map_err(|e| format!("Cannot read the movie: {e}"))?;
+    let mut file =
+        std::fs::File::open(request.source).map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut pool_temporal = pool.map(|p| p.new_temporal());
     let mut pool_vsr = pool.map(|p| p.open_vsr_session(false));
     let mut pool_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
@@ -2864,8 +2859,7 @@ fn encode_movie(
         )?;
         let keyframe = index % 48 == 0;
         let pts_us = index as u64 * 1_000_000 / u64::from(fps.max(1));
-        let (encoded, _receipt) =
-            encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+        let (encoded, _receipt) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
         request.progress((index as f32 / total).min(1.0))?;
@@ -2884,7 +2878,8 @@ fn encode_movie(
             }
             let decoded = mp2::decode_pcm(&bytes)?;
             let out_ch = usize::from(aac_enc.channels).max(1);
-            let mut pcm_i16 = Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * out_ch);
+            let mut pcm_i16 =
+                Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * out_ch);
             for sample_frame in decoded.samples.chunks_exact(decoded.channels.max(1)) {
                 if decoded.channels == out_ch {
                     for &s in sample_frame {
@@ -2970,15 +2965,12 @@ fn encode_matroska_from(
     } else {
         24
     };
-    let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
+    let (scaled_width, scaled_height) =
+        output_size(request, (video.width.max(16), video.height.max(16)))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(crate::overrides::accelerators_enabled());
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
+    let mut enc_cfg =
+        H264EncoderConfig::new(width as usize, height as usize, fps, request.bitrate_kbps);
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
@@ -2987,14 +2979,7 @@ fn encode_matroska_from(
     } else {
         &request.chapters
     };
-    let mut writer = Mp4Writer::create(
-        request.output,
-        width,
-        height,
-        fps,
-        &tags,
-        chapters,
-    )?;
+    let mut writer = Mp4Writer::create(request.output, width, height, fps, &tags, chapters)?;
     writer.set_video_config(encoder.avcc_record());
 
     // Preserve AC-3 and AAC audio tracks directly; transcode MP2 audio to AAC-LC.
@@ -3005,7 +2990,11 @@ fn encode_matroska_from(
     for tr in demuxed.tracks.iter().filter(|t| t.track_type == 2) {
         if tr.codec_id == "A_AC3" {
             let idx = writer.add_audio(AudioTrackSpec::ac3(
-                if tr.name.is_empty() { "Dolby Digital" } else { &tr.name },
+                if tr.name.is_empty() {
+                    "Dolby Digital"
+                } else {
+                    &tr.name
+                },
                 tr.language,
                 tr.sample_rate.max(1),
                 tr.channels.max(1),
@@ -3034,7 +3023,11 @@ fn encode_matroska_from(
             };
             let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
             let idx = writer.add_audio(AudioTrackSpec::aac(
-                if tr.name.is_empty() { "Stereo" } else { &tr.name },
+                if tr.name.is_empty() {
+                    "Stereo"
+                } else {
+                    &tr.name
+                },
                 tr.language,
                 out_rate,
                 out_ch,
@@ -3081,7 +3074,9 @@ fn encode_matroska_from(
     let resampler = request.resampler;
 
     let mut h264_dec = if is_h264 {
-        Some(hardware_decode::VideoDecoder::from_avcc(&video.codec_private)?)
+        Some(hardware_decode::VideoDecoder::from_avcc(
+            &video.codec_private,
+        )?)
     } else {
         None
     };
@@ -3109,8 +3104,7 @@ fn encode_matroska_from(
                 )?;
                 let keyframe = pictures_written % 48 == 0;
                 let pts_us = pictures_written * 1_000_000 / u64::from(fps.max(1));
-                let (encoded, _) =
-                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+                let (encoded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
                 writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
                 pictures_written += 1;
             } else {
@@ -3199,7 +3193,8 @@ fn encode_matroska_from(
         }
         if let Ok(decoded) = mp2::decode_pcm(&bytes) {
             let ch = usize::from(out_ch).max(1);
-            let mut pcm_i16 = Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * ch);
+            let mut pcm_i16 =
+                Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * ch);
             for frame in decoded.samples.chunks_exact(decoded.channels.max(1)) {
                 for c in 0..ch {
                     let s = frame[c.min(frame.len() - 1)];
@@ -3229,7 +3224,11 @@ fn encode_matroska_from(
     {
         if let Some(sets) = pgs_tracks.get(&tr.track_number) {
             let sub = crate::pgs_subtitles::pgs_track_to_vobsub(
-                if tr.name.is_empty() { "Blu-ray PGS".into() } else { tr.name.clone() },
+                if tr.name.is_empty() {
+                    "Blu-ray PGS".into()
+                } else {
+                    tr.name.clone()
+                },
                 tr.language,
                 false,
                 sets,
@@ -3317,14 +3316,7 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     } else {
         request.chapters.clone()
     };
-    let mut writer = Mp4Writer::create(
-        request.output,
-        width,
-        height,
-        fps,
-        &tags,
-        &src_chapters,
-    )?;
+    let mut writer = Mp4Writer::create(request.output, width, height, fps, &tags, &src_chapters)?;
     if video.timescale > 0 && video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
     }
@@ -3354,13 +3346,13 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         writer.add_audio(spec)
     });
 
-    let mut file = std::fs::File::open(request.source)
-        .map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut file =
+        std::fs::File::open(request.source).map_err(|e| format!("Cannot open the source: {e}"))?;
     let total = video.sizes.len().max(1) as u32;
     for index in 0..video.sizes.len() {
         let sample = mp4::read_sample(&mut file, video, index)?;
-        let keyframe = video.sync_samples.is_empty()
-            || video.sync_samples.contains(&((index + 1) as u32));
+        let keyframe =
+            video.sync_samples.is_empty() || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample(&sample, keyframe)?;
         if index % 32 == 0 {
             request.progress(index as f32 / total as f32)?;
@@ -3415,8 +3407,14 @@ pub fn preview_stream(
                 (picture.y, picture.u, picture.v)
             } else {
                 scale::upscale_yuv420p(
-                    &topology, &picture.y, &picture.u, &picture.v,
-                    picture.width, picture.height, w, h,
+                    &topology,
+                    &picture.y,
+                    &picture.u,
+                    &picture.v,
+                    picture.width,
+                    picture.height,
+                    w,
+                    h,
                 )
             };
             let ticks = index as i128 * i128::from(video.sample_delta);
@@ -3484,8 +3482,8 @@ fn read_video(source: &Path) -> R<Vec<u8>> {
         }
         SourceKind::Mpeg2Elementary => {
             use std::io::Read;
-            let mut file = std::fs::File::open(source)
-                .map_err(|e| format!("Cannot open the source: {e}"))?;
+            let mut file =
+                std::fs::File::open(source).map_err(|e| format!("Cannot open the source: {e}"))?;
             let mut buffer = Vec::new();
             let mut block = vec![0u8; 4 << 20];
             loop {
@@ -3553,10 +3551,13 @@ mod active_topology_tests {
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
         let std_topo = active_topology(false);
-        let std_policy = crate::memory_budget::shared_config()
-            .to_policy(crate::memory_budget::measure_cached());
+        let std_policy =
+            crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached());
         assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
-        assert_eq!(std_topo.memory.total_system_bytes, std_policy.capacity.system_total);
+        assert_eq!(
+            std_topo.memory.total_system_bytes,
+            std_policy.capacity.system_total
+        );
         assert_eq!(std_topo.memory.unified_memory, std_policy.capacity.unified);
         assert_eq!(
             std_topo.memory.resident_ceiling_bytes,
@@ -3583,14 +3584,20 @@ mod active_topology_tests {
         let mut configured = BudgetConfig::new(ResourceMode::Performance);
         configured.ceiling = Ceiling::Bytes(512 * 1024 * 1024);
         crate::memory_budget::apply_shared_config(configured);
-        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 512 * 1024 * 1024);
+        assert_eq!(
+            active_topology(false).memory.resident_ceiling_bytes,
+            512 * 1024 * 1024
+        );
 
         crate::memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Performance,
             ceiling: Ceiling::Bytes(1 << 30),
             reserve: None,
         });
-        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 1 << 30);
+        assert_eq!(
+            active_topology(false).memory.resident_ceiling_bytes,
+            1 << 30
+        );
 
         configured.mode = ResourceMode::Yolo;
         crate::memory_budget::apply_shared_config(configured);
@@ -3622,17 +3629,13 @@ mod active_topology_tests {
         let y1: Vec<u8> = (0..(w * h)).map(|i| (64 + ((i * 3) % 140)) as u8).collect();
         let uv = vec![128u8; (w / 2) * (h / 2)];
         let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
-        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+        let tu1 = enc
+            .encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1)
+            .unwrap();
 
-        let mut writer = Mp4Writer::create(
-            &src_mp4,
-            w as u32,
-            h as u32,
-            30,
-            &MediaTags::default(),
-            &[],
-        )
-        .expect("create AV1 preview MP4");
+        let mut writer =
+            Mp4Writer::create(&src_mp4, w as u32, h as u32, 30, &MediaTags::default(), &[])
+                .expect("create AV1 preview MP4");
         writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
         writer.write_video_sample(&tu0, true).unwrap();
         writer.write_video_sample(&tu1, false).unwrap();

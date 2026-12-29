@@ -181,7 +181,11 @@ fn build_whip_sdp_offer_multitrack(
     audio_channels: usize,
 ) -> String {
     let ch = audio_channels.clamp(1, 8);
-    let audio_track_count = if tracks.audio { aud_ssrcs.len().max(1) } else { 0 };
+    let audio_track_count = if tracks.audio {
+        aud_ssrcs.len().max(1)
+    } else {
+        0
+    };
     let mut sdp = String::with_capacity(2048 + audio_track_count * 512);
     let primary_aud_ssrc = aud_ssrcs.first().copied().unwrap_or(2);
     let session_id = u64::from(vid_ssrc) * 1_000_003 + u64::from(primary_aud_ssrc);
@@ -221,7 +225,9 @@ fn build_whip_sdp_offer_multitrack(
         sdp.push_str("a=mid:0\r\n");
         sdp.push_str("a=sendonly\r\n");
         sdp.push_str("a=rtcp-mux\r\n");
-        sdp.push_str(&format!("a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"));
+        sdp.push_str(&format!(
+            "a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"
+        ));
         // 96: H.264 (RFC 6184)
         sdp.push_str("a=rtpmap:96 H264/90000\r\n");
         sdp.push_str(
@@ -269,7 +275,9 @@ fn build_whip_sdp_offer_multitrack(
             sdp.push_str(&format!("a=mid:{mid}\r\n"));
             sdp.push_str("a=sendonly\r\n");
             sdp.push_str("a=rtcp-mux\r\n");
-            sdp.push_str(&format!("a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"));
+            sdp.push_str(&format!(
+                "a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"
+            ));
             sdp.push_str(&format!("a=rtpmap:112 multiopus/48000/{ch}\r\n"));
             sdp.push_str(&format!(
                 "a=fmtp:112 minptime=10;useinbandfec=1;channel_mapping={mapping_str};num_streams={num_streams};coupled_streams={coupled_streams};maxaveragebitrate={max_multi_bps}\r\n"
@@ -291,7 +299,9 @@ fn build_whip_sdp_offer_multitrack(
             sdp.push_str(&format!("a=mid:{mid}\r\n"));
             sdp.push_str("a=sendonly\r\n");
             sdp.push_str("a=rtcp-mux\r\n");
-            sdp.push_str(&format!("a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"));
+            sdp.push_str(&format!(
+                "a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"
+            ));
             sdp.push_str("a=rtpmap:111 opus/48000/2\r\n");
             sdp.push_str(&format!(
                 "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate={max_stereo_bps}\r\n"
@@ -299,7 +309,9 @@ fn build_whip_sdp_offer_multitrack(
             sdp.push_str("a=rtpmap:0 PCMU/8000\r\n");
         }
         sdp.push_str(&format!("a=ssrc:{ssrc} cname:{session_cname}\r\n"));
-        sdp.push_str(&format!("a=ssrc:{ssrc} msid:{session_msid} audio{track_idx}\r\n"));
+        sdp.push_str(&format!(
+            "a=ssrc:{ssrc} msid:{session_msid} audio{track_idx}\r\n"
+        ));
     }
     sdp
 }
@@ -476,7 +488,9 @@ pub(crate) fn parse_whip_sdp_answer(
             if current_media == "audio" {
                 if let Some((pt_str, params)) = val.split_once(' ') {
                     if let Ok(pt) = pt_str.trim().parse::<u8>() {
-                        audio_fmtps.entry(pt).or_insert_with(|| params.trim().to_owned());
+                        audio_fmtps
+                            .entry(pt)
+                            .or_insert_with(|| params.trim().to_owned());
                     }
                 }
             }
@@ -671,8 +685,12 @@ fn split_avcc_nalus(sample: &[u8]) -> Vec<&[u8]> {
     let mut nalus = Vec::new();
     let mut off = 0usize;
     while off + 4 <= sample.len() {
-        let len = u32::from_be_bytes([sample[off], sample[off + 1], sample[off + 2], sample[off + 3]])
-            as usize;
+        let len = u32::from_be_bytes([
+            sample[off],
+            sample[off + 1],
+            sample[off + 2],
+            sample[off + 3],
+        ]) as usize;
         off += 4;
         if len == 0 || off + len > sample.len() {
             break;
@@ -721,7 +739,14 @@ pub(crate) fn packetize_h264_rtp(
     for (idx, nalu) in nalus.iter().enumerate() {
         let is_last_nalu = idx + 1 == nalus.len();
         if nalu.len() <= RTP_MAX_PAYLOAD {
-            pkts.push(build_rtp_packet(pt, is_last_nalu, *seq, ts_90khz, ssrc, nalu));
+            pkts.push(build_rtp_packet(
+                pt,
+                is_last_nalu,
+                *seq,
+                ts_90khz,
+                ssrc,
+                nalu,
+            ));
             *seq = seq.wrapping_add(1);
         } else {
             // RFC 6184 §5.8 FU-A fragmentation
@@ -1221,11 +1246,8 @@ pub(crate) fn parse_rtcp_compound(compound: &[u8]) -> RtcpFeedbackEvents {
                 // [24..28] LSR | [28..32] DLSR
                 if rc_or_fmt >= 1 && pkt.len() >= 32 {
                     let frac = pkt[12];
-                    events.rr_fraction_lost = Some(
-                        events
-                            .rr_fraction_lost
-                            .map_or(frac, |prev| prev.max(frac)),
-                    );
+                    events.rr_fraction_lost =
+                        Some(events.rr_fraction_lost.map_or(frac, |prev| prev.max(frac)));
                     let jitter = u32::from_be_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
                     events.rr_jitter_ticks = Some(
                         events
@@ -1860,10 +1882,12 @@ fn configured_whip_audio_bitrate_kbps() -> u32 {
         return 192;
     };
     for key in ["stream.audio_bitrate_kbps", "audio.track1_bitrate_kbps"] {
-        if reg.get_with_origin(key).is_ok_and(|(_, origin)| matches!(
-            origin,
-            Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
-        )) {
+        if reg.get_with_origin(key).is_ok_and(|(_, origin)| {
+            matches!(
+                origin,
+                Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+            )
+        }) {
             if let Ok(value) = reg.get_int(key) {
                 return (value as u32).clamp(32, max_kbps);
             }
@@ -1990,7 +2014,9 @@ impl WhipStreamSink {
             bearer_token,
         } = endpoint
         else {
-            return Err("WhipStreamSink requires a whip://, whips://, or https:// WHIP endpoint".into());
+            return Err(
+                "WhipStreamSink requires a whip://, whips://, or https:// WHIP endpoint".into(),
+            );
         };
         let token = bearer_token
             .as_deref()
@@ -2004,8 +2030,10 @@ impl WhipStreamSink {
         let local_ufrag = random_alnum(6)?;
         let local_pwd = random_alnum(24)?;
         let ssrc_bytes = random_bytes::<8>()?;
-        let video_ssrc = u32::from_be_bytes([ssrc_bytes[0], ssrc_bytes[1], ssrc_bytes[2], ssrc_bytes[3]]).max(1);
-        let audio_ssrc = u32::from_be_bytes([ssrc_bytes[4], ssrc_bytes[5], ssrc_bytes[6], ssrc_bytes[7]]).max(2);
+        let video_ssrc =
+            u32::from_be_bytes([ssrc_bytes[0], ssrc_bytes[1], ssrc_bytes[2], ssrc_bytes[3]]).max(1);
+        let audio_ssrc =
+            u32::from_be_bytes([ssrc_bytes[4], ssrc_bytes[5], ssrc_bytes[6], ssrc_bytes[7]]).max(2);
         let requested_channels = audio_channels.clamp(1, 8);
         let offer_channels = match audio_mode {
             WhipAudioMode::Rfc7587Stereo => 2,
@@ -2098,7 +2126,8 @@ impl WhipStreamSink {
                     fallback_reason = Some(if audio_mode == WhipAudioMode::Rfc7587Stereo {
                         "stream.whip_audio_mode=rfc7587_stereo enforced; downmixing to RFC 7587 opus/48000/2".into()
                     } else {
-                        "peer selected standard RFC 7587 opus/48000/2; downmixing cleanly to stereo".into()
+                        "peer selected standard RFC 7587 opus/48000/2; downmixing cleanly to stereo"
+                            .into()
                     });
                 }
                 WhipAudioCodec::Pcmu => {
@@ -2116,7 +2145,11 @@ impl WhipStreamSink {
         };
         let negotiation = WhipNegotiationReport {
             requested_channels,
-            negotiated_channels: if sdp_ans.audio_rejected { 0 } else { negotiated_channels },
+            negotiated_channels: if sdp_ans.audio_rejected {
+                0
+            } else {
+                negotiated_channels
+            },
             negotiated_codec: negotiated_codec_label,
             used_rfc7587_retry,
             fallback_reason,
@@ -2129,8 +2162,8 @@ impl WhipStreamSink {
         } else {
             "0.0.0.0:0"
         };
-        let socket = UdpSocket::bind(bind_addr)
-            .map_err(|e| format!("Bind WHIP UDP media socket: {e}"))?;
+        let socket =
+            UdpSocket::bind(bind_addr).map_err(|e| format!("Bind WHIP UDP media socket: {e}"))?;
 
         // 1. STUN ICE connectivity check & controlling nomination.
         let tx_id = random_bytes::<12>()?;
@@ -2184,13 +2217,16 @@ impl WhipStreamSink {
             timeout,
         )?;
         let _ = socket.set_nonblocking(true);
-        let srtp_tx = SrtpContext::derive(&srtp_keys.client_write_key, &srtp_keys.client_write_salt);
-        let srtp_rx = SrtpContext::derive(&srtp_keys.server_write_key, &srtp_keys.server_write_salt);
+        let srtp_tx =
+            SrtpContext::derive(&srtp_keys.client_write_key, &srtp_keys.client_write_salt);
+        let srtp_rx =
+            SrtpContext::derive(&srtp_keys.server_write_key, &srtp_keys.server_write_salt);
 
         let multiopus_encoder = match sdp_ans.audio_codec {
-            WhipAudioCodec::MultiOpus { channels } => {
-                Some(OpusMultistreamEncoder::new(usize::from(channels), audio_bitrate_kbps))
-            }
+            WhipAudioCodec::MultiOpus { channels } => Some(OpusMultistreamEncoder::new(
+                usize::from(channels),
+                audio_bitrate_kbps,
+            )),
             _ => None,
         };
         let extra_audio_tracks: Vec<WhipExtraAudioTrack> = audio_ssrcs
@@ -2202,9 +2238,10 @@ impl WhipStreamSink {
                 ts: 0,
                 opus_encoder: OpusCeltEncoder::new(audio_bitrate_kbps),
                 multiopus_encoder: match sdp_ans.audio_codec {
-                    WhipAudioCodec::MultiOpus { channels } => {
-                        Some(OpusMultistreamEncoder::new(usize::from(channels), audio_bitrate_kbps))
-                    }
+                    WhipAudioCodec::MultiOpus { channels } => Some(OpusMultistreamEncoder::new(
+                        usize::from(channels),
+                        audio_bitrate_kbps,
+                    )),
                     _ => None,
                 },
             })
@@ -2605,7 +2642,8 @@ impl PacketSink for WhipStreamSink {
                     let packets = if let Some(ref mut multi) = self.multiopus_encoder {
                         multi.push_i16_le(&packet.bytes)?
                     } else {
-                        let stereo = downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
+                        let stereo =
+                            downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
                         self.opus_encoder.push_i16_le(&stereo)?
                     };
                     for opus_pkt in packets {
@@ -2631,7 +2669,8 @@ impl PacketSink for WhipStreamSink {
                     let pcm_slice = if self.audio_input_channels == 2 {
                         packet.bytes.as_slice()
                     } else {
-                        stereo_bytes = downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
+                        stereo_bytes =
+                            downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
                         stereo_bytes.as_slice()
                     };
                     let packets = self.opus_encoder.push_i16_le(pcm_slice)?;
@@ -2657,7 +2696,8 @@ impl PacketSink for WhipStreamSink {
                     let pcm_slice = if self.audio_input_channels == 2 {
                         packet.bytes.as_slice()
                     } else {
-                        stereo_bytes = downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
+                        stereo_bytes =
+                            downmix_pcm_i16_le_to_stereo(&packet.bytes, self.audio_input_channels);
                         stereo_bytes.as_slice()
                     };
                     // Decimate 48 kHz stereo S16LE (6 stereo frames = 24 bytes -> 1 8 kHz mono μ-law byte).
@@ -2766,7 +2806,10 @@ mod tests {
         let mk: [u8; 16] = hex("E1F97A0D3E018BE0D64FA32C06DE4139").try_into().unwrap();
         let ms: [u8; 14] = hex("0EC675AD498AFEEBB6960B3AABE6").try_into().unwrap();
         let mut tx = SrtpContext::derive(&mk, &ms);
-        assert_eq!(tx.enc_key.as_slice(), hex("C61E7A93744F39EE10734AFE3FF7A087"));
+        assert_eq!(
+            tx.enc_key.as_slice(),
+            hex("C61E7A93744F39EE10734AFE3FF7A087")
+        );
         assert_eq!(tx.salt.as_slice(), hex("30CBBC08863D8C85D49DB34A9AE1"));
         assert_eq!(
             tx.auth_key.as_slice(),
@@ -2791,8 +2834,12 @@ mod tests {
     fn p256_ecdhe_and_x509_cert_fingerprint_work() {
         let a = P256KeyPair::generate().unwrap();
         let b = P256KeyPair::generate().unwrap();
-        let s_ab = a.ecdhe_shared_secret(&b.pub_point.to_uncompressed()).unwrap();
-        let s_ba = b.ecdhe_shared_secret(&a.pub_point.to_uncompressed()).unwrap();
+        let s_ab = a
+            .ecdhe_shared_secret(&b.pub_point.to_uncompressed())
+            .unwrap();
+        let s_ba = b
+            .ecdhe_shared_secret(&a.pub_point.to_uncompressed())
+            .unwrap();
         assert_eq!(s_ab, s_ba);
         let cert = a.build_self_signed_cert_der().unwrap();
         let fp = cert_sha256_fingerprint(&cert);
@@ -2934,7 +2981,9 @@ mod tests {
                     let _ = conn.write_all(resp.as_bytes());
                 } else if text.starts_with("DELETE /whip/session-42") {
                     *saw_delete_c.lock().unwrap() = true;
-                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                 }
             }
         });
@@ -2987,7 +3036,8 @@ mod tests {
                     continue;
                 }
                 for rec in parse_dtls_records(pkt) {
-                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12 {
+                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12
+                    {
                         let hs_type = rec.payload[0];
                         let msg_seq = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
                         let body = &rec.payload[12..];
@@ -3092,7 +3142,11 @@ mod tests {
                             tx_seq_e0 += 1;
 
                             // CertificateRequest + ServerHelloDone
-                            let cr_msg = make_dtls_hs(HS_CERTIFICATE_REQUEST, tx_mseq, &[1, 64, 0, 2, 4, 3, 0, 0]);
+                            let cr_msg = make_dtls_hs(
+                                HS_CERTIFICATE_REQUEST,
+                                tx_mseq,
+                                &[1, 64, 0, 2, 4, 3, 0, 0],
+                            );
                             tx_mseq += 1;
                             transcript.extend_from_slice(&cr_msg);
                             server_flight.push(cr_msg.clone());
@@ -3116,9 +3170,13 @@ mod tests {
                         } else if hs_type == HS_CLIENT_KEY_EXCHANGE {
                             transcript.extend_from_slice(&rec.payload);
                             let plen = body[0] as usize;
-                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
-                            let (ms, ck, sk, civ, siv, skeys) =
-                                derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                            let premaster =
+                                srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                            let (ms, ck, sk, civ, siv, skeys) = derive_dtls_and_srtp_keys(
+                                &premaster,
+                                &client_random,
+                                &server_random,
+                            );
                             master_secret = ms;
                             c_key = ck;
                             s_key = sk;
@@ -3191,9 +3249,16 @@ mod tests {
         http_thread.join().unwrap();
 
         assert_eq!(*saw_auth.lock().unwrap(), "Bearer secret-whip-tok");
-        assert!(*saw_delete.lock().unwrap(), "WHIP finish() must send RFC 9725 DELETE");
+        assert!(
+            *saw_delete.lock().unwrap(),
+            "WHIP finish() must send RFC 9725 DELETE"
+        );
         let rtps = received_rtp.lock().unwrap();
-        assert!(rtps.len() >= 3, "server must decrypt STAP-A + IDR + PCMU SRTP packets, got {}", rtps.len());
+        assert!(
+            rtps.len() >= 3,
+            "server must decrypt STAP-A + IDR + PCMU SRTP packets, got {}",
+            rtps.len()
+        );
         assert_eq!(rtps[0][1] & 0x7F, 96, "first packet is H.264 STAP-A");
         assert_eq!(rtps[0][12], 0x78, "STAP-A header intact after SRTP decrypt");
         assert_eq!(rtps[1][1] & 0x7F, 96, "second packet is H.264 IDR");
@@ -3299,7 +3364,9 @@ mod tests {
                     );
                     let _ = conn.write_all(resp.as_bytes());
                 } else {
-                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                 }
             }
         });
@@ -3345,14 +3412,18 @@ mod tests {
                     continue;
                 }
                 for rec in parse_dtls_records(pkt) {
-                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12 {
+                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12
+                    {
                         let hs_type = rec.payload[0];
                         let msg_seq = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
                         let body = &rec.payload[12..];
                         if !seen_hs.insert((hs_type, msg_seq)) {
                             if hs_type == HS_CLIENT_HELLO && !server_flight.is_empty() {
                                 for msg in &server_flight {
-                                    let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, msg), peer);
+                                    let _ = udp_srv.send_to(
+                                        &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, msg),
+                                        peer,
+                                    );
                                     tx_seq_e0 += 1;
                                 }
                             }
@@ -3361,7 +3432,10 @@ mod tests {
                         if hs_type == HS_CLIENT_HELLO {
                             if !server_flight.is_empty() {
                                 for msg in &server_flight {
-                                    let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, msg), peer);
+                                    let _ = udp_srv.send_to(
+                                        &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, msg),
+                                        peer,
+                                    );
                                     tx_seq_e0 += 1;
                                 }
                                 continue;
@@ -3382,7 +3456,10 @@ mod tests {
                             tx_mseq += 1;
                             transcript.extend_from_slice(&sh_msg);
                             server_flight.push(sh_msg.clone());
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let mut cb = Vec::new();
@@ -3395,7 +3472,10 @@ mod tests {
                             tx_mseq += 1;
                             transcript.extend_from_slice(&c_msg);
                             server_flight.push(c_msg.clone());
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let mut ske = vec![3, 0x00, 0x17, 65];
@@ -3412,21 +3492,31 @@ mod tests {
                             tx_mseq += 1;
                             transcript.extend_from_slice(&ske_msg);
                             server_flight.push(ske_msg.clone());
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let shd_msg = make_dtls_hs(HS_SERVER_HELLO_DONE, tx_mseq, &[]);
                             tx_mseq += 1;
                             transcript.extend_from_slice(&shd_msg);
                             server_flight.push(shd_msg.clone());
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
                         } else if hs_type == HS_CLIENT_KEY_EXCHANGE {
                             transcript.extend_from_slice(&rec.payload);
                             let plen = body[0] as usize;
-                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
-                            let (ms, ck, sk, civ, siv, skeys) =
-                                derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                            let premaster =
+                                srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                            let (ms, ck, sk, civ, siv, skeys) = derive_dtls_and_srtp_keys(
+                                &premaster,
+                                &client_random,
+                                &server_random,
+                            );
                             master_secret = ms;
                             c_key = ck;
                             s_key = sk;
@@ -3440,7 +3530,10 @@ mod tests {
                     } else if rec.content_type == CT_HANDSHAKE && rec.epoch == 1 {
                         let pt = dtls_gcm_decrypt_record(&rec, &c_key, &c_iv).unwrap();
                         transcript.extend_from_slice(&pt);
-                        let _ = udp_srv.send_to(&encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]), peer);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]),
+                            peer,
+                        );
                         let thash: [u8; 32] = Sha256::digest(&transcript).into();
                         let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
                         let fin = make_dtls_hs(HS_FINISHED, tx_mseq, &sv);
@@ -3477,25 +3570,41 @@ mod tests {
         udp_thread.join().unwrap();
         http_thread.join().unwrap();
 
-        assert!(*saw_opus_offer.lock().unwrap(), "SDP Offer must advertise opus/48000/2");
+        assert!(
+            *saw_opus_offer.lock().unwrap(),
+            "SDP Offer must advertise opus/48000/2"
+        );
         let rtps = received_rtp.lock().unwrap();
         assert_eq!(rtps.len(), 2, "must receive two 20ms Opus SRTP packets");
         assert_eq!(rtps[0][1] & 0x7F, 111, "Opus RTP payload type 111");
         assert_eq!(rtps[1][1] & 0x7F, 111);
         let ts0 = u32::from_be_bytes([rtps[0][4], rtps[0][5], rtps[0][6], rtps[0][7]]);
         let ts1 = u32::from_be_bytes([rtps[1][4], rtps[1][5], rtps[1][6], rtps[1][7]]);
-        assert_eq!(ts1.wrapping_sub(ts0), 960, "RFC 7587 48 kHz Opus timestamp step must be 960");
-        assert_eq!(rtps[0][12], crate::media_pipeline::opus_celt::OPUS_TOC_CELT_FB_20MS_STEREO);
+        assert_eq!(
+            ts1.wrapping_sub(ts0),
+            960,
+            "RFC 7587 48 kHz Opus timestamp step must be 960"
+        );
+        assert_eq!(
+            rtps[0][12],
+            crate::media_pipeline::opus_celt::OPUS_TOC_CELT_FB_20MS_STEREO
+        );
 
         // Decode both decrypted SRTP Opus payloads with pure-Rust OpusCeltDecoder!
         let mut dec = crate::media_pipeline::opus_celt::OpusCeltDecoder::new();
-        let d0 = dec.decode_frame(&rtps[0][12..]).expect("Opus packet 0 must decode");
-        let d1 = dec.decode_frame(&rtps[1][12..]).expect("Opus packet 1 must decode");
+        let d0 = dec
+            .decode_frame(&rtps[0][12..])
+            .expect("Opus packet 0 must decode");
+        let d1 = dec
+            .decode_frame(&rtps[1][12..])
+            .expect("Opus packet 1 must decode");
         assert_eq!((d0.len(), d1.len()), (1_920, 1_920));
-        let rms: f64 = (d1.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
-            / d1.len() as f64)
-            .sqrt();
-        assert!(rms > 3_000.0, "Decoded Opus stereo audio must carry strong tone energy, got RMS {rms:.1}");
+        let rms: f64 =
+            (d1.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>() / d1.len() as f64).sqrt();
+        assert!(
+            rms > 3_000.0,
+            "Decoded Opus stereo audio must carry strong tone energy, got RMS {rms:.1}"
+        );
     }
 
     #[test]
@@ -3579,11 +3688,18 @@ mod tests {
 
         let mut seq = 1u16;
         let pkts = packetize_av1_rtp(&sample, None, true, 98, 90_000, 999, &mut seq, || None);
-        assert!(pkts.len() >= 4, "expected seq_hdr packet + >=3 fragmented frame packets");
+        assert!(
+            pkts.len() >= 4,
+            "expected seq_hdr packet + >=3 fragmented frame packets"
+        );
         // Packet 0: Sequence Header OBU with N=1 (new CVS), Z=0, Y=0, W=1, obu_has_size_field cleared!
         let aggr0 = pkts[0][12];
         assert_eq!(aggr0 & 0xC8, 0x08, "CVS start must set N=1, Z=0, Y=0");
-        assert_eq!(pkts[0][13], 1u8 << 3, "obu_has_size_field must be cleared per AV1 RTP spec");
+        assert_eq!(
+            pkts[0][13],
+            1u8 << 3,
+            "obu_has_size_field must be cleared per AV1 RTP spec"
+        );
         assert_eq!(&pkts[0][14..], &[0x10, 0x20, 0x30, 0x40]);
 
         // Reassemble fragmented Frame OBU across remaining packets.
@@ -3663,7 +3779,9 @@ mod tests {
         assert_eq!((ev.twcc_received, ev.twcc_total), (6, 10));
 
         let mut cc = WhipCongestionController::new(6_000);
-        let br1 = cc.apply_feedback(&ev).expect("REMB + 40% TWCC loss must reduce bitrate");
+        let br1 = cc
+            .apply_feedback(&ev)
+            .expect("REMB + 40% TWCC loss must reduce bitrate");
         assert!(br1 < 2_400 && br1 >= 1_200, "got {br1} kbps");
         // Subsequent zero-loss TWCC window recovers smoothly up to REMB ceiling.
         let healthy = RtcpFeedbackEvents {
@@ -3671,7 +3789,9 @@ mod tests {
             twcc_total: 20,
             ..Default::default()
         };
-        let br2 = cc.apply_feedback(&healthy).expect("0% loss must ramp up bitrate");
+        let br2 = cc
+            .apply_feedback(&healthy)
+            .expect("0% loss must ramp up bitrate");
         assert!(br2 > br1 && br2 <= 2_400, "got {br2} kbps");
     }
 
@@ -3946,9 +4066,13 @@ mod tests {
                         } else if hs_type == HS_CLIENT_KEY_EXCHANGE {
                             transcript.extend_from_slice(&rec.payload);
                             let plen = body[0] as usize;
-                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
-                            let (ms, ck, sk, civ, siv, skeys) =
-                                derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                            let premaster =
+                                srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                            let (ms, ck, sk, civ, siv, skeys) = derive_dtls_and_srtp_keys(
+                                &premaster,
+                                &client_random,
+                                &server_random,
+                            );
                             master_secret = ms;
                             c_key = ck;
                             s_key = sk;
@@ -3984,7 +4108,10 @@ mod tests {
         let fb = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
         let mut sink = WhipStreamSink::connect_with_codec(
             &ep,
-            StreamTracks { video: true, audio: false },
+            StreamTracks {
+                video: true,
+                audio: false,
+            },
             LiveVideoCodec::Av1,
             6_000,
             None,
@@ -3995,7 +4122,18 @@ mod tests {
         assert_eq!(sink.video_codec(), WhipVideoCodec::Av1);
 
         // Send av1C config + AV1 keyframe OBU (seq 1).
-        let av1c = vec![0x81, 0x08, 0x0C, 0x00, (1u8 << 3) | 0x02, 4, 0x0A, 0x0B, 0x0C, 0x0D];
+        let av1c = vec![
+            0x81,
+            0x08,
+            0x0C,
+            0x00,
+            (1u8 << 3) | 0x02,
+            4,
+            0x0A,
+            0x0B,
+            0x0C,
+            0x0D,
+        ];
         sink.write_packet(&Packet {
             kind: PacketKind::Config,
             pts_ms: 0,
@@ -4029,10 +4167,20 @@ mod tests {
         http_thread.join().unwrap();
 
         let guard = fb.lock().unwrap();
-        assert!(guard.keyframe_requested, "RTCP PLI must set keyframe_requested");
+        assert!(
+            guard.keyframe_requested,
+            "RTCP PLI must set keyframe_requested"
+        );
         assert_eq!(guard.pli_fir_count, 1);
-        assert_eq!(guard.target_bitrate_kbps, Some(1_800), "RTCP REMB must step bitrate down to 1800 kbps");
-        assert!(guard.nack_retransmits >= 1, "RTCP NACK must retransmit seq 1");
+        assert_eq!(
+            guard.target_bitrate_kbps,
+            Some(1_800),
+            "RTCP REMB must step bitrate down to 1800 kbps"
+        );
+        assert!(
+            guard.nack_retransmits >= 1,
+            "RTCP NACK must retransmit seq 1"
+        );
         let seqs = received_seqs.lock().unwrap();
         assert!(
             seqs.iter().filter(|&&s| s == 1).count() >= 2,
@@ -4133,7 +4281,10 @@ mod tests {
             m=audio 5004 UDP/TLS/RTP/SAVPF 112\r\n\
             a=rtpmap:112 multiopus/48000/8\r\n";
         let parsed = parse_whip_sdp_answer(ans_sdp, "127.0.0.1", WhipVideoCodec::H264).unwrap();
-        assert_eq!(parsed.audio_codec, WhipAudioCodec::MultiOpus { channels: 8 });
+        assert_eq!(
+            parsed.audio_codec,
+            WhipAudioCodec::MultiOpus { channels: 8 }
+        );
         assert_eq!(parsed.audio_pt, 112);
 
         // 3. Multistream Opus 6-ch (5.1) and 8-ch (7.1) encode + decode roundtrip.
@@ -4153,7 +4304,10 @@ mod tests {
             let decoded = dec.decode_frame(&pkt).unwrap();
             assert_eq!(decoded.len(), pcm.len());
             let energy: f64 = decoded.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-            assert!(energy > 1e8, "{channels}-ch multistream Opus must reconstruct audible signal");
+            assert!(
+                energy > 1e8,
+                "{channels}-ch multistream Opus must reconstruct audible signal"
+            );
         }
     }
 
@@ -4225,9 +4379,18 @@ mod tests {
         let cert_key = P256KeyPair::generate().unwrap();
         let cert_der = cert_key.build_self_signed_cert_der().unwrap();
         let cert_lower = String::from_utf8_lossy(&cert_der).to_ascii_lowercase();
-        assert!(!cert_lower.contains("disclibrary"), "DTLS cert leaked product brand");
-        assert!(!cert_lower.contains("disc library"), "DTLS cert leaked product name");
-        assert!(!cert_lower.contains("disclib"), "DTLS cert leaked short identifier");
+        assert!(
+            !cert_lower.contains("disclibrary"),
+            "DTLS cert leaked product brand"
+        );
+        assert!(
+            !cert_lower.contains("disc library"),
+            "DTLS cert leaked product name"
+        );
+        assert!(
+            !cert_lower.contains("disclib"),
+            "DTLS cert leaked short identifier"
+        );
 
         let fp = cert_sha256_fingerprint(&cert_der);
         let offer = build_whip_sdp_offer_multitrack(
@@ -4243,8 +4406,14 @@ mod tests {
         );
         let low = offer.to_ascii_lowercase();
         assert!(offer.contains("s=-\r\n"));
-        assert!(!low.contains("disclib"), "WHIP SDP offer leaked disclib: {offer}");
-        assert!(!low.contains("disc library"), "WHIP SDP offer leaked product name: {offer}");
+        assert!(
+            !low.contains("disclib"),
+            "WHIP SDP offer leaked disclib: {offer}"
+        );
+        assert!(
+            !low.contains("disc library"),
+            "WHIP SDP offer leaked product name: {offer}"
+        );
     }
 
     #[test]
@@ -4297,7 +4466,8 @@ mod tests {
             a=ice-pwd:serverpassword1234567890\r\n\
             a=rtpmap:96 H264/90000\r\n\
             m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n";
-        let ans3 = parse_whip_sdp_answer(rejected_audio, "127.0.0.1", WhipVideoCodec::H264).unwrap();
+        let ans3 =
+            parse_whip_sdp_answer(rejected_audio, "127.0.0.1", WhipVideoCodec::H264).unwrap();
         assert!(ans3.audio_rejected);
     }
 
@@ -4344,7 +4514,8 @@ mod tests {
                             Ok(n) => {
                                 raw.extend_from_slice(&buf[..n]);
                                 if need_total.is_none() {
-                                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
                                         let head = String::from_utf8_lossy(&raw[..sep]);
                                         let cl = head
                                             .split("\r\n")
@@ -4390,7 +4561,9 @@ mod tests {
                         );
                         let _ = conn.write_all(resp.as_bytes());
                     } else if req.starts_with("DELETE ") {
-                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                         break;
                     }
                 }
@@ -4423,7 +4596,8 @@ mod tests {
                 if is_stun_packet(pkt) {
                     let mut tx_id = [0u8; 12];
                     tx_id.copy_from_slice(&pkt[8..20]);
-                    let _ = udp_srv.send_to(&build_stun_binding_response(&tx_id, peer, srv_pwd), peer);
+                    let _ =
+                        udp_srv.send_to(&build_stun_binding_response(&tx_id, peer, srv_pwd), peer);
                     continue;
                 }
                 if (pkt[0] & 0xC0) == 0x80 && !is_rtcp_packet(pkt) {
@@ -4437,7 +4611,8 @@ mod tests {
                     continue;
                 }
                 for rec in parse_dtls_records(pkt) {
-                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12 {
+                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12
+                    {
                         let hs = rec.payload[0];
                         let body = &rec.payload[12..];
                         if hs == HS_CLIENT_HELLO {
@@ -4456,7 +4631,10 @@ mod tests {
                             let sh_msg = make_dtls_hs(HS_SERVER_HELLO, tx_mseq, &sh);
                             tx_mseq += 1;
                             transcript.extend_from_slice(&sh_msg);
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let mut cb = Vec::new();
@@ -4468,7 +4646,10 @@ mod tests {
                             let c_msg = make_dtls_hs(HS_CERTIFICATE, tx_mseq, &cb);
                             tx_mseq += 1;
                             transcript.extend_from_slice(&c_msg);
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let mut ske = vec![3, 0x00, 0x17, 65];
@@ -4484,39 +4665,62 @@ mod tests {
                             let ske_msg = make_dtls_hs(HS_SERVER_KEY_EXCHANGE, tx_mseq, &ske);
                             tx_mseq += 1;
                             transcript.extend_from_slice(&ske_msg);
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
-                            let cr_msg = make_dtls_hs(HS_CERTIFICATE_REQUEST, tx_mseq, &[1, 64, 0, 2, 4, 3, 0, 0]);
+                            let cr_msg = make_dtls_hs(
+                                HS_CERTIFICATE_REQUEST,
+                                tx_mseq,
+                                &[1, 64, 0, 2, 4, 3, 0, 0],
+                            );
                             tx_mseq += 1;
                             transcript.extend_from_slice(&cr_msg);
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cr_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cr_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
 
                             let shd_msg = make_dtls_hs(HS_SERVER_HELLO_DONE, tx_mseq, &[]);
                             tx_mseq += 1;
                             transcript.extend_from_slice(&shd_msg);
-                            let _ = udp_srv.send_to(&encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg), peer);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg),
+                                peer,
+                            );
                             tx_seq_e0 += 1;
                         } else if hs == HS_CERTIFICATE || hs == HS_CERTIFICATE_VERIFY {
                             transcript.extend_from_slice(&rec.payload);
                         } else if hs == HS_CLIENT_KEY_EXCHANGE {
                             transcript.extend_from_slice(&rec.payload);
                             let plen = body[0] as usize;
-                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
-                            let (ms, ck, sk, civ, siv, skeys) =
-                                derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                            let premaster =
+                                srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                            let (ms, ck, sk, civ, siv, skeys) = derive_dtls_and_srtp_keys(
+                                &premaster,
+                                &client_random,
+                                &server_random,
+                            );
                             master_secret = ms;
                             c_key = ck;
                             s_key = sk;
                             c_iv = civ;
                             s_iv = siv;
-                            srtp_rx = Some(SrtpContext::derive(&skeys.client_write_key, &skeys.client_write_salt));
+                            srtp_rx = Some(SrtpContext::derive(
+                                &skeys.client_write_key,
+                                &skeys.client_write_salt,
+                            ));
                         }
                     } else if rec.content_type == CT_HANDSHAKE && rec.epoch == 1 {
                         let pt = dtls_gcm_decrypt_record(&rec, &c_key, &c_iv).unwrap();
                         transcript.extend_from_slice(&pt);
-                        let _ = udp_srv.send_to(&encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]), peer);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]),
+                            peer,
+                        );
                         let thash: [u8; 32] = Sha256::digest(&transcript).into();
                         let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
                         let fin = make_dtls_hs(HS_FINISHED, tx_mseq, &sv);
@@ -4548,7 +4752,10 @@ mod tests {
         assert_eq!(report.requested_channels, 8);
         assert_eq!(report.negotiated_channels, 2);
         assert_eq!(report.negotiated_codec, "opus/48000/2");
-        assert!(report.used_rfc7587_retry, "must retry with strict RFC 7587 after HTTP 406");
+        assert!(
+            report.used_rfc7587_retry,
+            "must retry with strict RFC 7587 after HTTP 406"
+        );
         assert!(report.fallback_reason.is_some());
         assert_eq!(report.etag.as_deref(), Some("\"v1\""));
         assert_eq!(*post_count.lock().unwrap(), 2);
@@ -4834,8 +5041,11 @@ pub(crate) fn spawn_test_whip_loopback_server(
                         );
                         tx_seq_e0 += 1;
 
-                        let cr_msg =
-                            make_dtls_hs(HS_CERTIFICATE_REQUEST, tx_mseq, &[1, 64, 0, 2, 4, 3, 0, 0]);
+                        let cr_msg = make_dtls_hs(
+                            HS_CERTIFICATE_REQUEST,
+                            tx_mseq,
+                            &[1, 64, 0, 2, 4, 3, 0, 0],
+                        );
                         tx_mseq += 1;
                         transcript.extend_from_slice(&cr_msg);
                         let _ = udp_srv.send_to(

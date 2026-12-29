@@ -365,16 +365,14 @@ pub fn load_widget(relative: &str) -> Result<Value, BindingError> {
     let body = std::fs::read(&path).map_err(|error| {
         BindingError::Parse(format!("{} could not be read: {error}", path.display()))
     })?;
-    let document: Value = serde_json::from_slice(&body)
-        .map_err(|error| BindingError::Parse(error.to_string()))?;
+    let document: Value =
+        serde_json::from_slice(&body).map_err(|error| BindingError::Parse(error.to_string()))?;
     let stored = document
         .get("content_digest")
         .and_then(|value| value.as_str())
-        .ok_or_else(|| {
-            BindingError::Field {
-                field: "content_digest".to_owned(),
-                message: "the document carries no digest".to_owned(),
-            }
+        .ok_or_else(|| BindingError::Field {
+            field: "content_digest".to_owned(),
+            message: "the document carries no digest".to_owned(),
         })?;
     let computed = canonical_digest(&document);
     if stored != computed {
@@ -519,17 +517,17 @@ pub fn validate_format_and_identity(document: &Value, widget: &str) -> Result<()
             message: format!("expected {SLOT_CATALOG_ID:?}"),
         });
     }
-    if catalog.get("schema_version").and_then(|v| v.as_u64()) != Some(SLOT_CATALOG_SCHEMA_VERSION)
-    {
+    if catalog.get("schema_version").and_then(|v| v.as_u64()) != Some(SLOT_CATALOG_SCHEMA_VERSION) {
         return Err(BindingError::Field {
             field: "host_contract.slot_catalog.schema_version".to_owned(),
             message: format!("expected {SLOT_CATALOG_SCHEMA_VERSION}"),
         });
     }
     let declared_slots = sorted_str_array(catalog.get("slots"));
-    let catalog_slots = sorted_str_array(Some(&json!(
-        WIDGET_SLOT_CATALOG.iter().map(|s| s.id).collect::<Vec<_>>()
-    )));
+    let catalog_slots = sorted_str_array(Some(&json!(WIDGET_SLOT_CATALOG
+        .iter()
+        .map(|s| s.id)
+        .collect::<Vec<_>>())));
     if declared_slots != catalog_slots {
         return Err(BindingError::Slot {
             message: format!(
@@ -576,8 +574,11 @@ pub fn validate_slots(document: &Value) -> Result<(), BindingError> {
             });
         }
         let mut nesting = sorted_str_array(got.get("allowed_nesting"));
-        let mut want_nesting: Vec<String> =
-            want.allowed_nesting.iter().map(|entry| entry.to_string()).collect();
+        let mut want_nesting: Vec<String> = want
+            .allowed_nesting
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect();
         nesting.sort();
         want_nesting.sort();
         if nesting != want_nesting {
@@ -585,10 +586,7 @@ pub fn validate_slots(document: &Value) -> Result<(), BindingError> {
                 message: format!("slot {:?} allows the wrong nesting", want.id),
             });
         }
-        for (key, expected) in [
-            ("min_count", want.min_count),
-            ("max_count", want.max_count),
-        ] {
+        for (key, expected) in [("min_count", want.min_count), ("max_count", want.max_count)] {
             let found = got
                 .get(key)
                 .and_then(|value| value.as_u64())
@@ -784,13 +782,13 @@ pub fn validate_node_structure(tree: &Value) -> Result<(), BindingError> {
 pub fn validate_slot_assignment(tree: &Value) -> Result<(), BindingError> {
     fn slot_of(node: &Value) -> Result<&'static str, BindingError> {
         let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-        let slot = node
-            .get("slot")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| BindingError::Field {
-                field: format!("{id}.slot"),
-                message: "missing".to_owned(),
-            })?;
+        let slot =
+            node.get("slot")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| BindingError::Field {
+                    field: format!("{id}.slot"),
+                    message: "missing".to_owned(),
+                })?;
         Ok(match slot {
             "root" => "root",
             "content" => "content",
@@ -832,9 +830,7 @@ pub fn validate_slot_assignment(tree: &Value) -> Result<(), BindingError> {
         }
         if slot == "actions" && node_type != ACTION_NODE_TYPE {
             return Err(BindingError::Slot {
-                message: format!(
-                    "node {id:?} is not an action node, so it carries no command"
-                ),
+                message: format!("node {id:?} is not an action node, so it carries no command"),
             });
         }
         if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
@@ -928,9 +924,9 @@ pub fn validate_actions(document: &Value, actions: &[&str]) -> Result<(), Bindin
 /// carries the interoperability policy, and draws no node that names a web
 /// projection.
 pub fn validate_no_web_projection(document: &Value) -> Result<(), BindingError> {
-    let capabilities = document
-        .get("capabilities")
-        .ok_or_else(|| BindingError::WebProjection("the document carries no capabilities".to_owned()))?;
+    let capabilities = document.get("capabilities").ok_or_else(|| {
+        BindingError::WebProjection("the document carries no capabilities".to_owned())
+    })?;
     let projection = capabilities
         .get("remote_web")
         .and_then(|remote| remote.get("authorized_projection"))
@@ -986,7 +982,9 @@ pub fn validate_no_web_projection(document: &Value) -> Result<(), BindingError> 
         if node_type.contains("html") || node_type.contains("web_view") || class.contains("web") {
             return Err(BindingError::WebProjection(format!(
                 "the document draws the node {:?} through a web projection",
-                node.get("id").and_then(|value| value.as_str()).unwrap_or("?")
+                node.get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("?")
             )));
         }
         if let Some(children) = node.get("children").and_then(|value| value.as_array()) {
@@ -1019,7 +1017,10 @@ pub fn validate_contracts(document: &Value, contracts: &[&str]) -> Result<(), Bi
         .iter()
         .filter_map(|item| item.as_str().map(str::to_owned))
         .collect();
-    let mut want: Vec<String> = contracts.iter().map(|contract| (*contract).to_owned()).collect();
+    let mut want: Vec<String> = contracts
+        .iter()
+        .map(|contract| (*contract).to_owned())
+        .collect();
     let mut got = declared.clone();
     want.sort();
     got.sort();
@@ -1045,10 +1046,12 @@ pub fn validate_contracts(document: &Value, contracts: &[&str]) -> Result<(), Bi
         }
         Ok(())
     }
-    let tree = document.get("object_tree").ok_or_else(|| BindingError::Field {
-        field: "object_tree".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let tree = document
+        .get("object_tree")
+        .ok_or_else(|| BindingError::Field {
+            field: "object_tree".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     walk(tree, &mut drawn)?;
     let declared_set: BTreeSet<String> = declared.into_iter().collect();
     if drawn != declared_set {
@@ -1074,10 +1077,12 @@ pub fn validate_declaration(
     validate_format_and_identity(document, widget)?;
     validate_slots(document)?;
     validate_no_web_projection(document)?;
-    let tree = document.get("object_tree").ok_or_else(|| BindingError::Field {
-        field: "object_tree".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let tree = document
+        .get("object_tree")
+        .ok_or_else(|| BindingError::Field {
+            field: "object_tree".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     validate_node_structure(tree)?;
     validate_slot_assignment(tree)?;
     validate_actions(document, actions)?;
@@ -1399,7 +1404,12 @@ impl ScenesSurface {
                         let mut attempt = self.scenes.scenes.len() + 1;
                         loop {
                             let candidate = format!("Scene {attempt}");
-                            if !self.scenes.scenes.iter().any(|scene| scene.name == candidate) {
+                            if !self
+                                .scenes
+                                .scenes
+                                .iter()
+                                .any(|scene| scene.name == candidate)
+                            {
                                 break candidate;
                             }
                             attempt += 1;
@@ -1476,12 +1486,18 @@ impl ScenesSurface {
                         Some(scene) => (
                             scene.width,
                             scene.height,
-                            scene.layers.iter().map(|layer| layer.name.clone()).collect(),
+                            scene
+                                .layers
+                                .iter()
+                                .map(|layer| layer.name.clone())
+                                .collect(),
                         ),
-                        None => return Err(BindingError::Field {
-                            field: "studio engine".to_owned(),
-                            message: "the active scene is gone".to_owned(),
-                        }),
+                        None => {
+                            return Err(BindingError::Field {
+                                field: "studio engine".to_owned(),
+                                message: "the active scene is gone".to_owned(),
+                            })
+                        }
                     };
                 let mut attempt = 1;
                 let name = loop {
@@ -1529,12 +1545,11 @@ impl ScenesSurface {
             }
             "select_sdi_device" => {
                 let text = command_name(value)?;
-                let found = select_device(&self.sdi.devices, &text).ok_or_else(|| {
-                    BindingError::Field {
+                let found =
+                    select_device(&self.sdi.devices, &text).ok_or_else(|| BindingError::Field {
                         field: "command value".to_owned(),
                         message: format!("no input answers to {text:?}"),
-                    }
-                })?;
+                    })?;
                 self.sdi.selected = Some(found);
                 Ok(self.sdi_status())
             }
@@ -1714,26 +1729,27 @@ impl MixerSurface {
                 Ok(self.state())
             }
             "apply_compression" => {
-                let object = value.and_then(|v| v.as_object()).ok_or_else(|| {
-                    BindingError::Field {
-                        field: "command value".to_owned(),
-                        message: "the command expects a ratio and a threshold".to_owned(),
-                    }
-                })?;
-                let ratio = object.get("ratio").and_then(|v| v.as_f64()).ok_or_else(|| {
-                    BindingError::Field {
-                        field: "command value".to_owned(),
-                        message: "the compression expects a ratio".to_owned(),
-                    }
-                })?;
-                let threshold =
-                    object
-                        .get("threshold_dbfs")
-                        .and_then(|v| v.as_f64())
+                let object =
+                    value
+                        .and_then(|v| v.as_object())
                         .ok_or_else(|| BindingError::Field {
                             field: "command value".to_owned(),
-                            message: "the compression expects a threshold".to_owned(),
+                            message: "the command expects a ratio and a threshold".to_owned(),
                         })?;
+                let ratio = object
+                    .get("ratio")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| BindingError::Field {
+                        field: "command value".to_owned(),
+                        message: "the compression expects a ratio".to_owned(),
+                    })?;
+                let threshold = object
+                    .get("threshold_dbfs")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| BindingError::Field {
+                        field: "command value".to_owned(),
+                        message: "the compression expects a threshold".to_owned(),
+                    })?;
                 let candidate = MicEffects {
                     compressor_ratio: ratio as f32,
                     compressor_threshold_dbfs: (threshold * 10.0).round() as i32,
@@ -1879,8 +1895,10 @@ mod tests {
                 Some(SLOT_CATALOG_SCHEMA_VERSION)
             );
             let declared: Vec<String> = sorted_str_array(catalog.get("slots"));
-            let mut want: Vec<String> =
-                WIDGET_SLOT_CATALOG.iter().map(|slot| slot.id.to_owned()).collect();
+            let mut want: Vec<String> = WIDGET_SLOT_CATALOG
+                .iter()
+                .map(|slot| slot.id.to_owned())
+                .collect();
             want.sort();
             assert_eq!(declared, want);
         }
@@ -1922,7 +1940,8 @@ mod tests {
                 &STUDIO_MIXER_CONTRACTS[..],
             ),
         ] {
-            let validate = |drifted: &Value| validate_declaration(drifted, widget, actions, contracts);
+            let validate =
+                |drifted: &Value| validate_declaration(drifted, widget, actions, contracts);
 
             let mut drifted = document.clone();
             drifted["schema_version"] = Value::from(3);
@@ -1945,7 +1964,10 @@ mod tests {
             let mut dropped_slot = document.clone();
             dropped_slot["slots"].as_array_mut().unwrap().pop();
             let refused = validate(&dropped_slot);
-            assert!(matches!(refused, Err(BindingError::Slot { .. })), "{refused:?}");
+            assert!(
+                matches!(refused, Err(BindingError::Slot { .. })),
+                "{refused:?}"
+            );
 
             let mut widened = document.clone();
             widened["slots"][2]["max_count"] = Value::from(4);
@@ -1964,10 +1986,7 @@ mod tests {
             assert_eq!(validate_node_structure(&tree), Ok(()));
 
             let mut repeated = tree.clone();
-            let first = repeated["children"][0]["id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let first = repeated["children"][0]["id"].as_str().unwrap().to_owned();
             repeated["children"][1]["id"] = Value::from(first);
             assert!(validate_node_structure(&repeated).is_err());
 
@@ -2025,8 +2044,7 @@ mod tests {
                 .unwrap()
                 .clone();
             second["id"] = Value::from("a.second.status.surface");
-            second["stable_id"] =
-                Value::from("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+            second["stable_id"] = Value::from("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
             two_status_surfaces["children"]
                 .as_array_mut()
                 .unwrap()
@@ -2040,10 +2058,8 @@ mod tests {
                 .iter()
                 .position(|node| node.get("slot").and_then(|v| v.as_str()) == Some("actions"))
                 .unwrap();
-            non_action_in_actions["children"][actions_index]["type"] =
-                Value::from(ROOT_NODE_TYPE);
-            non_action_in_actions["children"][actions_index]["widget_class"] =
-                Value::from("group");
+            non_action_in_actions["children"][actions_index]["type"] = Value::from(ROOT_NODE_TYPE);
+            non_action_in_actions["children"][actions_index]["widget_class"] = Value::from("group");
             assert!(validate_slot_assignment(&non_action_in_actions).is_err());
 
             let mut two_roots = tree.clone();
@@ -2079,9 +2095,7 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
-                .find(|node| {
-                    node.get("slot").and_then(|v| v.as_str()) == Some("actions")
-                })
+                .find(|node| node.get("slot").and_then(|v| v.as_str()) == Some("actions"))
                 .unwrap()["properties"]["command"] = Value::from("do_it");
             assert!(validate_actions(&renamed, actions).is_err());
 
@@ -2240,7 +2254,10 @@ mod tests {
         let relative = format!("target/lane46-widget-scratch/{name}/broken.dzv3");
         fs::write(dir.join("broken.dzv3"), "{ not json").unwrap();
         let refused = load_widget(&relative);
-        assert!(matches!(refused, Err(BindingError::Parse { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Parse { .. })),
+            "{refused:?}"
+        );
 
         let good = format!("target/lane46-widget-scratch/{name}/good.dzv3");
         fs::write(
@@ -2318,33 +2335,54 @@ mod tests {
         assert_eq!(state["active"], json!("Intro"));
 
         let refused = surface.dispatch("remove_scene", Some(&json!(0)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let refused = surface.dispatch("select_scene", Some(&json!(5)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let refused = surface.dispatch("rename_scene", Some(&json!("  ")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let refused = surface.dispatch("remove_layer", Some(&json!(0)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let refused = surface.dispatch("no_such_command", None);
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]
     fn a_duplicate_scene_name_is_refused() {
         let mut surface = ScenesSurface::new();
         let refused = surface.dispatch("add_scene", Some(&json!("Untitled")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
         assert_eq!(surface.state()["scenes"], json!(1));
 
         surface
             .dispatch("add_scene", Some(&json!("Intro")))
             .expect("the scene is added");
         let refused = surface.dispatch("rename_scene", Some(&json!("Untitled")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -2369,7 +2407,10 @@ mod tests {
         assert_eq!(surface.layer_rows()[1]["name"], json!("Layer 2"));
 
         let refused = surface.dispatch("add_layer", Some(&json!("bogus")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         surface
             .dispatch("remove_layer", Some(&json!(0)))
@@ -2415,7 +2456,10 @@ mod tests {
         assert!(status.get("keyfill").is_some());
 
         let refused = surface.dispatch("select_sdi_device", Some(&json!("no-such-input")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let devices = surface.sdi().devices.len();
         if devices > 0 {
@@ -2431,7 +2475,10 @@ mod tests {
     #[test]
     fn every_scene_command_reaches_the_engine() {
         let declared = action_commands(&scenes());
-        let mut want: Vec<String> = STUDIO_SCENES_COMMANDS.iter().map(|s| s.to_string()).collect();
+        let mut want: Vec<String> = STUDIO_SCENES_COMMANDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         want.sort();
         let mut got = declared.clone();
         got.sort();
@@ -2440,17 +2487,19 @@ mod tests {
         let mut surface = ScenesSurface::new();
         assert!(surface.dispatch("select_scene", Some(&json!(0))).is_ok());
         assert!(surface.dispatch("add_scene", Some(&json!("Intro"))).is_ok());
-        assert!(surface.dispatch("rename_scene", Some(&json!("Opening"))).is_ok());
-        assert!(surface.dispatch("add_layer", Some(&json!("camera"))).is_ok());
+        assert!(surface
+            .dispatch("rename_scene", Some(&json!("Opening")))
+            .is_ok());
+        assert!(surface
+            .dispatch("add_layer", Some(&json!("camera")))
+            .is_ok());
         assert!(surface.dispatch("remove_layer", Some(&json!(0))).is_ok());
         assert!(surface.dispatch("probe_sdi", None).is_ok());
         if !surface.sdi().devices.is_empty() {
             let vendor = surface.sdi().devices[0].vendor.clone();
-            assert!(
-                surface
-                    .dispatch("select_sdi_device", Some(&json!(vendor)))
-                    .is_ok()
-            );
+            assert!(surface
+                .dispatch("select_sdi_device", Some(&json!(vendor)))
+                .is_ok());
         }
         assert!(surface.dispatch("remove_scene", Some(&json!(0))).is_ok());
         assert_eq!(surface.state()["scenes"], json!(1));
@@ -2505,7 +2554,10 @@ mod tests {
         assert_eq!(surface.mic_strip()["gain"], json!("-6.0 dB"));
 
         let refused = surface.dispatch("apply_mic_gain", Some(&json!(25.0)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
         assert_eq!(surface.mic_effects().gain_db_tenths, -60);
 
         surface
@@ -2515,7 +2567,10 @@ mod tests {
         assert_eq!(surface.mic_strip()["noise_gate"], json!("-30.0 dBFS"));
 
         let refused = surface.dispatch("apply_noise_gate", Some(&json!(5.0)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         surface
             .dispatch(
@@ -2535,10 +2590,16 @@ mod tests {
             "apply_compression",
             Some(&json!({ "ratio": 30.0, "threshold_dbfs": -12.0 })),
         );
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
 
         let refused = surface.dispatch("apply_compression", Some(&json!(4.0)));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -2564,7 +2625,10 @@ mod tests {
     fn a_silent_programme_is_not_mastered() {
         let mut surface = MixerSurface::new();
         let refused = surface.dispatch("master_loudness", None);
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
         assert_eq!(surface.loudness()["integrated"], json!("unmeasured"));
     }
 
@@ -2579,10 +2643,7 @@ mod tests {
         assert_eq!(state["channels"], json!(1));
         assert_eq!(state["layout"], json!("Mono"));
         assert_eq!(state["downmix"], json!("mono"));
-        assert_eq!(
-            surface.layout_map()["roles"],
-            json!(["Centre"])
-        );
+        assert_eq!(surface.layout_map()["roles"], json!(["Centre"]));
 
         let state = surface
             .dispatch("select_downmix", Some(&json!("stereo")))
@@ -2591,7 +2652,10 @@ mod tests {
         assert_eq!(state["downmix"], json!("stereo"));
 
         let refused = surface.dispatch("select_downmix", Some(&json!("bogus")));
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -2608,7 +2672,10 @@ mod tests {
     #[test]
     fn every_mixer_command_reaches_the_engine() {
         let declared = action_commands(&mixer());
-        let mut want: Vec<String> = STUDIO_MIXER_COMMANDS.iter().map(|s| s.to_string()).collect();
+        let mut want: Vec<String> = STUDIO_MIXER_COMMANDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         want.sort();
         let mut got = declared.clone();
         got.sort();
@@ -2616,22 +2683,33 @@ mod tests {
 
         let mut surface = MixerSurface::new();
         surface.replace_track(tone(1.0, 48_000, 0.3));
-        assert!(surface.dispatch("apply_mic_gain", Some(&json!(-6.0))).is_ok());
-        assert!(surface.dispatch("apply_noise_gate", Some(&json!(-30.0))).is_ok());
-        assert!(
-            surface
-                .dispatch(
-                    "apply_compression",
-                    Some(&json!({ "ratio": 4.0, "threshold_dbfs": -12.0 }))
-                )
-                .is_ok()
-        );
-        assert!(surface.dispatch("master_loudness", Some(&json!(-23.0))).is_ok());
-        assert!(surface.dispatch("select_downmix", Some(&json!("mono"))).is_ok());
-        assert!(surface.dispatch("apply_ducking", Some(&json!(-18.0))).is_ok());
+        assert!(surface
+            .dispatch("apply_mic_gain", Some(&json!(-6.0)))
+            .is_ok());
+        assert!(surface
+            .dispatch("apply_noise_gate", Some(&json!(-30.0)))
+            .is_ok());
+        assert!(surface
+            .dispatch(
+                "apply_compression",
+                Some(&json!({ "ratio": 4.0, "threshold_dbfs": -12.0 }))
+            )
+            .is_ok());
+        assert!(surface
+            .dispatch("master_loudness", Some(&json!(-23.0)))
+            .is_ok());
+        assert!(surface
+            .dispatch("select_downmix", Some(&json!("mono")))
+            .is_ok());
+        assert!(surface
+            .dispatch("apply_ducking", Some(&json!(-18.0)))
+            .is_ok());
 
         let refused = surface.dispatch("no_such_command", None);
-        assert!(matches!(refused, Err(BindingError::Field { .. })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(BindingError::Field { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]

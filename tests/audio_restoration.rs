@@ -7,9 +7,9 @@
 mod audio_restoration;
 
 use audio_restoration::{
-    interpolation_phases, AudioProgram, DenoiseMethod, ImpulseDetector, LevelMeasure, LIMITER_GUARD,
-    NoiseLearning, OVERSAMPLE_HALF, OVERSAMPLE_PHASES, OVERSAMPLE_WIDTH, RestorationRack,
-    RestorationSettings,
+    interpolation_phases, AudioProgram, DenoiseMethod, ImpulseDetector, LevelMeasure,
+    NoiseLearning, RestorationRack, RestorationSettings, LIMITER_GUARD, OVERSAMPLE_HALF,
+    OVERSAMPLE_PHASES, OVERSAMPLE_WIDTH,
 };
 
 const RATE: u32 = 48_000;
@@ -101,7 +101,11 @@ fn white_noise(count: usize, level: f64) -> Vec<f64> {
         samples.push(unit);
     }
     let measured = rms(&samples);
-    let scale = if measured > 0.0 { level / measured } else { 0.0 };
+    let scale = if measured > 0.0 {
+        level / measured
+    } else {
+        0.0
+    };
     samples.iter().map(|sample| sample * scale).collect()
 }
 
@@ -118,11 +122,19 @@ fn quiet_settings() -> RestorationSettings {
 
 /// Run a programme through the rack and hand back the samples and the
 /// report.
-fn run(settings: RestorationSettings, samples: Vec<f64>) -> (Vec<f64>, audio_restoration::RestorationReport) {
+fn run(
+    settings: RestorationSettings,
+    samples: Vec<f64>,
+) -> (Vec<f64>, audio_restoration::RestorationReport) {
     let mut programme = AudioProgram::mono(RATE, samples);
     let mut rack = RestorationRack::new(settings).expect("the settings must be accepted");
-    let report = rack.process(&mut programme).expect("the programme must run");
-    let output = programme.channel(0).expect("the programme carries a channel").to_vec();
+    let report = rack
+        .process(&mut programme)
+        .expect("the programme must run");
+    let output = programme
+        .channel(0)
+        .expect("the programme carries a channel")
+        .to_vec();
     (output, report)
 }
 
@@ -288,7 +300,10 @@ fn the_notch_bank_takes_the_mains_hum_out_and_keeps_the_tone() {
         change.abs() < 0.1,
         "the tone at a thousand hertz must survive the notches, it moved by {change:.4} decibels"
     );
-    assert_eq!(report.hum_notches, 3, "the bank holds one notch per harmonic");
+    assert_eq!(
+        report.hum_notches, 3,
+        "the bank holds one notch per harmonic"
+    );
     assert_eq!(
         report.hum_frequencies_hz,
         vec![60.0, 120.0, 180.0],
@@ -325,7 +340,10 @@ fn the_notch_bank_follows_the_harmonics_it_is_asked_for() {
              {attenuation:.2}"
         );
     }
-    assert_eq!(report.hum_notches, 5, "the bank holds every harmonic asked for");
+    assert_eq!(
+        report.hum_notches, 5,
+        "the bank holds every harmonic asked for"
+    );
 }
 
 #[test]
@@ -378,13 +396,11 @@ fn the_impulse_repair_finds_every_click_and_puts_the_signal_back() {
         largest < 0.01,
         "the rebuilt clicks must sit on the clean signal, the largest error was {largest}"
     );
-    let error = rms(
-        &restored
-            .iter()
-            .zip(clean.iter())
-            .map(|(restored, clean)| restored - clean)
-            .collect::<Vec<f64>>(),
-    );
+    let error = rms(&restored
+        .iter()
+        .zip(clean.iter())
+        .map(|(restored, clean)| restored - clean)
+        .collect::<Vec<f64>>());
     assert!(
         error < 0.002,
         "the rebuilt signal must sit on the clean signal, the error was {error}"
@@ -563,7 +579,9 @@ fn the_leveler_brings_the_programme_to_its_target() {
         (report.gain_db - (after - before)).abs() < 0.2,
         "the reported gain must match the level the programme moved by"
     );
-    let peak = restored.iter().fold(0.0f64, |largest, value| largest.max(value.abs()));
+    let peak = restored
+        .iter()
+        .fold(0.0f64, |largest, value| largest.max(value.abs()));
     assert!(
         20.0 * peak.log10() <= -1.0 + 1e-6,
         "the programme must stay under the peak ceiling, its peak was {}",
@@ -641,10 +659,15 @@ fn the_rack_restores_every_channel_the_same_way() {
     settings.leveler.enabled = false;
 
     let mut programme = AudioProgram::new(RATE, 2).expect("two channels");
-    programme.set_channel(0, left.clone()).expect("the first channel");
-    programme.set_channel(1, right.clone()).expect("the second channel");
+    programme
+        .set_channel(0, left.clone())
+        .expect("the first channel");
+    programme
+        .set_channel(1, right.clone())
+        .expect("the second channel");
     let mut rack = RestorationRack::new(settings.clone()).expect("the settings must be accepted");
-    rack.process(&mut programme).expect("the programme must run");
+    rack.process(&mut programme)
+        .expect("the programme must run");
 
     let restored_left = programme.channel(0).expect("the first channel").to_vec();
     let restored_right = programme.channel(1).expect("the second channel").to_vec();

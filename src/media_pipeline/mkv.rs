@@ -122,7 +122,12 @@ fn build_attachments_element(attachments: &[MkvAttachment]) -> Vec<u8> {
             continue;
         }
         let mut entry = Vec::with_capacity(att.data.len() + 96);
-        if let Some(desc) = att.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(desc) = att
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             entry.extend_from_slice(&elem_str(0x467E, desc)); // FileDescription
         }
         entry.extend_from_slice(&elem_str(0x466E, &att.file_name)); // FileName
@@ -376,7 +381,8 @@ impl MkvWriter {
                         cbody.extend_from_slice(&elem_uint(0x55B2, u64::from(*bits_per_channel)));
                     }
                     if let Some(ref rng) = colour.range {
-                        cbody.extend_from_slice(&elem_uint(0x55B9, if rng == "pc" { 2 } else { 1 }));
+                        cbody
+                            .extend_from_slice(&elem_uint(0x55B9, if rng == "pc" { 2 } else { 1 }));
                     }
                     if let Some(t) = colour_transfer_code(colour.transfer.as_deref()) {
                         cbody.extend_from_slice(&elem_uint(0x55BA, t));
@@ -433,7 +439,11 @@ impl MkvWriter {
             duration_pos,
             tracks_written: true,
             current_cluster_ts: None,
-            cluster_buf: if direct_blocks { Vec::new() } else { Vec::with_capacity(512 * 1024) },
+            cluster_buf: if direct_blocks {
+                Vec::new()
+            } else {
+                Vec::with_capacity(512 * 1024)
+            },
             direct_blocks,
             max_ts_ms: 0,
         })
@@ -481,7 +491,13 @@ impl MkvWriter {
         duration_ms: u64,
         payload: &[u8],
     ) -> R<()> {
-        self.write_timed_block(track_number, pts_ms, true, payload, Some(duration_ms.max(1)))
+        self.write_timed_block(
+            track_number,
+            pts_ms,
+            true,
+            payload,
+            Some(duration_ms.max(1)),
+        )
     }
 
     fn write_timed_block(
@@ -507,7 +523,9 @@ impl MkvWriter {
             write_ebml_id(&mut cluster, 0x1F43_B675);
             write_ebml_vint_size(&mut cluster, size + (simple.len() + timestamp.len()) as u64);
             for bytes in [&cluster[..], &timestamp, &simple, &block, payload] {
-                self.writer.write_all(bytes).map_err(|e| format!("Write Matroska block: {e}"))?;
+                self.writer
+                    .write_all(bytes)
+                    .map_err(|e| format!("Write Matroska block: {e}"))?;
             }
             self.max_ts_ms = self.max_ts_ms.max(pts_ms);
             return Ok(());
@@ -526,11 +544,16 @@ impl MkvWriter {
             self.current_cluster_ts = Some(pts_ms);
         }
         let cluster_ts = self.current_cluster_ts.unwrap();
-        let rel = (pts_ms as i64 - cluster_ts as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        let rel =
+            (pts_ms as i64 - cluster_ts as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
         let mut block = Vec::with_capacity(payload.len() + 8);
         write_vint_track_num(&mut block, track_number);
         block.extend_from_slice(&rel.to_be_bytes());
-        block.push(if keyframe && duration.is_none() { 0x80 } else { 0x00 });
+        block.push(if keyframe && duration.is_none() {
+            0x80
+        } else {
+            0x00
+        });
         block.extend_from_slice(payload);
         let elem = if let Some(ms) = duration {
             let mut group = elem_bytes(0xA1, &block);
@@ -579,7 +602,8 @@ impl MkvWriter {
                 atom.extend_from_slice(&elem_uint(0x73C4, (idx + 1) as u64)); // ChapterUID
                 atom.extend_from_slice(&elem_uint(0x91, ch.start_ms.saturating_mul(1_000_000))); // ChapterTimeStart (ns)
                 if ch.end_ms > ch.start_ms {
-                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000))); // ChapterTimeEnd (ns)
+                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000)));
+                    // ChapterTimeEnd (ns)
                 }
                 let mut disp = Vec::new();
                 let name = if ch.label.trim().is_empty() {
@@ -659,7 +683,16 @@ fn split_annexb_nals(bytes: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-fn annexb_to_length_prefixed(bytes: &[u8], is_hevc: bool) -> (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
+fn annexb_to_length_prefixed(
+    bytes: &[u8],
+    is_hevc: bool,
+) -> (
+    Vec<u8>,
+    bool,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+) {
     let mut out = Vec::with_capacity(bytes.len() + 32);
     let mut is_key = false;
     let mut sps: Option<Vec<u8>> = None;
@@ -891,7 +924,8 @@ pub fn remux_transport_to_mkv_with_chapters(
     let total_bytes = std::fs::metadata(source)
         .map_err(|e| format!("Stat {}: {e}", source.display()))?
         .len();
-    let mut head_file = File::open(source).map_err(|e| format!("Open {}: {e}", source.display()))?;
+    let mut head_file =
+        File::open(source).map_err(|e| format!("Open {}: {e}", source.display()))?;
     let probe_len = (total_bytes as usize).min(8 * 1024 * 1024);
     let mut probe_buf = vec![0u8; probe_len];
     head_file
@@ -899,8 +933,8 @@ pub fn remux_transport_to_mkv_with_chapters(
         .map_err(|e| format!("Read transport header: {e}"))?;
     drop(head_file);
 
-    let (pkt_size, pkt_prefix) = super::transport::packet_layout(&probe_buf)
-        .ok_or("Invalid MPEG transport packet sync")?;
+    let (pkt_size, pkt_prefix) =
+        super::transport::packet_layout(&probe_buf).ok_or("Invalid MPEG transport packet sync")?;
 
     // Pass 1 (bounded 8 MB head): discover PAT, PMT, stream PIDs, H.264/HEVC CodecPrivate, and first PTS.
     let mut pmt_pid: Option<u16> = None;
@@ -962,7 +996,8 @@ pub fn remux_transport_to_mkv_with_chapters(
                         if let Some(t) = pts {
                             first_pts_90k = Some(first_pts_90k.map_or(t, |cur| cur.min(t)));
                         }
-                        if kind == TsStreamKind::H264 && (avcc_sps.is_none() || avcc_pps.is_none()) {
+                        if kind == TsStreamKind::H264 && (avcc_sps.is_none() || avcc_pps.is_none())
+                        {
                             let (_, _, _, sps, pps) = annexb_to_length_prefixed(body, false);
                             if let Some(s) = sps {
                                 avcc_sps = Some(s);
@@ -1077,7 +1112,13 @@ pub fn remux_transport_to_mkv_with_chapters(
             (
                 MkvTrackKind::Audio {
                     sample_rate: 48_000,
-                    channels: if matches!(kind, TsStreamKind::Ac3 | TsStreamKind::Dts | TsStreamKind::TrueHd | TsStreamKind::Eac3) {
+                    channels: if matches!(
+                        kind,
+                        TsStreamKind::Ac3
+                            | TsStreamKind::Dts
+                            | TsStreamKind::TrueHd
+                            | TsStreamKind::Eac3
+                    ) {
                         6
                     } else {
                         2
@@ -1106,7 +1147,10 @@ pub fn remux_transport_to_mkv_with_chapters(
     let mut mkv = MkvWriter::create(output, title, &specs)?;
 
     // Pass 2 (streaming 4 MB chunks): copy every video, audio, and PGS Display Set cleanly.
-    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(source).map_err(|e| e.to_string())?);
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(source).map_err(|e| e.to_string())?,
+    );
     let mut chunk = vec![0u8; pkt_size * 20_000]; // ~3.84 MB exact packet multiple
     let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut pgs_assemblers: BTreeMap<u16, crate::pgs_subtitles::PgsAssembler> = BTreeMap::new();
@@ -1116,11 +1160,11 @@ pub fn remux_transport_to_mkv_with_chapters(
     let origin_90k = first_pts_90k.unwrap_or(0);
 
     let flush_pes = |pid: u16,
-                         pes: &[u8],
-                         mkv: &mut MkvWriter,
-                         pgs_assemblers: &mut BTreeMap<u16, crate::pgs_subtitles::PgsAssembler>,
-                         last_pts_ms: &mut BTreeMap<u16, u64>,
-                         video_frames: &mut u64|
+                     pes: &[u8],
+                     mkv: &mut MkvWriter,
+                     pgs_assemblers: &mut BTreeMap<u16, crate::pgs_subtitles::PgsAssembler>,
+                     last_pts_ms: &mut BTreeMap<u16, u64>,
+                     video_frames: &mut u64|
      -> R<()> {
         let Some(&(track_num, kind)) = pid_map.get(&pid) else {
             return Ok(());
@@ -1334,18 +1378,29 @@ pub fn remux_mp4_to_mkv(
         let tr = &tracks[idx];
         let ts_scale = u64::from(tr.timescale.max(1));
         let mut timeline = tr.presentation_timeline()?;
-        timeline.samples.sort_unstable_by_key(|sample| sample.decode_index);
+        timeline
+            .samples
+            .sort_unstable_by_key(|sample| sample.decode_index);
         let mut decode_ticks = 0u64;
         let to_ms = |ticks: u64| -> R<u64> {
-            u64::try_from(u128::from(ticks.saturating_sub(tr.media_start)) * 1000 / u128::from(ts_scale))
-                .map_err(|_| "Matroska timestamp overflow")?
-                .checked_add(tr.start_delay_ms).ok_or_else(|| "Matroska start delay overflow".into())
+            u64::try_from(
+                u128::from(ticks.saturating_sub(tr.media_start)) * 1000 / u128::from(ts_scale),
+            )
+            .map_err(|_| "Matroska timestamp overflow")?
+            .checked_add(tr.start_delay_ms)
+            .ok_or_else(|| "Matroska start delay overflow".into())
         };
         for sample in timeline.samples {
             let s = sample.decode_index;
             let dts_ms = to_ms(decode_ticks)?;
-            let delta = tr.sample_durations.get(s).copied().unwrap_or(tr.sample_delta);
-            decode_ticks = decode_ticks.checked_add(u64::from(delta)).ok_or("Decode time overflow")?;
+            let delta = tr
+                .sample_durations
+                .get(s)
+                .copied()
+                .unwrap_or(tr.sample_delta);
+            decode_ticks = decode_ticks
+                .checked_add(u64::from(delta))
+                .ok_or("Decode time overflow")?;
             if sample.pts.saturating_add(sample.duration) <= tr.media_start {
                 continue;
             }
@@ -1460,7 +1515,11 @@ fn read_vint_size_slice(buf: &[u8], pos: usize) -> Option<(Option<u64>, usize)> 
     if len > 8 || pos + len > buf.len() {
         return None;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(first & mask);
     let mut all_ones = (first & mask) == mask;
     for &b in &buf[pos + 1..pos + len] {
@@ -1496,7 +1555,11 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
             break;
         };
         let end = sz
-            .map(|s| data_start.saturating_add(s as usize).min(tracks_payload.len()))
+            .map(|s| {
+                data_start
+                    .saturating_add(s as usize)
+                    .min(tracks_payload.len())
+            })
             .unwrap_or(tracks_payload.len());
         if id == 0xAE {
             let entry = &tracks_payload[data_start..end];
@@ -1685,7 +1748,9 @@ fn parse_mkv_chapters(data: &[u8]) -> Vec<super::types::MarkerSpan> {
                             .map(|s| astart.saturating_add(s as usize).min(atom.len()))
                             .unwrap_or(atom.len());
                         match aid {
-                            0x91 => start_ms = read_ebml_uint_slice(&atom[astart..aend]) / 1_000_000,
+                            0x91 => {
+                                start_ms = read_ebml_uint_slice(&atom[astart..aend]) / 1_000_000
+                            }
                             0x92 => end_ms = read_ebml_uint_slice(&atom[astart..aend]) / 1_000_000,
                             0x80 => {
                                 let disp = &atom[astart..aend];
@@ -1771,7 +1836,11 @@ fn parse_mkv_tags(data: &[u8]) -> Vec<(String, String)> {
 }
 
 /// Read EBML VINT element ID directly from a seekable reader without loading the file.
-fn read_vint_id_from<RImpl: std::io::Read>(r: &mut RImpl, pos: &mut u64, limit: u64) -> Option<u32> {
+fn read_vint_id_from<RImpl: std::io::Read>(
+    r: &mut RImpl,
+    pos: &mut u64,
+    limit: u64,
+) -> Option<u32> {
     if *pos >= limit {
         return None;
     }
@@ -1814,7 +1883,11 @@ fn read_vint_size_from<RImpl: std::io::Read>(
     if len > 8 || *pos + (len as u64) > limit {
         return None;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(first[0] & mask);
     let mut all_ones = (first[0] & mask) == mask;
     if len > 1 {
@@ -1868,9 +1941,7 @@ pub fn stream_mkv_file(
             let Some(csz) = read_vint_size_from(&mut r, &mut pos, end) else {
                 break;
             };
-            let cend = csz
-                .map(|s| pos.saturating_add(s).min(end))
-                .unwrap_or(end);
+            let cend = csz.map(|s| pos.saturating_add(s).min(end)).unwrap_or(end);
             match cid {
                 0x1549_A966 | 0x1654_AE6B | 0x1043_A770 => {
                     let len = usize::try_from(cend.saturating_sub(pos))
@@ -1969,8 +2040,10 @@ pub fn stream_mkv_file(
                                 }
                             }
                             0xA0 => {
-                                let len = usize::try_from(bend.saturating_sub(pos))
-                                    .map_err(|_| "Matroska block group exceeds addressable memory")?;
+                                let len =
+                                    usize::try_from(bend.saturating_sub(pos)).map_err(|_| {
+                                        "Matroska block group exceeds addressable memory"
+                                    })?;
                                 let mut grp = vec![0u8; len];
                                 r.read_exact(&mut grp).map_err(|e| e.to_string())?;
                                 pos = bend;
@@ -1992,8 +2065,9 @@ pub fn stream_mkv_file(
                                         );
                                     } else if gid == 0x9B {
                                         let raw_d = read_ebml_uint_slice(&grp[gdata..gend]);
-                                        blk_dur_ms =
-                                            Some((raw_d.saturating_mul(timestamp_scale)) / 1_000_000);
+                                        blk_dur_ms = Some(
+                                            (raw_d.saturating_mul(timestamp_scale)) / 1_000_000,
+                                        );
                                     }
                                     gp = gend;
                                 }
@@ -2102,17 +2176,23 @@ fn parse_mkv_info(info: &[u8], meta: &mut MkvMetadata, duration_raw: &mut f64) {
 
 /// Read an EBML element ID from the current position of a seekable file.
 fn read_file_ebml_id(file: &mut File, limit: u64) -> R<Option<(u32, u64)>> {
-    let pos = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+    let pos = file
+        .stream_position()
+        .map_err(|e| format!("Seek MKV: {e}"))?;
     if pos >= limit {
         return Ok(None);
     }
     let mut first = [0u8; 1];
     loop {
-        let cur = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+        let cur = file
+            .stream_position()
+            .map_err(|e| format!("Seek MKV: {e}"))?;
         if cur >= limit {
             return Ok(None);
         }
-        let n = file.read(&mut first).map_err(|e| format!("Read MKV ID: {e}"))?;
+        let n = file
+            .read(&mut first)
+            .map_err(|e| format!("Read MKV ID: {e}"))?;
         if n == 0 {
             return Ok(None);
         }
@@ -2127,7 +2207,9 @@ fn read_file_ebml_id(file: &mut File, limit: u64) -> R<Option<(u32, u64)>> {
     let mut buf = [0u8; 4];
     buf[0] = first[0];
     if len > 1 {
-        let cur = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+        let cur = file
+            .stream_position()
+            .map_err(|e| format!("Seek MKV: {e}"))?;
         if cur + (len as u64 - 1) > limit {
             return Ok(None);
         }
@@ -2138,18 +2220,26 @@ fn read_file_ebml_id(file: &mut File, limit: u64) -> R<Option<(u32, u64)>> {
     for &b in &buf[..len] {
         id = (id << 8) | u32::from(b);
     }
-    let after = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+    let after = file
+        .stream_position()
+        .map_err(|e| format!("Seek MKV: {e}"))?;
     Ok(Some((id, after)))
 }
 
 /// Read an EBML VINT size from the current position of a seekable file.
 fn read_file_ebml_size(file: &mut File, limit: u64) -> R<Option<(Option<u64>, u64)>> {
-    let pos = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+    let pos = file
+        .stream_position()
+        .map_err(|e| format!("Seek MKV: {e}"))?;
     if pos >= limit {
         return Ok(None);
     }
     let mut first = [0u8; 1];
-    if file.read(&mut first).map_err(|e| format!("Read MKV size: {e}"))? == 0 {
+    if file
+        .read(&mut first)
+        .map_err(|e| format!("Read MKV size: {e}"))?
+        == 0
+    {
         return Ok(None);
     }
     if first[0] == 0 {
@@ -2165,7 +2255,11 @@ fn read_file_ebml_size(file: &mut File, limit: u64) -> R<Option<(Option<u64>, u6
         file.read_exact(&mut buf[1..len])
             .map_err(|e| format!("Read MKV size tail: {e}"))?;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(buf[0] & mask);
     let mut all_ones = (buf[0] & mask) == mask;
     for &b in &buf[1..len] {
@@ -2174,7 +2268,9 @@ fn read_file_ebml_size(file: &mut File, limit: u64) -> R<Option<(Option<u64>, u6
             all_ones = false;
         }
     }
-    let after = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+    let after = file
+        .stream_position()
+        .map_err(|e| format!("Seek MKV: {e}"))?;
     Ok(Some((if all_ones { None } else { Some(val) }, after)))
 }
 
@@ -2188,7 +2284,8 @@ fn read_file_exact_into(
     if len > buf.capacity() {
         // The same scratch allocation is reused across clusters. Charge the
         // peak once, before accepting an element length from the container.
-        lease.resize("mkv_element", len as u64, false)
+        lease
+            .resize("mkv_element", len as u64, false)
             .map_err(|e| format!("Matroska memory budget ceiling: {e}"))?;
         buf.try_reserve_exact(len)
             .map_err(|_| format!("Cannot allocate {len} bytes for Matroska element"))?;
@@ -2210,7 +2307,8 @@ pub fn normalize_video_nal_lengths(frame: &[u8], nal_len_size: usize) -> Vec<u8>
 /// `Attachments`) by streaming the EBML structure and seeking over all
 /// `Cluster` media payloads without reading them into memory.
 pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
-    let mut file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("Stat Matroska {}: {e}", path.display()))?
@@ -2235,7 +2333,11 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
                 .map_err(|e| format!("Seek MKV top-level: {e}"))?;
             continue;
         }
-        while file.stream_position().map_err(|e| format!("Seek MKV: {e}"))? < end {
+        while file
+            .stream_position()
+            .map_err(|e| format!("Seek MKV: {e}"))?
+            < end
+        {
             let Some((cid, _)) = read_file_ebml_id(&mut file, end)? else {
                 break;
             };
@@ -2285,7 +2387,8 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
     }
 
     if duration_raw > 0.0 {
-        meta.duration_ms = (duration_raw * meta.timestamp_scale as f64 / 1_000_000.0).round() as u64;
+        meta.duration_ms =
+            (duration_raw * meta.timestamp_scale as f64 / 1_000_000.0).round() as u64;
     }
     Ok(meta)
 }
@@ -2299,7 +2402,8 @@ pub fn stream_mkv_blocks(
     path: &Path,
     mut on_block: impl FnMut(&MkvMetadata, &MkvStreamBlock<'_>) -> R<bool>,
 ) -> R<MkvMetadata> {
-    let mut file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("Stat Matroska {}: {e}", path.display()))?
@@ -2329,17 +2433,22 @@ pub fn stream_mkv_blocks(
                 .map_err(|e| format!("Seek MKV top-level: {e}"))?;
             continue;
         }
-        while !stopped && file.stream_position().map_err(|e| format!("Seek MKV: {e}"))? < end {
-            let elem_start = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+        while !stopped
+            && file
+                .stream_position()
+                .map_err(|e| format!("Seek MKV: {e}"))?
+                < end
+        {
+            let elem_start = file
+                .stream_position()
+                .map_err(|e| format!("Seek MKV: {e}"))?;
             let Some((cid, _)) = read_file_ebml_id(&mut file, end)? else {
                 break;
             };
             let Some((csz, cdata)) = read_file_ebml_size(&mut file, end)? else {
                 break;
             };
-            let cend = csz
-                .map(|s| cdata.saturating_add(s).min(end))
-                .unwrap_or(end);
+            let cend = csz.map(|s| cdata.saturating_add(s).min(end)).unwrap_or(end);
             match cid {
                 0x1549_A966 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
@@ -2371,9 +2480,14 @@ pub fn stream_mkv_blocks(
                     let cluster_limit = cend;
                     let mut cluster_ts_ms = 0u64;
                     while !stopped
-                        && file.stream_position().map_err(|e| format!("Seek MKV: {e}"))? < cluster_limit
+                        && file
+                            .stream_position()
+                            .map_err(|e| format!("Seek MKV: {e}"))?
+                            < cluster_limit
                     {
-                        let child_pos = file.stream_position().map_err(|e| format!("Seek MKV: {e}"))?;
+                        let child_pos = file
+                            .stream_position()
+                            .map_err(|e| format!("Seek MKV: {e}"))?;
                         let Some((bid, _)) = read_file_ebml_id(&mut file, cluster_limit)? else {
                             break;
                         };
@@ -2382,7 +2496,8 @@ pub fn stream_mkv_blocks(
                                 .map_err(|e| format!("Rewind MKV unknown cluster: {e}"))?;
                             break;
                         }
-                        let Some((bsz, bdata)) = read_file_ebml_size(&mut file, cluster_limit)? else {
+                        let Some((bsz, bdata)) = read_file_ebml_size(&mut file, cluster_limit)?
+                        else {
                             break;
                         };
                         let Some(bsz_val) = bsz else {
@@ -2392,14 +2507,25 @@ pub fn stream_mkv_blocks(
                         let blen = (bend.saturating_sub(bdata)) as usize;
                         match bid {
                             0xE7 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
+                                read_file_exact_into(
+                                    &mut file,
+                                    blen,
+                                    &mut scratch,
+                                    &mut scratch_lease,
+                                )?;
                                 let raw_ts = read_ebml_uint_slice(&scratch);
                                 cluster_ts_ms =
                                     raw_ts.saturating_mul(meta.timestamp_scale) / 1_000_000;
                             }
                             0xA3 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
-                                if let Some((tn, rel, flags, frames)) = parse_block_frames(&scratch) {
+                                read_file_exact_into(
+                                    &mut file,
+                                    blen,
+                                    &mut scratch,
+                                    &mut scratch_lease,
+                                )?;
+                                if let Some((tn, rel, flags, frames)) = parse_block_frames(&scratch)
+                                {
                                     let scaled_rel =
                                         (rel as i64 * meta.timestamp_scale as i64) / 1_000_000;
                                     let pts_ms = (cluster_ts_ms as i64 + scaled_rel).max(0) as u64;
@@ -2417,7 +2543,12 @@ pub fn stream_mkv_blocks(
                                 }
                             }
                             0xA0 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
+                                read_file_exact_into(
+                                    &mut file,
+                                    blen,
+                                    &mut scratch,
+                                    &mut scratch_lease,
+                                )?;
                                 let mut block_slice: Option<&[u8]> = None;
                                 let mut dur_ms: Option<u64> = None;
                                 let mut has_ref = false;
@@ -2548,7 +2679,11 @@ pub fn remux_mkv_to_mp4(
     for tr in demuxed.tracks.iter().filter(|t| t.track_type == 2) {
         if tr.codec_id == "A_AC3" {
             let idx = writer.add_audio(mp4::AudioTrackSpec::ac3(
-                if tr.name.is_empty() { "Dolby Digital" } else { &tr.name },
+                if tr.name.is_empty() {
+                    "Dolby Digital"
+                } else {
+                    &tr.name
+                },
                 tr.language,
                 tr.sample_rate.max(1),
                 tr.channels.max(1),
@@ -2821,7 +2956,9 @@ pub fn unlace_vorbis_headers(private: &[u8]) -> Result<[Vec<u8>; 3], String> {
         *slot = total;
     }
     let end0 = pos.checked_add(lens[0]).ok_or("Vorbis header 0 overflow")?;
-    let end1 = end0.checked_add(lens[1]).ok_or("Vorbis header 1 overflow")?;
+    let end1 = end0
+        .checked_add(lens[1])
+        .ok_or("Vorbis header 1 overflow")?;
     if end1 >= private.len() {
         return Err("Truncated Matroska A_VORBIS header packets".into());
     }
@@ -3706,15 +3843,16 @@ fn extract_mkv_video_filtered(
                                 !has_ref
                             };
                             for (idx, raw_frame) in frames.into_iter().enumerate() {
-                                let next_extracted =
-                                    match extracted_bytes.checked_add(raw_frame.len()) {
-                                        Some(v) => v,
-                                        None => {
-                                            budget_err =
-                                                Some("Matroska preview: packet size overflow".into());
-                                            return;
-                                        }
-                                    };
+                                let next_extracted = match extracted_bytes
+                                    .checked_add(raw_frame.len())
+                                {
+                                    Some(v) => v,
+                                    None => {
+                                        budget_err =
+                                            Some("Matroska preview: packet size overflow".into());
+                                        return;
+                                    }
+                                };
                                 if let Err(err) = checked_mkv_budget(
                                     next_extracted,
                                     resident_with_container,
@@ -3854,7 +3992,11 @@ pub struct MkvVideoStreamIndex {
     pub packets: Vec<MkvVideoPacketIndex>,
 }
 
-fn check_mkv_budget(needed_bytes: u64, max_bytes: Option<u64>, context: &str) -> Result<(), String> {
+fn check_mkv_budget(
+    needed_bytes: u64,
+    max_bytes: Option<u64>,
+    context: &str,
+) -> Result<(), String> {
     if let Some(limit) = max_bytes {
         if needed_bytes > limit {
             return Err(format!(
@@ -3865,7 +4007,11 @@ fn check_mkv_budget(needed_bytes: u64, max_bytes: Option<u64>, context: &str) ->
     Ok(())
 }
 
-fn try_alloc_mkv_bytes(len: usize, max_bytes: Option<u64>, context: &str) -> Result<Vec<u8>, String> {
+fn try_alloc_mkv_bytes(
+    len: usize,
+    max_bytes: Option<u64>,
+    context: &str,
+) -> Result<Vec<u8>, String> {
     check_mkv_budget(len as u64, max_bytes, context)?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)
@@ -3933,7 +4079,11 @@ fn read_vint_raw_file(
         file.read_exact(&mut buf[1..len])
             .map_err(|e| format!("Read Matroska VINT: {e}"))?;
     }
-    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
     let mut val = u64::from(first & mask);
     for &b in &buf[1..len] {
         val = (val << 8) | u64::from(b);
@@ -4157,8 +4307,8 @@ pub fn index_mkv_video_streaming(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<Option<MkvVideoStreamIndex>, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("Cannot open Matroska source {}: {e}", path.display()))?;
+    let mut file = File::open(path)
+        .map_err(|e| format!("Cannot open Matroska source {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("Cannot stat Matroska source {}: {e}", path.display()))?
@@ -4531,8 +4681,15 @@ mod tests {
                 .expect("audio block");
         }
         // Write a Blu-ray PGS Display Set block (PCS + END)
-        mkv.write_block(3, 84, true, &[0x16, 0x00, 0x0B, 0x0F, 0x00, 0x08, 0x70, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0x00, 0x00])
-            .expect("pgs block");
+        mkv.write_block(
+            3,
+            84,
+            true,
+            &[
+                0x16, 0x00, 0x0B, 0x0F, 0x00, 0x08, 0x70, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0x00, 0x00,
+            ],
+        )
+        .expect("pgs block");
         mkv.finish(Some(210)).expect("finish mkv");
 
         let prof = profile::profile(&path).expect("profile mkv");
@@ -4589,16 +4746,24 @@ mod tests {
 
         // PAT (PID 0 -> PMT PID 0x0100)
         let mut pat = vec![0u8]; // pointer field
-        pat.extend_from_slice(&[0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0]);
+        pat.extend_from_slice(&[
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0,
+        ]);
         // PMT (PID 0x0100 -> H.264 0x1011, AC-3 0x1100 eng, Blu-ray PGS 0x1200 eng)
         let mut pmt = vec![0u8];
-        let mut sec = vec![0x02, 0xB0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, 0x00];
+        let mut sec = vec![
+            0x02, 0xB0, 0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xF0, 0x11, 0xF0, 0x00,
+        ];
         // Video 0x1B on PID 0x1011
         sec.extend_from_slice(&[0x1B, 0xF0, 0x11, 0xF0, 0x00]);
         // Audio 0x81 (AC-3) on PID 0x1100 with ISO-639-2 descriptor 'eng'
-        sec.extend_from_slice(&[0x81, 0xF1, 0x00, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00]);
+        sec.extend_from_slice(&[
+            0x81, 0xF1, 0x00, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00,
+        ]);
         // Subtitle 0x90 (HDMV PGS) on PID 0x1200 with ISO-639-2 descriptor 'eng'
-        sec.extend_from_slice(&[0x90, 0xF2, 0x00, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00]);
+        sec.extend_from_slice(&[
+            0x90, 0xF2, 0x00, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00,
+        ]);
         sec.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
         let sec_len = (sec.len() - 3) as u16;
         sec[1] = 0xB0 | ((sec_len >> 8) as u8 & 0x0F);
@@ -4610,9 +4775,8 @@ mod tests {
         ts.extend_from_slice(&make_bdav(0x0100, true, 0, &pmt));
         // Minimal Annex-B H.264 SPS + PPS + IDR frames + AC-3 + PGS Display Set
         let annexb_key = [
-            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47,
-            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
-            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47, 0, 0, 0, 1, 0x68, 0xCE,
+            0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
         ];
         for i in 0..4u64 {
             let pts = 90_000 + i * 3750;
@@ -4621,7 +4785,9 @@ mod tests {
             let apes = make_pes(0xBD, pts, &[0x0B, 0x77, 0x00, 0x00, 0x10, 0x00]);
             ts.extend_from_slice(&make_bdav(0x1100, true, i as u8, &apes));
         }
-        let pgs_ds = [0x16, 0x00, 0x0B, 0x07, 0x80, 0x04, 0x38, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0x00, 0x00];
+        let pgs_ds = [
+            0x16, 0x00, 0x0B, 0x07, 0x80, 0x04, 0x38, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0x00, 0x00,
+        ];
         let spes = make_pes(0xBD, 93_750, &pgs_ds);
         ts.extend_from_slice(&make_bdav(0x1200, true, 0, &spes));
         std::fs::write(&ts_path, &ts).unwrap();
@@ -4647,7 +4813,10 @@ mod tests {
         assert_eq!(prof.audio, "ac3");
         assert_eq!(prof.audio_tracks, 1);
         assert_eq!(prof.subtitles, 1);
-        assert_eq!(crate::media_pipeline::analysis::count_pictures(&mkv_path).unwrap(), 4);
+        assert_eq!(
+            crate::media_pipeline::analysis::count_pictures(&mkv_path).unwrap(),
+            4
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4709,10 +4878,8 @@ mod playback_tests {
 
     #[test]
     fn streaming_mkv_indexer_reads_file_exceeding_budget_and_refuses_oversized_packet() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-lib-mkv-stream-budget-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("disc-lib-mkv-stream-budget-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("stream_budget.mkv");
 
@@ -4743,7 +4910,10 @@ mod playback_tests {
         }
         writer.finish(Some(12 * 42)).expect("finish mkv");
         let file_len = std::fs::metadata(&path).unwrap().len();
-        assert!(file_len > 180 * 1024, "expected >180 KiB MKV, got {file_len}");
+        assert!(
+            file_len > 180 * 1024,
+            "expected >180 KiB MKV, got {file_len}"
+        );
 
         // Under a 64 KiB budget (smaller than total file!), streaming indexing + reading
         // frame 9 must succeed without loading the entire MKV file into memory.
@@ -4773,10 +4943,8 @@ mod playback_tests {
 
     #[test]
     fn mkv_frame_rate_reports_high_rates_without_240_fps_clamp() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-lib-mkv-high-fps-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("disc-lib-mkv-high-fps-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
 
         // 1. Declared DefaultDuration above 240 fps (300, 480, 1000 fps) must not clamp to 240.
@@ -4805,7 +4973,12 @@ mod playback_tests {
                 MkvWriter::create(&path, "High FPS Declared", &[track]).expect("create mkv");
             for i in 0..4u64 {
                 writer
-                    .write_block(1, i * 2, true, &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'])
+                    .write_block(
+                        1,
+                        i * 2,
+                        true,
+                        &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'],
+                    )
                     .expect("write frame");
             }
             writer.finish(Some(10)).expect("finish mkv");
@@ -4838,11 +5011,16 @@ mod playback_tests {
                 bits_per_channel: 10,
             },
         };
-        let mut writer =
-            MkvWriter::create(&ts_path, "High FPS Timestamp Derived", &[track]).expect("create mkv");
+        let mut writer = MkvWriter::create(&ts_path, "High FPS Timestamp Derived", &[track])
+            .expect("create mkv");
         for i in 0..6u64 {
             writer
-                .write_block(1, i * 2, true, &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'])
+                .write_block(
+                    1,
+                    i * 2,
+                    true,
+                    &[0x00, 0x00, 0x00, 0x08, b'i', b'c', b'p', b'f'],
+                )
                 .expect("write frame");
         }
         writer.finish(Some(12)).expect("finish mkv");
@@ -4850,12 +5028,20 @@ mod playback_tests {
         let streamed = index_mkv_video_streaming(&ts_path, None)
             .expect("stream index")
             .expect("video track");
-        assert_eq!(streamed.fps, (500, 1), "streaming timestamp-derived 500 fps");
+        assert_eq!(
+            streamed.fps,
+            (500, 1),
+            "streaming timestamp-derived 500 fps"
+        );
 
         let extracted = extract_mkv_video_any_within_budget(&ts_path, 0)
             .expect("extract track")
             .expect("video track");
-        assert_eq!(extracted.fps, (500, 1), "buffered timestamp-derived 500 fps");
+        assert_eq!(
+            extracted.fps,
+            (500, 1),
+            "buffered timestamp-derived 500 fps"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -119,7 +119,11 @@ fn the_chroma_key_drops_the_screen_and_keeps_the_subject() {
     // The subject is untouched and stays whole.
     assert_eq!(alpha_at(&frame, 1, 0), 255, "the subject is whole");
     assert_eq!(alpha_at(&frame, 2, 1), 255, "the subject is whole");
-    assert_eq!(colour_at(&frame, 1, 0), [200, 30, 30], "the subject keeps its colour");
+    assert_eq!(
+        colour_at(&frame, 1, 0),
+        [200, 30, 30],
+        "the subject keeps its colour"
+    );
 }
 
 /// The chroma key fades the picture back in across the band beyond the key
@@ -142,7 +146,11 @@ fn the_chroma_key_fades_the_picture_back_in_across_the_band() {
         edge > 0 && edge < 255,
         "the colour inside the band is half faded, it reads {edge}"
     );
-    assert_eq!(alpha_at(&frame, 2, 0), 255, "the colour beyond the band is whole");
+    assert_eq!(
+        alpha_at(&frame, 2, 0),
+        255,
+        "the colour beyond the band is whole"
+    );
 }
 
 /// The chroma key takes the colour that spilled into the keyed channel back.
@@ -164,12 +172,19 @@ fn the_chroma_key_takes_the_spill_back() {
     spilling.apply(&mut with).expect("the chain runs");
 
     // Without the spill the green channel stands where it was.
-    assert_eq!(colour_at(&without, 0, 0)[1], 200, "the green channel is left alone");
+    assert_eq!(
+        colour_at(&without, 0, 0)[1],
+        200,
+        "the green channel is left alone"
+    );
 
     // With the spill the green channel is taken back to the level of the
     // other two channels, which is what a green screen leaves behind.
     let taken = colour_at(&with, 0, 0);
-    assert_eq!(taken[1], 40, "the green channel is taken back to the other channels");
+    assert_eq!(
+        taken[1], 40,
+        "the green channel is taken back to the other channels"
+    );
     assert!(
         taken[1] <= taken[0].max(taken[2]),
         "the green channel does not sit above the other channels"
@@ -241,12 +256,24 @@ fn the_crop_and_pad_reshape_the_picture() {
     assert_eq!(frame.height(), 4, "the cropped picture is two pixels tall");
 
     // The border is filled with the fill colour, at full opacity.
-    assert_eq!(colour_at(&frame, 0, 0), [0, 0, 0], "the border holds the fill colour");
+    assert_eq!(
+        colour_at(&frame, 0, 0),
+        [0, 0, 0],
+        "the border holds the fill colour"
+    );
     assert_eq!(alpha_at(&frame, 0, 0), 255, "the border is whole");
 
     // The crop sits inside the border.
-    assert_eq!(colour_at(&frame, 1, 1)[0], 11, "the crop starts at the picture's own pixel");
-    assert_eq!(colour_at(&frame, 2, 2)[0], 22, "the crop ends at the picture's own pixel");
+    assert_eq!(
+        colour_at(&frame, 1, 1)[0],
+        11,
+        "the crop starts at the picture's own pixel"
+    );
+    assert_eq!(
+        colour_at(&frame, 2, 2)[0],
+        22,
+        "the crop ends at the picture's own pixel"
+    );
 
     // The border sits around the crop.
     assert_eq!(colour_at(&frame, 3, 3)[0], 0, "the border follows the crop");
@@ -268,8 +295,16 @@ fn the_crop_alone_changes_the_size_of_the_picture() {
 
     assert_eq!(frame.width(), 2, "the picture is as wide as the crop");
     assert_eq!(frame.height(), 3, "the picture is as tall as the crop");
-    assert_eq!(colour_at(&frame, 0, 0)[0], 10, "the crop keeps the picture's own pixels");
-    assert_eq!(colour_at(&frame, 1, 2)[0], 22, "the crop keeps the picture's own pixels");
+    assert_eq!(
+        colour_at(&frame, 0, 0)[0],
+        10,
+        "the crop keeps the picture's own pixels"
+    );
+    assert_eq!(
+        colour_at(&frame, 1, 2)[0],
+        22,
+        "the crop keeps the picture's own pixels"
+    );
 }
 
 /// A crop that reaches past the edge of the picture is refused.
@@ -309,7 +344,11 @@ fn the_color_correction_leaves_the_picture_as_it_is() {
         original.pixels(),
         "the correction leaves every sample where it was"
     );
-    assert_eq!(frame.to_rgba8(), original.to_rgba8(), "the picture is unchanged");
+    assert_eq!(
+        frame.to_rgba8(),
+        original.to_rgba8(),
+        "the picture is unchanged"
+    );
 }
 
 /// The colour correction moves the picture: the brightness lifts every
@@ -332,15 +371,20 @@ fn the_color_correction_moves_the_picture() {
     chain.apply(&mut brighter).expect("the chain runs");
     let grey = colour_at(&brighter, 0, 0);
     assert_eq!(grey[0], 164, "the brightness lifts the channel");
-    assert_eq!(grey[1], grey[0], "the brightness lifts every channel the same");
-    assert_eq!(grey[2], grey[0], "the brightness lifts every channel the same");
+    assert_eq!(
+        grey[1], grey[0],
+        "the brightness lifts every channel the same"
+    );
+    assert_eq!(
+        grey[2], grey[0],
+        "the brightness lifts every channel the same"
+    );
 
     // The saturation empties the picture of its colour.
     let mut grey_picture = original.clone();
     let mut chain = FilterChain::new();
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(1.0, 1.0, 0.0, 0.0, 0.0, 1.0).expect("the correction is made"),
     ));
     chain.apply(&mut grey_picture).expect("the chain runs");
     let drained = colour_at(&grey_picture, 1, 0);
@@ -351,8 +395,7 @@ fn the_color_correction_moves_the_picture() {
     let mut lifted = original.clone();
     let mut chain = FilterChain::new();
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(0.5, 1.0, 0.0, 1.0, 0.0, 1.0)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(0.5, 1.0, 0.0, 1.0, 0.0, 1.0).expect("the correction is made"),
     ));
     chain.apply(&mut lifted).expect("the chain runs");
     assert!(
@@ -376,8 +419,7 @@ fn the_color_correction_moves_the_picture() {
     let mut faded = original.clone();
     let mut chain = FilterChain::new();
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(1.0, 1.0, 0.0, 1.0, 0.0, 0.5)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(1.0, 1.0, 0.0, 1.0, 0.0, 0.5).expect("the correction is made"),
     ));
     chain.apply(&mut faded).expect("the chain runs");
     assert_eq!(alpha_at(&faded, 0, 0), 128, "the opacity fades the picture");
@@ -409,8 +451,16 @@ fn the_sharpen_filter_lifts_the_edge() {
         colour_at(&frame, 3, 0)[0]
     );
     // The flat ground far from the edge stands where it stood.
-    assert_eq!(colour_at(&frame, 0, 0)[0], 100, "the flat ground is left alone");
-    assert_eq!(colour_at(&frame, 7, 0)[0], 200, "the flat ground is left alone");
+    assert_eq!(
+        colour_at(&frame, 0, 0)[0],
+        100,
+        "the flat ground is left alone"
+    );
+    assert_eq!(
+        colour_at(&frame, 7, 0)[0],
+        200,
+        "the flat ground is left alone"
+    );
 }
 
 /// A sharpen filter with no radius, or with a threshold above the edge,
@@ -425,7 +475,11 @@ fn a_sharpen_filter_that_cannot_lift_anything_leaves_the_picture_alone() {
         SharpenSettings::new(1.0, 0, 0.0).expect("the sharpen filter is made"),
     ));
     chain.apply(&mut without_radius).expect("the chain runs");
-    assert_eq!(without_radius.pixels(), original.pixels(), "no radius changes nothing");
+    assert_eq!(
+        without_radius.pixels(),
+        original.pixels(),
+        "no radius changes nothing"
+    );
 
     let mut below_threshold = original.clone();
     let mut chain = FilterChain::new();
@@ -449,8 +503,7 @@ fn the_chain_runs_its_filters_in_order() {
     let mut chain = FilterChain::new();
     chain.push(chroma_key(1.0));
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(1.0, 1.0, 0.1, 1.0, 0.0, 1.0)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(1.0, 1.0, 0.1, 1.0, 0.0, 1.0).expect("the correction is made"),
     ));
     chain.push(Effect::Sharpen(
         SharpenSettings::new(0.5, 1, 0.0).expect("the sharpen filter is made"),
@@ -485,12 +538,16 @@ fn a_filter_that_is_bypassed_does_not_run() {
     let mut chain = FilterChain::new();
     chain.push(chroma_key(0.0));
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(1.0, 1.0, 0.1, 1.0, 0.0, 1.0)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(1.0, 1.0, 0.1, 1.0, 0.0, 1.0).expect("the correction is made"),
     ));
 
-    chain.set_enabled(0, false).expect("the filter is taken out");
-    assert!(!chain.enabled(0).expect("the filter is there"), "the filter is off");
+    chain
+        .set_enabled(0, false)
+        .expect("the filter is taken out");
+    assert!(
+        !chain.enabled(0).expect("the filter is there"),
+        "the filter is off"
+    );
 
     let mut bypassed = original.clone();
     chain.apply(&mut bypassed).expect("the chain runs");
@@ -500,7 +557,8 @@ fn a_filter_that_is_bypassed_does_not_run() {
 
     // The picture is the one the remaining filter made.
     let mut only_correction = original.clone();
-    chain.effect(1)
+    chain
+        .effect(1)
         .expect("the correction is there")
         .apply(&mut only_correction)
         .expect("the correction runs");
@@ -557,7 +615,9 @@ fn the_bounds_of_the_luma_key_can_be_moved_while_the_chain_runs() {
         "the middle grey is inside the band and is kept"
     );
 
-    chain.set(0, Parameter::LumaLow, 0.6).expect("the bound is moved");
+    chain
+        .set(0, Parameter::LumaLow, 0.6)
+        .expect("the bound is moved");
     let mut moved = original.clone();
     chain.apply(&mut moved).expect("the chain runs");
     assert_eq!(
@@ -576,11 +636,19 @@ fn the_chain_holds_as_many_filters_as_it_is_given() {
     for _ in 0..256 {
         chain.push(Effect::ColorCorrection(ColorCorrectionSettings::identity()));
     }
-    assert_eq!(chain.len(), 256, "the chain holds every filter it was given");
+    assert_eq!(
+        chain.len(),
+        256,
+        "the chain holds every filter it was given"
+    );
 
     let mut frame = original.clone();
     chain.apply(&mut frame).expect("the chain runs");
-    assert_eq!(frame.pixels(), original.pixels(), "the filters changed nothing");
+    assert_eq!(
+        frame.pixels(),
+        original.pixels(),
+        "the filters changed nothing"
+    );
 }
 
 /// The picture is held at 16-bit precision: a difference that no 8-bit
@@ -625,8 +693,7 @@ fn the_picture_keeps_the_precision_between_the_stages() {
 
     let mut chain = FilterChain::new();
     chain.push(Effect::ColorCorrection(
-        ColorCorrectionSettings::new(1.0, 1.0, 0.5, 1.0, 0.0, 1.0)
-            .expect("the correction is made"),
+        ColorCorrectionSettings::new(1.0, 1.0, 0.5, 1.0, 0.0, 1.0).expect("the correction is made"),
     ));
     chain.apply(&mut frame).expect("the chain runs");
 
@@ -634,7 +701,10 @@ fn the_picture_keeps_the_precision_between_the_stages() {
     // step of an 8-bit picture, so no 8-bit picture could have held it.
     let first = frame.pixel(0, 0).expect("the sample is there").r;
     let second = frame.pixel(1, 0).expect("the sample is there").r;
-    assert!(second > first, "the samples stayed apart: {first} and {second}");
+    assert!(
+        second > first,
+        "the samples stayed apart: {first} and {second}"
+    );
     assert!(
         second - first < 257,
         "the difference is finer than one step of an 8-bit picture: {}",
@@ -655,7 +725,11 @@ fn a_flat_picture_comes_back_from_the_sharpen_filter_unchanged() {
     ));
     chain.apply(&mut frame).expect("the chain runs");
 
-    assert_eq!(frame.pixels(), flat.pixels(), "the flat picture is unchanged");
+    assert_eq!(
+        frame.pixels(),
+        flat.pixels(),
+        "the flat picture is unchanged"
+    );
 }
 
 /// A picture that came in as 8-bit samples goes back out as the same 8-bit
@@ -689,8 +763,16 @@ fn the_image_mask_makes_the_frame_transparent() {
     ));
     chain.apply(&mut masked).expect("the chain runs");
 
-    assert_eq!(alpha_at(&masked, 0, 0), 0, "the dark part of the mask is clear");
-    assert_eq!(alpha_at(&masked, 3, 0), 255, "the bright part of the mask is whole");
+    assert_eq!(
+        alpha_at(&masked, 0, 0),
+        0,
+        "the dark part of the mask is clear"
+    );
+    assert_eq!(
+        alpha_at(&masked, 3, 0),
+        255,
+        "the bright part of the mask is whole"
+    );
 
     // The mask can be read the other way round.
     let mut inverted = frame.clone();
@@ -699,8 +781,16 @@ fn the_image_mask_makes_the_frame_transparent() {
     let mut chain = FilterChain::new();
     chain.push(Effect::ImageMask(settings));
     chain.apply(&mut inverted).expect("the chain runs");
-    assert_eq!(alpha_at(&inverted, 0, 0), 255, "the dark part of the mask is whole");
-    assert_eq!(alpha_at(&inverted, 3, 0), 0, "the bright part of the mask is clear");
+    assert_eq!(
+        alpha_at(&inverted, 0, 0),
+        255,
+        "the dark part of the mask is whole"
+    );
+    assert_eq!(
+        alpha_at(&inverted, 3, 0),
+        0,
+        "the bright part of the mask is clear"
+    );
 }
 
 /// The image mask can blend a second picture over the frame.
@@ -710,13 +800,17 @@ fn the_image_mask_can_blend_a_picture_over_the_frame() {
     let over = solid(2, 1, Rgb16::from_rgb8([0, 0, 0]));
 
     let mut blended = frame.clone();
-    let mut settings = ImageMaskSettings::new(MaskMode::Blend, over.clone(), 1.0)
-        .expect("the mask is made");
+    let mut settings =
+        ImageMaskSettings::new(MaskMode::Blend, over.clone(), 1.0).expect("the mask is made");
     settings.blend = BlendMode::Multiply;
     let mut chain = FilterChain::new();
     chain.push(Effect::ImageMask(settings));
     chain.apply(&mut blended).expect("the chain runs");
-    assert_eq!(colour_at(&blended, 0, 0)[0], 0, "the multiply blend darkens the frame");
+    assert_eq!(
+        colour_at(&blended, 0, 0)[0],
+        0,
+        "the multiply blend darkens the frame"
+    );
 
     // The picture can also replace the frame outright.
     let mut replaced = frame.clone();
@@ -748,9 +842,21 @@ fn the_scroll_moves_the_picture_across_the_frame() {
         ScrollSettings::new(2, 0, false, Rgb16::from_rgb8([0, 0, 0])).expect("the scroll is made"),
     ));
     chain.apply(&mut filled).expect("the chain runs");
-    assert_eq!(colour_at(&filled, 0, 0)[0], 0, "the side that comes into view is filled");
-    assert_eq!(colour_at(&filled, 2, 0)[0], 10, "the picture moved to the right");
-    assert_eq!(colour_at(&filled, 3, 0)[0], 20, "the picture moved to the right");
+    assert_eq!(
+        colour_at(&filled, 0, 0)[0],
+        0,
+        "the side that comes into view is filled"
+    );
+    assert_eq!(
+        colour_at(&filled, 2, 0)[0],
+        10,
+        "the picture moved to the right"
+    );
+    assert_eq!(
+        colour_at(&filled, 3, 0)[0],
+        20,
+        "the picture moved to the right"
+    );
 
     let mut wrapped = original.clone();
     let mut chain = FilterChain::new();
@@ -758,9 +864,21 @@ fn the_scroll_moves_the_picture_across_the_frame() {
         ScrollSettings::new(2, 0, true, Rgb16::default()).expect("the scroll is made"),
     ));
     chain.apply(&mut wrapped).expect("the chain runs");
-    assert_eq!(colour_at(&wrapped, 0, 0)[0], 30, "the picture wrapped around");
-    assert_eq!(colour_at(&wrapped, 1, 0)[0], 40, "the picture wrapped around");
-    assert_eq!(colour_at(&wrapped, 2, 0)[0], 10, "the picture wrapped around");
+    assert_eq!(
+        colour_at(&wrapped, 0, 0)[0],
+        30,
+        "the picture wrapped around"
+    );
+    assert_eq!(
+        colour_at(&wrapped, 1, 0)[0],
+        40,
+        "the picture wrapped around"
+    );
+    assert_eq!(
+        colour_at(&wrapped, 2, 0)[0],
+        10,
+        "the picture wrapped around"
+    );
 }
 
 /// A setting that lies outside the range a filter can work with is
@@ -833,15 +951,26 @@ fn the_filters_are_named_the_way_a_caller_stores_them() {
         "luma_key"
     );
     assert_eq!(chroma_key(0.0).label(), "Chroma key");
-    assert_eq!(chroma_key(0.0).parameters(), ChromaKeySettings::PARAMETERS.as_slice());
+    assert_eq!(
+        chroma_key(0.0).parameters(),
+        ChromaKeySettings::PARAMETERS.as_slice()
+    );
     assert_eq!(
         Parameter::parse("similarity"),
         Some(Parameter::Similarity),
         "a setting is found by its name"
     );
     assert_eq!(Parameter::parse("nothing"), None);
-    assert_eq!(chroma_key(0.0).parameters().len(), 3, "the key exposes its settings");
-    assert_eq!(Parameter::Similarity.label(), "Similarity", "a setting is shown under a name");
+    assert_eq!(
+        chroma_key(0.0).parameters().len(),
+        3,
+        "the key exposes its settings"
+    );
+    assert_eq!(
+        Parameter::Similarity.label(),
+        "Similarity",
+        "a setting is shown under a name"
+    );
     assert_eq!(Parameter::ALL.len(), 28, "the module offers every setting");
 }
 
@@ -882,7 +1011,10 @@ fn every_filter_is_named_the_way_a_caller_stores_it() {
     assert_eq!(filters.len(), names.len(), "every filter is named");
     for (filter, name) in filters.iter().zip(names.iter()) {
         assert_eq!(filter.name(), *name, "the filter is named");
-        assert!(!filter.label().is_empty(), "the filter is shown under a name");
+        assert!(
+            !filter.label().is_empty(),
+            "the filter is shown under a name"
+        );
         assert!(
             !filter.parameters().is_empty(),
             "the filter names the settings it exposes"
@@ -926,12 +1058,20 @@ fn every_blend_makes_the_picture_the_way_it_is_meant_to() {
 #[test]
 fn the_blends_and_the_modes_are_named_the_way_a_caller_stores_them() {
     for mode in BlendMode::ALL {
-        assert_eq!(BlendMode::parse(mode.name()), Some(mode), "the blend is found by its name");
+        assert_eq!(
+            BlendMode::parse(mode.name()),
+            Some(mode),
+            "the blend is found by its name"
+        );
         assert!(!mode.label().is_empty(), "the blend is shown under a name");
     }
     assert_eq!(BlendMode::parse("nothing"), None);
 
-    assert_eq!(MaskMode::ALL.len(), 2, "the module offers every way a mask is used");
+    assert_eq!(
+        MaskMode::ALL.len(),
+        2,
+        "the module offers every way a mask is used"
+    );
     for mode in MaskMode::ALL {
         assert!(!mode.name().is_empty(), "the mode is named");
         assert!(!mode.label().is_empty(), "the mode is shown under a name");
@@ -947,7 +1087,10 @@ fn a_chain_can_be_built_from_one_filter_and_asked_about_itself() {
     assert_eq!(empty.len(), 0, "a new chain holds no filter");
 
     let chain = FilterChain::with(chroma_key(0.0));
-    assert!(!chain.is_empty(), "the chain holds the filter it was built with");
+    assert!(
+        !chain.is_empty(),
+        "the chain holds the filter it was built with"
+    );
     assert_eq!(chain.len(), 1, "the chain holds one filter");
     assert_eq!(
         chain.effect(0).expect("the filter is there").name(),

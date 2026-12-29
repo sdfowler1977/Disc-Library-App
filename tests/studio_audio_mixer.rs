@@ -370,7 +370,9 @@ fn the_sidechain_hold_keeps_the_duck_closed_after_the_key_goes_quiet() {
             }),
         });
         mixer.add_track(voice_track).expect("the voice track");
-        let report = mixer.mix(&[key.clone(), voice.clone()]).expect("a mix of two tracks");
+        let report = mixer
+            .mix(&[key.clone(), voice.clone()])
+            .expect("a mix of two tracks");
         let samples = report.output.samples();
         // Measure the last quarter of the block: by then the key has been
         // silent for three quarters of a second.

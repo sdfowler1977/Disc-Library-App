@@ -294,7 +294,14 @@ pub fn destroy_proxy(proxy: P) {
 pub fn destroy_objects(display: P, objects: &[(P, u32)]) {
     for &(proxy, opcode) in objects {
         if !proxy.is_null() {
-            marshal(proxy, opcode, null(), proxy_version(proxy) as u32, 0, null_mut());
+            marshal(
+                proxy,
+                opcode,
+                null(),
+                proxy_version(proxy) as u32,
+                0,
+                null_mut(),
+            );
         }
     }
     flush(display);
@@ -509,11 +516,7 @@ pub fn xdg_surface_interface() -> *const WlInterface {
             7,
             vec![
                 (b"destroy\0", b"\0", vec![]),
-                (
-                    b"get_toplevel\0",
-                    b"n\0",
-                    vec![xdg_toplevel_interface()],
-                ),
+                (b"get_toplevel\0", b"n\0", vec![xdg_toplevel_interface()]),
                 (
                     b"get_popup\0",
                     b"n?oo\0",
@@ -607,7 +610,10 @@ pub fn fractional_scale_manager_interface() -> *const WlInterface {
                 (
                     b"get_fractional_scale\0",
                     b"no\0",
-                    vec![fractional_scale_interface(), core_interface("surface").unwrap()],
+                    vec![
+                        fractional_scale_interface(),
+                        core_interface("surface").unwrap(),
+                    ],
                 ),
             ],
             vec![],
@@ -726,7 +732,9 @@ pub struct WlSurfaceListener {
 
 #[repr(C)]
 pub struct WlOutputListener {
-    pub geometry: Option<unsafe extern "C" fn(P, P, i32, i32, i32, i32, i32, *const c_char, *const c_char, i32)>,
+    pub geometry: Option<
+        unsafe extern "C" fn(P, P, i32, i32, i32, i32, i32, *const c_char, *const c_char, i32),
+    >,
     pub mode: Option<unsafe extern "C" fn(P, P, u32, i32, i32, i32)>,
     pub done: Option<unsafe extern "C" fn(P, P)>,
     pub scale: Option<unsafe extern "C" fn(P, P, i32)>,
@@ -793,7 +801,11 @@ pub fn map_fd(fd: i32, len: usize) -> P {
     // SAFETY: fd is open and at least len bytes; null address lets the kernel
     // choose; the mapping lives until munmap_fd.
     let map = unsafe { mmap(null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
-    if map as isize == -1 { null_mut() } else { map }
+    if map as isize == -1 {
+        null_mut()
+    } else {
+        map
+    }
 }
 
 /// Unmap a previous map_fd mapping.
@@ -884,7 +896,15 @@ pub fn safe_xkb_context_unref(ctx: P) {
 /// Build a keymap from a text keymap buffer.
 pub fn safe_xkb_keymap_new_from_buffer(ctx: P, buf: &[u8]) -> P {
     // SAFETY: ctx is live; buf is valid text for buf.len() bytes.
-    unsafe { xkb_keymap_new_from_buffer(ctx, buf.as_ptr() as *const c_char, buf.len(), XKB_KEYMAP_FORMAT_TEXT_V1, 0) }
+    unsafe {
+        xkb_keymap_new_from_buffer(
+            ctx,
+            buf.as_ptr() as *const c_char,
+            buf.len(),
+            XKB_KEYMAP_FORMAT_TEXT_V1,
+            0,
+        )
+    }
 }
 /// Release a keymap.
 pub fn safe_xkb_keymap_unref(km: P) {
@@ -921,7 +941,9 @@ pub fn safe_xkb_state_update_key(st: P, key: u32, direction: i32) -> i32 {
 /// Whether a named modifier is active under `mask` (a combination of
 /// XKB_STATE_MODS_* bits). Returns false for a null state or an unknown name.
 pub fn safe_xkb_state_mod_name_is_active(st: P, name: &str, mask: u32) -> bool {
-    if st.is_null() { return false; }
+    if st.is_null() {
+        return false;
+    }
     let c = cs(name);
     // SAFETY: st is live; c is a NUL-terminated modifier name valid for the call.
     (unsafe { xkb_state_mod_name_is_active(st, c.as_ptr(), mask) }) > 0
@@ -1058,7 +1080,9 @@ pub fn probe() -> WaylandProbe {
     );
     let result = roundtrip(d);
     disconnect(d);
-    if result < 0 { return WaylandProbe::default(); }
+    if result < 0 {
+        return WaylandProbe::default();
+    }
     WaylandProbe {
         display: state.compositor,
         xdg: state.xdg,
@@ -1187,7 +1211,9 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
         registry,
         state.output_name,
         output_iface,
-        state.output_version.min(unsafe { (*output_iface).version as u32 }),
+        state
+            .output_version
+            .min(unsafe { (*output_iface).version as u32 }),
     );
     let out_listener = WlOutputListener {
         geometry: Some(dpi_output_ignore_geometry),
@@ -1214,28 +1240,50 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
                 registry,
                 state.compositor_name,
                 comp,
-                state.compositor_version.min(unsafe { (*comp).version as u32 }),
+                state
+                    .compositor_version
+                    .min(unsafe { (*comp).version as u32 }),
             );
             let surf_iface = core_interface("surface").unwrap();
             let mut surf_args = [WlArgument { n: 0 }];
             // SAFETY: compositor.create_surface (opcode 0) is a constructor;
             // the new wl_surface is created at the interface version and
             // libwayland fills the new_id slot that is returned.
-            surface = unsafe { marshal(compositor, 0, surf_iface, (*surf_iface).version as u32, 0, surf_args.as_mut_ptr()) };
+            surface = unsafe {
+                marshal(
+                    compositor,
+                    0,
+                    surf_iface,
+                    (*surf_iface).version as u32,
+                    0,
+                    surf_args.as_mut_ptr(),
+                )
+            };
             if state.have_frac && !surface.is_null() {
                 if let Some(mgr_iface) = interface_for_global("wp_fractional_scale_manager_v1") {
                     mgr = bind_global(
                         registry,
                         state.frac_name,
                         mgr_iface,
-                        state.frac_version.min(unsafe { (*mgr_iface).version as u32 }),
+                        state
+                            .frac_version
+                            .min(unsafe { (*mgr_iface).version as u32 }),
                     );
                     let fs_iface = fractional_scale_interface();
                     let mut args = [WlArgument { n: 0 }, WlArgument { o: surface }];
                     // SAFETY: get_fractional_scale (opcode 1) builds a new
                     // wp_fractional_scale_v1 bound to surface; args is a
                     // 2-element array valid for the call.
-                    frac_obj = unsafe { marshal(mgr, 1, fs_iface, (*fs_iface).version as u32, 0, args.as_mut_ptr()) };
+                    frac_obj = unsafe {
+                        marshal(
+                            mgr,
+                            1,
+                            fs_iface,
+                            (*fs_iface).version as u32,
+                            0,
+                            args.as_mut_ptr(),
+                        )
+                    };
                     static FS_LISTENER: WlFractionalScaleListener = WlFractionalScaleListener {
                         preferred_scale: Some(dpi_preferred_scale),
                     };
@@ -1314,8 +1362,10 @@ mod tests {
         disconnect(display);
         let mut wire = Vec::new();
         peer.read_to_end(&mut wire).unwrap();
-        let tail: Vec<_> = wire[wire.len() - 16..].chunks_exact(4)
-            .map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect();
+        let tail: Vec<_> = wire[wire.len() - 16..]
+            .chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+            .collect();
         assert_eq!(tail, [ids[0], 8 << 16, ids[1], (8 << 16) | 1]);
     }
 
@@ -1326,10 +1376,16 @@ mod tests {
         unsafe { std::slice::from_raw_parts(iface.events, iface.event_count as usize) }
     }
     fn msg_name(m: &WlMessage) -> String {
-        unsafe { std::ffi::CStr::from_ptr(m.name) }.to_str().unwrap().to_string()
+        unsafe { std::ffi::CStr::from_ptr(m.name) }
+            .to_str()
+            .unwrap()
+            .to_string()
     }
     fn name_str(p: *const c_char) -> String {
-        unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_string()
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_str()
+            .unwrap()
+            .to_string()
     }
 
     #[test]

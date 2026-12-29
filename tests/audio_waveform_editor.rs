@@ -21,8 +21,8 @@ fn tone(frequency: f64, frames: usize, amplitude: f64, sample_rate: u32) -> Vec<
     (0..frames)
         .map(|index| {
             (amplitude
-                * (2.0 * std::f64::consts::PI * frequency * index as f64 / sample_rate as f64).sin())
-                as f32
+                * (2.0 * std::f64::consts::PI * frequency * index as f64 / sample_rate as f64)
+                    .sin()) as f32
         })
         .collect()
 }
@@ -114,7 +114,15 @@ fn mpeg_frame(
     channel_mode: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut bytes = frame_header(version, layer, bitrate_index, rate_index, false, channel_mode).to_vec();
+    let mut bytes = frame_header(
+        version,
+        layer,
+        bitrate_index,
+        rate_index,
+        false,
+        channel_mode,
+    )
+    .to_vec();
     let length = parse_mp3_frame(&bytes, 0).expect("the frame header").length;
     bytes.resize(length, 0);
     for (index, value) in payload.iter().enumerate() {
@@ -491,7 +499,11 @@ fn a_linear_fade_runs_from_silence_to_the_full_level() {
     let part = editor.segment(0).expect("the part");
     assert_eq!(part.samples()[0], 0.0);
     assert_eq!(part.samples()[100], 1.0);
-    assert!((part.samples()[50] - 0.5).abs() < 1e-12, "{}", part.samples()[50]);
+    assert!(
+        (part.samples()[50] - 0.5).abs() < 1e-12,
+        "{}",
+        part.samples()[50]
+    );
 }
 
 #[test]
@@ -729,17 +741,23 @@ fn the_offset_of_one_channel_does_not_move_the_other() {
     for value in right.iter_mut() {
         *value += 0.3;
     }
-    let buffer =
-        AudioBuffer::from_f32(&interleave(&[left.clone(), right.clone()]), 2, RATE).expect("the block");
+    let buffer = AudioBuffer::from_f32(&interleave(&[left.clone(), right.clone()]), 2, RATE)
+        .expect("the block");
     let mut editor = WaveformEditor::new(buffer).expect("the editor");
     editor
         .remove_dc_offset(0, Region::new(0, 2400).expect("the region"))
         .expect("the removal");
     let part = editor.segment(0).expect("the part");
     let right_mean: f64 = part.samples()[1..].iter().step_by(2).sum::<f64>() / 2400.0;
-    assert!(right_mean.abs() < 1e-9, "the right channel kept {right_mean}");
+    assert!(
+        right_mean.abs() < 1e-9,
+        "the right channel kept {right_mean}"
+    );
     let left_mean: f64 = part.samples()[0..].iter().step_by(2).sum::<f64>() / 2400.0;
-    assert!(left_mean.abs() < 1e-9, "the left channel moved to {left_mean}");
+    assert!(
+        left_mean.abs() < 1e-9,
+        "the left channel moved to {left_mean}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -748,10 +766,10 @@ fn the_offset_of_one_channel_does_not_move_the_other() {
 
 #[test]
 fn a_steady_tone_measures_a_steady_loudness() {
-    let loud = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 1.0, RATE), 1, RATE)
-        .expect("the block");
-    let quiet = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
-        .expect("the block");
+    let loud =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 1.0, RATE), 1, RATE).expect("the block");
+    let quiet =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block");
     let first = measure(&loud).expect("the measurement");
     let second = measure(&quiet).expect("the measurement");
     let difference = first.integrated_lufs.expect("the loudness")
@@ -761,7 +779,10 @@ fn a_steady_tone_measures_a_steady_loudness() {
         "halving the level moved it by {difference}"
     );
     let loudness = first.integrated_lufs.expect("the loudness");
-    assert!(loudness > -10.0 && loudness < 0.0, "the loudness reads {loudness}");
+    assert!(
+        loudness > -10.0 && loudness < 0.0,
+        "the loudness reads {loudness}"
+    );
 }
 
 #[test]
@@ -785,8 +806,8 @@ fn a_tone_at_the_reference_level_reads_the_reference_loudness() {
 
 #[test]
 fn a_tone_that_is_played_in_two_channels_reads_three_units_louder() {
-    let one = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
-        .expect("the block");
+    let one =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block");
     let two = AudioBuffer::from_f32(
         &interleave(&[
             tone(1000.0, RATE as usize, 0.5, RATE),
@@ -823,7 +844,11 @@ fn a_peak_between_two_samples_is_found_where_the_samples_do_not_show_it() {
         report.true_peak_dbfs,
         report.sample_peak_dbfs
     );
-    assert!(report.sample_peak_dbfs > -1.0, "{}", report.sample_peak_dbfs);
+    assert!(
+        report.sample_peak_dbfs > -1.0,
+        "{}",
+        report.sample_peak_dbfs
+    );
 }
 
 #[test]
@@ -836,12 +861,16 @@ fn sound_that_never_repeats_measures_the_same_as_the_tone_beside_it() {
     let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
     let report = measure(&buffer).expect("the measurement");
     let clean = measure(
-        &AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block"),
+        &AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
+            .expect("the block"),
     )
     .expect("the measurement");
-    let difference =
-        report.integrated_lufs.expect("the loudness") - clean.integrated_lufs.expect("the loudness");
-    assert!(difference.abs() < 0.2, "the hiss moved the loudness by {difference}");
+    let difference = report.integrated_lufs.expect("the loudness")
+        - clean.integrated_lufs.expect("the loudness");
+    assert!(
+        difference.abs() < 0.2,
+        "the hiss moved the loudness by {difference}"
+    );
 }
 
 #[test]
@@ -894,16 +923,15 @@ fn the_loudness_is_brought_to_the_target() {
     let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
     let mut editor = WaveformEditor::new(buffer).expect("the editor");
     editor
-        .normalize_loudness(
-            0,
-            Region::new(0, RATE as u64).expect("the region"),
-            -23.0,
-        )
+        .normalize_loudness(0, Region::new(0, RATE as u64).expect("the region"), -23.0)
         .expect("the normalization");
     let part = editor.segment(0).expect("the part");
     let report = measure(part).expect("the measurement");
     let loudness = report.integrated_lufs.expect("the loudness");
-    assert!((loudness + 23.0).abs() < 0.05, "the loudness reads {loudness}");
+    assert!(
+        (loudness + 23.0).abs() < 0.05,
+        "the loudness reads {loudness}"
+    );
 }
 
 #[test]
@@ -1010,8 +1038,12 @@ fn the_parts_that_carry_sound_are_found() {
         minimum_silence_ms: 200.0,
         keep_margin_ms: 0.0,
     };
-    let regions = sound_regions(&buffer, Region::new(0, 26400).expect("the region"), &settings)
-        .expect("the regions");
+    let regions = sound_regions(
+        &buffer,
+        Region::new(0, 26400).expect("the region"),
+        &settings,
+    )
+    .expect("the regions");
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
     // The frame beside the gap carries part of the sound, so it belongs to
@@ -1034,8 +1066,12 @@ fn the_parts_a_silence_trim_keeps_are_found() {
         minimum_silence_ms: 200.0,
         keep_margin_ms: 0.0,
     };
-    let regions = kept_regions(&buffer, Region::new(0, 26400).expect("the region"), &settings)
-        .expect("the regions");
+    let regions = kept_regions(
+        &buffer,
+        Region::new(0, 26400).expect("the region"),
+        &settings,
+    )
+    .expect("the regions");
     // The gap is worth removing, so only the sound around it is kept.
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
@@ -1061,7 +1097,9 @@ fn an_edit_is_taken_back_and_put_back() {
     assert!(editor.undo());
     assert_eq!(editor.segment(0).expect("the part").frames(), 1000);
     for (index, value) in samples.iter().enumerate() {
-        assert!((editor.segment(0).expect("the part").samples()[index] - *value as f64).abs() < 1e-12);
+        assert!(
+            (editor.segment(0).expect("the part").samples()[index] - *value as f64).abs() < 1e-12
+        );
     }
     assert!(editor.redo());
     assert_eq!(editor.segment(0).expect("the part").frames(), 800);
@@ -1204,7 +1242,8 @@ fn a_reserved_header_is_refused() {
 #[test]
 fn every_frame_of_a_source_is_found() {
     let source = mpeg_source(10);
-    let frames = walk_mp3_frames(&source).expect("the frames");    assert_eq!(frames.len(), 10);
+    let frames = walk_mp3_frames(&source).expect("the frames");
+    assert_eq!(frames.len(), 10);
     assert_eq!(frames[0].offset, 0);
     assert_eq!(frames[1].offset, 417);
     assert_eq!(frames[9].offset, 417 * 9);
@@ -1215,7 +1254,8 @@ fn a_cut_takes_whole_frames() {
     let source = mpeg_source(100);
     // One frame of the source runs for about twenty-six milliseconds, so a
     // cut of a tenth of a second takes the four frames that cover it.
-    let cut = slice_mp3_frames(&source, Duration::ZERO, Duration::from_millis(100)).expect("the cut");
+    let cut =
+        slice_mp3_frames(&source, Duration::ZERO, Duration::from_millis(100)).expect("the cut");
     assert_eq!(cut.frames, 4);
     assert_eq!(cut.bytes.len(), 417 * 4);
     assert_eq!(cut.bytes[0], 0xFF);
@@ -1281,7 +1321,10 @@ fn the_container_holds_the_sound_it_was_given() {
     assert!(file.windows(4).any(|window| window == b"mdat"));
 
     let (media_start, media_end) = find_box(&file, "mdat").expect("the sound box");
-    assert_eq!(&file[media_start..media_end], buffer.to_pcm_bytes().as_slice());
+    assert_eq!(
+        &file[media_start..media_end],
+        buffer.to_pcm_bytes().as_slice()
+    );
 
     let (table_start, table_end) = find_box(&file, "stsz").expect("the table of sizes");
     let count = u32::from_be_bytes([

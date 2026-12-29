@@ -255,16 +255,8 @@ fn luma_spread(picture: &Picture) -> (u8, u8) {
 
 /// The mean colour deviation of a picture from neutral.
 fn chroma_deviation(picture: &Picture) -> u32 {
-    let du: u64 = picture
-        .cb
-        .iter()
-        .map(|&v| u64::from(v).abs_diff(128))
-        .sum();
-    let dv: u64 = picture
-        .cr
-        .iter()
-        .map(|&v| u64::from(v).abs_diff(128))
-        .sum();
+    let du: u64 = picture.cb.iter().map(|&v| u64::from(v).abs_diff(128)).sum();
+    let dv: u64 = picture.cr.iter().map(|&v| u64::from(v).abs_diff(128)).sum();
     round_div(du + dv, (picture.cb.len() + picture.cr.len()) as u64)
 }
 
@@ -282,7 +274,10 @@ fn picture_difference(left: &Picture, right: &Picture) -> u32 {
     if left.width != right.width || left.height != right.height {
         return u32::MAX;
     }
-    let dy = round_div(sum_abs_diff(&left.luma, &right.luma), left.luma.len() as u64);
+    let dy = round_div(
+        sum_abs_diff(&left.luma, &right.luma),
+        left.luma.len() as u64,
+    );
     let du = round_div(sum_abs_diff(&left.cb, &right.cb), left.cb.len() as u64);
     let dv = round_div(sum_abs_diff(&left.cr, &right.cr), left.cr.len() as u64);
     (dy + du + dv) / 3
@@ -520,7 +515,11 @@ fn comb_measurement(picture: &Picture, settings: &Settings) -> CombMeasurement {
     let area = (boundaries * width) as u64;
     let motion = round_div(cross_sum, area);
     let same = round_div(same_sum, area);
-    let ratio_percent = if motion == 0 { 0 } else { (same * 100) / motion };
+    let ratio_percent = if motion == 0 {
+        0
+    } else {
+        (same * 100) / motion
+    };
     CombMeasurement {
         motion,
         ratio_percent,
@@ -543,10 +542,15 @@ pub fn combing_runs(pictures: &[Picture], settings: &Settings) -> Vec<CombiningR
         .into_iter()
         .map(|(first, frames)| {
             let slice = &pictures[first as usize..(first + frames) as usize];
-            let measurements: Vec<CombMeasurement> =
-                slice.iter().map(|p| comb_measurement(p, settings)).collect();
+            let measurements: Vec<CombMeasurement> = slice
+                .iter()
+                .map(|p| comb_measurement(p, settings))
+                .collect();
             let ratio = round_div(
-                measurements.iter().map(|m| u64::from(m.ratio_percent)).sum(),
+                measurements
+                    .iter()
+                    .map(|m| u64::from(m.ratio_percent))
+                    .sum(),
                 measurements.len() as u64,
             );
             let motion = round_div(
@@ -647,18 +651,24 @@ fn blocking(picture: &Picture) -> BlockMeasurement {
 
 /// The runs of pictures with block edges standing out.
 pub fn blocking_runs(pictures: &[Picture], settings: &Settings) -> Vec<BlockingRun> {
-    let flags: Vec<bool> = pictures.iter().map(|p| {
-        let measurement = blocking(p);
-        measurement.ratio_percent >= settings.block_ratio_percent
-            && measurement.edge_mean >= settings.block_edge_floor
-    }).collect();
+    let flags: Vec<bool> = pictures
+        .iter()
+        .map(|p| {
+            let measurement = blocking(p);
+            measurement.ratio_percent >= settings.block_ratio_percent
+                && measurement.edge_mean >= settings.block_edge_floor
+        })
+        .collect();
     group_runs(&flags)
         .into_iter()
         .map(|(first, frames)| {
             let slice = &pictures[first as usize..(first + frames) as usize];
             let measurements: Vec<BlockMeasurement> = slice.iter().map(blocking).collect();
             let ratio = round_div(
-                measurements.iter().map(|m| u64::from(m.ratio_percent)).sum(),
+                measurements
+                    .iter()
+                    .map(|m| u64::from(m.ratio_percent))
+                    .sum(),
                 measurements.len() as u64,
             );
             let strongest = measurements
@@ -736,13 +746,12 @@ fn band_measurement(picture: &Picture, settings: &Settings) -> (u32, u32) {
     let (row_plateau, row_steps) = axis_bands(picture, settings, true);
     let (col_plateau, col_steps) = axis_bands(picture, settings, false);
     let area = (picture.width * picture.height) as u64;
-    let (plateau, steps) = if row_plateau > col_plateau
-        || (row_plateau == col_plateau && row_steps >= col_steps)
-    {
-        (row_plateau, row_steps)
-    } else {
-        (col_plateau, col_steps)
-    };
+    let (plateau, steps) =
+        if row_plateau > col_plateau || (row_plateau == col_plateau && row_steps >= col_steps) {
+            (row_plateau, row_steps)
+        } else {
+            (col_plateau, col_steps)
+        };
     (
         round_div(plateau * 100, area),
         round_div(steps * 1000, area),
@@ -762,8 +771,10 @@ pub fn banding_runs(pictures: &[Picture], settings: &Settings) -> Vec<BandingRun
         .into_iter()
         .map(|(first, frames)| {
             let slice = &pictures[first as usize..(first + frames) as usize];
-            let measurements: Vec<(u32, u32)> =
-                slice.iter().map(|p| band_measurement(p, settings)).collect();
+            let measurements: Vec<(u32, u32)> = slice
+                .iter()
+                .map(|p| band_measurement(p, settings))
+                .collect();
             let plateau = round_div(
                 measurements.iter().map(|m| u64::from(m.0)).sum(),
                 measurements.len() as u64,
@@ -1188,10 +1199,7 @@ impl Report {
     /// The one line that says what the pass found.
     pub fn receipt(&self) -> Receipt {
         if self.findings.is_empty() {
-            return Receipt::new(&format!(
-                "Scanned {} pictures: nothing found.",
-                self.frames
-            ));
+            return Receipt::new(&format!("Scanned {} pictures: nothing found.", self.frames));
         }
         let mut parts = Vec::new();
         for defect in Defect::ALL {
@@ -1294,7 +1302,10 @@ pub fn scene_starts(pictures: &[Picture], settings: &Settings) -> Vec<u32> {
         differences.iter().map(|&d| u64::from(d)).sum(),
         differences.len() as u64,
     );
-    let threshold = max(baseline.saturating_mul(settings.scene_change_percent) / 100, 16);
+    let threshold = max(
+        baseline.saturating_mul(settings.scene_change_percent) / 100,
+        16,
+    );
     let mut last = 0u32;
     for (index, &difference) in differences.iter().enumerate() {
         let boundary = index as u32 + 1;
@@ -1948,15 +1959,16 @@ fn refine(baseline: &Review, answer: &str, facts: &ReviewFacts) -> Result<Review
     let body = object(answer).ok_or("The answer carried no JSON object")?;
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
-    let fields = value
-        .as_object()
-        .ok_or("The answer is not a JSON object")?;
+    let fields = value.as_object().ok_or("The answer is not a JSON object")?;
     let mut review = baseline.clone();
     let mut applied = false;
     for (key, item) in fields {
         match key.as_str() {
             "scenes" => {
-                for entry in item.as_array().ok_or("The answer put a non-list in scenes")? {
+                for entry in item
+                    .as_array()
+                    .ok_or("The answer put a non-list in scenes")?
+                {
                     let start = entry["start"]
                         .as_u64()
                         .ok_or("The answer put a non-number in a scene start")?
@@ -1974,7 +1986,10 @@ fn refine(baseline: &Review, answer: &str, facts: &ReviewFacts) -> Result<Review
                 }
             }
             "titles" => {
-                for entry in item.as_array().ok_or("The answer put a non-list in titles")? {
+                for entry in item
+                    .as_array()
+                    .ok_or("The answer put a non-list in titles")?
+                {
                     let start = entry["start"]
                         .as_u64()
                         .ok_or("The answer put a non-number in a title card start")?
@@ -1992,7 +2007,10 @@ fn refine(baseline: &Review, answer: &str, facts: &ReviewFacts) -> Result<Review
                 }
             }
             "chapters" => {
-                for entry in item.as_array().ok_or("The answer put a non-list in chapters")? {
+                for entry in item
+                    .as_array()
+                    .ok_or("The answer put a non-list in chapters")?
+                {
                     let start = entry["start"]
                         .as_u64()
                         .ok_or("The answer put a non-number in a chapter start")?
@@ -2203,7 +2221,14 @@ mod tests {
                 }
             }
         }
-        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+        Picture::new(
+            WIDTH,
+            HEIGHT,
+            luma,
+            vec![128; AREA / 4],
+            vec![128; AREA / 4],
+        )
+        .unwrap()
     }
 
     /// An aligned picture: two bars on every row, the way progressive
@@ -2217,7 +2242,14 @@ mod tests {
                 }
             }
         }
-        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+        Picture::new(
+            WIDTH,
+            HEIGHT,
+            luma,
+            vec![128; AREA / 4],
+            vec![128; AREA / 4],
+        )
+        .unwrap()
     }
 
     /// A single bar on every row: a still interlaced picture, where the two
@@ -2231,7 +2263,14 @@ mod tests {
                 }
             }
         }
-        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+        Picture::new(
+            WIDTH,
+            HEIGHT,
+            luma,
+            vec![128; AREA / 4],
+            vec![128; AREA / 4],
+        )
+        .unwrap()
     }
 
     /// A deterministic noisy sequence: every pixel is a different value
@@ -2246,8 +2285,14 @@ mod tests {
                 *value = 16 + ((state >> 24) % 64) as u8;
             }
             pictures.push(
-                Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4])
-                    .unwrap(),
+                Picture::new(
+                    WIDTH,
+                    HEIGHT,
+                    luma,
+                    vec![128; AREA / 4],
+                    vec![128; AREA / 4],
+                )
+                .unwrap(),
             );
         }
         pictures
@@ -2265,7 +2310,14 @@ mod tests {
                     (16 + (bx % 2) * 180 + (by % 2) * 40) as u8;
             }
         }
-        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+        Picture::new(
+            WIDTH,
+            HEIGHT,
+            luma,
+            vec![128; AREA / 4],
+            vec![128; AREA / 4],
+        )
+        .unwrap()
     }
 
     /// A sequence of moving bars, one bar per picture, shifted by ten lines.
@@ -2428,7 +2480,13 @@ mod tests {
         assert!(report.finds(Defect::BlackFrames));
         let black = report.findings_of(Defect::BlackFrames);
         assert_eq!(black.len(), 1);
-        assert_eq!(black[0].run(), Some(Run { first: 4, frames: 8 }));
+        assert_eq!(
+            black[0].run(),
+            Some(Run {
+                first: 4,
+                frames: 8
+            })
+        );
         // The frozen pass leaves a black run to the black detector.
         assert!(!report.finds(Defect::FrozenFrames));
         assert!(report.receipt().line().contains("black"));
@@ -2443,7 +2501,13 @@ mod tests {
         assert!(report.finds(Defect::FrozenFrames));
         let frozen = report.findings_of(Defect::FrozenFrames);
         assert_eq!(frozen.len(), 1);
-        assert_eq!(frozen[0].run(), Some(Run { first: 5, frames: 5 }));
+        assert_eq!(
+            frozen[0].run(),
+            Some(Run {
+                first: 5,
+                frames: 5
+            })
+        );
         assert!(frozen[0].receipt().line().contains("holds still"));
     }
 
@@ -2462,11 +2526,15 @@ mod tests {
         assert!(report.finds(Defect::Combing));
         let combing = report.findings_of(Defect::Combing);
         assert_eq!(combing.len(), 1);
-        assert_eq!(combing[0].run(), Some(Run { first: 0, frames: 3 }));
+        assert_eq!(
+            combing[0].run(),
+            Some(Run {
+                first: 0,
+                frames: 3
+            })
+        );
         match combing[0] {
-            Finding::Combing {
-                ratio_percent, ..
-            } => assert!(*ratio_percent <= 130),
+            Finding::Combing { ratio_percent, .. } => assert!(*ratio_percent <= 130),
             other => panic!("expected combing, got {other:?}"),
         }
         assert!(combing[0].receipt().line().contains("combing"));
@@ -2568,7 +2636,15 @@ mod tests {
                 content_width,
                 content_height,
             } => {
-                assert_eq!(*borders, Borders { top: 48, bottom: 48, left: 0, right: 0 });
+                assert_eq!(
+                    *borders,
+                    Borders {
+                        top: 48,
+                        bottom: 48,
+                        left: 0,
+                        right: 0
+                    }
+                );
                 assert_eq!(*content_width, WIDTH);
                 assert_eq!(*content_height, 384);
                 assert_eq!(borders.kind(), CropKind::Letterbox);
@@ -2587,7 +2663,15 @@ mod tests {
         assert_eq!(crop.len(), 1);
         match crop[0] {
             Finding::CropBounds { borders, .. } => {
-                assert_eq!(*borders, Borders { top: 0, bottom: 0, left: 40, right: 40 });
+                assert_eq!(
+                    *borders,
+                    Borders {
+                        top: 0,
+                        bottom: 0,
+                        left: 40,
+                        right: 40
+                    }
+                );
                 assert_eq!(borders.kind(), CropKind::Pillarbox);
             }
             other => panic!("expected crop bounds, got {other:?}"),
@@ -2656,7 +2740,13 @@ mod tests {
     fn title_cards_are_found() {
         let cards = title_cards(&title_sequence(), &Settings::default());
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].run, Run { first: 0, frames: 4 });
+        assert_eq!(
+            cards[0].run,
+            Run {
+                first: 0,
+                frames: 4
+            }
+        );
         assert!(cards[0].edges >= 64);
     }
 
@@ -2700,8 +2790,14 @@ mod tests {
         let ai = AiRouter::new(&registry, &peer);
         let verified = review_facts(&facts, Some(&ai));
         assert_eq!(verified.source, DecisionSource::Refined);
-        assert_eq!(verified.proposal.scenes[0].title.as_deref(), Some("Opening"));
-        assert_eq!(verified.proposal.scenes[1].title.as_deref(), Some("The Visit"));
+        assert_eq!(
+            verified.proposal.scenes[0].title.as_deref(),
+            Some("Opening")
+        );
+        assert_eq!(
+            verified.proposal.scenes[1].title.as_deref(),
+            Some("The Visit")
+        );
         assert!(verified.receipt().line().contains("peer"));
         let asked = seen.lock().unwrap();
         assert_eq!(asked.len(), 1);
@@ -2719,11 +2815,7 @@ mod tests {
         let ai = AiRouter::new(&registry, &peer);
         let verified = review_facts(&facts, Some(&ai));
         assert_eq!(verified.source, DecisionSource::Deterministic);
-        assert!(verified
-            .proposal
-            .scenes
-            .iter()
-            .all(|s| s.title.is_none()));
+        assert!(verified.proposal.scenes.iter().all(|s| s.title.is_none()));
     }
 
     #[test]
@@ -2734,7 +2826,10 @@ mod tests {
         let ai = AiRouter::new(&registry, &peer);
         let verified = review_facts(&facts, Some(&ai));
         assert_eq!(verified.source, DecisionSource::Deterministic);
-        assert_eq!(verified.fallback.as_deref(), Some("The answer carried no JSON object"));
+        assert_eq!(
+            verified.fallback.as_deref(),
+            Some("The answer carried no JSON object")
+        );
         assert!(verified.proposal.scenes.iter().all(|s| s.title.is_none()));
     }
 
@@ -2776,7 +2871,11 @@ mod tests {
 
     #[test]
     fn a_peer_confirms_the_crop_within_bounds() {
-        let facts = ReviewFacts::collect("Letterboxed", &letterboxed_sequence(6), &Settings::default());
+        let facts = ReviewFacts::collect(
+            "Letterboxed",
+            &letterboxed_sequence(6),
+            &Settings::default(),
+        );
         assert!(facts.borders.is_some());
         let answer = json!({"crop": {"top": 48, "bottom": 48, "left": 0, "right": 0}}).to_string();
         let (peer, _seen) = Peer::new(&chat(&answer));
@@ -2786,13 +2885,22 @@ mod tests {
         assert_eq!(verified.source, DecisionSource::Refined);
         assert_eq!(
             verified.proposal.crop,
-            Some(Borders { top: 48, bottom: 48, left: 0, right: 0 })
+            Some(Borders {
+                top: 48,
+                bottom: 48,
+                left: 0,
+                right: 0
+            })
         );
     }
 
     #[test]
     fn a_peer_crop_is_clamped_to_the_picture() {
-        let facts = ReviewFacts::collect("Letterboxed", &letterboxed_sequence(6), &Settings::default());
+        let facts = ReviewFacts::collect(
+            "Letterboxed",
+            &letterboxed_sequence(6),
+            &Settings::default(),
+        );
         let answer =
             json!({"crop": {"top": 99999, "bottom": 0, "left": 99999, "right": 0}}).to_string();
         let (peer, _seen) = Peer::new(&chat(&answer));
@@ -2821,7 +2929,10 @@ mod tests {
         let ai = AiRouter::new(&registry, &peer);
         let verified = review_facts(&facts, Some(&ai));
         assert_eq!(verified.source, DecisionSource::Refined);
-        assert_eq!(verified.proposal.scenes[0].title.as_deref().map(str::len), Some(80));
+        assert_eq!(
+            verified.proposal.scenes[0].title.as_deref().map(str::len),
+            Some(80)
+        );
     }
 
     #[test]
@@ -2872,9 +2983,13 @@ mod tests {
     fn a_clean_measurement_plans_no_re_encode() {
         let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 6];
         let measured = reference.clone();
-        let plan =
-            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
-                .unwrap();
+        let plan = re_encode_plan(
+            &reference,
+            &measured,
+            &Settings::default(),
+            &Floor::default(),
+        )
+        .unwrap();
         assert_eq!(plan.frames, 6);
         assert_eq!(plan.worst, 1);
         assert_eq!(plan.targets, 0);
@@ -2889,11 +3004,21 @@ mod tests {
         let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 16];
         let mut measured = reference.clone();
         measured[9] = Picture::gradient(WIDTH, HEIGHT, 8);
-        let plan =
-            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
-                .unwrap();
+        let plan = re_encode_plan(
+            &reference,
+            &measured,
+            &Settings::default(),
+            &Floor::default(),
+        )
+        .unwrap();
         assert_eq!(plan.targets, 1);
-        assert_eq!(plan.segments, vec![Segment { start: 8, frames: 8 }]);
+        assert_eq!(
+            plan.segments,
+            vec![Segment {
+                start: 8,
+                frames: 8
+            }]
+        );
         assert!(!plan.floor_holds);
         assert!(plan.receipt().line().contains("micro-GOP"));
     }
@@ -2910,8 +3035,14 @@ mod tests {
         assert_eq!(
             plan.segments,
             vec![
-                Segment { start: 0, frames: 40 },
-                Segment { start: 40, frames: 40 },
+                Segment {
+                    start: 0,
+                    frames: 40
+                },
+                Segment {
+                    start: 40,
+                    frames: 40
+                },
             ]
         );
     }
@@ -2923,18 +3054,31 @@ mod tests {
         for index in [10, 50, 90] {
             measured[index] = Picture::gradient(160, 120, 8);
         }
-        let plan =
-            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
-                .unwrap();
+        let plan = re_encode_plan(
+            &reference,
+            &measured,
+            &Settings::default(),
+            &Floor::default(),
+        )
+        .unwrap();
         assert_eq!(plan.frames, 150);
         assert_eq!(plan.worst, 2);
         assert_eq!(plan.targets, 3);
         assert_eq!(
             plan.segments,
             vec![
-                Segment { start: 8, frames: 8 },
-                Segment { start: 48, frames: 8 },
-                Segment { start: 88, frames: 8 },
+                Segment {
+                    start: 8,
+                    frames: 8
+                },
+                Segment {
+                    start: 48,
+                    frames: 8
+                },
+                Segment {
+                    start: 88,
+                    frames: 8
+                },
             ]
         );
     }
@@ -2945,8 +3089,7 @@ mod tests {
         let floor = Floor::default();
         let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 4];
         let measured = vec![Picture::gradient(WIDTH, HEIGHT, 256); 5];
-        let fault =
-            re_encode_plan(&reference, &measured, &settings, &floor).unwrap_err();
+        let fault = re_encode_plan(&reference, &measured, &settings, &floor).unwrap_err();
         assert!(fault.contains("pictures"), "{fault}");
         let single = vec![Picture::gradient(WIDTH, HEIGHT, 256)];
         let plan = re_encode_plan(&single, &single, &settings, &floor).unwrap();
@@ -2970,7 +3113,13 @@ mod tests {
         assert_eq!(first.segments, second.segments);
         assert_eq!(first.receipt().line(), second.receipt().line());
         assert_eq!(first.targets, 11);
-        assert_eq!(first.segments, vec![Segment { start: 0, frames: 12 }]);
+        assert_eq!(
+            first.segments,
+            vec![Segment {
+                start: 0,
+                frames: 12
+            }]
+        );
     }
 }
 
@@ -3079,7 +3228,9 @@ pub fn cli(a: &[String]) -> Option<String> {
                 reference_path = match a.get(index + 1) {
                     Some(path) => Some(PathBuf::from(path)),
                     None => {
-                        return Some(json!({"error": "--re-encode-plan needs a reference"}).to_string())
+                        return Some(
+                            json!({"error": "--re-encode-plan needs a reference"}).to_string(),
+                        )
                     }
                 };
                 index += 2;

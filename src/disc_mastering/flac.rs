@@ -136,7 +136,11 @@ fn read_utf8_coded_u64(data: &[u8], pos: &mut usize) -> Result<u64, String> {
     if *pos + (ones - 1) > data.len() {
         return Err("Truncated FLAC multi-byte UTF-8 number".to_owned());
     }
-    let mask = if ones == 7 { 0u8 } else { (1u8 << (7 - ones)) - 1 };
+    let mask = if ones == 7 {
+        0u8
+    } else {
+        (1u8 << (7 - ones)) - 1
+    };
     let mut val = u64::from(first & mask);
     for _ in 1..ones {
         let b = data[*pos];
@@ -347,7 +351,10 @@ pub fn strip_leading_id3v2(bytes: &[u8]) -> &[u8] {
 pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, String> {
     let bytes = strip_leading_id3v2(raw_bytes);
     if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
-        return Err(format!("{} is not a valid FLAC file (missing fLaC marker)", path.display()));
+        return Err(format!(
+            "{} is not a valid FLAC file (missing fLaC marker)",
+            path.display()
+        ));
     }
 
     let mut pos = 4usize;
@@ -359,20 +366,29 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
 
     loop {
         if pos + 4 > bytes.len() {
-            return Err(format!("Truncated FLAC metadata header in {}", path.display()));
+            return Err(format!(
+                "Truncated FLAC metadata header in {}",
+                path.display()
+            ));
         }
         let hdr = bytes[pos];
         let is_last = (hdr & 0x80) != 0;
         let block_type = hdr & 0x7F;
         if block_type == 127 {
-            return Err(format!("Invalid FLAC metadata block type 127 in {}", path.display()));
+            return Err(format!(
+                "Invalid FLAC metadata block type 127 in {}",
+                path.display()
+            ));
         }
         let len = ((usize::from(bytes[pos + 1]) << 16)
             | (usize::from(bytes[pos + 2]) << 8)
             | usize::from(bytes[pos + 3])) as usize;
         pos += 4;
         if pos + len > bytes.len() {
-            return Err(format!("Truncated FLAC metadata block in {}", path.display()));
+            return Err(format!(
+                "Truncated FLAC metadata block in {}",
+                path.display()
+            ));
         }
         let body = &bytes[pos..pos + len];
         if block_type == 0 {
@@ -400,7 +416,11 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
         }
     }
 
-    if !saw_streaminfo || stream_sr == 0 || !(1..=8).contains(&stream_ch) || !(4..=32).contains(&stream_bps) {
+    if !saw_streaminfo
+        || stream_sr == 0
+        || !(1..=8).contains(&stream_ch)
+        || !(4..=32).contains(&stream_bps)
+    {
         return Err(format!(
             "Invalid or missing FLAC STREAMINFO in {} (sr={stream_sr}, ch={stream_ch}, bps={stream_bps})",
             path.display()
@@ -424,7 +444,10 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
         }
         let frame_start = pos;
         if pos + 6 > bytes.len() {
-            return Err(format!("Truncated FLAC audio frame header in {}", path.display()));
+            return Err(format!(
+                "Truncated FLAC audio frame header in {}",
+                path.display()
+            ));
         }
         let b0 = bytes[pos];
         let b1 = bytes[pos + 1];
@@ -437,7 +460,10 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
         let b2 = bytes[pos + 2];
         let b3 = bytes[pos + 3];
         if (b3 & 0x01) != 0 {
-            return Err(format!("Non-zero reserved bit in FLAC frame header in {}", path.display()));
+            return Err(format!(
+                "Non-zero reserved bit in FLAC frame header in {}",
+                path.display()
+            ));
         }
         let bs_code = b2 >> 4;
         let sr_code = b2 & 0x0F;
@@ -530,7 +556,10 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
         };
 
         if pos >= bytes.len() {
-            return Err(format!("Missing FLAC frame header CRC-8 in {}", path.display()));
+            return Err(format!(
+                "Missing FLAC frame header CRC-8 in {}",
+                path.display()
+            ));
         }
         let expected_crc8 = bytes[pos];
         let actual_crc8 = flac_crc8(&bytes[frame_start..pos]);
@@ -566,7 +595,10 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
 
         let footer_pos = br.align_to_byte_zero_padded()?;
         if footer_pos + 2 > bytes.len() {
-            return Err(format!("Truncated FLAC frame CRC-16 footer in {}", path.display()));
+            return Err(format!(
+                "Truncated FLAC frame CRC-16 footer in {}",
+                path.display()
+            ));
         }
         let expected_crc16 = u16::from_be_bytes([bytes[footer_pos], bytes[footer_pos + 1]]);
         let actual_crc16 = flac_crc16(&bytes[frame_start..footer_pos]);
@@ -618,7 +650,10 @@ pub fn decode_flac_bytes(raw_bytes: &[u8], path: &Path) -> Result<DecodedPcm, St
     }
 
     if decoded_frames == 0 || samples.is_empty() {
-        return Err(format!("FLAC file {} contains zero audio frames", path.display()));
+        return Err(format!(
+            "FLAC file {} contains zero audio frames",
+            path.display()
+        ));
     }
     if expected_total_samples > 0 && decoded_frames != expected_total_samples {
         return Err(format!(

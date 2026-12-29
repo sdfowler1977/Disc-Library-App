@@ -164,12 +164,12 @@ fn dvd_editions_through_direct_scan_and_queen() {
     assert_eq!(picked["set"], 2);
     assert_eq!(picked["sectors"], 3);
     assert_eq!(picked["wide"], true);
-    let mut idx=picked.clone();
-    idx["identity"]=serde_json::json!("original");
-    assert_eq!(idx["chapter_sectors"],serde_json::json!([0,1,2]));
-    let rescue=crate::playback::sector_title(&tmp,&idx,"original").unwrap();
-    assert_eq!(rescue.parts,list[0].parts);
-    assert!(crate::playback::sector_title(&tmp,&idx,"different").is_err());
+    let mut idx = picked.clone();
+    idx["identity"] = serde_json::json!("original");
+    assert_eq!(idx["chapter_sectors"], serde_json::json!([0, 1, 2]));
+    let rescue = crate::playback::sector_title(&tmp, &idx, "original").unwrap();
+    assert_eq!(rescue.parts, list[0].parts);
+    assert!(crate::playback::sector_title(&tmp, &idx, "different").is_err());
     let mut wrong = list.clone();
     wrong[1].edition.as_mut().unwrap().chapters[1] += 100000;
     assert!(review(&wrong));
@@ -262,8 +262,11 @@ fn loopback_mcp() {
         r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"movie_queue"}}"#
     )
     .contains("Active 0"));
-    let report=request(&s.key,r#"{"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"disc_reliability","arguments":{}}}"#);
-    assert!(report.contains("eligible_auto")&&report.contains("issues"));
+    let report = request(
+        &s.key,
+        r#"{"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"disc_reliability","arguments":{}}}"#,
+    );
+    assert!(report.contains("eligible_auto") && report.contains("issues"));
     assert!(!report.contains("never-export-private-destination"));
     let change = r#"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"set_configuration","arguments":{"height":2160}}}"#;
     s.update(&[Job {
@@ -276,7 +279,7 @@ fn loopback_mcp() {
     assert!(request(&s.key, change).contains("2160"));
     assert_eq!(s.changed().unwrap().height, 2160);
     let list = r#"{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"list_jobs","arguments":{}}}"#;
-    let mut j = Job::new(p.join("test.mpg"),None);
+    let mut j = Job::new(p.join("test.mpg"), None);
     j.phase = "Attention".into();
     j.persist().unwrap();
     let mut jobs = vec![j.clone()];
@@ -289,7 +292,7 @@ fn loopback_mcp() {
     s.update(&jobs);
     let reply = request(&s.key, list);
     assert!(reply.contains("Saved") && !reply.contains("Attention"));
-    assert_eq!(jobs.len(),1);
+    assert_eq!(jobs.len(), 1);
     assert!(!sync_saved(&mut jobs));
     save(
         &p.join("settings"),
@@ -375,14 +378,9 @@ fn the_control_surface_panel_runs_every_declared_command() {
     let declared = crate::catalog_widgets::midi_control_actions();
     assert!(!declared.is_empty(), "the widget declares its commands");
     for command in declared {
-        let request = crate::ui::midi_request_for(
-            command,
-            "Live",
-            "note:36",
-            "toggle_recording",
-            true,
-        )
-        .unwrap_or_else(|| panic!("the panel has no request for {command}"));
+        let request =
+            crate::ui::midi_request_for(command, "Live", "note:36", "toggle_recording", true)
+                .unwrap_or_else(|| panic!("the panel has no request for {command}"));
         let action = request["action"]
             .as_str()
             .unwrap_or_else(|| panic!("the request for {command} names no action"));
@@ -460,14 +458,9 @@ fn midi_panel_port_formatting_and_profile_save_preserve_bindings() {
     // and host operation path: existing bindings must be preserved.
     let save_req = crate::ui::midi_request_for("midi_profile_save", "Live", "", "", true)
         .expect("save request");
-    let bind_req = crate::ui::midi_request_for(
-        "midi_bind",
-        "Live",
-        "note:36",
-        "toggle_recording",
-        true,
-    )
-    .expect("bind request");
+    let bind_req =
+        crate::ui::midi_request_for("midi_bind", "Live", "note:36", "toggle_recording", true)
+            .expect("bind request");
     crate::midi_control_operation::operation(&save_req).expect("create profile");
     crate::midi_control_operation::operation(&bind_req).expect("bind trigger");
     let resaved = crate::midi_control_operation::operation(&save_req).expect("resave profile");
@@ -494,7 +487,10 @@ fn midi_panel_port_formatting_and_profile_save_preserve_bindings() {
         disc_library::midi_control::trigger_catalog()
     );
     let (actions, triggers) = crate::ui::parse_midi_catalog(&catalog);
-    assert_eq!(actions.len(), disc_library::midi_control::MidiAction::catalog().len());
+    assert_eq!(
+        actions.len(),
+        disc_library::midi_control::MidiAction::catalog().len()
+    );
     assert_eq!(triggers.len(), 6);
     assert!(actions.iter().any(|(kind, _)| kind == "toggle_recording"));
     assert!(actions.iter().any(|(kind, _)| kind == "library_report"));

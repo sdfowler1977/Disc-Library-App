@@ -121,8 +121,7 @@ impl Rpc {
         .unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
-        let envelope: Value =
-            serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let envelope: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(envelope.get("error").is_none(), "{envelope}");
         envelope["result"].clone()
     }
@@ -297,12 +296,18 @@ fn radio_directory_icy_recording_track_split_tagging_wishlist_and_schedule_work_
         let p = Path::new(tr["path"].as_str().unwrap());
         assert!(p.is_file());
         let bytes = fs::read(p).unwrap();
-        assert!(bytes.starts_with(b"ID3"), "recorded MP3 track must carry ID3v2 tags");
+        assert!(
+            bytes.starts_with(b"ID3"),
+            "recorded MP3 track must carry ID3v2 tags"
+        );
         assert_eq!(tr["sha256"].as_str().unwrap().len(), 64);
     }
     assert_eq!(rec["wishlist_match_count"], 1, "{rec}");
     let wl_path = Path::new(rec["wishlist_matches"][0]["saved_path"].as_str().unwrap());
-    assert!(wl_path.is_file(), "wishlist match must be saved automatically");
+    assert!(
+        wl_path.is_file(),
+        "wishlist match must be saved automatically"
+    );
 
     // 5. Scheduled radio recording: add daily schedule and run schedule_due with execute=true.
     let sched_dir = scratch.path("scheduled-rec");
@@ -477,7 +482,10 @@ fn podcast_rss_and_atom_subscriptions_auto_save_deduplicate_and_expose_mcp() {
         }),
     );
     assert_eq!(atom_sub["isError"], false, "{atom_sub}");
-    assert_eq!(atom_sub["structuredContent"]["podcast"]["title"], "Studio Dispatch");
+    assert_eq!(
+        atom_sub["structuredContent"]["podcast"]["title"],
+        "Studio Dispatch"
+    );
 
     let atom_ref = rpc.call(
         "tools/call",

@@ -38,9 +38,7 @@ impl MezzanineCodec {
         match raw.trim().to_ascii_lowercase().as_str() {
             "prores_proxy" | "prores-proxy" | "apco" => Some(Self::ProResProxy),
             "prores_lt" | "prores-lt" | "apcs" => Some(Self::ProResLt),
-            "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => {
-                Some(Self::ProRes422)
-            }
+            "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::ProRes422),
             "prores_hq" | "prores-hq" | "prores_422_hq" | "apch" => Some(Self::ProResHq),
             "dnxhr_lb" | "dnxhr-lb" => Some(Self::DnxHrLb),
             "dnxhr" | "dnxhr_sq" | "dnxhr-sq" => Some(Self::DnxHrSq),
@@ -422,7 +420,10 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn remaining_bits(&self) -> usize {
-        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
     }
 
     #[inline]
@@ -453,21 +454,20 @@ impl<'a> BitReader<'a> {
 /// SMPTE RDD 36 progressive scan order.
 const PRORES_PROGRESSIVE_SCAN: [usize; 64] = [
     0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27, 4, 5, 12, 20, 13, 6, 7, 14, 21, 28,
-    29, 22, 15, 23, 30, 31, 32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44, 51,
-    58, 59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    29, 22, 15, 23, 30, 31, 32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44, 51, 58,
+    59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 /// SMPTE RDD 36 default quantization matrices per profile.
 const PRORES_QMAT_HQ: [u8; 64] = [
-    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    5, 4, 4, 4, 4, 4, 4, 5, 5, 4, 4, 4, 4, 4, 5, 5, 6, 4, 4, 4, 4, 5, 5, 6, 7, 4, 4, 4, 4, 5, 6,
-    7, 7,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5,
+    4, 4, 4, 4, 4, 4, 5, 5, 4, 4, 4, 4, 4, 5, 5, 6, 4, 4, 4, 4, 5, 5, 6, 7, 4, 4, 4, 4, 5, 6, 7, 7,
 ];
 
 const PRORES_QMAT_STANDARD: [u8; 64] = [
     4, 7, 9, 11, 13, 14, 15, 63, 7, 7, 11, 12, 14, 15, 63, 63, 9, 11, 13, 14, 15, 63, 63, 63, 11,
-    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63,
-    13, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63, 13,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
 ];
 
 const PRORES_QMAT_LT: [u8; 64] = [
@@ -478,16 +478,15 @@ const PRORES_QMAT_LT: [u8; 64] = [
 
 const PRORES_QMAT_PROXY: [u8; 64] = [
     4, 7, 9, 11, 13, 14, 15, 63, 7, 7, 11, 12, 14, 15, 63, 63, 9, 11, 13, 14, 15, 63, 63, 63, 11,
-    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63,
-    13, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63, 13,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
 ];
 
 /// SMPTE RDD 36 VLC codebook tables (packed as `(k_rice << 5) | (k_exp << 2) | switch_bits`).
 const PRORES_FIRST_DC_CB: u8 = (5 << 5) | (6 << 2);
 const PRORES_DC_CODEBOOK: [u8; 7] = [0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70];
 const PRORES_RUN_CODEBOOK: [u8; 16] = [
-    0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
-    0x4C,
+    0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C,
 ];
 const PRORES_LEV_CODEBOOK: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C];
 
@@ -582,7 +581,11 @@ fn prores_encode_component_blocks(blocks: &[[i32; 64]]) -> Vec<u8> {
     }
     // 1. DC coefficients across all blocks in the slice
     let first_dc = blocks[0][0];
-    prores_write_codeword(&mut bw, PRORES_FIRST_DC_CB, prores_signed_to_unsigned(first_dc));
+    prores_write_codeword(
+        &mut bw,
+        PRORES_FIRST_DC_CB,
+        prores_signed_to_unsigned(first_dc),
+    );
     let mut prev_dc = first_dc;
     let mut prev_diff_abs = 5usize;
     let mut prev_sign = 0i32;
@@ -593,7 +596,13 @@ fn prores_encode_component_blocks(blocks: &[[i32; 64]]) -> Vec<u8> {
         prores_write_codeword(&mut bw, cb, prores_signed_to_unsigned(coded));
         prev_dc = blk[0];
         prev_diff_abs = diff.unsigned_abs() as usize;
-        prev_sign = if diff == 0 { 0 } else if diff < 0 { -1 } else { 1 };
+        prev_sign = if diff == 0 {
+            0
+        } else if diff < 0 {
+            -1
+        } else {
+            1
+        };
     }
     // 2. AC coefficients interleaved across blocks in progressive scan order
     let mut prev_run = 4usize;
@@ -636,14 +645,19 @@ fn prores_decode_component_blocks(data: &[u8], num_blocks: usize) -> R<Vec<[i32;
     let mut prev_sign = 0i32;
     for blk in &mut blocks[1..] {
         let cb = PRORES_DC_CODEBOOK[prev_diff_abs.min(6)];
-        let code = prores_read_codeword(&mut br, cb)
-            .ok_or("Truncated ProRes slice DC delta")?;
+        let code = prores_read_codeword(&mut br, cb).ok_or("Truncated ProRes slice DC delta")?;
         let coded = prores_unsigned_to_signed(code);
         let diff = if prev_sign < 0 { -coded } else { coded };
         prev_dc += diff;
         blk[0] = prev_dc;
         prev_diff_abs = diff.unsigned_abs() as usize;
-        prev_sign = if diff == 0 { 0 } else if diff < 0 { -1 } else { 1 };
+        prev_sign = if diff == 0 {
+            0
+        } else if diff < 0 {
+            -1
+        } else {
+            1
+        };
     }
     let total_ac = 63 * num_blocks;
     let mut prev_run = 4usize;
@@ -681,7 +695,13 @@ fn prores_decode_component_blocks(data: &[u8], num_blocks: usize) -> R<Vec<[i32;
     Ok(blocks)
 }
 
-fn extract_block_8x8(plane: &[u16], stride: usize, height: usize, bx: usize, by: usize) -> [f64; 64] {
+fn extract_block_8x8(
+    plane: &[u16],
+    stride: usize,
+    height: usize,
+    bx: usize,
+    by: usize,
+) -> [f64; 64] {
     let mut block = [0.0f64; 64];
     for dy in 0..8 {
         let py = (by + dy).min(height - 1);
@@ -714,7 +734,9 @@ fn write_block_8x8(
             if px >= stride {
                 continue;
             }
-            let sample = (block[dy * 8 + dx] / 4.0 + 512.0).round().clamp(4.0, 1019.0) as u16;
+            let sample = (block[dy * 8 + dx] / 4.0 + 512.0)
+                .round()
+                .clamp(4.0, 1019.0) as u16;
             plane[row_off + px] = sample;
         }
     }
@@ -803,10 +825,10 @@ pub fn encode_prores_422_10bit(
             let y_bits = prores_encode_component_blocks(&y_blocks);
             let cb_bits = prores_encode_component_blocks(&cb_blocks);
             let cr_bits = prores_encode_component_blocks(&cr_blocks);
-            let y_len = u16::try_from(y_bits.len())
-                .map_err(|_| "ProRes luma slice exceeds 64 KiB")?;
-            let cb_len = u16::try_from(cb_bits.len())
-                .map_err(|_| "ProRes Cb slice exceeds 64 KiB")?;
+            let y_len =
+                u16::try_from(y_bits.len()).map_err(|_| "ProRes luma slice exceeds 64 KiB")?;
+            let cb_len =
+                u16::try_from(cb_bits.len()).map_err(|_| "ProRes Cb slice exceeds 64 KiB")?;
             let mut slice = Vec::with_capacity(6 + y_bits.len() + cb_bits.len() + cr_bits.len());
             slice.push(6 << 3); // 6-byte slice header (hdr_size = 6 in top 5 bits)
             slice.push(qscale);
@@ -821,8 +843,8 @@ pub fn encode_prores_422_10bit(
     }
 
     // Picture header (8 bytes) + slice size table (2 * num_slices) + slice payloads
-    let total_slices = u16::try_from(slices.len())
-        .map_err(|_| "ProRes picture slice count exceeds u16::MAX")?;
+    let total_slices =
+        u16::try_from(slices.len()).map_err(|_| "ProRes picture slice count exceeds u16::MAX")?;
     let slices_bytes: usize = slices.iter().map(Vec::len).sum();
     let pic_size = 8 + slices.len() * 2 + slices_bytes;
     let mut picture = Vec::with_capacity(pic_size);
@@ -831,8 +853,7 @@ pub fn encode_prores_422_10bit(
     picture.extend_from_slice(&total_slices.to_be_bytes());
     picture.push(slice_width_log2 << 4); // slice width = 8 MBs, slice height = 1 MB
     for slice in &slices {
-        let len = u16::try_from(slice.len())
-            .map_err(|_| "ProRes slice exceeds 64 KiB")?;
+        let len = u16::try_from(slice.len()).map_err(|_| "ProRes slice exceeds 64 KiB")?;
         picture.extend_from_slice(&len.to_be_bytes());
     }
     for slice in &slices {
@@ -1006,9 +1027,9 @@ const DNXHR_PREFIX: [u8; 5] = [0x00, 0x00, 0x02, 0x80, 0x01];
 
 /// Standard 8x8 zigzag scan order for DNxHR.
 const ZIGZAG_8X8: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 fn dnxhr_qmat_for(codec: MezzanineCodec) -> [u8; 64] {
@@ -1294,9 +1315,8 @@ pub fn verify_prores_rdd36_frame(frame: &[u8]) -> R<ProResFrameInspection> {
     let qmat_flags = frame[27];
     let has_luma_qmat = (qmat_flags & 0x02) != 0;
     let has_chroma_qmat = (qmat_flags & 0x01) != 0;
-    let expected_hdr = 20
-        + if has_luma_qmat { 64 } else { 0 }
-        + if has_chroma_qmat { 64 } else { 0 };
+    let expected_hdr =
+        20 + if has_luma_qmat { 64 } else { 0 } + if has_chroma_qmat { 64 } else { 0 };
     if header_size < expected_hdr {
         return Err(format!(
             "ProRes header_size ({header_size}) smaller than required qmat payload ({expected_hdr})"
@@ -1339,12 +1359,16 @@ pub fn verify_prores_rdd36_frame(frame: &[u8]) -> R<ProResFrameInspection> {
         let shdr = usize::from(slice[0] >> 3);
         let qscale = slice[1];
         if shdr < 6 || shdr > slen || qscale == 0 || qscale > 224 {
-            return Err(format!("ProRes slice {s} has invalid header (shdr={shdr}, qscale={qscale})"));
+            return Err(format!(
+                "ProRes slice {s} has invalid header (shdr={shdr}, qscale={qscale})"
+            ));
         }
         let y_len = usize::from(u16::from_be_bytes([slice[2], slice[3]]));
         let cb_len = usize::from(u16::from_be_bytes([slice[4], slice[5]]));
         if shdr + y_len + cb_len > slen {
-            return Err(format!("ProRes slice {s} component lengths exceed slice size"));
+            return Err(format!(
+                "ProRes slice {s} component lengths exceed slice size"
+            ));
         }
         cursor += slen;
     }

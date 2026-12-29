@@ -4,12 +4,15 @@ use crate::{
     disc::{clean, Io, R},
     queue::{self, home, save},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone)]
@@ -243,6 +246,30 @@ pub fn episode_exists(root: &Path, s: u64, e: u64) -> R<bool> {
     }
     Ok(false)
 }
+fn roman_number(text: &str) -> Option<u32> {
+    let mut total = 0u32;
+    let mut previous = 0u32;
+    for character in text.chars().rev() {
+        let value = match character.to_ascii_uppercase() {
+            'I' => 1,
+            'V' => 5,
+            'X' => 10,
+            'L' => 50,
+            'C' => 100,
+            'D' => 500,
+            'M' => 1000,
+            _ => return None,
+        };
+        total = if value < previous {
+            total.checked_sub(value)?
+        } else {
+            total.checked_add(value)?
+        };
+        previous = value;
+    }
+    (total > 0).then_some(total)
+}
+
 fn franchise(title: &str) -> Option<(String, u32)> {
     let title = clean(&title.replace('.', " "));
     let name = title.split(" - ").next()?.trim();
@@ -262,16 +289,13 @@ fn franchise(title: &str) -> Option<(String, u32)> {
     let mut num = 1;
     if digit != name && digit.len() >= 3 {
         num = name[digit.len()..].parse().ok()?;
-        if !(1..=12).contains(&num) {
+        if num == 0 {
             return None;
         }
         root = digit.trim();
-    } else if let Some(n) = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
-        .iter()
-        .position(|x| end.eq_ignore_ascii_case(x))
-    {
+    } else if let Some(n) = roman_number(end) {
         root = name[..name.len() - end.len()].trim();
-        num = n as u32 + 1
+        num = n
     }
     if num > 1 {
         root = root.strip_suffix(" Part").unwrap_or(root)
@@ -544,7 +568,8 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
     if ask && singles.len() > 1 {
         if singles.len() > 600 {
             return Err(
-                "Choose a smaller movie directory for the AI review (600 titles per review).".into(),
+                "Choose a smaller movie directory for the AI review (600 titles per review)."
+                    .into(),
             );
         }
         let titles = singles
@@ -760,6 +785,1229 @@ pub fn collection_conflict(dir: &Path, name: &str) -> R<bool> {
     Ok(same && !seen)
 }
 
+// A collection is kept in portable, library-relative state and mirrored into
+// the standard movie NFO set tag used by local media servers.  The operation
+// only edits the sidecar metadata; it never moves or rewrites playable media.
+const COLLECTIONS_FILE: &str = ".media-collections.json";
+const COLLECTIONS_LOCK: &str = ".media-collections.lock";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CollectionDocument {
+    #[serde(default = "collection_format")]
+    format: String,
+    #[serde(default)]
+    collections: Vec<CollectionEntry>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, V>,
+}
+
+fn collection_format() -> String {
+    "media-collections".to_owned()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CollectionEntry {
+    name: String,
+    #[serde(default)]
+    automatic: bool,
+    #[serde(default)]
+    items: Vec<CollectionItem>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, V>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CollectionItem {
+    path: String,
+    #[serde(default)]
+    created_nfo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_set: Option<PortableElement>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, V>,
+}
+
+/// XML element content retained when a collection assignment replaces an
+/// existing set tag. Keeping this in the product state lets remove and delete
+/// restore the metadata the user had before assignment.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct PortableElement {
+    name: String,
+    #[serde(default)]
+    attributes: Vec<(String, String)>,
+    #[serde(default)]
+    children: Vec<PortableElement>,
+    #[serde(default)]
+    text: String,
+}
+
+impl From<&crate::library_export::XmlNode> for PortableElement {
+    fn from(node: &crate::library_export::XmlNode) -> Self {
+        Self {
+            name: node.name.clone(),
+            attributes: node.attributes.clone(),
+            children: node.children.iter().map(Self::from).collect(),
+            text: node.text.clone(),
+        }
+    }
+}
+
+fn collection_root(path: &str) -> R<PathBuf> {
+    let requested = Path::new(path);
+    let metadata = fs::symlink_metadata(requested).msg()?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "The collection root is not a regular directory: {}",
+            requested.display()
+        ));
+    }
+    fs::canonicalize(requested).msg()
+}
+
+fn collection_lock(root: &Path) -> R<fs::File> {
+    let path = root.join(COLLECTIONS_LOCK);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("The collection lock is not a regular file.".into());
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .msg()?;
+    file.try_lock()
+        .map_err(|_| "Collection metadata is busy. Try again shortly.".to_owned())?;
+    Ok(file)
+}
+
+fn collection_state_path(root: &Path) -> PathBuf {
+    root.join(COLLECTIONS_FILE)
+}
+
+fn valid_collection_name(value: &str) -> R<String> {
+    let name = value.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.chars().any(char::is_control)
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(
+            "Use a nonempty collection name without path separators or control characters.".into(),
+        );
+    }
+    Ok(name.to_owned())
+}
+
+fn collection_name_key(value: &str) -> String {
+    value.to_lowercase()
+}
+
+fn relative_key(value: &str) -> R<String> {
+    let path = Path::new(value);
+    if value.trim().is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Collection item paths must stay inside the library root.".into());
+    }
+    Ok(value.replace('\\', "/"))
+}
+
+fn validate_collection_document(document: &CollectionDocument) -> R<()> {
+    if document.format != collection_format() {
+        return Err("The collection metadata format is not supported.".into());
+    }
+    let mut names = HashSet::new();
+    let mut items = HashSet::new();
+    for collection in &document.collections {
+        let name = valid_collection_name(&collection.name)?;
+        if !names.insert(collection_name_key(&name)) {
+            return Err(format!("Collection metadata repeats the name {name:?}."));
+        }
+        for item in &collection.items {
+            let path = relative_key(&item.path)?;
+            if !items.insert(path.to_lowercase()) {
+                return Err(format!(
+                    "Collection metadata assigns {path:?} more than once."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_collection_document(root: &Path) -> R<CollectionDocument> {
+    let path = collection_state_path(root);
+    let mut document = if !path.try_exists().msg()? {
+        CollectionDocument {
+            format: collection_format(),
+            ..CollectionDocument::default()
+        }
+    } else {
+        let metadata = fs::symlink_metadata(&path).msg()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("The collection metadata is not a regular file.".into());
+        }
+        serde_json::from_slice::<CollectionDocument>(&fs::read(&path).msg()?)
+            .map_err(|error| format!("Cannot read collection metadata: {error}"))?
+    };
+    if document.format.is_empty() {
+        document.format = collection_format();
+    }
+    validate_collection_document(&document)?;
+    Ok(document)
+}
+
+fn collection_membership(document: &CollectionDocument, relative: &str) -> Option<(usize, usize)> {
+    document
+        .collections
+        .iter()
+        .enumerate()
+        .find_map(|(collection_index, collection)| {
+            collection
+                .items
+                .iter()
+                .position(|item| item.path == relative)
+                .map(|item_index| (collection_index, item_index))
+        })
+}
+
+fn collection_by_name(document: &CollectionDocument, name: &str) -> Option<usize> {
+    document
+        .collections
+        .iter()
+        .position(|collection| collection.name.eq_ignore_ascii_case(name))
+}
+
+fn required_collection_text(input: &V, field: &str) -> R<String> {
+    input
+        .get(field)
+        .and_then(V::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("The collection operation needs {field:?} as nonempty text."))
+}
+
+fn collection_text_list(input: &V, field: &str) -> R<Vec<String>> {
+    let values = input.get(field).and_then(V::as_array).ok_or_else(|| {
+        format!("The collection operation needs {field:?} as a list of paths or names.")
+    })?;
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let text = value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("Every entry in {field:?} must be nonempty text."))?;
+        out.push(text.to_owned());
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "The collection operation needs at least one value in {field:?}."
+        ));
+    }
+    Ok(out)
+}
+
+fn resolve_collection_item(root: &Path, input: &str) -> R<(String, PathBuf)> {
+    let requested = Path::new(input);
+    let path = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let metadata = fs::symlink_metadata(&path).msg()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "Collection items must be regular media files: {}",
+            path.display()
+        ));
+    }
+    let canonical = fs::canonicalize(&path).msg()?;
+    if !canonical.starts_with(root) || !media(&canonical) {
+        return Err(format!(
+            "The item is outside the library or is not configured media: {}",
+            path.display()
+        ));
+    }
+    let relative = canonical
+        .strip_prefix(root)
+        .map_err(|_| "The item is outside the library root.".to_owned())?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((relative, canonical))
+}
+
+fn element_from_node(node: &crate::library_export::XmlNode) -> PortableElement {
+    PortableElement::from(node)
+}
+
+fn escape_xml_text(value: &str, attribute: bool) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' if attribute => escaped.push_str("&quot;"),
+            '\'' if attribute => escaped.push_str("&apos;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn write_portable_element(element: &PortableElement, depth: usize, out: &mut String) {
+    let indent = "  ".repeat(depth);
+    out.push_str(&indent);
+    out.push('<');
+    out.push_str(&element.name);
+    for (name, value) in &element.attributes {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(&escape_xml_text(value, true));
+        out.push('"');
+    }
+    if element.children.is_empty() && element.text.is_empty() {
+        out.push_str(" />\n");
+        return;
+    }
+    out.push('>');
+    if element.children.is_empty() {
+        out.push_str(&escape_xml_text(&element.text, false));
+        out.push_str("</");
+        out.push_str(&element.name);
+        out.push_str(">\n");
+        return;
+    }
+    if !element.text.trim().is_empty() {
+        out.push_str(&escape_xml_text(&element.text, false));
+    }
+    out.push('\n');
+    for child in &element.children {
+        write_portable_element(child, depth + 1, out);
+    }
+    out.push_str(&indent);
+    out.push_str("</");
+    out.push_str(&element.name);
+    out.push_str(">\n");
+}
+
+fn collection_set(name: &str) -> PortableElement {
+    PortableElement {
+        name: "set".to_owned(),
+        children: vec![PortableElement {
+            name: "name".to_owned(),
+            text: name.to_owned(),
+            ..PortableElement::default()
+        }],
+        ..PortableElement::default()
+    }
+}
+
+fn set_name(element: &PortableElement) -> Option<String> {
+    if !element.name.eq_ignore_ascii_case("set") {
+        return None;
+    }
+    element
+        .children
+        .iter()
+        .find(|child| child.name.eq_ignore_ascii_case("name"))
+        .map(|child| child.text.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .or_else(|| (!element.text.trim().is_empty()).then(|| element.text.trim().to_owned()))
+}
+
+fn existing_nfo(
+    root: &Path,
+    relative: &str,
+) -> R<(
+    PathBuf,
+    Option<PortableElement>,
+    bool,
+    Option<PortableElement>,
+)> {
+    let media_path = root.join(relative);
+    let nfo_path = media_path.with_extension("nfo");
+    let metadata = match fs::symlink_metadata(&nfo_path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(metadata) = metadata else {
+        return Ok((nfo_path, None, true, None));
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "The metadata sidecar is not a regular file: {}",
+            nfo_path.display()
+        ));
+    }
+    let bytes = fs::read(&nfo_path).msg()?;
+    let node = crate::library_export::parse_xml(&bytes)
+        .map_err(|error| format!("Cannot update {}: {error}", nfo_path.display()))?;
+    if !node.name.eq_ignore_ascii_case("movie") {
+        return Err(format!(
+            "The metadata sidecar is not a movie NFO: {}",
+            nfo_path.display()
+        ));
+    }
+    let sets = node
+        .children
+        .iter()
+        .filter(|child| child.name.eq_ignore_ascii_case("set"))
+        .map(element_from_node)
+        .collect::<Vec<_>>();
+    if sets.len() > 1 {
+        return Err(format!(
+            "The metadata sidecar has multiple set tags: {}",
+            nfo_path.display()
+        ));
+    }
+    Ok((
+        nfo_path,
+        Some(element_from_node(&node)),
+        false,
+        sets.into_iter().next(),
+    ))
+}
+
+fn update_nfo_bytes(
+    root: &Path,
+    item: &CollectionItem,
+    set_name: Option<&str>,
+) -> R<(PathBuf, Option<Vec<u8>>)> {
+    let media_path = root.join(&item.path);
+    let (nfo_path, parsed, _created, current_set) = existing_nfo(root, &item.path)?;
+    if set_name.is_none() && parsed.is_none() {
+        return Ok((nfo_path, None));
+    }
+    let mut document = parsed.unwrap_or_else(|| PortableElement {
+        name: "movie".to_owned(),
+        children: vec![PortableElement {
+            name: "title".to_owned(),
+            text: stem(&media_path).to_owned(),
+            ..PortableElement::default()
+        }],
+        ..PortableElement::default()
+    });
+    document
+        .children
+        .retain(|child| !child.name.eq_ignore_ascii_case("set"));
+    if let Some(name) = set_name {
+        let mut replacement = current_set.unwrap_or_else(|| collection_set(name));
+        if let Some(existing_name) = replacement
+            .children
+            .iter_mut()
+            .find(|child| child.name.eq_ignore_ascii_case("name"))
+        {
+            existing_name.text = name.to_owned();
+        } else if replacement.children.is_empty() {
+            replacement.text = name.to_owned();
+        } else {
+            replacement.children.push(PortableElement {
+                name: "name".to_owned(),
+                text: name.to_owned(),
+                ..PortableElement::default()
+            });
+        }
+        document.children.push(replacement);
+    } else if let Some(previous) = &item.previous_set {
+        document.children.push(previous.clone());
+    }
+    let only_product_title_remains = item.created_nfo
+        && document.children.len() == 1
+        && document.children[0].name.eq_ignore_ascii_case("title")
+        && document.children[0].text == stem(&media_path);
+    if set_name.is_none() && item.created_nfo && only_product_title_remains {
+        return Ok((nfo_path, None));
+    }
+    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    write_portable_element(&document, 0, &mut text);
+    Ok((nfo_path, Some(text.into_bytes())))
+}
+
+fn transaction_path(path: &Path, role: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(
+        ".{file_name}.collections-{role}-{stamp}-{sequence}"
+    ))
+}
+
+fn current_file(path: &Path) -> R<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(format!(
+            "Collection metadata target is not a regular file: {}",
+            path.display()
+        )),
+        Ok(_) => fs::read(path).msg().map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn replace_collection_file(path: &Path, desired: Option<&[u8]>) -> R<()> {
+    match desired {
+        None => match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                Err(format!(
+                    "Collection metadata target is not a regular file: {}",
+                    path.display()
+                ))
+            }
+            Ok(_) => fs::remove_file(path).msg(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        },
+        Some(bytes) => {
+            let parent = path
+                .parent()
+                .ok_or("Collection metadata target has no parent directory")?;
+            let temp = transaction_path(path, "pending");
+            let backup = transaction_path(path, "saved");
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+                .msg()?;
+            if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                let _ = fs::remove_file(&temp);
+                return Err(error.to_string());
+            }
+            drop(file);
+            let had_target = match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    let _ = fs::remove_file(&temp);
+                    return Err(format!(
+                        "Collection metadata target is not a regular file: {}",
+                        path.display()
+                    ));
+                }
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    let _ = fs::remove_file(&temp);
+                    return Err(error.to_string());
+                }
+            };
+            if had_target {
+                if let Err(error) = fs::rename(path, &backup) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(error.to_string());
+                }
+            }
+            if let Err(error) = fs::rename(&temp, path) {
+                if had_target {
+                    let _ = fs::rename(&backup, path);
+                }
+                let _ = fs::remove_file(&temp);
+                return Err(format!(
+                    "Cannot publish collection metadata beside {}: {error}",
+                    parent.display()
+                ));
+            }
+            if had_target {
+                let _ = fs::remove_file(backup);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn save_collection_changes(
+    root: &Path,
+    document: &CollectionDocument,
+    nfo_updates: BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> R<(usize, bool)> {
+    validate_collection_document(document)?;
+    let state_path = collection_state_path(root);
+    let mut state_bytes = serde_json::to_vec_pretty(document).map_err(|error| error.to_string())?;
+    state_bytes.push(b'\n');
+    let mut changes = Vec::<(PathBuf, Option<Vec<u8>>, Option<Vec<u8>>)>::new();
+    let mut metadata_count = 0;
+    for (path, desired) in nfo_updates {
+        if !path.starts_with(root) {
+            return Err("Collection metadata sidecar escapes the library root.".into());
+        }
+        let current = current_file(&path)?;
+        if current != desired {
+            metadata_count += 1;
+            changes.push((path, current, desired));
+        }
+    }
+    let current_state = current_file(&state_path)?;
+    let state_changed = current_state.as_deref() != Some(state_bytes.as_slice());
+    if state_changed {
+        changes.push((state_path, current_state, Some(state_bytes)));
+    }
+    let mut committed = Vec::<(PathBuf, Option<Vec<u8>>)>::new();
+    for (path, previous, desired) in changes {
+        if let Err(error) = replace_collection_file(&path, desired.as_deref()) {
+            let mut rollback_error = None;
+            for (committed_path, original) in committed.into_iter().rev() {
+                if let Err(rollback) = replace_collection_file(&committed_path, original.as_deref())
+                {
+                    rollback_error = Some(rollback);
+                }
+            }
+            return match rollback_error {
+                Some(rollback) => Err(format!(
+                    "{error}; collection metadata rollback failed: {rollback}"
+                )),
+                None => Err(error),
+            };
+        }
+        committed.push((path, previous));
+    }
+    Ok((metadata_count, state_changed))
+}
+
+fn nfo_assignment(root: &Path, relative: &str) -> R<(bool, Option<PortableElement>)> {
+    let (_, parsed, created, set) = existing_nfo(root, relative)?;
+    let _ = parsed;
+    Ok((created, set))
+}
+
+fn prepare_nfo_update(
+    root: &Path,
+    item: &CollectionItem,
+    collection: Option<&str>,
+    updates: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> R<()> {
+    let (path, bytes) = update_nfo_bytes(root, item, collection)?;
+    if updates.insert(path.clone(), bytes).is_some() {
+        return Err(format!(
+            "Two collection items share one metadata sidecar: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn collection_json(root: &Path, document: &CollectionDocument) -> V {
+    V::Array(
+        document
+            .collections
+            .iter()
+            .enumerate()
+            .map(|(collection_order, collection)| {
+                json!({
+                    "name": collection.name,
+                    "automatic": collection.automatic,
+                    "order": collection_order,
+                    "count": collection.items.len(),
+                    "items": collection.items.iter().enumerate().map(|(item_order, item)| json!({
+                        "path": root.join(&item.path).display().to_string(),
+                        "relative_path": item.path,
+                        "order": item_order,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn collection_response(
+    action: &str,
+    root: &Path,
+    document: &CollectionDocument,
+    metadata_written: usize,
+    state_written: bool,
+    details: V,
+) -> V {
+    let mut response = json!({
+        "action": action,
+        "root": root.display().to_string(),
+        "collections": collection_json(root, document),
+        "metadata_written": metadata_written,
+        "changed": metadata_written > 0 || state_written,
+    });
+    if let (Some(target), Some(source)) = (response.as_object_mut(), details.as_object()) {
+        target.extend(
+            source
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    response
+}
+
+fn ensure_collection_item(root: &Path, relative: String) -> R<CollectionItem> {
+    let (created_nfo, previous_set) = nfo_assignment(root, &relative)?;
+    Ok(CollectionItem {
+        path: relative,
+        created_nfo,
+        previous_set,
+        extra: BTreeMap::new(),
+    })
+}
+
+fn collection_items_input(root: &Path, input: &V) -> R<Vec<(String, PathBuf)>> {
+    let values = collection_text_list(input, "items")?;
+    let mut output = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for value in values {
+        let (relative, path) = resolve_collection_item(root, &value)?;
+        if !seen.insert(relative.to_lowercase()) {
+            return Err(format!(
+                "The item appears more than once: {}",
+                path.display()
+            ));
+        }
+        output.push((relative, path));
+    }
+    Ok(output)
+}
+
+fn collection_action_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "collections" | "auto_group_franchises" => &["action", "root"],
+        "create_collection" => &["action", "root", "name"],
+        "rename_collection" => &["action", "root", "collection", "new_name"],
+        "order_collections" => &["action", "root", "names"],
+        "order_items" => &["action", "root", "collection", "items"],
+        "delete_collection" => &["action", "root", "collection"],
+        "assign_items" => &["action", "root", "collection", "items"],
+        "remove_items" => &["action", "root", "collection", "items"],
+        _ => &[],
+    }
+}
+
+/// Apply one collection action through the same path used by command-line,
+/// served request and native operation-panel calls.
+pub(crate) fn collection_operation(input: &V) -> R<V> {
+    let map = input
+        .as_object()
+        .ok_or("library_catalog: collection action expects a JSON object")?;
+    let action = required_collection_text(input, "action")?.to_ascii_lowercase();
+    let allowed = collection_action_fields(&action);
+    if allowed.is_empty() {
+        return Err(format!(
+            "The library catalog has no {action:?} collection action."
+        ));
+    }
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "library_catalog: unknown field {key:?} for {action}"
+            ));
+        }
+    }
+    let root = collection_root(&required_collection_text(input, "root")?)?;
+    if action == "collections" {
+        let document = load_collection_document(&root)?;
+        return Ok(collection_response(
+            &action,
+            &root,
+            &document,
+            0,
+            false,
+            json!({}),
+        ));
+    }
+    if action == "auto_group_franchises" {
+        return auto_group_franchises(&root);
+    }
+    let _lock = collection_lock(&root)?;
+    let mut document = load_collection_document(&root)?;
+    let mut nfo_updates = BTreeMap::new();
+    let details;
+    match action.as_str() {
+        "create_collection" => {
+            let name = valid_collection_name(&required_collection_text(input, "name")?)?;
+            if collection_by_name(&document, &name).is_some() {
+                return Err(format!("Collection {name:?} already exists."));
+            }
+            document.collections.push(CollectionEntry {
+                name: name.clone(),
+                automatic: false,
+                items: Vec::new(),
+                extra: BTreeMap::new(),
+            });
+            details = json!({"collection": name});
+        }
+        "rename_collection" => {
+            let old = required_collection_text(input, "collection")?;
+            let name = valid_collection_name(&required_collection_text(input, "new_name")?)?;
+            let index = collection_by_name(&document, &old)
+                .ok_or_else(|| format!("Collection {old:?} does not exist."))?;
+            if document
+                .collections
+                .iter()
+                .enumerate()
+                .any(|(other, entry)| other != index && entry.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(format!("Collection {name:?} already exists."));
+            }
+            let old_name = document.collections[index].name.clone();
+            for item in &document.collections[index].items {
+                prepare_nfo_update(&root, item, Some(&name), &mut nfo_updates)?;
+            }
+            document.collections[index].name = name.clone();
+            details = json!({"collection": name, "previous_name": old_name});
+        }
+        "order_collections" => {
+            let names = collection_text_list(input, "names")?;
+            if names.len() != document.collections.len() {
+                return Err("The collection order must name every collection exactly once.".into());
+            }
+            let mut ordered = Vec::with_capacity(names.len());
+            let mut seen = HashSet::new();
+            for name in names {
+                let index = collection_by_name(&document, &name)
+                    .ok_or_else(|| format!("Collection {name:?} does not exist."))?;
+                if !seen.insert(index) {
+                    return Err("The collection order repeats a collection.".into());
+                }
+                ordered.push(document.collections[index].clone());
+            }
+            document.collections = ordered;
+            details = json!({"ordered": true});
+        }
+        "order_items" => {
+            let name = required_collection_text(input, "collection")?;
+            let index = collection_by_name(&document, &name)
+                .ok_or_else(|| format!("Collection {name:?} does not exist."))?;
+            let paths = collection_text_list(input, "items")?;
+            if paths.len() != document.collections[index].items.len() {
+                return Err("The item order must name every member exactly once.".into());
+            }
+            let mut ordered = Vec::with_capacity(paths.len());
+            let mut seen = HashSet::new();
+            for path in paths {
+                let (relative, _) = resolve_collection_item(&root, &path)?;
+                let Some(item) = document.collections[index]
+                    .items
+                    .iter()
+                    .find(|item| item.path == relative)
+                else {
+                    return Err(format!("{} is not a member of {name:?}.", relative));
+                };
+                if !seen.insert(relative) {
+                    return Err("The item order repeats a member.".into());
+                }
+                ordered.push(item.clone());
+            }
+            document.collections[index].items = ordered;
+            details = json!({"collection": name, "ordered": true});
+        }
+        "delete_collection" => {
+            let name = required_collection_text(input, "collection")?;
+            let index = collection_by_name(&document, &name)
+                .ok_or_else(|| format!("Collection {name:?} does not exist."))?;
+            for item in &document.collections[index].items {
+                prepare_nfo_update(&root, item, None, &mut nfo_updates)?;
+            }
+            let removed = document.collections.remove(index);
+            details = json!({"collection": removed.name, "removed_items": removed.items.len()});
+        }
+        "assign_items" => {
+            let name = required_collection_text(input, "collection")?;
+            let target_index = collection_by_name(&document, &name)
+                .ok_or_else(|| format!("Collection {name:?} does not exist."))?;
+            let items = collection_items_input(&root, input)?;
+            let mut assigned = 0;
+            for (relative, _) in items {
+                let current = collection_membership(&document, &relative);
+                let item = if let Some((old_collection, old_item)) = current {
+                    if old_collection == target_index {
+                        document.collections[old_collection].items[old_item].clone()
+                    } else {
+                        let item = document.collections[old_collection].items.remove(old_item);
+                        let target = collection_by_name(&document, &name)
+                            .ok_or("Collection disappeared during assignment")?;
+                        document.collections[target].items.push(item.clone());
+                        assigned += 1;
+                        item
+                    }
+                } else {
+                    let item = ensure_collection_item(&root, relative)?;
+                    let target = collection_by_name(&document, &name)
+                        .ok_or("Collection disappeared during assignment")?;
+                    document.collections[target].items.push(item.clone());
+                    assigned += 1;
+                    item
+                };
+                prepare_nfo_update(&root, &item, Some(&name), &mut nfo_updates)?;
+            }
+            details = json!({"collection": name, "assigned": assigned});
+        }
+        "remove_items" => {
+            let name = if input.get("collection").is_some() {
+                Some(required_collection_text(input, "collection")?)
+            } else {
+                None
+            };
+            let items = collection_items_input(&root, input)?;
+            let mut removed = 0;
+            for (relative, _) in items {
+                let Some((index, item_index)) = collection_membership(&document, &relative) else {
+                    return Err(format!("{} is not assigned to a collection.", relative));
+                };
+                if let Some(name) = name.as_deref() {
+                    if !document.collections[index].name.eq_ignore_ascii_case(name) {
+                        return Err(format!(
+                            "{} is assigned to {:?}, not {:?}.",
+                            relative, document.collections[index].name, name
+                        ));
+                    }
+                }
+                let item = document.collections[index].items.remove(item_index);
+                prepare_nfo_update(&root, &item, None, &mut nfo_updates)?;
+                removed += 1;
+            }
+            details = json!({"removed": removed});
+        }
+        _ => {
+            return Err(format!(
+                "The library catalog has no {action:?} collection action."
+            ))
+        }
+    }
+    let (metadata_written, state_written) = save_collection_changes(&root, &document, nfo_updates)?;
+    Ok(collection_response(
+        &action,
+        &root,
+        &document,
+        metadata_written,
+        state_written,
+        details,
+    ))
+}
+
+fn scan_collection_media(root: &Path) -> R<Vec<PathBuf>> {
+    let extensions = configured_extensions();
+    let probe_content = configured_probe_content();
+    let mut pending = vec![root.to_path_buf()];
+    let mut media_paths = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).msg()? {
+            let entry = entry.msg()?;
+            let entry_type = entry.file_type().msg()?;
+            let path = entry.path();
+            if entry_type.is_symlink() {
+                continue;
+            }
+            if entry_type.is_dir() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                pending.push(path);
+            } else if entry_type.is_file() && media_with(&path, &extensions, probe_content) {
+                media_paths.push(path);
+            }
+        }
+    }
+    media_paths.sort();
+    Ok(media_paths)
+}
+
+/// Finds sequels with the same title parser used by library folder grouping,
+/// then writes a portable collection without moving any media file.
+pub(crate) fn auto_group_franchises(root: &Path) -> R<V> {
+    let root = fs::canonicalize(root).msg()?;
+    if !root.is_dir() || fs::symlink_metadata(&root).msg()?.file_type().is_symlink() {
+        return Err("The collection root is not a regular directory.".into());
+    }
+    let _lock = collection_lock(&root)?;
+    let mut document = load_collection_document(&root)?;
+    let media_paths = scan_collection_media(&root)?;
+    let mut groups = BTreeMap::<String, (String, Vec<(u32, String)>)>::new();
+    for path in media_paths {
+        if let Some((name, number)) = franchise(stem(&path)) {
+            let relative = path
+                .strip_prefix(&root)
+                .map_err(|_| "A scanned title escaped the library root.".to_owned())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            groups
+                .entry(norm(&name))
+                .or_insert_with(|| (name.clone(), Vec::new()))
+                .1
+                .push((number, relative));
+        }
+    }
+    let mut valid_groups = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut ignored_automatic = HashSet::new();
+    for (_, (name, mut items)) in groups {
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut numbers = HashSet::new();
+        if items.len() < 2 || items.iter().any(|(number, _)| !numbers.insert(*number)) {
+            if items.len() > 1 {
+                ignored_automatic.insert(name.to_lowercase());
+                ambiguous.push(name);
+            }
+            continue;
+        }
+        valid_groups.push((name, items));
+    }
+
+    let mut nfo_updates = BTreeMap::new();
+    let mut included = HashSet::new();
+    let mut created = 0usize;
+    let mut assigned = 0usize;
+    let mut skipped = 0usize;
+    for (name, candidates) in &valid_groups {
+        let name = match valid_collection_name(name) {
+            Ok(name) => name,
+            Err(_) => {
+                skipped += candidates.len();
+                continue;
+            }
+        };
+        let existing = collection_by_name(&document, &name);
+        if existing.is_some_and(|index| !document.collections[index].automatic) {
+            skipped += candidates.len();
+            continue;
+        }
+        if existing.is_none() {
+            document.collections.push(CollectionEntry {
+                name: name.clone(),
+                automatic: true,
+                items: Vec::new(),
+                extra: BTreeMap::new(),
+            });
+            created += 1;
+        }
+        let mut desired = Vec::new();
+        for (_, relative) in candidates {
+            let current = collection_membership(&document, relative);
+            let item = if let Some((old_index, item_index)) = current {
+                let old = &document.collections[old_index];
+                if old_index != collection_by_name(&document, &name).unwrap() && !old.automatic {
+                    skipped += 1;
+                    continue;
+                }
+                let item = old.items[item_index].clone();
+                if old.name.eq_ignore_ascii_case(&name) {
+                    item
+                } else {
+                    document.collections[old_index].items.remove(item_index);
+                    assigned += 1;
+                    item
+                }
+            } else {
+                let (created_nfo, previous_set) = nfo_assignment(&root, relative)?;
+                if previous_set.is_some() {
+                    skipped += 1;
+                    continue;
+                }
+                assigned += 1;
+                CollectionItem {
+                    path: relative.clone(),
+                    created_nfo,
+                    previous_set: None,
+                    extra: BTreeMap::new(),
+                }
+            };
+            included.insert(relative.clone());
+            prepare_nfo_update(&root, &item, Some(&name), &mut nfo_updates)?;
+            desired.push(item);
+        }
+        if let Some(index) = collection_by_name(&document, &name) {
+            document.collections[index].items = desired;
+        }
+    }
+    for collection in &mut document.collections {
+        if !collection.automatic || ignored_automatic.contains(&collection.name.to_lowercase()) {
+            continue;
+        }
+        let mut keep = Vec::new();
+        for item in collection.items.drain(..) {
+            if included.contains(&item.path) {
+                keep.push(item);
+            } else {
+                prepare_nfo_update(&root, &item, None, &mut nfo_updates)?;
+            }
+        }
+        collection.items = keep;
+    }
+    let (metadata_written, state_written) = save_collection_changes(&root, &document, nfo_updates)?;
+    Ok(collection_response(
+        "auto_group_franchises",
+        &root,
+        &document,
+        metadata_written,
+        state_written,
+        json!({
+            "groups_found": valid_groups.len(),
+            "created": created,
+            "assigned": assigned,
+            "skipped": skipped,
+            "ambiguous": ambiguous,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use super::*;
+
+    fn library(tag: &str) -> (crate::overrides::TestDataDir, PathBuf) {
+        let data = crate::overrides::TestDataDir::new(tag);
+        let root = data.path.join("movies");
+        fs::create_dir_all(&root).unwrap();
+        (data, root)
+    }
+
+    fn media_file(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn run(root: &Path, action: &str, fields: V) -> R<V> {
+        let mut input = fields.as_object().cloned().unwrap_or_default();
+        input.insert("action".to_owned(), json!(action));
+        input.insert("root".to_owned(), json!(root.display().to_string()));
+        collection_operation(&V::Object(input))
+    }
+
+    fn child_text(node: &crate::library_export::XmlNode, name: &str) -> Option<String> {
+        node.children
+            .iter()
+            .find(|child| child.name.eq_ignore_ascii_case(name))
+            .map(|child| child.text.trim().to_owned())
+    }
+
+    #[test]
+    fn collection_actions_keep_movie_bytes_and_restore_prior_nfo_metadata() {
+        let _lock = crate::overrides::test_env_lock();
+        let (_data, root) = library("library-collections-actions");
+        let first = media_file(&root, "Journey 2.mp4", b"playable movie bytes two");
+        let second = media_file(&root, "Journey 3.mp4", b"playable movie bytes three");
+        let first_nfo = first.with_extension("nfo");
+        fs::write(
+            &first_nfo,
+            "<?xml version=\"1.0\"?><movie><title>Journey 2</title><plot>Keep this plot.</plot><genre>Adventure</genre><set><name>Previous &amp; Set</name><overview>Keep overview.</overview></set></movie>",
+        )
+        .unwrap();
+        let first_bytes = fs::read(&first).unwrap();
+        let second_bytes = fs::read(&second).unwrap();
+
+        run(&root, "create_collection", json!({"name":"Journeys & Beyond"})).unwrap();
+        run(&root, "create_collection", json!({"name":"Archive"})).unwrap();
+        let assigned = run(
+            &root,
+            "assign_items",
+            json!({"collection":"Journeys & Beyond","items":[first,second]}),
+        )
+        .unwrap();
+        assert_eq!(assigned["assigned"], 2);
+        assert_eq!(fs::read(&first).unwrap(), first_bytes);
+        assert_eq!(fs::read(&second).unwrap(), second_bytes);
+        let assigned_nfo = crate::library_export::parse_xml(&fs::read(&first_nfo).unwrap()).unwrap();
+        assert_eq!(child_text(&assigned_nfo, "plot").as_deref(), Some("Keep this plot."));
+        assert_eq!(child_text(&assigned_nfo, "genre").as_deref(), Some("Adventure"));
+        let set = assigned_nfo.children.iter().find(|child| child.name == "set").unwrap();
+        assert_eq!(child_text(set, "name").as_deref(), Some("Journeys & Beyond"));
+
+        run(
+            &root,
+            "rename_collection",
+            json!({"collection":"Journeys & Beyond","new_name":"Journey Collection"}),
+        )
+        .unwrap();
+        run(
+            &root,
+            "order_collections",
+            json!({"names":["Archive","Journey Collection"]}),
+        )
+        .unwrap();
+        run(
+            &root,
+            "order_items",
+            json!({"collection":"Journey Collection","items":[second,first]}),
+        )
+        .unwrap();
+        let listed = run(&root, "collections", json!({})).unwrap();
+        assert_eq!(listed["collections"][0]["name"], "Archive");
+        assert_eq!(listed["collections"][1]["items"][0]["relative_path"], "Journey 3.mp4");
+
+        run(
+            &root,
+            "remove_items",
+            json!({"collection":"Journey Collection","items":[second]}),
+        )
+        .unwrap();
+        assert!(!second.with_extension("nfo").exists(), "a sidecar created for membership is removed");
+        run(&root, "delete_collection", json!({"collection":"Journey Collection"})).unwrap();
+        let restored = crate::library_export::parse_xml(&fs::read(&first_nfo).unwrap()).unwrap();
+        let restored_set = restored.children.iter().find(|child| child.name == "set").unwrap();
+        assert_eq!(child_text(restored_set, "name").as_deref(), Some("Previous & Set"));
+        assert_eq!(child_text(restored_set, "overview").as_deref(), Some("Keep overview."));
+        assert_eq!(fs::read(&first).unwrap(), first_bytes);
+        assert_eq!(fs::read(&second).unwrap(), second_bytes);
+    }
+
+    #[test]
+    fn franchise_grouping_is_idempotent_and_has_no_sequence_ceiling() {
+        let _lock = crate::overrides::test_env_lock();
+        let (_data, root) = library("library-collections-franchises");
+        let first = media_file(&root, "North Story II.mkv", b"movie two");
+        let second = media_file(&root, "North Story III.mkv", b"movie three");
+        let grouped = auto_group_franchises(&root).unwrap();
+        assert_eq!(grouped["groups_found"], 1);
+        assert_eq!(grouped["created"], 1);
+        assert_eq!(grouped["assigned"], 2);
+        assert_eq!(grouped["collections"][0]["name"], "North Story");
+        assert_eq!(grouped["collections"][0]["count"], 2);
+        assert!(first.with_extension("nfo").is_file());
+        assert!(second.with_extension("nfo").is_file());
+
+        let again = auto_group_franchises(&root).unwrap();
+        assert_eq!(again["assigned"], 0);
+        assert_eq!(again["changed"], false);
+        assert_eq!(
+            franchise("North Story 24").map(|(_, number)| number),
+            Some(24)
+        );
+        assert_eq!(
+            franchise("North Story XXIV").map(|(_, number)| number),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn collection_failure_does_not_change_saved_state_or_media_sidecars() {
+        let _lock = crate::overrides::test_env_lock();
+        let (_data, root) = library("library-collections-scoped-failure");
+        let movie = media_file(&root, "Held Movie.mp4", b"held playable bytes");
+        run(&root, "create_collection", json!({"name":"Held"})).unwrap();
+        let state_path = collection_state_path(&root);
+        let state_before = fs::read(&state_path).unwrap();
+        let missing = root.join("missing movie.mp4");
+        let error = run(
+            &root,
+            "assign_items",
+            json!({"collection":"Held","items":[missing]}),
+        )
+        .unwrap_err();
+        assert!(error.contains("missing movie"), "{error}");
+        assert_eq!(fs::read(&state_path).unwrap(), state_before);
+        assert_eq!(fs::read(movie).unwrap(), b"held playable bytes");
+        assert!(!root.join("Held Movie.nfo").exists());
+        assert_eq!(run(&root, "collections", json!({})).unwrap()["collections"].as_array().unwrap().len(), 1);
+    }
+}
+
 #[test]
 #[cfg(windows)]
 fn tv_is_beside_the_resolved_movie_directory() {
@@ -922,10 +2170,9 @@ fn duplicate_groups_json(catalog: &crate::media_organizer::MediaCatalog) -> Vec<
 fn organizer_store_for(dir: &Path) -> PathBuf {
     let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let norm_key = key(abs.to_string_lossy().trim_end_matches(['/', '\\']).as_ref());
-    home().join("libraries").join(format!(
-        "{:x}",
-        Sha256::digest(norm_key.as_bytes())
-    ))
+    home()
+        .join("libraries")
+        .join(format!("{:x}", Sha256::digest(norm_key.as_bytes())))
 }
 
 fn organizer_lock(dir: &Path) -> R<fs::File> {
@@ -968,7 +2215,10 @@ pub fn organizer_undo_available(dir: &Path) -> bool {
     read_organizer_journal(dir).is_ok_and(|batches| !batches.is_empty())
 }
 
-fn build_quality_facts(path: &Path, tags: &crate::media_organizer::MediaTags) -> crate::media_organizer::QualityFacts {
+fn build_quality_facts(
+    path: &Path,
+    tags: &crate::media_organizer::MediaTags,
+) -> crate::media_organizer::QualityFacts {
     let size_bytes = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
     crate::media_organizer::QualityFacts {
         size_bytes,
@@ -989,7 +2239,10 @@ pub fn organizer_catalog_scan(
     probe_content: Option<bool>,
 ) -> R<V> {
     if !dir.is_dir() {
-        return Err(format!("Catalog scan directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "Catalog scan directory does not exist: {}",
+            dir.display()
+        ));
     }
     let extensions = extensions
         .filter(|list| !list.is_empty())
@@ -1008,7 +2261,9 @@ pub fn organizer_catalog_scan(
             .ok_or("Media path carries an invalid file name")?;
         let by_ext = crate::media_organizer::is_media_with(path, &extensions);
         let signature = if probe_content {
-            crate::media_organizer::probe_magic_file(path).ok().flatten()
+            crate::media_organizer::probe_magic_file(path)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -1081,7 +2336,10 @@ pub fn organizer_organize_dir(
     apply: bool,
 ) -> R<V> {
     if !dir.is_dir() {
-        return Err(format!("Organize directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "Organize directory does not exist: {}",
+            dir.display()
+        ));
     }
     let _guard = if apply {
         Some(organizer_lock(dir)?)
@@ -1116,7 +2374,9 @@ pub fn organizer_organize_dir(
             .to_owned();
         let by_ext = crate::media_organizer::is_media_with(path, &extensions);
         let signature = if probe_content {
-            crate::media_organizer::probe_magic_file(path).ok().flatten()
+            crate::media_organizer::probe_magic_file(path)
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -1224,10 +2484,15 @@ pub fn organizer_organize_dir(
             for (orig, moved) in applied_pairs.iter().rev() {
                 let _ = fs::rename(moved, orig);
             }
-            return Err(format!("Failed to persist undo journal; renames rolled back: {err}"));
+            return Err(format!(
+                "Failed to persist undo journal; renames rolled back: {err}"
+            ));
         }
     }
-    if let Some(parent) = resolved_catalog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = resolved_catalog_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).msg()?;
     }
     catalog.save(&resolved_catalog_path)?;
@@ -1258,7 +2523,10 @@ pub fn organizer_organize_dir(
 /// `dir` using the persistent organizer undo journal, then refresh the catalog.
 pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
     if !dir.is_dir() {
-        return Err(format!("Organize directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "Organize directory does not exist: {}",
+            dir.display()
+        ));
     }
     let _guard = organizer_lock(dir)?;
     let mut journal = read_organizer_journal(dir)?;

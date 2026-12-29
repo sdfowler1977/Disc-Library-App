@@ -25,7 +25,7 @@ use crate::media_pipeline::{
 use crate::screen_capture::studio::recorder::LiveVideoEncoder;
 
 use super::render::{reserve_memory, try_zeroed_vec, AccountedVec, MemoryLease, Picture};
-use super::{FrameRate, VideoCodecChoice, VideoRateControl, DEFAULT_QUALITY, R, Settings};
+use super::{FrameRate, Settings, VideoCodecChoice, VideoRateControl, DEFAULT_QUALITY, R};
 
 /// What a finished export carries.
 pub struct BurnOutcome {
@@ -129,12 +129,19 @@ pub fn read_picture(path: &Path, yolo: bool) -> R<Picture> {
     }
     let file_len = meta.len();
     let mut read_lease = reserve_memory(file_len, yolo)?;
-    let byte_cap = usize::try_from(file_len)
-        .map_err(|_| format!("The source picture at {} exceeds host address space", path.display()))?;
+    let byte_cap = usize::try_from(file_len).map_err(|_| {
+        format!(
+            "The source picture at {} exceeds host address space",
+            path.display()
+        )
+    })?;
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_cap)
-        .map_err(|error| format!("Could not allocate buffer to read {}: {error}", path.display()))?;
+    bytes.try_reserve_exact(byte_cap).map_err(|error| {
+        format!(
+            "Could not allocate buffer to read {}: {error}",
+            path.display()
+        )
+    })?;
     let mut file = std::fs::File::open(path).map_err(|error| {
         format!(
             "The source picture at {} could not be read: {error}",
@@ -645,7 +652,9 @@ fn burn_video_attempt(
             }
             8
         }
-        VideoCodecChoice::ProRes | VideoCodecChoice::ProRes4444 | VideoCodecChoice::ProRes4444Xq => {
+        VideoCodecChoice::ProRes
+        | VideoCodecChoice::ProRes4444
+        | VideoCodecChoice::ProRes4444Xq => {
             let profile_label = match resolved_codec {
                 VideoCodecChoice::ProRes4444 => "4444",
                 VideoCodecChoice::ProRes4444Xq => "4444 XQ",
@@ -858,9 +867,11 @@ fn burn_video_attempt(
             let transfer = base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
             writer.set_color_info(primaries, transfer, base_matrix, base_full_range);
             let (profile, fourcc, profile_name) = match resolved_codec {
-                VideoCodecChoice::ProRes4444Xq => {
-                    (prores::ProResProfile::ProRes4444Xq, "ap4x", "prores_4444_xq")
-                }
+                VideoCodecChoice::ProRes4444Xq => (
+                    prores::ProResProfile::ProRes4444Xq,
+                    "ap4x",
+                    "prores_4444_xq",
+                ),
                 _ => (prores::ProResProfile::ProRes4444, "ap4h", "prores_4444"),
             };
             let enc = prores::ProResEncoder::new(width as usize, height as usize, profile)
@@ -890,8 +901,8 @@ fn burn_video_attempt(
         VideoCodecChoice::H264 | VideoCodecChoice::Auto => {
             // Proportional auto bitrate without an artificial 800 kbps floor;
             // explicit `bitrate_kbps` passes straight through uncapped.
-            let auto_bitrate = ((pixels * u64::from(rounded)) / 4000)
-                .clamp(1, u32::MAX as u64) as u32;
+            let auto_bitrate =
+                ((pixels * u64::from(rounded)) / 4000).clamp(1, u32::MAX as u64) as u32;
             let bitrate = if settings.bitrate_kbps > 0 {
                 settings.bitrate_kbps
             } else {
@@ -926,7 +937,8 @@ fn burn_video_attempt(
             if let Some(hw) = hw_encoder {
                 let device_id = hw.execution_device_id();
                 let engine_label = hw.label();
-                let applied_bitrate = resolve_hardware_h264_receipt_bitrate_kbps(hw.applied_bitrate_kbps());
+                let applied_bitrate =
+                    resolve_hardware_h264_receipt_bitrate_kbps(hw.applied_bitrate_kbps());
                 let nv12_bytes = pixels.saturating_mul(3) / 2;
                 let pixel_lease = reserve_memory(nv12_bytes, settings.yolo)?;
                 (
@@ -1209,9 +1221,8 @@ fn burn_video_attempt(
                         settings.yolo,
                     )?;
                     let decoded = avc.decode_avcc_sample(&sample_buf)?;
-                    let yuv_bytes = (decoded.y.capacity()
-                        + decoded.u.capacity()
-                        + decoded.v.capacity()) as u64;
+                    let yuv_bytes =
+                        (decoded.y.capacity() + decoded.u.capacity() + decoded.v.capacity()) as u64;
                     let lease = reserve_memory(yuv_bytes, settings.yolo)?;
                     pending_avc.insert(next, (decoded, lease));
                     next += 1;
@@ -1255,10 +1266,9 @@ fn burn_video_attempt(
                         settings.yolo,
                     )?;
                     for signal in hevc.push_signal(&sample_buf)? {
-                        let bytes = ((signal.y.capacity()
-                            + signal.u.capacity()
-                            + signal.v.capacity())
-                            * std::mem::size_of::<u16>()) as u64;
+                        let bytes =
+                            ((signal.y.capacity() + signal.u.capacity() + signal.v.capacity())
+                                * std::mem::size_of::<u16>()) as u64;
                         let lease = reserve_memory(bytes, settings.yolo)?;
                         ready_hevc.push_back((signal, lease));
                     }
@@ -1266,10 +1276,9 @@ fn burn_video_attempt(
                 }
                 if ready_hevc.is_empty() {
                     for signal in hevc.flush_signal() {
-                        let bytes = ((signal.y.capacity()
-                            + signal.u.capacity()
-                            + signal.v.capacity())
-                            * std::mem::size_of::<u16>()) as u64;
+                        let bytes =
+                            ((signal.y.capacity() + signal.u.capacity() + signal.v.capacity())
+                                * std::mem::size_of::<u16>()) as u64;
                         let lease = reserve_memory(bytes, settings.yolo)?;
                         ready_hevc.push_back((signal, lease));
                     }
@@ -1365,7 +1374,8 @@ fn burn_video_attempt(
                     sample_buf.capacity() as u64,
                     settings.yolo,
                 )?;
-                let (frame, _) = crate::color_scopes::decode_still_picture(source, &sample_buf, false)?;
+                let (frame, _) =
+                    crate::color_scopes::decode_still_picture(source, &sample_buf, false)?;
                 let w = u32::try_from(frame.width).map_err(|_| "PNG frame width overflows")?;
                 let h = u32::try_from(frame.height).map_err(|_| "PNG frame height overflows")?;
                 let mut pic = Picture::try_new(w, h, output_depth, settings.yolo)?;
@@ -1871,38 +1881,35 @@ fn rgb16_to_yuv422p10(
     let cb_div = 2.0 * (1.0 - kb);
     let cr_div = 2.0 * (1.0 - kr);
 
-    let convert_band = |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
-        for (local_row, ((y_row, u_row), v_row)) in y_band
-            .chunks_exact_mut(width)
-            .zip(cb_band.chunks_exact_mut(cw))
-            .zip(cr_band.chunks_exact_mut(cw))
-            .enumerate()
-        {
-            let row = row0 + local_row;
-            let row_off = row * width;
-            for cx in 0..cw {
-                let mut cb_sum = 0.0;
-                let mut cr_sum = 0.0;
-                for sub in 0..2 {
-                    let px = 2 * cx + sub;
-                    let at = (row_off + px) * 3;
-                    let r = f64::from(rgb[at]) / 65535.0;
-                    let g = f64::from(rgb[at + 1]) / 65535.0;
-                    let b = f64::from(rgb[at + 2]) / 65535.0;
-                    let luma = kr * r + kg * g + kb * b;
-                    y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
-                    cb_sum += (b - luma) / cb_div;
-                    cr_sum += (r - luma) / cr_div;
+    let convert_band =
+        |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+            for (local_row, ((y_row, u_row), v_row)) in y_band
+                .chunks_exact_mut(width)
+                .zip(cb_band.chunks_exact_mut(cw))
+                .zip(cr_band.chunks_exact_mut(cw))
+                .enumerate()
+            {
+                let row = row0 + local_row;
+                let row_off = row * width;
+                for cx in 0..cw {
+                    let mut cb_sum = 0.0;
+                    let mut cr_sum = 0.0;
+                    for sub in 0..2 {
+                        let px = 2 * cx + sub;
+                        let at = (row_off + px) * 3;
+                        let r = f64::from(rgb[at]) / 65535.0;
+                        let g = f64::from(rgb[at + 1]) / 65535.0;
+                        let b = f64::from(rgb[at + 2]) / 65535.0;
+                        let luma = kr * r + kg * g + kb * b;
+                        y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                        cb_sum += (b - luma) / cb_div;
+                        cr_sum += (r - luma) / cr_div;
+                    }
+                    u_row[cx] = (512.0 + c_span * (cb_sum * 0.5)).round().clamp(c_lo, c_hi) as u16;
+                    v_row[cx] = (512.0 + c_span * (cr_sum * 0.5)).round().clamp(c_lo, c_hi) as u16;
                 }
-                u_row[cx] = (512.0 + c_span * (cb_sum * 0.5))
-                    .round()
-                    .clamp(c_lo, c_hi) as u16;
-                v_row[cx] = (512.0 + c_span * (cr_sum * 0.5))
-                    .round()
-                    .clamp(c_lo, c_hi) as u16;
             }
-        }
-    };
+        };
 
     let threads = workers.max(1).min(height.max(1));
     if height >= 32 && threads > 1 {
@@ -1961,31 +1968,32 @@ fn rgb16_to_yuv444p10(
     let cb_div = 2.0 * (1.0 - kb);
     let cr_div = 2.0 * (1.0 - kr);
 
-    let convert_band = |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
-        for (local_row, ((y_row, u_row), v_row)) in y_band
-            .chunks_exact_mut(width)
-            .zip(cb_band.chunks_exact_mut(width))
-            .zip(cr_band.chunks_exact_mut(width))
-            .enumerate()
-        {
-            let row = row0 + local_row;
-            let row_off = row * width;
-            for px in 0..width {
-                let at = (row_off + px) * 3;
-                let r = f64::from(rgb[at]) / 65535.0;
-                let g = f64::from(rgb[at + 1]) / 65535.0;
-                let b = f64::from(rgb[at + 2]) / 65535.0;
-                let luma = kr * r + kg * g + kb * b;
-                y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
-                u_row[px] = (512.0 + c_span * ((b - luma) / cb_div))
-                    .round()
-                    .clamp(c_lo, c_hi) as u16;
-                v_row[px] = (512.0 + c_span * ((r - luma) / cr_div))
-                    .round()
-                    .clamp(c_lo, c_hi) as u16;
+    let convert_band =
+        |row0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+            for (local_row, ((y_row, u_row), v_row)) in y_band
+                .chunks_exact_mut(width)
+                .zip(cb_band.chunks_exact_mut(width))
+                .zip(cr_band.chunks_exact_mut(width))
+                .enumerate()
+            {
+                let row = row0 + local_row;
+                let row_off = row * width;
+                for px in 0..width {
+                    let at = (row_off + px) * 3;
+                    let r = f64::from(rgb[at]) / 65535.0;
+                    let g = f64::from(rgb[at + 1]) / 65535.0;
+                    let b = f64::from(rgb[at + 2]) / 65535.0;
+                    let luma = kr * r + kg * g + kb * b;
+                    y_row[px] = (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                    u_row[px] = (512.0 + c_span * ((b - luma) / cb_div))
+                        .round()
+                        .clamp(c_lo, c_hi) as u16;
+                    v_row[px] = (512.0 + c_span * ((r - luma) / cr_div))
+                        .round()
+                        .clamp(c_lo, c_hi) as u16;
+                }
             }
-        }
-    };
+        };
 
     let threads = workers.max(1).min(height.max(1));
     if height >= 32 && threads > 1 {
@@ -2067,12 +2075,8 @@ fn rgb16_to_yuv420p_8bit(
                     cb_sum += (b - luma) / cb_div;
                     cr_sum += (r - luma) / cr_div;
                 }
-                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25))
-                    .round()
-                    .clamp(c_lo, c_hi) as u8;
-                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25))
-                    .round()
-                    .clamp(c_lo, c_hi) as u8;
+                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25)).round().clamp(c_lo, c_hi) as u8;
+                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25)).round().clamp(c_lo, c_hi) as u8;
             }
         }
     };
@@ -2178,8 +2182,8 @@ fn write_video_frame(
                 topology.default_workers,
             )?;
             let scale = u128::from(media_timescale.max(1));
-            let pts_us = ((u128::from(elapsed_ticks) * 1_000_000) / scale)
-                .min(u128::from(u64::MAX)) as u64;
+            let pts_us =
+                ((u128::from(elapsed_ticks) * 1_000_000) / scale).min(u128::from(u64::MAX)) as u64;
             let (sample, exec_receipt) =
                 enc.try_encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe)?;
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
@@ -2324,8 +2328,8 @@ fn resolve_hardware_h264_receipt_bitrate_kbps(applied_bitrate_kbps: u32) -> u32 
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_hardware_h264_receipt_bitrate_kbps, select_hardware_h264_encoder,
-        LiveVideoEncoder, VideoRateControl,
+        resolve_hardware_h264_receipt_bitrate_kbps, select_hardware_h264_encoder, LiveVideoEncoder,
+        VideoRateControl,
     };
 
     #[test]
@@ -2351,7 +2355,10 @@ mod tests {
         let driver_clamped_bps = 192_000u64;
         let applied_kbps =
             disc_os_ffi::encode_settings::applied_bitrate_kbps_from_bps(driver_clamped_bps);
-        assert_eq!(resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps), 192);
+        assert_eq!(
+            resolve_hardware_h264_receipt_bitrate_kbps(applied_kbps),
+            192
+        );
     }
 
     #[test]
@@ -2419,8 +2426,10 @@ mod tests {
             assert_eq!(
                 rejected_fallback.as_deref(),
                 Some(
-                    format!("device capability check rejected {width}x{height} below min_coded_extent")
-                        .as_str()
+                    format!(
+                        "device capability check rejected {width}x{height} below min_coded_extent"
+                    )
+                    .as_str()
                 )
             );
         }
@@ -2516,7 +2525,9 @@ mod tests {
             "sub-16 rejection must come from adapter capability validation, got: {reason}"
         );
         assert!(
-            reason.contains("12x12") || reason.contains("dimensions") || reason.contains("compiled"),
+            reason.contains("12x12")
+                || reason.contains("dimensions")
+                || reason.contains("compiled"),
             "sub-16 rejection should report adapter dimension validation: {reason}"
         );
     }

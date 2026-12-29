@@ -364,8 +364,7 @@ impl Remote {
                             self.dirty = true;
                         }
                         cursor(
-                            k.is_some()
-                                && (!matches!(k, Some(Use | StopPreview)) || self.enabled),
+                            k.is_some() && (!matches!(k, Some(Use | StopPreview)) || self.enabled),
                         );
                         if m.id == 0x201 {
                             self.window.focus();
@@ -470,8 +469,7 @@ impl RemoteSession {
         }
         if !changed && self.last_refresh.elapsed() >= Duration::from_millis(50) {
             self.last_refresh = Instant::now();
-            if let Some((frame, snap)) =
-                crate::dvd_remote::live_frame(&self.data_dir, &self.source)
+            if let Some((frame, snap)) = crate::dvd_remote::live_frame(&self.data_dir, &self.source)
             {
                 let prev_digest = self
                     .last_frame
@@ -520,11 +518,7 @@ impl RemoteSession {
 
 /// Interactive disc menu loop used by `playback::menu` when the user opens
 /// manual DVD menu selection.
-pub(crate) fn run_interactive_menu(
-    root: &Path,
-    label: &str,
-    all: &[Value],
-) -> R<(usize, i32)> {
+pub(crate) fn run_interactive_menu(root: &Path, label: &str, all: &[Value]) -> R<(usize, i32)> {
     let data_dir = crate::queue::home();
     let title = if label.trim().is_empty() {
         "DVD menu"
@@ -537,9 +531,8 @@ pub(crate) fn run_interactive_menu(
             match action {
                 Cancel => return Err("DVD menu cancelled".into()),
                 Use => {
-                    let chosen_title = session.last_report["current_title"]
-                        .as_u64()
-                        .unwrap_or(1) as usize;
+                    let chosen_title =
+                        session.last_report["current_title"].as_u64().unwrap_or(1) as usize;
                     let chosen_audio_idx = session.last_report["current_audio"]
                         .as_u64()
                         .unwrap_or(1)
@@ -599,7 +592,9 @@ pub(crate) fn notify_window_update(
     frame: Option<&crate::dvd_remote::DecodedFrame>,
 ) {
     let canon = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    let guard = active_window_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = active_window_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(active) = guard.as_ref() {
         if active.source == canon {
             let _ = active.tx.send(WindowCommand::Sync {
@@ -613,7 +608,9 @@ pub(crate) fn notify_window_update(
 /// Close any open background native remote window cleanly (called on `--serve` / GUI exit).
 pub(crate) fn close_active_window() {
     let taken = {
-        let mut guard = active_window_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = active_window_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.take()
     };
     if let Some(mut active) = taken {
@@ -676,22 +673,18 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
             let init_frame_clone = initial_frame.clone();
 
             let handle = thread::spawn(move || {
-                let mut session = match RemoteSession::open(
-                    &thread_source,
-                    &thread_dir,
-                    &window_title,
-                    hidden,
-                ) {
-                    Ok(mut s) => {
-                        s.sync_external(&init_report_clone, init_frame_clone.as_ref());
-                        let _ = ready_tx.send(Ok(window_status_json(&s, contract_version)));
-                        s
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
+                let mut session =
+                    match RemoteSession::open(&thread_source, &thread_dir, &window_title, hidden) {
+                        Ok(mut s) => {
+                            s.sync_external(&init_report_clone, init_frame_clone.as_ref());
+                            let _ = ready_tx.send(Ok(window_status_json(&s, contract_version)));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
                 loop {
                     match session.step() {
                         Ok(None) => break,
@@ -722,7 +715,9 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
             let status = ready_rx
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| "Timed out waiting for native remote window".to_owned())??;
-            let mut guard = active_window_slot().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = active_window_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *guard = Some(ActiveRemoteWindow {
                 source: canon,
                 tx: cmd_tx,
@@ -731,7 +726,9 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
             Ok(status)
         }
         "status" => {
-            let mut guard = active_window_slot().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = active_window_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(active) = guard.as_ref() {
                 let (tx, rx) = mpsc::channel();
                 if active.tx.send(WindowCommand::Status(tx)).is_ok() {
@@ -755,7 +752,9 @@ pub(crate) fn window_operation(input: &Value, dir: &Path) -> R<Value> {
         }
         "close" => {
             let taken = {
-                let mut guard = active_window_slot().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = active_window_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 guard.take()
             };
             if let Some(mut active) = taken {
@@ -848,12 +847,7 @@ mod tests {
             let mut demo = Vec::with_capacity(64 * 36 * 4);
             for y in 0..36 {
                 for x in 0..64 {
-                    demo.extend_from_slice(&[
-                        (30 + x * 3) as u8,
-                        (50 + y * 4) as u8,
-                        120,
-                        255,
-                    ]);
+                    demo.extend_from_slice(&[(30 + x * 3) as u8, (50 + y * 4) as u8, 120, 255]);
                 }
             }
             let frame = crate::dvd_remote::DecodedFrame {
@@ -905,8 +899,7 @@ mod tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("remote-window-session");
         let disc = crate::remote_disc::disc_fixture(&data.path);
-        let mut session =
-            RemoteSession::open(&disc, &data.path, "Live Remote Test", true).unwrap();
+        let mut session = RemoteSession::open(&disc, &data.path, "Live Remote Test", true).unwrap();
         assert_eq!(session.last_report["in_title"], false);
         assert_eq!(session.last_report["menu_open"], true);
         // Send Enter key through the real native window message queue and poll it.

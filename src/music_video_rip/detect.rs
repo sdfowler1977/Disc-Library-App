@@ -445,13 +445,19 @@ impl TempoTracker {
         let min_useful_delta = self.min_period_ms / 2.01;
 
         // Retain every observation that can still support a configured tempo.
-        while self.recent.front().is_some_and(|&t| time_ms.saturating_sub(t) as f64 > max_useful_delta) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|&t| time_ms.saturating_sub(t) as f64 > max_useful_delta)
+        {
             self.recent.pop_front();
         }
         if self.recent.len() == self.recent.capacity() {
             let additional = self.recent.capacity().max(1);
             reserve((additional as u64).saturating_mul(std::mem::size_of::<u64>() as u64))?;
-            self.recent.try_reserve_exact(additional).map_err(|e| format!("Tempo history: {e}"))?;
+            self.recent
+                .try_reserve_exact(additional)
+                .map_err(|e| format!("Tempo history: {e}"))?;
         }
         for &prev in &self.recent {
             let delta = time_ms.saturating_sub(prev);
@@ -465,7 +471,9 @@ impl TempoTracker {
             if d < min_useful_delta {
                 break;
             }
-            let p_min = (d / 1.50).max((d / 1.10).min((d - hop).max(0.0))).max(1e-12);
+            let p_min = (d / 1.50)
+                .max((d / 1.10).min((d - hop).max(0.0)))
+                .max(1e-12);
             let p_max = (2.0 * d).min((d / 0.90).max(d + hop));
             let lo = Self::period_to_bin_floor(p_min).max(self.min_bin);
             let hi = Self::period_to_bin_ceil(p_max).min(self.max_bin);
@@ -493,9 +501,7 @@ impl TempoTracker {
                         let next_len = self.step_best.len() + 1;
                         if next_len > self.step_best_reserved {
                             let add = (next_len - self.step_best_reserved) as u64;
-                            if let Err(err) =
-                                reserve(add.saturating_mul(Self::STEP_ENTRY_BYTES))
-                            {
+                            if let Err(err) = reserve(add.saturating_mul(Self::STEP_ENTRY_BYTES)) {
                                 self.step_best.clear();
                                 return Err(err);
                             }
@@ -653,7 +659,8 @@ impl<'a> SoundStreamAnalyzer<'a> {
         let fft_hop_samples = frames_for(spectral_hop_ms)?;
 
         let repeat_window = usize::try_from(settings.level_window_ms.max(1))
-            .ok().and_then(|v| v.checked_mul(10))
+            .ok()
+            .and_then(|v| v.checked_mul(10))
             .ok_or("Audio window exceeds addressable storage")?;
         let repeat_step = (level_hop_ms as usize).max(1);
         let repeat_eval_stride = ((settings.boundary_window_ms / 4) / level_hop_ms).max(1);
@@ -675,8 +682,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
             .saturating_mul(std::mem::size_of::<f64>() as u64)
             .saturating_mul(4)
             .saturating_add(
-                (active_fft as u64 / 2 + 1)
-                    .saturating_mul(std::mem::size_of::<f64>() as u64),
+                (active_fft as u64 / 2 + 1).saturating_mul(std::mem::size_of::<f64>() as u64),
             )
             .saturating_add(
                 (active_fft as u64 / 2)
@@ -965,11 +971,8 @@ impl<'a> SoundStreamAnalyzer<'a> {
                 self.fft_mag[i] =
                     (self.fft_re[i] * self.fft_re[i] + self.fft_im[i] * self.fft_im[i]).sqrt();
             }
-            let current = extract_peaks(
-                &self.fft_mag,
-                self.peak_floor_percent,
-                self.peaks_per_frame,
-            );
+            let current =
+                extract_peaks(&self.fft_mag, self.peak_floor_percent, self.peaks_per_frame);
             if let Some(previous) = self.prev_peaks.as_ref() {
                 let change = peak_change_percent(previous, &current, self.peak_tolerance);
                 let time_ms = self.spectral_frame_idx * self.spectral_hop_ms;
@@ -1033,12 +1036,9 @@ impl<'a> SoundStreamAnalyzer<'a> {
             let stride = (self.repeat_eval_stride as usize).max(1);
             let mut mid = start_mid;
             while mid + self.repeat_window / 2 <= self.repeat_ring.len() {
-                if let Some(score) = eval_ring_repeat(
-                    &self.repeat_ring,
-                    mid,
-                    self.repeat_window,
-                    self.repeat_step,
-                ) {
+                if let Some(score) =
+                    eval_ring_repeat(&self.repeat_ring, mid, self.repeat_window, self.repeat_step)
+                {
                     let center_ms = (self.repeat_ring_start + mid as u64) * self.level_hop_ms;
                     self.push_repeat_event(center_ms, score)?;
                 }
@@ -1064,12 +1064,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
 
 /// Evaluate local opening-repeat similarity at `mid` inside a bounded sliding
 /// level ring buffer without retaining the full recording's level history.
-fn eval_ring_repeat(
-    ring: &VecDeque<f32>,
-    mid: usize,
-    window: usize,
-    step: usize,
-) -> Option<f32> {
+fn eval_ring_repeat(ring: &VecDeque<f32>, mid: usize, window: usize, step: usize) -> Option<f32> {
     if window == 0 || mid >= ring.len() {
         return None;
     }
@@ -1269,7 +1264,8 @@ fn analyse_sound_mp4(
         for index in 0..track.sizes.len() {
             mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
             pcm_chunk.clear();
-            decoder.decode_frame(&sample_buf, &mut pcm_chunk)
+            decoder
+                .decode_frame(&sample_buf, &mut pcm_chunk)
                 .map_err(|e| format!("Cannot decode MP4 AAC sample {index}: {e}"))?;
             analyzer.push_interleaved(&pcm_chunk)?;
         }
@@ -1292,11 +1288,11 @@ fn analyse_sound_mp4(
             mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
             batch.push(sample_buf.clone());
             if batch.len() >= 32 || index + 1 == track.sizes.len() {
-                let decoded =
-                    crate::audio_track_splitter::audio_codecs::alac::decode_alac_packets(
-                        &track.alac_cookie,
-                        &batch,
-                    ).map_err(|e| format!("Cannot decode ALAC up to sample {index}: {e}"))?;
+                let decoded = crate::audio_track_splitter::audio_codecs::alac::decode_alac_packets(
+                    &track.alac_cookie,
+                    &batch,
+                )
+                .map_err(|e| format!("Cannot decode ALAC up to sample {index}: {e}"))?;
                 analyzer.push_interleaved(&decoded.samples)?;
                 batch.clear();
             }
@@ -1356,7 +1352,8 @@ fn analyse_sound_mkv(
                 }
                 for frame in &blk.frames {
                     pcm_chunk.clear();
-                    decoder.decode_frame(frame, &mut pcm_chunk)
+                    decoder
+                        .decode_frame(frame, &mut pcm_chunk)
                         .map_err(|e| format!("Cannot decode AAC at {} ms: {e}", blk.pts_ms))?;
                     analyzer.push_interleaved(&pcm_chunk)?;
                 }
@@ -1453,8 +1450,9 @@ fn analyse_sound_mkv(
                     }
                     if let (Some(dec), Some(an)) = (decoder.as_mut(), analyzer.as_mut()) {
                         pcm_chunk.clear();
-                        dec.decode_packet(frame, &mut pcm_chunk)
-                            .map_err(|e| format!("Cannot decode Vorbis at {} ms: {e}", blk.pts_ms))?;
+                        dec.decode_packet(frame, &mut pcm_chunk).map_err(|e| {
+                            format!("Cannot decode Vorbis at {} ms: {e}", blk.pts_ms)
+                        })?;
                         an.push_interleaved(&pcm_chunk)?;
                     }
                 }
@@ -1482,7 +1480,8 @@ fn analyse_sound_mkv(
                 }
                 for frame in &blk.frames {
                     pcm_chunk.clear();
-                    decoder.decode_packet(frame, &mut pcm_chunk)
+                    decoder
+                        .decode_packet(frame, &mut pcm_chunk)
                         .map_err(|e| format!("Cannot decode FLAC at {} ms: {e}", blk.pts_ms))?;
                     analyzer.push_interleaved(&pcm_chunk)?;
                 }
@@ -1505,9 +1504,8 @@ fn analyse_sound_mkv(
                         if analyzer.is_none() {
                             let rate = decoder.sample_rate();
                             let ch = decoder.channels();
-                            analyzer = Some(SoundStreamAnalyzer::try_new(
-                                rate, ch, settings, policy,
-                            )?);
+                            analyzer =
+                                Some(SoundStreamAnalyzer::try_new(rate, ch, settings, policy)?);
                         }
                         if let Some(an) = analyzer.as_mut() {
                             an.push_interleaved(&pcm_chunk)?;
@@ -1785,7 +1783,12 @@ fn analyse_sound_mp3_stream(
         decoder.push_bytes(&raw[..n], &mut pcm)?;
         if !pcm.is_empty() {
             if analyzer.is_none() {
-                analyzer = Some(SoundStreamAnalyzer::try_new(decoder.sample_rate(), decoder.channels(), settings, policy)?);
+                analyzer = Some(SoundStreamAnalyzer::try_new(
+                    decoder.sample_rate(),
+                    decoder.channels(),
+                    settings,
+                    policy,
+                )?);
             }
             if let Some(an) = analyzer.as_mut() {
                 an.push_interleaved(&pcm)?;
@@ -2133,8 +2136,8 @@ fn analyse_pictures_mp4(
         return Ok(PictureAnalysis::default());
     };
     let total = video.sizes.len();
-    let luma_frame_bytes = u64::from(video.width.max(16))
-        .saturating_mul(u64::from(video.height.max(16)));
+    let luma_frame_bytes =
+        u64::from(video.width.max(16)).saturating_mul(u64::from(video.height.max(16)));
     let grid = picture_grid(settings, video.width, video.height);
     let max_sample_bytes = video.sizes.iter().copied().max().unwrap_or(0) as u64;
     let base_work_bytes = luma_frame_bytes
@@ -2193,9 +2196,7 @@ fn analyse_pictures_mp4(
             desired
         } else {
             let ceiling = policy.system_ceiling();
-            let extra_cap = ceiling
-                .saturating_sub(base_work_bytes)
-                / per_worker_bytes.max(1);
+            let extra_cap = ceiling.saturating_sub(base_work_bytes) / per_worker_bytes.max(1);
             desired.min((extra_cap as usize).saturating_add(1)).max(1)
         }
     } else {
@@ -2221,7 +2222,12 @@ fn analyse_pictures_mp4(
             .saturating_add(per_worker_bytes.saturating_mul((parallel_workers - 1) as u64))
             .saturating_add(batch_grid_bytes);
         if lease
-            .ensure(policy, "detect_video_mp4_workers", pool_bytes, EVENT_BUDGET_CHUNK_BYTES)
+            .ensure(
+                policy,
+                "detect_video_mp4_workers",
+                pool_bytes,
+                EVENT_BUDGET_CHUNK_BYTES,
+            )
             .is_ok()
         {
             analysis.workers_used = parallel_workers;
@@ -2230,8 +2236,10 @@ fn analyse_pictures_mp4(
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
                 let batch_len = batch.len();
                 let worker_count = parallel_workers.min(batch_len);
-                let mut slots: Vec<std::sync::Mutex<Option<R<Vec<(u64, Vec<u8>)>>>>> =
-                    (0..batch_len).map(|_| std::sync::Mutex::new(None)).collect();
+                let mut slots: Vec<std::sync::Mutex<Option<R<Vec<(u64, Vec<u8>)>>>>> = (0
+                    ..batch_len)
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
 
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(worker_count);
@@ -2244,10 +2252,14 @@ fn analyse_pictures_mp4(
                                 Ok(f) => f,
                                 Err(e) => {
                                     // Record failure on remaining unclaimed slot if any
-                                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let idx =
+                                        next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     if idx < batch_len {
                                         if let Ok(mut slot) = slots[idx].lock() {
-                                            *slot = Some(Err(format!("Cannot open {}: {e}", path.display())));
+                                            *slot = Some(Err(format!(
+                                                "Cannot open {}: {e}",
+                                                path.display()
+                                            )));
                                         }
                                     }
                                     return;
@@ -2255,7 +2267,8 @@ fn analyse_pictures_mp4(
                             };
                             let mut sample_buf = Vec::new();
                             loop {
-                                let local = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let local =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if local >= batch_len {
                                     break;
                                 }
@@ -2358,7 +2371,12 @@ fn analyse_pictures_mkv(
     policy: &BudgetPolicy,
 ) -> R<PictureAnalysis> {
     let meta = mkv::read_mkv_metadata(path)?;
-    let Some(video) = meta.tracks.iter().find(|track| track.track_type == 1).cloned() else {
+    let Some(video) = meta
+        .tracks
+        .iter()
+        .find(|track| track.track_type == 1)
+        .cloned()
+    else {
         return Ok(PictureAnalysis {
             duration_ms: meta.duration_ms,
             ..PictureAnalysis::default()
@@ -2377,8 +2395,13 @@ fn analyse_pictures_mkv(
     // AVC permits up to 16 reference frames in the decoded picture buffer.
     const REORDER_WINDOW: usize = 16;
     let grid = picture_grid(settings, video.width, video.height);
-    let work_bytes = frame_bytes.saturating_mul(4)
-        .saturating_add((grid as u64).saturating_pow(2).saturating_mul(REORDER_WINDOW as u64 + 4))
+    let work_bytes = frame_bytes
+        .saturating_mul(4)
+        .saturating_add(
+            (grid as u64)
+                .saturating_pow(2)
+                .saturating_mul(REORDER_WINDOW as u64 + 4),
+        )
         .saturating_add(128 * 1024);
     let mut lease = super::acquire_budget(policy, "detect_video_mkv", work_bytes)?;
 
@@ -2414,9 +2437,14 @@ fn analyse_pictures_mkv(
             _ => default_frame_ms,
         };
         for (idx, raw) in blk.frames.iter().enumerate() {
-            lease.ensure(policy, "detect_video_mkv",
-                work_bytes.saturating_add((raw.len() as u64).saturating_mul(3))
-                    .saturating_add(seq.saturating_mul(64)), EVENT_BUDGET_CHUNK_BYTES)?;
+            lease.ensure(
+                policy,
+                "detect_video_mkv",
+                work_bytes
+                    .saturating_add((raw.len() as u64).saturating_mul(3))
+                    .saturating_add(seq.saturating_mul(64)),
+                EVENT_BUDGET_CHUNK_BYTES,
+            )?;
             let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
             let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
             let (y, width, height) = decoder.decode_avcc_sample_luma(&cleaned)?;
@@ -2564,7 +2592,11 @@ impl PictureMeasure {
                     && luma_distance(&original, picture)
                         <= f64::from(self.still_level).max(self.motion));
             if difference >= self.shot_change_level && returned {
-                for events in [&mut self.shot_changes, &mut self.letterbox_changes, &mut self.overlay_changes] {
+                for events in [
+                    &mut self.shot_changes,
+                    &mut self.letterbox_changes,
+                    &mut self.overlay_changes,
+                ] {
                     while events.last().is_some_and(|&t| t >= edge) {
                         events.pop();
                     }
@@ -2607,8 +2639,8 @@ impl PictureMeasure {
         } else {
             self.still_run = 0;
         }
-        self.motion += (f64::from(difference).min(level) - self.motion)
-            / self.title_card_frames.max(1) as f64;
+        self.motion +=
+            (f64::from(difference).min(level) - self.motion) / self.title_card_frames.max(1) as f64;
         self.previous = Some(picture.to_vec());
     }
 
@@ -2701,9 +2733,7 @@ fn extreme_share(grid: &[u8], black_luma: u32, title_card_extreme_percent: u32) 
     }
     let extreme = grid
         .iter()
-        .filter(|&&value| {
-            u32::from(value) <= black_luma || u32::from(value) >= 255 - black_luma
-        })
+        .filter(|&&value| u32::from(value) <= black_luma || u32::from(value) >= 255 - black_luma)
         .count();
     extreme * 100 / grid.len() >= title_card_extreme_percent as usize
 }
@@ -2796,7 +2826,9 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
         }
         // A rejected candidate must not move the next clip's start. In
         // particular, rapid cuts inside a song must not punch gaps in it.
-        if end - start < settings.min_clip_ms || duration_ms.saturating_sub(end) < settings.min_clip_ms {
+        if end - start < settings.min_clip_ms
+            || duration_ms.saturating_sub(end) < settings.min_clip_ms
+        {
             rejected.push(Rejected {
                 time_ms: time,
                 confidence: score,
@@ -2804,16 +2836,17 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
             });
             continue;
         }
-        if !anchors.contains(&time) && anchors
-            .range(time..time.saturating_add(settings.min_clip_ms))
-            .any(|&next| {
-                duration_ms.saturating_sub(next) >= settings.min_clip_ms
-                    && confidence(
-                        &audio_evidence(sound, next, settings),
-                        &video_evidence(pictures, next, settings.boundary_window_ms),
-                        settings,
-                    ) >= score
-            })
+        if !anchors.contains(&time)
+            && anchors
+                .range(time..time.saturating_add(settings.min_clip_ms))
+                .any(|&next| {
+                    duration_ms.saturating_sub(next) >= settings.min_clip_ms
+                        && confidence(
+                            &audio_evidence(sound, next, settings),
+                            &video_evidence(pictures, next, settings.boundary_window_ms),
+                            settings,
+                        ) >= score
+                })
         {
             rejected.push(Rejected {
                 time_ms: time,
@@ -2927,8 +2960,13 @@ fn audio_evidence(sound: &SoundAnalysis, time_ms: u64, settings: &DetectSettings
         evidence.spectral_change = (peak / 100.0).clamp(0.0, 1.0);
     }
     let onset_window = settings.onset_match_ms.max(hop);
-    let first = sound.onsets.partition_point(|&t| t < time_ms.saturating_sub(onset_window));
-    evidence.onset_aligned = sound.onsets.get(first).is_some_and(|t| t.abs_diff(time_ms) <= onset_window);
+    let first = sound
+        .onsets
+        .partition_point(|&t| t < time_ms.saturating_sub(onset_window));
+    evidence.onset_aligned = sound
+        .onsets
+        .get(first)
+        .is_some_and(|t| t.abs_diff(time_ms) <= onset_window);
     evidence.repeat_match = repeat_match(sound, time_ms, settings);
     evidence
 }
@@ -2966,7 +3004,9 @@ fn repeat_match(sound: &SoundAnalysis, time_ms: u64, settings: &DetectSettings) 
 fn video_evidence(pictures: &PictureAnalysis, time_ms: u64, window_ms: u64) -> VideoEvidence {
     let near = |times: &[u64]| {
         let start = times.partition_point(|&t| t < time_ms.saturating_sub(window_ms));
-        times.get(start).is_some_and(|t| t.abs_diff(time_ms) <= window_ms)
+        times
+            .get(start)
+            .is_some_and(|t| t.abs_diff(time_ms) <= window_ms)
     };
     VideoEvidence {
         available: pictures.available,
@@ -3080,11 +3120,25 @@ mod tests {
             ..PictureAnalysis::default()
         };
         let result = join(&SoundAnalysis::default(), &pictures, &settings());
-        assert_eq!(result.segments.iter().map(|s| (s.start_ms, s.end_ms)).collect::<Vec<_>>(),
-            [(0, 20_000), (20_000, 720_000)]);
+        assert_eq!(
+            result
+                .segments
+                .iter()
+                .map(|s| (s.start_ms, s.end_ms))
+                .collect::<Vec<_>>(),
+            [(0, 20_000), (20_000, 720_000)]
+        );
         assert_eq!(result.rejected.len(), 2);
-        let limited = DetectSettings { max_clip_ms: 600_000, ..settings() };
-        assert_eq!(join(&SoundAnalysis::default(), &pictures, &limited).segments.len(), 1);
+        let limited = DetectSettings {
+            max_clip_ms: 600_000,
+            ..settings()
+        };
+        assert_eq!(
+            join(&SoundAnalysis::default(), &pictures, &limited)
+                .segments
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -3164,15 +3218,17 @@ mod tests {
     #[test]
     fn tempo_estimator_accurately_tracks_multiple_tempos_and_jitter() {
         // Exact pulses across the default range must not bias toward lower bins.
-        for &(spacing_hops, expected_bpm) in &[(40usize, 150.0f64), (50, 120.0), (60, 100.0), (75, 80.0)] {
+        for &(spacing_hops, expected_bpm) in
+            &[(40usize, 150.0f64), (50, 120.0), (60, 100.0), (75, 80.0)]
+        {
             let mut change = vec![0.0f64; spacing_hops * 12];
             let mut idx = 0usize;
             while idx < change.len() {
                 change[idx] = 1.0;
                 idx += spacing_hops;
             }
-            let bpm = estimate_tempo(&change, 10, 60.0, 180.0)
-                .expect("regular pulse tempo is measured");
+            let bpm =
+                estimate_tempo(&change, 10, 60.0, 180.0).expect("regular pulse tempo is measured");
             assert!(
                 (bpm - expected_bpm).abs() < 0.5,
                 "expected {expected_bpm} BPM, got {bpm}"
@@ -3195,7 +3251,11 @@ mod tests {
         for ts in [0u64, 10, 20, 30, 40, 500, 2_000, 3_700, 5_300, 7_100] {
             burst.push(ts);
         }
-        assert_eq!(burst.finish(), None, "irregular burst must not fabricate tempo");
+        assert_eq!(
+            burst.finish(),
+            None,
+            "irregular burst must not fabricate tempo"
+        );
 
         // Pulse strictly outside the configured [min_bpm, max_bpm] range.
         let mut out_of_range = TempoTracker::new(10, 120.0, 180.0);
@@ -3216,7 +3276,9 @@ mod tests {
         for i in 0..20u64 {
             fast.push(i * 12);
         }
-        let bpm = fast.finish().expect("5000 BPM inside [1, 6000] is measured");
+        let bpm = fast
+            .finish()
+            .expect("5000 BPM inside [1, 6000] is measured");
         assert!((bpm - 5_000.0).abs() < 5.0, "expected ~5000 BPM, got {bpm}");
 
         // Range span > 10,000 BPM with a pulse at 6000 BPM (10 ms period).
@@ -3224,7 +3286,9 @@ mod tests {
         for i in 0..20u64 {
             faster.push(i * 10);
         }
-        let bpm = faster.finish().expect("6000 BPM inside [1, 10000] is measured");
+        let bpm = faster
+            .finish()
+            .expect("6000 BPM inside [1, 10000] is measured");
         assert!((bpm - 6_000.0).abs() < 5.0, "expected ~6000 BPM, got {bpm}");
 
         // Sub-1-BPM configured range (0.5 BPM = 120,000 ms period).
@@ -3232,7 +3296,9 @@ mod tests {
         for i in 0..10u64 {
             slow.push(i * 120_000);
         }
-        let bpm = slow.finish().expect("0.5 BPM inside [0.25, 10] is measured");
+        let bpm = slow
+            .finish()
+            .expect("0.5 BPM inside [0.25, 10] is measured");
         assert!((bpm - 0.5).abs() < 0.01, "expected ~0.5 BPM, got {bpm}");
 
         // Very wide range [0.1, 100_000.0] still accurately resolves 120 BPM.
@@ -3240,7 +3306,9 @@ mod tests {
         for i in 0..16u64 {
             wide.push(i * 500);
         }
-        let bpm = wide.finish().expect("120 BPM inside [0.1, 100000] is measured");
+        let bpm = wide
+            .finish()
+            .expect("120 BPM inside [0.1, 100000] is measured");
         assert!((bpm - 120.0).abs() < 0.5, "expected ~120 BPM, got {bpm}");
     }
 
@@ -3270,7 +3338,9 @@ mod tests {
             .collect();
         analyzer.push_interleaved(&pcm).unwrap();
         let result = analyzer.finish().unwrap();
-        let bpm = result.tempo_bpm.expect("real PCM 120 BPM tempo is measured");
+        let bpm = result
+            .tempo_bpm
+            .expect("real PCM 120 BPM tempo is measured");
         assert!(
             (bpm - 120.0).abs() < 3.0,
             "streaming analyzer measured {bpm} BPM on real 120 BPM PCM"
@@ -3468,7 +3538,10 @@ mod tests {
                 }
             })
             .expect_err("partial budget must reject before inserting 4th scratch entry");
-        assert!(err_partial.contains("partial budget exhausted"), "{err_partial}");
+        assert!(
+            err_partial.contains("partial budget exhausted"),
+            "{err_partial}"
+        );
         assert_eq!(reserved_bytes, limit_bytes);
         assert_eq!(partial.step_best_reserved, 3);
         assert!(partial.step_best.is_empty());

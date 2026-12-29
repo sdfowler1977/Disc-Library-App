@@ -150,8 +150,7 @@ pub fn active_vector_backend(allow_simd: bool) -> &'static str {
         if std::arch::is_x86_feature_detected!("avx512f") {
             return "cpu_avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return "cpu_avx2_fma";
         }
@@ -263,8 +262,7 @@ pub fn resample_horizontal_rgba_f32(
             }
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA availability verified at runtime; slice lengths validated above.
             unsafe {
@@ -696,8 +694,7 @@ pub fn resample_vertical_rgba_f32(
             }
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA availability verified at runtime; slice lengths checked above.
             unsafe {
@@ -911,11 +908,7 @@ unsafe fn resample_vertical_rgba_f32_avx2(rows: &[&[f32]], weights: &[f32], dst_
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn resample_vertical_rgba_f32_sse42(
-    rows: &[&[f32]],
-    weights: &[f32],
-    dst_row: &mut [f32],
-) {
+unsafe fn resample_vertical_rgba_f32_sse42(rows: &[&[f32]], weights: &[f32], dst_row: &mut [f32]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -1208,10 +1201,9 @@ unsafe fn diff_metrics_rgba16_avx512bw(a: &[u16], b: &[u16]) -> RowDiffAccum {
     let n = a.len();
     let mut i = 0usize;
     let rgb_mask_arr: [u16; 32] = [
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
+        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF,
+        0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF,
+        0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
     ];
     let rgb_mask = _mm512_loadu_si512(rgb_mask_arr.as_ptr() as *const _);
     let mut max_vec = _mm512_setzero_si512();
@@ -1274,9 +1266,7 @@ unsafe fn diff_metrics_rgba16_avx2(a: &[u16], b: &[u16]) -> RowDiffAccum {
     let mut acc = RowDiffAccum::default();
     let n = a.len();
     let mut i = 0usize;
-    let rgb_mask = _mm256_setr_epi16(
-        -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0,
-    );
+    let rgb_mask = _mm256_setr_epi16(-1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0);
     let mut max_vec = _mm256_setzero_si256();
     while i + 16 <= n {
         let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
@@ -1838,7 +1828,9 @@ mod tests {
         assert!(!active_vector_backend(true).is_empty());
 
         let a: Vec<u16> = (0..136).map(|i| ((i * 1021) % 65_536) as u16).collect();
-        let b: Vec<u16> = (0..136).map(|i| ((i * 2039 + 77) % 65_536) as u16).collect();
+        let b: Vec<u16> = (0..136)
+            .map(|i| ((i * 2039 + 77) % 65_536) as u16)
+            .collect();
         let simd = diff_metrics_rgba16(&a, &b, true);
         let scalar = diff_metrics_rgba16(&a, &b, false);
         assert_eq!(simd, scalar);
@@ -1867,8 +1859,8 @@ mod tests {
             0u32, 1, 2, 1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 14, 15,
         ];
         let w = [
-            0.25f32, 0.5, 0.25, 0.2, 0.6, 0.2, 0.3, 0.4, 0.3, 0.1, 0.8, 0.1, 0.25, 0.5, 0.25,
-            0.15, 0.7, 0.15, 0.33, 0.34, 0.33,
+            0.25f32, 0.5, 0.25, 0.2, 0.6, 0.2, 0.3, 0.4, 0.3, 0.1, 0.8, 0.1, 0.25, 0.5, 0.25, 0.15,
+            0.7, 0.15, 0.33, 0.34, 0.33,
         ];
         let mut dst_simd = vec![0.0f32; 28];
         let mut dst_scalar = vec![0.0f32; 28];

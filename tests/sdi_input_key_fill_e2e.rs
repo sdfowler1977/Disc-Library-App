@@ -53,7 +53,10 @@ fn process(dir: &Path) -> Command {
 }
 
 fn run_cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
-    let out = process(dir).args(args).output().expect("spawn disc-library");
+    let out = process(dir)
+        .args(args)
+        .output()
+        .expect("spawn disc-library");
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -77,7 +80,8 @@ fn free_port() -> u16 {
 }
 
 fn seed_mcp_settings(dir: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(dir.join("settings"), settings).unwrap();
 }
 
@@ -114,7 +118,9 @@ impl McpServer {
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.port,
@@ -136,9 +142,8 @@ impl McpServer {
             .unwrap()
             .parse()
             .unwrap();
-        let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|e| {
-            panic!("invalid MCP response JSON: {e}\n{body_part}")
-        });
+        let parsed: Value = serde_json::from_str(body_part)
+            .unwrap_or_else(|e| panic!("invalid MCP response JSON: {e}\n{body_part}"));
         (status, parsed)
     }
 
@@ -182,8 +187,12 @@ fn wav_channel0_freq_hz(path: &Path) -> (u16, u32, f64) {
     let mut data_slice: &[u8] = &[];
     while off + 8 <= bytes.len() {
         let id = &bytes[off..off + 4];
-        let sz = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
-            as usize;
+        let sz = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]) as usize;
         if id == b"data" {
             data_slice = &bytes[off + 8..(off + 8 + sz).min(bytes.len())];
             break;
@@ -212,7 +221,15 @@ fn wav_channel0_freq_hz(path: &Path) -> (u16, u32, f64) {
 fn assert_no_forbidden_metadata(path: &Path) {
     let bytes = fs::read(path).expect("read media output");
     let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-    for forbidden in ["lavf", "lavc", "x264", "handbrake", "ffmpeg", "disc library", "c2pa"] {
+    for forbidden in [
+        "lavf",
+        "lavc",
+        "x264",
+        "handbrake",
+        "ffmpeg",
+        "disc library",
+        "c2pa",
+    ] {
         assert!(
             !lower.contains(forbidden),
             "output {} must not contain forbidden provenance string '{forbidden}'",
@@ -240,7 +257,10 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
                 r#"{"action":"capture_frame","device":"SDI-Missing"}"#,
             ],
         );
-        assert!(!cap_ok, "must refuse live SDI capture when hardware is absent");
+        assert!(
+            !cap_ok,
+            "must refuse live SDI capture when hardware is absent"
+        );
         assert!(
             cap_err.contains("SDI source") && cap_err.contains("unavailable"),
             "must report clear scoped SDI unavailability error, got: {cap_err}"
@@ -286,7 +306,10 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
     // Verify persisted settings are readable through --settings-get as well.
     let (ok, got, err) = run_cli(&dir, &["--settings-get", "cap.pro.sdi_key_fill_mode"]);
     assert!(ok, "--settings-get failed: {err}");
-    assert!(got.contains("external_key_fill"), "unexpected --settings-get: {got}");
+    assert!(
+        got.contains("external_key_fill"),
+        "unexpected --settings-get: {got}"
+    );
 
     // 4. Create recorded 10-bit V210 SDI fixtures (dual-link separate fill & key files)
     //    carrying 8-channel embedded audio (440/660/880/1100 Hz) + drop-frame RP188/LTC.
@@ -346,7 +369,10 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
     assert_eq!(cap_ext["top_right_bgra"], json!([255, 0, 255, 255]));
     // Bottom-left has white key -> shows fill (orange/gold, B < 80, G > 140, R > 200).
     let bl = cap_ext["bottom_left_bgra"].as_array().unwrap();
-    assert!(bl[0].as_u64().unwrap() < 80 && bl[2].as_u64().unwrap() > 200, "bottom_left fill: {bl:?}");
+    assert!(
+        bl[0].as_u64().unwrap() < 80 && bl[2].as_u64().unwrap() > 200,
+        "bottom_left fill: {bl:?}"
+    );
     let png_bytes = fs::read(&snap_ext).unwrap();
     assert_eq!(&png_bytes[..4], b"\x89PNG");
 
@@ -378,8 +404,14 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
     let (ch2, sr2, freq2) = wav_channel0_freq_hz(&wav_pair2);
     assert_eq!((ch1, sr1), (2, 48_000));
     assert_eq!((ch2, sr2), (2, 48_000));
-    assert!((freq1 - 440.0).abs() < 40.0, "pair 1+2 should be ~440 Hz, got {freq1}");
-    assert!((freq2 - 660.0).abs() < 40.0, "pair 3+4 should be ~660 Hz, got {freq2}");
+    assert!(
+        (freq1 - 440.0).abs() < 40.0,
+        "pair 1+2 should be ~440 Hz, got {freq1}"
+    );
+    assert!(
+        (freq2 - 660.0).abs() < 40.0,
+        "pair 3+4 should be ~660 Hz, got {freq2}"
+    );
 
     // 6. Register SourceKind::Sdi into Studio SceneSet and verify persistence.
     let reg_scene = cli_json(
@@ -398,7 +430,10 @@ fn sdi_cli_settings_key_fill_timecode_audio_and_clean_recordings_e2e() {
         ],
     );
     assert_eq!(reg_scene["source_kind"], "sdi");
-    assert!(reg_scene["source_id"].as_str().unwrap().starts_with("sdi:fixture:"));
+    assert!(reg_scene["source_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("sdi:fixture:"));
     let scenes_raw = fs::read_to_string(dir.join("capture-scenes")).unwrap();
     assert!(scenes_raw.contains("\"kind\": \"sdi\""));
 
@@ -495,9 +530,15 @@ fn sdi_mcp_rpc_schema_execution_and_scoped_failure_isolation_e2e() {
         .find(|t| t["name"] == "sdi_input")
         .expect("sdi_input tool must be published in MCP tools/list");
     assert_eq!(sdi_tool["inputSchema"]["additionalProperties"], false);
-    assert!(sdi_tool["inputSchema"]["properties"].get("key_fill_mode").is_some());
-    assert!(sdi_tool["inputSchema"]["properties"].get("audio_channels").is_some());
-    assert!(sdi_tool["inputSchema"]["properties"].get("timecode_source").is_some());
+    assert!(sdi_tool["inputSchema"]["properties"]
+        .get("key_fill_mode")
+        .is_some());
+    assert!(sdi_tool["inputSchema"]["properties"]
+        .get("audio_channels")
+        .is_some());
+    assert!(sdi_tool["inputSchema"]["properties"]
+        .get("timecode_source")
+        .is_some());
 
     // Reject unknown field strictly.
     let (ok, _) = server.call_tool(
@@ -555,12 +596,21 @@ fn sdi_mcp_rpc_schema_execution_and_scoped_failure_isolation_e2e() {
             "sdi_input",
             json!({"action": "capture_frame", "device": "NonExistent-SDI-Card"}),
         );
-        assert!(!fail_ok, "missing hardware must return scoped error: {fail_body}");
+        assert!(
+            !fail_ok,
+            "missing hardware must return scoped error: {fail_body}"
+        );
     }
     let (after_ok, after_probe) = server.call_tool(8, "sdi_input", json!({"action": "probe"}));
-    assert!(after_ok, "scoped failure must not degrade backend: {after_probe}");
+    assert!(
+        after_ok,
+        "scoped failure must not degrade backend: {after_probe}"
+    );
     let (studio_ok, studio_res) = server.call_tool(9, "studio_status", json!({}));
-    assert!(studio_ok, "unrelated studio_status must stay healthy: {studio_res}");
+    assert!(
+        studio_ok,
+        "unrelated studio_status must stay healthy: {studio_res}"
+    );
 
     drop(server);
     let _ = fs::remove_dir_all(&dir);
@@ -581,19 +631,35 @@ fn sdi_gui_widget_binding_and_operations_declaration_e2e() {
         .dispatch("select_sdi_input_format", Some(&json!("2160p59.94")), None)
         .unwrap();
     surface
-        .dispatch("select_sdi_key_fill_mode", Some(&json!("external_key_inverted")), None)
+        .dispatch(
+            "select_sdi_key_fill_mode",
+            Some(&json!("external_key_inverted")),
+            None,
+        )
         .unwrap();
     surface
         .dispatch("select_sdi_audio_channels", Some(&json!("5+6")), None)
         .unwrap();
     surface
-        .dispatch("select_sdi_timecode_source", Some(&json!("rp188_ltc")), None)
+        .dispatch(
+            "select_sdi_timecode_source",
+            Some(&json!("rp188_ltc")),
+            None,
+        )
         .unwrap();
     surface
-        .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
+        .dispatch(
+            "select_sdi_timecode_drop_frame",
+            Some(&json!("drop_frame")),
+            None,
+        )
         .unwrap();
     surface
-        .dispatch("select_sdi_key_fill_sync_policy", Some(&json!("nearest")), None)
+        .dispatch(
+            "select_sdi_key_fill_sync_policy",
+            Some(&json!("nearest")),
+            None,
+        )
         .unwrap();
     surface
         .dispatch("select_sdi_key_fill_max_skew_ms", Some(&json!(15)), None)
@@ -614,7 +680,10 @@ fn sdi_gui_widget_binding_and_operations_declaration_e2e() {
     assert_eq!(applied["sdi.input.key_fill_max_skew_ms"], 15);
     assert_eq!(applied["sdi.input.workers"], 8);
     assert_eq!(applied["sdi.input.yolo"], true);
-    assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "2160p59.94");
+    assert_eq!(
+        reg.get_text("cap.pro.sdi_input_format").unwrap(),
+        "2160p59.94"
+    );
     assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "5+6");
     assert_eq!(
         reg.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
@@ -843,12 +912,18 @@ fn sdi_10bit_mov_16bit_png_key_fill_timestamp_sync_and_yolo_parallelism_e2e() {
     assert_eq!(cap["workers_used"], 6);
     assert_eq!(cap["yolo_mode"], true);
     assert_eq!(cap["key_fill_dropped_fill"], 2);
-    assert_eq!(cap["key_fill_sync_delta_us"].as_i64().unwrap().abs() <= 10_000, true);
+    assert_eq!(
+        cap["key_fill_sync_delta_us"].as_i64().unwrap().abs() <= 10_000,
+        true
+    );
     assert_eq!(cap["top_right_bgra"], json!([0, 255, 0, 255]));
     // Verify PNG IHDR bit depth is 16 (byte 24 in PNG file = IHDR bit depth)!
     let png_bytes = fs::read(&snap16).unwrap();
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(png_bytes[24], 16, "10-bit V210 capture_frame must write a 16-bit PNG");
+    assert_eq!(
+        png_bytes[24], 16,
+        "10-bit V210 capture_frame must write a 16-bit PNG"
+    );
 
     // 2. Strict sync mode must refuse the 66 ms offset instead of pairing wrong instants!
     let (strict_ok, _, strict_err) = run_cli(
@@ -867,7 +942,10 @@ fn sdi_10bit_mov_16bit_png_key_fill_timestamp_sync_and_yolo_parallelism_e2e() {
         ],
     );
     assert!(!strict_ok, "strict sync mode must reject 66 ms offset");
-    assert!(strict_err.contains("skew") && strict_err.contains("strict"), "{strict_err}");
+    assert!(
+        strict_err.contains("skew") && strict_err.contains("strict"),
+        "{strict_err}"
+    );
 
     // 3. Record 10-bit V210 end-to-end into a MOV ProRes 4444 (.mov) container!
     let mov_out = dir.join("sdi_10bit_master.mov");
@@ -1004,7 +1082,10 @@ fn sdi_12bit_y212_r210_8k_4320p60_and_yolo_persistence_e2e() {
     assert_eq!(cap["yolo_mode"], true);
     let png_bytes = fs::read(&snap16).unwrap();
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(png_bytes[24], 16, "12-bit Y212 capture must emit 16-bit PNG");
+    assert_eq!(
+        png_bytes[24], 16,
+        "12-bit Y212 capture must emit 16-bit PNG"
+    );
 
     let mov_out = dir.join("y212_12bit_master.mov");
     let rec = cli_json(

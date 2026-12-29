@@ -423,16 +423,8 @@ pub fn is_black_picture(picture: &Picture, settings: &ChapterSettings) -> bool {
     {
         return false;
     }
-    let du: u64 = picture
-        .cb
-        .iter()
-        .map(|&v| u64::from(v).abs_diff(128))
-        .sum();
-    let dv: u64 = picture
-        .cr
-        .iter()
-        .map(|&v| u64::from(v).abs_diff(128))
-        .sum();
+    let du: u64 = picture.cb.iter().map(|&v| u64::from(v).abs_diff(128)).sum();
+    let dv: u64 = picture.cr.iter().map(|&v| u64::from(v).abs_diff(128)).sum();
     let deviation = round_div(du + dv, (picture.cb.len() + picture.cr.len()) as u64);
     deviation <= u32::from(settings.black_chroma)
 }
@@ -500,14 +492,17 @@ impl ElevatedRun {
         }
         let start = self.first as usize;
         let end = (self.last + 1) as usize;
-        let total = i64::from(means[end]).saturating_sub(i64::from(means[start])).abs();
+        let total = i64::from(means[end])
+            .saturating_sub(i64::from(means[start]))
+            .abs();
         if total.unsigned_abs() < u64::from(settings.fade_total_level) {
             return false;
         }
         let mut sharpest = 0i64;
         for index in start..end {
-            let step =
-                i64::from(means[index + 1]).saturating_sub(i64::from(means[index])).abs();
+            let step = i64::from(means[index + 1])
+                .saturating_sub(i64::from(means[index]))
+                .abs();
             sharpest = sharpest.max(step);
         }
         2 * sharpest <= total
@@ -555,7 +550,10 @@ pub fn shot_boundaries(pictures: &[Picture], settings: &ChapterSettings) -> Vec<
     let mut distances = Vec::with_capacity(frames - 1);
     let mut changes = Vec::with_capacity(frames - 1);
     for index in 0..frames - 1 {
-        distances.push(histogram_distance(&histograms[index], &histograms[index + 1]));
+        distances.push(histogram_distance(
+            &histograms[index],
+            &histograms[index + 1],
+        ));
         changes.push(changed_block_percent(
             &blocks[index],
             &blocks[index + 1],
@@ -601,7 +599,15 @@ pub fn shot_boundaries(pictures: &[Picture], settings: &ChapterSettings) -> Vec<
                 continue;
             }
         }
-        if !confirms(&run, pictures, &histograms, &blocks, &changes, window, settings) {
+        if !confirms(
+            &run,
+            pictures,
+            &histograms,
+            &blocks,
+            &changes,
+            window,
+            settings,
+        ) {
             continue;
         }
         boundaries.push(Boundary {
@@ -639,7 +645,11 @@ fn confirms(
 
     let before_blocks = average_blocks(blocks, before_first, before_last);
     let after_blocks = average_blocks(blocks, after_first, after_last);
-    let across_change = changed_block_percent(&before_blocks, &after_blocks, u32::from(settings.block_change_level));
+    let across_change = changed_block_percent(
+        &before_blocks,
+        &after_blocks,
+        u32::from(settings.block_change_level),
+    );
     if across_change < settings.cut_change_percent {
         return false;
     }
@@ -683,10 +693,7 @@ fn average_blocks(blocks: &[Vec<u32>], first: usize, last: usize) -> Vec<u32> {
         }
     }
     let count = (last - first) as u64;
-    total
-        .iter()
-        .map(|&sum| round_div(sum, count))
-        .collect()
+    total.iter().map(|&sum| round_div(sum, count)).collect()
 }
 
 /// The energy of every decoded audio frame, in pico-energy units. A silent
@@ -872,7 +879,10 @@ pub fn build(
     // A gap absorbs the shot boundaries that fall inside it: one gap opens one
     // chapter, not every jump the gap carries.
     let absorbed = |frame: u32| -> bool {
-        for run in blacks.iter().filter(|run| run.frames >= settings.black_min_frames) {
+        for run in blacks
+            .iter()
+            .filter(|run| run.frames >= settings.black_min_frames)
+        {
             if frame >= run.first && frame <= run.first + run.frames {
                 return true;
             }
@@ -923,7 +933,8 @@ pub fn build(
     let mut starts: Vec<(u32, BoundaryKind)> = Vec::new();
     for boundary in kept.iter() {
         match starts.last() {
-            Some((previous, _)) if boundary.frame.saturating_sub(*previous) < settings.min_chapter_frames => {}
+            Some((previous, _))
+                if boundary.frame.saturating_sub(*previous) < settings.min_chapter_frames => {}
             _ => starts.push((boundary.frame, boundary.kind)),
         }
     }
@@ -984,7 +995,8 @@ const NEEDS: [ai_providers::Capability; 3] = [
 ];
 
 /// What the naming asks a peer for.
-const CHAPTER_GOAL: &str = "Name the chapters of this recording: for every measured chapter start, give a short title.";
+const CHAPTER_GOAL: &str =
+    "Name the chapters of this recording: for every measured chapter start, give a short title.";
 
 /// The longest title a peer may name a chapter with.
 const TITLE_MAX: usize = 80;
@@ -1138,16 +1150,17 @@ fn refine(baseline: &Chapters, answer: &str) -> Result<Chapters, String> {
     let body = object(answer).ok_or("The answer carried no JSON object")?;
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
-    let fields = value
-        .as_object()
-        .ok_or("The answer is not a JSON object")?;
+    let fields = value.as_object().ok_or("The answer is not a JSON object")?;
     let mut chapters = baseline.clone();
     let mut applied = false;
     for (key, item) in fields {
         if key != "chapters" {
             continue;
         }
-        for entry in item.as_array().ok_or("The answer put a non-list in chapters")? {
+        for entry in item
+            .as_array()
+            .ok_or("The answer put a non-list in chapters")?
+        {
             let start = entry["start"]
                 .as_u64()
                 .ok_or("The answer put a non-number in a chapter start")?
@@ -1612,8 +1625,14 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                Run { first: 8, frames: 14 },
-                Run { first: 30, frames: 14 },
+                Run {
+                    first: 8,
+                    frames: 14
+                },
+                Run {
+                    first: 30,
+                    frames: 14
+                },
             ]
         );
     }
@@ -1644,12 +1663,18 @@ mod tests {
 
     #[test]
     fn a_generated_audio_frame_carries_sound() {
-        let frames = decode_ac3(&generate_ac3_stream(4, crate::media_pipeline::ac3::Ac3Role::Main))
-            .expect("decode");
+        let frames = decode_ac3(&generate_ac3_stream(
+            4,
+            crate::media_pipeline::ac3::Ac3Role::Main,
+        ))
+        .expect("decode");
         let levels = audio_levels(&frames);
         assert_eq!(levels.len(), 4);
         for level in levels {
-            assert!(level > 1_000, "a generated frame must carry sound, measured {level}");
+            assert!(
+                level > 1_000,
+                "a generated frame must carry sound, measured {level}"
+            );
         }
     }
 
@@ -1892,10 +1917,7 @@ mod tests {
         let mut levels = vec![500_000u32; 400];
         levels.extend(vec![0u32; 400]);
         levels.extend(vec![500_000u32; 200]);
-        let audio = AudioReading {
-            levels,
-            note: None,
-        };
+        let audio = AudioReading { levels, note: None };
         let settings = ChapterSettings::default();
         let timing = Timing::default();
         let chapters = build(&pictures, Some(&audio), &settings, &timing);
@@ -1906,14 +1928,8 @@ mod tests {
         // the chapter that boundary opened.
         let starts: Vec<u32> = chapters.chapters.iter().map(|c| c.start).collect();
         assert_eq!(starts, vec![0, 22, 106]);
-        assert_eq!(
-            chapters.chapters[1].kind,
-            BoundaryKind::Black
-        );
-        assert_eq!(
-            chapters.chapters[2].kind,
-            BoundaryKind::Silence
-        );
+        assert_eq!(chapters.chapters[1].kind, BoundaryKind::Black);
+        assert_eq!(chapters.chapters[2].kind, BoundaryKind::Silence);
         assert!(chapters.audio.available);
         assert_eq!(chapters.audio.gaps.len(), 1);
     }
@@ -1923,7 +1939,12 @@ mod tests {
         let mut pictures = sequence(4, 14);
         pictures.extend(scene(120, 3, 20));
         pictures.extend(sequence(4, 14));
-        let chapters = build(&pictures, None, &ChapterSettings::default(), &Timing::default());
+        let chapters = build(
+            &pictures,
+            None,
+            &ChapterSettings::default(),
+            &Timing::default(),
+        );
         assert_eq!(
             chapters.trims,
             vec![
@@ -1949,7 +1970,12 @@ mod tests {
         let mut pictures = scene(120, 3, 10);
         pictures.extend(sequence(4, 14));
         pictures.extend(scene(90, 5, 10));
-        let chapters = build(&pictures, None, &ChapterSettings::default(), &Timing::default());
+        let chapters = build(
+            &pictures,
+            None,
+            &ChapterSettings::default(),
+            &Timing::default(),
+        );
         assert!(chapters.trims.is_empty());
         let starts: Vec<u32> = chapters.chapters.iter().map(|c| c.start).collect();
         assert_eq!(starts, vec![0, 24]);
@@ -1981,7 +2007,12 @@ mod tests {
         let mut pictures = scene(120, 3, 10);
         pictures.extend(sequence(4, 6));
         pictures.extend(scene(90, 5, 10));
-        let chapters = build(&pictures, None, &ChapterSettings::default(), &Timing::default());
+        let chapters = build(
+            &pictures,
+            None,
+            &ChapterSettings::default(),
+            &Timing::default(),
+        );
         // The dip is too short to be a separator: nothing is trimmed and no
         // black boundary is measured. The cuts into and out of the dip are
         // real scene changes and stand on their own.
@@ -1998,10 +2029,7 @@ mod tests {
         let pictures = scene(120, 3, 120);
         let mut levels = vec![0u32; 400];
         levels.extend(vec![500_000u32; 400]);
-        let audio = AudioReading {
-            levels,
-            note: None,
-        };
+        let audio = AudioReading { levels, note: None };
         let chapters = build(
             &pictures,
             Some(&audio),
@@ -2028,10 +2056,7 @@ mod tests {
         let mut levels = vec![500_000u32; 200];
         levels.extend(vec![0u32; 100]);
         levels.extend(vec![500_000u32; 200]);
-        let audio = AudioReading {
-            levels,
-            note: None,
-        };
+        let audio = AudioReading { levels, note: None };
         let chapters = build(
             &pictures,
             Some(&audio),
@@ -2047,7 +2072,12 @@ mod tests {
         let mut pictures = scene(150, 3, 10);
         pictures.extend(scene(60, 9, 10));
         pictures.extend(scene(200, 13, 20));
-        let chapters = build(&pictures, None, &ChapterSettings::default(), &Timing::default());
+        let chapters = build(
+            &pictures,
+            None,
+            &ChapterSettings::default(),
+            &Timing::default(),
+        );
         let starts: Vec<u32> = chapters.chapters.iter().map(|c| c.start).collect();
         // The second cut stands ten pictures after the first, inside the
         // minimum chapter length, so the chapters merge.
@@ -2126,7 +2156,12 @@ mod tests {
     fn the_chapter_list_carries_times_kinds_and_a_clean_text_list() {
         let mut pictures = scene(150, 3, 8);
         pictures.extend(scene(60, 9, 8));
-        let chapters = build(&pictures, None, &ChapterSettings::default(), &Timing::default());
+        let chapters = build(
+            &pictures,
+            None,
+            &ChapterSettings::default(),
+            &Timing::default(),
+        );
         let value = chapters.to_value();
         assert_eq!(value["frames"], 16);
         assert_eq!(value["frame_rate"], json!([25, 1]));
@@ -2236,8 +2271,14 @@ mod tests {
         let ai = AiRouter::new(&registry, &peer);
         let verified = name_chapters(&facts, Some(&ai));
         assert_eq!(verified.source, DecisionSource::Refined);
-        assert_eq!(verified.proposal.chapters[0].title.as_deref(), Some("Opening"));
-        assert_eq!(verified.proposal.chapters[1].title.as_deref(), Some("Main program"));
+        assert_eq!(
+            verified.proposal.chapters[0].title.as_deref(),
+            Some("Opening")
+        );
+        assert_eq!(
+            verified.proposal.chapters[1].title.as_deref(),
+            Some("Main program")
+        );
         assert!(!seen.lock().unwrap().is_empty());
     }
 
@@ -2299,10 +2340,8 @@ mod tests {
     // The command line entry.
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-scene-chapters-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("disc-scene-chapters-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
@@ -2383,7 +2422,10 @@ mod tests {
         let value: Value = serde_json::from_str(&answer).expect("json");
         assert_eq!(value["label"], "capture");
         assert_eq!(value["source"], "deterministic");
-        assert!(value["receipt"].as_str().expect("receipt").contains("chapters"));
+        assert!(value["receipt"]
+            .as_str()
+            .expect("receipt")
+            .contains("chapters"));
         let count = value["chapters"]["chapters"]
             .as_array()
             .expect("chapters")

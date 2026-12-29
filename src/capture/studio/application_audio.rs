@@ -59,9 +59,7 @@ impl ApplicationSources {
             // exact stream format so multichannel or high-rate sources adapt cleanly.
             target["sample_rate"] = serde_json::json!(48_000);
             target["channels"] = serde_json::json!(2);
-            streams.push(
-                AppStream::open(&target).map_err(|e| format!("{}: {e}", input.label))?,
-            );
+            streams.push(AppStream::open(&target).map_err(|e| format!("{}: {e}", input.label))?);
         }
         Ok(Self {
             streams,

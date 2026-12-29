@@ -191,7 +191,7 @@ fn cubic_q8(p0: i32, p1: i32, p2: i32, p3: i32, t: i64) -> i32 {
     let t3 = (t2 * t) >> 15;
     let total = (2 * (p1 as i64))
         + ((((p2 as i64) - (p0 as i64)) * t) >> 15)
-        + ((((2 * (p0 as i64) - 5 * (p1 as i64) + 4 * (p2 as i64) - (p3 as i64)) * t2) >> 15))
+        + (((2 * (p0 as i64) - 5 * (p1 as i64) + 4 * (p2 as i64) - (p3 as i64)) * t2) >> 15)
         + ((((p3 as i64) - (p0 as i64)) + 3 * ((p1 as i64) - (p2 as i64))) * t3 >> 15);
     ((total + 1) >> 1) as i32
 }
@@ -224,13 +224,7 @@ pub fn resample_line(source: &[u8], width: usize, shift_q8: i32, out: &mut [u8])
 /// Resample one line by a per-segment horizontal shift profile, in 16-bit
 /// fixed point. The shift of a sample is the shift of the segment that
 /// contains it, so a line can be straightened segment by segment.
-fn resample_profile(
-    source: &[u8],
-    width: usize,
-    profile: &[i32],
-    segment: usize,
-    out: &mut [u8],
-) {
+fn resample_profile(source: &[u8], width: usize, profile: &[i32], segment: usize, out: &mut [u8]) {
     for x in 0..width {
         let index = (x / segment).min(profile.len() - 1);
         let pos_q8 = (x as i32) * 256 + profile[index];
@@ -347,8 +341,7 @@ fn matched_step_rows(row: &[u8], reference: &[u8], limit: usize) -> (f64, f64) {
     let mut line = vec![0i32; row.len()];
     let mut reference_row = vec![0i32; reference.len()];
     let mean = row.iter().map(|&v| v as i32).sum::<i32>() / row.len() as i32;
-    let reference_mean =
-        reference.iter().map(|&v| v as i32).sum::<i32>() / reference.len() as i32;
+    let reference_mean = reference.iter().map(|&v| v as i32).sum::<i32>() / reference.len() as i32;
     for (slot, &value) in line.iter_mut().zip(row) {
         *slot = value as i32 - mean;
     }
@@ -375,12 +368,7 @@ fn std_dev(values: &[f64]) -> f64 {
         return 0.0;
     }
     let mean = values.iter().sum::<f64>() / values.len() as f64;
-    (values
-        .iter()
-        .map(|v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        / values.len() as f64)
-        .sqrt()
+    (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / values.len() as f64).sqrt()
 }
 
 /// The number of worker bands the passes use.
@@ -474,9 +462,18 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
     let centred_ref: &[i32] = &centred;
     if bands <= 1 {
         match_band(
-            centred_ref, width, limit, segment, segments, interlaced,
-            &mut steps, &mut confidence, &mut segment_steps, &mut segment_confidence,
-            0, height,
+            centred_ref,
+            width,
+            limit,
+            segment,
+            segments,
+            interlaced,
+            &mut steps,
+            &mut confidence,
+            &mut segment_steps,
+            &mut segment_confidence,
+            0,
+            height,
         );
     } else {
         thread::scope(|scope| {
@@ -504,9 +501,18 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
                 segment_confidence_rest = segment_confidence_tail;
                 scope.spawn(move || {
                     match_band(
-                        centred_ref, width, limit, segment, segments, interlaced,
-                        steps_head, confidence_head, segment_steps_head,
-                        segment_confidence_head, first, last,
+                        centred_ref,
+                        width,
+                        limit,
+                        segment,
+                        segments,
+                        interlaced,
+                        steps_head,
+                        confidence_head,
+                        segment_steps_head,
+                        segment_confidence_head,
+                        first,
+                        last,
                     );
                 });
                 first = last;
@@ -713,8 +719,18 @@ fn apply_luma_correction(
             let (head, tail) = rest.split_at_mut(rows * width);
             rest = tail;
             load_and_correct(
-                plane, width, first, last, &mut buffer, &mut profile,
-                measurement_ref, segment, limit, strength, head, first,
+                plane,
+                width,
+                first,
+                last,
+                &mut buffer,
+                &mut profile,
+                measurement_ref,
+                segment,
+                limit,
+                strength,
+                head,
+                first,
             );
         }
         return strips;
@@ -741,8 +757,18 @@ fn apply_luma_correction(
                     let first = index * strip;
                     let last = (first + strip).min(height);
                     load_and_correct(
-                        plane, width, first, last, &mut buffer, &mut profile,
-                        measurement_ref, segment, limit, strength, head, band_first,
+                        plane,
+                        width,
+                        first,
+                        last,
+                        &mut buffer,
+                        &mut profile,
+                        measurement_ref,
+                        segment,
+                        limit,
+                        strength,
+                        head,
+                        band_first,
                     );
                 }
             });
@@ -857,10 +883,9 @@ fn apply_chroma_rows(
     for r in 0..height {
         let a = (2 * r).min(measurement.line_offsets.len() - 1);
         let b = (2 * r + 1).min(measurement.line_offsets.len() - 1);
-        let correction = ((measurement.line_offsets[a] + measurement.line_offsets[b])
-            * 0.5
-            * strength)
-            .clamp(-limit, limit);
+        let correction =
+            ((measurement.line_offsets[a] + measurement.line_offsets[b]) * 0.5 * strength)
+                .clamp(-limit, limit);
         let shift_q8 = (correction * 256.0).round() as i32;
         scratch.copy_from_slice(&plane[r * width..(r + 1) * width]);
         resample_line(
@@ -926,11 +951,22 @@ pub fn refine(
         .fold(0.0f64, |peak, v| peak.max(v.abs()));
     let reference_before = downsample(luma, width, height);
     let mis_before = {
-        let (cb_steps, _) =
-            measure_misalignment(cb, &reference_before, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
-        let (cr_steps, _) =
-            measure_misalignment(cr, &reference_before, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
-        let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
+        let (cb_steps, _) = measure_misalignment(
+            cb,
+            &reference_before,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.clamp(1, 32),
+        );
+        let (cr_steps, _) = measure_misalignment(
+            cr,
+            &reference_before,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.clamp(1, 32),
+        );
+        let mean =
+            |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
         (mean(&cb_steps) + mean(&cr_steps)) * 0.5
     };
 
@@ -948,13 +984,37 @@ pub fn refine(
     let mut cb_out = cb.to_vec();
     let mut cr_out = cr.to_vec();
     if correction_enabled {
-        apply_chroma_rows(&mut cb_out, chroma_width, chroma_height, &measurement, settings);
-        apply_chroma_rows(&mut cr_out, chroma_width, chroma_height, &measurement, settings);
+        apply_chroma_rows(
+            &mut cb_out,
+            chroma_width,
+            chroma_height,
+            &measurement,
+            settings,
+        );
+        apply_chroma_rows(
+            &mut cr_out,
+            chroma_width,
+            chroma_height,
+            &measurement,
+            settings,
+        );
     }
     if settings.chroma_lock {
         let reference = downsample(&luma_out, width, height);
-        chroma_edge_lock(&mut cb_out, &reference, chroma_width, chroma_height, settings);
-        chroma_edge_lock(&mut cr_out, &reference, chroma_width, chroma_height, settings);
+        chroma_edge_lock(
+            &mut cb_out,
+            &reference,
+            chroma_width,
+            chroma_height,
+            settings,
+        );
+        chroma_edge_lock(
+            &mut cr_out,
+            &reference,
+            chroma_width,
+            chroma_height,
+            settings,
+        );
     }
 
     // The residual measurement of the refined picture, the same instrument.
@@ -966,11 +1026,22 @@ pub fn refine(
         .fold(0.0f64, |peak, v| peak.max(v.abs()));
     let reference_after = downsample(&luma_out, width, height);
     let mis_after = {
-        let (cb_steps, _) =
-            measure_misalignment(&cb_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
-        let (cr_steps, _) =
-            measure_misalignment(&cr_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
-        let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
+        let (cb_steps, _) = measure_misalignment(
+            &cb_out,
+            &reference_after,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.clamp(1, 32),
+        );
+        let (cr_steps, _) = measure_misalignment(
+            &cr_out,
+            &reference_after,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.clamp(1, 32),
+        );
+        let mean =
+            |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
         (mean(&cb_steps) + mean(&cr_steps)) * 0.5
     };
 

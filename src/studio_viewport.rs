@@ -32,8 +32,10 @@
 pub(crate) fn operations_page() -> &'static serde_json::Value {
     static PAGE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     PAGE.get_or_init(|| {
-        serde_json::from_str(include_str!("../design/pages/page.disc-library.operations.dzv3"))
-            .expect("Operations page declaration")
+        serde_json::from_str(include_str!(
+            "../design/pages/page.disc-library.operations.dzv3"
+        ))
+        .expect("Operations page declaration")
     })
 }
 
@@ -44,7 +46,9 @@ use crate::hdr_color::{PictureSettings, ToneMapper, TransferFunction};
 use crate::native::Canvas;
 use crate::paint::CYAN;
 use crate::preview_viewport::{Rect, Size};
-use crate::smart_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
+use crate::smart_crop::{
+    CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings,
+};
 
 /// Current image compute selection, shared with the preview settings surface.
 pub fn accelerator_status() -> serde_json::Value {
@@ -408,14 +412,8 @@ pub fn snap_rect(picture: Size, rect: &CaptureBounds) -> Option<PictureRect> {
     }
     let left = clamp_even(rect.x, picture.width);
     let top = clamp_even(rect.y, picture.height);
-    let right = clamp_even(
-        rect.x.saturating_add(rect.width as i32),
-        picture.width,
-    );
-    let bottom = clamp_even(
-        rect.y.saturating_add(rect.height as i32),
-        picture.height,
-    );
+    let right = clamp_even(rect.x.saturating_add(rect.width as i32), picture.width);
+    let bottom = clamp_even(rect.y.saturating_add(rect.height as i32), picture.height);
     let width = (right - left).max(0) as u32;
     let height = (bottom - top).max(0) as u32;
     if width == 0 || height == 0 {
@@ -746,7 +744,8 @@ impl ViewportBridge {
     /// A movie selected from the queue or the library starts a fresh preview.
     pub fn configure_preview(&mut self, path: &std::path::Path, displays: Vec<DisplayTarget>) {
         self.set_display_settings(surface_settings());
-        let source = crate::media_pipeline::profile::profile(path).ok()
+        let source = crate::media_pipeline::profile::profile(path)
+            .ok()
             .and_then(|profile| crate::unified_pipeline::source_picture_settings(&profile))
             .unwrap_or_else(PictureSettings::high_definition);
         self.set_source_settings(source);
@@ -1095,12 +1094,8 @@ mod tests {
     fn the_ring_hands_a_picture_over_without_copying_it() {
         let pixels = picture(64, 36);
         let address = pixels.as_ptr() as usize;
-        let frame = DecodedFrame::new(
-            Pixels::RedFirst(pixels),
-            Size::new(64, 36),
-            7,
-        )
-        .expect("the picture fills its size");
+        let frame = DecodedFrame::new(Pixels::RedFirst(pixels), Size::new(64, 36), 7)
+            .expect("the picture fills its size");
         let mut ring = FrameRing::new(3);
         ring.publish(frame);
         let held = ring.latest().expect("the ring holds the picture");
@@ -1116,12 +1111,8 @@ mod tests {
     #[test]
     fn the_ring_lends_the_same_picture_every_time_it_is_asked() {
         let pixels = picture(32, 18);
-        let frame = DecodedFrame::new(
-            Pixels::RedFirst(pixels),
-            Size::new(32, 18),
-            3,
-        )
-        .expect("the picture fills its size");
+        let frame = DecodedFrame::new(Pixels::RedFirst(pixels), Size::new(32, 18), 3)
+            .expect("the picture fills its size");
         let mut ring = FrameRing::new(2);
         ring.publish(frame);
         let held = ring.latest().expect("the ring holds the picture");
@@ -1142,12 +1133,8 @@ mod tests {
         let bytes = vec![0x10u8; 32 * 18 * 4];
         let address = bytes.as_ptr() as usize;
         let mut ring = FrameRing::new(2);
-        let frame = DecodedFrame::new(
-            Pixels::BlueFirst(bytes),
-            Size::new(32, 18),
-            5,
-        )
-        .expect("the picture fills its size");
+        let frame = DecodedFrame::new(Pixels::BlueFirst(bytes), Size::new(32, 18), 5)
+            .expect("the picture fills its size");
         ring.publish(frame);
         let held = ring.latest().expect("the ring holds the picture");
         assert_eq!(held.pixels().buffer_address(), address);
@@ -1158,12 +1145,8 @@ mod tests {
     fn the_ring_gives_up_its_oldest_picture_when_it_is_full() {
         let mut ring = FrameRing::new(2);
         for index in 0..3i64 {
-            let frame = DecodedFrame::new(
-                Pixels::RedFirst(picture(8, 8)),
-                Size::new(8, 8),
-                index,
-            )
-            .expect("the picture fills its size");
+            let frame = DecodedFrame::new(Pixels::RedFirst(picture(8, 8)), Size::new(8, 8), index)
+                .expect("the picture fills its size");
             ring.publish(frame);
         }
         let newest = ring.latest().expect("the ring holds a picture");
@@ -1176,11 +1159,7 @@ mod tests {
 
     #[test]
     fn a_picture_whose_pixels_do_not_fill_its_size_is_refused() {
-        let frame = DecodedFrame::new(
-            Pixels::RedFirst(picture(8, 8)),
-            Size::new(8, 9),
-            0,
-        );
+        let frame = DecodedFrame::new(Pixels::RedFirst(picture(8, 8)), Size::new(8, 9), 0);
         assert!(frame.is_none(), "a short picture was taken");
     }
 
@@ -1198,8 +1177,26 @@ mod tests {
     #[test]
     fn every_display_carries_the_picture_at_its_own_density() {
         let displays = vec![
-            display(0, CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 }, 100),
-            display(1, CaptureBounds { x: 1920, y: 0, width: 1280, height: 720 }, 150),
+            display(
+                0,
+                CaptureBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                100,
+            ),
+            display(
+                1,
+                CaptureBounds {
+                    x: 1920,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                },
+                150,
+            ),
         ];
         let placed = placements(&displays, Size::new(640, 360));
         assert_eq!(placed.len(), 2, "a display carried no placement");
@@ -1216,11 +1213,20 @@ mod tests {
     fn a_desktop_with_no_density_carries_no_scaling() {
         let displays = vec![display(
             0,
-            CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 },
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
             0,
         )];
         let placed = placements(&displays, Size::new(640, 360));
-        assert_eq!(placed.len(), 1, "a desktop with no density carried no picture");
+        assert_eq!(
+            placed.len(),
+            1,
+            "a desktop with no density carried no picture"
+        );
         assert_eq!(placed[0].density, 100);
         assert_eq!(placed[0].rect.width, 1920);
         assert_eq!(placed[0].rect.height, 1080);
@@ -1249,7 +1255,12 @@ mod tests {
     fn a_mismatched_density_still_leaves_a_picture_on_the_display() {
         let displays = vec![display(
             0,
-            CaptureBounds { x: 0, y: 0, width: 1366, height: 768 },
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1366,
+                height: 768,
+            },
             125,
         )];
         let placed = placements(&displays, Size::new(640, 360));
@@ -1269,17 +1280,25 @@ mod tests {
     fn a_picture_with_no_size_leaves_no_rectangle_on_any_display() {
         let displays = vec![display(
             0,
-            CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 },
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
             100,
         )];
         assert!(placements(&displays, Size::new(0, 0)).is_empty());
-        assert!(
-            fit_picture(
-                &CaptureBounds { x: 0, y: 0, width: 1920, height: 1080 },
-                Size::new(0, 0)
-            )
-            .is_none()
-        );
+        assert!(fit_picture(
+            &CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            },
+            Size::new(0, 0)
+        )
+        .is_none());
     }
 
     // -- the crop guide ----------------------------------------------------
@@ -1405,7 +1424,10 @@ mod tests {
     fn a_picture_that_matches_the_display_is_shown_as_it_is() {
         let display = PictureSettings::high_definition();
         let plan = ToneMapPlan::select(&display, &display);
-        assert!(!plan.mapping, "a picture that matches the display was mapped");
+        assert!(
+            !plan.mapping,
+            "a picture that matches the display was mapped"
+        );
         assert_eq!(plan.range, PreviewRange::Standard);
         assert_eq!(plan.transfer, TransferFunction::HighDefinition);
         assert_eq!(plan.content_peak, 100.0);
@@ -1461,7 +1483,8 @@ mod tests {
         let source = PictureSettings::perceptual_quantiser(1000.0);
         let display = PictureSettings::high_definition();
         let plan = ToneMapPlan::select(&source, &display);
-        let table = ToneMapTable::measure(&plan, &source, &display).expect("the plan carries a table");
+        let table =
+            ToneMapTable::measure(&plan, &source, &display).expect("the plan carries a table");
         assert_eq!(table.red[0], 0);
         assert_eq!(table.green[0], 0);
         assert_eq!(table.blue[0], 0);
@@ -1505,7 +1528,8 @@ mod tests {
         let source = PictureSettings::perceptual_quantiser(1000.0);
         let display = PictureSettings::high_definition();
         let plan = ToneMapPlan::select(&source, &display);
-        let table = ToneMapTable::measure(&plan, &source, &display).expect("the plan carries a table");
+        let table =
+            ToneMapTable::measure(&plan, &source, &display).expect("the plan carries a table");
         let mapped = table.map(0x80_40_20_FF);
         assert_eq!(
             mapped & 0xFF00_0000,
@@ -1586,7 +1610,10 @@ mod tests {
         );
         let mut canvas = Canvas::new(1200, 750);
         let presented = bridge.present(&mut canvas, Rect::new(0, 0, 320, 320));
-        assert!(presented.tone.mapping, "the picture was shown without a map");
+        assert!(
+            presented.tone.mapping,
+            "the picture was shown without a map"
+        );
         let data = canvas.data();
         assert_eq!(
             data[160 * 1200 + 160],
@@ -1652,7 +1679,10 @@ mod tests {
             bridge.measure_crop().is_none(),
             "a bridge without a picture carries a guide"
         );
-        assert!(bridge.ring.is_empty(), "a bridge without a picture holds one");
+        assert!(
+            bridge.ring.is_empty(),
+            "a bridge without a picture holds one"
+        );
     }
 
     #[test]
@@ -1668,9 +1698,7 @@ mod tests {
             bridge.publish_program(pixels, Size::new(64, 36), 11),
             "the bridge refused a picture that fills its size"
         );
-        let overlay = bridge
-            .measure_crop()
-            .expect("the picture carries a guide");
+        let overlay = bridge.measure_crop().expect("the picture carries a guide");
         assert_eq!(overlay.origin, CropOrigin::Measured);
         assert!(
             overlay.rect.height < 36,

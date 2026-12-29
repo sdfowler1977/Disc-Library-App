@@ -303,11 +303,7 @@ pub fn probe_dv(path: &Path) -> R<Info> {
     // The top two bits of the header say which television system the stream
     // was made for.
     let pal = id & 0xC0 == 0x40;
-    let (width, height, fps) = if pal {
-        (720, 576, 25)
-    } else {
-        (720, 480, 30)
-    };
+    let (width, height, fps) = if pal { (720, 576, 25) } else { (720, 480, 30) };
     Ok(Info {
         size: (width, height),
         par: (1, 1),

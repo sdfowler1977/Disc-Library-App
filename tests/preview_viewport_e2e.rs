@@ -513,7 +513,10 @@ fn preview_viewport_is_served_over_rpc_and_its_widget_entry_self_verifies() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["inspect", "transform", "compare", "guides", "scopes"]);
+    assert_eq!(
+        actions,
+        ["inspect", "transform", "compare", "guides", "scopes"]
+    );
     assert_eq!(widget["format"], "dazzle.source.v3");
     assert!(control["fields"].as_array().unwrap().len() >= 4);
     for &(name, _, _) in disc_library::settings_registry::OPERATIONS {
@@ -860,9 +863,15 @@ fn write_solid_mp4(path: &Path, width: usize, height: usize, frames_yuv: &[(u8, 
     };
     let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut enc = RealH264Encoder::new(width, height, 24, 1000);
-    let mut writer =
-        Mp4Writer::create(path, width as u32, height as u32, 24, &MediaTags::default(), &[])
-            .expect("create MP4 writer");
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        24,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create MP4 writer");
     writer.set_picture_rate(24, 1).expect("set picture rate");
     writer.set_video_config(enc.avcc_record());
     for (i, &(y_val, u_val, v_val)) in frames_yuv.iter().enumerate() {
@@ -884,7 +893,12 @@ fn media_pipeline_mp4_and_mpeg2_frames_carry_timing_color_and_scopes() {
     fs::create_dir_all(&data).expect("data directory");
 
     let mp4_path = root.join("clip.mp4");
-    write_solid_mp4(&mp4_path, 32, 16, &[(60, 128, 128), (150, 128, 128), (220, 128, 128)]);
+    write_solid_mp4(
+        &mp4_path,
+        32,
+        16,
+        &[(60, 128, 128), (150, 128, 128), (220, 128, 128)],
+    );
 
     // Inspect frame 2 via explicit index and frame 1 via SMPTE timecode.
     let inspected = operation(
@@ -899,7 +913,9 @@ fn media_pipeline_mp4_and_mpeg2_frames_carry_timing_color_and_scopes() {
     assert_eq!(inspected["media"]["timecode"], "00:00:00:02");
     assert_eq!(inspected["media"]["fps"], json!([24, 1]));
     assert!(inspected["color"]["space"].is_string());
-    assert!(inspected["scopes"]["waveform"]["statistics"]["mean_ire"].as_f64().is_some());
+    assert!(inspected["scopes"]["waveform"]["statistics"]["mean_ire"]
+        .as_f64()
+        .is_some());
     assert!(inspected["execution"]["selected"].is_string());
 
     let by_tc = operation(
@@ -973,12 +989,16 @@ fn media_pipeline_mp4_and_mpeg2_frames_carry_timing_color_and_scopes() {
     assert_eq!(scopes["media"]["frame_index"], 1);
     assert_eq!(scopes["scopes"]["precision_bits"], 16);
     assert_eq!(scopes["scopes"]["histogram"]["bins"], 256);
-    assert!(scopes["scopes"]["parade"]["red"]["mean_16"].as_f64().is_some());
+    assert!(scopes["scopes"]["parade"]["red"]["mean_16"]
+        .as_f64()
+        .is_some());
 }
 
 #[test]
 fn alpha_checkerboard_composites_real_transparency_and_preserves_16bit_hdr() {
-    use disc_library::preview_media_io::{encode_png_rgba, ColorMetadata, FrameData, MediaMetadata};
+    use disc_library::preview_media_io::{
+        encode_png_rgba, ColorMetadata, FrameData, MediaMetadata,
+    };
     let root = workspace("alpha-hdr");
     let data = root.join("data");
     fs::create_dir_all(&data).expect("data directory");
@@ -1035,11 +1055,23 @@ fn alpha_checkerboard_composites_real_transparency_and_preserves_16bit_hdr() {
     let raw = fs::read(&comp_ppm).unwrap();
     let hdr = b"P6\n16 8\n255\n";
     let raster = &raw[hdr.len()..];
-    assert_eq!(&raster[0..3], &[64, 64, 64], "alpha=0 in cell (0,0) shows dark checkerboard");
-    assert_eq!(&raster[8 * 3..8 * 3 + 3], &[128, 128, 128], "alpha=0 in cell (1,0) shows light checkerboard");
+    assert_eq!(
+        &raster[0..3],
+        &[64, 64, 64],
+        "alpha=0 in cell (0,0) shows dark checkerboard"
+    );
+    assert_eq!(
+        &raster[8 * 3..8 * 3 + 3],
+        &[128, 128, 128],
+        "alpha=0 in cell (1,0) shows light checkerboard"
+    );
     let semi = &raster[3..6];
-    assert!((semi[0] as i32 - 160).abs() <= 1 && (semi[1] as i32 - 32).abs() <= 1 && (semi[2] as i32 - 32).abs() <= 1,
-        "50% red over dark checkerboard expected ~[160,32,32], got {semi:?}");
+    assert!(
+        (semi[0] as i32 - 160).abs() <= 1
+            && (semi[1] as i32 - 32).abs() <= 1
+            && (semi[2] as i32 - 32).abs() <= 1,
+        "50% red over dark checkerboard expected ~[160,32,32], got {semi:?}"
+    );
     assert_eq!(raster[2 * 3 + 2], 255, "opaque blue channel preserved");
 
     // Checkerboard OFF + 16-bit PAM output preserves full 16-bit precision & alpha!
@@ -1066,8 +1098,14 @@ fn alpha_checkerboard_composites_real_transparency_and_preserves_16bit_hdr() {
     assert_eq!(reread.bit_depth, 16);
     assert!(reread.has_alpha);
     assert_eq!(reread.rgba16[3], 0, "pixel (0,0) kept alpha=0");
-    assert_eq!(reread.rgba16[7], 32_768, "pixel (1,0) kept 16-bit alpha=32768");
-    assert_eq!(reread.rgba16[9], 12_345, "pixel (2,0) kept exact 16-bit sample 12345");
+    assert_eq!(
+        reread.rgba16[7], 32_768,
+        "pixel (1,0) kept 16-bit alpha=32768"
+    );
+    assert_eq!(
+        reread.rgba16[9], 12_345,
+        "pixel (2,0) kept exact 16-bit sample 12345"
+    );
 
     // HDR PQ BT.2020 16-bit PNG -> BT.709 SDR tone mapping via hdr_color::ToneMapper::Bt2390.
     let mut hdr_color = ColorMetadata {
@@ -1192,8 +1230,15 @@ fn mismatched_dimensions_align_and_accelerators_report_measured_execution() {
         }),
     );
     assert!(auto_res["execution"]["selected"].is_string());
-    assert!(auto_res["execution"]["cpu_isa"].as_array().is_some_and(|a| !a.is_empty()));
-    assert!(auto_res["execution"]["resident_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(auto_res["execution"]["cpu_isa"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    assert!(
+        auto_res["execution"]["resident_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
     assert_eq!(cpu_res["execution"]["selected"], "cpu_scalar");
     assert_eq!(
         fs::read(&simd_out).unwrap(),
@@ -1316,10 +1361,7 @@ fn preview_readers_enforce_standard_memory_ceiling_and_stream_large_y4m_within_b
     fs::create_dir_all(&data).expect("data directory");
 
     // Configure a tight Standard mode ceiling (128 KiB) via CLI settings.
-    let _ = run_cli(
-        &data,
-        &["--settings-set", "memory_budget.mode=standard"],
-    );
+    let _ = run_cli(&data, &["--settings-set", "memory_budget.mode=standard"]);
     let _ = run_cli(
         &data,
         &["--settings-set", "memory_budget.ceiling_bytes=131072"],
@@ -1362,7 +1404,10 @@ fn preview_readers_enforce_standard_memory_ceiling_and_stream_large_y4m_within_b
         y4m.extend(std::iter::repeat_n(40u8.saturating_add(f * 2), 64 * 32));
         y4m.extend(std::iter::repeat_n(128u8, 32 * 16 * 2));
     }
-    assert!(y4m.len() > 240_000, "Y4M fixture must exceed 128 KiB ceiling");
+    assert!(
+        y4m.len() > 240_000,
+        "Y4M fixture must exceed 128 KiB ceiling"
+    );
     fs::write(&big_y4m, &y4m).unwrap();
     let streamed = operation(
         &data,
@@ -1428,15 +1473,16 @@ fn preview_mkv_streams_within_standard_ceiling_and_mezzanine_enforces_standard_v
                 bits_per_channel: 10,
             },
         };
-        let mut w = MkvWriter::create(&big_mkv, "Streamed ProRes MKV", &[track])
-            .expect("create MKV");
+        let mut w =
+            MkvWriter::create(&big_mkv, "Streamed ProRes MKV", &[track]).expect("create MKV");
         // Write enough frames so container size exceeds 160 KiB (> 128 KiB Standard ceiling).
         let needed_frames = (165 * 1024 / small_prores.len().max(1)).max(24);
         for idx in 0..needed_frames {
             w.write_block(1, (idx as u64) * 42, true, &small_prores)
                 .expect("write ProRes frame");
         }
-        w.finish(Some((needed_frames as u64) * 42)).expect("finish MKV");
+        w.finish(Some((needed_frames as u64) * 42))
+            .expect("finish MKV");
     }
     let mkv_len = fs::metadata(&big_mkv).unwrap().len();
     assert!(
@@ -1764,9 +1810,8 @@ fn mezzanine_preview_enforces_r16_decoded_working_memory_and_isolates_malformed_
     let w = 256usize;
     let h = 128usize;
     let rgba16 = vec![32_768u16; w * h * 4];
-    let prores_bytes =
-        encode_prores_rgba16(&rgba16, w, h, false, ProResProfile::Hq, 1, 1, 1)
-            .expect("encode 256x128 ProRes");
+    let prores_bytes = encode_prores_rgba16(&rgba16, w, h, false, ProResProfile::Hq, 1, 1, 1)
+        .expect("encode 256x128 ProRes");
     assert!(
         prores_bytes.len() < 65_536,
         "compressed ProRes must stay well under 128 KiB so decoded budget is what triggers (got {})",
@@ -1780,12 +1825,7 @@ fn mezzanine_preview_enforces_r16_decoded_working_memory_and_isolates_malformed_
         let mut cmd = Command::new(binary());
         cmd.current_dir(&data)
             .env("DISC_LIBRARY_DATA", &data)
-            .args([
-                "--memory-budget-mode",
-                mode,
-                "--preview-viewport",
-                payload,
-            ]);
+            .args(["--memory-budget-mode", mode, "--preview-viewport", payload]);
         if let Some(c) = ceiling {
             cmd.env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", c);
         }
@@ -2036,7 +2076,10 @@ fn prores_quicktime_mkv_high_fps_and_radio_concurrency_cli_e2e() {
     let store_path = root.join("radio_cli_store.json");
     let rr_body = json!({"store_path": store_path}).to_string();
 
-    cli_json(&data, &["--settings-set", "radio.max_parallel_stations=175"]);
+    cli_json(
+        &data,
+        &["--settings-set", "radio.max_parallel_stations=175"],
+    );
     let rr_std = cli_json(&data, &["--radio-recorder", "status", &rr_body]);
     assert_eq!(rr_std["max_concurrent_stations"], 175);
     assert_eq!(rr_std["configured_max_concurrent_stations"], 175);
@@ -2213,14 +2256,18 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
         .output()
         .expect("settings-get decode_chunk_bytes");
     assert!(default_chunk_get.status.success());
-    let default_chunk_json: Value = serde_json::from_slice(&default_chunk_get.stdout).expect("JSON");
+    let default_chunk_json: Value =
+        serde_json::from_slice(&default_chunk_get.stdout).expect("JSON");
     assert_eq!(default_chunk_json["value"].as_i64(), Some(262_144));
 
     // Configure 65,532 bytes via CLI settings and verify Standard 16-bit inspect honors it.
     let set_small = Command::new(binary())
         .current_dir(&root)
         .env("DISC_LIBRARY_DATA", &data)
-        .args(["--settings-set", "preview_viewport.decode_chunk_bytes=65532"])
+        .args([
+            "--settings-set",
+            "preview_viewport.decode_chunk_bytes=65532",
+        ])
         .output()
         .expect("settings-set small chunk");
     assert!(set_small.status.success());
@@ -2244,7 +2291,10 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
     let set_large = Command::new(binary())
         .current_dir(&root)
         .env("DISC_LIBRARY_DATA", &data)
-        .args(["--settings-set", "preview_viewport.decode_chunk_bytes=524288"])
+        .args([
+            "--settings-set",
+            "preview_viewport.decode_chunk_bytes=524288",
+        ])
         .output()
         .expect("settings-set large chunk");
     assert!(set_large.status.success());
@@ -2267,7 +2317,12 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
         .current_dir(&root)
         .env("DISC_LIBRARY_DATA", &data)
         .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
-        .args(["--memory-budget-mode", "standard", "--preview-viewport", &override_payload])
+        .args([
+            "--memory-budget-mode",
+            "standard",
+            "--preview-viewport",
+            &override_payload,
+        ])
         .output()
         .expect("run inspect with override");
     assert!(std16_override.status.success());
@@ -2283,7 +2338,12 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
         .current_dir(&root)
         .env("DISC_LIBRARY_DATA", &data)
         .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "1024")
-        .args(["--memory-budget-mode", "yolo", "--preview-viewport", &override_payload])
+        .args([
+            "--memory-budget-mode",
+            "yolo",
+            "--preview-viewport",
+            &override_payload,
+        ])
         .output()
         .expect("run 16-bit YOLO inspect");
     assert!(
@@ -2348,7 +2408,12 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
             .current_dir(&root)
             .env("DISC_LIBRARY_DATA", &data)
             .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
-            .args(["--memory-budget-mode", "standard", "--preview-viewport", &bad_payload])
+            .args([
+                "--memory-budget-mode",
+                "standard",
+                "--preview-viewport",
+                &bad_payload,
+            ])
             .output()
             .expect("run inspect with invalid chunk");
         assert!(
@@ -2396,7 +2461,12 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
             .current_dir(&root)
             .env("DISC_LIBRARY_DATA", &data)
             .env("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", "2000000")
-            .args(["--memory-budget-mode", "standard", "--preview-viewport", &good_payload])
+            .args([
+                "--memory-budget-mode",
+                "standard",
+                "--preview-viewport",
+                &good_payload,
+            ])
             .output()
             .expect("run inspect with minimum valid chunk");
         assert!(
@@ -2414,7 +2484,9 @@ fn ppm_inspect_enforces_total_live_budget_parallelizes_decode_and_keeps_yolo_unc
 
 #[test]
 fn concurrent_preview_inspect_enforces_shared_memory_budget_across_threads() {
-    use disc_library::memory_budget::{apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode};
+    use disc_library::memory_budget::{
+        apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+    };
     use std::sync::{Arc, Barrier};
 
     struct BudgetRestore(BudgetConfig);
@@ -2456,7 +2528,9 @@ fn concurrent_preview_inspect_enforces_shared_memory_budget_across_threads() {
             // alive across the barrier so all concurrent operations overlap.
             b_hold.wait();
             let summary = match &result {
-                Ok(out) => Ok(out.receipt["execution"]["resident_bytes"].as_u64().unwrap_or(0)),
+                Ok(out) => Ok(out.receipt["execution"]["resident_bytes"]
+                    .as_u64()
+                    .unwrap_or(0)),
                 Err(err) => Err(err.clone()),
             };
             drop(result);

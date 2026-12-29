@@ -33,10 +33,8 @@ impl ScratchDir {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "dl-j2k-e2e-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("dl-j2k-e2e-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(path.join("data")).unwrap();
         fs::create_dir_all(path.join("xdg")).unwrap();
         Self { path }
@@ -72,7 +70,10 @@ fn cli_cmd(dir: &ScratchDir) -> Command {
 }
 
 fn cli_json(dir: &ScratchDir, args: &[&str]) -> Value {
-    let out = cli_cmd(dir).args(args).output().expect("spawn disc-library");
+    let out = cli_cmd(dir)
+        .args(args)
+        .output()
+        .expect("spawn disc-library");
     assert!(
         out.status.success(),
         "CLI {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -96,7 +97,13 @@ fn has_ffmpeg() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn make_gradient_image(w: usize, h: usize, bit_depth: u8, components: usize, phase: usize) -> J2kImage {
+fn make_gradient_image(
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    components: usize,
+    phase: usize,
+) -> J2kImage {
     let max_v = (1u64 << bit_depth) - 1;
     let mut comps = Vec::with_capacity(components);
     for c in 0..components {
@@ -371,7 +378,10 @@ fn j2k_and_jp2_lossless_and_lossy_interoperate_with_ffmpeg() {
         let ff_lossy_img = read_image_file(&ff_lossy_dec, 1).unwrap();
         let cmp = compare_images(&orig, &ff_lossy_img).unwrap();
         let ff_psnr = cmp["psnr_db"].as_f64().unwrap_or(99.0);
-        assert!(ff_psnr > 34.0, "ffmpeg decoded our lossy jp2 PSNR={ff_psnr}");
+        assert!(
+            ff_psnr > 34.0,
+            "ffmpeg decoded our lossy jp2 PSNR={ff_psnr}"
+        );
 
         // Cross-check C: OUR decoder decodes ffmpeg-encoded lossless & lossy JP2 and J2K!
         let ff_src_ppm = dir.file("ff_src.ppm");
@@ -813,7 +823,10 @@ fn motion_jpeg2000_mp4_mov_mj2_e2e_and_ffmpeg_interop() {
         );
         assert_eq!(tc["metadata_clean"], true);
         let clean_chk = verify_output_clean(&clean_mp4).unwrap();
-        assert_eq!(clean_chk["clean"], true, "transcoded mp4 not clean: {clean_chk}");
+        assert_eq!(
+            clean_chk["clean"], true,
+            "transcoded mp4 not clean: {clean_chk}"
+        );
     }
 }
 
@@ -915,7 +928,10 @@ fn settings_registry_cli_mcp_rpc_and_scoped_failure_isolation() {
         }
     }));
     assert_eq!(code_ok, 200, "MCP encode_image failed: {enc_resp}");
-    assert_ne!(enc_resp["result"]["isError"], true, "MCP encode_image error: {enc_resp}");
+    assert_ne!(
+        enc_resp["result"]["isError"], true,
+        "MCP encode_image error: {enc_resp}"
+    );
     let text = enc_resp["result"]["content"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["action"], "encode_image");
@@ -1020,11 +1036,18 @@ fn single_tile_parallel_codeblocks_and_truthful_worker_reporting() {
 
     let (cs_1, enc_stats_1) = encode_codestream_with_stats(&img, &params_1).unwrap();
     let (cs_4, enc_stats_4) = encode_codestream_with_stats(&img, &params_4).unwrap();
-    assert_eq!(cs_1, cs_4, "parallel single-tile encode must be bit-identical to serial");
+    assert_eq!(
+        cs_1, cs_4,
+        "parallel single-tile encode must be bit-identical to serial"
+    );
     assert_eq!(enc_stats_1.tiles, 1);
     assert_eq!(enc_stats_1.workers_used, 1);
     assert_eq!(enc_stats_4.tiles, 1);
-    assert!(enc_stats_4.codeblocks >= 30, "expected >= 30 codeblocks, got {}", enc_stats_4.codeblocks);
+    assert!(
+        enc_stats_4.codeblocks >= 30,
+        "expected >= 30 codeblocks, got {}",
+        enc_stats_4.codeblocks
+    );
     assert!(
         enc_stats_4.workers_used >= 2 && enc_stats_4.workers_used <= 4,
         "single-tile encode must actually parallelize across code-blocks/components, got workers_used={}",
@@ -1122,7 +1145,10 @@ fn video_memory_budget_resource_modes_yolo_and_streaming_clean_check() {
     );
     assert_eq!(std_tight.resource_mode, ResourceMode::Standard);
     assert!(std_tight.memory_budget_capped);
-    assert_eq!(std_tight.batch_size, 1, "tight Standard budget must cap batch_size to 1");
+    assert_eq!(
+        std_tight.batch_size, 1,
+        "tight Standard budget must cap batch_size to 1"
+    );
     assert_eq!(std_tight.io_buffer_bytes, 256 * 1024);
 
     let perf_plan = compute_video_batch_plan(
@@ -1225,7 +1251,11 @@ fn video_memory_budget_resource_modes_yolo_and_streaming_clean_check() {
     // 3. Streaming verify_output_clean detects forbidden strings straddling the
     //    256 KiB chunk boundary AND catches COM markers injected in non-zero frames.
     let boundary_path = dir.file("boundary_dirty.j2k");
-    let mut big = encode_jp2(&make_gradient_image(16, 16, 8, 1, 0), &CodestreamEncodeParams::default()).unwrap();
+    let mut big = encode_jp2(
+        &make_gradient_image(16, 16, 8, 1, 0),
+        &CodestreamEncodeParams::default(),
+    )
+    .unwrap();
     // Pad past 256 KiB and place "Lavf" straddling offset 256*1024 - 2.
     let target_len = 256 * 1024 + 64;
     big.resize(target_len, 0u8);
@@ -1252,7 +1282,10 @@ fn video_memory_budget_resource_modes_yolo_and_streaming_clean_check() {
     let com_path = dir.file("with_com.j2k");
     fs::write(&com_path, &com_cs).unwrap();
     let com_report = verify_output_clean(&com_path).unwrap();
-    assert_eq!(com_report["clean"], false, "streaming verify_output_clean missed COM marker");
+    assert_eq!(
+        com_report["clean"], false,
+        "streaming verify_output_clean missed COM marker"
+    );
 }
 
 fn png_crc32(data: &[u8]) -> u32 {
@@ -1370,24 +1403,45 @@ fn indexed_png_color_type_3_with_palette_transparency_round_trips() {
         let indices: Vec<u8> = (0..w * h).map(|i| ((i * 5 + 1) % max_idx) as u8).collect();
 
         // With palette transparency (tRNS) -> 4 components RGBA
-        let png_rgba = build_indexed_png(w, h, bd, &palette[..max_idx], Some(trns), &indices, filter);
+        let png_rgba =
+            build_indexed_png(w, h, bd, &palette[..max_idx], Some(trns), &indices, filter);
         let img_rgba = read_image_bytes(&png_rgba, 1).unwrap();
         assert_eq!(img_rgba.width, w);
         assert_eq!(img_rgba.height, h);
-        assert_eq!(img_rgba.components.len(), 4, "indexed PNG with tRNS must expand to RGBA");
+        assert_eq!(
+            img_rgba.components.len(),
+            4,
+            "indexed PNG with tRNS must expand to RGBA"
+        );
         assert!(img_rgba.has_alpha());
         for (i, &idx) in indices.iter().enumerate() {
             let expected_a = trns.get(idx as usize).copied().unwrap_or(255) as i64;
-            assert_eq!(img_rgba.components[0].samples[i], palette[idx as usize][0] as i64);
-            assert_eq!(img_rgba.components[1].samples[i], palette[idx as usize][1] as i64);
-            assert_eq!(img_rgba.components[2].samples[i], palette[idx as usize][2] as i64);
-            assert_eq!(img_rgba.components[3].samples[i], expected_a, "alpha mismatch bd={bd} px={i}");
+            assert_eq!(
+                img_rgba.components[0].samples[i],
+                palette[idx as usize][0] as i64
+            );
+            assert_eq!(
+                img_rgba.components[1].samples[i],
+                palette[idx as usize][1] as i64
+            );
+            assert_eq!(
+                img_rgba.components[2].samples[i],
+                palette[idx as usize][2] as i64
+            );
+            assert_eq!(
+                img_rgba.components[3].samples[i], expected_a,
+                "alpha mismatch bd={bd} px={i}"
+            );
         }
 
         // Without tRNS -> 3 components RGB
         let png_rgb = build_indexed_png(w, h, bd, &palette[..max_idx], None, &indices, filter);
         let img_rgb = read_image_bytes(&png_rgb, 1).unwrap();
-        assert_eq!(img_rgb.components.len(), 3, "indexed PNG without tRNS must expand to RGB");
+        assert_eq!(
+            img_rgb.components.len(),
+            3,
+            "indexed PNG without tRNS must expand to RGB"
+        );
         assert!(!img_rgb.has_alpha());
     }
 
@@ -1528,7 +1582,10 @@ fn extended_bit_depths_beyond_16_to_38_bits_encode_decode_and_cli() {
 
     // 3. CLI status, encode_image (24-bit lossless & 38-bit lossy), probe, and decode_image.
     let dir = ScratchDir::new("extended-bit-depth-cli");
-    let status = cli_json(&dir, &["--jpeg2000", &json!({"action": "status"}).to_string()]);
+    let status = cli_json(
+        &dir,
+        &["--jpeg2000", &json!({"action": "status"}).to_string()],
+    );
     assert_eq!(status["supported_bit_depths"], "1..=38");
 
     let src_pam = dir.file("src16.pam");
@@ -1685,7 +1742,10 @@ fn regression_invalid_siz_tile_origins_rejected_without_panic() {
         ])
         .output()
         .expect("run probe on invalid SIZ");
-    assert!(!probe_fail.status.success(), "CLI probe must reject invalid SIZ tile origin");
+    assert!(
+        !probe_fail.status.success(),
+        "CLI probe must reject invalid SIZ tile origin"
+    );
     let dec_fail = cli_cmd(&dir)
         .args([
             "--jpeg2000",
@@ -1693,7 +1753,10 @@ fn regression_invalid_siz_tile_origins_rejected_without_panic() {
         ])
         .output()
         .expect("run decode_image on invalid SIZ");
-    assert!(!dec_fail.status.success(), "CLI decode_image must reject invalid SIZ tile origin");
+    assert!(
+        !dec_fail.status.success(),
+        "CLI decode_image must reject invalid SIZ tile origin"
+    );
 }
 
 #[test]
@@ -1765,9 +1828,7 @@ fn regression_decode_allocations_honour_runtime_memory_policy() {
     let tiny_cs = encode_codestream_with_stats(&tiny, &CodestreamEncodeParams::default())
         .unwrap()
         .0;
-    let bomb_cs = patch_j2k_siz_geometry(
-        &tiny_cs, 100_000, 100_000, 0, 0, 100_000, 100_000, 0, 0,
-    );
+    let bomb_cs = patch_j2k_siz_geometry(&tiny_cs, 100_000, 100_000, 0, 0, 100_000, 100_000, 0, 0);
     let bomb_err = disc_library::jpeg2000::decode_codestream(&bomb_cs, 1)
         .expect_err("100000x100000x3 codestream must be rejected by runtime memory policy");
     assert!(
@@ -1808,7 +1869,9 @@ fn regression_png_inflation_beyond_declared_size_rejected() {
     let err = read_image_bytes(&png, 1)
         .expect_err("PNG whose IDAT inflates beyond declared IHDR scanline size must be rejected");
     assert!(
-        err.to_ascii_lowercase().contains("exceed") || err.to_ascii_lowercase().contains("declared") || err.to_ascii_lowercase().contains("size"),
+        err.to_ascii_lowercase().contains("exceed")
+            || err.to_ascii_lowercase().contains("declared")
+            || err.to_ascii_lowercase().contains("size"),
         "unexpected error for oversized PNG inflate: {err}"
     );
 
@@ -1855,7 +1918,8 @@ fn regression_png_inflation_beyond_declared_size_rejected() {
     let lz_err = read_image_bytes(&png_lz, 1)
         .expect_err("PNG with LZ77 back-reference inflating beyond declared size must be rejected");
     assert!(
-        lz_err.to_ascii_lowercase().contains("exceed") || lz_err.to_ascii_lowercase().contains("declared"),
+        lz_err.to_ascii_lowercase().contains("exceed")
+            || lz_err.to_ascii_lowercase().contains("declared"),
         "unexpected error for LZ77 PNG inflate bomb: {lz_err}"
     );
 }
@@ -1879,7 +1943,8 @@ fn regression_pam_non_alpha_tuple_types_preserve_non_alpha_channels() {
     }
 
     // 2. 2-channel MULTICHANNEL PAM (e.g. stereo/dual-band sensor) must NOT mark channel 1 as Alpha.
-    let mut dual = b"P7\nWIDTH 4\nHEIGHT 3\nDEPTH 2\nMAXVAL 65535\nTUPLTYPE MULTICHANNEL\nENDHDR\n".to_vec();
+    let mut dual =
+        b"P7\nWIDTH 4\nHEIGHT 3\nDEPTH 2\nMAXVAL 65535\nTUPLTYPE MULTICHANNEL\nENDHDR\n".to_vec();
     for i in 0..(4 * 3 * 2) {
         dual.extend_from_slice(&(((i * 513) % 65536) as u16).to_be_bytes());
     }
@@ -1910,7 +1975,10 @@ fn regression_pam_non_alpha_tuple_types_preserve_non_alpha_channels() {
 
     let probe = cli_json(
         &dir,
-        &["--jpeg2000", &json!({"action": "probe", "source": jp2}).to_string()],
+        &[
+            "--jpeg2000",
+            &json!({"action": "probe", "source": jp2}).to_string(),
+        ],
     );
     assert_eq!(probe["has_alpha"], false);
 
@@ -1932,13 +2000,19 @@ fn regression_pam_non_alpha_tuple_types_preserve_non_alpha_channels() {
     let mut no_tupl = b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nENDHDR\n".to_vec();
     no_tupl.extend_from_slice(&[10u8; 16]);
     let img_no_tupl = read_image_bytes(&no_tupl, 1).unwrap();
-    assert!(!img_no_tupl.has_alpha(), "PAM without TUPLTYPE must not assume alpha");
+    assert!(
+        !img_no_tupl.has_alpha(),
+        "PAM without TUPLTYPE must not assume alpha"
+    );
 
     let mut real_rgba =
         b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
     real_rgba.extend_from_slice(&[200u8; 16]);
     let img_real_rgba = read_image_bytes(&real_rgba, 1).unwrap();
-    assert!(img_real_rgba.has_alpha(), "PAM TUPLTYPE RGB_ALPHA must report alpha");
+    assert!(
+        img_real_rgba.has_alpha(),
+        "PAM TUPLTYPE RGB_ALPHA must report alpha"
+    );
     assert_eq!(img_real_rgba.color_space, ColorSpace::Srgb);
 }
 
@@ -2151,7 +2225,9 @@ fn regression_retained_decode_table_leases_enforced_across_components_and_subban
     );
     let stderr = String::from_utf8_lossy(&fail_out.stderr);
     assert!(
-        stderr.contains("memory budget") || stderr.contains("decode_layout") || stderr.contains("decode_cblks"),
+        stderr.contains("memory budget")
+            || stderr.contains("decode_layout")
+            || stderr.contains("decode_cblks"),
         "expected memory budget refusal for retained decode tables, got stderr: {stderr}"
     );
 

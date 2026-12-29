@@ -348,21 +348,21 @@ impl Timecode {
     /// whether the frame separator was a semicolon (`;`).
     pub fn parse_with_separator(text: &str) -> R<(Timecode, bool)> {
         let trimmed = text.trim();
-        let (hms, frames_part, uses_semicolon) = if let Some((left, right)) = trimmed.rsplit_once(';')
-        {
-            if left.contains(';') {
+        let (hms, frames_part, uses_semicolon) =
+            if let Some((left, right)) = trimmed.rsplit_once(';') {
+                if left.contains(';') {
+                    return Err(format!(
+                        "The timecode {text:?} uses ';' outside the frames separator"
+                    ));
+                }
+                (left, right, true)
+            } else if let Some((left, right)) = trimmed.rsplit_once(':') {
+                (left, right, false)
+            } else {
                 return Err(format!(
-                    "The timecode {text:?} uses ';' outside the frames separator"
+                    "The timecode {text:?} is not written as four groups separated by colons"
                 ));
-            }
-            (left, right, true)
-        } else if let Some((left, right)) = trimmed.rsplit_once(':') {
-            (left, right, false)
-        } else {
-            return Err(format!(
-                "The timecode {text:?} is not written as four groups separated by colons"
-            ));
-        };
+            };
         let mut parts = hms.split(':').collect::<Vec<_>>();
         parts.push(frames_part);
         if parts.len() != 4 {
@@ -500,10 +500,7 @@ pub fn frame_at(reading: &Timecode, rate: &FrameRate, drop_frame: bool) -> R<u64
     };
     let total_minutes = (reading.hours as u64) * 60 + reading.minutes as u64;
     let dropped = count * (total_minutes - total_minutes / 10);
-    Ok(
-        ((total_minutes * 60 + reading.seconds as u64) * nominal) + reading.frames as u64
-            - dropped,
-    )
+    Ok(((total_minutes * 60 + reading.seconds as u64) * nominal) + reading.frames as u64 - dropped)
 }
 
 /// Parses an optional `output_depth` field (`"source"`, `"8"`, `"10"`, `"12"`,
@@ -737,13 +734,15 @@ impl Settings {
             None => 0,
         };
         let start_frame = match int_of(input, "start_frame")? {
-            Some(v) => u64::try_from(v)
-                .map_err(|_| format!("The start frame of {v} is negative"))?,
+            Some(v) => {
+                u64::try_from(v).map_err(|_| format!("The start frame of {v} is negative"))?
+            }
             None => 0,
         };
         let workers = match int_of(input, "workers")? {
-            Some(v) => usize::try_from(v)
-                .map_err(|_| format!("The worker count of {v} is negative"))?,
+            Some(v) => {
+                usize::try_from(v).map_err(|_| format!("The worker count of {v} is negative"))?
+            }
             None => 0,
         };
         Ok(Settings {
@@ -1151,9 +1150,13 @@ fn int_of(input: &Value, key: &str) -> R<Option<i64>> {
         Some(Value::Null) => Err(format!("{key} carries null, which is not a whole number")),
         Some(Value::Number(value)) => match value.as_i64() {
             Some(number) => Ok(Some(number)),
-            None => Err(format!("{key} carries {value}, which is not a whole number")),
+            None => Err(format!(
+                "{key} carries {value}, which is not a whole number"
+            )),
         },
-        Some(value) => Err(format!("{key} carries {value}, which is not a whole number")),
+        Some(value) => Err(format!(
+            "{key} carries {value}, which is not a whole number"
+        )),
     }
 }
 
@@ -1605,7 +1608,8 @@ fn slate(settings: &Settings) -> R<Value> {
     let first = settings.first_frame(&rate)?;
     let reading = timecode_at(first, &rate, settings.drop_frame);
     let depth = settings.resolved_depth(None);
-    let mut picture = render::Picture::try_new(settings.width, settings.height, depth, settings.yolo)?;
+    let mut picture =
+        render::Picture::try_new(settings.width, settings.height, depth, settings.yolo)?;
     apply_slate(&mut picture, settings, &reading, &rate);
     let format = media::write_picture(&settings.output, &picture, false, settings.yolo)?;
     Ok(json!({
@@ -1655,21 +1659,48 @@ mod tests {
     #[test]
     fn a_clock_counts_the_frames_it_is_given() {
         let rate = FrameRate::new(25, 1).unwrap();
-        assert_eq!(timecode_at(0, &rate, false).format_for(&rate, false), "00:00:00:00");
-        assert_eq!(timecode_at(24, &rate, false).format_for(&rate, false), "00:00:00:24");
-        assert_eq!(timecode_at(25, &rate, false).format_for(&rate, false), "00:00:01:00");
-        assert_eq!(timecode_at(1500, &rate, false).format_for(&rate, false), "00:01:00:00");
-        assert_eq!(timecode_at(90000, &rate, false).format_for(&rate, false), "01:00:00:00");
+        assert_eq!(
+            timecode_at(0, &rate, false).format_for(&rate, false),
+            "00:00:00:00"
+        );
+        assert_eq!(
+            timecode_at(24, &rate, false).format_for(&rate, false),
+            "00:00:00:24"
+        );
+        assert_eq!(
+            timecode_at(25, &rate, false).format_for(&rate, false),
+            "00:00:01:00"
+        );
+        assert_eq!(
+            timecode_at(1500, &rate, false).format_for(&rate, false),
+            "00:01:00:00"
+        );
+        assert_eq!(
+            timecode_at(90000, &rate, false).format_for(&rate, false),
+            "01:00:00:00"
+        );
     }
 
     #[test]
     fn a_drop_frame_clock_leaves_two_numbers_out_of_every_minute() {
         let rate = FrameRate::new(30000, 1001).unwrap();
         assert!(rate.is_drop_frame());
-        assert_eq!(timecode_at(1799, &rate, true).format_for(&rate, true), "00:00:59;29");
-        assert_eq!(timecode_at(1800, &rate, true).format_for(&rate, true), "00:01:00;02");
-        assert_eq!(timecode_at(17981, &rate, true).format_for(&rate, true), "00:09:59;29");
-        assert_eq!(timecode_at(17982, &rate, true).format_for(&rate, true), "00:10:00;00");
+        assert_eq!(
+            timecode_at(1799, &rate, true).format_for(&rate, true),
+            "00:00:59;29"
+        );
+        assert_eq!(
+            timecode_at(1800, &rate, true).format_for(&rate, true),
+            "00:01:00;02"
+        );
+        assert_eq!(
+            timecode_at(17981, &rate, true).format_for(&rate, true),
+            "00:09:59;29"
+        );
+        assert_eq!(
+            timecode_at(17982, &rate, true).format_for(&rate, true),
+            "00:10:00;00"
+        );
     }
 
     #[test]
@@ -1677,12 +1708,20 @@ mod tests {
         let rate = FrameRate::new(30000, 1001).unwrap();
         for frame in [0u64, 1, 1799, 1800, 1801, 17981, 17982, 18000, 107892] {
             let reading = timecode_at(frame, &rate, true);
-            assert_eq!(frame_at(&reading, &rate, true).unwrap(), frame, "frame {frame}");
+            assert_eq!(
+                frame_at(&reading, &rate, true).unwrap(),
+                frame,
+                "frame {frame}"
+            );
         }
         let rate60 = FrameRate::new(60000, 1001).unwrap();
         for frame in [0u64, 1, 3599, 3600, 3601, 35963, 35964] {
             let reading = timecode_at(frame, &rate60, true);
-            assert_eq!(frame_at(&reading, &rate60, true).unwrap(), frame, "60df frame {frame}");
+            assert_eq!(
+                frame_at(&reading, &rate60, true).unwrap(),
+                frame,
+                "60df frame {frame}"
+            );
         }
     }
 
@@ -1690,7 +1729,13 @@ mod tests {
     fn invalid_and_skipped_drop_frame_readings_are_refused() {
         let rate30 = FrameRate::new(30000, 1001).unwrap();
         // Skipped labels at non-tenth minutes (:00 and :01 at 29.97 DF).
-        for skipped in ["00:01:00:00", "00:01:00;00", "00:01:00:01", "00:01:00;01", "00:09:00;00"] {
+        for skipped in [
+            "00:01:00:00",
+            "00:01:00;00",
+            "00:01:00:01",
+            "00:01:00;01",
+            "00:09:00;00",
+        ] {
             let tc = Timecode::parse(skipped).unwrap();
             let err = frame_at(&tc, &rate30, true).unwrap_err();
             assert!(
@@ -1773,13 +1818,25 @@ mod tests {
     #[test]
     fn unreduced_drop_frame_and_high_timescale_rates_are_supported() {
         let rate90k = FrameRate::new(90_000, 3_003).unwrap();
-        assert!(rate90k.is_drop_frame(), "90000/3003 must recognize 29.97 drop-frame");
+        assert!(
+            rate90k.is_drop_frame(),
+            "90000/3003 must recognize 29.97 drop-frame"
+        );
         assert_eq!(rate90k.reduced(), FrameRate::new(30_000, 1_001).unwrap());
-        assert_eq!(timecode_at(1800, &rate90k, true).format_for(&rate90k, true), "00:01:00;02");
+        assert_eq!(
+            timecode_at(1800, &rate90k, true).format_for(&rate90k, true),
+            "00:01:00;02"
+        );
 
         let rate60_unreduced = FrameRate::new(120_000, 2_002).unwrap();
-        assert!(rate60_unreduced.is_drop_frame(), "120000/2002 must recognize 59.94 drop-frame");
-        assert_eq!(rate60_unreduced.reduced(), FrameRate::new(60_000, 1_001).unwrap());
+        assert!(
+            rate60_unreduced.is_drop_frame(),
+            "120000/2002 must recognize 59.94 drop-frame"
+        );
+        assert_eq!(
+            rate60_unreduced.reduced(),
+            FrameRate::new(60_000, 1_001).unwrap()
+        );
 
         // High timescale above 1,000,000 must not hit an artificial ceiling.
         let rate10m = FrameRate::new(10_000_000, 400_000).unwrap();
@@ -1832,11 +1889,21 @@ mod tests {
         // 1. AccountedVec tracks actual live capacity for durations and order and releases on drop.
         {
             let mut durs: render::AccountedVec<u32> =
-                render::AccountedVec::try_with_exact_capacity(count, scope_dur, "test durations", false)
-                    .unwrap();
+                render::AccountedVec::try_with_exact_capacity(
+                    count,
+                    scope_dur,
+                    "test durations",
+                    false,
+                )
+                .unwrap();
             let mut ord: render::AccountedVec<(i128, usize)> =
-                render::AccountedVec::try_with_exact_capacity(count, scope_ord, "test order", false)
-                    .unwrap();
+                render::AccountedVec::try_with_exact_capacity(
+                    count,
+                    scope_ord,
+                    "test order",
+                    false,
+                )
+                .unwrap();
             for i in 0..count {
                 durs.push(100 + (i as u32 % 3) * 50).unwrap();
                 ord.push((i128::from(i as u64 * 100), i)).unwrap();
@@ -1927,12 +1994,10 @@ mod tests {
         // Source parsing with read_tracks_budgeted accounts for all live per-sample tables
         // and releases them on drop.
         {
-            let budgeted =
-                crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, false).unwrap();
+            let budgeted = crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, false).unwrap();
             assert_eq!(budgeted.len(), 2);
             assert!(
-                budgeted.reserved_bytes()
-                    >= (count * (4 + 4 + 8 + 4) + count * (4 + 4 + 8)) as u64,
+                budgeted.reserved_bytes() >= (count * (4 + 4 + 8 + 4) + count * (4 + 4 + 8)) as u64,
                 "read_tracks_budgeted must account for all video+audio per-sample metadata, got {}",
                 budgeted.reserved_bytes()
             );
@@ -1970,16 +2035,19 @@ mod tests {
         );
 
         // YOLO mode keeps read_tracks_budgeted uncapped with zero software ledger reservation.
-        let yolo_tracks =
-            crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, true).unwrap();
+        let yolo_tracks = crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, true).unwrap();
         assert_eq!(yolo_tracks.reserved_bytes(), 0);
         drop(yolo_tracks);
         let _ = std::fs::remove_file(&tmp);
 
         // 3. YOLO mode leaves software budget caps uncapped while fallible allocation stays active.
-        let yolo_vec: render::AccountedVec<u32> =
-            render::AccountedVec::try_with_exact_capacity(count, "timecode_slate:test_yolo", "yolo durations", true)
-                .unwrap();
+        let yolo_vec: render::AccountedVec<u32> = render::AccountedVec::try_with_exact_capacity(
+            count,
+            "timecode_slate:test_yolo",
+            "yolo durations",
+            true,
+        )
+        .unwrap();
         assert!(
             find_scope("timecode_slate:test_yolo").is_empty(),
             "YOLO allocation must not impose a software budget reservation"

@@ -259,8 +259,7 @@ fn write_tone(path: &Path, frequency_hz: f32, seconds: f32) {
     let frames = (seconds * sample_rate as f32).round() as usize;
     let mut body = Vec::with_capacity(frames * usize::from(channels) * 2);
     for frame in 0..frames {
-        let value = (2.0 * std::f32::consts::PI * frequency_hz * frame as f32
-            / sample_rate as f32)
+        let value = (2.0 * std::f32::consts::PI * frequency_hz * frame as f32 / sample_rate as f32)
             .sin()
             * 0.8;
         let sample = (value * 32767.0).round() as i16;
@@ -383,13 +382,9 @@ fn wait_for_session(scratch: &Scratch, pid: u32) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(value) = scratch.try_operation(json!({"action": "list_sessions"})) {
-            let found = value["sessions"]
-                .as_array()
-                .is_some_and(|sessions| {
-                    sessions
-                        .iter()
-                        .any(|session| session["pid"] == json!(pid))
-                });
+            let found = value["sessions"].as_array().is_some_and(|sessions| {
+                sessions.iter().any(|session| session["pid"] == json!(pid))
+            });
             if found {
                 return value;
             }
@@ -419,15 +414,26 @@ struct WavFile {
 /// and decodes 16-bit, 24-bit integer, or 32-bit float PCM payloads.
 fn parse_wav(bytes: &[u8]) -> WavFile {
     assert!(bytes.len() > 12, "the recording is not truncated");
-    assert_eq!(&bytes[0..4], b"RIFF", "the recording carries RIFF magic bytes");
-    assert_eq!(&bytes[8..12], b"WAVE", "the recording carries the WAVE form");
+    assert_eq!(
+        &bytes[0..4],
+        b"RIFF",
+        "the recording carries RIFF magic bytes"
+    );
+    assert_eq!(
+        &bytes[8..12],
+        b"WAVE",
+        "the recording carries the WAVE form"
+    );
     let mut offset = 12usize;
     let mut header: Option<(u16, u16, u32, u32, u16, u16, u32)> = None;
     let mut raw_data: Option<(usize, &[u8])> = None;
     while offset + 8 <= bytes.len() {
         let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().expect("size bytes"))
-            as usize;
+        let size = u32::from_le_bytes(
+            bytes[offset + 4..offset + 8]
+                .try_into()
+                .expect("size bytes"),
+        ) as usize;
         let body = offset + 8;
         match id {
             b"fmt " if header.is_none() => {
@@ -535,14 +541,16 @@ fn parse_adts(bytes: &[u8]) -> AdtsStream {
         let frame_frequency = (bytes[offset + 2] >> 2) & 0x0F;
         // Channel configuration is three bits: the low bit of byte 2 is its
         // high bit, and the high two bits of byte 3 are its low two.
-        let frame_channels =
-            ((bytes[offset + 2] & 0x01) << 2) | ((bytes[offset + 3] >> 6) & 0x03);
+        let frame_channels = ((bytes[offset + 2] & 0x01) << 2) | ((bytes[offset + 3] >> 6) & 0x03);
         // Frame length is thirteen bits: the low two of byte 3, all eight of
         // byte 4, and the high three of byte 5.
         let frame_length = (((bytes[offset + 3] & 0x03) as usize) << 11)
             | ((bytes[offset + 4] as usize) << 3)
             | ((bytes[offset + 5] >> 5) as usize);
-        assert!(frame_length >= 7, "the ADTS frame length at {offset} is sane");
+        assert!(
+            frame_length >= 7,
+            "the ADTS frame length at {offset} is sane"
+        );
         assert!(
             offset + frame_length <= bytes.len(),
             "the ADTS frame at {offset} fits the file"
@@ -626,16 +634,14 @@ impl LiveServer {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(!key.is_empty(), "the served key was written");
-        Self {
-            child,
-            port,
-            key,
-        }
+        Self { child, port, key }
     }
 
     fn request(&self, method: &str, params: Value) -> Value {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the port answers");
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -694,10 +700,7 @@ impl LiveServer {
     }
 
     fn call_error(&self, tool: &str, arguments: Value) -> Value {
-        let response = self.request(
-            "tools/call",
-            json!({"name": tool, "arguments": arguments}),
-        );
+        let response = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_eq!(
             response["result"]["isError"],
             json!(true),
@@ -761,15 +764,21 @@ fn strict_validation_refuses_malformed_requests() {
             json!({"action": "list_sessions", "pid": 1}),
             "unknown field",
         ),
-        (
-            start(json!({"pid": Value::Null})),
-            "needs a pid",
-        ),
+        (start(json!({"pid": Value::Null})), "needs a pid"),
         (start(json!({"pid": 0})), "between 1 and 4294967295"),
         (start(json!({"pid": -5})), "between 1 and 4294967295"),
-        (start(json!({"pid": "7"})), "The pid must be a whole number."),
-        (start(json!({"format": "mp3"})), "Unsupported per-app audio format"),
-        (start(json!({"output": wrong_extension.display().to_string()})), "must end in .wav"),
+        (
+            start(json!({"pid": "7"})),
+            "The pid must be a whole number.",
+        ),
+        (
+            start(json!({"format": "mp3"})),
+            "Unsupported per-app audio format",
+        ),
+        (
+            start(json!({"output": wrong_extension.display().to_string()})),
+            "must end in .wav",
+        ),
         (start(json!({"output": ""})), "must not be blank"),
         (start(json!({"duration_ms": 0})), "at least 1"),
         (start(json!({"bitrate_kbps": 15})), "bitrate_kbps"),
@@ -822,10 +831,19 @@ fn strict_validation_refuses_malformed_requests() {
         ),
         (start(json!({"bit_depth": 20})), "bit_depth"),
         (start(json!({"window": "title:class:exe"})), "exactly one"),
-        (start(json!({"match_priority": "unknown"})), "match_priority"),
+        (
+            start(json!({"match_priority": "unknown"})),
+            "match_priority",
+        ),
         (start(json!({"overwrite": "yes"})), "truth value"),
-        (start(json!({"duration_ms": 2.5})), "whole number of milliseconds"),
-        (start(json!({"mute_speakers": "yes"})), "must be a truth value"),
+        (
+            start(json!({"duration_ms": 2.5})),
+            "whole number of milliseconds",
+        ),
+        (
+            start(json!({"mute_speakers": "yes"})),
+            "must be a truth value",
+        ),
         (start(json!({"mute_speakers": 1})), "must be a truth value"),
         // The mode and audio source fields are refused like every other field.
         (
@@ -837,7 +855,10 @@ fn strict_validation_refuses_malformed_requests() {
             start(json!({"audio_source": "monitor"})),
             "Unsupported capture audio source",
         ),
-        (start(json!({"audio_source": 7})), "The audio source must be text."),
+        (
+            start(json!({"audio_source": 7})),
+            "The audio source must be text.",
+        ),
     ];
     for (input, expected) in cases {
         let error = scratch.operation_error(input.clone());
@@ -868,7 +889,10 @@ fn without_an_audio_server_the_operation_reports_an_honest_error() {
         .arg(json!({"action": "list_sessions"}).to_string())
         .output()
         .expect("the shipped binary runs");
-    assert!(!listed.status.success(), "list_sessions refuses without a server");
+    assert!(
+        !listed.status.success(),
+        "list_sessions refuses without a server"
+    );
     assert_honest_error(&String::from_utf8_lossy(&listed.stderr));
 
     let ghost = scratch.recordings.join("ghost.wav");
@@ -922,7 +946,9 @@ fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
         "the session carries a real node id: {entry}"
     );
     assert!(
-        entry["name"].as_str().is_some_and(|name| !name.trim().is_empty()),
+        entry["name"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty()),
         "the session carries the process name: {entry}"
     );
 
@@ -1010,7 +1036,11 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     assert_eq!(wav.sample_rate, 48000);
     assert_eq!(wav.bits_per_sample, 16);
     assert_eq!(wav.block_align, 4);
-    assert_eq!(wav.byte_rate, 48000 * 2 * 2, "the byte rate matches the format");
+    assert_eq!(
+        wav.byte_rate,
+        48000 * 2 * 2,
+        "the byte rate matches the format"
+    );
     assert_eq!(
         wav.data_size,
         frames as usize * 2 * 2,
@@ -1022,7 +1052,12 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
         "the file is one header plus exactly that payload"
     );
 
-    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let mono: Vec<f32> = wav
+        .samples
+        .iter()
+        .step_by(wav.channels as usize)
+        .copied()
+        .collect();
     let peak = mono
         .iter()
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
@@ -1077,16 +1112,18 @@ fn an_interrupt_finalizes_the_recording_early() {
     let mut command = scratch.command();
     command
         .arg(format!("--{OPERATION}"))
-        .arg(json!({
-            "action": "start",
-            "pid": child.pid,
-            "audio_source": "per_application",
-            "format": "wav",
-            "output": output.display().to_string(),
-            "mute_speakers": true,
-            "duration_ms": 3_600_001,
-        })
-        .to_string())
+        .arg(
+            json!({
+                "action": "start",
+                "pid": child.pid,
+                "audio_source": "per_application",
+                "format": "wav",
+                "output": output.display().to_string(),
+                "mute_speakers": true,
+                "duration_ms": 3_600_001,
+            })
+            .to_string(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
@@ -1128,14 +1165,25 @@ fn an_interrupt_finalizes_the_recording_early() {
     let bytes = fs::read(&output).expect("the interrupted recording landed on disk");
     let wav = parse_wav(&bytes);
     let frames = wav.data_size / (wav.channels as usize * 2);
-    assert!(frames > 0, "the interrupted recording still holds its capture");
+    assert!(
+        frames > 0,
+        "the interrupted recording still holds its capture"
+    );
     assert!(
         frames < 9 * 48000,
         "the recording requested for over an hour should end promptly: {frames} frames"
     );
-    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let mono: Vec<f32> = wav
+        .samples
+        .iter()
+        .step_by(wav.channels as usize)
+        .copied()
+        .collect();
     let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
-    assert!(near > 0.05, "the interrupted recording carries the tone: {near}");
+    assert!(
+        near > 0.05,
+        "the interrupted recording carries the tone: {near}"
+    );
 }
 
 /// Under a known default disposition, both SIGINT and SIGTERM finalize an
@@ -1210,10 +1258,21 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
         );
         let bytes = fs::read(&cli_out).expect("CLI recording finalized on disk");
         let wav = parse_wav(&bytes);
-        assert!(wav.data_size > 0, "CLI recording carries audio frames for {tag}");
-        let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+        assert!(
+            wav.data_size > 0,
+            "CLI recording carries audio frames for {tag}"
+        );
+        let mono: Vec<f32> = wav
+            .samples
+            .iter()
+            .step_by(wav.channels as usize)
+            .copied()
+            .collect();
         let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
-        assert!(near > 0.05, "CLI recording carries the 440 Hz tone for {tag}: {near}");
+        assert!(
+            near > 0.05,
+            "CLI recording carries the 440 Hz tone for {tag}: {near}"
+        );
 
         // 2. Headless server with an active recording must finalize the file and exit
         //    once the prior shutdown handler is restored and the signal is re-raised.
@@ -1258,7 +1317,10 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
         );
         let bytes = fs::read(&srv_out).expect("server recording finalized on disk");
         let wav = parse_wav(&bytes);
-        assert!(wav.data_size > 0, "server recording carries audio frames for {tag}");
+        assert!(
+            wav.data_size > 0,
+            "server recording carries audio frames for {tag}"
+        );
     }
 }
 
@@ -1399,7 +1461,9 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
     assert_eq!(stream.channel_configuration, 2, "the stream is stereo");
     let adts_rate = ADTS_RATES[stream.sampling_frequency_index as usize];
     let adts_duration = stream.frames as f64 * 1024.0 / adts_rate as f64;
-    let reported = aac_result["duration_seconds"].as_f64().expect("the duration");
+    let reported = aac_result["duration_seconds"]
+        .as_f64()
+        .expect("the duration");
     assert!(
         (1.0..=1.6).contains(&reported),
         "the AAC duration matches the request: {reported}"
@@ -1449,7 +1513,12 @@ fn a_second_process_audio_is_excluded() {
 
     let bytes = fs::read(&output).expect("the recording landed on disk");
     let wav = parse_wav(&bytes);
-    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let mono: Vec<f32> = wav
+        .samples
+        .iter()
+        .step_by(wav.channels as usize)
+        .copied()
+        .collect();
     let peak = mono
         .iter()
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
@@ -1485,8 +1554,11 @@ fn the_served_mcp_surface_runs_the_operation() {
     assert_eq!(properties["duration_ms"]["minimum"], 1);
     assert!(properties["duration_ms"].get("maximum").is_none());
     assert_eq!(properties["output"]["minLength"], 1);
-    assert_eq!(properties["bit_depth"]["enum"], json!([16,24,32]));
-    assert_eq!(properties["match_priority"]["enum"], json!(["class","executable","title"]));
+    assert_eq!(properties["bit_depth"]["enum"], json!([16, 24, 32]));
+    assert_eq!(
+        properties["match_priority"]["enum"],
+        json!(["class", "executable", "title"])
+    );
     assert_eq!(properties["sample_rate"]["minimum"], 1);
     assert_eq!(properties["sample_rate"]["maximum"], u32::MAX);
     assert_eq!(properties["channels"]["minimum"], 1);
@@ -1542,7 +1614,12 @@ fn the_served_mcp_surface_runs_the_operation() {
     );
     assert_eq!(
         tool["inputSchema"]["properties"]["mode"]["enum"],
-        json!(["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]),
+        json!([
+            "single_pid",
+            "include_tree",
+            "exclude_from_system_mix",
+            "exclude_tree"
+        ]),
         "the mode enum names all process selection modes"
     );
     assert_eq!(
@@ -1554,7 +1631,8 @@ fn the_served_mcp_surface_runs_the_operation() {
     if !live_audio_available(&scratch) {
         #[cfg(target_os = "linux")]
         {
-            let refused = server.call_error(OPERATION, json!({"input": {"action": "list_sessions"}}));
+            let refused =
+                server.call_error(OPERATION, json!({"input": {"action": "list_sessions"}}));
             assert_honest_error(
                 refused["result"]["content"][0]["text"]
                     .as_str()
@@ -1580,13 +1658,16 @@ fn the_served_mcp_surface_runs_the_operation() {
                 "stopping an idle server is refused honestly: {stop_refused}"
             );
 
-            let strict_refused =
-                server.call_error(OPERATION, json!({"input": {"action": "status", "bogus": 1}}));
+            let strict_refused = server.call_error(
+                OPERATION,
+                json!({"input": {"action": "status", "bogus": 1}}),
+            );
             let strict_text = strict_refused["result"]["content"][0]["text"]
                 .as_str()
                 .expect("the refusal carries text");
             assert!(
-                strict_text.to_ascii_lowercase().contains("unknown") && strict_text.contains("bogus"),
+                strict_text.to_ascii_lowercase().contains("unknown")
+                    && strict_text.contains("bogus"),
                 "unknown fields are refused on the served surface: {strict_refused}"
             );
         }
@@ -1615,8 +1696,10 @@ fn the_served_mcp_surface_runs_the_operation() {
         "stopping an idle server is refused honestly: {stop_refused}"
     );
 
-    let strict_refused =
-        server.call_error(OPERATION, json!({"input": {"action": "status", "bogus": 1}}));
+    let strict_refused = server.call_error(
+        OPERATION,
+        json!({"input": {"action": "status", "bogus": 1}}),
+    );
     let strict_text = strict_refused["result"]["content"][0]["text"]
         .as_str()
         .expect("the refusal carries text");
@@ -1679,7 +1762,10 @@ fn the_served_mcp_surface_runs_the_operation() {
         .iter()
         .step_by(wav.channels as usize)
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    assert!(peak > 0.05, "the served recording is not silent: peak {peak}");
+    assert!(
+        peak > 0.05,
+        "the served recording is not silent: peak {peak}"
+    );
 
     server.stop();
     scratch.cleanup();
@@ -1764,7 +1850,9 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
         "capture.per_app_audio_format=flac",
         "capture.per_app_audio_bit_depth=24",
     ] {
-        let (key, value) = pair.split_once('=').expect("the pair carries a key and a value");
+        let (key, value) = pair
+            .split_once('=')
+            .expect("the pair carries a key and a value");
         let output = scratch
             .command()
             .arg("--settings-set")
@@ -1818,7 +1906,8 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
     );
     let bytes = fs::read(&output).expect("the recording landed");
     assert_eq!(
-        &bytes[0..4], b"fLaC",
+        &bytes[0..4],
+        b"fLaC",
         "the filled format wrote a real FLAC file"
     );
 }
@@ -1913,7 +2002,12 @@ fn include_tree_captures_a_child_processes_audio() {
 
     let bytes = fs::read(&output).expect("the tree recording landed");
     let wav = parse_wav(&bytes);
-    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let mono: Vec<f32> = wav
+        .samples
+        .iter()
+        .step_by(wav.channels as usize)
+        .copied()
+        .collect();
     let peak = mono
         .iter()
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
@@ -2283,19 +2377,16 @@ fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
     );
     let wav_bytes = fs::read(&wav_path).unwrap();
     let wav = parse_wav(&wav_bytes);
-    assert_eq!(wav.pcm_format, 0xFFFE, "multichannel WAV uses WAVE_FORMAT_EXTENSIBLE");
+    assert_eq!(
+        wav.pcm_format, 0xFFFE,
+        "multichannel WAV uses WAVE_FORMAT_EXTENSIBLE"
+    );
     assert_eq!(wav.channels, 6);
     assert_eq!(wav.sample_rate, 96_000);
     assert_eq!(wav.bits_per_sample, 24);
     assert_eq!(wav.channel_mask, 0x0000_060F);
     for (ch, &want_hz) in freqs.iter().enumerate() {
-        let ch_samples: Vec<f32> = wav
-            .samples
-            .iter()
-            .skip(ch)
-            .step_by(6)
-            .copied()
-            .collect();
+        let ch_samples: Vec<f32> = wav.samples.iter().skip(ch).step_by(6).copied().collect();
         let wanted = tone_magnitude(&ch_samples, wav.sample_rate, want_hz);
         let neighbor = tone_magnitude(&ch_samples, wav.sample_rate, freqs[(ch + 1) % 6]);
         assert!(
@@ -2319,13 +2410,19 @@ fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
     assert_eq!(flac_report["sample_rate"], json!(96_000));
     assert_eq!(flac_report["channels"], json!(6));
     let flac_bytes = fs::read(&flac_path).unwrap();
-    assert_eq!(flac_bytes[42], 0x84, "FLAC multichannel stream must carry VORBIS_COMMENT");
+    assert_eq!(
+        flac_bytes[42], 0x84,
+        "FLAC multichannel stream must carry VORBIS_COMMENT"
+    );
     let comment_len = ((flac_bytes[43] as usize) << 16)
         | ((flac_bytes[44] as usize) << 8)
         | (flac_bytes[45] as usize);
     let comment_body = &flac_bytes[46..46 + comment_len];
     let vendor_len = u32::from_le_bytes(comment_body[0..4].try_into().unwrap());
-    assert_eq!(vendor_len, 0, "FLAC VORBIS_COMMENT vendor string must be empty");
+    assert_eq!(
+        vendor_len, 0,
+        "FLAC VORBIS_COMMENT vendor string must be empty"
+    );
     assert!(
         !flac_bytes
             .windows(b"disc-library".len())
@@ -2338,7 +2435,10 @@ fn multichannel_5_1_source_layout_and_rate_are_preserved_end_to_end() {
         "FLAC header missing multichannel mask"
     );
     let decoded_flac = disc_library::audio_codecs::flac::decode_flac(&flac_bytes).unwrap();
-    assert_eq!((decoded_flac.sample_rate, decoded_flac.channels), (96_000, 6));
+    assert_eq!(
+        (decoded_flac.sample_rate, decoded_flac.channels),
+        (96_000, 6)
+    );
     for (ch, &want_hz) in freqs.iter().enumerate() {
         let ch_samples: Vec<f32> = decoded_flac
             .samples
@@ -2455,7 +2555,11 @@ fn configurable_sample_rate_and_channel_layout_work_via_cli_mcp_and_settings() {
             .args(["--settings-set", pair])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{pair}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{pair}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     let quad_path = scratch.recordings.join("saved-quad-44k.wav");
     let quad = scratch.operation(json!({
@@ -2482,7 +2586,10 @@ fn sample_rate_settings_cli_and_mcp_enforce_actual_format_limits() {
     // 1. Settings accept sample rates above 655,350 Hz (no artificial ceiling).
     let set_out = scratch
         .command()
-        .args(["--settings-set", "capture.per_app_audio_sample_rate_hz=768000"])
+        .args([
+            "--settings-set",
+            "capture.per_app_audio_sample_rate_hz=768000",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2559,7 +2666,10 @@ fn sample_rate_settings_cli_and_mcp_enforce_actual_format_limits() {
         .iter()
         .find(|t| t["name"].as_str() == Some(OPERATION))
         .unwrap();
-    assert_eq!(tool["inputSchema"]["properties"]["sample_rate"]["minimum"], 1);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["sample_rate"]["minimum"],
+        1
+    );
     assert_eq!(
         tool["inputSchema"]["properties"]["sample_rate"]["maximum"],
         u32::MAX
@@ -2577,7 +2687,9 @@ fn sample_rate_settings_cli_and_mcp_enforce_actual_format_limits() {
             "mute_speakers": false,
         }),
     );
-    let mcp_flac_text = mcp_flac_err["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_flac_text = mcp_flac_err["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         mcp_flac_text.contains("655350"),
         "MCP FLAC must retain 655,350 Hz limit: {mcp_flac_text}"
@@ -2597,7 +2709,9 @@ fn sample_rate_settings_cli_and_mcp_enforce_actual_format_limits() {
             "mute_speakers": false,
         }),
     );
-    let mcp_wav_text = mcp_wav_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_wav_text = mcp_wav_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         !mcp_wav_text.contains("655350") && !mcp_wav_text.contains("out of range"),
         "MCP WAV must accept 768,000 Hz past schema and format checks: {mcp_wav_text}"

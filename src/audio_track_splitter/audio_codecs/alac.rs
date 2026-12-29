@@ -117,14 +117,7 @@ fn zero_run_k(history: u32, kb: u8) -> u8 {
     (k as u8).min(kb)
 }
 
-fn dyn_comp(
-    residuals: &[i32],
-    bw: &mut BitWriter,
-    pb: u32,
-    mb0: u32,
-    kb: u8,
-    sample_bits: u8,
-) {
+fn dyn_comp(residuals: &[i32], bw: &mut BitWriter, pb: u32, mb0: u32, kb: u8, sample_bits: u8) {
     let mut history = mb0;
     let mut sign_modifier: u32 = 0;
     let mut i = 0usize;
@@ -446,7 +439,10 @@ pub fn encode_alac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
                 }
                 _ => 0,
             };
-            let refs: Vec<&[i32]> = ch_indices.iter().map(|&idx| ch_bufs[idx].as_slice()).collect();
+            let refs: Vec<&[i32]> = ch_indices
+                .iter()
+                .map(|&idx| ch_bufs[idx].as_slice())
+                .collect();
             let comp = encode_element_compressed(*tag, instance, &refs, count as u32, is_partial);
             let raw = encode_element_uncompressed(*tag, instance, &refs, count as u32, is_partial);
             // Notice: when concatenating multiple elements, write uncompressed/compressed directly
@@ -454,7 +450,15 @@ pub fn encode_alac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
             // choose compressed vs uncompressed for the whole packet when single element,
             // or write directly into `pkt`!
             let use_comp = comp.len() < raw.len();
-            write_element_into(&mut pkt, *tag, instance, &refs, count as u32, is_partial, use_comp);
+            write_element_into(
+                &mut pkt,
+                *tag,
+                instance,
+                &refs,
+                count as u32,
+                is_partial,
+                use_comp,
+            );
         }
         pkt.write(u32::from(ID_END), 3);
         let bytes = pkt.finish();
@@ -598,7 +602,10 @@ fn unpc_block(
             sum += i64::from(out[i - 1 - j] - base) * i64::from(c[j]);
         }
         let pred = (sum >> den_shift) as i32;
-        let val = sign_extend(pred.wrapping_add(base).wrapping_add(residuals[i]), sample_bits);
+        let val = sign_extend(
+            pred.wrapping_add(base).wrapping_add(residuals[i]),
+            sample_bits,
+        );
         out[i] = val;
         let mut err = residuals[i];
         if err > 0 {
@@ -737,9 +744,10 @@ pub fn decode_alac_packets(magic_cookie: &[u8], packets: &[Vec<u8>]) -> Result<P
                 for c in 0..ch_count {
                     let (den_shift, pb_factor, num_active, ref coefs) = pred_cfg[c];
                     let pb = (pb_cfg * pb_factor) / 4;
-                    let residuals =
-                        dyn_decomp(&mut br, n, pb, mb_cfg, kb_cfg, chan_bits)?;
-                    chs.push(unpc_block(&residuals, coefs, num_active, den_shift, chan_bits));
+                    let residuals = dyn_decomp(&mut br, n, pb, mb_cfg, kb_cfg, chan_bits)?;
+                    chs.push(unpc_block(
+                        &residuals, coefs, num_active, den_shift, chan_bits,
+                    ));
                 }
                 if ch_count == 2 && mix_res != 0 {
                     for i in 0..n {

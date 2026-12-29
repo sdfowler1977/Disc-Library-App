@@ -22,9 +22,7 @@ const BITRATES_V1_L2: [u32; 15] = [
 const BITRATES_V1_L3: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-const BITRATES_V2_L23: [u32; 15] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+const BITRATES_V2_L23: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// ISO/IEC 11172-3 Table B.8 long-block scalefactor band boundaries (44.1, 48, 32 kHz).
 const SFB_LONG_MPEG1: [[usize; 23]; 3] = [
@@ -159,15 +157,13 @@ fn pqmf_tables() -> &'static PqmfTables {
         let mut mdct36_cos = [[0.0f64; 36]; 18];
         for k in 0..18 {
             for i in 0..36 {
-                mdct36_cos[k][i] =
-                    (PI / 72.0 * ((2 * i + 19) as f64) * ((2 * k + 1) as f64)).cos();
+                mdct36_cos[k][i] = (PI / 72.0 * ((2 * i + 19) as f64) * ((2 * k + 1) as f64)).cos();
             }
         }
         let mut mdct12_cos = [[0.0f64; 12]; 6];
         for k in 0..6 {
             for i in 0..12 {
-                mdct12_cos[k][i] =
-                    (PI / 24.0 * ((2 * i + 7) as f64) * ((2 * k + 1) as f64)).cos();
+                mdct12_cos[k][i] = (PI / 24.0 * ((2 * i + 7) as f64) * ((2 * k + 1) as f64)).cos();
             }
         }
         let mut win36 = [[0.0f64; 36]; 4];
@@ -464,7 +460,10 @@ fn skip_id3v2(bytes: &[u8]) -> usize {
         } else {
             0
         };
-        let next = pos.saturating_add(10).saturating_add(size).saturating_add(footer);
+        let next = pos
+            .saturating_add(10)
+            .saturating_add(size)
+            .saturating_add(footer);
         if next <= pos || next > bytes.len() {
             return bytes.len();
         }
@@ -583,13 +582,22 @@ pub fn encode_mp2(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
     }
     let (sample_rate, rate_idx) = nearest_mpeg1_rate(track.sample_rate);
     let pcm_f32 = if track.sample_rate != sample_rate {
-        resample_f32(&track.samples, track.channels, track.sample_rate, sample_rate)
+        resample_f32(
+            &track.samples,
+            track.channels,
+            track.sample_rate,
+            sample_rate,
+        )
     } else {
         track.samples.clone()
     };
     let channels = track.channels;
     let target_br = if requested_bitrate_kbps == 0 {
-        if channels == 1 { 192 } else { 256 }
+        if channels == 1 {
+            192
+        } else {
+            256
+        }
     } else {
         requested_bitrate_kbps.clamp(128, 384)
     };
@@ -642,8 +650,7 @@ pub fn encode_mp2(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
         } else {
             false
         };
-        let frame_bytes =
-            (144 * bitrate_kbps * 1000 / sample_rate) as usize + usize::from(padding);
+        let frame_bytes = (144 * bitrate_kbps * 1000 / sample_rate) as usize + usize::from(padding);
 
         // Compute 36 subband vectors x 32 bands per channel
         let mut sb = vec![[[0.0f64; 36]; 32]; channels];
@@ -686,8 +693,12 @@ pub fn encode_mp2(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
 
         // Greedy SMR-driven bit allocation fitting inside frame_bytes * 8
         let header_bits = 32usize;
-        let alloc_header_bits: usize =
-            channels * alloc_tbl.nbal.iter().map(|&b| usize::from(b)).sum::<usize>();
+        let alloc_header_bits: usize = channels
+            * alloc_tbl
+                .nbal
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum::<usize>();
         let mut budget = frame_bytes * 8 - header_bits - alloc_header_bits;
         let mut alloc = vec![vec![0usize; sblimit]; channels];
         let mut scfsi = vec![vec![2u8; sblimit]; channels];
@@ -1010,11 +1021,7 @@ impl HuffDecodeTree {
             let mut cur = 0usize;
             for shift in (0..len).rev() {
                 let bit = ((u32::from(code) >> shift) & 1) as usize;
-                let next = if bit == 0 {
-                    nodes[cur].0
-                } else {
-                    nodes[cur].1
-                };
+                let next = if bit == 0 { nodes[cur].0 } else { nodes[cur].1 };
                 if next == 0 {
                     let idx = nodes.len();
                     nodes.push((0, 0, -1));
@@ -1076,11 +1083,7 @@ fn huff_decoders() -> &'static HuffDecoders {
 }
 
 fn select_best_big_table(pairs: &[(u32, u32)]) -> (usize, usize) {
-    let max_val = pairs
-        .iter()
-        .map(|&(a, b)| a.max(b))
-        .max()
-        .unwrap_or(0);
+    let max_val = pairs.iter().map(|&(a, b)| a.max(b)).max().unwrap_or(0);
     if max_val == 0 {
         return (0, 0);
     }
@@ -1205,7 +1208,11 @@ struct QuantizedGranule {
     ix: [i32; 576],
 }
 
-fn quantize_and_measure(xr: &[f64; 576], global_gain: u8, sfb: &[usize; 23]) -> Option<QuantizedGranule> {
+fn quantize_and_measure(
+    xr: &[f64; 576],
+    global_gain: u8,
+    sfb: &[usize; 23],
+) -> Option<QuantizedGranule> {
     let step = 2.0f64.powf(0.25 * (f64::from(global_gain) - 210.0));
     let inv_step = 1.0 / step;
     let mut ix = [0i32; 576];
@@ -1298,11 +1305,15 @@ fn quantize_and_measure(xr: &[f64; 576], global_gain: u8, sfb: &[usize; 23]) -> 
 fn encode_granule_bits(bw: &mut BitWriter, q: &QuantizedGranule, sfb: &[usize; 23]) {
     let big_end = usize::from(q.big_values) * 2;
     let r1_start = sfb[usize::from(q.region0_count) + 1].min(big_end);
-    let r2_start = sfb[(usize::from(q.region0_count) + usize::from(q.region1_count) + 2).min(22)]
-        .min(big_end);
+    let r2_start =
+        sfb[(usize::from(q.region0_count) + usize::from(q.region1_count) + 2).min(22)].min(big_end);
 
     write_big_pairs(bw, &q.ix[0..r1_start], usize::from(q.table_select[0]));
-    write_big_pairs(bw, &q.ix[r1_start..r2_start], usize::from(q.table_select[1]));
+    write_big_pairs(
+        bw,
+        &q.ix[r1_start..r2_start],
+        usize::from(q.table_select[1]),
+    );
     write_big_pairs(bw, &q.ix[r2_start..big_end], usize::from(q.table_select[2]));
 
     for quad in 0..q.count1_quads {
@@ -1338,13 +1349,22 @@ pub fn encode_mp3(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
     }
     let (sample_rate, rate_idx) = nearest_mpeg1_rate(track.sample_rate);
     let pcm_f32 = if track.sample_rate != sample_rate {
-        resample_f32(&track.samples, track.channels, track.sample_rate, sample_rate)
+        resample_f32(
+            &track.samples,
+            track.channels,
+            track.sample_rate,
+            sample_rate,
+        )
     } else {
         track.samples.clone()
     };
     let channels = track.channels;
     let target_br = if requested_bitrate_kbps == 0 {
-        if channels == 1 { 160 } else { 256 }
+        if channels == 1 {
+            160
+        } else {
+            256
+        }
     } else {
         requested_bitrate_kbps.clamp(128, 320)
     };
@@ -1383,8 +1403,7 @@ pub fn encode_mp3(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
         } else {
             false
         };
-        let frame_bytes =
-            (144 * bitrate_kbps * 1000 / sample_rate) as usize + usize::from(padding);
+        let frame_bytes = (144 * bitrate_kbps * 1000 / sample_rate) as usize + usize::from(padding);
         let main_data_bits = (frame_bytes - 4 - side_bytes) * 8;
         let max_bits_per_gr_ch = (main_data_bits / (2 * channels)).min(4095);
 
@@ -1706,7 +1725,12 @@ fn read_scalefactors_mpeg1(
             }
         }
     } else {
-        let ranges = [(0, 6, s1, 0), (6, 11, s1, 1), (11, 16, s2, 2), (16, 21, s2, 3)];
+        let ranges = [
+            (0, 6, s1, 0),
+            (6, 11, s1, 1),
+            (11, 16, s2, 2),
+            (16, 21, s2, 3),
+        ];
         for (start, end, bits, band) in ranges {
             if gr == 0 || scfsi[band] == 0 {
                 for sfb in start..end {
@@ -1753,7 +1777,11 @@ fn read_scalefactors_mpeg2(
             [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
         ];
         let kind = if si.window_switching && si.block_type == 2 {
-            if si.mixed_block { 2 } else { 1 }
+            if si.mixed_block {
+                2
+            } else {
+                1
+            }
         } else {
             0
         };
@@ -1761,10 +1789,21 @@ fn read_scalefactors_mpeg2(
     } else {
         let s = sfc >> 1;
         let (sl, idx) = if s < 180 {
-            ([(s / 36) as u8, ((s % 36) / 6) as u8, (s % 6) as u8, 0], 0usize)
+            (
+                [(s / 36) as u8, ((s % 36) / 6) as u8, (s % 6) as u8, 0],
+                0usize,
+            )
         } else if s < 244 {
             let v = s - 180;
-            ([((v & 0x3F) >> 4) as u8, ((v & 0xF) >> 2) as u8, (v & 3) as u8, 0], 1usize)
+            (
+                [
+                    ((v & 0x3F) >> 4) as u8,
+                    ((v & 0xF) >> 2) as u8,
+                    (v & 3) as u8,
+                    0,
+                ],
+                1usize,
+            )
         } else {
             let v = s - 244;
             ([(v / 3) as u8, (v % 3) as u8, 0, 0], 2usize)
@@ -1775,7 +1814,11 @@ fn read_scalefactors_mpeg2(
             [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
         ];
         let kind = if si.window_switching && si.block_type == 2 {
-            if si.mixed_block { 2 } else { 1 }
+            if si.mixed_block {
+                2
+            } else {
+                1
+            }
         } else {
             0
         };
@@ -1913,7 +1956,11 @@ fn requantize_and_reorder(
         let mut sfb_start = 0usize;
         if si.mixed_block {
             for sfb in 0..8 {
-                let pre = if si.preflag { f64::from(PRETAB[sfb]) } else { 0.0 };
+                let pre = if si.preflag {
+                    f64::from(PRETAB[sfb])
+                } else {
+                    0.0
+                };
                 let gain = 2.0f64.powf(global - sf_mult * (f64::from(sf.long[sfb]) + pre));
                 for i in sfb_long[sfb]..sfb_long[sfb + 1] {
                     let v = is[i];
@@ -1934,7 +1981,11 @@ fn requantize_and_reorder(
             let width = sfb_short[sfb + 1] - sfb_short[sfb];
             for win in 0..3 {
                 let sub_gain = -2.0 * f64::from(si.subblock_gain[win]);
-                let sf_val = if sfb < 12 { f64::from(sf.short[sfb][win]) } else { 0.0 };
+                let sf_val = if sfb < 12 {
+                    f64::from(sf.short[sfb][win])
+                } else {
+                    0.0
+                };
                 let gain = 2.0f64.powf(global + sub_gain - sf_mult * sf_val);
                 for j in 0..width {
                     if src < 576 {
@@ -1953,7 +2004,11 @@ fn requantize_and_reorder(
     }
 
     for sfb in 0..22 {
-        let sf_val = if sfb < 21 { f64::from(sf.long[sfb]) } else { 0.0 };
+        let sf_val = if sfb < 21 {
+            f64::from(sf.long[sfb])
+        } else {
+            0.0
+        };
         let pre = if si.preflag && sfb < 21 {
             f64::from(PRETAB[sfb])
         } else {
@@ -1980,7 +2035,11 @@ fn imdct_and_synth(
     let tables = pqmf_tables();
     // Inverse alias reduction on long blocks (and bottom 2 subbands of mixed blocks)
     let alias_end = if si.window_switching && si.block_type == 2 {
-        if si.mixed_block { 2 } else { 0 }
+        if si.mixed_block {
+            2
+        } else {
+            0
+        }
     } else {
         32
     };
@@ -1997,8 +2056,7 @@ fn imdct_and_synth(
 
     let mut sb_time = [[0.0f64; 18]; 32];
     for sb in 0..32 {
-        let is_short =
-            si.window_switching && si.block_type == 2 && (!si.mixed_block || sb >= 2);
+        let is_short = si.window_switching && si.block_type == 2 && (!si.mixed_block || sb >= 2);
         let mut raw = [0.0f64; 36];
         if is_short {
             for win in 0..3 {
@@ -2103,7 +2161,11 @@ impl MpegAudioStreamDecoder {
         self.decode_chunk(chunk, Some(out)).map(|_| ())
     }
 
-    fn decode_chunk(&mut self, chunk: &[u8], mut out: Option<&mut Vec<f32>>) -> Result<u64, String> {
+    fn decode_chunk(
+        &mut self,
+        chunk: &[u8],
+        mut out: Option<&mut Vec<f32>>,
+    ) -> Result<u64, String> {
         if self.done || chunk.is_empty() {
             return Ok(0);
         }
@@ -2118,13 +2180,22 @@ impl MpegAudioStreamDecoder {
                 self.id3_skip_remaining = Some(0);
             }
         }
-        let required = self.pending.len().checked_add(slice.len())
+        let required = self
+            .pending
+            .len()
+            .checked_add(slice.len())
             .ok_or("MPEG audio streaming buffer overflow")?;
         if required > self.pending.capacity() {
-            self.pending_lease.resize("mkv-audio-mpeg-pending", required as u64, false)?;
-            self.pending.try_reserve_exact(slice.len())
+            self.pending_lease
+                .resize("mkv-audio-mpeg-pending", required as u64, false)?;
+            self.pending
+                .try_reserve_exact(slice.len())
                 .map_err(|_| "Unable to allocate MPEG audio streaming buffer")?;
-            self.pending_lease.resize("mkv-audio-mpeg-pending", self.pending.capacity() as u64, false)?;
+            self.pending_lease.resize(
+                "mkv-audio-mpeg-pending",
+                self.pending.capacity() as u64,
+                false,
+            )?;
         }
         self.pending.extend_from_slice(slice);
         if self.id3_skip_remaining.is_none() {
@@ -2405,7 +2476,8 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
             let mut xr_ch = [[0.0f64; 576]; 2];
             for ch in 0..channels {
                 let part2_start = mbr.bit_pos;
-                let part2_3_end = (part2_start + gr_chs[ch].part2_3_length).min(reservoir.len() * 8);
+                let part2_3_end =
+                    (part2_start + gr_chs[ch].part2_3_length).min(reservoir.len() * 8);
                 if h.mpeg_version == 1 {
                     read_scalefactors_mpeg1(
                         &mut mbr,
@@ -2419,7 +2491,8 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
                     read_scalefactors_mpeg2(&mut mbr, &mut gr_chs[ch], &mut sf_state[ch], is_int)?;
                 }
                 let is = decode_huffman_granule(&mut mbr, part2_3_end, &gr_chs[ch], sfb_long)?;
-                xr_ch[ch] = requantize_and_reorder(&is, &gr_chs[ch], &sf_state[ch], sfb_long, sfb_short);
+                xr_ch[ch] =
+                    requantize_and_reorder(&is, &gr_chs[ch], &sf_state[ch], sfb_long, sfb_short);
             }
             // MS stereo decoding when joint stereo with MS bit set
             if channels == 2 && h.mode == 1 && (h.mode_ext & 2) != 0 {
@@ -2433,12 +2506,8 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
             }
             let mut pcm_ch = [[0.0f64; 576]; 2];
             for ch in 0..channels {
-                pcm_ch[ch] = imdct_and_synth(
-                    &mut xr_ch[ch],
-                    &gr_chs[ch],
-                    &mut overlap[ch],
-                    &mut pqmf[ch],
-                );
+                pcm_ch[ch] =
+                    imdct_and_synth(&mut xr_ch[ch], &gr_chs[ch], &mut overlap[ch], &mut pqmf[ch]);
             }
             for i in 0..576 {
                 for ch in 0..channels {
@@ -2475,9 +2544,8 @@ pub fn detect_mpeg_layer(bytes: &[u8]) -> Option<u8> {
             if next <= bytes.len()
                 && (next + 4 > bytes.len()
                     || (bytes.len() - next >= 128 && &bytes[next..next + 3] == b"TAG")
-                    || parse_header(bytes, next).is_some_and(|n| {
-                        n.layer == h.layer && n.sample_rate == h.sample_rate
-                    }))
+                    || parse_header(bytes, next)
+                        .is_some_and(|n| n.layer == h.layer && n.sample_rate == h.sample_rate))
             {
                 return Some(h.layer);
             }
@@ -2558,7 +2626,11 @@ mod tests {
         assert_eq!(decoded.sample_rate, rate);
         assert_eq!(decoded.channels, 2);
         assert!(decoded.frames() >= frames);
-        let rms_in = (src.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+        let rms_in = (src
+            .samples
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
             / src.samples.len() as f64)
             .sqrt();
         let rms_out = (decoded.samples[4096..frames * 2]
@@ -2595,7 +2667,11 @@ mod tests {
         assert_eq!(decoded.sample_rate, rate);
         assert_eq!(decoded.channels, 2);
         assert!(decoded.frames() >= frames);
-        let rms_in = (src.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+        let rms_in = (src
+            .samples
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
             / src.samples.len() as f64)
             .sqrt();
         let rms_out = (decoded.samples[4096..frames * 2]

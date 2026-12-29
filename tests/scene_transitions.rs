@@ -7,8 +7,8 @@
 mod scene_transitions;
 
 use scene_transitions::{
-    AudioPlan, AudioShape, Color, Direction, FULL_SCALE, LumaMatte, Picture, PresetLibrary,
-    SceneChange, StingerClip, StingerSettings, Transition, TransitionKind,
+    AudioPlan, AudioShape, Color, Direction, LumaMatte, Picture, PresetLibrary, SceneChange,
+    StingerClip, StingerSettings, Transition, TransitionKind, FULL_SCALE,
 };
 
 // ---------------------------------------------------------------------------
@@ -22,7 +22,12 @@ fn first_scene() -> Picture {
     let mut samples = Vec::with_capacity(4 * 2 * 4);
     for y in 0..2u32 {
         for x in 0..4u32 {
-            samples.extend_from_slice(&[(1000 + 100 * x) as u16, (2000 + 100 * y) as u16, 3000, FULL_SCALE]);
+            samples.extend_from_slice(&[
+                (1000 + 100 * x) as u16,
+                (2000 + 100 * y) as u16,
+                3000,
+                FULL_SCALE,
+            ]);
         }
     }
     Picture::new(4, 2, samples).unwrap()
@@ -35,7 +40,12 @@ fn second_scene() -> Picture {
     let mut samples = Vec::with_capacity(4 * 2 * 4);
     for y in 0..2u32 {
         for x in 0..4u32 {
-            samples.extend_from_slice(&[(60000 - 100 * x) as u16, (50000 - 100 * y) as u16, 4000, FULL_SCALE]);
+            samples.extend_from_slice(&[
+                (60000 - 100 * x) as u16,
+                (50000 - 100 * y) as u16,
+                4000,
+                FULL_SCALE,
+            ]);
         }
     }
     Picture::new(4, 2, samples).unwrap()
@@ -43,13 +53,19 @@ fn second_scene() -> Picture {
 
 /// The change between the two scenes, of the given kind and length.
 fn change_of(kind: TransitionKind, duration_ms: u64) -> SceneChange {
-    SceneChange::new(first_scene(), second_scene(), Transition::new(kind, duration_ms))
-        .expect("the two scenes match")
+    SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(kind, duration_ms),
+    )
+    .expect("the two scenes match")
 }
 
 /// The pixel of a picture, unwrapped: every pixel read here is inside it.
 fn pixel(picture: &Picture, x: u32, y: u32) -> [u16; 4] {
-    picture.pixel(x, y).expect("the pixel is inside the picture")
+    picture
+        .pixel(x, y)
+        .expect("the pixel is inside the picture")
 }
 
 /// A picture of one color, every pixel the same.
@@ -66,7 +82,11 @@ fn uniform(color: [u16; 4]) -> Picture {
 fn the_cut_shows_the_second_scene_at_once() {
     let change = change_of(TransitionKind::Cut, 500);
     assert_eq!(change.duration_ms(), 0, "a cut carries no time");
-    assert_eq!(change.progress(0), 1.0, "a cut stands complete at its start");
+    assert_eq!(
+        change.progress(0),
+        1.0,
+        "a cut stands complete at its start"
+    );
     assert!(change.is_complete(0));
     assert_eq!(change.render(0), second_scene());
     assert_eq!(change.render(500), second_scene());
@@ -118,10 +138,30 @@ fn the_first_moment_of_every_change_is_the_first_scene_and_the_last_is_the_secon
             },
             1000,
         ),
-        (TransitionKind::Slide { direction: Direction::Right }, 1000),
-        (TransitionKind::Slide { direction: Direction::Left }, 1000),
-        (TransitionKind::Slide { direction: Direction::Down }, 1000),
-        (TransitionKind::Slide { direction: Direction::Up }, 1000),
+        (
+            TransitionKind::Slide {
+                direction: Direction::Right,
+            },
+            1000,
+        ),
+        (
+            TransitionKind::Slide {
+                direction: Direction::Left,
+            },
+            1000,
+        ),
+        (
+            TransitionKind::Slide {
+                direction: Direction::Down,
+            },
+            1000,
+        ),
+        (
+            TransitionKind::Slide {
+                direction: Direction::Up,
+            },
+            1000,
+        ),
         (
             TransitionKind::LumaWipe {
                 matte: LumaMatte::Ramp(Direction::Right),
@@ -144,9 +184,9 @@ fn the_first_moment_of_every_change_is_the_first_scene_and_the_last_is_the_secon
                         2,
                         vec![
                             0, 0, 0, FULL_SCALE, 0, 0, 0, FULL_SCALE, 32768, 32768, 32768,
-                            FULL_SCALE, 65535, 65535, 65535, FULL_SCALE, 0, 0, 0, FULL_SCALE,
-                            0, 0, 0, FULL_SCALE, 32768, 32768, 32768, FULL_SCALE, 65535,
-                            65535, 65535, FULL_SCALE,
+                            FULL_SCALE, 65535, 65535, 65535, FULL_SCALE, 0, 0, 0, FULL_SCALE, 0, 0,
+                            0, FULL_SCALE, 32768, 32768, 32768, FULL_SCALE, 65535, 65535, 65535,
+                            FULL_SCALE,
                         ],
                     )
                     .expect("the matte is whole"),
@@ -200,7 +240,11 @@ fn the_progress_and_the_completion_follow_the_clock() {
     assert_eq!(change.progress(0), 0.0);
     assert_eq!(change.progress(500), 0.5);
     assert_eq!(change.progress(1000), 1.0);
-    assert_eq!(change.progress(1500), 1.0, "a moment after the end stands at one");
+    assert_eq!(
+        change.progress(1500),
+        1.0,
+        "a moment after the end stands at one"
+    );
     assert!(!change.is_complete(999));
     assert!(change.is_complete(1000));
 }
@@ -333,7 +377,12 @@ fn the_swipe_soft_edge_blends_across_its_band() {
 fn the_slide_splits_the_canvas_between_the_two_scenes() {
     // To the right: the old scene is pushed out at the right edge; at the
     // middle the left half is the second scene, leading with its right side.
-    let right = change_of(TransitionKind::Slide { direction: Direction::Right }, 1000);
+    let right = change_of(
+        TransitionKind::Slide {
+            direction: Direction::Right,
+        },
+        1000,
+    );
     let middle = right.render(500);
     assert_eq!(pixel(&middle, 0, 0), pixel(&second_scene(), 2, 0));
     assert_eq!(pixel(&middle, 1, 1), pixel(&second_scene(), 3, 1));
@@ -342,7 +391,12 @@ fn the_slide_splits_the_canvas_between_the_two_scenes() {
 
     // To the left: the old scene is pushed out at the left edge; the right
     // half is the second scene.
-    let left = change_of(TransitionKind::Slide { direction: Direction::Left }, 1000);
+    let left = change_of(
+        TransitionKind::Slide {
+            direction: Direction::Left,
+        },
+        1000,
+    );
     let middle = left.render(500);
     assert_eq!(pixel(&middle, 0, 0), pixel(&first_scene(), 2, 0));
     assert_eq!(pixel(&middle, 1, 1), pixel(&first_scene(), 3, 1));
@@ -350,7 +404,12 @@ fn the_slide_splits_the_canvas_between_the_two_scenes() {
     assert_eq!(pixel(&middle, 3, 1), pixel(&second_scene(), 1, 1));
 
     // Down: the new scene comes in from the top.
-    let down = change_of(TransitionKind::Slide { direction: Direction::Down }, 1000);
+    let down = change_of(
+        TransitionKind::Slide {
+            direction: Direction::Down,
+        },
+        1000,
+    );
     let middle = down.render(500);
     assert_eq!(pixel(&middle, 0, 0), pixel(&second_scene(), 0, 1));
     assert_eq!(pixel(&middle, 3, 0), pixel(&second_scene(), 3, 1));
@@ -358,7 +417,12 @@ fn the_slide_splits_the_canvas_between_the_two_scenes() {
     assert_eq!(pixel(&middle, 3, 1), pixel(&first_scene(), 3, 0));
 
     // Up: the new scene comes in from the bottom.
-    let up = change_of(TransitionKind::Slide { direction: Direction::Up }, 1000);
+    let up = change_of(
+        TransitionKind::Slide {
+            direction: Direction::Up,
+        },
+        1000,
+    );
     let middle = up.render(500);
     assert_eq!(pixel(&middle, 0, 0), pixel(&first_scene(), 0, 1));
     assert_eq!(pixel(&middle, 3, 0), pixel(&first_scene(), 3, 1));
@@ -402,7 +466,11 @@ fn the_luma_wipe_soft_edge_blends_across_the_threshold() {
         },
         1000,
     );
-    assert_eq!(change.render(0), first_scene(), "the first moment keeps the whole first scene");
+    assert_eq!(
+        change.render(0),
+        first_scene(),
+        "the first moment keeps the whole first scene"
+    );
     assert_eq!(
         change.render(1000),
         second_scene(),
@@ -508,7 +576,10 @@ fn the_fade_to_color_dips_into_the_color_and_back() {
     // Three quarters of the way the dip comes back up: the first pixel is
     // one quarter color and three quarters second scene.
     let three_quarters = change.render(750);
-    assert_eq!(pixel(&three_quarters, 0, 0), [62768, 25000, 18448, FULL_SCALE]);
+    assert_eq!(
+        pixel(&three_quarters, 0, 0),
+        [62768, 25000, 18448, FULL_SCALE]
+    );
 }
 
 /// The opacity of the color sets how far the picture dips into it.
@@ -535,7 +606,11 @@ fn the_stinger_changes_the_scene_under_its_clip_at_the_transition_point() {
     // it stays visible at the edges.
     let red = [65535u16, 0, 0, FULL_SCALE];
     let clip = StingerClip::new(
-        vec![Picture::solid(2, 2, Color::new(red[0], red[1], red[2], red[3]))],
+        vec![Picture::solid(
+            2,
+            2,
+            Color::new(red[0], red[1], red[2], red[3]),
+        )],
         1000,
     )
     .expect("the clip is whole");
@@ -566,7 +641,11 @@ fn the_stinger_clip_blends_over_the_scene_by_its_alpha() {
     let half = [32768u16, 32768, 32768, 32768];
     let make_clip = || {
         StingerClip::new(
-            vec![Picture::solid(4, 2, Color::new(half[0], half[1], half[2], half[3]))],
+            vec![Picture::solid(
+                4,
+                2,
+                Color::new(half[0], half[1], half[2], half[3]),
+            )],
             1000,
         )
         .expect("the clip is whole")
@@ -644,9 +723,11 @@ fn the_stinger_and_its_clip_refuse_what_they_cannot_hold() {
     assert!(StingerSettings::new(clip.clone(), 501, 0, 0, AudioPlan::Hold).is_err());
     // A clip holds pictures, each for a time, all of one size.
     assert!(StingerClip::new(vec![], 33).is_err());
-    assert!(
-        StingerClip::new(vec![Picture::solid(1, 1, Color::new(0, 0, 0, FULL_SCALE))], 0).is_err()
-    );
+    assert!(StingerClip::new(
+        vec![Picture::solid(1, 1, Color::new(0, 0, 0, FULL_SCALE))],
+        0
+    )
+    .is_err());
     assert!(StingerClip::new(
         vec![
             Picture::solid(1, 1, Color::new(0, 0, 0, FULL_SCALE)),
@@ -752,10 +833,22 @@ fn the_fade_out_fade_in_sound_falls_to_silence_and_rises_again() {
         fade_in_ms: 300,
     };
     assert_eq!(plan.gains(0, 1000), (FULL_SCALE, 0));
-    assert_eq!(plan.gains(200, 1000), (32768, 0), "halfway down the fade out");
-    assert_eq!(plan.gains(400, 1000), (0, 0), "the sound is silent between the two steps");
+    assert_eq!(
+        plan.gains(200, 1000),
+        (32768, 0),
+        "halfway down the fade out"
+    );
+    assert_eq!(
+        plan.gains(400, 1000),
+        (0, 0),
+        "the sound is silent between the two steps"
+    );
     assert_eq!(plan.gains(550, 1000), (0, 32768), "halfway up the fade in");
-    assert_eq!(plan.gains(700, 1000), (0, FULL_SCALE), "the fade in has ended");
+    assert_eq!(
+        plan.gains(700, 1000),
+        (0, FULL_SCALE),
+        "the fade in has ended"
+    );
     assert_eq!(plan.gains(1000, 1000), (0, FULL_SCALE));
 }
 
@@ -772,8 +865,8 @@ fn the_hold_sound_never_moves() {
 /// when there is no stinger.
 #[test]
 fn the_engine_carries_the_stinger_sound_plan() {
-    let clip = StingerClip::new(vec![first_scene(), second_scene()], 500)
-        .expect("the clip is even");
+    let clip =
+        StingerClip::new(vec![first_scene(), second_scene()], 500).expect("the clip is even");
     let stinger = StingerSettings::new(clip, 500, 0, 0, AudioPlan::CrossFade(AudioShape::Linear))
         .expect("the transition point stands inside the clip");
     let change = change_of(TransitionKind::Stinger { stinger }, 1000);
@@ -836,7 +929,13 @@ fn the_engine_holds_no_cap_on_length_or_presets() {
     library
         .define("scene change 0", Transition::new(TransitionKind::Cut, 0))
         .expect("the preset is named");
-    assert_eq!(library.get("scene change 0").expect("the preset is held").kind, TransitionKind::Cut);
+    assert_eq!(
+        library
+            .get("scene change 0")
+            .expect("the preset is held")
+            .kind,
+        TransitionKind::Cut
+    );
     assert_eq!(library.len(), 1000);
     assert!(library.remove("scene change 0").is_some());
     assert!(library.get("scene change 0").is_none());
@@ -866,16 +965,17 @@ fn the_pictures_lift_and_lower_without_losing_a_step() {
     // The color round-trips the same way.
     let color = Color::from_rgba8([12, 200, 7, 255]);
     assert_eq!(color.to_rgba8(), [12, 200, 7, 255]);
-    assert_eq!(Color::from_rgb8(255, 0, 128).rgba, [65535, 0, 32896, FULL_SCALE]);
+    assert_eq!(
+        Color::from_rgb8(255, 0, 128).rgba,
+        [65535, 0, 32896, FULL_SCALE]
+    );
 
     // The sampling keeps every step: each pixel of the small picture
     // covers a block of the large one.
     let mut small = Picture::new(
         2,
         1,
-        vec![
-            1000, 2000, 3000, FULL_SCALE, 60000, 50000, 4000, FULL_SCALE,
-        ],
+        vec![1000, 2000, 3000, FULL_SCALE, 60000, 50000, 4000, FULL_SCALE],
     )
     .expect("the small picture is whole");
     let large = small.resize_nearest(4, 2);
@@ -893,7 +993,12 @@ fn the_pictures_lift_and_lower_without_losing_a_step() {
 /// kinds of change.
 #[test]
 fn the_stored_names_round_trip() {
-    for direction in [Direction::Right, Direction::Left, Direction::Down, Direction::Up] {
+    for direction in [
+        Direction::Right,
+        Direction::Left,
+        Direction::Down,
+        Direction::Up,
+    ] {
         assert_eq!(Direction::parse(direction.name()), Some(direction));
     }
     assert_eq!(Direction::parse("diagonal"), None);
@@ -902,7 +1007,11 @@ fn the_stored_names_round_trip() {
     assert!(!Direction::Down.is_horizontal());
     assert!(!Direction::Up.is_horizontal());
 
-    for shape in [AudioShape::Linear, AudioShape::EqualPower, AudioShape::Smooth] {
+    for shape in [
+        AudioShape::Linear,
+        AudioShape::EqualPower,
+        AudioShape::Smooth,
+    ] {
         assert_eq!(AudioShape::parse(shape.name()), Some(shape));
     }
     assert_eq!(AudioShape::parse("sawtooth"), None);
@@ -925,7 +1034,12 @@ fn the_stored_names_round_trip() {
             },
             "swipe",
         ),
-        (TransitionKind::Slide { direction: Direction::Up }, "slide"),
+        (
+            TransitionKind::Slide {
+                direction: Direction::Up,
+            },
+            "slide",
+        ),
         (
             TransitionKind::LumaWipe {
                 matte: LumaMatte::Ramp(Direction::Right),
@@ -951,13 +1065,20 @@ fn the_stored_names_round_trip() {
 fn the_module_refuses_scenes_it_cannot_blend() {
     // The two scenes must match.
     let other = Picture::solid(2, 2, Color::new(0, 0, 0, FULL_SCALE));
-    assert!(SceneChange::new(first_scene(), other, Transition::new(TransitionKind::Cut, 0)).is_err());
+    assert!(SceneChange::new(
+        first_scene(),
+        other,
+        Transition::new(TransitionKind::Cut, 0)
+    )
+    .is_err());
     // A picture carries four samples per pixel.
     assert!(Picture::new(4, 2, vec![0u16; 31]).is_err());
     assert!(Picture::from_rgba8(4, 2, &[0u8; 33]).is_err());
     // A preset is named.
     let mut library = PresetLibrary::new();
-    assert!(library.define("", Transition::new(TransitionKind::Cut, 0)).is_err());
+    assert!(library
+        .define("", Transition::new(TransitionKind::Cut, 0))
+        .is_err());
 }
 
 #[test]
@@ -979,7 +1100,10 @@ fn video_time_base_and_manual_retiming_keep_the_last_picture_inside_the_clip() {
     assert_eq!(audio.gains_at(117.0, 240), (0, FULL_SCALE));
     let stinger = StingerSettings::new(clip, 117, 0, 0, audio).unwrap();
     let change = change_of(TransitionKind::Stinger { stinger }, 300);
-    assert_eq!(pixel(&change.render(239), 3, 1), [0, FULL_SCALE, 0, FULL_SCALE]);
+    assert_eq!(
+        pixel(&change.render(239), 3, 1),
+        [0, FULL_SCALE, 0, FULL_SCALE]
+    );
     assert_eq!(change.render(240), second_scene());
     assert_eq!(change.render(u64::MAX), second_scene());
 }
@@ -997,14 +1121,28 @@ fn live_bgra_and_wide_picture_compositors_agree_across_uneven_worker_bands() {
     let b = Picture::from_rgba8(w, h, &[230, 15, 189, 128].repeat((w * h) as usize)).unwrap();
     let from = bgra(a.to_rgba8());
     let to = bgra(b.to_rgba8());
-    let clip = StingerClip::video(vec![Picture::from_rgba8(1, 1, &[1, 2, 3, 174]).unwrap()], (2, 1)).unwrap();
+    let clip = StingerClip::video(
+        vec![Picture::from_rgba8(1, 1, &[1, 2, 3, 174]).unwrap()],
+        (2, 1),
+    )
+    .unwrap();
     let stinger = StingerSettings::new(clip, 250, 175, 150, AudioPlan::Hold).unwrap();
     for kind in [
         TransitionKind::CrossFade,
-        TransitionKind::FadeToColor { color: Color::from_rgb8(170, 0, 89) },
-        TransitionKind::Swipe { direction: Direction::Up, softness_px: 37 },
-        TransitionKind::Slide { direction: Direction::Down },
-        TransitionKind::LumaWipe { matte: LumaMatte::Ramp(Direction::Left), softness_px: 42 },
+        TransitionKind::FadeToColor {
+            color: Color::from_rgb8(170, 0, 89),
+        },
+        TransitionKind::Swipe {
+            direction: Direction::Up,
+            softness_px: 37,
+        },
+        TransitionKind::Slide {
+            direction: Direction::Down,
+        },
+        TransitionKind::LumaWipe {
+            matte: LumaMatte::Ramp(Direction::Left),
+            softness_px: 42,
+        },
         TransitionKind::Stinger { stinger },
     ] {
         let effect = Transition::new(kind, 500);

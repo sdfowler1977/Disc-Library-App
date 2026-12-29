@@ -48,8 +48,7 @@ pub fn read_image_bytes_with_options(
     yolo: bool,
 ) -> Result<J2kImage, String> {
     if super::jp2::is_j2k_codestream(data) || super::jp2::is_jp2(data) {
-        return super::jp2::decode_jp2_or_j2k_with_options(data, workers, yolo)
-            .map(|(img, _)| img);
+        return super::jp2::decode_jp2_or_j2k_with_options(data, workers, yolo).map(|(img, _)| img);
     }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return decode_png_with_options(data, yolo);
@@ -247,7 +246,9 @@ fn decode_pnm_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, String> 
 
 pub fn encode_ppm(image: &J2kImage) -> Result<Vec<u8>, String> {
     if image.components.len() < 3 {
-        return Err("PPM requires at least 3 components (use PGM or PAM for grayscale/alpha)".into());
+        return Err(
+            "PPM requires at least 3 components (use PGM or PAM for grayscale/alpha)".into(),
+        );
     }
     let bd = image.components[..3]
         .iter()
@@ -584,8 +585,16 @@ pub fn encode_png(image: &J2kImage) -> Result<Vec<u8>, String> {
     ihdr.extend_from_slice(&(image.height as u32).to_be_bytes());
     ihdr.extend_from_slice(&[png_depth, color_type, 0, 0, 0]);
     push_png_chunk(&mut out, b"IHDR", &ihdr);
-    if image.components.iter().any(|c| c.bit_depth.min(16) != png_depth) {
-        let sbit: Vec<u8> = image.components.iter().map(|c| c.bit_depth.min(16)).collect();
+    if image
+        .components
+        .iter()
+        .any(|c| c.bit_depth.min(16) != png_depth)
+    {
+        let sbit: Vec<u8> = image
+            .components
+            .iter()
+            .map(|c| c.bit_depth.min(16))
+            .collect();
         push_png_chunk(&mut out, b"sBIT", &sbit);
     }
     push_png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
@@ -619,8 +628,8 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
     let mut interlace = 0u8;
 
     while pos + 12 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-            as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
         if len > data.len() - pos - 12 {
             return Err("truncated PNG chunk".into());
@@ -832,8 +841,7 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
         }
         total
     } else {
-        h.checked_mul(stride)
-            .ok_or("PNG scanline size overflow")?
+        h.checked_mul(stride).ok_or("PNG scanline size overflow")?
     };
 
     // Optional single-color transparency (tRNS) on Grayscale (0) or RGB (2).
@@ -863,8 +871,7 @@ pub fn decode_png_with_options(data: &[u8], yolo: bool) -> Result<J2kImage, Stri
         .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
         .ok_or("PNG decoded plane size overflow")?;
     let deinterlaced_bytes = if interlace == 1 {
-        h.checked_mul(stride)
-            .ok_or("PNG scanline size overflow")? as u64
+        h.checked_mul(stride).ok_or("PNG scanline size overflow")? as u64
     } else {
         0
     };
@@ -1089,9 +1096,7 @@ fn deinterlace_png(
         true,
     )?;
     let mut src = 0usize;
-    for (&(x0, y0, xstep, ystep), &(pw, ph)) in
-        PNG_ADAM7_PASSES.iter().zip(pass_sizes.iter())
-    {
+    for (&(x0, y0, xstep, ystep), &(pw, ph)) in PNG_ADAM7_PASSES.iter().zip(pass_sizes.iter()) {
         if pw == 0 || ph == 0 {
             continue;
         }
@@ -1413,8 +1418,8 @@ fn inflate_zlib_bounded(data: &[u8], max_output: usize) -> Result<Vec<u8>, Strin
                             ));
                         }
                         if out.len() + length > out.capacity() {
-                            let grow = (max_output - out.len())
-                                .min(out.capacity().max(length).max(4096));
+                            let grow =
+                                (max_output - out.len()).min(out.capacity().max(length).max(4096));
                             out.try_reserve(grow)
                                 .map_err(|e| format!("cannot grow PNG inflate buffer: {e}"))?;
                         }

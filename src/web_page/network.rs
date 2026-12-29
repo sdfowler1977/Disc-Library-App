@@ -35,11 +35,7 @@ pub(super) fn remote(url: &str) -> bool {
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
 }
 
-pub(super) fn fetch(
-    url: &str,
-    max_bytes: Option<usize>,
-    timeout: Option<Duration>,
-) -> R<Vec<u8>> {
+pub(super) fn fetch(url: &str, max_bytes: Option<usize>, timeout: Option<Duration>) -> R<Vec<u8>> {
     let mut current = url.to_owned();
     let origin = ParsedUrl::parse(url)?.origin();
     let deadline = timeout.map(|dur| Instant::now() + dur);

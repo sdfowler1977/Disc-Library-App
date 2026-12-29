@@ -129,8 +129,7 @@ fn scan(source: &str) -> Scan {
             continue;
         }
         if c == 'b' || c == 'c' || c == 'r' || c == '"' {
-            if let Some((span_start, span_end, content_start, content_end)) =
-                string_span(&chars, i)
+            if let Some((span_start, span_end, content_start, content_end)) = string_span(&chars, i)
             {
                 for k in span_start..span_end {
                     code[k] = ' ';
@@ -140,7 +139,10 @@ fn scan(source: &str) -> Scan {
                     .iter()
                     .filter(|ch| **ch == '\n')
                     .count();
-                literals.push((start_line, chars[content_start..content_end].iter().collect()));
+                literals.push((
+                    start_line,
+                    chars[content_start..content_end].iter().collect(),
+                ));
                 i = span_end;
                 continue;
             }
@@ -192,11 +194,10 @@ fn word_positions(haystack_lower: &str, token_lower: &str) -> Vec<usize> {
     let mut i = 0usize;
     while i + tb.len() <= hb.len() {
         if &hb[i..i + tb.len()] == tb {
-            let before_ok =
-                i == 0 || !(hb[i - 1].is_ascii_alphanumeric() || hb[i - 1] == b'_');
+            let before_ok = i == 0 || !(hb[i - 1].is_ascii_alphanumeric() || hb[i - 1] == b'_');
             let after = i + tb.len();
-            let after_ok = after >= hb.len()
-                || !(hb[after].is_ascii_alphanumeric() || hb[after] == b'_');
+            let after_ok =
+                after >= hb.len() || !(hb[after].is_ascii_alphanumeric() || hb[after] == b'_');
             if before_ok && after_ok {
                 out.push(i);
             }
@@ -327,22 +328,8 @@ fn run_export(bin: &Path, data: &Path, export: &Path) -> Vec<String> {
 fn settings_resolve_to_baseline_defaults() {
     let bin = Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let base_defaults = [
-        "",
-        "1080",
-        "false",
-        "false",
-        "true",
-        "false",
-        "",
-        "",
-        "false",
-        "false",
-        "false",
-        "false",
-        "cpu",
-        "false",
-        "normal",
-        "off",
+        "", "1080", "false", "false", "true", "false", "", "", "false", "false", "false", "false",
+        "cpu", "false", "normal", "off",
     ];
 
     let tmp = TempDir::new("defaults");
@@ -385,7 +372,14 @@ fn settings_resolve_to_baseline_defaults() {
 
 #[test]
 fn playback_only_metadata() {
-    let pure_markers = ["writingapp", "writing_app", "muxingapp", "muxing_app", "watermark", "sei"];
+    let pure_markers = [
+        "writingapp",
+        "writing_app",
+        "muxingapp",
+        "muxing_app",
+        "watermark",
+        "sei",
+    ];
     for path in product_sources() {
         if rel(&path) == "src/media_pipeline/metadata.rs" {
             continue;
@@ -404,7 +398,9 @@ fn playback_only_metadata() {
     }
 
     let mp4 = scan(&read(&root().join("src/mp4_mux.rs")));
-    let provenance_atoms = ["udta", "ilst", "meta", "too", "wrt", "cmt", "day", "tim", "gnre", "covr"];
+    let provenance_atoms = [
+        "udta", "ilst", "meta", "too", "wrt", "cmt", "day", "tim", "gnre", "covr",
+    ];
     for (line, lit) in &mp4.literals {
         let trimmed = lit.trim().to_lowercase();
         for atom in &provenance_atoms {
@@ -421,9 +417,31 @@ fn playback_only_metadata() {
 }
 
 const NEUTRAL_FORBIDDEN: &[&str] = &[
-    "queen", "qwen", "claude", "gpt", "gemini", "llama", "minimax", "grok", "copilot", "deepseek",
-    "realesrgan", "rllm", "dazzle", "alibaba", "openai", "anthropic", "google", "microsoft",
-    "nvidia", "amd", "intel", "meta", "amazon", "apple", "xai",
+    "queen",
+    "qwen",
+    "claude",
+    "gpt",
+    "gemini",
+    "llama",
+    "minimax",
+    "grok",
+    "copilot",
+    "deepseek",
+    "realesrgan",
+    "rllm",
+    "dazzle",
+    "alibaba",
+    "openai",
+    "anthropic",
+    "google",
+    "microsoft",
+    "nvidia",
+    "amd",
+    "intel",
+    "meta",
+    "amazon",
+    "apple",
+    "xai",
 ];
 
 fn json_string_values(value: &serde_json::Value, out: &mut Vec<String>) {
@@ -478,7 +496,10 @@ fn neutral_user_facing_labels() {
         }
     }
     decls.sort();
-    assert!(!decls.is_empty(), "no .dzv3 design pages found under design/pages");
+    assert!(
+        !decls.is_empty(),
+        "no .dzv3 design pages found under design/pages"
+    );
     for decl in &decls {
         let text = read(decl);
         for l in text.lines() {
@@ -567,8 +588,14 @@ fn no_version_number_in_ui_or_manifests() {
     // No version macro may reach a UI module.
     for module in UI_MODULES {
         let source = read(&root().join(module));
-        assert!(!source.contains("CARGO_PKG_VERSION"), "{module} references CARGO_PKG_VERSION");
-        assert!(!source.contains("DISC_INTERNAL_BUILD"), "{module} references DISC_INTERNAL_BUILD");
+        assert!(
+            !source.contains("CARGO_PKG_VERSION"),
+            "{module} references CARGO_PKG_VERSION"
+        );
+        assert!(
+            !source.contains("DISC_INTERNAL_BUILD"),
+            "{module} references DISC_INTERNAL_BUILD"
+        );
     }
 
     // Compiled design surfaces carry no version numbers.
@@ -577,8 +604,14 @@ fn no_version_number_in_ui_or_manifests() {
     let mut strings = Vec::new();
     json_string_values(&spec, &mut strings);
     for s in &strings {
-        assert!(three_part_versions(s).is_empty(), "design/ui.json label {s:?} carries a version");
-        assert!(!version_adjacent_digit(s), "design/ui.json label {s:?} pairs version with digit");
+        assert!(
+            three_part_versions(s).is_empty(),
+            "design/ui.json label {s:?} carries a version"
+        );
+        assert!(
+            !version_adjacent_digit(s),
+            "design/ui.json label {s:?} pairs version with digit"
+        );
     }
 }
 
@@ -594,7 +627,9 @@ fn no_branded_filenames_in_product_tree() {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            for bad in ["dazzle", "sota", "frontier", "elite", "ultimate", "carbon", "neon"] {
+            for bad in [
+                "dazzle", "sota", "frontier", "elite", "ultimate", "carbon", "neon",
+            ] {
                 if fname.contains(bad) {
                     offenders.push(format!("{} (contains {bad:?})", rel(&path)));
                 }
@@ -625,7 +660,9 @@ fn capture_settings_carry_no_cap() {
         ("250000", "120", "cqp", "h264", "cfr"),
     ];
     for (bitrate, fps, rate_control, codec, timing) in runs {
-        let out = tmp.path.join(format!("proof-{bitrate}-{fps}-{rate_control}.mp4"));
+        let out = tmp
+            .path
+            .join(format!("proof-{bitrate}-{fps}-{rate_control}.mp4"));
         let run = isolated_cmd(bin, &data)
             .arg("--capture-test")
             .arg(&out)
@@ -664,7 +701,10 @@ fn capture_settings_carry_no_cap() {
             );
         }
         if run.status.success() {
-            assert!(text.contains("Captured"), "recording must report itself: {text}");
+            assert!(
+                text.contains("Captured"),
+                "recording must report itself: {text}"
+            );
         } else {
             // Headless environments without an active desktop display or MF hardware codec
             // fail truthfully at the OS capture/MF backend rather than in settings validation.

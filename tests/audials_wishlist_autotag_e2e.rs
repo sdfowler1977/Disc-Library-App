@@ -15,9 +15,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use disc_library::audio_track_splitter::audio_codecs::PcmTrack;
 use disc_library::audio_track_splitter::stream::{detect_format, render_output, OutputFormat};
 use disc_library::audio_track_splitter::tags::{read_input_tags, TrackTags};
-use disc_library::audio_track_splitter::audio_codecs::PcmTrack;
 use disc_library::cover_art::CoverArt;
 
 /// The fixture rate every assertion below is computed against.
@@ -161,7 +161,8 @@ fn write_manifest(path: &Path) -> PathBuf {
             }
         ]
     });
-    fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap()).expect("the manifest is written");
+    fs::write(path, serde_json::to_vec_pretty(&manifest).unwrap())
+        .expect("the manifest is written");
     path.to_path_buf()
 }
 
@@ -265,7 +266,8 @@ fn free_port() -> u16 {
 /// The sixteen-line settings file the served product reads; line index 9 is
 /// the MCP door and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -287,7 +289,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -307,7 +311,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -317,8 +322,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -336,7 +345,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -361,7 +373,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -401,7 +416,9 @@ fn analyze_reports_the_song_boundaries_of_a_capture() {
     );
     assert_eq!(answer["kind"], json!("file"));
     assert_eq!(answer["count"], json!(3));
-    let segments = answer["segments"].as_array().expect("the segments are listed");
+    let segments = answer["segments"]
+        .as_array()
+        .expect("the segments are listed");
     assert_eq!(segments.len(), 3);
     assert_eq!(segments[0]["title"], json!("First Song"));
     assert_eq!(segments[1]["title"], json!("Second Song"));
@@ -484,7 +501,9 @@ fn the_wishlist_saves_the_matched_song_as_its_own_tagged_track() {
         ],
     );
     assert_eq!(answer["count"], json!(1));
-    let matched = answer["matched"].as_array().expect("the matches are listed");
+    let matched = answer["matched"]
+        .as_array()
+        .expect("the matches are listed");
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0]["title"], json!("Second Song"));
     assert_eq!(matched[0]["rule_id"], json!("rule-second"));
@@ -521,7 +540,11 @@ fn the_wishlist_saves_the_matched_song_as_its_own_tagged_track() {
             &json!({ "source": capture.display().to_string(), "metadata": manifest.display().to_string(), "output_dir": out_dir.display().to_string(), "wishlist_dir": data.display().to_string() }).to_string(),
         ],
     );
-    assert_eq!(again["count"], json!(0), "the captured song is not matched again");
+    assert_eq!(
+        again["count"],
+        json!(0),
+        "the captured song is not matched again"
+    );
 }
 
 #[test]
@@ -583,17 +606,28 @@ fn the_picture_travels_into_every_container() {
                 &json!({ "source": path.display().to_string(), "cover": cover.display().to_string() }).to_string(),
             ],
         );
-        assert_eq!(answer["count"], json!(1), "the picture is written into {name}");
+        assert_eq!(
+            answer["count"],
+            json!(1),
+            "the picture is written into {name}"
+        );
         assert_eq!(answer["embedded"][0]["mime"], json!("image/png"));
 
         let art = embedded_cover(&path).expect("the picture reads back out of {name}");
-        assert_eq!(art.data, PNG_COVER, "{name} carries the picture that was given");
+        assert_eq!(
+            art.data, PNG_COVER,
+            "{name} carries the picture that was given"
+        );
         assert_eq!(art.mime, "image/png");
 
         // The tags the file already carried survive the picture.
         let bytes = fs::read(&path).expect("the file reads back");
         let tags = read_input_tags(detect_format(&bytes).unwrap(), &bytes);
-        assert_eq!(tags.title.as_deref(), Some("Covered"), "{name} keeps its title");
+        assert_eq!(
+            tags.title.as_deref(),
+            Some("Covered"),
+            "{name} keeps its title"
+        );
     }
 }
 
@@ -677,7 +711,11 @@ fn invalid_input_is_refused() {
     // An action the operation does not run.
     let message = cli_err(
         &data,
-        &["--audials-autotag", "burn", &json!({ "source": capture.display().to_string() }).to_string()],
+        &[
+            "--audials-autotag",
+            "burn",
+            &json!({ "source": capture.display().to_string() }).to_string(),
+        ],
     );
     let lowered = message.to_lowercase();
     assert!(
@@ -730,7 +768,8 @@ fn invalid_input_is_refused() {
         &[
             "--audials-autotag",
             "analyze",
-            &json!({ "source": capture.display().to_string(), "silence_threshold_db": 12 }).to_string(),
+            &json!({ "source": capture.display().to_string(), "silence_threshold_db": 12 })
+                .to_string(),
         ],
     );
     assert!(message.contains("silence_threshold_db"), "{message}");
@@ -777,8 +816,7 @@ fn the_command_line_and_the_served_surface_agree() {
         "the served surface offers the operation: {names:?}"
     );
 
-    let arguments: Value =
-        serde_json::from_str(&request).expect("the request is JSON");
+    let arguments: Value = serde_json::from_str(&request).expect("the request is JSON");
     let answered = server.call("audials_autotag", arguments);
     let text = answered["content"][0]["text"]
         .as_str()
@@ -816,7 +854,10 @@ fn the_saved_settings_are_validated() {
     assert!(answer.is_object(), "the setting is accepted: {answer}");
 
     // A value that is not a level is refused.
-    let message = cli_err(&data, &["--settings-set", "audials_autotag.silence_threshold_db=12"]);
+    let message = cli_err(
+        &data,
+        &["--settings-set", "audials_autotag.silence_threshold_db=12"],
+    );
     assert!(message.contains("full scale"), "{message}");
 
     // A field the operation does not read is refused.
@@ -1164,7 +1205,8 @@ fn enrich_embeds_cover_even_when_tags_complete_and_preserves_aiff_cover() {
         &[
             "--audials-autotag",
             "enrich",
-            &json!({ "source": aiff_path.display().to_string(), "album": "Preserved Album" }).to_string(),
+            &json!({ "source": aiff_path.display().to_string(), "album": "Preserved Album" })
+                .to_string(),
         ],
     );
     assert_eq!(aiff_enriched["count"], json!(1));
@@ -1237,8 +1279,14 @@ fn settings_bounds_status_defaults_corrupt_wishlist_and_widget_digest() {
 
     // Valid dotted settings persist and appear in status defaults.
     cli_ok(&data, &["--settings-set", "audials_autotag.padding_ms=250"]);
-    cli_ok(&data, &["--settings-set", "audials_autotag.output_format=flac"]);
-    cli_ok(&data, &["--settings-set", "audials_autotag.match_genre=false"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "audials_autotag.output_format=flac"],
+    );
+    cli_ok(
+        &data,
+        &["--settings-set", "audials_autotag.match_genre=false"],
+    );
     let status = cli_ok(&data, &["--audials-autotag", "status"]);
     assert_eq!(status["defaults"]["padding_ms"], json!(250));
     assert_eq!(status["defaults"]["output_format"], json!("flac"));
@@ -1264,5 +1312,8 @@ fn settings_bounds_status_defaults_corrupt_wishlist_and_widget_digest() {
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 }

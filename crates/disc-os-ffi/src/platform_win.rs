@@ -833,7 +833,24 @@ pub fn blit_to_window(w: H, dc: H, width: i32, height: i32) {
 }
 pub fn create_font(height: i32, weight: i32, face: &[u16]) -> H {
     // SAFETY: face is a NUL-terminated UTF-16 buffer alive for the call; remaining arguments are scalars.
-    unsafe { CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        )
+    }
 }
 pub fn set_text_color(dc: H, color: u32) {
     // SAFETY: dc is a valid DC and color is a COLORREF scalar.
@@ -852,7 +869,12 @@ pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
     if w == 0 || cw <= 0 || ch <= 0 {
         return;
     }
-    let mut r = Rect { l: 0, t: 0, r: cw, b: ch };
+    let mut r = Rect {
+        l: 0,
+        t: 0,
+        r: cw,
+        b: ch,
+    };
     // SAFETY: r is a valid writable Rect; SetWindowPos resizes without moving or changing z-order.
     unsafe {
         AdjustWindowRect(&mut r, style, 0);
@@ -950,7 +972,8 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Decrypt secret bytes protected with [`dpapi_protect`] (`CryptUnprotectData`).
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
-    let len = u32::try_from(cipher.len()).map_err(|_| "Encrypted payload exceeds DPAPI size bound")?;
+    let len =
+        u32::try_from(cipher.len()).map_err(|_| "Encrypted payload exceeds DPAPI size bound")?;
     let input = DataBlob {
         cb_data: len,
         pb_data: cipher.as_ptr() as *mut u8,
@@ -996,12 +1019,14 @@ mod win_projector_tests {
 
     #[test]
     fn unpack_signed_lparam_coords_preserves_negative_multimonitor_positions() {
-        let pack = |x: i16, y: i16| -> H {
-            (((y as u16 as usize) << 16) | (x as u16 as usize)) as H
-        };
+        let pack =
+            |x: i16, y: i16| -> H { (((y as u16 as usize) << 16) | (x as u16 as usize)) as H };
         assert_eq!(unpack_signed_lparam_coords(pack(0, 0)), (0, 0));
         assert_eq!(unpack_signed_lparam_coords(pack(1440, 900)), (1440, 900));
-        assert_eq!(unpack_signed_lparam_coords(pack(-1920, -120)), (-1920, -120));
+        assert_eq!(
+            unpack_signed_lparam_coords(pack(-1920, -120)),
+            (-1920, -120)
+        );
         assert_eq!(unpack_signed_lparam_coords(pack(-1, 250)), (-1, 250));
     }
 

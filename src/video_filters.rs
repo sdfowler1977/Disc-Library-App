@@ -78,11 +78,7 @@ impl Rgb16 {
 
     /// The colour as an 8-bit triple.
     pub fn to_rgb8(self) -> [u8; 3] {
-        [
-            narrow(self.r),
-            narrow(self.g),
-            narrow(self.b),
-        ]
+        [narrow(self.r), narrow(self.g), narrow(self.b)]
     }
 
     /// The colour of the given 16-bit triple.
@@ -130,7 +126,12 @@ impl Sample16 {
 
     /// The sample as an 8-bit quadruple.
     pub fn to_rgba8(self) -> [u8; 4] {
-        [narrow(self.r), narrow(self.g), narrow(self.b), narrow(self.a)]
+        [
+            narrow(self.r),
+            narrow(self.g),
+            narrow(self.b),
+            narrow(self.a),
+        ]
     }
 }
 
@@ -654,8 +655,11 @@ pub struct ChromaKeySettings {
 
 impl ChromaKeySettings {
     /// The settings this filter exposes.
-    pub const PARAMETERS: [Parameter; 3] =
-        [Parameter::Similarity, Parameter::Smoothness, Parameter::Spill];
+    pub const PARAMETERS: [Parameter; 3] = [
+        Parameter::Similarity,
+        Parameter::Smoothness,
+        Parameter::Spill,
+    ];
 
     /// The settings of a chroma key that drops the given colour.
     pub fn new(key: Rgb16, similarity: f32, smoothness: f32, spill: f32) -> R<Self> {
@@ -772,7 +776,8 @@ impl LumaKeySettings {
         check_share("the upper brightness", self.high)?;
         if self.low > self.high {
             return Err(
-                "video_filters: the lower brightness must not sit above the upper brightness".into(),
+                "video_filters: the lower brightness must not sit above the upper brightness"
+                    .into(),
             );
         }
         Ok(())
@@ -1664,7 +1669,8 @@ fn crop_pad(frame: &mut Frame16, settings: &CropPadSettings) -> R<()> {
 
     for y in 0..height {
         for x in 0..width {
-            let source = ((origin_y + y) as usize) * (frame.width as usize) + (origin_x + x) as usize;
+            let source =
+                ((origin_y + y) as usize) * (frame.width as usize) + (origin_x + x) as usize;
             let target = ((y + pad_top) as usize) * (out_width as usize) + (x + pad_left) as usize;
             out[target] = frame.pixels[source];
         }

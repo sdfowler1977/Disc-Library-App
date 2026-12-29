@@ -44,9 +44,7 @@ impl MidiFile {
         if header != b"MThd" {
             return Err("The MIDI file does not start with a standard header".into());
         }
-        let header_length = reader
-            .u32()
-            .ok_or("The MIDI file's header is cut short")? as usize;
+        let header_length = reader.u32().ok_or("The MIDI file's header is cut short")? as usize;
         if header_length < 6 {
             return Err("The MIDI file's header is too short".into());
         }
@@ -83,7 +81,8 @@ impl MidiFile {
             let kind = reader.chunk(4).ok_or("The MIDI file has no track chunk")?;
             let length = reader
                 .u32()
-                .ok_or("The MIDI file's chunk length is cut short")? as usize;
+                .ok_or("The MIDI file's chunk length is cut short")?
+                as usize;
             let track_bytes = reader
                 .chunk(length)
                 .ok_or("The MIDI file's track is cut short")?;
@@ -349,9 +348,9 @@ mod tests {
     fn running_status_is_decoded_for_one_and_two_data_byte_messages() {
         let track = vec![
             0x00, 0x90, 36, 100, // Note On ch1
-            0x10, 38, 90,        // Running status Note On ch1
-            0x10, 0xC1, 5,       // Program Change ch2 (1 data byte)
-            0x10, 6,             // Running status Program Change ch2
+            0x10, 38, 90, // Running status Note On ch1
+            0x10, 0xC1, 5, // Program Change ch2 (1 data byte)
+            0x10, 6, // Running status Program Change ch2
             0x00, 0xFF, 0x2F, 0x00,
         ];
         let file = MidiFile::parse(&build_smf(0, 96, &[track])).expect("running status parses");
@@ -380,12 +379,12 @@ mod tests {
     fn format_one_merges_simultaneous_tracks_in_chronological_tick_order() {
         let track0 = vec![
             0x30, 0x90, 36, 100, // tick 48
-            0x30, 0x80, 36, 0,   // tick 96
+            0x30, 0x80, 36, 0, // tick 96
             0x00, 0xFF, 0x2F, 0x00,
         ];
         let track1 = vec![
             0x18, 0xB0, 74, 127, // tick 24
-            0x30, 0xC0, 5,       // tick 72
+            0x30, 0xC0, 5, // tick 72
             0x00, 0xFF, 0x2F, 0x00,
         ];
         let file = MidiFile::parse(&build_smf(1, 96, &[track0, track1])).expect("format 1 parses");
@@ -417,9 +416,9 @@ mod tests {
     #[test]
     fn meta_event_cancels_running_status_per_smf_spec() {
         let track = vec![
-            0x00, 0x90, 36, 100,
-            0x00, 0xFF, 0x01, 0x01, b'x', // meta text cancels running status
-            0x00, 38, 90,                 // invalid without new status
+            0x00, 0x90, 36, 100, 0x00, 0xFF, 0x01, 0x01,
+            b'x', // meta text cancels running status
+            0x00, 38, 90, // invalid without new status
             0x00, 0xFF, 0x2F, 0x00,
         ];
         assert!(MidiFile::parse(&build_smf(0, 96, &[track])).is_err());

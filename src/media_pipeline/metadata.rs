@@ -67,8 +67,8 @@ pub const FORBIDDEN_MKV_ELEMENTS: &[(&[u8; 2], &str)] = &[
 
 /// The ISO base media boxes whose payload holds child boxes.
 const MP4_CONTAINER_BOXES: &[&[u8; 4]] = &[
-    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"dinf", b"mvex", b"moof", b"traf",
-    b"mfra", b"sinf", b"schi",
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"dinf", b"mvex", b"moof",
+    b"traf", b"mfra", b"sinf", b"schi",
 ];
 
 /// The ISO boxes whose header carries a creation and a modification time.
@@ -96,8 +96,14 @@ const ASF_FILE_PROPERTIES: [u8; 16] = [
 fn walk_mp4_boxes(bytes: &[u8], start: usize, end: usize, visit: &mut dyn FnMut(&[u8; 4], &[u8])) {
     let mut pos = start;
     while pos + 8 <= end {
-        let size32 = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let tag: [u8; 4] = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let size32 =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let tag: [u8; 4] = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
         let (header_len, box_size) = match size32 {
             1 => {
                 if pos + 16 > end {
@@ -157,11 +163,21 @@ fn verify_iso_timestamps(tag: &[u8; 4], body: &[u8]) -> Result<(), String> {
 }
 
 /// Walk the chunks of a RIFF file and hand each one to `visit`.
-fn walk_riff_chunks(bytes: &[u8], start: usize, end: usize, visit: &mut dyn FnMut(&[u8; 4], &[u8])) {
+fn walk_riff_chunks(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    visit: &mut dyn FnMut(&[u8; 4], &[u8]),
+) {
     let mut pos = start;
     while pos + 8 <= end {
         let id: [u8; 4] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         let body_start = pos + 8;
         let body_end = body_start.saturating_add(size).min(end);
         if body_end > body_start {
@@ -296,7 +312,11 @@ fn matroska_info_slice(bytes: &[u8], info_pos: usize) -> &[u8] {
         if first != 0 {
             let width = first.leading_zeros() as usize + 1;
             if width <= 8 && size_pos + width <= bytes.len() {
-                let mask = if width == 8 { 0u8 } else { (1u8 << (8 - width)) - 1 };
+                let mask = if width == 8 {
+                    0u8
+                } else {
+                    (1u8 << (8 - width)) - 1
+                };
                 let mut len = u64::from(first & mask);
                 let mut unknown = (first & mask) == mask;
                 for &b in &bytes[size_pos + 1..size_pos + width] {
@@ -493,7 +513,10 @@ mod tests {
         let mut file = box_of(b"ftyp", b"isom\x00\x00\x02\x00isomiso2");
         let mut mdia_body = box_of(b"mdhd", &mdhd_body);
         mdia_body.extend_from_slice(&box_of(b"hdlr", b"\x00\x00\x00\x00"));
-        file.extend_from_slice(&box_of(b"moov", &box_of(b"trak", &box_of(b"mdia", &mdia_body))));
+        file.extend_from_slice(&box_of(
+            b"moov",
+            &box_of(b"trak", &box_of(b"mdia", &mdia_body)),
+        ));
         let err = verify_clean_metadata(&file).unwrap_err();
         assert!(err.contains("mdhd"), "{err}");
     }

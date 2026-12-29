@@ -74,8 +74,12 @@ pub struct ManifestSegment {
 impl CaptureManifest {
     /// Read a manifest from a file.
     pub fn read(path: &Path) -> R<CaptureManifest> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("Cannot read the capture manifest {}: {error}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "Cannot read the capture manifest {}: {error}",
+                path.display()
+            )
+        })?;
         let manifest: CaptureManifest = serde_json::from_str(&text).map_err(|error| {
             format!(
                 "The capture manifest {} is not a capture manifest: {error}",
@@ -89,13 +93,19 @@ impl CaptureManifest {
     pub fn write(path: &Path, manifest: &CaptureManifest) -> R<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
-                format!("Cannot create the manifest folder {}: {error}", parent.display())
+                format!(
+                    "Cannot create the manifest folder {}: {error}",
+                    parent.display()
+                )
             })?;
         }
         let text = serde_json::to_string_pretty(manifest)
             .map_err(|error| format!("Cannot write the capture manifest: {error}"))?;
         std::fs::write(path, text).map_err(|error| {
-            format!("Cannot write the capture manifest {}: {error}", path.display())
+            format!(
+                "Cannot write the capture manifest {}: {error}",
+                path.display()
+            )
         })
     }
 

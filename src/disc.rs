@@ -34,8 +34,16 @@ pub fn kind(root: &Path) -> String {
 pub fn drives() -> Vec<Drive> {
     let mut out = vec![];
     for info in disc_os_ffi::drives::enumerate_optical_drives() {
-        let k = if info.mounted { kind(&info.root) } else { String::new() };
-        let label = if k.is_empty() { String::new() } else { info.label };
+        let k = if info.mounted {
+            kind(&info.root)
+        } else {
+            String::new()
+        };
+        let label = if k.is_empty() {
+            String::new()
+        } else {
+            info.label
+        };
         let n = info.serial;
         out.push(Drive {
             key: if k.is_empty() {
@@ -44,7 +52,11 @@ pub fn drives() -> Vec<Drive> {
                 format!("{n:08x}-{label}")
             },
             root: info.root,
-            kind: if info.mounted && k.is_empty() { "Unrecognized".into() } else { k },
+            kind: if info.mounted && k.is_empty() {
+                "Unrecognized".into()
+            } else {
+                k
+            },
             label,
         });
     }
@@ -288,27 +300,35 @@ fn bcd(b: u8) -> u64 {
     (b / 16 * 10 + b % 16) as u64
 }
 /// Map the actual selected program chain, never the longest VOB or a menu.
-pub fn recovery_title(root:&Path,set:usize,chain:usize,ifo:&[u8])->Option<Title>{
-    if !(1..=99).contains(&set) || chain==0 {return None}
-    let pgc_count = crate::disc_optical::ifo::vts_pgc_count(ifo).ok()?;
-    let table=take(ifo,204,4)?*2048;
-    if table==0 || chain>pgc_count{return None}
-    let p=table+take(ifo,table+12+8*(chain-1),4)?;
-    let cells=*ifo.get(p+3)? as usize;
-    let row=p+take(ifo,p+232,2)?;
-    // Never flatten interleaved angles or jump over an authored cell command.
-    for i in 0..cells{
-        let r=row+i*24;
-        if *ifo.get(r)?&0xf4!=0 || *ifo.get(r+3)?!=0 {return None}
+pub fn recovery_title(root: &Path, set: usize, chain: usize, ifo: &[u8]) -> Option<Title> {
+    if !(1..=99).contains(&set) || chain == 0 {
+        return None;
     }
-    let mut files=Vec::new();
+    let pgc_count = crate::disc_optical::ifo::vts_pgc_count(ifo).ok()?;
+    let table = take(ifo, 204, 4)? * 2048;
+    if table == 0 || chain > pgc_count {
+        return None;
+    }
+    let p = table + take(ifo, table + 12 + 8 * (chain - 1), 4)?;
+    let cells = *ifo.get(p + 3)? as usize;
+    let row = p + take(ifo, p + 232, 2)?;
+    // Never flatten interleaved angles or jump over an authored cell command.
+    for i in 0..cells {
+        let r = row + i * 24;
+        if *ifo.get(r)? & 0xf4 != 0 || *ifo.get(r + 3)? != 0 {
+            return None;
+        }
+    }
+    let mut files = Vec::new();
     for i in 1..=9 {
-        let path=root.join("VIDEO_TS").join(format!("VTS_{set:02}_{i}.VOB"));
-        let Some(file)=whole(path) else {break};
-        if file.bytes%2048!=0{return None}
+        let path = root.join("VIDEO_TS").join(format!("VTS_{set:02}_{i}.VOB"));
+        let Some(file) = whole(path) else { break };
+        if file.bytes % 2048 != 0 {
+            return None;
+        }
         files.push(file);
     }
-    dvd_pgc(ifo,table,chain-1,&files,set as u8)
+    dvd_pgc(ifo, table, chain - 1, &files, set as u8)
 }
 fn dvd_pgc(b: &[u8], table: usize, i: usize, files: &[Span], set: u8) -> Option<Title> {
     let p = table + take(b, table + 12 + 8 * i, 4)?;
@@ -603,7 +623,11 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
     }
     if let Some(mate) = edition_pair(&list) {
         list.swap(1, mate);
-        if list[1].edition.as_ref().is_some_and(|e| e.wide == prefer_wide) {
+        if list[1]
+            .edition
+            .as_ref()
+            .is_some_and(|e| e.wide == prefer_wide)
+        {
             list.swap(0, 1);
         }
     }
@@ -638,9 +662,13 @@ pub fn review(t: &[Title]) -> bool {
             .skip(1)
             .any(|(i, v)| Some(i) != mate && (v.secs * 5 >= f.secs * 4 || v.len() > f.len()))
 }
-pub fn scrambled(data:&[u8])->bool {
-    data.chunks_exact(2048).any(|s|s.starts_with(&[0,0,1,186]) && s[20]&0x30!=0
-        && s[14..17]==[0,0,1] && (s[17]==0xbd || s[17]&0xf0==0xe0))
+pub fn scrambled(data: &[u8]) -> bool {
+    data.chunks_exact(2048).any(|s| {
+        s.starts_with(&[0, 0, 1, 186])
+            && s[20] & 0x30 != 0
+            && s[14..17] == [0, 0, 1]
+            && (s[17] == 0xbd || s[17] & 0xf0 == 0xe0)
+    })
 }
 pub fn stage(t: &Title, dst: &Path, tick: impl FnMut(f32, String) -> R<()>) -> R<()> {
     let report = stage_checked(t, dst, tick)?;
@@ -767,7 +795,8 @@ fn repair_dvd_buffer(
             // A badly damaged disc must not stall for hours: after the time
             // budget each sector gets a single uncached retry.
             let attempts = if Instant::now() < deadline { 8 } else { 1 };
-            let fixed = locate(i).is_some_and(|(path, offset)| reread_dvd_sector(&path, offset, sector, attempts));
+            let fixed = locate(i)
+                .is_some_and(|(path, offset)| reread_dvd_sector(&path, offset, sector, attempts));
             if fixed {
                 report.repaired += 1;
             } else {
@@ -785,7 +814,11 @@ fn repair_dvd_buffer(
 /// Stage a title and, for DVD-Video, verify every sector is an MPEG-2 pack.
 /// Invalid sectors are re-read uncached from the disc; any that stay
 /// unreadable are reported and replaced by padding packs.
-pub fn stage_checked(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) -> R<SectorRepair> {
+pub fn stage_checked(
+    t: &Title,
+    dst: &Path,
+    mut tick: impl FnMut(f32, String) -> R<()>,
+) -> R<SectorRepair> {
     let reg = load_disc_registry();
     let max_retries = reg
         .as_ref()
@@ -872,9 +905,14 @@ pub fn stage_checked(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) ->
                 let first_index = done / DVD_SECTOR as u64;
                 let path = part.path.clone();
                 let base = cursor;
-                repair_dvd_buffer(&mut b[..n], first_index, &mut previous_pack, &mut report, repair_deadline, |i| {
-                    Some((path.clone(), base + (i * DVD_SECTOR) as u64))
-                });
+                repair_dvd_buffer(
+                    &mut b[..n],
+                    first_index,
+                    &mut previous_pack,
+                    &mut report,
+                    repair_deadline,
+                    |i| Some((path.clone(), base + (i * DVD_SECTOR) as u64)),
+                );
             }
             if t.ext == "vob" && scrambled(&b[..n]) {
                 return Err("Protected DVD. Add a playable video file instead.".into());
@@ -919,7 +957,7 @@ pub fn stage_checked(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) ->
     Ok(report)
 }
 
-#[cfg(target_os="linux")]
+#[cfg(target_os = "linux")]
 include!("linux_drives.rs");
 
 #[cfg(test)]
@@ -945,13 +983,17 @@ mod sector_check_tests {
         assert!(!dvd_pack_valid(&pack(1)[..2047]));
         // A padding pack keeps the last valid clock and stays a valid pack.
         let mut clocked = pack(1);
-        clocked[4..14].copy_from_slice(&[0x45, 0x19, 0xd5, 0xef, 0x14, 0x75, 0x01, 0x89, 0xc3, 0xfa]);
+        clocked[4..14]
+            .copy_from_slice(&[0x45, 0x19, 0xd5, 0xef, 0x14, 0x75, 0x01, 0x89, 0xc3, 0xfa]);
         let padding = padding_pack(Some(&clocked));
         assert!(dvd_pack_valid(&padding));
         assert_eq!(padding[4..13], clocked[4..13]);
         assert_eq!(padding[13] & 7, 0);
         assert_eq!(padding[14..18], [0, 0, 1, 0xbe]);
-        assert_eq!(u16::from_be_bytes([padding[18], padding[19]]) as usize, 2048 - 20);
+        assert_eq!(
+            u16::from_be_bytes([padding[18], padding[19]]) as usize,
+            2048 - 20
+        );
     }
 
     #[test]
@@ -970,7 +1012,11 @@ mod sector_check_tests {
         let title = Title {
             label: "TEST".into(),
             secs: 1,
-            parts: vec![Span { path: vob.clone(), start: 0, bytes: data.len() as u64 }],
+            parts: vec![Span {
+                path: vob.clone(),
+                start: 0,
+                bytes: data.len() as u64,
+            }],
             ext: "vob".into(),
             manual: false,
             edition: None,

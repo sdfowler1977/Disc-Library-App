@@ -50,8 +50,7 @@ fn cli(dir: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{args:?} invalid JSON: {e}"))
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?} invalid JSON: {e}"))
 }
 
 fn cli_fail(dir: &Path, args: &[&str]) -> String {
@@ -481,8 +480,14 @@ fn radio_recording_multi_station_wishlist_and_schedules_work_end_to_end() {
             .to_string(),
         ],
     );
-    assert_eq!(rec["tracks_written"], 2, "must split both ICY StreamTitle tracks: {rec}");
-    assert_eq!(rec["wishlist_matches"], 1, "wishlist must match Blue Horizon: {rec}");
+    assert_eq!(
+        rec["tracks_written"], 2,
+        "must split both ICY StreamTitle tracks: {rec}"
+    );
+    assert_eq!(
+        rec["wishlist_matches"], 1,
+        "wishlist must match Blue Horizon: {rec}"
+    );
     assert!(rec["total_audio_bytes"].as_u64().unwrap() > 1000);
     for t in rec["tracks"].as_array().unwrap() {
         let p = Path::new(t["path"].as_str().unwrap());
@@ -508,7 +513,10 @@ fn radio_recording_multi_station_wishlist_and_schedules_work_end_to_end() {
         ],
     );
     assert_eq!(multi["requested"], 2);
-    assert_eq!(multi["succeeded"], 2, "both parallel stations must succeed: {multi}");
+    assert_eq!(
+        multi["succeeded"], 2,
+        "both parallel stations must succeed: {multi}"
+    );
     assert_eq!(multi["failed"], 0);
 
     // 5. Scheduled radio recording (daily recurrence + one-shot) & due execution.
@@ -558,11 +566,17 @@ fn radio_recording_multi_station_wishlist_and_schedules_work_end_to_end() {
             &json!({"now_utc": "2026-12-26T09:00:00Z"}).to_string(),
         ],
     );
-    assert_eq!(ran["executed_count"], 2, "both due schedules must execute: {ran}");
+    assert_eq!(
+        ran["executed_count"], 2,
+        "both due schedules must execute: {ran}"
+    );
     assert_eq!(ran["succeeded"], 2);
     assert_eq!(ran["runs"][0]["next_run_utc"], "2026-12-27T08:00:00Z");
     assert_eq!(ran["runs"][0]["enabled"], true);
-    assert_eq!(ran["runs"][1]["enabled"], false, "one-shot schedule disables after run");
+    assert_eq!(
+        ran["runs"][1]["enabled"], false,
+        "one-shot schedule disables after run"
+    );
 
     // 6. History records captured tracks.
     let hist = cli(&dir, &["--radio-recorder", "history"]);
@@ -571,7 +585,10 @@ fn radio_recording_multi_station_wishlist_and_schedules_work_end_to_end() {
     // 7. Strict rejection of unknown fields & bad actions.
     let err = cli_fail(
         &dir,
-        &["--radio-recorder", r#"{"action":"status","bogus_field":123}"#],
+        &[
+            "--radio-recorder",
+            r#"{"action":"status","bogus_field":123}"#,
+        ],
     );
     assert!(err.contains("bogus_field") || err.contains("unknown field"));
     let bad_act = cli_fail(&dir, &["--radio-recorder", r#"{"action":"fly_to_moon"}"#]);
@@ -623,7 +640,11 @@ fn podcast_subscriptions_transcode_scheduled_poll_and_mcp_parity_work_end_to_end
     let ep1_path = PathBuf::from(dl["path"].as_str().unwrap());
     assert!(ep1_path.is_file());
     let ep1_bytes = fs::read(&ep1_path).unwrap();
-    assert_eq!(&ep1_bytes[..4], b"fLaC", "transcoded podcast episode must be real FLAC");
+    assert_eq!(
+        &ep1_bytes[..4],
+        b"fLaC",
+        "transcoded podcast episode must be real FLAC"
+    );
 
     // 3. Publish episode 2 on the server, advance time past poll interval, run scheduled poll!
     server.publish_episode_two();
@@ -641,10 +662,8 @@ fn podcast_subscriptions_transcode_scheduled_poll_and_mcp_parity_work_end_to_end
 
     // 4. Verify served MCP RPC parity & strict schema enforcement!
     let mcp = ServedMcp::start(&dir);
-    let (ok_list, mcp_subs) = mcp.call_tool(
-        "podcast_manager",
-        json!({"action": "list_subscriptions"}),
-    );
+    let (ok_list, mcp_subs) =
+        mcp.call_tool("podcast_manager", json!({"action": "list_subscriptions"}));
     assert!(ok_list, "MCP list_subscriptions failed: {mcp_subs}");
     assert_eq!(mcp_subs["count"], 1);
     assert_eq!(mcp_subs["subscriptions"][0]["episodes_count"], 2);
@@ -670,7 +689,10 @@ fn podcast_subscriptions_transcode_scheduled_poll_and_mcp_parity_work_end_to_end
         ],
     );
     assert_eq!(unsub["files_preserved"], true);
-    assert!(ep1_path.is_file(), "unsubscribe must preserve downloaded files");
+    assert!(
+        ep1_path.is_file(),
+        "unsubscribe must preserve downloaded files"
+    );
 
     // 6. Verify operations widget declaration digest & presence of both operations.
     let dzv3 = fs::read_to_string(
@@ -866,7 +888,8 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
                 }
             }
         }
-        let (ok_p, subs) = mcp.call_tool("podcast_manager", json!({"action": "list_subscriptions"}));
+        let (ok_p, subs) =
+            mcp.call_tool("podcast_manager", json!({"action": "list_subscriptions"}));
         if ok_p {
             if let Some(arr) = subs["subscriptions"].as_array() {
                 if arr.iter().any(|s| {
@@ -882,8 +905,14 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
             thread::sleep(Duration::from_millis(100));
         }
     }
-    assert!(radio_done, "unattended server must run due radio schedule without manual Run due");
-    assert!(podcast_done, "unattended server must run due podcast poll without manual Run due");
+    assert!(
+        radio_done,
+        "unattended server must run due radio schedule without manual Run due"
+    );
+    assert!(
+        podcast_done,
+        "unattended server must run due podcast poll without manual Run due"
+    );
 
     // Verify truthful scheduler status telemetry on both operations.
     let (ok_rs, rs) = mcp.call_tool("radio_recorder", json!({"action": "status"}));
@@ -896,11 +925,21 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
     let (ok_ps, ps) = mcp.call_tool("podcast_manager", json!({"action": "status"}));
     assert!(ok_ps, "podcast status failed: {ps}");
     assert_eq!(ps["scheduler"]["active"], true, "{ps}");
-    assert!(ps["scheduler"]["podcast_runs_executed"].as_u64().unwrap_or(0) >= 1, "{ps}");
+    assert!(
+        ps["scheduler"]["podcast_runs_executed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{ps}"
+    );
 
     // Explicit manual `schedule_run_due` still works cleanly too.
-    let (ok_manual, manual_res) = mcp.call_tool("radio_recorder", json!({"action": "schedule_run_due"}));
-    assert!(ok_manual, "manual schedule_run_due must remain operational: {manual_res}");
+    let (ok_manual, manual_res) =
+        mcp.call_tool("radio_recorder", json!({"action": "schedule_run_due"}));
+    assert!(
+        ok_manual,
+        "manual schedule_run_due must remain operational: {manual_res}"
+    );
     assert_eq!(manual_res["executed_count"], 0);
 
     drop(mcp);
@@ -909,14 +948,25 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
 
 fn assert_m4b_audio(path: &Path, source_frames: usize) {
     use disc_library::audio_track_splitter::stream::{decode_input, detect_format};
-    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("m4b"), "{path:?}");
+    assert_eq!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("m4b"),
+        "{path:?}"
+    );
     let bytes = fs::read(path).unwrap();
     assert_eq!(bytes.get(4..12), Some(b"ftypM4B ".as_slice()), "{path:?}");
     let format = detect_format(&bytes).expect("unrecognized M4B container");
     let pcm = decode_input(format, &bytes, path).expect("M4B must decode cleanly");
     assert_eq!((pcm.sample_rate, pcm.channels), (16_000, 1));
-    assert!(pcm.frames() >= source_frames, "{path:?} has only {} frames", pcm.frames());
-    assert!(pcm.samples.iter().any(|s| s.abs() > 0.01), "{path:?} is silent");
+    assert!(
+        pcm.frames() >= source_frames,
+        "{path:?} has only {} frames",
+        pcm.frames()
+    );
+    assert!(
+        pcm.samples.iter().any(|s| s.abs() > 0.01),
+        "{path:?} is silent"
+    );
 }
 
 #[test]
@@ -947,7 +997,10 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
 
     // 1. Radio status reports `m4b` as both active output_format and supported_formats.
     for operation in ["--radio-recorder", "--podcast-manager"] {
-        let error = cli_fail(&dir, &[operation, "status", r#"{"output_format":"invalid"}"#]);
+        let error = cli_fail(
+            &dir,
+            &[operation, "status", r#"{"output_format":"invalid"}"#],
+        );
         assert!(error.contains("Unsupported audio output format"), "{error}");
     }
     let r_status = cli(&dir, &["--radio-recorder", "status"]);
@@ -1008,7 +1061,11 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
         ],
     );
     let radio_files = rec["tracks"].as_array().expect("radio tracks array");
-    assert_eq!(radio_files.len(), 2, "both ICY tracks must be converted: {rec}");
+    assert_eq!(
+        radio_files.len(),
+        2,
+        "both ICY tracks must be converted: {rec}"
+    );
     for entry in radio_files {
         assert_eq!(entry["format"], "m4b", "{entry}");
         assert_m4b_audio(Path::new(entry["path"].as_str().unwrap()), 4_000);
@@ -1026,10 +1083,16 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
         })
         .to_string()
     };
-    let bad = cli_fail(&dir, &["--radio-hub", "record_stream", &hub_request("podcast.xml")]);
+    let bad = cli_fail(
+        &dir,
+        &["--radio-hub", "record_stream", &hub_request("podcast.xml")],
+    );
     assert!(bad.contains("Cannot identify radio audio"), "{bad}");
     assert!(fs::read_dir(&hub_dir).unwrap().next().is_none());
-    let hub = cli(&dir, &["--radio-hub", "record_stream", &hub_request("ep1.wav")]);
+    let hub = cli(
+        &dir,
+        &["--radio-hub", "record_stream", &hub_request("ep1.wav")],
+    );
     assert_m4b_audio(Path::new(hub["tracks"][0]["path"].as_str().unwrap()), 6_400);
 
     // 3. Podcast status, subscribe, schedule_set, and download_episode inherit
@@ -1114,7 +1177,10 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
         let (ok, status) = mcp.call_tool(tool, json!({"action": "status", "output_format": "m4b"}));
         assert!(ok, "{tool}: {status}");
         assert_eq!(status["output_format"], "m4b", "{tool}: {status}");
-        let (ok, _) = mcp.call_tool(tool, json!({"action": "status", "output_format": "invalid"}));
+        let (ok, _) = mcp.call_tool(
+            tool,
+            json!({"action": "status", "output_format": "invalid"}),
+        );
         assert!(!ok, "{tool} accepted an invalid format");
         let (ok, status) = mcp.call_tool(tool, json!({"action": "status"}));
         assert!(ok, "{tool}: {status}");

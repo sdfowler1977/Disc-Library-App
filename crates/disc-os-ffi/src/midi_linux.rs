@@ -49,7 +49,11 @@ fn ports(direction: Direction) -> Vec<MidiPort> {
             continue;
         };
         let card_name = cards.get(card).map(String::as_str).unwrap_or("Sound card");
-        let card_name = if card_name.is_empty() { "Sound card" } else { card_name };
+        let card_name = if card_name.is_empty() {
+            "Sound card"
+        } else {
+            card_name
+        };
         found.push(MidiPort {
             id: format!("{DEVICE_ROOT}/{device}"),
             name: format!("{card_name} ({device})"),
@@ -184,7 +188,10 @@ mod tests {
         let names = card_names_from(
             " 0 [NVidia         ]: HDA-Intel - HDA NVidia\n 1 [Audio          ]: USB-Audio - USB Audio\n",
         );
-        assert_eq!(names, vec!["HDA-Intel - HDA NVidia", "USB-Audio - USB Audio"]);
+        assert_eq!(
+            names,
+            vec!["HDA-Intel - HDA NVidia", "USB-Audio - USB Audio"]
+        );
     }
 
     #[test]

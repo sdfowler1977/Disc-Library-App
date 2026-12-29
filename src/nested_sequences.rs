@@ -218,7 +218,11 @@ impl SequenceLibrary {
     /// Every instance of the sequence shows the sequence as it stands after
     /// the change, so the instances returned are the ones the change
     /// reaches.
-    pub fn update(&mut self, name: &str, timeline: Timeline) -> Result<Vec<Instance>, SequenceError> {
+    pub fn update(
+        &mut self,
+        name: &str,
+        timeline: Timeline,
+    ) -> Result<Vec<Instance>, SequenceError> {
         self.update_with_options(name, timeline, &FlattenOptions::default())
     }
 
@@ -319,8 +323,8 @@ impl SequenceLibrary {
             return Err(SequenceError::NotAPictureTrack(track));
         }
         let name = format!("{sequence} instance");
-        let clip = Clip::nested(&name, sequence, window_in, window_out, at)
-            .with_transition(transition);
+        let clip =
+            Clip::nested(&name, sequence, window_in, window_out, at).with_transition(transition);
         let index = timeline.add_clip(track, clip)?;
         let duration = window_out
             .checked_sub(&window_in)
@@ -440,7 +444,11 @@ impl SequenceLibrary {
     /// content laid into the cut, with the timing, the sound, the effects,
     /// the transitions and the notes of the sequence it holds carried into
     /// it.
-    pub fn flatten(&self, root: &str, options: &FlattenOptions) -> Result<Flattened, SequenceError> {
+    pub fn flatten(
+        &self,
+        root: &str,
+        options: &FlattenOptions,
+    ) -> Result<Flattened, SequenceError> {
         let timeline = self
             .sequences
             .get(root)
@@ -491,14 +499,11 @@ impl SequenceLibrary {
                         sequence: sequence.clone(),
                         window_in: window.0,
                         window_out: window.1,
-                        offset: piece
-                            .timeline_in
-                            .checked_sub(&window.0)
-                            .ok_or_else(|| {
-                                SequenceError::InvalidWindow(
-                                    "the window does not fit in the cut".to_owned(),
-                                )
-                            })?,
+                        offset: piece.timeline_in.checked_sub(&window.0).ok_or_else(|| {
+                            SequenceError::InvalidWindow(
+                                "the window does not fit in the cut".to_owned(),
+                            )
+                        })?,
                         picture: index,
                         transition: piece.transition.clone(),
                     });
@@ -561,11 +566,12 @@ impl SequenceLibrary {
                         for (place, piece) in lane.clips.iter().enumerate() {
                             if let Some(held) = &piece.sequence {
                                 let window = self.window(held, piece, options)?;
-                                let duration = window.1.checked_sub(&window.0).ok_or_else(|| {
-                                    SequenceError::InvalidWindow(
-                                        "the window does not fit in the cut".to_owned(),
-                                    )
-                                })?;
+                                let duration =
+                                    window.1.checked_sub(&window.0).ok_or_else(|| {
+                                        SequenceError::InvalidWindow(
+                                            "the window does not fit in the cut".to_owned(),
+                                        )
+                                    })?;
                                 let start = piece.timeline_in;
                                 let end = start.checked_add(&duration).ok_or_else(|| {
                                     SequenceError::InvalidWindow(
@@ -619,7 +625,8 @@ impl SequenceLibrary {
                                     } else {
                                         piece.transition.clone()
                                     };
-                                let picture = resolve_picture_track(&mut flat, &mut jobs, &mut sound);
+                                let picture =
+                                    resolve_picture_track(&mut flat, &mut jobs, &mut sound);
                                 instances.push(Instance {
                                     parent: job.sequence.clone(),
                                     track: index,
@@ -647,7 +654,8 @@ impl SequenceLibrary {
                                 {
                                     mapped.transition = job.transition.clone();
                                 }
-                                let picture = resolve_picture_track(&mut flat, &mut jobs, &mut sound);
+                                let picture =
+                                    resolve_picture_track(&mut flat, &mut jobs, &mut sound);
                                 flat.add_clip(picture, mapped)?;
                             }
                         }
@@ -724,10 +732,8 @@ impl SequenceLibrary {
             all_markers.push(carried.marker.clone());
         }
         let mut all_curves: Vec<Curve> = timeline.curves.clone();
-        let mut used_curve_names: BTreeSet<String> = all_curves
-            .iter()
-            .map(|held| held.name.clone())
-            .collect();
+        let mut used_curve_names: BTreeSet<String> =
+            all_curves.iter().map(|held| held.name.clone()).collect();
         for carried in &mut curves {
             let mut name = carried.curve.name.clone();
             if used_curve_names.contains(&name) {
@@ -934,8 +940,11 @@ fn circle_in(graph: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
         if mark.contains_key(start) {
             continue;
         }
-        let mut stack: Vec<(String, Vec<String>, usize)> =
-            vec![(start.clone(), graph.get(start).cloned().unwrap_or_default(), 0)];
+        let mut stack: Vec<(String, Vec<String>, usize)> = vec![(
+            start.clone(),
+            graph.get(start).cloned().unwrap_or_default(),
+            0,
+        )];
         mark.insert(start.clone(), 1);
         while let Some((node, children, index)) = stack.last_mut() {
             if *index < children.len() {
@@ -978,8 +987,16 @@ fn circle_in(graph: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
 fn map_piece(piece: &Clip, job: &Job) -> Option<Clip> {
     let start = piece.timeline_in;
     let end = piece.timeline_out();
-    let from = if start > job.window_in { start } else { job.window_in };
-    let to = if end < job.window_out { end } else { job.window_out };
+    let from = if start > job.window_in {
+        start
+    } else {
+        job.window_in
+    };
+    let to = if end < job.window_out {
+        end
+    } else {
+        job.window_out
+    };
     if to <= from {
         return None;
     }

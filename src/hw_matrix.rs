@@ -164,7 +164,8 @@ fn smoke_verify_aac() -> Value {
     let mut stream = AacPcmStream::new(enc);
     let mut pcm = Vec::with_capacity(2048 * 2);
     for s in 0..2048 {
-        let v = ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin() * 16_000.0) as i16;
+        let v =
+            ((2.0 * std::f64::consts::PI * 440.0 * s as f64 / 48_000.0).sin() * 16_000.0) as i16;
         pcm.push(v);
         pcm.push(v);
     }
@@ -704,11 +705,29 @@ mod tests {
         assert_eq!(report["verified"], json!(true), "report: {report}");
         assert_eq!(report["checks"]["cpu_memory_budget"], json!(true));
         assert_eq!(report["checks"]["vsr_multiframe_upscale"], json!(true));
-        assert_eq!(report["checks"]["h264_encode_decode_roundtrip"], json!(true));
+        assert_eq!(
+            report["checks"]["h264_encode_decode_roundtrip"],
+            json!(true)
+        );
         assert_eq!(report["checks"]["aac_stereo_encode"], json!(true));
-        assert!(report["vsr"]["smoke_benchmark"]["measured_fps"].as_f64().unwrap_or(0.0) > 0.0);
-        assert!(report["encoders"]["pure_rust_h264_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
-        assert!(report["encoders"]["pure_rust_aac_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            report["vsr"]["smoke_benchmark"]["measured_fps"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0
+        );
+        assert!(
+            report["encoders"]["pure_rust_h264_smoke"]["encoded_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(
+            report["encoders"]["pure_rust_aac_smoke"]["encoded_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
     }
 
     #[test]
@@ -740,17 +759,14 @@ mod tests {
         assert!((cfg.av1_verify_max_plane_mae - 0.75).abs() < 1e-9);
 
         // Invalid CLI values fail locally without corrupting the active config.
-        let bad_args: Vec<String> = [
-            "disc-library",
-            "--av1-verify-max-mae",
-            "-1.0",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+        let bad_args: Vec<String> = ["disc-library", "--av1-verify-max-mae", "-1.0"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
         assert!(crate::engine_cli::configure_and_strip_hardware_decode_cli(&bad_args).is_err());
         assert_eq!(
-            crate::media_pipeline::hardware_decode::hardware_decode_config().av1_verify_window_frames,
+            crate::media_pipeline::hardware_decode::hardware_decode_config()
+                .av1_verify_window_frames,
             0
         );
 
@@ -761,11 +777,20 @@ mod tests {
         let profiles = hw["av1_profiles_supported"]
             .as_array()
             .expect("av1_profiles_supported array");
-        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Main "))));
-        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("High "))));
-        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Professional "))));
+        assert!(profiles
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("Main "))));
+        assert!(profiles
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("High "))));
+        assert!(profiles
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("Professional "))));
         assert_eq!(hw["hardware_decode_config"]["av1_enabled"], json!(false));
-        assert_eq!(hw["hardware_decode_config"]["av1_verify_window_frames"], json!(0));
+        assert_eq!(
+            hw["hardware_decode_config"]["av1_verify_window_frames"],
+            json!(0)
+        );
 
         // RPC settings.describe / settings.get / settings.set manage all 4 keys and clear CLI override.
         let described = crate::engine_cli::settings_rpc("settings.describe", &json!({}))

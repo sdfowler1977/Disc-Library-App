@@ -118,7 +118,9 @@ struct AudioTrackStream {
 impl AudioTrackStream {
     fn open_cursor(&self) -> R<AudioCursor> {
         match &self.backing {
-            AudioBacking::MetadataOnly => Err("Audio stream unavailable in metadata-only export".into()),
+            AudioBacking::MetadataOnly => {
+                Err("Audio stream unavailable in metadata-only export".into())
+            }
             AudioBacking::Spool { spool, skip_frames } => {
                 let file = File::open(&spool.path).map_err(|e| e.to_string())?;
                 Ok(AudioCursor {
@@ -396,12 +398,7 @@ fn pcm_bytes_per_sample(codec: &str) -> R<usize> {
     }
 }
 
-fn decode_pcm_bytes(
-    codec: &str,
-    little_endian: bool,
-    raw: &[u8],
-    out: &mut Vec<f32>,
-) -> R<()> {
+fn decode_pcm_bytes(codec: &str, little_endian: bool, raw: &[u8], out: &mut Vec<f32>) -> R<()> {
     match codec {
         "sowt" => {
             for c in raw.chunks_exact(2) {
@@ -528,10 +525,8 @@ fn open_mp4_audio_stream(
     if track.is_ac3 {
         let first = mp4::read_sample(file, track, 0)?;
         let info = ac3::parse_frame_header(&first).ok_or("Invalid AC-3 sample header")?;
-        let single_syncframe_per_sample = track
-            .sizes
-            .iter()
-            .all(|&s| s as usize == info.frame_bytes);
+        let single_syncframe_per_sample =
+            track.sizes.iter().all(|&s| s as usize == info.frame_bytes);
         if single_syncframe_per_sample {
             let total_raw = track
                 .sizes
@@ -589,8 +584,8 @@ fn open_mp4_audio_stream(
         if total_bytes % frame_bytes != 0 {
             return Err("Truncated PCM audio sample in track".into());
         }
-        let total_raw = usize::try_from(total_bytes / frame_bytes)
-            .map_err(|_| "PCM track length overflow")?;
+        let total_raw =
+            usize::try_from(total_bytes / frame_bytes).map_err(|_| "PCM track length overflow")?;
         let skip = compute_skip(rate, total_raw)?;
         return Ok(AudioTrackStream {
             sample_rate: rate,
@@ -781,8 +776,10 @@ impl PsAudioCollector {
                     if let Some(info) = mp2::parse_frame_header(&self.pending[pos..]) {
                         if pos + info.frame_bytes <= self.pending.len() {
                             pcm.clear();
-                            self.mp2
-                                .decode_frame(&self.pending[pos..pos + info.frame_bytes], &mut pcm)?;
+                            self.mp2.decode_frame(
+                                &self.pending[pos..pos + info.frame_bytes],
+                                &mut pcm,
+                            )?;
                             self.sample_rate = info.sample_rate;
                             self.channels = usize::from(info.channels);
                             if self.writer.is_none() {
@@ -810,8 +807,10 @@ impl PsAudioCollector {
                     if let Some(info) = ac3::parse_frame_header(&self.pending[pos..]) {
                         if pos + info.frame_bytes <= self.pending.len() {
                             pcm.clear();
-                            self.ac3
-                                .decode_chunk(&self.pending[pos..pos + info.frame_bytes], &mut pcm)?;
+                            self.ac3.decode_chunk(
+                                &self.pending[pos..pos + info.frame_bytes],
+                                &mut pcm,
+                            )?;
                             let (sr, ch) = match (self.ac3.sample_rate(), self.ac3.channels()) {
                                 (Some(sr), Some(ch)) => (sr, ch),
                                 _ => return Err("AC-3: no frames to decode".into()),
@@ -919,12 +918,12 @@ impl MkvAudioCollector {
                             self.channels = usize::from(ch.max(1));
                         }
                     }
-                    self.aac = Some(aac_lc::AacLcStreamDecoder::new(self.channels, self.sample_rate)?);
+                    self.aac = Some(aac_lc::AacLcStreamDecoder::new(
+                        self.channels,
+                        self.sample_rate,
+                    )?);
                 }
-                self.aac
-                    .as_mut()
-                    .unwrap()
-                    .decode_frame(data, &mut pcm)?;
+                self.aac.as_mut().unwrap().decode_frame(data, &mut pcm)?;
             }
             "A_AC3" => {
                 self.ac3.decode_chunk(data, &mut pcm)?;
@@ -1472,7 +1471,8 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
     }
     if kind == source::SourceKind::Mpeg2Elementary {
         let info = source::probe(path)?;
-        let mut file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
+        let mut file =
+            BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
         let mut counter = PictureStartCounter::default();
         let mut chunk = vec![0u8; 256 * 1024];
         loop {
@@ -1509,14 +1509,13 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
                     if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
                         continue;
                     }
-                    let collector = if let Some(existing) =
-                        collectors.iter_mut().find(|c| c.id == id)
-                    {
-                        existing
-                    } else {
-                        collectors.push(PsAudioCollector::new(id));
-                        collectors.last_mut().unwrap()
-                    };
+                    let collector =
+                        if let Some(existing) = collectors.iter_mut().find(|c| c.id == id) {
+                            existing
+                        } else {
+                            collectors.push(PsAudioCollector::new(id));
+                            collectors.last_mut().unwrap()
+                        };
                     if !export {
                         collector.push(&chunk.data)?;
                     }
@@ -1564,7 +1563,10 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
     }
     if kind == source::SourceKind::Mp4 {
         let mut tracks = mp4::read_tracks(path)?;
-        let Some(pos) = tracks.iter().position(|t| t.is_video() && !t.sizes.is_empty()) else {
+        let Some(pos) = tracks
+            .iter()
+            .position(|t| t.is_video() && !t.sizes.is_empty())
+        else {
             let sound: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
             if sound.is_empty() {
                 return Err("No video or audio track".into());
@@ -1652,7 +1654,8 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
             }
             Ok(())
         })?;
-        let Some(vt) = video_track.or_else(|| tracks.into_iter().find(|t| t.track_type == 1)) else {
+        let Some(vt) = video_track.or_else(|| tracks.into_iter().find(|t| t.track_type == 1))
+        else {
             if audio_collectors.is_empty() {
                 return Err("Matroska file has no video or audio track".into());
             }
@@ -1774,8 +1777,10 @@ impl Source {
         match &self.video {
             Pictures::None => Ok(()),
             Pictures::MpegElementary => {
-                let mut file =
-                    BufReader::with_capacity(256 * 1024, File::open(path).map_err(|e| e.to_string())?);
+                let mut file = BufReader::with_capacity(
+                    256 * 1024,
+                    File::open(path).map_err(|e| e.to_string())?,
+                );
                 let mut decoder = mpeg2::Mpeg2Reader::new();
                 let mut index = 0;
                 let mut buf = vec![0u8; 256 * 1024];
@@ -1888,9 +1893,7 @@ impl Source {
                             };
                             for f in frames {
                                 if (f.width, f.height) != (self.width, self.height) {
-                                    return Err(
-                                        "HEVC picture size differs from video track".into()
-                                    );
+                                    return Err("HEVC picture size differs from video track".into());
                                 }
                                 emit(emitted_idx, Picture::Planar(&f.y, &f.u, &f.v))?;
                                 emitted_idx += 1;
@@ -2059,9 +2062,7 @@ fn routes(s: &Source, p: &Profile, offset: i64, export: bool) -> R<Vec<Track>> {
         } else {
             48_000
         };
-        let combined_offset = offset
-            .saturating_add(delay)
-            .saturating_add(s.delays[i - 1]);
+        let combined_offset = offset.saturating_add(delay).saturating_add(s.delays[i - 1]);
         result.push(Track {
             name: if check_text(name).is_err() {
                 format!("Track {i}")
@@ -2240,7 +2241,9 @@ pub(super) fn run(
     progress(0.)?;
     let source = read_source(src, export)?;
     if source.is_audio_only() {
-        return run_audio_only(src, out, p, req, &source, export, sidecars, &xml, &manifest, progress);
+        return run_audio_only(
+            src, out, p, req, &source, export, sidecars, &xml, &manifest, progress,
+        );
     }
     let (w, h) = (source.width, source.height);
     if w == 0 || h == 0 || source.ends.is_empty() {
@@ -2464,8 +2467,8 @@ fn run_audio_only(
     for t in &tracks {
         let input = &source.audio[t.source_track - 1];
         let delay = (t.offset_ms as f64 * f64::from(t.sample_rate) / 1000.0).round();
-        let slope = f64::from(input.sample_rate)
-            / (f64::from(t.sample_rate) * (1.0 + drift / 1_000_000.0));
+        let slope =
+            f64::from(input.sample_rate) / (f64::from(t.sample_rate) * (1.0 + drift / 1_000_000.0));
         let raw_frames = if export && input.total_frames == 0 {
             f64::from(t.sample_rate)
         } else {

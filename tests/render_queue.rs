@@ -7,9 +7,8 @@
 mod render_queue;
 
 use render_queue::{
-    CHECKPOINT_FILE, FORMAT_MARKER, HandlerRegistry, JobState, RenderExecutor,
-    RenderPreset, RenderPolicy, RenderQueue,
-    SettleDetector, WatchPolicy,
+    HandlerRegistry, JobState, RenderExecutor, RenderPolicy, RenderPreset, RenderQueue,
+    SettleDetector, WatchPolicy, CHECKPOINT_FILE, FORMAT_MARKER,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -132,12 +131,20 @@ fn dispatch_runs_highest_priority_first_and_keeps_submission_order() {
     );
     // While both slots are busy nothing more is admitted.
     assert!(queue.dispatch(at(BASE)).unwrap().is_empty());
-    queue.complete(top, at(BASE), Duration::from_millis(500)).unwrap();
-    queue.complete(mid, at(BASE), Duration::from_millis(500)).unwrap();
+    queue
+        .complete(top, at(BASE), Duration::from_millis(500))
+        .unwrap();
+    queue
+        .complete(mid, at(BASE), Duration::from_millis(500))
+        .unwrap();
     // The remaining two, highest priority first.
     assert_eq!(queue.dispatch(at(BASE)).unwrap(), vec![midlow, low]);
-    queue.complete(midlow, at(BASE), Duration::from_millis(500)).unwrap();
-    queue.complete(low, at(BASE), Duration::from_millis(500)).unwrap();
+    queue
+        .complete(midlow, at(BASE), Duration::from_millis(500))
+        .unwrap();
+    queue
+        .complete(low, at(BASE), Duration::from_millis(500))
+        .unwrap();
     assert!(queue.dispatch(at(BASE)).unwrap().is_empty());
 
     // Equal priority keeps the submission order.
@@ -279,7 +286,9 @@ fn watch_folder_ignores_growing_files_until_size_and_mtime_stand_still() {
     assert!(report.growing.is_empty());
 
     // A settled file is reported once per episode.
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(1)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(1))
+        .unwrap();
     assert!(report.settled.is_empty());
     assert!(report.growing.is_empty());
 
@@ -287,10 +296,14 @@ fn watch_folder_ignores_growing_files_until_size_and_mtime_stand_still() {
     // — also restarts the window.
     let handle = fs::OpenOptions::new().write(true).open(&movie).unwrap();
     handle.set_modified(at(BASE + 100_000_000)).unwrap();
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(2)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(2))
+        .unwrap();
     assert!(report.settled.is_empty());
     assert_eq!(report.growing, vec![movie.clone()]);
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(2_002)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(2_002))
+        .unwrap();
     assert_eq!(report.settled, vec![movie.clone()]);
 
     // The partial is ignored while it carries the in-progress suffix; once it
@@ -298,16 +311,22 @@ fn watch_folder_ignores_growing_files_until_size_and_mtime_stand_still() {
     // its own window.
     let bonus = scratch.file("bonus.mkv");
     fs::rename(&partial, &bonus).unwrap();
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(2_003)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(2_003))
+        .unwrap();
     assert!(report.ignored.is_empty());
     assert!(report.settled.is_empty());
     assert_eq!(report.growing, vec![bonus.clone()]);
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(4_004)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(4_004))
+        .unwrap();
     assert_eq!(report.settled, vec![bonus.clone()]);
 
     // A file that vanished leaves its observation behind.
     fs::remove_file(&bonus).unwrap();
-    let report = detector.scan(&scratch.0, t2 + Duration::from_millis(4_005)).unwrap();
+    let report = detector
+        .scan(&scratch.0, t2 + Duration::from_millis(4_005))
+        .unwrap();
     assert!(report.settled.is_empty());
     assert!(report.growing.is_empty());
     assert!(report.ignored.is_empty());
@@ -403,8 +422,7 @@ fn checkpoint_roundtrip_preserves_state_and_recovers_interrupted_work() {
     let mut queue = RenderQueue::open(&path, policy.clone()).unwrap();
 
     // A fresh open writes the checkpoint with a readable format marker.
-    let document: Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(document["format"], FORMAT_MARKER);
 
     // Build the mixed state: one completed, one dead-lettered, one waiting,
@@ -433,7 +451,13 @@ fn checkpoint_roundtrip_preserves_state_and_recovers_interrupted_work() {
     // d stays running and e and f stay queued at the checkpoint.
     let counts = queue.counts();
     assert_eq!(
-        (counts.completed, counts.dead_lettered, counts.waiting, counts.running, counts.queued),
+        (
+            counts.completed,
+            counts.dead_lettered,
+            counts.waiting,
+            counts.running,
+            counts.queued
+        ),
         (1, 1, 1, 1, 2)
     );
 
@@ -541,7 +565,9 @@ fn checkpoint_refuses_foreign_and_corrupt_files_without_clobbering_them() {
     fs::write(&path, "{\"format\": \"disc-library.recipe\", \"jobs\": []}").unwrap();
     let error = RenderQueue::open(&path, policy()).unwrap_err();
     assert!(error.contains("disc-library.recipe"), "refusal: {error}");
-    assert!(fs::read_to_string(&path).unwrap().contains("disc-library.recipe"));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("disc-library.recipe"));
 
     // A file carrying no marker at all is refused.
     fs::write(&path, "{\"jobs\": []}").unwrap();

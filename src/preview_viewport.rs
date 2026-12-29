@@ -424,7 +424,13 @@ pub fn blit(canvas: &mut Canvas, frame: &[u32], size: Size, placement: &Placemen
 
 // Sample both source surfaces directly. A moving wipe does not allocate
 // another full-resolution picture on every pointer event.
-fn blit_pair(canvas:&mut Canvas, frame:&[u32], other:Option<(&[u32],usize)>,size:Size, placement:&Placement) {
+fn blit_pair(
+    canvas: &mut Canvas,
+    frame: &[u32],
+    other: Option<(&[u32], usize)>,
+    size: Size,
+    placement: &Placement,
+) {
     let width = canvas.w;
     let height = canvas.h;
     let sw = size.width.max(1) as u64;
@@ -448,9 +454,9 @@ fn blit_pair(canvas:&mut Canvas, frame:&[u32], other:Option<(&[u32],usize)>,size
                 continue;
             }
             let source = source_row * sw + column * sw / dw;
-            let pixels=match other {
-                Some((second,split)) if (column * sw / dw) as usize >= split=>second,
-                _=>frame,
+            let pixels = match other {
+                Some((second, split)) if (column * sw / dw) as usize >= split => second,
+                _ => frame,
             };
             data[base + x as usize] = pixels.get(source as usize).copied().unwrap_or(0);
         }
@@ -601,12 +607,7 @@ impl Transport {
     pub fn playhead(&self) -> Rect {
         let geometry = geometry();
         let x = self.bar.x + (self.fraction() * self.bar.w as f64).round() as i32;
-        Rect::new(
-            x,
-            self.bar.y - 2,
-            geometry.playhead_width,
-            self.bar.h + 4,
-        )
+        Rect::new(x, self.bar.y - 2, geometry.playhead_width, self.bar.h + 4)
     }
 }
 
@@ -640,15 +641,17 @@ impl TransportRow {
             geometry.transport_height,
         );
         let target = geometry.pointer_target;
-        let placed = |spec: &ControlSpec, x: i32| {
-            Rect::new(x, row.y, spec.width.max(target), row.h)
-        };
+        let placed =
+            |spec: &ControlSpec, x: i32| Rect::new(x, row.y, spec.width.max(target), row.h);
         let mut back = Rect::default();
         let mut forward = Rect::default();
         let mut compare = Rect::default();
 
         let mut leading_right = row.x;
-        for spec in controls().iter().filter(|spec| spec.anchor == Anchor::Leading) {
+        for spec in controls()
+            .iter()
+            .filter(|spec| spec.anchor == Anchor::Leading)
+        {
             let control = placed(spec, leading_right);
             if spec.command == "step_back" {
                 back = control;
@@ -946,10 +949,16 @@ impl PreviewView {
         before: Option<&[u32]>,
         after: Option<&[u32]>,
     ) -> Vec<(Control, Rect)> {
-        self.draw_labeled(canvas,before,after,None)
+        self.draw_labeled(canvas, before, after, None)
     }
 
-    pub fn draw_labeled(&mut self, canvas:&mut Canvas,before:Option<&[u32]>,after:Option<&[u32]>,labels:Option<(&str,&str)>)->Vec<(Control,Rect)>{
+    pub fn draw_labeled(
+        &mut self,
+        canvas: &mut Canvas,
+        before: Option<&[u32]>,
+        after: Option<&[u32]>,
+        labels: Option<(&str, &str)>,
+    ) -> Vec<(Control, Rect)> {
         let placement = self.viewport.place(canvas);
         let row = TransportRow::below(placement.rect);
         self.transport.bar = row.bar;
@@ -963,11 +972,15 @@ impl PreviewView {
             BACKDROP,
             BACKDROP,
         );
-        if let Some(frame)=before.or(after).filter(|f|!f.is_empty()) {
-            let edge=geometry().split_edge;
-            let split=(self.comparison.divider.clamp(edge,1.-edge)*self.viewport.size.width as f64).round() as usize;
-            let other=after.filter(|_|self.comparison.enabled && before.is_some()).map(|pixels|(pixels,split));
-            blit_pair(canvas,frame,other,self.viewport.size,&placement);
+        if let Some(frame) = before.or(after).filter(|f| !f.is_empty()) {
+            let edge = geometry().split_edge;
+            let split = (self.comparison.divider.clamp(edge, 1. - edge)
+                * self.viewport.size.width as f64)
+                .round() as usize;
+            let other = after
+                .filter(|_| self.comparison.enabled && before.is_some())
+                .map(|pixels| (pixels, split));
+            blit_pair(canvas, frame, other, self.viewport.size, &placement);
         } else {
             canvas.center(
                 placement.rect.x,
@@ -982,8 +995,15 @@ impl PreviewView {
         }
         if self.comparison.enabled {
             let (left, right) = self.comparison.sides(placement.rect);
-            let labels = labels.unwrap_or_else(||self.comparison_labels());
-            canvas.line(left.right() - 1, left.y, left.right() - 1, left.bottom(), 2., WHITE);
+            let labels = labels.unwrap_or_else(|| self.comparison_labels());
+            canvas.line(
+                left.right() - 1,
+                left.y,
+                left.right() - 1,
+                left.bottom(),
+                2.,
+                WHITE,
+            );
             canvas.txt(left.x + 6, left.y + 6, 96, labels.0, 12, true, WHITE);
             canvas.txt(right.x + 6, right.y + 6, 96, labels.1, 12, true, WHITE);
         }
@@ -1003,9 +1023,16 @@ impl PreviewView {
             } else {
                 LINE
             };
-            canvas.panel(control.x, control.y, control.w, control.h, radius, face, face);
+            canvas.panel(
+                control.x, control.y, control.w, control.h, radius, face, face,
+            );
             if let Some(icon) = spec.icon {
-                canvas.icon(control.x + control.w / 2, control.y + control.h / 2, icon, WHITE);
+                canvas.icon(
+                    control.x + control.w / 2,
+                    control.y + control.h / 2,
+                    icon,
+                    WHITE,
+                );
             }
         }
         canvas.panel(row.bar.x, row.bar.y, row.bar.w, row.bar.h, 2, LINE, LINE);
@@ -1015,13 +1042,7 @@ impl PreviewView {
         }
         let head = self.transport.playhead();
         canvas.panel(head.x, head.y, head.w, head.h, 1, WHITE, WHITE);
-        let stamp = |ms: u64| {
-            format!(
-                "{}:{:02}",
-                ms / 60_000,
-                (ms / 1_000) % 60
-            )
-        };
+        let stamp = |ms: u64| format!("{}:{:02}", ms / 60_000, (ms / 1_000) % 60);
         canvas.txt(
             row.bar.x,
             row.bar.bottom() + geometry().status_offset,
@@ -1219,11 +1240,9 @@ impl CachedPreviewFrame {
         self.before
             .len()
             .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(
-                self.after
-                    .as_ref()
-                    .map_or(0, |buf| buf.len().saturating_mul(std::mem::size_of::<u32>())),
-            )
+            .saturating_add(self.after.as_ref().map_or(0, |buf| {
+                buf.len().saturating_mul(std::mem::size_of::<u32>())
+            }))
     }
 
     /// Total bytes of this entry currently backed by live RAII R16 leases.
@@ -1231,11 +1250,7 @@ impl CachedPreviewFrame {
         self.before_lease
             .as_ref()
             .map_or(0, |l| l.bytes() as usize)
-            .saturating_add(
-                self.after_lease
-                    .as_ref()
-                    .map_or(0, |l| l.bytes() as usize),
-            )
+            .saturating_add(self.after_lease.as_ref().map_or(0, |l| l.bytes() as usize))
     }
 
     /// Bytes of this entry not yet covered by a live RAII R16 lease.
@@ -1247,10 +1262,7 @@ impl CachedPreviewFrame {
     /// held by this entry (uncapped in YOLO mode).
     pub fn ensure_leased(&mut self, unreserved_resident: usize) -> Result<(), String> {
         if self.before_lease.is_none() && !self.before.is_empty() {
-            let bytes = self
-                .before
-                .len()
-                .saturating_mul(std::mem::size_of::<u32>());
+            let bytes = self.before.len().saturating_mul(std::mem::size_of::<u32>());
             self.before_lease = Some(reserve_preview_memory(bytes, unreserved_resident)?);
         }
         if self.after_lease.is_none() {
@@ -1302,9 +1314,9 @@ impl PreviewFrameCache {
 
     /// Total bytes across all cached frames currently covered by live RAII R16 leases.
     pub fn leased_bytes(&self) -> usize {
-        self.entries
-            .iter()
-            .fold(0usize, |sum, entry| sum.saturating_add(entry.leased_bytes()))
+        self.entries.iter().fold(0usize, |sum, entry| {
+            sum.saturating_add(entry.leased_bytes())
+        })
     }
 
     /// Total bytes across all cached frames not covered by a live RAII R16 lease.
@@ -1367,9 +1379,8 @@ impl PreviewFrameCache {
         incoming_slots: usize,
     ) {
         while !self.entries.is_empty() {
-            let over_frames = max_frames.is_some_and(|limit| {
-                self.entries.len().saturating_add(incoming_slots) > limit
-            });
+            let over_frames = max_frames
+                .is_some_and(|limit| self.entries.len().saturating_add(incoming_slots) > limit);
             let over_bytes = max_bytes.is_some_and(|limit| {
                 (self.retained_bytes as u64).saturating_add(incoming_bytes as u64) > limit
             });
@@ -1429,9 +1440,9 @@ impl PreviewFrameCache {
         );
         let incoming = entry.retained_bytes();
         self.enforce_limits(max_frames, max_bytes, incoming, 1);
-        if max_bytes
-            .is_some_and(|limit| (self.retained_bytes as u64).saturating_add(incoming as u64) > limit)
-        {
+        if max_bytes.is_some_and(|limit| {
+            (self.retained_bytes as u64).saturating_add(incoming as u64) > limit
+        }) {
             return Err(entry);
         }
         self.retained_bytes = self.retained_bytes.saturating_add(incoming);
@@ -1491,9 +1502,7 @@ impl PreviewFrameCache {
         {
             return Some(exact);
         }
-        self.entries
-            .iter()
-            .min_by_key(|e| (e.ms - target_ms).abs())
+        self.entries.iter().min_by_key(|e| (e.ms - target_ms).abs())
     }
 }
 
@@ -1572,17 +1581,10 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         "fit" | "zoom" | "zoom_steps" | "pan_x" | "pan_y" => {
             matches!(action, "inspect" | "transform")
         }
-        "source_a"
-        | "source_b"
-        | "compare_mode"
-        | "compare_align"
-        | "split_ratio"
-        | "frame_a"
-        | "frame_b"
-        | "time_a_ms"
-        | "time_b_ms"
-        | "timecode_a"
-        | "timecode_b" => action == "compare",
+        "source_a" | "source_b" | "compare_mode" | "compare_align" | "split_ratio" | "frame_a"
+        | "frame_b" | "time_a_ms" | "time_b_ms" | "timecode_a" | "timecode_b" => {
+            action == "compare"
+        }
         "output" => matches!(action, "transform" | "compare"),
         _ => false,
     }
@@ -1593,7 +1595,10 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
 pub fn validate_request_fields(input: &Value) -> Result<(), String> {
     let action = field_text(input, "action", "inspect")?;
     let action = action.trim();
-    if !matches!(action, "inspect" | "transform" | "compare" | "guides" | "scopes") {
+    if !matches!(
+        action,
+        "inspect" | "transform" | "compare" | "guides" | "scopes"
+    ) {
         return Err(format!(
             "Unknown preview viewport action {action:?}: expected inspect, transform, compare, guides or scopes"
         ));
@@ -1647,7 +1652,11 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
         resampler: field_text(input, "resampler", "lanczos")?,
         tone_map: field_text(input, "tone_map", "auto")?,
         accelerator: field_text(input, "accelerator", "auto")?,
-        cache_max_frames: field_int(input, "cache_max_frames", DEFAULT_PREVIEW_CACHE_MAX_FRAMES as i64)?,
+        cache_max_frames: field_int(
+            input,
+            "cache_max_frames",
+            DEFAULT_PREVIEW_CACHE_MAX_FRAMES as i64,
+        )?,
         cache_max_bytes: field_int(input, "cache_max_bytes", 0)?,
         decode_chunk_bytes: field_int(
             input,
@@ -1713,7 +1722,14 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
     for key in ["pan_x", "pan_y", "zoom_steps"] {
         field_int(input, key, 0)?;
     }
-    for key in ["frame", "time_ms", "frame_a", "frame_b", "time_a_ms", "time_b_ms"] {
+    for key in [
+        "frame",
+        "time_ms",
+        "frame_a",
+        "frame_b",
+        "time_a_ms",
+        "time_b_ms",
+    ] {
         if input.get(key).is_some() {
             field_u64(input, key)?;
         }
@@ -1819,7 +1835,10 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
                     ml: None,
                 });
             }
-            if !found.iter().any(|a| a.device.kind == disc_os_ffi::accel::Kind::Gpu) {
+            if !found
+                .iter()
+                .any(|a| a.device.kind == disc_os_ffi::accel::Kind::Gpu)
+            {
                 let report = disc_os_ffi::compute::probe_gpu_only();
                 for d in report.devices {
                     let kind = if d.backend == "npu" {
@@ -1864,8 +1883,11 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
             }
         }
         found.sort_by(|a, b| {
-            (a.device.kind.label(), &a.device.name, &a.device.path)
-                .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+            (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
+                b.device.kind.label(),
+                &b.device.name,
+                &b.device.path,
+            ))
         });
         found
     });
@@ -2028,7 +2050,9 @@ fn row_bands_generic<E: Send, T: Send>(
         return (Vec::new(), 1);
     }
     let rows = slice.len() / stride;
-    let count = crate::media_pipeline::compute::pool_workers().min(rows).max(1);
+    let count = crate::media_pipeline::compute::pool_workers()
+        .min(rows)
+        .max(1);
     if count == 1 {
         return (vec![work(0, slice)], 1);
     }
@@ -2059,8 +2083,8 @@ fn apply_color_management_if_needed(
     display_peak_nits: f64,
 ) -> Result<Option<FrameData>, String> {
     let should_tone_map = picture.color.hdr && tone_map_mode != "none";
-    let should_convert_space = target_color_space != "source"
-        && target_color_space != picture.color.space;
+    let should_convert_space =
+        target_color_space != "source" && target_color_space != picture.color.space;
     if !should_tone_map && !should_convert_space {
         return Ok(None);
     }
@@ -2073,7 +2097,13 @@ fn apply_color_management_if_needed(
     let (target_space_name, target_transfer_name, target_settings) = match target_color_space {
         "bt2020" => (
             "bt2020",
-            if picture.color.transfer == "hlg" { "hlg" } else if picture.color.transfer == "pq" { "pq" } else { "bt709" },
+            if picture.color.transfer == "hlg" {
+                "hlg"
+            } else if picture.color.transfer == "pq" {
+                "pq"
+            } else {
+                "bt709"
+            },
             PictureSettings {
                 space: ColourSpace::WideGamut,
                 transfer: match picture.color.transfer.as_str() {
@@ -2196,7 +2226,8 @@ fn apply_color_management_owned(
     )? {
         Some(mut converted) => {
             converted.decode.workers = converted.decode.workers.max(picture.decode.workers);
-            converted.decode.peak_bytes = converted.decode.peak_bytes.max(picture.decode.peak_bytes);
+            converted.decode.peak_bytes =
+                converted.decode.peak_bytes.max(picture.decode.peak_bytes);
             if converted.decode.chunk_bytes.is_none() {
                 converted.decode.chunk_bytes = picture.decode.chunk_bytes;
             }
@@ -2210,7 +2241,13 @@ fn apply_color_management_owned(
 fn filter_weight(resampler: &str, x: f32) -> f32 {
     let ax = x.abs();
     match resampler {
-        "nearest" => if ax <= 0.5 { 1.0 } else { 0.0 },
+        "nearest" => {
+            if ax <= 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
         "bilinear" => (1.0 - ax).max(0.0),
         "bicubic" => {
             if ax < 1.0 {
@@ -2227,9 +2264,17 @@ fn filter_weight(resampler: &str, x: f32) -> f32 {
             // Lanczos-3
             if ax < 3.0 {
                 let pi = std::f32::consts::PI;
-                let s1 = if ax < 1e-4 { 1.0 } else { (pi * ax).sin() / (pi * ax) };
+                let s1 = if ax < 1e-4 {
+                    1.0
+                } else {
+                    (pi * ax).sin() / (pi * ax)
+                };
                 let t = ax / 3.0;
-                let s2 = if t < 1e-4 { 1.0 } else { (pi * t).sin() / (pi * t) };
+                let s2 = if t < 1e-4 {
+                    1.0
+                } else {
+                    (pi * t).sin() / (pi * t)
+                };
                 s1 * s2
             } else {
                 0.0
@@ -2261,8 +2306,8 @@ fn build_tap_plan(resampler: &str, src_len: usize, dst_len: usize) -> TapPlan {
         let mut indices = Vec::with_capacity(dst_len);
         let weights = vec![1.0f32; dst_len];
         for d in 0..dst_len {
-            let sx = ((d as u64) * (src_len as u64) / (dst_len.max(1) as u64))
-                .min(max_i as u64) as u32;
+            let sx =
+                ((d as u64) * (src_len as u64) / (dst_len.max(1) as u64)).min(max_i as u64) as u32;
             indices.push(sx);
         }
         return TapPlan {
@@ -2363,7 +2408,11 @@ fn resample_rgba16(
     // use a hardware upscale stage (2x or 4x) followed by exact separable SIMD refinement.
     let int_scale = if dw % sw == 0 && dh % sh == 0 && dw / sw == dh / sh {
         let s = dw / sw;
-        if (2..=4).contains(&s) { Some(s) } else { None }
+        if (2..=4).contains(&s) {
+            Some(s)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2452,7 +2501,9 @@ fn resample_rgba16(
             let chosen = match requested_accel {
                 "npu" => npu_dev.map(|d| (true, d)),
                 "gpu" => gpu_dev.map(|d| (false, d)),
-                _ => gpu_dev.map(|d| (false, d)).or_else(|| npu_dev.map(|d| (true, d))),
+                _ => gpu_dev
+                    .map(|d| (false, d))
+                    .or_else(|| npu_dev.map(|d| (true, d))),
             };
             if let Some((use_npu, device)) = chosen {
                 let stage_w = sw * scale;
@@ -2461,8 +2512,7 @@ fn resample_rgba16(
                 let stage_pixels = stage_w * stage_h;
                 let hw_working_bytes = (plane_pixels * 4 + stage_pixels * 4) * 4;
                 let hw_resident = hw_working_bytes + reported_pic_bytes;
-                if let Ok(_hw_lease) =
-                    reserve_preview_memory(hw_working_bytes, unreserved_resident)
+                if let Ok(_hw_lease) = reserve_preview_memory(hw_working_bytes, unreserved_resident)
                 {
                     let channels = if picture.has_alpha { 4 } else { 3 };
                     let mut planes_out: Vec<Vec<f32>> = Vec::with_capacity(channels);
@@ -2492,8 +2542,9 @@ fn resample_rgba16(
                                 planes_out.push(up);
                             }
                             Ok(_) => {
-                                hw_err =
-                                    Some("Accelerator returned malformed or non-finite tile".into());
+                                hw_err = Some(
+                                    "Accelerator returned malformed or non-finite tile".into(),
+                                );
                                 break;
                             }
                             Err(err) => {
@@ -2594,10 +2645,7 @@ fn resample_rgba16(
                         };
                         return Ok((final_out, receipt));
                     } else if let Some(reason) = hw_err {
-                        fallback = Some((
-                            if use_npu { "npu" } else { "gpu" }.to_owned(),
-                            reason,
-                        ));
+                        fallback = Some((if use_npu { "npu" } else { "gpu" }.to_owned(), reason));
                     }
                 } else {
                     fallback = Some((
@@ -2622,8 +2670,14 @@ fn resample_rgba16(
 
     // Runtime-dispatched multicore SIMD/CPU separable premultiplied-alpha resampling.
     let allow_simd = requested_accel != "cpu";
-    let (out_rgba16, (workers, extra_bytes)) =
-        resample_rgba16_cpu(picture, dst_w, dst_h, resampler, allow_simd, unreserved_resident)?;
+    let (out_rgba16, (workers, extra_bytes)) = resample_rgba16_cpu(
+        picture,
+        dst_w,
+        dst_h,
+        resampler,
+        allow_simd,
+        unreserved_resident,
+    )?;
     let total_resident = (reported_pic_bytes + extra_bytes) as u64;
     let receipt = make_cpu_receipt(
         requested_accel,
@@ -2783,9 +2837,11 @@ fn render_framed_rgba16(
     let scaled_bytes = scaled_rgba.len().saturating_mul(std::mem::size_of::<u16>());
     let mut out_rgba16 = reserve_u16_buffer(out_samples, pic_unreserved)?;
     let out_bytes = out_rgba16.len().saturating_mul(std::mem::size_of::<u16>());
-    receipt.resident_bytes = receipt
-        .resident_bytes
-        .max(pic_bytes.saturating_add(scaled_bytes).saturating_add(out_bytes) as u64);
+    receipt.resident_bytes = receipt.resident_bytes.max(
+        pic_bytes
+            .saturating_add(scaled_bytes)
+            .saturating_add(out_bytes) as u64,
+    );
 
     let allow_simd = requested_accel != "cpu";
     let scaled_w = rect.w.max(1) as usize;
@@ -3018,12 +3074,20 @@ fn compute_ssim_rgba16(a: &[u16], b: &[u16], width: usize, height: usize) -> f64
                 cov /= n;
                 let num = (2.0 * ma * mb + C1) * (2.0 * cov + C2);
                 let den = (ma * ma + mb * mb + C1) * (va + vb + C2);
-                sum += if den > 0.0 { (num / den).clamp(-1.0, 1.0) } else { 1.0 };
+                sum += if den > 0.0 {
+                    (num / den).clamp(-1.0, 1.0)
+                } else {
+                    1.0
+                };
                 blocks += 1;
             }
         }
     }
-    if blocks > 0 { sum / blocks as f64 } else { 1.0 }
+    if blocks > 0 {
+        sum / blocks as f64
+    } else {
+        1.0
+    }
 }
 
 /// Measure 16-bit & 8-bit comparison metrics via runtime-dispatched SIMD across
@@ -3140,7 +3204,12 @@ fn compare_and_compose(
                     }
                 }
             });
-            (before.width, before.height, (ratio * before.width as f64).round() as u32, out)
+            (
+                before.width,
+                before.height,
+                (ratio * before.width as f64).round() as u32,
+                out,
+            )
         }
         "overlay" => {
             let alpha_b = ratio.clamp(0.0, 1.0);
@@ -3159,12 +3228,18 @@ fn compare_and_compose(
                             dst[i + ch] = (f64::from(a_row[i + ch]) * alpha_a
                                 + f64::from(b_row[i + ch]) * alpha_b)
                                 .round()
-                                .clamp(0.0, 65_535.0) as u16;
+                                .clamp(0.0, 65_535.0)
+                                as u16;
                         }
                     }
                 }
             });
-            (before.width, before.height, (ratio * before.width as f64).round() as u32, out)
+            (
+                before.width,
+                before.height,
+                (ratio * before.width as f64).round() as u32,
+                out,
+            )
         }
         _ => {
             let wipe = mode == "wipe";
@@ -3304,7 +3379,9 @@ fn field_u64(input: &Value, key: &str) -> Result<u64, String> {
             .trim()
             .parse::<u64>()
             .map_err(|_| format!("The {key} must be a non-negative whole number, got {text:?}")),
-        Some(other) => Err(format!("The {key} must be a non-negative whole number, got {other}")),
+        Some(other) => Err(format!(
+            "The {key} must be a non-negative whole number, got {other}"
+        )),
         None => Err(format!("The {key} is required")),
     }
 }
@@ -3476,7 +3553,12 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let selector = selector_from_input(input, "frame", "time_ms", "timecode")?;
     let decode_chunk = Some(settings.decode_chunk_bytes as usize);
     let picture = match &source {
-        Some(path) => Some(read_source_frame_with_chunk(path, &selector, 0, decode_chunk)?),
+        Some(path) => Some(read_source_frame_with_chunk(
+            path,
+            &selector,
+            0,
+            decode_chunk,
+        )?),
         None => None,
     };
     let area = viewport_area(input, picture.as_ref(), "inspect")?;
@@ -3778,18 +3860,10 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutp
     let raw_after_w = raw_after.width;
     let raw_after_h = raw_after.height;
     let raw_after_media = raw_after.media.to_json();
-    let before_managed = apply_color_management_owned(
-        raw_before,
-        &settings.tone_map,
-        &target_cs,
-        display_peak,
-    )?;
-    let after_managed = apply_color_management_owned(
-        raw_after,
-        &settings.tone_map,
-        &target_cs,
-        display_peak,
-    )?;
+    let before_managed =
+        apply_color_management_owned(raw_before, &settings.tone_map, &target_cs, display_peak)?;
+    let after_managed =
+        apply_color_management_owned(raw_after, &settings.tone_map, &target_cs, display_peak)?;
 
     let align = field_text(input, "compare_align", "strict")?;
     let (before_aligned, after_aligned) = if before_managed.width == after_managed.width
@@ -4009,7 +4083,10 @@ pub fn operation_with_frame(input: &Value) -> Result<(Value, Option<FrameData>),
 pub fn operation_with_views(input: &Value) -> Result<PreviewOperationOutput, String> {
     let action = field_text(input, "action", "inspect")?;
     let action = action.trim();
-    if !matches!(action, "inspect" | "transform" | "compare" | "guides" | "scopes") {
+    if !matches!(
+        action,
+        "inspect" | "transform" | "compare" | "guides" | "scopes"
+    ) {
         return Err(format!(
             "Unknown preview viewport action {action:?}: expected inspect, transform, compare, guides or scopes"
         ));
@@ -4040,7 +4117,13 @@ pub fn operation_with_views(input: &Value) -> Result<PreviewOperationOutput, Str
         let out_depth = match depth_pref.as_str() {
             "16" => 16u8,
             "8" => 8u8,
-            _ => if picture.bit_depth > 8 { 16 } else { 8 },
+            _ => {
+                if picture.bit_depth > 8 {
+                    16
+                } else {
+                    8
+                }
+            }
         };
         let written_fmt = write_output_frame(&path, picture, out_depth)?;
         out.receipt["output"] = json!(path);
@@ -4066,12 +4149,20 @@ mod tests {
     fn matte_and_pan_rectangles_stay_inside_their_pixel_bounds() {
         for (width, height) in [(1, 1), (7, 5), (5, 11), (1280, 720), (720, 480)] {
             let g = guides_for(width, height);
-            for r in [g.title_safe, g.action_safe, g.matte_four_by_three, g.matte_sixteen_by_nine] {
+            for r in [
+                g.title_safe,
+                g.action_safe,
+                g.matte_four_by_three,
+                g.matte_sixteen_by_nine,
+            ] {
                 assert!(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
                 assert!(r.right() <= width as i32 && r.bottom() <= height as i32);
             }
         }
-        assert_eq!(guides_for(720, 480).matte_sixteen_by_nine, Rect::new(0, 37, 720, 405));
+        assert_eq!(
+            guides_for(720, 480).matte_sixteen_by_nine,
+            Rect::new(0, 37, 720, 405)
+        );
         for shift in [i32::MIN, i32::MAX] {
             let request = json!({"width":7, "height":5, "fit":"actual", "zoom":200,
                 "pan_x":shift,"pan_y":shift});
@@ -4277,7 +4368,11 @@ mod tests {
 
     #[test]
     fn transport_scrub_maps_the_bar_and_drags() {
-        let mut t = Transport::new(Cadence::from_parts(24, 1), 1_000, Rect::new(100, 50, 480, 6));
+        let mut t = Transport::new(
+            Cadence::from_parts(24, 1),
+            1_000,
+            Rect::new(100, 50, 480, 6),
+        );
         assert_eq!(t.position_at(100), Position { frame: 0, ms: 0 });
         assert_eq!(t.position_at(340), Position { frame: 12, ms: 500 });
         assert_eq!(t.position_at(580), Position { frame: 23, ms: 959 });
@@ -4416,14 +4511,23 @@ mod tests {
         let row = view.row(&c);
         view.transport.bar = row.bar;
         assert!(view.press(&c, 10, 10).is_none());
-        assert_eq!(view.press(&c, row.back.x + 4, row.back.y + 4), Some(Control::StepBack));
+        assert_eq!(
+            view.press(&c, row.back.x + 4, row.back.y + 4),
+            Some(Control::StepBack)
+        );
         assert_eq!(view.transport.position.frame, 0);
-        assert_eq!(view.press(&c, row.forward.x + 4, row.forward.y + 4), Some(Control::StepForward));
+        assert_eq!(
+            view.press(&c, row.forward.x + 4, row.forward.y + 4),
+            Some(Control::StepForward)
+        );
         assert_eq!(view.transport.position.frame, 1);
         let mid = row.bar.x + row.bar.w / 2;
         assert_eq!(view.press(&c, mid, row.bar.y + 3), Some(Control::Scrub));
         assert_eq!(view.transport.position.frame, 12);
-        assert_eq!(view.drag(&c, row.bar.x, row.bar.y + 3), Some(Control::Scrub));
+        assert_eq!(
+            view.drag(&c, row.bar.x, row.bar.y + 3),
+            Some(Control::Scrub)
+        );
         assert_eq!(view.transport.position.frame, 0);
         assert_eq!(view.release(), Some(Control::Scrub));
         assert!(view.release().is_none());
@@ -4432,8 +4536,14 @@ mod tests {
         view.comparison.toggle();
         let placement = view.place(&c);
         let handle = view.comparison.handle(placement.rect);
-        assert_eq!(view.press(&c, handle.x + 2, handle.y + 2), Some(Control::Split));
-        assert_eq!(view.drag(&c, placement.rect.x + 100, placement.rect.y + 2), Some(Control::Split));
+        assert_eq!(
+            view.press(&c, handle.x + 2, handle.y + 2),
+            Some(Control::Split)
+        );
+        assert_eq!(
+            view.drag(&c, placement.rect.x + 100, placement.rect.y + 2),
+            Some(Control::Split)
+        );
         assert!((view.comparison.divider - 100.0 / 640.0).abs() < 1e-9);
         assert_eq!(view.release(), Some(Control::Split));
     }
@@ -4484,11 +4594,11 @@ mod tests {
                 / 100.0
         );
         // The controls are the declaration's, in the order it declares them.
-        let declared: Vec<&str> = controls()
-            .iter()
-            .map(|spec| spec.command)
-            .collect();
-        assert_eq!(declared, vec!["step_back", "scrub", "step_forward", "compare_split"]);
+        let declared: Vec<&str> = controls().iter().map(|spec| spec.command).collect();
+        assert_eq!(
+            declared,
+            vec!["step_back", "scrub", "step_forward", "compare_split"]
+        );
         for spec in controls() {
             assert!(!spec.label.is_empty());
             assert!(spec.width >= geometry.pointer_target || spec.anchor == Anchor::Fill);
@@ -4553,7 +4663,10 @@ mod tests {
         .unwrap();
         // 1:1 identity + explicit GPU request must record fallback reason.
         let (_, rec_id) = resample_rgba16(&img, 16, 16, "lanczos3", "gpu", 0).unwrap();
-        assert!(rec_id.fallback.is_some(), "1:1 GPU fallback must be populated");
+        assert!(
+            rec_id.fallback.is_some(),
+            "1:1 GPU fallback must be populated"
+        );
         // Integer 2x nearest + explicit NPU request must record fallback reason.
         let (_, rec_near) = resample_rgba16(&img, 32, 32, "nearest", "npu", 0).unwrap();
         assert!(
@@ -4672,10 +4785,8 @@ mod tests {
     fn inspect_reports_actual_memory_and_multicore_workers_and_try_push_moves_without_cloning() {
         use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
 
-        let tmp = std::env::temp_dir().join(format!(
-            "disc_pv_inspect_workers_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("disc_pv_inspect_workers_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let ppm_path = tmp.join("sample.ppm");
         let w = 128u32;
@@ -4697,7 +4808,8 @@ mod tests {
         let expected_bytes = (pixels * 11) as u64; // RGBA16 (8B/px) + RGB8 (3B/px)
         let reported_bytes = report["execution"]["resident_bytes"].as_u64().unwrap();
         assert_eq!(
-            reported_bytes, expected_bytes,
+            reported_bytes,
+            expected_bytes,
             "inspect must report actual RGBA16+RGB resident bytes (not RGBA16-only {})",
             pixels * 8
         );

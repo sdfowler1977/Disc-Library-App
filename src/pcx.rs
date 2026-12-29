@@ -222,7 +222,9 @@ pub fn probe_header(bytes: &[u8]) -> Result<HeaderInfo, String> {
     }
     let version = bytes[1];
     if !KNOWN_VERSIONS.contains(&version) {
-        return Err(format!("the file carries the unknown PCX version {version}"));
+        return Err(format!(
+            "the file carries the unknown PCX version {version}"
+        ));
     }
     let compression = match bytes[2] {
         0 => Compression::None,
@@ -382,9 +384,14 @@ pub fn encode(
         }
     };
 
-    let reserve_len = HEADER_BYTES
-        .saturating_add(data.len())
-        .saturating_add(if palette.is_some() { PALETTE_BYTES + 1 } else { 0 });
+    let reserve_len =
+        HEADER_BYTES
+            .saturating_add(data.len())
+            .saturating_add(if palette.is_some() {
+                PALETTE_BYTES + 1
+            } else {
+                0
+            });
     let mut bytes = Vec::new();
     bytes
         .try_reserve(reserve_len)
@@ -496,10 +503,7 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
         .and_then(|v| v.checked_add(alpha_bytes))
         .ok_or_else(|| "the picture buffer size overflows".to_owned())?;
 
-    let _lease = crate::memory_budget::reserve_host_memory(
-        working_bytes as u64,
-        resident as u64,
-    )?;
+    let _lease = crate::memory_budget::reserve_host_memory(working_bytes as u64, resident as u64)?;
 
     let data = &bytes[HEADER_BYTES..data_end];
     match info.compression {
@@ -810,11 +814,7 @@ fn quantise(rgb: &[u8]) -> Quantised {
 
 /// The three colour samples of a packed colour.
 fn colour_bytes(colour: u32) -> [u8; 3] {
-    [
-        (colour >> 16) as u8,
-        (colour >> 8) as u8,
-        colour as u8,
-    ]
+    [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8]
 }
 
 /// The colour of one channel of a packed colour.
@@ -876,7 +876,8 @@ mod tests {
     #[test]
     fn a_true_colour_picture_survives_the_trip() {
         let image = picture(7, 5);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
         assert!(encoded.exact);
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgb24);
@@ -889,7 +890,8 @@ mod tests {
     #[test]
     fn an_uncompressed_picture_survives_the_trip() {
         let image = picture(4, 4);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::None).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::None).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.compression, Compression::None);
         assert_eq!(decoded.image.rgb, image.rgb);
@@ -899,7 +901,8 @@ mod tests {
     fn a_paletted_picture_keeps_every_colour_it_has() {
         let rgb = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
         let image = Image::new(3, 1, rgb.clone(), None).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
         assert!(encoded.exact, "three colours fit in the palette");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Palette8);
@@ -912,8 +915,12 @@ mod tests {
             .flat_map(|colour| [(colour % 256) as u8, (colour / 256) as u8, 0x10])
             .collect();
         let image = Image::new(300, 1, rgb, None).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
-        assert!(!encoded.exact, "three hundred colours do not fit in the palette");
+        let encoded =
+            encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
+        assert!(
+            !encoded.exact,
+            "three hundred colours do not fit in the palette"
+        );
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.image.width, 300);
         assert_eq!(decoded.image.height, 1);
@@ -924,7 +931,8 @@ mod tests {
         let rgb = vec![1, 2, 3, 4, 5, 6];
         let alpha = vec![7, 8];
         let image = Image::new(2, 1, rgb, Some(alpha)).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgba32);
         assert_eq!(decoded.image.alpha, Some(vec![7, 8]));
@@ -934,7 +942,8 @@ mod tests {
     #[test]
     fn a_picture_without_an_alpha_plane_is_written_opaque() {
         let image = picture(2, 2);
-        let encoded = encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.image.alpha, Some(vec![255; 4]));
     }
@@ -957,7 +966,8 @@ mod tests {
     #[test]
     fn a_truncated_file_is_refused() {
         let image = picture(4, 4);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
         let cut = &encoded.bytes[..encoded.bytes.len() - 4];
         assert!(decode(cut).is_err(), "a truncated file is refused");
     }
@@ -1037,7 +1047,16 @@ mod tests {
         // plane 1 (bit 1): 0,0,1,1 -> 0b0011_0000
         // plane 2 (bit 2): 0,1,0,1 -> 0b0101_0000
         // plane 3 (bit 3): 0,0,1,1 -> 0b0011_0000
-        let ega_raw = [0b0101_0000u8, 0, 0b0011_0000, 0, 0b0101_0000, 0, 0b0011_0000, 0];
+        let ega_raw = [
+            0b0101_0000u8,
+            0,
+            0b0011_0000,
+            0,
+            0b0101_0000,
+            0,
+            0b0011_0000,
+            0,
+        ];
         let ega_bytes = build_low_bit_pcx(5, Compression::Rle, 1, 4, 4, 1, 2, Some(&pal), &ega_raw);
         assert!(looks_like_pcx(&ega_bytes));
         let decoded = decode(&ega_bytes).expect("1-bit 4-plane EGA PCX decodes");
@@ -1097,7 +1116,10 @@ mod tests {
         let image = Image::new(3, 1, rgb.clone(), None).expect("picture built");
         for compression in [Compression::Rle, Compression::None] {
             let encoded = encode(&image, PixelFormat::Palette8, compression).expect("encode works");
-            assert_eq!(encoded.bytes[1], 5, "Palette8 with 256-colour palette must write version 5");
+            assert_eq!(
+                encoded.bytes[1], 5,
+                "Palette8 with 256-colour palette must write version 5"
+            );
             let marker_at = encoded.bytes.len() - PALETTE_BYTES - 1;
             assert_eq!(encoded.bytes[marker_at], PALETTE_MARKER);
             let decoded = decode(&encoded.bytes).expect("decode works");
@@ -1139,7 +1161,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(at, data.len(), "RLE stream consumed cleanly with no trailing bytes");
+            assert_eq!(
+                at,
+                data.len(),
+                "RLE stream consumed cleanly with no trailing bytes"
+            );
         }
 
         // A crafted PCX whose single RLE run crosses a scanline boundary is refused.
@@ -1186,12 +1212,32 @@ mod tests {
     fn dropping_non_opaque_alpha_reports_exact_false() {
         let rgb = vec![10, 20, 30, 40, 50, 60];
         let transparent = Image::new(2, 1, rgb.clone(), Some(vec![128, 255])).unwrap();
-        assert!(!encode(&transparent, PixelFormat::Rgb24, Compression::Rle).unwrap().exact);
-        assert!(!encode(&transparent, PixelFormat::Palette8, Compression::Rle).unwrap().exact);
-        assert!(encode(&transparent, PixelFormat::Rgba32, Compression::Rle).unwrap().exact);
+        assert!(
+            !encode(&transparent, PixelFormat::Rgb24, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            !encode(&transparent, PixelFormat::Palette8, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            encode(&transparent, PixelFormat::Rgba32, Compression::Rle)
+                .unwrap()
+                .exact
+        );
 
         let opaque = Image::new(2, 1, rgb, Some(vec![255, 255])).unwrap();
-        assert!(encode(&opaque, PixelFormat::Rgb24, Compression::Rle).unwrap().exact);
-        assert!(encode(&opaque, PixelFormat::Palette8, Compression::Rle).unwrap().exact);
+        assert!(
+            encode(&opaque, PixelFormat::Rgb24, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            encode(&opaque, PixelFormat::Palette8, Compression::Rle)
+                .unwrap()
+                .exact
+        );
     }
 }

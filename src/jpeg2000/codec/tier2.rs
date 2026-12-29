@@ -383,11 +383,7 @@ pub fn write_segment_length(
     len: usize,
     num_passes: usize,
 ) {
-    let min_bits = if len == 0 {
-        1
-    } else {
-        floor_log2(len) + 1
-    };
+    let min_bits = if len == 0 { 1 } else { floor_log2(len) + 1 };
     let base_bits = *lblock + floor_log2(num_passes);
     let inc = min_bits.saturating_sub(base_bits);
     for _ in 0..inc {
@@ -680,11 +676,7 @@ mod tests {
 
     #[test]
     fn tag_tree_round_trips_grid() {
-        let vals = [
-            [3u32, 1, 4, 1],
-            [5, 9, 2, 6],
-            [0, 3, 5, 8],
-        ];
+        let vals = [[3u32, 1, 4, 1], [5, 9, 2, 6], [0, 3, 5, 8]];
         let mut enc = TagTree::new(4, 3);
         for y in 0..3 {
             for x in 0..4 {

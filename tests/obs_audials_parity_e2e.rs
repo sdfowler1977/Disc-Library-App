@@ -27,7 +27,7 @@ use disc_library::audio_track_splitter::tags::TrackTags;
 use disc_library::media_hub::{
     audiobook_operation, podcast_operation, radio_operation, RadioRecordRequest,
 };
-use disc_library::settings_registry::{SettingsRegistry, SettingValue};
+use disc_library::settings_registry::{SettingValue, SettingsRegistry};
 use disc_library::streaming_outputs::{
     FanOutManager, FileNameTemplate, Frame, FrameSink, ReconnectController, ReconnectPolicy,
     StreamProtocol, StreamTarget, TargetSettings, TemplateContext,
@@ -213,9 +213,16 @@ fn audials_radio_catalog_icy_recording_song_split_ad_filter_wishlist_parallel_an
 
     assert_eq!(rec["station_name"], "Live Jazz Studio");
     assert_eq!(rec["metaint"], 256);
-    assert_eq!(rec["skipped_ads"], 1, "Commercial break must be filtered out: {rec}");
+    assert_eq!(
+        rec["skipped_ads"], 1,
+        "Commercial break must be filtered out: {rec}"
+    );
     let tracks = rec["tracks"].as_array().unwrap();
-    assert_eq!(tracks.len(), 2, "Expected 2 split songs (ad filtered): {rec}");
+    assert_eq!(
+        tracks.len(),
+        2,
+        "Expected 2 split songs (ad filtered): {rec}"
+    );
     assert!(tracks[0]["wishlist_matched"].as_bool().unwrap());
     let first_bytes = fs::read(tracks[0]["path"].as_str().unwrap()).unwrap();
     assert!(
@@ -319,7 +326,9 @@ fn audials_podcast_subscribe_refresh_search_download_convert_and_scheduled_sync(
     let rss_clone = rss_xml.clone();
     thread::spawn(move || {
         for _ in 0..8 {
-            let Ok((mut conn, _)) = listener.accept() else { break };
+            let Ok((mut conn, _)) = listener.accept() else {
+                break;
+            };
             let mut buf = [0u8; 1024];
             let n = conn.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
@@ -379,7 +388,10 @@ fn audials_podcast_subscribe_refresh_search_download_convert_and_scheduled_sync(
     assert!(dl["downloaded"].as_bool().unwrap());
     assert_eq!(dl["chapters"], 2);
     let m4b_bytes = fs::read(dl["path"].as_str().unwrap()).unwrap();
-    assert!(m4b_bytes.windows(4).any(|w| w == b"chpl"), "Downloaded M4B must carry Podlove chapters");
+    assert!(
+        m4b_bytes.windows(4).any(|w| w == b"chpl"),
+        "Downloaded M4B must carry Podlove chapters"
+    );
 
     // 4. Scheduled sync automatically downloads remaining episode (ep-01) as FLAC!
     let sync = podcast_operation(&json!({
@@ -392,7 +404,10 @@ fn audials_podcast_subscribe_refresh_search_download_convert_and_scheduled_sync(
     assert_eq!(sync["downloaded_count"], 1);
     let flac_path = sync["downloads"][0]["path"].as_str().unwrap();
     let flac_bytes = fs::read(flac_path).unwrap();
-    assert!(flac_bytes.starts_with(b"fLaC"), "Scheduled podcast sync must transcode to valid FLAC");
+    assert!(
+        flac_bytes.starts_with(b"fLaC"),
+        "Scheduled podcast sync must transcode to valid FLAC"
+    );
 }
 
 #[test]
@@ -423,7 +438,10 @@ fn audials_audiobook_chapter_detection_split_and_m4b_packaging() {
         "min_silence_seconds": 1.2
     }))
     .unwrap();
-    assert_eq!(analyzed["chapter_count"], 3, "Expected 3 detected chapters: {analyzed}");
+    assert_eq!(
+        analyzed["chapter_count"], 3,
+        "Expected 3 detected chapters: {analyzed}"
+    );
 
     // 2. Split into numbered FLAC chapter files.
     let split_dir = dir.0.join("chapters_flac");
@@ -476,13 +494,22 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
         ("video.output_height", SettingValue::Int(1080)),
         ("video.fps_num", SettingValue::Int(60)),
         ("video.fps_den", SettingValue::Int(1)),
-        ("video.downscale_filter", SettingValue::Text("lanczos".into())),
+        (
+            "video.downscale_filter",
+            SettingValue::Text("lanczos".into()),
+        ),
         ("video.transition_kind", SettingValue::Text("fade".into())),
         ("video.transition_duration_ms", SettingValue::Int(300)),
         // Output Modes, Rate Controls (CBR/VBR 1-Pass/VBR 2-Pass/CRF/CQP/Lossless), Codecs
         ("output.container", SettingValue::Text("hybrid_mp4".into())),
-        ("output.video_encoder", SettingValue::Text("prores_hq".into())),
-        ("output.rate_control", SettingValue::Text("vbr_2pass".into())),
+        (
+            "output.video_encoder",
+            SettingValue::Text("prores_hq".into()),
+        ),
+        (
+            "output.rate_control",
+            SettingValue::Text("vbr_2pass".into()),
+        ),
         ("output.multipass", SettingValue::Text("two_pass".into())),
         ("output.video_bitrate_kbps", SettingValue::Int(20_000)),
         ("output.video_max_bitrate_kbps", SettingValue::Int(30_000)),
@@ -510,14 +537,20 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
         ("hotkeys.enabled", SettingValue::Bool(true)),
         ("output_projector.always_on_top", SettingValue::Bool(true)),
         ("recording.pause_enabled", SettingValue::Bool(true)),
-        ("recording.chapter_markers_enabled", SettingValue::Bool(true)),
+        (
+            "recording.chapter_markers_enabled",
+            SettingValue::Bool(true),
+        ),
         // Audials One: Radio, Podcast, Audiobook, Ad Auto-Skip, Audio Track Splitter
         ("capture.auto_skip_ads", SettingValue::Bool(true)),
         ("radio.split_songs", SettingValue::Bool(true)),
         ("radio.skip_ads", SettingValue::Bool(true)),
         ("podcast.auto_download", SettingValue::Bool(true)),
         ("audiobook.output_format", SettingValue::Text("m4b".into())),
-        ("audio_track_splitter.detect_fades", SettingValue::Bool(true)),
+        (
+            "audio_track_splitter.detect_fades",
+            SettingValue::Bool(true),
+        ),
     ];
     for (key, val) in required_keys {
         reg.set_user(key, val.clone())
@@ -625,7 +658,9 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
             target_cfg,
         )
         .unwrap();
-        fanout.add_target(target, Box::new(CountingSink(0))).unwrap();
+        fanout
+            .add_target(target, Box::new(CountingSink(0)))
+            .unwrap();
     }
     assert_eq!(fanout.targets().len(), 4);
     let tmpl = FileNameTemplate::parse("{date}_{scene}_{title}.{ext}").unwrap();
@@ -644,8 +679,14 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
     // 5. CLI & Live MCP server expose radio_hub, podcast_hub, audiobook_hub end-to-end.
     let bin = env!("CARGO_BIN_EXE_disc-library");
     for (flag, arg) in [
-        ("--radio-hub", json!({"action": "status", "data_dir": data}).to_string()),
-        ("--podcast-hub", json!({"action": "status", "data_dir": data}).to_string()),
+        (
+            "--radio-hub",
+            json!({"action": "status", "data_dir": data}).to_string(),
+        ),
+        (
+            "--podcast-hub",
+            json!({"action": "status", "data_dir": data}).to_string(),
+        ),
         ("--audiobook-hub", json!({"action": "status"}).to_string()),
     ] {
         let out = Command::new(bin)
@@ -666,7 +707,11 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
     let mut rows = [""; 11];
     rows[9] = "true";
     fs::write(data.join("settings"), rows.join("\n")).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let mut server = ServerGuard(
         Command::new(bin)
             .env("DISC_LIBRARY_DATA", &data)
@@ -683,7 +728,8 @@ fn obs_studio_feature_parity_matrix_is_exposed_tunable_and_wired_live() {
     let addr = format!("127.0.0.1:{port}");
 
     let call_mcp = |method: &str, params: Value| -> Value {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let body =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
         let mut s = TcpStream::connect(&addr).unwrap();
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

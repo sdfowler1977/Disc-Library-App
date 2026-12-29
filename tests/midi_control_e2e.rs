@@ -19,8 +19,7 @@ use std::{
 /// pad, a knob and a program change on the first channel and a second pad
 /// on the second channel.
 fn recording() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/midi/control-surface-session.mid")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/midi/control-surface-session.mid")
 }
 
 struct Workspace(PathBuf);
@@ -130,9 +129,15 @@ impl Serve {
             stderr_log,
         };
         let mut address = String::new();
-        BufReader::new(server.child.stdout.take().expect("the server prints its address"))
-            .read_line(&mut address)
-            .expect("the address line is read");
+        BufReader::new(
+            server
+                .child
+                .stdout
+                .take()
+                .expect("the server prints its address"),
+        )
+        .read_line(&mut address)
+        .expect("the address line is read");
         assert!(
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
@@ -148,8 +153,8 @@ impl Serve {
     }
 
     fn rpc(&self, route: &str, method: &str, params: Value) -> Value {
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-            .to_string();
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
@@ -216,7 +221,10 @@ fn a_bound_trigger_fires_its_action_when_the_recorded_session_is_replayed() {
     // itself.
     assert_eq!(bound["profile"], "Live", "{bound}");
     assert_eq!(bound["binding"]["trigger"], "note:36", "{bound}");
-    assert_eq!(bound["binding"]["action"]["kind"], "toggle_recording", "{bound}");
+    assert_eq!(
+        bound["binding"]["action"]["kind"], "toggle_recording",
+        "{bound}"
+    );
 
     let replay = control(
         &data,
@@ -246,7 +254,10 @@ fn a_pad_can_drive_a_library_action() {
         "bind",
         json!({"profile": "Live", "trigger": "note:40@2", "target": "library_report"}),
     );
-    assert_eq!(bound["binding"]["action"]["kind"], "library_report", "{bound}");
+    assert_eq!(
+        bound["binding"]["action"]["kind"], "library_report",
+        "{bound}"
+    );
 
     let replay = control(
         &data,
@@ -309,7 +320,10 @@ fn learn_binds_the_next_message_the_surface_sends() {
     // The learned trigger carries the channel the surface sent the note on,
     // so a pad on another channel stays its own binding.
     assert_eq!(bindings[0]["trigger"], "note:74@1", "{learned}");
-    assert_eq!(bindings[0]["action"]["kind"], "toggle_source_mute", "{learned}");
+    assert_eq!(
+        bindings[0]["action"]["kind"], "toggle_source_mute",
+        "{learned}"
+    );
 
     // The learned binding now fires the action it was learned for.
     let replay = control(&data, "run", json!({"bytes": "144,74,120"}));
@@ -329,10 +343,17 @@ fn a_binding_can_be_removed_and_a_learn_can_be_cancelled() {
         "bind",
         json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
     );
-    control(&data, "unbind", json!({"profile": "Live", "trigger": "note:36"}));
+    control(
+        &data,
+        "unbind",
+        json!({"profile": "Live", "trigger": "note:36"}),
+    );
     let replay = control(&data, "run", json!({"bytes": "144,36,100"}));
     assert!(
-        replay["fired"].as_array().expect("the fired actions").is_empty(),
+        replay["fired"]
+            .as_array()
+            .expect("the fired actions")
+            .is_empty(),
         "{replay}"
     );
 
@@ -345,7 +366,10 @@ fn a_binding_can_be_removed_and_a_learn_can_be_cancelled() {
     assert_eq!(cancelled["cancelled"], true, "{cancelled}");
     let after = control(&data, "run", json!({"bytes": "144,36,100"}));
     assert!(
-        after["learned"].as_array().expect("the learned bindings").is_empty(),
+        after["learned"]
+            .as_array()
+            .expect("the learned bindings")
+            .is_empty(),
         "{after}"
     );
 }
@@ -410,7 +434,10 @@ fn the_feedback_switch_reaches_the_surface() {
     control(&data, "feedback", json!({"enabled": false}));
     let dark = control(&data, "run", json!({"bytes": "144,36,100"}));
     assert!(
-        dark["feedback"].as_array().expect("the feedback bytes").is_empty(),
+        dark["feedback"]
+            .as_array()
+            .expect("the feedback bytes")
+            .is_empty(),
         "{dark}"
     );
 }
@@ -451,11 +478,7 @@ fn the_mapping_refuses_a_binding_it_cannot_honour() {
     );
     assert!(error.contains("fly_a_kite"), "{error}");
 
-    let missing = control_error(
-        &data,
-        "profile_activate",
-        json!({"name": "Nowhere"}),
-    );
+    let missing = control_error(&data, "profile_activate", json!({"name": "Nowhere"}));
     assert!(missing.contains("Nowhere"), "{missing}");
 }
 
@@ -475,10 +498,7 @@ fn the_served_surface_carries_the_operation() {
     assert!(names.contains(&"midi_control"), "{tools:?}");
 
     control(&data, "profile_save", json!({"name": "Live"}));
-    let answer = server.call(
-        "midi_control",
-        json!({"action": "profiles"}),
-    );
+    let answer = server.call("midi_control", json!({"action": "profiles"}));
     assert_eq!(answer["isError"], false, "{answer}");
     let structured = &answer["structuredContent"];
     let listed: Vec<&str> = structured["profiles"]
@@ -526,7 +546,10 @@ fn the_registry_carries_the_operation_and_its_settings() {
         .expect("the feedback switch is registered");
     assert_eq!(feedback.kind, settings_registry::ValueType::Bool);
     assert_eq!(feedback.rule, settings_registry::Rule::Boolean);
-    assert_eq!(feedback.default, settings_registry::SettingValue::Bool(true));
+    assert_eq!(
+        feedback.default,
+        settings_registry::SettingValue::Bool(true)
+    );
 }
 
 #[test]
@@ -549,7 +572,10 @@ fn the_saved_mapping_is_a_named_document_the_product_owns() {
     let profiles = saved["profiles"].as_array().expect("the profile list");
     assert_eq!(profiles.len(), 1, "{saved}");
     assert_eq!(
-        profiles[0]["bindings"].as_array().expect("the bindings").len(),
+        profiles[0]["bindings"]
+            .as_array()
+            .expect("the bindings")
+            .len(),
         1
     );
     // The port the surface sends from is a setting the host owns, so a
@@ -627,11 +653,7 @@ fn zero_data_system_status_and_song_triggers_work_end_to_end() {
     assert_eq!(fired[2]["trigger"], "sys:song_select=7");
 
     // Non-matching song position / song select values must not fire.
-    let miss = control(
-        &data,
-        "run",
-        json!({"bytes": [0xF2, 0x00, 0x00, 0xF3, 0]}),
-    );
+    let miss = control(&data, "run", json!({"bytes": [0xF2, 0x00, 0x00, 0xF3, 0]}));
     assert!(miss["fired"].as_array().unwrap().is_empty(), "{miss}");
 }
 
@@ -695,15 +717,11 @@ fn recorded_fixture_is_valid_format_one_and_running_status_multitrack_smf_replay
     smf.extend_from_slice(&96u16.to_be_bytes());
     // Track 0: note 36 at tick 48, running-status note 37 at tick 96
     let t0: Vec<u8> = vec![
-        0x30, 0x90, 36, 100,
-        0x30, 37, 100, // running status!
+        0x30, 0x90, 36, 100, 0x30, 37, 100, // running status!
         0x00, 0xFF, 0x2F, 0x00,
     ];
     // Track 1: CC 74 at tick 24 (earlier than track 0's tick 48!)
-    let t1: Vec<u8> = vec![
-        0x18, 0xB0, 74, 127,
-        0x00, 0xFF, 0x2F, 0x00,
-    ];
+    let t1: Vec<u8> = vec![0x18, 0xB0, 74, 127, 0x00, 0xFF, 0x2F, 0x00];
     for track in [&t0, &t1] {
         smf.extend_from_slice(b"MTrk");
         smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
@@ -712,11 +730,27 @@ fn recorded_fixture_is_valid_format_one_and_running_status_multitrack_smf_replay
     fs::write(&midi_path, &smf).expect("write multi-track SMF");
 
     control(&data, "profile_save", json!({"name": "Live"}));
-    control(&data, "bind", json!({"profile": "Live", "trigger": "cc:74", "target": "toggle_streaming"}));
-    control(&data, "bind", json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}));
-    control(&data, "bind", json!({"profile": "Live", "trigger": "note:37", "target": "toggle_source_mute"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "cc:74", "target": "toggle_streaming"}),
+    );
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:37", "target": "toggle_source_mute"}),
+    );
 
-    let replay = control(&data, "run", json!({"path": midi_path.display().to_string()}));
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": midi_path.display().to_string()}),
+    );
     let kinds: Vec<&str> = replay["fired"]
         .as_array()
         .expect("fired")
@@ -765,7 +799,10 @@ fn windows_device_names_and_mcp_strict_midi_contract_work_end_to_end() {
         json!({"action": "run", "bytes": [144, 36, 100]}),
     );
     assert_eq!(ran["isError"], false, "{ran}");
-    assert_eq!(ran["structuredContent"]["fired"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ran["structuredContent"]["fired"].as_array().unwrap().len(),
+        1
+    );
 
     // Unknown key must be rejected by the strict MCP schema.
     let bad = server.call(
@@ -1002,7 +1039,10 @@ fn runtime_midi_timings_are_configurable_over_cli_settings_and_mcp_on_real_smf()
         "learn_start",
         json!({"profile": "Live", "target": "toggle_streaming", "learn_timeout_ms": 4_500}),
     );
-    assert_eq!(armed_explicit["learn_timeout_ms"], 4_500, "{armed_explicit}");
+    assert_eq!(
+        armed_explicit["learn_timeout_ms"], 4_500,
+        "{armed_explicit}"
+    );
     control(&data, "learn_cancel", json!({}));
 
     let bad_zero = control_error(
@@ -1038,7 +1078,10 @@ fn runtime_midi_timings_are_configurable_over_cli_settings_and_mcp_on_real_smf()
         }),
     );
     assert_eq!(mcp_run["isError"], false, "{mcp_run}");
-    assert_eq!(mcp_run["structuredContent"]["note_hold_ms"], 65, "{mcp_run}");
+    assert_eq!(
+        mcp_run["structuredContent"]["note_hold_ms"], 65,
+        "{mcp_run}"
+    );
 
     let mcp_learn = server.call(
         "midi_control",
@@ -1050,7 +1093,10 @@ fn runtime_midi_timings_are_configurable_over_cli_settings_and_mcp_on_real_smf()
         }),
     );
     assert_eq!(mcp_learn["isError"], false, "{mcp_learn}");
-    assert_eq!(mcp_learn["structuredContent"]["learn_timeout_ms"], 6_000, "{mcp_learn}");
+    assert_eq!(
+        mcp_learn["structuredContent"]["learn_timeout_ms"], 6_000,
+        "{mcp_learn}"
+    );
 
     let mcp_bad = server.call(
         "midi_control",

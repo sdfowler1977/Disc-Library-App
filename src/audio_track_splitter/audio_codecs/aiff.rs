@@ -36,7 +36,11 @@ fn decode_extended_80(bytes: &[u8; 10]) -> f64 {
         return f64::NAN;
     }
     let value = (mantissa as f64) * 2.0f64.powi(exp - 16383 - 63);
-    if sign { -value } else { value }
+    if sign {
+        -value
+    } else {
+        value
+    }
 }
 
 /// Encode a `PcmTrack` into genuine AIFF (24-bit BE PCM) or AIFF-C (32-bit BE IEEE float).
@@ -174,9 +178,10 @@ pub fn decode_aiff(bytes: &[u8]) -> Result<PcmTrack, String> {
                 if chunk.len() < 8 {
                     return Err("AIFF SSND chunk is truncated".into());
                 }
-                let offset =
-                    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                let data_start = 8usize.checked_add(offset).ok_or("AIFF SSND offset overflow")?;
+                let offset = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                let data_start = 8usize
+                    .checked_add(offset)
+                    .ok_or("AIFF SSND offset overflow")?;
                 if data_start > chunk.len() {
                     return Err("AIFF SSND offset past end of chunk".into());
                 }
@@ -276,7 +281,10 @@ pub fn decode_aiff(bytes: &[u8]) -> Result<PcmTrack, String> {
     }
     let mut track = PcmTrack::new(sample_rate, channels, samples);
     track.bit_depth = sample_bits as u8;
-    track.float = matches!(compression.as_slice(), b"fl32" | b"FL32" | b"fl64" | b"FL64");
+    track.float = matches!(
+        compression.as_slice(),
+        b"fl32" | b"FL32" | b"fl64" | b"FL64"
+    );
     Ok(track)
 }
 
@@ -321,7 +329,8 @@ pub fn stream_aiff_file(
             break;
         }
         let id = &chunk_hdr[..4];
-        let size = u32::from_be_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+        let size =
+            u32::from_be_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
         let body_start = file.stream_position().unwrap_or(limit);
         let body_end = body_start.saturating_add(size).min(limit);
         match id {
@@ -382,7 +391,10 @@ pub fn stream_aiff_file(
             ))
         }
     };
-    let frame_bytes = channels.checked_mul(stride).filter(|&v| v > 0).ok_or("AIFF frame overflow")?;
+    let frame_bytes = channels
+        .checked_mul(stride)
+        .filter(|&v| v > 0)
+        .ok_or("AIFF frame overflow")?;
     let available_frames = data_len / frame_bytes as u64;
     let mut frames_left = if num_frames > 0 {
         num_frames.min(available_frames)

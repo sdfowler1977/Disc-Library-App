@@ -46,17 +46,21 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool>
     if let Some(color) = &layer.color {
         apply_color_correction(&mut frame, color);
     }
-    frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
+    frame = fit_frame(
+        &frame,
+        (layer.transform.width, layer.transform.height),
+        layer.fit,
+    )?;
     blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::filters::{ChromaKey, ColorCorrection, FitMode};
     use super::super::scene::{SourceSpec, Transform};
     use super::super::sources::SourceKind;
+    use super::*;
     use std::collections::HashMap;
 
     fn camera_source() -> SourceSpec {
@@ -85,7 +89,9 @@ mod tests {
         }
     }
 
-    fn resolve_fixed(resolver: &mut FixedResolver) -> impl FnMut(&SourceSpec) -> R<Option<Frame>> + '_ {
+    fn resolve_fixed(
+        resolver: &mut FixedResolver,
+    ) -> impl FnMut(&SourceSpec) -> R<Option<Frame>> + '_ {
         move |spec: &SourceSpec| {
             resolver.calls.push(spec.id.clone());
             Ok(resolver.frames.get(&spec.id).cloned())
@@ -134,7 +140,10 @@ mod tests {
         // Inside it: the overlay is on top.
         assert_eq!(canvas.pixel(20, 20), [200, 100, 50, 255]);
         // Both sources were consulted, in layer order.
-        assert_eq!(resolver.calls, vec!["backdrop".to_string(), "overlay".to_string()]);
+        assert_eq!(
+            resolver.calls,
+            vec!["backdrop".to_string(), "overlay".to_string()]
+        );
     }
 
     #[test]
@@ -245,12 +254,7 @@ mod tests {
     #[test]
     fn colour_correction_reaches_the_canvas() {
         let mut scene = scene();
-        let mut layer = Layer::full_canvas(
-            "Camera",
-            camera_source(),
-            32,
-            32,
-        );
+        let mut layer = Layer::full_canvas("Camera", camera_source(), 32, 32);
         layer.color = Some(ColorCorrection {
             brightness: 1.0,
             ..ColorCorrection::default()

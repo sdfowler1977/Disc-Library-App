@@ -86,9 +86,15 @@ fn write_levels(path: &Path, levels: &[u8]) {
     config.b_frames = 0;
     let mut encoder = RealH264Encoder::with_config(config);
     let frame_us = 1_000_000 / u64::from(FPS);
-    let mut writer =
-        Mp4Writer::create(path, WIDTH as u32, HEIGHT as u32, FPS, &MediaTags::default(), &[])
-            .expect("the fixture is created");
+    let mut writer = Mp4Writer::create(
+        path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("the fixture is created");
     writer.set_video_config(encoder.avcc_record());
     let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
     for (index, level) in levels.iter().enumerate() {
@@ -243,7 +249,8 @@ fn free_port() -> u16 {
 /// The settings file the served product reads; line index 9 is the MCP door
 /// and must be true before --serve will listen.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -262,9 +269,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -284,7 +294,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(180)))
             .expect("the read timeout is set");
@@ -294,8 +305,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -313,7 +328,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -338,7 +356,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -460,7 +481,13 @@ fn the_export_writes_the_chapters_the_edl_and_both_reports() {
         .collect();
     assert_eq!(
         names,
-        vec!["chapters.txt", "chapters.xml", "chapters.edl", "report.csv", "report.json"]
+        vec![
+            "chapters.txt",
+            "chapters.xml",
+            "chapters.edl",
+            "report.csv",
+            "report.json"
+        ]
     );
     for file in &exports {
         let written = out.join(file["file"].as_str().expect("a file name"));
@@ -481,8 +508,14 @@ fn the_export_writes_the_chapters_the_edl_and_both_reports() {
     assert!(lines[3].starts_with("3\tScene 3\t00:00:01:07\t"));
 
     let xml = fs::read_to_string(out.join("chapters.xml")).expect("chapters.xml reads back");
-    assert!(xml.starts_with("<?xml"), "the chapter list is an XML document");
-    assert!(xml.contains("<Chapters>"), "the document carries its chapters");
+    assert!(
+        xml.starts_with("<?xml"),
+        "the chapter list is an XML document"
+    );
+    assert!(
+        xml.contains("<Chapters>"),
+        "the document carries its chapters"
+    );
     assert_eq!(
         xml.matches("<ChapterAtom>").count(),
         3,
@@ -496,8 +529,14 @@ fn the_export_writes_the_chapters_the_edl_and_both_reports() {
     assert!(xml.trim_end().ends_with("</Chapters>"));
 
     let edl = fs::read_to_string(out.join("chapters.edl")).expect("chapters.edl reads back");
-    assert!(edl.contains("TITLE: three_field"), "the EDL carries a title: {edl}");
-    assert!(edl.contains("FCM: NON-DROP FRAME"), "the EDL states its clock");
+    assert!(
+        edl.contains("TITLE: three_field"),
+        "the EDL carries a title: {edl}"
+    );
+    assert!(
+        edl.contains("FCM: NON-DROP FRAME"),
+        "the EDL states its clock"
+    );
     let events = edl
         .lines()
         .filter(|line| {
@@ -514,18 +553,37 @@ fn the_export_writes_the_chapters_the_edl_and_both_reports() {
     let csv_lines: Vec<&str> = csv.lines().collect();
     assert!(csv_lines[0].starts_with("kind,index,first_frame"));
     // Two cuts, three chapters, one black run and three freeze runs.
-    assert_eq!(csv_lines.len(), 10, "one report line per measurement: {csv}");
-    assert_eq!(csv_lines.iter().filter(|line| line.starts_with("cut,")).count(), 2);
     assert_eq!(
-        csv_lines.iter().filter(|line| line.starts_with("chapter,")).count(),
+        csv_lines.len(),
+        10,
+        "one report line per measurement: {csv}"
+    );
+    assert_eq!(
+        csv_lines
+            .iter()
+            .filter(|line| line.starts_with("cut,"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        csv_lines
+            .iter()
+            .filter(|line| line.starts_with("chapter,"))
+            .count(),
         3
     );
     assert_eq!(
-        csv_lines.iter().filter(|line| line.starts_with("black,")).count(),
+        csv_lines
+            .iter()
+            .filter(|line| line.starts_with("black,"))
+            .count(),
         1
     );
     assert_eq!(
-        csv_lines.iter().filter(|line| line.starts_with("freeze,")).count(),
+        csv_lines
+            .iter()
+            .filter(|line| line.starts_with("freeze,"))
+            .count(),
         3
     );
 
@@ -607,7 +665,11 @@ fn saved_settings_change_what_the_scan_reports() {
     // A saved gap wide enough to swallow the second cut leaves one break.
     settings_set(&root, r#"scene_cut={"cut_gap_frames":40}"#);
     let answer = analyze(&root, &source);
-    assert_eq!(array_of(&answer, "cuts").len(), 1, "the wide gap holds: {answer}");
+    assert_eq!(
+        array_of(&answer, "cuts").len(),
+        1,
+        "the wide gap holds: {answer}"
+    );
 
     // Both request fields outrank the saved document.
     let answer = scan(
@@ -650,7 +712,11 @@ fn a_dotted_setting_reaches_the_operation() {
     assert_eq!(array_of(&answer, "black_runs").len(), 1);
 
     // A value the detector refuses is refused where it is written.
-    let refused = cli_fails(&root, &["--settings-set", "scene_cut.black_threshold=900"], &[]);
+    let refused = cli_fails(
+        &root,
+        &["--settings-set", "scene_cut.black_threshold=900"],
+        &[],
+    );
     assert!(
         refused.contains("black_threshold"),
         "the refusal names the field: {refused}"
@@ -676,7 +742,10 @@ fn the_request_contract_is_strict() {
 
     let unknown = cli_fails(
         &root,
-        &["--scene-cut", r#"{"action":"analyze","source":"/tmp/x.mp4","colour":1}"#],
+        &[
+            "--scene-cut",
+            r#"{"action":"analyze","source":"/tmp/x.mp4","colour":1}"#,
+        ],
         &[],
     );
     assert!(
@@ -698,7 +767,9 @@ fn the_request_contract_is_strict() {
         &root,
         &[
             "--scene-cut",
-            json!({ "action": "export", "source": source }).to_string().as_str(),
+            json!({ "action": "export", "source": source })
+                .to_string()
+                .as_str(),
         ],
         &[],
     );
@@ -802,7 +873,11 @@ fn the_settings_surface_lists_and_validates_the_operation() {
         ("scene_cut.stream_copy", json!(true)),
         ("scene_cut.workers", json!(0)),
     ] {
-        assert_eq!(row(key)["value"], value, "{key} carries its shipped default");
+        assert_eq!(
+            row(key)["value"],
+            value,
+            "{key} carries its shipped default"
+        );
     }
 
     settings_set(&root, "scene_cut.histogram_bins=8");
@@ -821,8 +896,15 @@ fn the_settings_surface_lists_and_validates_the_operation() {
         json!("chaptered")
     );
     let refused = cli_fails(&root, &["--settings-set", "scene_cut.workers=-1"], &[]);
-    assert!(refused.contains("workers"), "the refusal names the field: {refused}");
-    let refused = cli_fails(&root, &["--settings-set", "scene_cut.histogram_bins=999"], &[]);
+    assert!(
+        refused.contains("workers"),
+        "the refusal names the field: {refused}"
+    );
+    let refused = cli_fails(
+        &root,
+        &["--settings-set", "scene_cut.histogram_bins=999"],
+        &[],
+    );
     assert!(
         refused.contains("histogram_bins"),
         "the refusal names the field: {refused}"
@@ -832,7 +914,11 @@ fn the_settings_surface_lists_and_validates_the_operation() {
         refused.contains("block_size"),
         "block_size=1 is refused by settings registry: {refused}"
     );
-    let refused = cli_fails(&root, &["--settings-set", "scene_cut.adaptive_window=1"], &[]);
+    let refused = cli_fails(
+        &root,
+        &["--settings-set", "scene_cut.adaptive_window=1"],
+        &[],
+    );
     assert!(
         refused.contains("adaptive_window"),
         "adaptive_window=1 is refused by settings registry: {refused}"
@@ -864,7 +950,9 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         .unwrap_or_else(|| panic!("the operation is advertised: {listed}"));
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
-    let properties = schema["properties"].as_object().expect("the schema lists properties");
+    let properties = schema["properties"]
+        .as_object()
+        .expect("the schema lists properties");
     for expected in [
         "action",
         "source",
@@ -895,7 +983,10 @@ fn the_served_surface_advertises_and_runs_the_operation() {
     }
     // SC-04: MCP schema bounds match the core validation ranges exactly, with
     // inherent domain bounds preserved and zero artificial ceilings.
-    assert_eq!(properties["action"]["enum"], json!(["analyze", "export", "cut"]));
+    assert_eq!(
+        properties["action"]["enum"],
+        json!(["analyze", "export", "cut"])
+    );
     assert_eq!(properties["block_size"]["minimum"], json!(2));
     assert!(
         properties["block_size"].get("maximum").is_none(),
@@ -932,7 +1023,10 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         "action-specific schema constraints are advertised: {schema}"
     );
 
-    let answer = server.call("scene_cut", json!({ "input": { "action": "analyze", "source": source } }));
+    let answer = server.call(
+        "scene_cut",
+        json!({ "input": { "action": "analyze", "source": source } }),
+    );
     let report = call_answer(&answer);
     assert_eq!(report["operation"], json!("scene_cut"));
     assert_eq!(report["frames"], json!(FRAMES));
@@ -963,7 +1057,11 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         "scene_cut",
         json!({ "action": "cut", "source": source, "output": mcp_cut_dir, "cut_mode": "segments" }),
     );
-    assert_eq!(cut_reply["isError"], json!(false), "MCP cut succeeds: {cut_reply}");
+    assert_eq!(
+        cut_reply["isError"],
+        json!(false),
+        "MCP cut succeeds: {cut_reply}"
+    );
     let cut_report = call_answer(&cut_reply);
     assert_eq!(array_of(&cut_report, "segments").len(), 3);
     assert!(mcp_cut_dir.join("scene_001.mp4").is_file());
@@ -998,9 +1096,15 @@ fn three_field_av_fixture(root: &Path, keyframe_interval: u32) -> PathBuf {
     config.b_frames = 0;
     let mut encoder = RealH264Encoder::with_config(config);
     let frame_us = 1_000_000 / u64::from(FPS);
-    let mut writer =
-        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, FPS, &MediaTags::default(), &[])
-            .expect("the av fixture is created");
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("the av fixture is created");
     writer.set_video_config(encoder.avcc_record());
     let aac = AacEncoder::new(48_000, 2, 128);
     let audio_id = writer.add_audio(AudioTrackSpec::aac(
@@ -1040,7 +1144,8 @@ fn three_field_av_fixture(root: &Path, keyframe_interval: u32) -> PathBuf {
     let total_audio_frames = ((FRAMES * 48_000) / FPS as usize).div_ceil(1024) * 1024;
     let mut pcm = Vec::with_capacity(total_audio_frames * 2);
     for n in 0..total_audio_frames {
-        let s = ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0) as i16;
+        let s =
+            ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0) as i16;
         pcm.push(s);
         pcm.push(s);
     }
@@ -1105,7 +1210,10 @@ fn the_cut_action_splits_real_segments_and_strips_non_playback_metadata() {
         assert!(seg_path.is_file(), "segment exists: {}", seg_path.display());
         assert_clean_mp4_metadata(&seg_path);
         let tracks = mp4::read_tracks(&seg_path).expect("segment MP4 parses");
-        let video = tracks.iter().find(|t| t.is_video()).expect("segment has video");
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .expect("segment has video");
         assert_eq!(video.sizes.len(), 16, "segment {idx} holds exact 16 frames");
         let mut f = fs::File::open(&seg_path).unwrap();
         let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
@@ -1161,17 +1269,34 @@ fn the_cut_action_splits_real_segments_and_strips_non_playback_metadata() {
         }),
     );
     let re_segments = array_of(&re_answer, "segments");
-    assert_eq!(re_segments.len(), 3, "three re-encoded segments: {re_segments:?}");
+    assert_eq!(
+        re_segments.len(),
+        3,
+        "three re-encoded segments: {re_segments:?}"
+    );
     for (idx, seg) in re_segments.iter().enumerate() {
         assert_eq!(seg["method"], json!("reencode"));
         assert_eq!(seg["frames"], json!(16));
         let seg_path = PathBuf::from(seg["path"].as_str().expect("segment path"));
         assert_clean_mp4_metadata(&seg_path);
         let tracks = mp4::read_tracks(&seg_path).expect("re-encoded segment MP4 parses");
-        let video = tracks.iter().find(|t| t.is_video()).expect("segment has video");
-        let audio = tracks.iter().find(|t| &t.handler == b"soun").expect("segment preserves audio");
-        assert_eq!(video.sizes.len(), 16, "re-encoded segment {idx} holds exact 16 frames");
-        assert!(!audio.sizes.is_empty(), "re-encoded segment {idx} carries audio samples");
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .expect("segment has video");
+        let audio = tracks
+            .iter()
+            .find(|t| &t.handler == b"soun")
+            .expect("segment preserves audio");
+        assert_eq!(
+            video.sizes.len(),
+            16,
+            "re-encoded segment {idx} holds exact 16 frames"
+        );
+        assert!(
+            !audio.sizes.is_empty(),
+            "re-encoded segment {idx} carries audio samples"
+        );
     }
 }
 
@@ -1210,7 +1335,10 @@ fn the_cut_action_writes_chaptered_mp4_with_chpl_markers() {
         "chaptered MP4 carries all three scene labels"
     );
     let tracks = mp4::read_tracks(&out_file).expect("chaptered MP4 parses");
-    let video = tracks.iter().find(|t| t.is_video()).expect("chaptered MP4 has video");
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("chaptered MP4 has video");
     assert_eq!(video.sizes.len(), FRAMES);
 }
 
@@ -1236,9 +1364,8 @@ fn spatial_block_change_rejects_local_motion_and_detects_real_cuts() {
     config.b_frames = 0;
     let mut encoder = RealH264Encoder::with_config(config);
     let frame_us = 1_000_000 / u64::from(FPS);
-    let mut writer =
-        Mp4Writer::create(&path, w as u32, h as u32, FPS, &MediaTags::default(), &[])
-            .expect("motion fixture created");
+    let mut writer = Mp4Writer::create(&path, w as u32, h as u32, FPS, &MediaTags::default(), &[])
+        .expect("motion fixture created");
     writer.set_video_config(encoder.avcc_record());
     let chroma = vec![128u8; (w / 2) * (h / 2)];
 
@@ -1282,7 +1409,11 @@ fn spatial_block_change_rejects_local_motion_and_detects_real_cuts() {
             // Scene 3: dark checkerboard pattern.
             for y in 0..h {
                 for x in 0..w {
-                    luma[y * w + x] = if ((x / 16) + (y / 16)) % 2 == 0 { 32 } else { 88 };
+                    luma[y * w + x] = if ((x / 16) + (y / 16)) % 2 == 0 {
+                        32
+                    } else {
+                        88
+                    };
                 }
             }
         }
@@ -1306,10 +1437,7 @@ fn spatial_block_change_rejects_local_motion_and_detects_real_cuts() {
 
     let answer = analyze(&data, &path);
     let cuts = array_of(&answer, "cuts");
-    let cut_frames: Vec<u64> = cuts
-        .iter()
-        .map(|c| c["frame"].as_u64().unwrap())
-        .collect();
+    let cut_frames: Vec<u64> = cuts.iter().map(|c| c["frame"].as_u64().unwrap()).collect();
     assert_eq!(
         cut_frames,
         vec![30, 60],
@@ -1342,9 +1470,15 @@ fn multicore_gop_parallel_matches_single_worker_exactly() {
     config.b_frames = 0;
     let mut encoder = RealH264Encoder::with_config(config);
     let frame_us = 1_000_000 / u64::from(FPS);
-    let mut writer =
-        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, FPS, &MediaTags::default(), &[])
-            .unwrap();
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     writer.set_video_config(encoder.avcc_record());
     let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
     for idx in 0..96usize {
@@ -1406,7 +1540,9 @@ fn scan_memory_budget_enforces_standard_ceiling_and_keeps_yolo_uncapped() {
         &data,
         &[
             "--scene-cut",
-            json!({ "action": "analyze", "source": source }).to_string().as_str(),
+            json!({ "action": "analyze", "source": source })
+                .to_string()
+                .as_str(),
         ],
         &[],
     );
@@ -1433,7 +1569,15 @@ fn scene_cut_decodes_and_cuts_prores_v210_p016_and_b64a_mp4_sources() {
     let data = scratch.data();
 
     let levels: Vec<u8> = (0..FRAMES)
-        .map(|i| if i < FIRST_FIELD { 220 } else if i < SECOND_FIELD { 120 } else { 20 })
+        .map(|i| {
+            if i < FIRST_FIELD {
+                220
+            } else if i < SECOND_FIELD {
+                120
+            } else {
+                20
+            }
+        })
         .collect();
 
     // 1. Apple ProRes 422 HQ (`apch`) in MOV/MP4.
@@ -1825,9 +1969,15 @@ fn reencode_cut_streams_within_tight_memory_budget_and_keeps_yolo_uncapped() {
         assert_clean_mp4_metadata(&seg_path);
         let tracks = mp4::read_tracks(&seg_path).expect("segment parses");
         let video = tracks.iter().find(|t| t.is_video()).expect("segment video");
-        let audio = tracks.iter().find(|t| &t.handler == b"soun").expect("segment audio");
+        let audio = tracks
+            .iter()
+            .find(|t| &t.handler == b"soun")
+            .expect("segment audio");
         assert_eq!(video.sizes.len() as u64, seg_frames);
-        assert!(!audio.sizes.is_empty(), "streamed re-encode preserves audio");
+        assert!(
+            !audio.sizes.is_empty(),
+            "streamed re-encode preserves audio"
+        );
     }
     assert_eq!(sum_frames, total_frames as u64);
 
@@ -1843,7 +1993,10 @@ fn reencode_cut_streams_within_tight_memory_budget_and_keeps_yolo_uncapped() {
             "workers": 1,
         }),
     );
-    assert_eq!(array_of(&chap_report, "segments")[0]["method"], json!("reencode"));
+    assert_eq!(
+        array_of(&chap_report, "segments")[0]["method"],
+        json!("reencode")
+    );
     assert_clean_mp4_metadata(&chap_file);
     let reanalyzed = scan(
         &data,
@@ -1883,9 +2036,7 @@ fn reencode_cut_streams_within_tight_memory_budget_and_keeps_yolo_uncapped() {
         refused.contains("memory budget") || refused.contains("resident memory"),
         "Standard mode must refuse re-encode cut when lease exceeds ceiling: {refused}"
     );
-    let remaining_files = fs::read_dir(&refused_dir)
-        .map(|it| it.count())
-        .unwrap_or(0);
+    let remaining_files = fs::read_dir(&refused_dir).map(|it| it.count()).unwrap_or(0);
     assert_eq!(
         remaining_files, 0,
         "refused cut must leave zero partial or staging files behind"
@@ -1973,7 +2124,11 @@ fn runtime_and_persisted_settings_accept_values_above_removed_arbitrary_ceilings
             "cut_margin_percent": 25_000,
         }),
     );
-    assert_eq!(reply["isError"], json!(false), "MCP accepts uncapped settings: {reply}");
+    assert_eq!(
+        reply["isError"],
+        json!(false),
+        "MCP accepts uncapped settings: {reply}"
+    );
     let mcp_report = call_answer(&reply);
     assert_eq!(mcp_report["frames"], json!(FRAMES));
 
@@ -2040,8 +2195,9 @@ fn export_and_cut_preserve_colliding_sentinel_staging_and_backup_files() {
         );
     }
     for (path, expected) in &export_sentinels {
-        let actual = fs::read(path)
-            .unwrap_or_else(|e| panic!("sentinel {} must survive fresh export: {e}", path.display()));
+        let actual = fs::read(path).unwrap_or_else(|e| {
+            panic!("sentinel {} must survive fresh export: {e}", path.display())
+        });
         assert_eq!(
             &actual,
             expected,
@@ -2090,7 +2246,9 @@ fn export_and_cut_preserve_colliding_sentinel_staging_and_backup_files() {
         );
     }
     assert_eq!(
-        fs::read_dir(&out).expect("list export out after overwrite").count(),
+        fs::read_dir(&out)
+            .expect("list export out after overwrite")
+            .count(),
         export_names.len() + export_sentinels.len(),
         "no leftover temporary staging or backup files after overwrite export"
     );
@@ -2231,7 +2389,9 @@ fn spherical_video_and_scene_cut_coexist_across_cli_settings_mcp_and_widget() {
     let listed = server.tools_list();
     let tools = listed["tools"].as_array().expect("tools array");
     assert!(
-        tools.iter().any(|t| t["name"].as_str() == Some("scene_cut")),
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("scene_cut")),
         "MCP tools/list must advertise scene_cut"
     );
     assert!(

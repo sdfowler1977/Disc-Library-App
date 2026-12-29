@@ -58,8 +58,7 @@ pub fn is_yolo_mode() -> bool {
 /// (`radio.max_parallel_stations` from `DISC_LIBRARY_RADIO_MAX_PARALLEL_STATIONS`
 /// or persisted `studio.json`), defaulting to [`DEFAULT_MAX_CONCURRENT_STATIONS`].
 pub fn configured_max_concurrent_stations() -> usize {
-    if let Ok(Some((_, raw))) =
-        crate::overrides::studio_environment("radio.max_parallel_stations")
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("radio.max_parallel_stations")
     {
         if let Ok(v) = raw.trim().parse::<usize>() {
             if v > 0 {
@@ -314,7 +313,10 @@ impl RadioSchedule {
             None => None,
             Some(period) => {
                 let cur_slot = (now_epoch_secs - self.start_epoch_secs) / period;
-                Some(self.start_epoch_secs.saturating_add((cur_slot + 1).saturating_mul(period)))
+                Some(
+                    self.start_epoch_secs
+                        .saturating_add((cur_slot + 1).saturating_mul(period)),
+                )
             }
         }
     }
@@ -589,19 +591,20 @@ fn open_radio_connection(
                 .ok_or_else(|| format!("No network address resolved for {}", parsed.host))?;
             let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
                 .map_err(|e| format!("Failed connecting to {}: {e}", parsed.host))?;
-            let poll_timeout = read_timeout.min(Duration::from_millis(200)).max(Duration::from_millis(25));
+            let poll_timeout = read_timeout
+                .min(Duration::from_millis(200))
+                .max(Duration::from_millis(25));
             let _ = tcp.set_read_timeout(Some(poll_timeout));
             let _ = tcp.set_write_timeout(Some(connect_timeout));
             StreamTransport::Plain(tcp)
         };
 
-        let host_hdr = if (parsed.https && parsed.port == 443)
-            || (!parsed.https && parsed.port == 80)
-        {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
+        let host_hdr =
+            if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+                parsed.host.clone()
+            } else {
+                format!("{}:{}", parsed.host, parsed.port)
+            };
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Disc-Library\r\nAccept: */*\r\nIcy-MetaData: 1\r\nConnection: close\r\n\r\n",
             parsed.path, host_hdr
@@ -799,8 +802,12 @@ pub fn record_station_with_cancel(
         return Err("stream_url is required".into());
     }
     let out_fmt = OutputFormat::from_option(&opts.output_format)?;
-    fs::create_dir_all(&opts.output_dir)
-        .map_err(|e| format!("Cannot create output directory {}: {e}", opts.output_dir.display()))?;
+    fs::create_dir_all(&opts.output_dir).map_err(|e| {
+        format!(
+            "Cannot create output directory {}: {e}",
+            opts.output_dir.display()
+        )
+    })?;
 
     let (transport, mut station, initial) =
         open_radio_connection(&opts.stream_url, opts.connect_timeout, opts.read_timeout)?;
@@ -834,10 +841,10 @@ pub fn record_station_with_cancel(
     let mut track_seq: u16 = 0;
 
     let flush_track = |audio_buf: &mut Vec<u8>,
-                           title_info: &ParsedTrackTitle,
-                           seq: &mut u16,
-                           saved: &mut Vec<SavedRadioTrack>,
-                           skipped: &mut usize|
+                       title_info: &ParsedTrackTitle,
+                       seq: &mut u16,
+                       saved: &mut Vec<SavedRadioTrack>,
+                       skipped: &mut usize|
      -> R<()> {
         if audio_buf.len() < 128 {
             audio_buf.clear();
@@ -987,9 +994,7 @@ pub fn record_station_with_cancel(
         }
     }
 
-    if !current_audio.is_empty()
-        && opts.max_tracks.map_or(true, |max_t| files.len() < max_t)
-    {
+    if !current_audio.is_empty() && opts.max_tracks.map_or(true, |max_t| files.len() < max_t) {
         flush_track(
             &mut current_audio,
             &current_title,
@@ -1195,8 +1200,12 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> R<()> {
 /// writers never race (TOCTOU) and dangling symlinks are never followed.
 fn write_unique_output_file(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> R<PathBuf> {
     reject_parent_dir(dir)?;
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed creating radio output directory {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "Failed creating radio output directory {}: {e}",
+            dir.display()
+        )
+    })?;
     static COLLISION_SEQ: AtomicUsize = AtomicUsize::new(1);
     let mut attempt: u64 = 1;
     loop {
@@ -1489,7 +1498,10 @@ fn try_acquire_schedule_leases(
         if lease_file.leases.iter().any(|l| l.schedule_id == sched.id) {
             continue;
         }
-        let ttl = sched.duration_secs.max(1).saturating_add(SCHEDULE_LEASE_GRACE_SECS);
+        let ttl = sched
+            .duration_secs
+            .max(1)
+            .saturating_add(SCHEDULE_LEASE_GRACE_SECS);
         lease_file.leases.push(ScheduleLease {
             schedule_id: sched.id,
             owner_pid: pid,
@@ -1945,7 +1957,9 @@ impl Drop for RadioSchedulerGuard {
             r.stop();
         }
         if let Some(ref mine) = self.status_handle {
-            let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = global_status_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, mine)) {
                 *slot = None;
             }
@@ -1960,7 +1974,9 @@ pub fn attach_global_scheduler_default() -> Option<RadioSchedulerGuard> {
         Ok(runner) => {
             let handle = runner.status_handle();
             {
-                let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = global_status_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 *slot = Some(Arc::clone(&handle));
             }
             Some(RadioSchedulerGuard {
@@ -1986,7 +2002,9 @@ pub fn start_global_scheduler(
     let handle = runner.status_handle();
     let snap = runner.status();
     {
-        let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = global_status_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *slot = Some(handle);
     }
     {
@@ -2011,7 +2029,9 @@ pub fn stop_global_scheduler(store_path: &Path) -> RadioSchedulerStatus {
         })
     };
     if let Some(ref h) = stopped_handle {
-        let mut slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = global_status_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, h)) {
             *slot = None;
         }
@@ -2021,7 +2041,9 @@ pub fn stop_global_scheduler(store_path: &Path) -> RadioSchedulerStatus {
 
 /// Return truthful live status of any active process-wide unattended scheduler.
 pub fn global_scheduler_status(store_path: &Path) -> RadioSchedulerStatus {
-    let slot = global_status_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let slot = global_status_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(ref handle) = *slot {
         if let Ok(st) = handle.lock() {
             return st.clone();
@@ -2535,7 +2557,9 @@ mod tests {
         out
     }
 
-    fn spawn_mock_icecast_server(tracks: Vec<(&'static str, f32)>) -> (String, thread::JoinHandle<()>) {
+    fn spawn_mock_icecast_server(
+        tracks: Vec<(&'static str, f32)>,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/live.pcm");
@@ -2837,7 +2861,8 @@ mod tests {
     }
 
     #[test]
-    fn unattended_radio_schedule_runner_executes_due_schedule_automatically_without_manual_trigger() {
+    fn unattended_radio_schedule_runner_executes_due_schedule_automatically_without_manual_trigger()
+    {
         let base = std::env::temp_dir().join(format!(
             "disc-radio-unattended-{}-{}",
             std::process::id(),
@@ -2929,7 +2954,11 @@ mod tests {
 
         // Verify durable store state updated and tagged FLAC files exist on disk.
         let reloaded = RadioStore::load(&store_path).unwrap();
-        let entry = reloaded.schedules.iter().find(|s| s.id == sched_id).unwrap();
+        let entry = reloaded
+            .schedules
+            .iter()
+            .find(|s| s.id == sched_id)
+            .unwrap();
         assert!(entry.last_run_epoch_secs.is_some());
         assert_eq!(entry.last_tracks_saved, 2);
 
@@ -2980,16 +3009,19 @@ mod tests {
             handles.push(thread::spawn(move || {
                 b.wait();
                 let payload = format!("worker-{idx}-unique-bytes");
-                let path =
-                    write_unique_output_file(&dir, "race-track", "mp3", payload.as_bytes())
-                        .expect("concurrent create_new");
+                let path = write_unique_output_file(&dir, "race-track", "mp3", payload.as_bytes())
+                    .expect("concurrent create_new");
                 (path, payload)
             }));
         }
         let mut seen = std::collections::BTreeSet::new();
         for h in handles {
             let (path, expected) = h.join().unwrap();
-            assert!(seen.insert(path.clone()), "duplicate path produced: {}", path.display());
+            assert!(
+                seen.insert(path.clone()),
+                "duplicate path produced: {}",
+                path.display()
+            );
             assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
         }
         assert_eq!(seen.len(), 8);
@@ -3024,13 +3056,9 @@ mod tests {
         }
 
         // 4. Parent-dir traversal in output directory is rejected.
-        let err = write_unique_output_file(
-            &out_dir.join("..").join("escape"),
-            "bad",
-            "flac",
-            b"nope",
-        )
-        .expect_err("parent traversal must be rejected");
+        let err =
+            write_unique_output_file(&out_dir.join("..").join("escape"), "bad", "flac", b"nope")
+                .expect_err("parent traversal must be rejected");
         assert!(err.contains(".."), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&base);

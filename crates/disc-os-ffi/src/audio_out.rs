@@ -109,9 +109,8 @@ pub fn resample_stereo_i16(stereo: &[i16], src_rate: u32, dst_rate: u32) -> Vec<
         return stereo.to_vec();
     }
     let in_frames = stereo.len() / 2;
-    let out_frames = ((in_frames as u64).saturating_mul(u64::from(dst_rate))
-        / u64::from(src_rate))
-    .max(1) as usize;
+    let out_frames = ((in_frames as u64).saturating_mul(u64::from(dst_rate)) / u64::from(src_rate))
+        .max(1) as usize;
     let ratio = f64::from(src_rate) / f64::from(dst_rate);
     let mut out = Vec::with_capacity(out_frames * 2);
     for i in 0..out_frames {
@@ -276,7 +275,9 @@ mod platform_out {
                     let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
                     let mut active: Vec<ActiveWaveBuf> = Vec::new();
 
-                    let reclaim = |hwo: HWaveOut, active: &mut Vec<ActiveWaveBuf>, wait_all: bool| {
+                    let reclaim = |hwo: HWaveOut,
+                                   active: &mut Vec<ActiveWaveBuf>,
+                                   wait_all: bool| {
                         let mut idx = 0usize;
                         while idx < active.len() {
                             // SAFETY: `hdr` is heap-allocated and valid while in `active`.
@@ -326,10 +327,7 @@ mod platform_out {
                                 if prep == 0 {
                                     let wrc = unsafe { (api.write)(h.0, hdr.as_mut(), hdr_size) };
                                     if wrc == 0 {
-                                        active.push(ActiveWaveBuf {
-                                            hdr,
-                                            _pcm: pcm_box,
-                                        });
+                                        active.push(ActiveWaveBuf { hdr, _pcm: pcm_box });
                                     } else {
                                         unsafe {
                                             let _ = (api.unprepare)(h.0, hdr.as_mut(), hdr_size);
@@ -786,7 +784,11 @@ impl AudioOutputSink {
         }
         let resampled = resample_stereo_i16(
             &stereo,
-            if src_rate == 0 { self.sample_rate } else { src_rate },
+            if src_rate == 0 {
+                self.sample_rate
+            } else {
+                src_rate
+            },
             self.sample_rate,
         );
         if resampled.is_empty() {
@@ -809,7 +811,8 @@ impl AudioOutputSink {
             self.monitor_tap
                 .extend(&resampled[resampled.len() - MONITOR_TAP_CAP..]);
         } else {
-            let overflow = (self.monitor_tap.len() + resampled.len()).saturating_sub(MONITOR_TAP_CAP);
+            let overflow =
+                (self.monitor_tap.len() + resampled.len()).saturating_sub(MONITOR_TAP_CAP);
             if overflow > 0 {
                 let drop_even = (overflow + 1) & !1;
                 let actual = drop_even.min(self.monitor_tap.len());
@@ -878,7 +881,10 @@ mod tests {
     fn downmix_and_resample_preserve_stereo_pcm_integrity() {
         let mono = vec![10_000i16, -10_000, 5_000, -5_000];
         let stereo = normalize_to_stereo_i16(&mono, 1);
-        assert_eq!(stereo, vec![10_000, 10_000, -10_000, -10_000, 5_000, 5_000, -5_000, -5_000]);
+        assert_eq!(
+            stereo,
+            vec![10_000, 10_000, -10_000, -10_000, 5_000, 5_000, -5_000, -5_000]
+        );
 
         let downsampled = resample_stereo_i16(&stereo, 96_000, 48_000);
         assert_eq!(downsampled.len(), 4);

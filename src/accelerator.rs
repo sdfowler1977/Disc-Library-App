@@ -855,7 +855,9 @@ fn process_frame(
     output
         .try_reserve_exact(capacity)
         .map_err(|e| e.to_string())?;
-    let pre_compute = (scale <= 2).then(|| compute_report_for(&o.accelerator)).flatten();
+    let pre_compute = (scale <= 2)
+        .then(|| compute_report_for(&o.accelerator))
+        .flatten();
     if scale <= 2 && matches!(backend_name(&o.accelerator), "dsp" | "auto") {
         let _ = signal_report();
     }
@@ -940,9 +942,15 @@ fn process_frame(
         let mut g = state().lock().unwrap();
         if request.is_none() {
             g.frame_ms.push_back(frame_elapsed_ms);
-            if g.frame_ms.len() > 32 { g.frame_ms.pop_front(); }
+            if g.frame_ms.len() > 32 {
+                g.frame_ms.pop_front();
+            }
         }
-        if request.is_some() { Some(frame_elapsed_ms) } else { percentile(&g.frame_ms) }
+        if request.is_some() {
+            Some(frame_elapsed_ms)
+        } else {
+            percentile(&g.frame_ms)
+        }
     };
     let device_tiles = sum("npu_tiles") + sum("gpu_tiles") + sum("dsp_tiles");
     let cpu_tiles = sum("cpu_tiles");
@@ -968,7 +976,8 @@ fn process_frame(
         "p95_tile_ms":receipts.last().unwrap()["p95_tile_ms"],"p95_estimated_frame_ms":receipts.last().unwrap()["p95_estimated_frame_ms"],
         "p95_ms":receipts.last().unwrap()["p95_ms"],"p95_frame_elapsed_ms":frame_p95,"channels":channels,"planes":receipts});
     let mut guard = state().lock().unwrap();
-    if request.is_none() && guard.selection_epoch == selection_epoch
+    if request.is_none()
+        && guard.selection_epoch == selection_epoch
         && guard.options.accelerator == o.accelerator
         && guard.options.tile == o.tile
         && guard.options.halo == o.halo
@@ -987,7 +996,13 @@ fn process_frame(
             cpu_tiles as usize,
         );
         guard.last_fallback_reason = receipt["fallback_reason"].as_str().map(str::to_owned);
-        guard.frame_geometry = Some((first["tiles"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0), channels));
+        guard.frame_geometry = Some((
+            first["tiles"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0),
+            channels,
+        ));
     }
     Ok((output, receipt))
 }
@@ -1127,20 +1142,30 @@ fn process_plane_scoped(
                 .chunks_mut(band_height.min(height) * scale * stride)
                 .enumerate()
             {
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let start = band * band_height;
-                    for y in (start..(start + band_height).min(height)).step_by(tile) {
-                        let th = tile.min(height - y);
-                        for x in (0..width).step_by(tile) {
-                            let tw = tile.min(width - x);
-                            let start_pixel = (y - start) * scale * stride + x * scale;
-                            crate::sr_engine::bicubic_tile_chw(
-                                pixels, width, height, scale, x, y, tw, th,
-                                &mut dst[start_pixel..], stride,
-                            );
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let start = band * band_height;
+                        for y in (start..(start + band_height).min(height)).step_by(tile) {
+                            let th = tile.min(height - y);
+                            for x in (0..width).step_by(tile) {
+                                let tw = tile.min(width - x);
+                                let start_pixel = (y - start) * scale * stride + x * scale;
+                                crate::sr_engine::bicubic_tile_chw(
+                                    pixels,
+                                    width,
+                                    height,
+                                    scale,
+                                    x,
+                                    y,
+                                    tw,
+                                    th,
+                                    &mut dst[start_pixel..],
+                                    stride,
+                                );
+                            }
                         }
-                    }
-                }).map_err(|error| format!("CPU worker creation failed: {error}"))?;
+                    })
+                    .map_err(|error| format!("CPU worker creation failed: {error}"))?;
             }
             Ok(())
         })?;
@@ -1477,7 +1502,11 @@ fn process_plane_scoped(
                 } else {
                     tile_bytes
                 };
-                let minimum = if graph_owned { tile_bytes / 2 } else { device_bytes };
+                let minimum = if graph_owned {
+                    tile_bytes / 2
+                } else {
+                    device_bytes
+                };
                 if disc_os_ffi::accel::dispatch_headroom(id).is_some_and(|free| free < minimum) {
                     fallback_errors.push(format!(
                         "tile {actual_count}: {id}: insufficient measured memory"
@@ -1654,7 +1683,9 @@ fn process_plane_scoped(
         drop(successful_lease);
     }
     let elapsed = started.elapsed();
-    let p95 = if compare { percentile(&benchmark_npu_ms) } else {
+    let p95 = if compare {
+        percentile(&benchmark_npu_ms)
+    } else {
         let g = state().lock().unwrap();
         percentile(&g.npu_ms)
     };
@@ -1703,12 +1734,8 @@ mod tests {
         let mut large =
             DeviceProfile::accelerator(Engine::Graphics, FORMAT_FLOAT16, 16u64 << 30, false);
         large.device_id = Some("gpu:large".into());
-        let mut neural = DeviceProfile::accelerator(
-            Engine::Npu,
-            crate::npu_scheduler::FORMAT_INT8,
-            0,
-            true,
-        );
+        let mut neural =
+            DeviceProfile::accelerator(Engine::Npu, crate::npu_scheduler::FORMAT_INT8, 0, true);
         neural.device_id = Some("npu:quantized".into());
         let spec = TensorSpec::new(
             TensorShape::new(vec![64, 64]),
@@ -1780,7 +1807,10 @@ mod tests {
         assert_eq!(attempts[1], ("gpu".into(), Some("gpu:second".into())));
         assert_eq!(attempts[2], ("npu".into(), Some("npu:one".into())));
         assert_eq!(attempts[3], ("cpu".into(), None));
-        let explicit_gpu = ComputeRequest { preferred: Some(Engine::Graphics), ..request.clone() };
+        let explicit_gpu = ComputeRequest {
+            preferred: Some(Engine::Graphics),
+            ..request.clone()
+        };
         let explicit = frame_candidates(&router, &explicit_gpu, "gpu", None);
         assert_eq!(explicit[2], ("cpu".into(), None));
         let attempts = frame_candidates(&router, &request, "npu", None);
@@ -1819,7 +1849,10 @@ mod tests {
         for side in [1, 2, 4, 8] {
             let (actual, receipt) = run(side);
             assert_eq!(actual, expected);
-            assert_eq!(receipt["cpu_tiles"], 11usize.div_ceil(side) * 7usize.div_ceil(side));
+            assert_eq!(
+                receipt["cpu_tiles"],
+                11usize.div_ceil(side) * 7usize.div_ceil(side)
+            );
         }
     }
 

@@ -848,8 +848,14 @@ fn interchange_atoms_rejects_mixed_timecode_and_par_before_media_work_and_preser
         "interchange_atoms",
         json!({"source": movie, "output": rpc_out, "rate": "24", "timecode_hours": 1}),
     );
-    assert_eq!(nested_res["atoms"]["timecode"], flat_res["atoms"]["timecode"]);
-    assert_eq!(nested_res["atoms"]["timecode"], rpc_res["atoms"]["timecode"]);
+    assert_eq!(
+        nested_res["atoms"]["timecode"],
+        flat_res["atoms"]["timecode"]
+    );
+    assert_eq!(
+        nested_res["atoms"]["timecode"],
+        rpc_res["atoms"]["timecode"]
+    );
     assert_eq!(
         nested_res["atoms"]["timecode"],
         json!({"rate": "24", "hours": 1, "minutes": 0, "seconds": 0, "frames": 0, "drop_frame": false})

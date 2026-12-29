@@ -818,7 +818,10 @@ mod tests {
         assert_eq!(parse_mode("baseline"), Some(JpegMode::Baseline));
         assert_eq!(parse_mode("progressive"), Some(JpegMode::Progressive));
         assert_eq!(parse_mode("lossy"), None);
-        assert_eq!(parse_subsampling("444"), Some(JpegSubsampling::FourFourFour));
+        assert_eq!(
+            parse_subsampling("444"),
+            Some(JpegSubsampling::FourFourFour)
+        );
         assert_eq!(parse_subsampling("422"), Some(JpegSubsampling::FourTwoTwo));
         assert_eq!(parse_subsampling("420"), Some(JpegSubsampling::FourTwoZero));
         assert_eq!(parse_subsampling("4:2:0"), None);
@@ -866,7 +869,8 @@ mod tests {
         let request = json!({"source": "/tmp/in.mov", "output": "/tmp/out", "subsampling": "411"});
         let error = options_from_request(&request).unwrap_err();
         assert!(error.contains("444, 422, 420"), "{error}");
-        let request = json!({"source": "/tmp/in.mov", "output": "/tmp/out", "color_range": "studio"});
+        let request =
+            json!({"source": "/tmp/in.mov", "output": "/tmp/out", "color_range": "studio"});
         let error = options_from_request(&request).unwrap_err();
         assert!(error.contains("full, limited"), "{error}");
     }

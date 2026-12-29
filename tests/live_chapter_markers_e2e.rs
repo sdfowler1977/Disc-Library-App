@@ -124,15 +124,19 @@ impl LiveServer {
             .expect("read server URL");
         assert!(line.contains("/mcp"), "unexpected serve banner: {line:?}");
         let key = fs::read_to_string(data.join("server.key"))
-            .unwrap_or_else(|error| {
-                panic!("the serve bearer key never appeared: {error}")
-            })
+            .unwrap_or_else(|error| panic!("the serve bearer key never appeared: {error}"))
             .trim()
             .to_owned();
         let server = Self { port, key, child };
-        server.ok("settings.set", json!({"key": "capture.mode", "value": "professional"}));
+        server.ok(
+            "settings.set",
+            json!({"key": "capture.mode", "value": "professional"}),
+        );
         server.ok("settings.set", json!({"key": "cap.pro.fps", "value": 5}));
-        server.ok("settings.set", json!({"key": "output.replay_buffer_enabled", "value": false}));
+        server.ok(
+            "settings.set",
+            json!({"key": "output.replay_buffer_enabled", "value": false}),
+        );
         // Exercise the recorder and container writers with a deterministic
         // source independent of the host's desktop size and display session.
         server.ok(
@@ -456,7 +460,10 @@ fn mkv_chapters(bytes: &[u8]) -> Vec<(u64, String)> {
     let Some((segment_id, seg_id_len)) = ebml_vint(bytes, segment_at, true) else {
         panic!("the recording carries no segment");
     };
-    assert_eq!(segment_id as u32, EBML_SEGMENT, "the recording's first element is not a segment");
+    assert_eq!(
+        segment_id as u32, EBML_SEGMENT,
+        "the recording's first element is not a segment"
+    );
     let Some((segment_size, seg_size_len)) = ebml_vint(bytes, segment_at + seg_id_len, false)
     else {
         panic!("the segment carries no size");
@@ -496,10 +503,8 @@ fn mkv_chapters(bytes: &[u8]) -> Vec<(u64, String)> {
                         {
                             if grand_id == EBML_CHAPTER_STRING {
                                 label = Some(
-                                    String::from_utf8_lossy(
-                                        &bytes[grand_start..grand_stop],
-                                    )
-                                    .into_owned(),
+                                    String::from_utf8_lossy(&bytes[grand_start..grand_stop])
+                                        .into_owned(),
                                 );
                             }
                         }
@@ -620,15 +625,13 @@ fn a_live_recording_carries_its_markers_into_every_chapter_container() {
         // journal's clock rather than the test's wall clock: the finished file
         // must carry the chapters exactly where the journal says the markers
         // fell.
-        let journal = fs::read_to_string(
-            output.with_file_name(format!(
+        let journal = fs::read_to_string(output.with_file_name(format!(
                 "{}.markers.json",
                 output
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .expect("the recording carries no file name")
-            )),
-        )
+            )))
         .unwrap_or_else(|error| {
             panic!(
                 "{}: the journal could not be read: {error}",
@@ -656,15 +659,17 @@ fn a_live_recording_carries_its_markers_into_every_chapter_container() {
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|chapter| {
-                        chapter["tags"]["title"].as_str().map(str::to_owned)
-                    })
+                    .filter_map(|chapter| chapter["tags"]["title"].as_str().map(str::to_owned))
                     .collect()
             })
             .unwrap_or_default();
         assert_eq!(
             probed_labels,
-            vec!["Opening".to_owned(), "Middle".to_owned(), "Closing".to_owned()],
+            vec![
+                "Opening".to_owned(),
+                "Middle".to_owned(),
+                "Closing".to_owned()
+            ],
             "{container}: ffprobe does not see the chapters of {}: {probed}",
             output.display()
         );
@@ -731,7 +736,11 @@ fn a_hotkey_profile_stroke_adds_a_marker_and_splits_the_recording() {
         "hotkey_macros",
         json!({"stroke": "control+shift+x", "pressed": true}),
     );
-    assert_eq!(split["matched"], json!(true), "the split stroke matched nothing");
+    assert_eq!(
+        split["matched"],
+        json!(true),
+        "the split stroke matched nothing"
+    );
 
     let listed = server.ok("live_chapter_markers", json!({"action": "list_markers"}));
     assert_eq!(
@@ -784,7 +793,10 @@ fn the_command_line_validates_refuses_and_carries_the_offline_actions() {
     // A live action is refused rather than answered from nothing.
     let (ok, stdout, stderr) =
         scratch.cli_status(&["--live-chapter-markers", r#"{"action":"list_markers"}"#]);
-    assert!(!ok, "a live action was answered with no recording: {stdout}{stderr}");
+    assert!(
+        !ok,
+        "a live action was answered with no recording: {stdout}{stderr}"
+    );
     let message = format!("{stdout}{stderr}");
     assert!(
         message.contains("No recording is running"),
@@ -808,7 +820,10 @@ fn the_command_line_validates_refuses_and_carries_the_offline_actions() {
         r#"{"action":"embed_chapters","source":"none","output":"unused.mp4",
             "markers":[{"id":1,"at_ms":0,"label":"First","bogus":true}]}"#,
     ]);
-    assert!(!ok, "a marker field the writer does not read passed: {stdout}{stderr}");
+    assert!(
+        !ok,
+        "a marker field the writer does not read passed: {stdout}{stderr}"
+    );
     assert!(
         format!("{stdout}{stderr}").contains("bogus"),
         "the refusal does not name the marker field: {stdout}{stderr}"
@@ -833,7 +848,11 @@ fn the_command_line_validates_refuses_and_carries_the_offline_actions() {
         "the RPC refusal does not name the unknown action: {message}"
     );
 
-    let output = record_with_markers(&server, &["Opening", "Closing"], Duration::from_millis(1100));
+    let output = record_with_markers(
+        &server,
+        &["Opening", "Closing"],
+        Duration::from_millis(1100),
+    );
     drop(server);
 
     let embedded = scratch.path().join("embedded.mp4");
@@ -856,7 +875,10 @@ fn the_command_line_validates_refuses_and_carries_the_offline_actions() {
     let chapters = chapters_of(&embedded);
     assert_eq!(
         chapters,
-        vec![(0u64, "Opening".to_owned()), (1500u64, "Closing".to_owned())],
+        vec![
+            (0u64, "Opening".to_owned()),
+            (1500u64, "Closing".to_owned())
+        ],
         "the offline embed did not write the requested chapters: {chapters:?}"
     );
 
@@ -873,7 +895,10 @@ fn the_command_line_validates_refuses_and_carries_the_offline_actions() {
         })
         .to_string(),
     ]);
-    assert!(!ok, "a file that is no container was embedded: {stdout}{stderr}");
+    assert!(
+        !ok,
+        "a file that is no container was embedded: {stdout}{stderr}"
+    );
 }
 
 /// A recording killed mid-flight keeps the markers already dropped, and the
@@ -978,10 +1003,7 @@ fn the_shipped_widget_declarations_carry_their_content_digests() {
             .as_str()
             .unwrap_or_else(|| panic!("{widget} carries no content digest"))
             .to_owned();
-        document
-            .as_object_mut()
-            .unwrap()
-            .remove("content_digest");
+        document.as_object_mut().unwrap().remove("content_digest");
         let canonical = serde_json::to_string(&document).unwrap();
         let digest = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
         assert_eq!(
@@ -1003,10 +1025,9 @@ fn the_shipped_widget_declarations_carry_their_content_digests() {
         }
     }
 
-    let catalog = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/settings_registry.rs"),
-    )
-    .unwrap();
+    let catalog =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/settings_registry.rs"))
+            .unwrap();
     assert!(
         catalog.contains("\"live_chapter_markers\""),
         "the operations catalog does not name the operation"
@@ -1102,7 +1123,8 @@ fn mkv_clusters_and_cue_positions(bytes: &[u8]) -> (Vec<u64>, Vec<u64>) {
     let seg_at = id_len + sz_len + hdr_size as usize;
     let (seg_id, seg_id_len) = ebml_vint(bytes, seg_at, true).expect("Segment id");
     assert_eq!(seg_id as u32, EBML_SEGMENT);
-    let (seg_size, seg_sz_len) = ebml_vint(bytes, seg_at + seg_id_len, false).expect("Segment size");
+    let (seg_size, seg_sz_len) =
+        ebml_vint(bytes, seg_at + seg_id_len, false).expect("Segment size");
     let seg_body = seg_at + seg_id_len + seg_sz_len;
     let seg_end = if seg_size == (1u64 << (7 * seg_sz_len)) - 1 {
         bytes.len()
@@ -1230,14 +1252,14 @@ fn faststart_mp4_and_hybrid_mp4_decode_cleanly_after_chapter_embedding() {
         let scratch = Scratch::new(&format!("p0-1-{container}"));
         scratch.cli(&["--settings-set", &format!("output.container={container}")]);
         let server = LiveServer::start(scratch.path());
-        let output = record_with_markers(
-            &server,
-            &["Opening", "Closing"],
-            Duration::from_millis(600),
-        );
+        let output =
+            record_with_markers(&server, &["Opening", "Closing"], Duration::from_millis(600));
         let bytes = fs::read(&output).unwrap();
         let ((mdat_payload, mdat_end), offsets) = iso_mdat_and_chunk_offsets(&bytes);
-        assert!(!offsets.is_empty(), "{container}: expected non-empty stco/co64 offsets");
+        assert!(
+            !offsets.is_empty(),
+            "{container}: expected non-empty stco/co64 offsets"
+        );
         for offset in &offsets {
             assert!(
                 (*offset as usize) >= mdat_payload && (*offset as usize) < mdat_end,
@@ -1291,11 +1313,7 @@ fn matroska_cues_remain_aligned_after_live_and_offline_chapter_embedding() {
     let scratch = Scratch::new("p0-2a-mkv-cues");
     scratch.cli(&["--settings-set", "output.container=mkv"]);
     let server = LiveServer::start(scratch.path());
-    let output = record_with_markers(
-        &server,
-        &["Intro", "Outro"],
-        Duration::from_millis(600),
-    );
+    let output = record_with_markers(&server, &["Intro", "Outro"], Duration::from_millis(600));
     drop(server);
 
     let bytes = fs::read(&output).unwrap();
@@ -1373,7 +1391,10 @@ fn matroska_definite_segment_4byte_float_duration_and_short_chapters() {
     );
     let embedded_bytes = fs::read(&embedded).unwrap();
     let (clusters, cues) = mkv_clusters_and_cue_positions(&embedded_bytes);
-    assert_eq!(cues, clusters, "Cues must track shifted Cluster on 4-byte Segment MKV");
+    assert_eq!(
+        cues, clusters,
+        "Cues must track shifted Cluster on 4-byte Segment MKV"
+    );
 
     // Salvage recover(finalize=true) on a copy with unfinished journal.
     let salvage_dir = scratch.path().join("salvage");
@@ -1425,14 +1446,31 @@ fn mcp_direct_schema_supports_embed_recover_pause_resume_and_refuses_mixed_input
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(actions.contains(&"pause"), "MCP schema missing pause: {actions:?}");
-    assert!(actions.contains(&"resume"), "MCP schema missing resume: {actions:?}");
-    let props = tool["inputSchema"]["properties"].as_object().expect("properties");
+    assert!(
+        actions.contains(&"pause"),
+        "MCP schema missing pause: {actions:?}"
+    );
+    assert!(
+        actions.contains(&"resume"),
+        "MCP schema missing resume: {actions:?}"
+    );
+    let props = tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties");
     assert!(props.contains_key("markers"), "MCP schema missing markers");
     assert!(props.contains_key("journal"), "MCP schema missing journal");
-    assert!(props.contains_key("finalize"), "MCP schema missing finalize");
-    assert!(!props.contains_key("at_ms"), "MCP schema should not advertise rejected at_ms");
-    assert!(!props.contains_key("chapters"), "MCP schema should not advertise rejected chapters");
+    assert!(
+        props.contains_key("finalize"),
+        "MCP schema missing finalize"
+    );
+    assert!(
+        !props.contains_key("at_ms"),
+        "MCP schema should not advertise rejected at_ms"
+    );
+    assert!(
+        !props.contains_key("chapters"),
+        "MCP schema should not advertise rejected chapters"
+    );
 
     // Mixed `input` + direct arguments must be refused.
     let mixed_err = server.refused(
@@ -1512,9 +1550,16 @@ fn mcp_direct_schema_supports_embed_recover_pause_resume_and_refuses_mixed_input
             "finalize": true
         }),
     );
-    assert_eq!(salvaged["unfinished"], json!(1), "salvage result: {salvaged}");
+    assert_eq!(
+        salvaged["unfinished"],
+        json!(1),
+        "salvage result: {salvaged}"
+    );
     assert!(
-        salvaged["finalized"][0]["duration_ms"].as_u64().unwrap_or(0) >= 10,
+        salvaged["finalized"][0]["duration_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 10,
         "salvage duration_ms too short: {salvaged}"
     );
     assert_eq!(
@@ -1874,9 +1919,16 @@ fn crashed_hybrid_mp4_and_torn_tail_recover_finalize_preserves_all_chapters() {
             .to_string(),
         ]);
         assert_eq!(salvaged["unfinished"], json!(1), "{label}: {salvaged}");
-        assert_eq!(salvaged["finalized"][0]["recovered"], json!(true), "{label}: {salvaged}");
+        assert_eq!(
+            salvaged["finalized"][0]["recovered"],
+            json!(true),
+            "{label}: {salvaged}"
+        );
         assert!(
-            salvaged["finalized"][0]["duration_ms"].as_u64().unwrap_or(0) > 0,
+            salvaged["finalized"][0]["duration_ms"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
             "{label}: duration_ms must be > 0: {salvaged}"
         );
         assert_eq!(
@@ -1975,9 +2027,16 @@ fn crashed_mkv_and_zero_frame_media_recover_finalize_behavior() {
             .to_string(),
         ]);
         assert_eq!(salvaged["unfinished"], json!(1), "{label}: {salvaged}");
-        assert_eq!(salvaged["finalized"][0]["recovered"], json!(true), "{label}: {salvaged}");
+        assert_eq!(
+            salvaged["finalized"][0]["recovered"],
+            json!(true),
+            "{label}: {salvaged}"
+        );
         assert!(
-            salvaged["finalized"][0]["duration_ms"].as_u64().unwrap_or(0) > 0,
+            salvaged["finalized"][0]["duration_ms"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
             "{label}: duration_ms must be > 0: {salvaged}"
         );
         assert_eq!(
@@ -2030,8 +2089,16 @@ fn crashed_mkv_and_zero_frame_media_recover_finalize_behavior() {
         })
         .to_string(),
     ]);
-    assert_eq!(zero_salvage["finalized"][0]["recovered"], json!(false), "{zero_salvage}");
-    assert_eq!(zero_salvage["finalized"][0]["chapters"], json!(0), "{zero_salvage}");
+    assert_eq!(
+        zero_salvage["finalized"][0]["recovered"],
+        json!(false),
+        "{zero_salvage}"
+    );
+    assert_eq!(
+        zero_salvage["finalized"][0]["chapters"],
+        json!(0),
+        "{zero_salvage}"
+    );
     let still_open = scratch.cli(&[
         "--live-chapter-markers",
         "recover",
@@ -2059,7 +2126,11 @@ fn offline_embed_rejects_overflowing_timestamps_cleanly_on_mp4_and_mkv() {
     drop(server);
 
     let mkv = scratch.path().join("clean.mkv");
-    fs::write(&mkv, build_4byte_segment_f32_duration_mkv(1_000_000, 2000.0f32)).unwrap();
+    fs::write(
+        &mkv,
+        build_4byte_segment_f32_duration_mkv(1_000_000, 2000.0f32),
+    )
+    .unwrap();
 
     for (label, source, ext) in [("mp4", &mp4, "mp4"), ("mkv", &mkv, "mkv")] {
         let out = scratch.path().join(format!("overflow-{label}.{ext}"));
@@ -2081,7 +2152,9 @@ fn offline_embed_rejects_overflowing_timestamps_cleanly_on_mp4_and_mkv() {
             "{label}: u64::MAX timestamp must be refused: {stdout}{stderr}"
         );
         assert!(
-            format!("{stdout}{stderr}").to_ascii_lowercase().contains("overflow"),
+            format!("{stdout}{stderr}")
+                .to_ascii_lowercase()
+                .contains("overflow"),
             "{label}: refusal must name overflow: {stdout}{stderr}"
         );
         assert!(

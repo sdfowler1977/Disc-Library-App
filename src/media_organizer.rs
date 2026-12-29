@@ -55,17 +55,14 @@ pub const CATALOG_FORMAT: &str = "media-catalog";
 pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
     // Modern & streaming video containers
     "mp4", "m4v", "mkv", "mov", "webm", "ts", "m2ts", "mts", "m2t", "flv", "f4v", "mxf", "ogv",
-    "3gp", "3g2", "ivf", "y4m",
-    // Legacy, tape, disc, broadcast and game video formats
+    "3gp", "3g2", "ivf", "y4m", // Legacy, tape, disc, broadcast and game video formats
     "avi", "wmv", "asf", "dv", "dif", "vob", "ifo", "bup", "bik", "bk2", "smk", "mpg", "mpeg",
     "m2v", "m1v", "m2p", "mpv", "mod", "tod", "trp", "tp", "wtv", "dvr-ms", "rm", "rmvb", "divx",
-    "xvid", "nut", "r3d", "braw",
-    // Raw video elementary bitstreams
-    "h264", "264", "h265", "265", "hevc", "av1",
-    // Lossless & lossy audio formats
-    "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc",
-    "ogg", "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr",
-    "pcm", "au", "snd",
+    "xvid", "nut", "r3d", "braw", // Raw video elementary bitstreams
+    "h264", "264", "h265", "265", "hevc", "av1", // Lossless & lossy audio formats
+    "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc", "ogg",
+    "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr", "pcm",
+    "au", "snd",
 ];
 
 /// The recognized container/bitstream signature read directly from file bytes.
@@ -242,8 +239,8 @@ pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
     if bytes.len() >= 16
         && bytes[..16]
             == [
-                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
-                0x62, 0xCE, 0x6C,
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+                0xCE, 0x6C,
             ]
     {
         return Some(MediaSignature::Asf);
@@ -416,13 +413,7 @@ pub fn is_reserved_disc_structure(path: &Path) -> bool {
                 let lower = name.to_string_lossy().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
-                    "video_ts"
-                        | "audio_ts"
-                        | "bdmv"
-                        | "bdav"
-                        | "certificate"
-                        | "aacs"
-                        | "jacket_p"
+                    "video_ts" | "audio_ts" | "bdmv" | "bdav" | "certificate" | "aacs" | "jacket_p"
                 ) {
                     return true;
                 }

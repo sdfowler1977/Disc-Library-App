@@ -135,10 +135,7 @@ pub fn encode(
 }
 
 /// Show the first pictures of a source.
-pub fn preview(
-    source: &Path,
-    mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
-) -> R<()> {
+pub fn preview(source: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
     media_pipeline::preview_stream(source, &mut frame)
 }
 

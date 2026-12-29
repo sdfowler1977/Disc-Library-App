@@ -278,10 +278,7 @@ fn read_ppm(path: &Path) -> (u32, u32, Vec<[u8; 3]>) {
     let body = &bytes[at..];
     let count = (width * height) as usize;
     assert_eq!(body.len(), count * 3, "the picture body is short");
-    let pixels = body
-        .chunks_exact(3)
-        .map(|p| [p[0], p[1], p[2]])
-        .collect();
+    let pixels = body.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
     (width, height, pixels)
 }
 
@@ -390,7 +387,11 @@ fn planes_of(colour: [u8; 3]) -> (u8, u8, u8) {
 /// A real H.264 Baseline picture in an MP4, built bit-exactly here with
 /// lossless I_PCM macroblocks so the decoded picture is the authored one.
 /// `colour_of` names the backdrop colour of each 16x16 macroblock.
-fn build_encoded_picture(width: usize, height: usize, colour_of: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+fn build_encoded_picture(
+    width: usize,
+    height: usize,
+    colour_of: impl Fn(usize, usize) -> [u8; 3],
+) -> Vec<u8> {
     assert_eq!(width % 16, 0);
     assert_eq!(height % 16, 0);
     let mb_w = (width / 16) as u32;
@@ -591,11 +592,11 @@ fn a_real_still_is_keyed_and_the_measurement_matches_the_published_standard() {
     let home = ScratchDir::new("still");
     let source = home.join("backdrop.ppm");
     let pixels = [
-        KEY,                                     // the key colour itself
-        [0, 255, 0],                             // a second backdrop pixel
-        [200, 160, 140],                         // a subject that survives
-        [64, 255, 0],                            // one inside the smoothness band
-        [255, 255, 255],                         // a highlight that survives
+        KEY,             // the key colour itself
+        [0, 255, 0],     // a second backdrop pixel
+        [200, 160, 140], // a subject that survives
+        [64, 255, 0],    // one inside the smoothness band
+        [255, 255, 255], // a highlight that survives
         // One channel at the published band edge and two more inside it: the
         // largest channel difference is what the Chebyshev space measures, so
         // this pixel is only partial under that space and only fully kept
@@ -655,7 +656,9 @@ fn a_real_still_is_keyed_and_the_measurement_matches_the_published_standard() {
     assert_eq!(measured["kept"], json!(expected_kept));
     assert_eq!(measured["partial"], json!(expected_partial));
     assert_eq!(measured["spill_corrected"], json!(0));
-    assert!((measured["matte_mean"].as_f64().unwrap() - total / pixels.len() as f64).abs() < 1.0e-9);
+    assert!(
+        (measured["matte_mean"].as_f64().unwrap() - total / pixels.len() as f64).abs() < 1.0e-9
+    );
     assert!((measured["matte_minimum"].as_f64().unwrap() - lowest).abs() < 1.0e-9);
     assert!((measured["matte_maximum"].as_f64().unwrap() - highest).abs() < 1.0e-9);
 
@@ -852,7 +855,10 @@ fn choke_erodes_and_feather_blurs_the_matte_edge() {
         feathered[2][1] < plain[2][1],
         "the feather did not soften the subject edge"
     );
-    assert_eq!(feathered[0], plain[0], "the far end of the row is unchanged");
+    assert_eq!(
+        feathered[0], plain[0],
+        "the far end of the row is unchanged"
+    );
 }
 
 /// A luma key separates on brightness alone, which is the luma half of the
@@ -883,7 +889,13 @@ fn a_luma_key_separates_on_brightness_alone() {
     assert_eq!(result["key"]["kept"], json!(2));
 
     let (_, _, written) = read_ppm(&output);
-    let level = matte("luma", dark, [10, 10, 10], f64::from(0.2f32), f64::from(0.1f32));
+    let level = matte(
+        "luma",
+        dark,
+        [10, 10, 10],
+        f64::from(0.2f32),
+        f64::from(0.1f32),
+    );
     assert_eq!(level, 0.0);
     assert_eq!(written[0], [0, 0, 0]);
     let bright_level = matte(
@@ -895,7 +907,13 @@ fn a_luma_key_separates_on_brightness_alone() {
     );
     assert_eq!(bright_level, 1.0);
     assert_eq!(written[1], bright);
-    let backdrop_level = matte("luma", KEY, [10, 10, 10], f64::from(0.2f32), f64::from(0.1f32));
+    let backdrop_level = matte(
+        "luma",
+        KEY,
+        [10, 10, 10],
+        f64::from(0.2f32),
+        f64::from(0.1f32),
+    );
     assert_eq!(backdrop_level, 1.0);
     assert_eq!(written[2], KEY);
 }
@@ -1114,8 +1132,14 @@ fn the_served_surface_keys_a_real_picture_and_reports_the_same_measurement() {
             "the served schema must describe {field}"
         );
     }
-    assert_eq!(properties["space"]["enum"], json!(["rgb", "ycbcr", "hsv", "luma", "chebyshev"]));
-    assert_eq!(properties["spill_mode"]["enum"], json!(["none", "auto", "green", "blue"]));
+    assert_eq!(
+        properties["space"]["enum"],
+        json!(["rgb", "ycbcr", "hsv", "luma", "chebyshev"])
+    );
+    assert_eq!(
+        properties["spill_mode"]["enum"],
+        json!(["none", "auto", "green", "blue"])
+    );
     assert_eq!(properties["preview"]["enum"], json!(["keyed", "matte"]));
     assert!(
         properties["workers"].get("maximum").is_none(),
@@ -1146,7 +1170,16 @@ fn the_served_surface_keys_a_real_picture_and_reports_the_same_measurement() {
         }),
     );
 
-    for field in ["pixels", "keyed", "kept", "partial", "spill_corrected", "space", "key", "preview"] {
+    for field in [
+        "pixels",
+        "keyed",
+        "kept",
+        "partial",
+        "spill_corrected",
+        "space",
+        "key",
+        "preview",
+    ] {
         assert_eq!(
             structured["key"][field], local["key"][field],
             "the served and local measurements disagree on {field}"
@@ -1315,7 +1348,10 @@ fn a_studio_scene_carries_the_whole_control_set() {
 // ---------------------------------------------------------------------------
 
 fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
-    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "missing PNG signature");
+    assert!(
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "missing PNG signature"
+    );
     let mut at = 8usize;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -1421,7 +1457,8 @@ fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
         match btype {
             0 => {
                 bits.align();
-                let len = u16::from_le_bytes([bits.data[bits.byte], bits.data[bits.byte + 1]]) as usize;
+                let len =
+                    u16::from_le_bytes([bits.data[bits.byte], bits.data[bits.byte + 1]]) as usize;
                 bits.byte += 4;
                 raw.extend_from_slice(&bits.data[bits.byte..bits.byte + len]);
                 bits.byte += len;
@@ -1459,7 +1496,11 @@ fn decode_rgba_png(bytes: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
         let dst = y * row_bytes;
         for i in 0..row_bytes {
             let left = if i >= 4 { recon[dst + i - 4] } else { 0 };
-            let up = if y > 0 { recon[(y - 1) * row_bytes + i] } else { 0 };
+            let up = if y > 0 {
+                recon[(y - 1) * row_bytes + i]
+            } else {
+                0
+            };
             recon[dst + i] = match filter {
                 0 => src[i],
                 1 => src[i].wrapping_add(left),
@@ -1520,12 +1561,22 @@ fn a_real_still_exports_transparent_rgba_png_and_preserves_ppm() {
     let (w, h, rgba) = decode_rgba_png(&fs::read(&png_out).unwrap());
     assert_eq!((w, h), (3, 1));
     assert_eq!(rgba[0][3], 0, "backdrop pixel must be fully transparent");
-    assert_eq!(rgba[1], [200, 160, 140, 255], "subject must remain opaque and intact");
+    assert_eq!(
+        rgba[1],
+        [200, 160, 140, 255],
+        "subject must remain opaque and intact"
+    );
 
     let level = matte("chebyshev", edge, KEY, f64::from(0.2f32), f64::from(0.1f32));
     let expected_alpha = (level * 255.0).round() as u8;
-    assert_eq!(rgba[2][3], expected_alpha, "partial edge carries exact matte alpha");
-    assert_eq!(rgba[2][0], edge[0], "straight RGBA preserves red without premultiplying");
+    assert_eq!(
+        rgba[2][3], expected_alpha,
+        "partial edge carries exact matte alpha"
+    );
+    assert_eq!(
+        rgba[2][0], edge[0],
+        "straight RGBA preserves red without premultiplying"
+    );
     assert!(rgba[2][1] < edge[1], "spill suppression reduces edge green");
 
     // Re-keying a transparent PNG preserves incoming transparency.
@@ -1596,19 +1647,36 @@ fn a_real_encoded_video_exports_transparent_mov_and_mkv_with_real_alpha() {
     assert_eq!(mov_res["codec"], json!("png"));
     assert_eq!(mov_res["alpha"], json!(true));
     let mov_bytes = fs::read(&mov_out).unwrap();
-    assert_eq!(&mov_bytes[4..12], b"ftypqt  ", "expected QuickTime MOV header");
-    assert!(mov_bytes.windows(4).any(|w| w == b"png "), "MOV must carry png sample entry");
+    assert_eq!(
+        &mov_bytes[4..12],
+        b"ftypqt  ",
+        "expected QuickTime MOV header"
+    );
+    assert!(
+        mov_bytes.windows(4).any(|w| w == b"png "),
+        "MOV must carry png sample entry"
+    );
 
     let tracks = disc_library::media_pipeline::mp4::read_tracks(&mov_out).unwrap();
-    let vtrack = tracks.iter().find(|t| t.is_video()).expect("MOV video track");
+    let vtrack = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("MOV video track");
     assert_eq!(vtrack.codec, "png ");
     assert_eq!(vtrack.sizes.len(), 1);
     let mut mov_file = fs::File::open(&mov_out).unwrap();
-    let png_sample = disc_library::media_pipeline::mp4::read_sample(&mut mov_file, vtrack, 0).unwrap();
+    let png_sample =
+        disc_library::media_pipeline::mp4::read_sample(&mut mov_file, vtrack, 0).unwrap();
     let (mw, mh, mov_rgba) = decode_rgba_png(&png_sample);
     assert_eq!((mw as usize, mh as usize), (size, size));
-    assert_eq!(mov_rgba[0][3], 0, "MOV backdrop macroblock (0,0) must be transparent");
-    assert_eq!(mov_rgba[16][3], 255, "MOV subject macroblock (1,0) must be opaque");
+    assert_eq!(
+        mov_rgba[0][3], 0,
+        "MOV backdrop macroblock (0,0) must be transparent"
+    );
+    assert_eq!(
+        mov_rgba[16][3], 255,
+        "MOV subject macroblock (1,0) must be opaque"
+    );
 
     // Round-trip keyed MOV back through chroma_key.
     let mov_again = home.join("rekeyed.mov");
@@ -1640,17 +1708,32 @@ fn a_real_encoded_video_exports_transparent_mov_and_mkv_with_real_alpha() {
     assert_eq!(mkv_res["codec"], json!("ffv1"));
     assert_eq!(mkv_res["alpha"], json!(true));
     let mkv_bytes = fs::read(&mkv_out).unwrap();
-    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "expected EBML MKV header");
-    assert!(mkv_bytes.windows(6).any(|w| w == b"V_FFV1"), "MKV must carry V_FFV1");
+    assert_eq!(
+        &mkv_bytes[0..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "expected EBML MKV header"
+    );
+    assert!(
+        mkv_bytes.windows(6).any(|w| w == b"V_FFV1"),
+        "MKV must carry V_FFV1"
+    );
     assert!(
         mkv_bytes.windows(4).any(|w| w == [0x53, 0xC0, 0x81, 0x01]),
         "MKV Video element must declare AlphaMode=1"
     );
 
     let demux = disc_library::media_pipeline::mkv::read_mkv_media(&mkv_out).unwrap();
-    let vtr = demux.tracks.iter().find(|t| t.track_type == 1).expect("MKV video track");
+    let vtr = demux
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("MKV video track");
     assert_eq!(vtr.codec_id, "V_FFV1");
-    let vblk = demux.blocks.iter().find(|b| b.track_number == vtr.track_number).expect("MKV frame");
+    let vblk = demux
+        .blocks
+        .iter()
+        .find(|b| b.track_number == vtr.track_number)
+        .expect("MKV frame");
     let (_, _, _, alpha_plane, cfg) =
         disc_library::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
             &vtr.codec_private,
@@ -1659,10 +1742,19 @@ fn a_real_encoded_video_exports_transparent_mov_and_mkv_with_real_alpha() {
             size,
         )
         .unwrap();
-    assert!(cfg.alpha_plane, "FFV1 ConfigurationRecord must declare alpha_plane=1");
+    assert!(
+        cfg.alpha_plane,
+        "FFV1 ConfigurationRecord must declare alpha_plane=1"
+    );
     let alpha = alpha_plane.expect("decoded FFV1 alpha plane");
-    assert_eq!(alpha[0], 0, "MKV backdrop macroblock (0,0) must be transparent");
-    assert_eq!(alpha[16], 255, "MKV subject macroblock (1,0) must be opaque");
+    assert_eq!(
+        alpha[0], 0,
+        "MKV backdrop macroblock (0,0) must be transparent"
+    );
+    assert_eq!(
+        alpha[16], 255,
+        "MKV subject macroblock (1,0) must be opaque"
+    );
 
     // Round-trip keyed MKV back through chroma_key into a transparent MOV,
     // proving the MKV FFV1-alpha reader preserves alpha into downstream keying.
@@ -1681,8 +1773,14 @@ fn a_real_encoded_video_exports_transparent_mov_and_mkv_with_real_alpha() {
     let mut rt_file = fs::File::open(&mkv_to_mov).unwrap();
     let rt_png = disc_library::media_pipeline::mp4::read_sample(&mut rt_file, rt_v, 0).unwrap();
     let (_, _, rt_rgba) = decode_rgba_png(&rt_png);
-    assert_eq!(rt_rgba[0][3], 0, "MKV->MOV round-trip preserves transparent backdrop");
-    assert_eq!(rt_rgba[16][3], 255, "MKV->MOV round-trip preserves opaque subject");
+    assert_eq!(
+        rt_rgba[0][3], 0,
+        "MKV->MOV round-trip preserves transparent backdrop"
+    );
+    assert_eq!(
+        rt_rgba[16][3], 255,
+        "MKV->MOV round-trip preserves opaque subject"
+    );
 }
 
 /// Wrong JSON types for `space`, `spill_mode`, and `preview` return scoped
@@ -1813,8 +1911,14 @@ fn large_finite_edge_radii_and_resource_policy_workers_work_end_to_end() {
     let expected_std = if cores <= 1 { 1 } else { (cores / 2).max(2) };
     assert_eq!(std_w, expected_std, "Standard mode follows 50% core policy");
     assert_eq!(perf_w, cores, "Performance mode uses measured host cores");
-    assert_eq!(yolo_w, requested_workers, "YOLO mode keeps workers uncapped");
-    assert!(yolo_w > perf_w, "YOLO must exceed Performance when more workers are requested");
+    assert_eq!(
+        yolo_w, requested_workers,
+        "YOLO mode keeps workers uncapped"
+    );
+    assert!(
+        yolo_w > perf_w,
+        "YOLO must exceed Performance when more workers are requested"
+    );
 }
 
 /// Invalid chroma-key defaults are rejected when written through CLI and MCP
@@ -1848,13 +1952,28 @@ fn invalid_chroma_key_settings_writes_are_refused_without_corrupting_saved_defau
         ("nothex key_color", r#"{"key_color":"nothex"}"#),
         ("short key_color", r##"{"key_color":"#12345"}"##),
         ("null key_color", r#"{"key_color":null}"#),
-        ("bad key_colors entry", r##"{"key_colors":["#00ff00","bad"]}"##),
+        (
+            "bad key_colors entry",
+            r##"{"key_colors":["#00ff00","bad"]}"##,
+        ),
         ("null key_colors", r#"{"key_colors":null}"#),
-        ("inverted clip points", r#"{"clip_black":0.8,"clip_white":0.2}"#),
-        ("disabled with inverted clips", r#"{"enabled":false,"clip_black":0.9,"clip_white":0.1}"#),
-        ("disabled with bad similarity", r#"{"enabled":false,"similarity":1.5}"#),
+        (
+            "inverted clip points",
+            r#"{"clip_black":0.8,"clip_white":0.2}"#,
+        ),
+        (
+            "disabled with inverted clips",
+            r#"{"enabled":false,"clip_black":0.9,"clip_white":0.1}"#,
+        ),
+        (
+            "disabled with bad similarity",
+            r#"{"enabled":false,"similarity":1.5}"#,
+        ),
         ("out of range similarity", r#"{"similarity":1.5}"#),
-        ("bad spill masked by spill_strength", r#"{"spill":1.4,"spill_strength":0.4}"#),
+        (
+            "bad spill masked by spill_strength",
+            r#"{"spill":1.4,"spill_strength":0.4}"#,
+        ),
         ("negative choke", r#"{"choke":-1}"#),
         ("negative feather", r#"{"feather":-0.5}"#),
         ("unknown space", r#"{"space":"cmyk"}"#),
@@ -1881,10 +2000,7 @@ fn invalid_chroma_key_settings_writes_are_refused_without_corrupting_saved_defau
             "CLI --settings-set must return a scoped error for {label}"
         );
 
-        let rpc = harness.call_tool(
-            "settings_set",
-            json!({"key": "chroma_key", "value": raw}),
-        );
+        let rpc = harness.call_tool("settings_set", json!({"key": "chroma_key", "value": raw}));
         assert_eq!(
             rpc["isError"],
             json!(true),
@@ -1926,7 +2042,11 @@ fn a_studio_scene_refuses_invalid_chroma_key_colour_channels_with_scoped_error()
         ("negative channel", json!([-1, 255, 0, 255]), json!([])),
         ("float channel", json!([0, 12.5, 0, 255]), json!([])),
         ("string channel", json!([0, "green", 0, 255]), json!([])),
-        ("overflow in colours list", json!([0, 255, 0, 255]), json!([[0, 0, 256, 255]])),
+        (
+            "overflow in colours list",
+            json!([0, 255, 0, 255]),
+            json!([[0, 0, 256, 255]]),
+        ),
     ] {
         let scene = json!({
             "version": 1,
@@ -1993,7 +2113,11 @@ fn a_studio_scene_refuses_invalid_chroma_key_colour_channels_with_scoped_error()
             }]
         }]
     });
-    fs::write(&scene_file, serde_json::to_vec_pretty(&valid_scene).unwrap()).unwrap();
+    fs::write(
+        &scene_file,
+        serde_json::to_vec_pretty(&valid_scene).unwrap(),
+    )
+    .unwrap();
     let ok = bin_cmd(&home)
         .args(["--output-projector", r#"{"action":"targets"}"#])
         .output()
@@ -2049,7 +2173,10 @@ fn chroma_key_above_u16_max_keys_suppresses_correct_spill_on_real_still() {
         "pixel 0 blue spill from key index 65536 must be suppressed, got {:?}",
         pixels[0]
     );
-    assert_eq!(pixels[0][1], 140, "green channel must not be wrongly suppressed");
+    assert_eq!(
+        pixels[0][1], 140,
+        "green channel must not be wrongly suppressed"
+    );
     assert_eq!(pixels[1][3], 0, "green backdrop must be keyed out");
     assert_eq!(pixels[2][3], 255, "subject must remain opaque");
 }
@@ -2405,8 +2532,12 @@ fn build_textured_encoded_clip(width: usize, height: usize, frame_count: usize) 
                             let yv = match pat {
                                 0 => 225u8.saturating_sub(((gx * 7 + frame * 13) % 70) as u8),
                                 1 => 60u8.saturating_add(((gy * 11 + frame * 17) % 80) as u8),
-                                2 => 185u8.saturating_sub(((gx * 5 + gy * 3 + frame * 9) % 60) as u8),
-                                _ => 95u8.saturating_add(((gx * 3 + gy * 13 + frame * 7) % 90) as u8),
+                                2 => {
+                                    185u8.saturating_sub(((gx * 5 + gy * 3 + frame * 9) % 60) as u8)
+                                }
+                                _ => {
+                                    95u8.saturating_add(((gx * 3 + gy * 13 + frame * 7) % 90) as u8)
+                                }
                             };
                             y_plane[py * 16 + px] = yv;
                         }
@@ -2414,8 +2545,10 @@ fn build_textured_encoded_clip(width: usize, height: usize, frame_count: usize) 
                     for cy in 0..8usize {
                         for cx in 0..8usize {
                             let idx = cy * 8 + cx;
-                            cb_plane[idx] = 110u8.saturating_add(((cx * 9 + cy * 7 + frame * 11) % 70) as u8);
-                            cr_plane[idx] = 135u8.saturating_add(((cx * 13 + cy * 5 + frame * 15) % 85) as u8);
+                            cb_plane[idx] =
+                                110u8.saturating_add(((cx * 9 + cy * 7 + frame * 11) % 70) as u8);
+                            cr_plane[idx] =
+                                135u8.saturating_add(((cx * 13 + cy * 5 + frame * 15) % 85) as u8);
                         }
                     }
                     idr.write_raw_bytes(&y_plane);
@@ -2594,7 +2727,10 @@ fn chroma_key_bitrate_kbps_is_configurable_across_surfaces_and_governs_real_vide
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 
     let home = ScratchDir::new("bitrate-kbps-e2e");
     let xdg = home.join("xdg");
@@ -2710,7 +2846,10 @@ fn chroma_key_bitrate_kbps_is_configurable_across_surfaces_and_governs_real_vide
                 "bitrate_kbps": bad,
             }),
         );
-        assert!(err.contains("bitrate_kbps"), "expected bitrate_kbps error, got: {err}");
+        assert!(
+            err.contains("bitrate_kbps"),
+            "expected bitrate_kbps error, got: {err}"
+        );
         assert!(!bad_out.exists());
     }
 
@@ -2898,13 +3037,21 @@ fn chroma_key_key_color_list_honors_standard_ceiling_and_yolo_uncapped() {
         .args(["--settings-set", "memory_budget.mode=standard"])
         .output()
         .expect("set memory_budget.mode=standard");
-    assert!(set_mode.status.success(), "{}", String::from_utf8_lossy(&set_mode.stderr));
+    assert!(
+        set_mode.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_mode.stderr)
+    );
     let set_ceil = bin_cmd(&home_settings)
         .env("XDG_DATA_HOME", &xdg_settings)
         .args(["--settings-set", "memory_budget.ceiling_bytes=4096"])
         .output()
         .expect("set memory_budget.ceiling_bytes=4096");
-    assert!(set_ceil.status.success(), "{}", String::from_utf8_lossy(&set_ceil.stderr));
+    assert!(
+        set_ceil.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_ceil.stderr)
+    );
 
     let five_k = vec![json!("#00ff00"); 5000];
     let refused_5k = home_settings.join("refused_5k.ppm");

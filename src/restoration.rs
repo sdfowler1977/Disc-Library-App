@@ -290,7 +290,9 @@ mod tests {
             60000
         );
         assert_eq!(
-            Quality::parse("maximum", "grain").unwrap().kbps(4320, false),
+            Quality::parse("maximum", "grain")
+                .unwrap()
+                .kbps(4320, false),
             150000
         );
         assert!(Quality::parse("ultra", "grain").is_err());

@@ -174,7 +174,11 @@ fn write_test_wave(path: &Path) {
     data.extend_from_slice(b"data");
     data.extend_from_slice(&bytes.to_le_bytes());
     for i in 0..samples {
-        let sample = if (i / 100) % 2 == 0 { 4000i16 } else { -4000i16 };
+        let sample = if (i / 100) % 2 == 0 {
+            4000i16
+        } else {
+            -4000i16
+        };
         data.extend_from_slice(&sample.to_le_bytes());
     }
     fs::write(path, data).expect("test wave written");
@@ -191,11 +195,15 @@ fn free_port() -> u16 {
 }
 
 fn seed_settings(data: &Path, overrides: Option<Value>) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
     if let Some(overrides) = overrides {
-        fs::write(data.join("studio.json"), json!({ "overrides": overrides }).to_string())
-            .expect("the saved settings are written");
+        fs::write(
+            data.join("studio.json"),
+            json!({ "overrides": overrides }).to_string(),
+        )
+        .expect("the saved settings are written");
     }
 }
 
@@ -213,9 +221,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -226,13 +237,17 @@ impl Server {
         }
         let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
     }
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -242,8 +257,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -261,7 +280,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -318,7 +340,10 @@ impl Server {
             json!({ "name": name, "arguments": arguments }),
         );
         assert_eq!(result["isError"], json!(true), "the {name} call fails");
-        result["content"][0]["text"].as_str().unwrap_or("").to_string()
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     }
 }
 
@@ -336,35 +361,75 @@ fn conversion_profiles_served_ingest_and_scoped_errors() {
     let server = Server::start(&scratch.data());
     let tools = server.handshake();
     let method = "conversion_profiles";
-    assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == method
-        && t["inputSchema"]["properties"]["overrides"]["properties"]["codec"].is_object()));
-    assert!(server.rpc("settings.describe", json!({})).as_array().unwrap()
-        .iter().any(|row| row["key"] == method));
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == method
+            && t["inputSchema"]["properties"]["overrides"]["properties"]["codec"].is_object()));
+    assert!(server
+        .rpc("settings.describe", json!({}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["key"] == method));
     let src = scratch.path().join("program.m2v");
-    fs::write(&src, mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
-        width: 64, height: 48, aspect: mpeg2::VideoAspect::Ratio4x3,
-        frame_count: 6, telecined: false, letterboxed: false, luma_level: 96,
-    })).unwrap();
+    fs::write(
+        &src,
+        mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: mpeg2::VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 96,
+        }),
+    )
+    .unwrap();
     let movie = scratch.path().join("editor.mov");
-    let saved = server.call(method, json!({"action":"save","profile":"edit","name":"daily",
-        "overrides":{"codec":"prores_422"}}));
-    assert_eq!(saved, server.rpc(method, json!({"action":"load","profile":"daily"})));
-    let bad = server.fails(method, json!({"action":"apply","profile":"daily","source":src,
-        "output":movie,"markers":[{"kind":"cut","frame":600,"label":"Outside"}]}));
+    let saved = server.call(
+        method,
+        json!({"action":"save","profile":"edit","name":"daily",
+        "overrides":{"codec":"prores_422"}}),
+    );
+    assert_eq!(
+        saved,
+        server.rpc(method, json!({"action":"load","profile":"daily"}))
+    );
+    let bad = server.fails(
+        method,
+        json!({"action":"apply","profile":"daily","source":src,
+        "output":movie,"markers":[{"kind":"cut","frame":600,"label":"Outside"}]}),
+    );
     assert!(bad.contains("timeline"), "{bad}");
     assert!(!movie.exists());
-    let result = server.rpc(method, json!({"action":"apply","source":src,"output":movie,
-        "profile":"daily","markers":[{"kind":"chapter","label":"Act one","frame":1}]}));
+    let result = server.rpc(
+        method,
+        json!({"action":"apply","source":src,"output":movie,
+        "profile":"daily","markers":[{"kind":"chapter","label":"Act one","frame":1}]}),
+    );
     assert_eq!(result["frames"], 6);
     assert_eq!(result["profile"]["codec"], "prores_422");
-    let export = server.call(method, json!({"action":"export","source":movie,
-        "output":scratch.path().join("second.xml"),"start_frame":17982}));
+    let export = server.call(
+        method,
+        json!({"action":"export","source":movie,
+        "output":scratch.path().join("second.xml"),"start_frame":17982}),
+    );
     let xml = fs::read_to_string(export["xml"].as_str().unwrap()).unwrap();
     assert!(xml.contains("00:10:00;00") && xml.contains("<name>Act one</name>"));
-    assert!(server.fails(method, json!({"action":"validate","profile":"share",
-        "overrides":{"target_kbps":20000,"max_kbps":1000}})).contains("max_kbps"));
+    assert!(server
+        .fails(
+            method,
+            json!({"action":"validate","profile":"share",
+        "overrides":{"target_kbps":20000,"max_kbps":1000}})
+        )
+        .contains("max_kbps"));
     assert!(server.rpc("settings.describe", json!({})).is_array());
-    assert_eq!(server.call(method, json!({"action":"list"}))["saved"], json!(["daily"]));
+    assert_eq!(
+        server.call(method, json!({"action":"list"}))["saved"],
+        json!(["daily"])
+    );
 
     // Mixed audio-only WAV + colliding video extensions over served MCP/RPC.
     let batch_in = scratch.path().join("mixed_in");
@@ -440,7 +505,10 @@ fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
     assert_eq!(receipt["resumed"], json!(false));
     assert!(receipt["job"].as_str().is_some_and(|job| !job.is_empty()));
     let delivered = destination.join("movie.bin");
-    assert_eq!(Path::new(receipt["destination"].as_str().unwrap()), delivered);
+    assert_eq!(
+        Path::new(receipt["destination"].as_str().unwrap()),
+        delivered
+    );
     assert_eq!(fs::read(&delivered).unwrap(), bytes);
 
     let second_source = scratch.path().join("custom.src");
@@ -465,7 +533,10 @@ fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
         Path::new(delivered_second["destination"].as_str().unwrap()),
         destination.join("custom.bin")
     );
-    assert_eq!(fs::read(destination.join("custom.bin")).unwrap(), second_bytes);
+    assert_eq!(
+        fs::read(destination.join("custom.bin")).unwrap(),
+        second_bytes
+    );
 
     let repeated = cli_ok(
         &data,
@@ -480,7 +551,10 @@ fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
     assert_eq!(repeated["verified"], json!(true));
     assert_eq!(repeated["digest"], json!(second_digest));
     assert_eq!(repeated["attempts"], json!(1));
-    assert_eq!(fs::read(destination.join("custom.bin")).unwrap(), second_bytes);
+    assert_eq!(
+        fs::read(destination.join("custom.bin")).unwrap(),
+        second_bytes
+    );
 
     let empty = scratch.path().join("empty");
     fs::create_dir_all(&empty).unwrap();
@@ -498,7 +572,9 @@ fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
     assert_eq!(report["files"], json!([]));
     assert!(report["free_bytes"].as_u64().is_some());
     if cfg!(target_os = "linux") {
-        assert!(report["fstype"].as_str().is_some_and(|kind| !kind.is_empty()));
+        assert!(report["fstype"]
+            .as_str()
+            .is_some_and(|kind| !kind.is_empty()));
     }
 
     let recovery = cli_ok(
@@ -521,7 +597,9 @@ fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
         ],
         &[],
     );
-    let jobs = recovered["jobs"].as_array().expect("the recovery reports jobs");
+    let jobs = recovered["jobs"]
+        .as_array()
+        .expect("the recovery reports jobs");
     assert_eq!(jobs.len(), 3);
     for job in jobs {
         assert_eq!(job["action"], json!("confirmed"));
@@ -612,7 +690,10 @@ fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
     assert_eq!(first_entry["digest"], json!(sha256_hex(&first_bytes)));
     assert_eq!(first_entry["job"], first_receipt["job"]);
     assert_eq!(first_entry["size"], json!(512));
-    assert_eq!(first_entry["note"], json!("The bytes match the delivered digest."));
+    assert_eq!(
+        first_entry["note"],
+        json!("The bytes match the delivered digest.")
+    );
 
     let second_entry = find("second.bin");
     assert_eq!(second_entry["verified"], json!(false));
@@ -653,7 +734,10 @@ fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
         .expect("the missing file is still journaled");
     assert_eq!(missing["verified"], json!(false));
     assert_eq!(missing["digest"], json!(""));
-    assert_eq!(missing["note"], json!("The target does not hold the delivered file."));
+    assert_eq!(
+        missing["note"],
+        json!("The target does not hold the delivered file.")
+    );
 }
 
 #[test]
@@ -739,7 +823,10 @@ fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
         ],
         &[],
     );
-    assert!(failed.contains("chunk_bytes must be at least one"), "{failed}");
+    assert!(
+        failed.contains("chunk_bytes must be at least one"),
+        "{failed}"
+    );
 
     let missing = scratch.path().join("absent");
     let failed = cli_fails(
@@ -775,7 +862,10 @@ fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
             destination.to_str().unwrap(),
             "huge-reserve.bin",
         ],
-        &[("DISC_LIBRARY_NETWORK_DELIVERY_RESERVE_BYTES", "9000000000000000000")],
+        &[(
+            "DISC_LIBRARY_NETWORK_DELIVERY_RESERVE_BYTES",
+            "9000000000000000000",
+        )],
     );
     assert!(failed.contains("free bytes"), "{failed}");
     assert!(failed.contains("needs"), "{failed}");
@@ -790,18 +880,28 @@ fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
         ],
         &[("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES", "zero")],
     );
-    assert!(failed.contains("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES"), "{failed}");
+    assert!(
+        failed.contains("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES"),
+        "{failed}"
+    );
 
     // Item 7: max_attempts above u32::MAX is refused up front at --settings-set.
     for bad in ["4294967296", "5000000000"] {
         let failed = cli_fails(
             &data,
-            &["--settings-set", &format!("network_delivery.max_attempts={bad}")],
+            &[
+                "--settings-set",
+                &format!("network_delivery.max_attempts={bad}"),
+            ],
             &[],
         );
         assert!(failed.contains("4294967295"), "{bad}: {failed}");
         assert_eq!(
-            cli_ok(&data, &["--settings-get", "network_delivery.max_attempts"], &[])["value"],
+            cli_ok(
+                &data,
+                &["--settings-get", "network_delivery.max_attempts"],
+                &[]
+            )["value"],
             json!(2)
         );
     }
@@ -824,7 +924,10 @@ fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
         ],
         &[],
     );
-    assert!(failed.contains("Unknown network_delivery field"), "{failed}");
+    assert!(
+        failed.contains("Unknown network_delivery field"),
+        "{failed}"
+    );
 }
 
 #[test]
@@ -842,7 +945,10 @@ fn memory_budget_cli_settings_actions_and_refusals() {
 
     let policy = cli_ok(
         &data,
-        &["--memory-budget", r#"{"action":"policy","mode":"performance"}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"policy","mode":"performance"}"#,
+        ],
         &[],
     );
     assert_eq!(policy["mode"], json!("Performance"));
@@ -898,13 +1004,19 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     );
     let failed = cli_fails(
         &data,
-        &["--memory-budget", r#"{"action":"configure","ceiling_bytes":"big"}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"configure","ceiling_bytes":"big"}"#,
+        ],
         &[],
     );
     assert!(failed.contains("memory ceiling"), "{failed}");
     let failed = cli_fails(
         &data,
-        &["--memory-budget", r#"{"action":"configure","reserve_bytes":-1}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"configure","reserve_bytes":-1}"#,
+        ],
         &[],
     );
     assert!(failed.contains("memory reservation"), "{failed}");
@@ -953,13 +1065,19 @@ fn memory_budget_cli_settings_actions_and_refusals() {
 
     let reserve = cli_ok(
         &data,
-        &["--memory-budget", r#"{"action":"reserve","reserve_bytes":8192}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"reserve","reserve_bytes":8192}"#,
+        ],
         &[],
     );
     assert_eq!(reserve["status"]["reserve_bytes"], json!(8192));
     let uncapped = cli_ok(
         &data,
-        &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":null}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"ceiling","ceiling_bytes":null}"#,
+        ],
         &[],
     );
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
@@ -967,11 +1085,16 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     assert_eq!(uncapped["status"]["ceiling_source"], json!("configured"));
     assert_eq!(uncapped["status"]["mode"], "Performance");
     assert_eq!(uncapped["status"]["mode_clamped"], true);
-    let measured = uncapped["status"]["measured"]["system_total"].as_u64().unwrap();
+    let measured = uncapped["status"]["measured"]["system_total"]
+        .as_u64()
+        .unwrap();
     assert_eq!(uncapped["status"]["system_ceiling"], measured - 8192);
     let automatic = cli_ok(
         &data,
-        &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":0}"#],
+        &[
+            "--memory-budget",
+            r#"{"action":"ceiling","ceiling_bytes":0}"#,
+        ],
         &[],
     );
     assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
@@ -1021,14 +1144,22 @@ fn served_cancellation_releases_reservations_and_job_identity() {
     seed_settings(&data, None);
     let server = Server::start(&data);
     server.handshake();
-    let headroom = || server.call("memory_budget", json!({"action":"status"}))["headroom_system"]
-        .as_u64().unwrap();
+    let headroom = || {
+        server.call("memory_budget", json!({"action":"status"}))["headroom_system"]
+            .as_u64()
+            .unwrap()
+    };
     let before = headroom();
     std::thread::scope(|scope| {
-        let active = scope.spawn(|| server.fails("accel_kernels", json!({
-            "action":"dispatch", "job_id":37, "width":2048, "height":2048,
-            "tile_width":1, "tile_height":1, "kernel":"lanczos3"
-        })));
+        let active = scope.spawn(|| {
+            server.fails(
+                "accel_kernels",
+                json!({
+                    "action":"dispatch", "job_id":37, "width":2048, "height":2048,
+                    "tile_width":1, "tile_height":1, "kernel":"lanczos3"
+                }),
+            )
+        });
         let start = std::time::Instant::now();
         while headroom() == before {
             assert!(!active.is_finished() && start.elapsed() < Duration::from_secs(15));
@@ -1039,10 +1170,13 @@ fn served_cancellation_releases_reservations_and_job_identity() {
         assert!(active.join().unwrap().contains("cancelled"));
     });
     assert_eq!(headroom(), before);
-    let retry = server.call("accel_kernels", json!({
-        "action":"dispatch","job_id":37,"width":9,"height":9,
-        "tile_width":1,"tile_height":1,"kernel":"nearest","receipt_offset":256
-    }));
+    let retry = server.call(
+        "accel_kernels",
+        json!({
+            "action":"dispatch","job_id":37,"width":9,"height":9,
+            "tile_width":1,"tile_height":1,"kernel":"nearest","receipt_offset":256
+        }),
+    );
     assert_eq!(retry["receipt"]["dispatches"][0]["id"], 256);
     assert_eq!(retry["receipt"]["next_offset"], Value::Null);
 }
@@ -1103,7 +1237,9 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     let server = Server::start(&data);
     let catalog = server.handshake();
 
-    let tools = catalog["tools"].as_array().expect("the catalog lists tools");
+    let tools = catalog["tools"]
+        .as_array()
+        .expect("the catalog lists tools");
     let delivery_tool = tools
         .iter()
         .find(|tool| tool["name"] == json!("network_delivery"))
@@ -1111,7 +1247,10 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert!(delivery_tool["description"]
         .as_str()
         .is_some_and(|text| text.contains("Deliver a file")));
-    assert_eq!(delivery_tool["inputSchema"]["additionalProperties"], json!(false));
+    assert_eq!(
+        delivery_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
     let budget_tool = tools
         .iter()
         .find(|tool| tool["name"] == json!("memory_budget"))
@@ -1119,7 +1258,10 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert!(budget_tool["description"]
         .as_str()
         .is_some_and(|text| text.contains("memory budget")));
-    assert_eq!(budget_tool["inputSchema"]["additionalProperties"], json!(false));
+    assert_eq!(
+        budget_tool["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
 
     let status = server.call("memory_budget", json!({}));
     assert_eq!(status["mode"], json!("Performance"));
@@ -1156,9 +1298,15 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     );
     assert_eq!(loaded["resident_system"], json!(3_145_728));
     assert_eq!(loaded["status"]["modules"].as_array().unwrap().len(), 2);
-    let touched = server.call("memory_budget", json!({ "action": "touch", "name": "fixture" }));
+    let touched = server.call(
+        "memory_budget",
+        json!({ "action": "touch", "name": "fixture" }),
+    );
     assert_eq!(touched["resident"], json!(true));
-    let touched = server.call("memory_budget", json!({ "action": "touch", "name": "absent" }));
+    let touched = server.call(
+        "memory_budget",
+        json!({ "action": "touch", "name": "absent" }),
+    );
     assert_eq!(touched["resident"], json!(false));
 
     let refused = server.fails(
@@ -1170,7 +1318,10 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
         }),
     );
     let refused: Value = serde_json::from_str(&refused).expect("the refusal is JSON");
-    assert_eq!(refused["error"], json!("the module does not fit the budget"));
+    assert_eq!(
+        refused["error"],
+        json!("the module does not fit the budget")
+    );
     assert_eq!(refused["name"], json!("too-big"));
     assert_eq!(refused["binding"], json!("system"));
     assert_eq!(refused["ceiling"], json!(104_857_600));
@@ -1182,16 +1333,28 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     );
     assert!(refused.contains("system_bytes"), "{refused}");
 
-    let released = server.call("memory_budget", json!({ "action": "unload", "name": "fixture" }));
+    let released = server.call(
+        "memory_budget",
+        json!({ "action": "unload", "name": "fixture" }),
+    );
     assert_eq!(released["released"], json!(true));
     assert_eq!(released["status"]["modules"].as_array().unwrap().len(), 1);
-    let released = server.call("memory_budget", json!({ "action": "unload", "name": "second" }));
+    let released = server.call(
+        "memory_budget",
+        json!({ "action": "unload", "name": "second" }),
+    );
     assert_eq!(released["released"], json!(true));
     assert_eq!(released["status"]["modules"], json!([]));
 
-    let reserved = server.call("memory_budget", json!({ "action": "reserve", "reserve_bytes": 8192 }));
+    let reserved = server.call(
+        "memory_budget",
+        json!({ "action": "reserve", "reserve_bytes": 8192 }),
+    );
     assert_eq!(reserved["status"]["reserve_bytes"], json!(8192));
-    let uncapped = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": null }));
+    let uncapped = server.call(
+        "memory_budget",
+        json!({ "action": "ceiling", "ceiling_bytes": null }),
+    );
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
     assert_eq!(uncapped["status"]["mode"], "Standard");
     assert_eq!(uncapped["status"]["mode_clamped"], true);
@@ -1207,10 +1370,16 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
         json!({ "action": "ceiling", "ceiling_bytes": 0 }),
     );
     assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
-    let policy = server.call("memory_budget", json!({ "action": "policy", "mode": "performance" }));
+    let policy = server.call(
+        "memory_budget",
+        json!({ "action": "policy", "mode": "performance" }),
+    );
     assert_eq!(policy["mode"], json!("Performance"));
     let refused = server.fails("memory_budget", json!({ "action": "jump" }));
-    assert!(refused.contains("Unknown memory budget action"), "{refused}");
+    assert!(
+        refused.contains("Unknown memory budget action"),
+        "{refused}"
+    );
 
     let destination = scratch.path().join("rpc-dest");
     fs::create_dir_all(&destination).unwrap();
@@ -1269,7 +1438,10 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     );
     assert!(refused.contains("plain file name"), "{refused}");
     let refused = server.fails("network_delivery", json!({ "action": "teleport" }));
-    assert!(refused.contains("Unknown network delivery action"), "{refused}");
+    assert!(
+        refused.contains("Unknown network delivery action"),
+        "{refused}"
+    );
     let refused = server.fails(
         "memory_budget",
         json!({ "action": "configure", "mode": "warp" }),
@@ -1288,7 +1460,10 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     #[cfg(target_os = "linux")]
     {
         let (mem_total, _) = host_meminfo_bytes();
-        assert_eq!(capped["status"]["measured"]["system_total"], json!(mem_total));
+        assert_eq!(
+            capped["status"]["measured"]["system_total"],
+            json!(mem_total)
+        );
         let before = server.call("memory_budget", json!({ "action": "status" }));
         assert_eq!(before["measured"]["system_total"], json!(mem_total));
         // Allocate and touch real pages in this process so host MemAvailable moves,
@@ -1405,7 +1580,10 @@ fn saved_memory_budget_governs_pipeline_batch_accelerator_and_capture_ring() {
         &[],
     );
     assert!(err.contains("budget allows 1"), "{err}");
-    assert!(!blocked_out.exists(), "pipeline must not write output when budget refuses");
+    assert!(
+        !blocked_out.exists(),
+        "pipeline must not write output when budget refuses"
+    );
 
     let queue_status = cli_ok(&data, &["--batch-queue-status"], &[]);
     assert_eq!(queue_status["budget"]["ceiling_bytes"], json!(1));
@@ -1586,13 +1764,41 @@ fn yolo_cli_flags_runtime_caps_and_standard_restore() {
         assert_eq!(status["accelerator_ceiling"], json!(u64::MAX), "{args:?}");
         assert_eq!(status["combined_ceiling"], json!(u64::MAX), "{args:?}");
         assert_eq!(status["effective_reserve_bytes"], json!(0), "{args:?}");
-        assert_eq!(status["runtime"]["software_caps_lifted"], json!(true), "{args:?}");
-        assert_eq!(status["runtime"]["queue_memory_capped"], json!(false), "{args:?}");
-        assert_eq!(status["runtime"]["accelerators_uncapped"], json!(true), "{args:?}");
-        assert_eq!(status["runtime"]["replay_ring_bytes"], json!(u64::MAX), "{args:?}");
-        assert_eq!(status["runtime"]["io_chunk_bytes"], json!(16u64 << 20), "{args:?}");
-        assert_eq!(status["runtime"]["io_sync_each_chunk"], json!(false), "{args:?}");
-        assert_eq!(status["runtime"]["parallel_encodes"], json!(host_cores), "{args:?}");
+        assert_eq!(
+            status["runtime"]["software_caps_lifted"],
+            json!(true),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["queue_memory_capped"],
+            json!(false),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["accelerators_uncapped"],
+            json!(true),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["replay_ring_bytes"],
+            json!(u64::MAX),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["io_chunk_bytes"],
+            json!(16u64 << 20),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["io_sync_each_chunk"],
+            json!(false),
+            "{args:?}"
+        );
+        assert_eq!(
+            status["runtime"]["parallel_encodes"],
+            json!(host_cores),
+            "{args:?}"
+        );
     }
 
     // Strict CLI flag refusals: unknown mode, missing value, duplicates, and conflicts.
@@ -1601,7 +1807,12 @@ fn yolo_cli_flags_runtime_caps_and_standard_restore() {
         vec!["--memory-budget-mode=turbo", "--memory-budget-status"],
         vec!["--memory-budget-mode", "--memory-budget-status"],
         vec!["--yolo", "--yolo", "--memory-budget-status"],
-        vec!["--memory-budget-mode", "standard", "--yolo", "--memory-budget-status"],
+        vec![
+            "--memory-budget-mode",
+            "standard",
+            "--yolo",
+            "--memory-budget-status",
+        ],
     ] {
         let err = cli_fails(&data, &bad_args, &[]);
         assert!(!err.is_empty(), "expected error for {bad_args:?}");
@@ -1804,8 +2015,14 @@ fn yolo_cli_flags_runtime_caps_and_standard_restore() {
     settings_set(&data, "memory_budget.mode=standard");
     let restored_status = cli_ok(&data, &["--memory-budget-status"], &[]);
     assert_eq!(restored_status["mode"], json!("Standard"));
-    assert_eq!(restored_status["runtime"]["software_caps_lifted"], json!(false));
-    assert_eq!(restored_status["runtime"]["io_chunk_bytes"], json!(1u64 << 20));
+    assert_eq!(
+        restored_status["runtime"]["software_caps_lifted"],
+        json!(false)
+    );
+    assert_eq!(
+        restored_status["runtime"]["io_chunk_bytes"],
+        json!(1u64 << 20)
+    );
     let expected_std_encodes = disc_library::memory_budget::auto_parallel_encodes(
         disc_library::memory_budget::ResourceMode::Standard,
         host_cores as usize,
@@ -1850,7 +2067,10 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
     assert_eq!(budget_status["mode"], json!("YOLO"));
     assert_eq!(budget_status["system_ceiling"], json!(u64::MAX));
     assert_eq!(budget_status["accelerator_ceiling"], json!(u64::MAX));
-    assert_eq!(budget_status["runtime"]["software_caps_lifted"], json!(true));
+    assert_eq!(
+        budget_status["runtime"]["software_caps_lifted"],
+        json!(true)
+    );
 
     let studio_yolo = server.call("studio_status", json!({}));
     assert_eq!(studio_yolo["replay"]["resource_mode"], json!("YOLO"));
@@ -1975,7 +2195,10 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
             "params": bad_args,
         }));
         assert_eq!(http, 200);
-        assert!(resp.get("error").is_some(), "settings.set must reject {resp}");
+        assert!(
+            resp.get("error").is_some(),
+            "settings.set must reject {resp}"
+        );
     }
     let (_, bad_get) = server.post(&json!({
         "jsonrpc": "2.0",
@@ -1983,11 +2206,17 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
         "method": "settings.get",
         "params": { "key": "memory_budget.mode", "bogus": 1 },
     }));
-    assert!(bad_get.get("error").is_some(), "settings.get must reject unknown fields: {bad_get}");
+    assert!(
+        bad_get.get("error").is_some(),
+        "settings.get must reject unknown fields: {bad_get}"
+    );
 
     // Dotted settings.describe accepts {} and rejects unknown fields with -32602.
     let described = server.rpc("settings.describe", json!({}));
-    assert!(described.is_array(), "settings.describe returns descriptor array: {described}");
+    assert!(
+        described.is_array(),
+        "settings.describe returns descriptor array: {described}"
+    );
     let (http_desc, bad_desc) = server.post(&json!({
         "jsonrpc": "2.0",
         "id": 101,
@@ -1995,7 +2224,11 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
         "params": { "bogus": 1 },
     }));
     assert_eq!(http_desc, 200);
-    assert_eq!(bad_desc["error"]["code"], json!(-32602), "settings.describe must reject unknown fields: {bad_desc}");
+    assert_eq!(
+        bad_desc["error"]["code"],
+        json!(-32602),
+        "settings.describe must reject unknown fields: {bad_desc}"
+    );
 
     // Dotted settings.set wrong type gives a clear type error message (not document parse wording).
     let (_, bad_type_set) = server.post(&json!({
@@ -2008,16 +2241,28 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
     assert!(bad_type_msg.contains("expects text"), "{bad_type_set}");
 
     // Consistent canonical lowercase mode handling across all surfaces: uppercase "YOLO" is rejected everywhere.
-    let _ = server.fails("settings_set", json!({ "key": "memory_budget.mode", "value": "YOLO" }));
+    let _ = server.fails(
+        "settings_set",
+        json!({ "key": "memory_budget.mode", "value": "YOLO" }),
+    );
     let (_, bad_case_set) = server.post(&json!({
         "jsonrpc": "2.0",
         "id": 103,
         "method": "settings.set",
         "params": { "key": "memory_budget.mode", "value": "YOLO" },
     }));
-    assert!(bad_case_set.get("error").is_some(), "settings.set must reject uppercase YOLO: {bad_case_set}");
-    let _ = server.fails("memory_budget", json!({ "action": "configure", "mode": "YOLO" }));
-    let _ = server.fails("memory_budget", json!({ "action": "policy", "mode": "YOLO" }));
+    assert!(
+        bad_case_set.get("error").is_some(),
+        "settings.set must reject uppercase YOLO: {bad_case_set}"
+    );
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "action": "configure", "mode": "YOLO" }),
+    );
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "action": "policy", "mode": "YOLO" }),
+    );
     let _ = server.fails(
         "replay_save",
         json!({
@@ -2027,8 +2272,16 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
             "resource_mode": "YOLO",
         }),
     );
-    let _ = cli_fails(&data, &["--memory-budget-mode", "YOLO", "--memory-budget-status"], &[]);
-    let _ = cli_fails(&data, &["--memory-budget", r#"{"action":"configure","mode":"YOLO"}"#], &[]);
+    let _ = cli_fails(
+        &data,
+        &["--memory-budget-mode", "YOLO", "--memory-budget-status"],
+        &[],
+    );
+    let _ = cli_fails(
+        &data,
+        &["--memory-budget", r#"{"action":"configure","mode":"YOLO"}"#],
+        &[],
+    );
 
     for bad_budget in [
         json!({ "action": "configure", "mode": "warp" }),
@@ -2124,7 +2377,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     let perf_budget = cli_ok(&data, &["--memory-budget-status"], &[]);
     assert_eq!(perf_budget["mode"], json!("Performance"));
     let perf_ceiling = perf_budget["system_ceiling"].as_u64().unwrap();
-    assert!(perf_ceiling > std_ceiling, "perf={perf_ceiling} std={std_ceiling}");
+    assert!(
+        perf_ceiling > std_ceiling,
+        "perf={perf_ceiling} std={std_ceiling}"
+    );
 
     // 1. workload_scheduler across all 3 saved modes + --yolo override.
     settings_set(&data, "memory_budget.mode=standard");
@@ -2167,7 +2423,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     settings_set(&data, "memory_budget.mode=performance");
     let ws_perf = cli_ok(&data, &["--workload-scheduler", "{}"], &[]);
     assert_eq!(ws_perf["budget"]["mode"], json!("performance"));
-    assert_eq!(ws_perf["budget"]["system_ceiling_bytes"], json!(perf_ceiling));
+    assert_eq!(
+        ws_perf["budget"]["system_ceiling_bytes"],
+        json!(perf_ceiling)
+    );
     let ws_perf_mid = cli_ok(&data, &["--workload-scheduler", &mid_payload], &[]);
     assert_eq!(ws_perf_mid["selected"], json!("CPU"));
     assert_eq!(ws_perf_mid["schedule"]["budget_bytes"], json!(perf_ceiling));
@@ -2180,7 +2439,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
             ],
             &[],
         );
-        assert!(ws_perf_huge_err.contains("over budget"), "{ws_perf_huge_err}");
+        assert!(
+            ws_perf_huge_err.contains("over budget"),
+            "{ws_perf_huge_err}"
+        );
     }
 
     // Saved YOLO: exposes mode="yolo" and u64::MAX, and schedules 200000x200000 cleanly.
@@ -2199,7 +2461,12 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     assert_eq!(ws_yolo_huge["budget"]["mode"], json!("yolo"));
     assert_eq!(ws_yolo_huge["selected"], json!("CPU"));
     assert_eq!(ws_yolo_huge["schedule"]["budget_bytes"], json!(u64::MAX));
-    assert!(ws_yolo_huge["schedule"]["total_dispatches"].as_u64().unwrap() > 0);
+    assert!(
+        ws_yolo_huge["schedule"]["total_dispatches"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 
     // --yolo CLI flag overrides saved Standard without rewriting studio.json.
     settings_set(&data, "memory_budget.mode=standard");
@@ -2224,7 +2491,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     //    Scan exposes active mode and ceiling in all three modes.
     let ak_std_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
     assert_eq!(ak_std_scan["budget"]["mode"], json!("standard"));
-    assert_eq!(ak_std_scan["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+    assert_eq!(
+        ak_std_scan["budget"]["system_ceiling_bytes"],
+        json!(std_ceiling)
+    );
 
     // Standard refuses 200000x200000 (360 GB working set) at Standard's 50% ceiling.
     let ak_std_huge_err = cli_fails(
@@ -2244,7 +2514,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     settings_set(&data, "memory_budget.mode=performance");
     let ak_perf_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
     assert_eq!(ak_perf_scan["budget"]["mode"], json!("performance"));
-    assert_eq!(ak_perf_scan["budget"]["system_ceiling_bytes"], json!(perf_ceiling));
+    assert_eq!(
+        ak_perf_scan["budget"]["system_ceiling_bytes"],
+        json!(perf_ceiling)
+    );
     if 360_000_000_000u64 > perf_ceiling {
         let ak_perf_huge_err = cli_fails(
             &data,
@@ -2269,7 +2542,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     settings_set(&data, "memory_budget.mode=yolo");
     let ak_yolo_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
     assert_eq!(ak_yolo_scan["budget"]["mode"], json!("yolo"));
-    assert_eq!(ak_yolo_scan["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+    assert_eq!(
+        ak_yolo_scan["budget"]["system_ceiling_bytes"],
+        json!(u64::MAX)
+    );
 
     // (b) 200000x200000 (360 GB) is NEVER refused by the 50% Standard ceiling or any
     //     software memory ceiling; on a host with < 360 GB RAM it recovers cleanly via
@@ -2335,7 +2611,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         &[],
     );
     assert_eq!(ak_yolo_real["budget"]["mode"], json!("yolo"));
-    assert_eq!(ak_yolo_real["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+    assert_eq!(
+        ak_yolo_real["budget"]["system_ceiling_bytes"],
+        json!(u64::MAX)
+    );
     assert_eq!(ak_yolo_real["receipt"]["deterministic"], json!(true));
 
     // --yolo CLI flag over saved Standard + configured 1 MB ceiling also succeeds.
@@ -2366,7 +2645,10 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     assert_eq!(mb_yolo["effective_reserve_bytes"], json!(0));
     assert_eq!(mb_yolo["runtime"]["parallel_encodes"], json!(host_cores));
     assert_eq!(mb_yolo["runtime"]["replay_ring_bytes"], json!(u64::MAX));
-    assert_eq!(mb_yolo["runtime"]["io_chunk_bytes"], json!(16 * 1024 * 1024));
+    assert_eq!(
+        mb_yolo["runtime"]["io_chunk_bytes"],
+        json!(16 * 1024 * 1024)
+    );
     assert_eq!(mb_yolo["runtime"]["software_caps_lifted"], json!(true));
 
     // Consumer B: batch_queue
@@ -2417,11 +2699,17 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     );
     let rpc_ws_std = server.call("workload_scheduler", json!({ "action": "status" }));
     assert_eq!(rpc_ws_std["budget"]["mode"], json!("standard"));
-    assert_eq!(rpc_ws_std["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+    assert_eq!(
+        rpc_ws_std["budget"]["system_ceiling_bytes"],
+        json!(std_ceiling)
+    );
 
     let rpc_ak_std = server.call("accel_kernels", json!({ "action": "scan" }));
     assert_eq!(rpc_ak_std["budget"]["mode"], json!("standard"));
-    assert_eq!(rpc_ak_std["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+    assert_eq!(
+        rpc_ak_std["budget"]["system_ceiling_bytes"],
+        json!(std_ceiling)
+    );
 
     let rpc_mb_std = server.call("memory_budget", json!({ "action": "status" }));
     assert_eq!(rpc_mb_std["mode"], json!("Standard"));
@@ -2439,7 +2727,8 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         json!(std_ceiling)
     );
     assert_eq!(
-        cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[])["budget"]["system_ceiling_bytes"],
+        cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[])["budget"]
+            ["system_ceiling_bytes"],
         json!(std_ceiling)
     );
 }
@@ -2534,7 +2823,11 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
             "params": {"bogus": 1},
         }));
         assert_eq!(status, 200);
-        assert_eq!(direct_rpc["error"]["code"], json!(-32602), "{tool_name}: {direct_rpc}");
+        assert_eq!(
+            direct_rpc["error"]["code"],
+            json!(-32602),
+            "{tool_name}: {direct_rpc}"
+        );
     }
 
     // 2. Saved operation_defaults validation for memory_budget, workload_scheduler,
@@ -2548,13 +2841,16 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
             &["--settings-set", &format!("{key}={bad_json}")],
             &[],
         );
-        assert!(!cli_err.trim().is_empty(), "CLI must reject {key}={bad_json}");
-
-        let mcp_err = server.fails(
-            "settings_set",
-            json!({ "key": key, "value": bad_json }),
+        assert!(
+            !cli_err.trim().is_empty(),
+            "CLI must reject {key}={bad_json}"
         );
-        assert!(!mcp_err.trim().is_empty(), "MCP settings_set must reject {key}={bad_json}");
+
+        let mcp_err = server.fails("settings_set", json!({ "key": key, "value": bad_json }));
+        assert!(
+            !mcp_err.trim().is_empty(),
+            "MCP settings_set must reject {key}={bad_json}"
+        );
 
         let (status, dotted_resp) = server.post(&json!({
             "jsonrpc": "2.0",
@@ -2715,14 +3011,29 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
     let ak_with_saved = server.call("accel_kernels", json!({"action": "bind"}));
     assert_eq!(ak_with_saved["tile"]["width"], json!(32));
     assert_eq!(ak_with_saved["tile"]["height"], json!(32));
-    assert_eq!(ak_with_saved["graph"]["stages"][0]["kernel"], json!("Nearest"));
-    assert_eq!(ak_with_saved["graph"]["stages"][0]["target_width"], json!(128));
-    assert_eq!(ak_with_saved["graph"]["stages"][0]["target_height"], json!(96));
+    assert_eq!(
+        ak_with_saved["graph"]["stages"][0]["kernel"],
+        json!("Nearest")
+    );
+    assert_eq!(
+        ak_with_saved["graph"]["stages"][0]["target_width"],
+        json!(128)
+    );
+    assert_eq!(
+        ak_with_saved["graph"]["stages"][0]["target_height"],
+        json!(96)
+    );
 
     // Reset operation defaults back to "{}" across the three surfaces.
     settings_set(&data, "memory_budget={}");
-    server.call("settings_set", json!({"key": "workload_scheduler", "value": "{}"}));
-    server.rpc("settings.set", json!({"key": "accel_kernels", "value": "{}"}));
+    server.call(
+        "settings_set",
+        json!({"key": "workload_scheduler", "value": "{}"}),
+    );
+    server.rpc(
+        "settings.set",
+        json!({"key": "accel_kernels", "value": "{}"}),
+    );
 
     // 3. Non-blocking polish #1: action: null is refused on workload_scheduler,
     //    accel_kernels, and memory_budget across CLI, direct MCP, and wrapped MCP.
@@ -2734,9 +3045,15 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
         let cli_null = cli_fails(&data, &[flag, r#"{"action":null}"#], &[]);
         assert!(cli_null.contains("action"), "{flag}: {cli_null}");
         let direct_null = server.fails(tool_name, json!({"action": null}));
-        assert!(direct_null.contains("action"), "{tool_name} direct: {direct_null}");
+        assert!(
+            direct_null.contains("action"),
+            "{tool_name} direct: {direct_null}"
+        );
         let wrapped_null = server.fails(tool_name, json!({"input": {"action": null}}));
-        assert!(wrapped_null.contains("action"), "{tool_name} wrapped: {wrapped_null}");
+        assert!(
+            wrapped_null.contains("action"),
+            "{tool_name} wrapped: {wrapped_null}"
+        );
     }
 
     // 4. Non-blocking polish #2: MCP direct memory_budget on invalid values for known
@@ -2745,9 +3062,15 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
         (json!({"mode": "   "}), "mode"),
         (json!({"action": "configure", "mode": "   "}), "mode"),
         (json!({"ceiling_bytes": -1}), "ceiling"),
-        (json!({"action": "configure", "ceiling_bytes": -1}), "ceiling"),
+        (
+            json!({"action": "configure", "ceiling_bytes": -1}),
+            "ceiling",
+        ),
         (json!({"reserve_bytes": -5}), "reserve"),
-        (json!({"action": "configure", "reserve_bytes": -5}), "reserve"),
+        (
+            json!({"action": "configure", "reserve_bytes": -5}),
+            "reserve",
+        ),
     ] {
         let err_text = server.fails("memory_budget", bad_args.clone());
         assert!(

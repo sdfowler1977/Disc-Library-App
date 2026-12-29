@@ -440,8 +440,7 @@ fn parse_timeline(path: &Path) -> Result<Vec<TimelineSegment>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| format!("{}: invalid timeline JSON: {e}", path.display()))?;
-    let segments: &[Value] = if let Some(array) = value.get("segments").and_then(Value::as_array)
-    {
+    let segments: &[Value] = if let Some(array) = value.get("segments").and_then(Value::as_array) {
         array
     } else if let Some(array) = value.as_array() {
         array
@@ -518,11 +517,7 @@ fn resolve_range(
         let end = first.saturating_add(count - 1).min(total - 1);
         return Ok((first, end));
     }
-    let end = if last < 0 {
-        total - 1
-    } else {
-        last as u64
-    };
+    let end = if last < 0 { total - 1 } else { last as u64 };
     if end < first {
         return Err(format!(
             "The frame range {first}..{end} is empty; the last frame must not precede the first"
@@ -538,37 +533,41 @@ fn resolve_range(
 }
 
 /// Build the frame plan: every picture the export writes, in output order.
-fn build_plan(options: &ExportOptions, probe_cache_frames: usize) -> Result<Vec<PlannedFrame>, String> {
+fn build_plan(
+    options: &ExportOptions,
+    probe_cache_frames: usize,
+) -> Result<Vec<PlannedFrame>, String> {
     let mut plan: Vec<PlannedFrame> = Vec::new();
-    let extend = |plan: &mut Vec<PlannedFrame>,
-                      source: &Path,
-                      kind: SourceKind,
-                      first: u64,
-                      last: u64| {
-        for index in first..=last {
-            plan.push(PlannedFrame {
-                source: source.to_owned(),
-                kind,
-                source_index: index,
-                output_index: plan.len(),
-            });
-        }
-    };
+    let extend =
+        |plan: &mut Vec<PlannedFrame>, source: &Path, kind: SourceKind, first: u64, last: u64| {
+            for index in first..=last {
+                plan.push(PlannedFrame {
+                    source: source.to_owned(),
+                    kind,
+                    source_index: index,
+                    output_index: plan.len(),
+                });
+            }
+        };
     if let Some(source) = &options.source {
         let probe = probe_source(source, probe_cache_frames)?;
-        let (first, last) =
-            resolve_range(options.first, options.last, options.count, probe.frame_count)
-                .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", source.display()))?;
+        let (first, last) = resolve_range(
+            options.first,
+            options.last,
+            options.count,
+            probe.frame_count,
+        )
+        .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", source.display()))?;
         extend(&mut plan, source, probe.kind, first, last);
     } else {
-        let timeline = options.timeline.as_ref().ok_or_else(|| {
-            format!("{OPERATION_NAME}: needs a source or a timeline")
-        })?;
+        let timeline = options
+            .timeline
+            .as_ref()
+            .ok_or_else(|| format!("{OPERATION_NAME}: needs a source or a timeline"))?;
         for segment in parse_timeline(timeline)? {
             let probe = probe_source(&segment.source, probe_cache_frames)?;
-            let (first, last) =
-                resolve_range(segment.first, segment.last, 0, probe.frame_count)
-                    .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", segment.source.display()))?;
+            let (first, last) = resolve_range(segment.first, segment.last, 0, probe.frame_count)
+                .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", segment.source.display()))?;
             extend(&mut plan, &segment.source, probe.kind, first, last);
         }
     }
@@ -728,8 +727,7 @@ fn build_naming(options: &ExportOptions, first_source: &Path) -> Result<Naming, 
             ));
         }
         let directory = parent_directory(output);
-        fs::create_dir_all(&directory)
-            .map_err(|e| format!("{}: {e}", directory.display()))?;
+        fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         return Ok(Naming {
             directory,
             pattern: with_dpx_extension(file_name),
@@ -748,8 +746,7 @@ fn build_naming(options: &ExportOptions, first_source: &Path) -> Result<Naming, 
         } else {
             parent_directory(output)
         };
-        fs::create_dir_all(&directory)
-            .map_err(|e| format!("{}: {e}", directory.display()))?;
+        fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         return Ok(Naming {
             directory,
             pattern: with_dpx_extension(template.to_owned()),
@@ -769,8 +766,7 @@ fn build_naming(options: &ExportOptions, first_source: &Path) -> Result<Naming, 
         .map(str::to_owned)
         .unwrap_or_else(|| source_stem(first_source));
     let directory = parent_directory(output);
-    fs::create_dir_all(&directory)
-        .map_err(|e| format!("{}: {e}", directory.display()))?;
+    fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     Ok(Naming {
         directory,
         pattern: format!("{stem}_%04d.dpx"),
@@ -805,10 +801,7 @@ fn decode_frame(
                 readers.insert(
                     source.to_owned(),
                     PrecisionVideoReader::open(source, read_cache_frames.max(1)).map_err(|e| {
-                        format!(
-                            "{OPERATION_NAME}: cannot open {}: {e}",
-                            source.display()
-                        )
+                        format!("{OPERATION_NAME}: cannot open {}: {e}", source.display())
                     })?,
                 );
             }
@@ -832,9 +825,8 @@ fn decode_frame(
                 frame: Some(0),
                 ..FrameSelector::default()
             };
-            let frame = read_source_frame(source, &selector, 0).map_err(|e| {
-                format!("{OPERATION_NAME}: cannot read {}: {e}", source.display())
-            })?;
+            let frame = read_source_frame(source, &selector, 0)
+                .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
             Ok(frame_samples(&frame))
         }
         SourceKind::Stream => {
@@ -886,8 +878,7 @@ fn frame_samples(frame: &FrameData) -> FrameSamples {
             has_alpha: frame.has_alpha,
         };
     }
-    let mut rgba16 =
-        Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 4);
+    let mut rgba16 = Vec::with_capacity((frame.width as usize) * (frame.height as usize) * 4);
     for pixel in frame.rgb.chunks_exact(3) {
         rgba16.push(u16::from(pixel[0]) * 257);
         rgba16.push(u16::from(pixel[1]) * 257);
@@ -1100,8 +1091,12 @@ fn encode_row_band(
             8 => {
                 let mut pos = 0usize;
                 for col in 0..width {
-                    let datums =
-                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    let datums = pixel_datums(
+                        &samples.rgba16,
+                        samples.has_alpha,
+                        row_start + col,
+                        descriptor,
+                    );
                     for channel in 0..channels_per_pixel {
                         line[pos] = scale_sample(datums[channel], 8) as u8;
                         pos += 1;
@@ -1112,8 +1107,12 @@ fn encode_row_band(
             16 => {
                 let mut pos = 0usize;
                 for col in 0..width {
-                    let datums =
-                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    let datums = pixel_datums(
+                        &samples.rgba16,
+                        samples.has_alpha,
+                        row_start + col,
+                        descriptor,
+                    );
                     for channel in 0..channels_per_pixel {
                         write_u16(line, pos, datums[channel]);
                         pos += 2;
@@ -1125,8 +1124,12 @@ fn encode_row_band(
                 // 4 trailing zero padding bits in bits 3..0.
                 let mut pos = 0usize;
                 for col in 0..width {
-                    let datums =
-                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    let datums = pixel_datums(
+                        &samples.rgba16,
+                        samples.has_alpha,
+                        row_start + col,
+                        descriptor,
+                    );
                     for channel in 0..channels_per_pixel {
                         let packed = ((scale_sample(datums[channel], 12) & 0x0FFF) as u16) << 4;
                         write_u16(line, pos, packed);
@@ -1147,8 +1150,12 @@ fn encode_row_band(
                 let mut slot = 0usize;
                 let mut word = 0u32;
                 for col in 0..width {
-                    let datums =
-                        pixel_datums(&samples.rgba16, samples.has_alpha, row_start + col, descriptor);
+                    let datums = pixel_datums(
+                        &samples.rgba16,
+                        samples.has_alpha,
+                        row_start + col,
+                        descriptor,
+                    );
                     for channel in 0..channels_per_pixel {
                         let sample = scale_sample(datums[channel], 10) & 0x3FF;
                         let shift = if luma_order {
@@ -1186,7 +1193,8 @@ fn encode_frame_parallel(
 ) -> Result<(Vec<u8>, BudgetLease), String> {
     let height = samples.height as usize;
     let line_bytes = scanline_bytes(samples.width, descriptor, options.bit_depth);
-    let raster_bytes = raster_byte_len(samples.width, samples.height, descriptor, options.bit_depth);
+    let raster_bytes =
+        raster_byte_len(samples.width, samples.height, descriptor, options.bit_depth);
     let total_bytes = HEADER_SIZE
         .checked_add(raster_bytes)
         .ok_or_else(|| format!("{OPERATION_NAME}: encoded DPX buffer size overflows"))?;
@@ -1403,7 +1411,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             descriptor,
             options.bit_depth,
         ))
-        .ok_or_else(|| format!("{OPERATION_NAME}: encoded DPX buffer size overflows"))? as u64;
+        .ok_or_else(|| format!("{OPERATION_NAME}: encoded DPX buffer size overflows"))?
+        as u64;
     let per_frame_bytes = first_samples
         .resident_bytes()
         .saturating_add(encoded_frame_bytes)
@@ -1446,7 +1455,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             plan.len().max(PERFORMANCE_READ_CACHE_FRAMES),
         )
     } else if ceiling != UNBOUNDED_CEILING {
-        let per_worker_budget = (ceiling / frame_workers as u64).saturating_sub(encoded_frame_bytes);
+        let per_worker_budget =
+            (ceiling / frame_workers as u64).saturating_sub(encoded_frame_bytes);
         let decoded_bytes = first_samples.resident_bytes().max(1);
         let budget_cache_cap = (per_worker_budget / decoded_bytes).max(1) as usize;
         resources.read_cache_frames.min(budget_cache_cap).max(1)
@@ -1746,36 +1756,46 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         Some(value) => parse_bit_depth(value)?,
         None => 16,
     };
-    let endianness =
-        match request.get("endianness").and_then(Value::as_str).map(str::trim) {
-            Some("big") => Endianness::Big,
-            Some("little") => Endianness::Little,
-            Some(name) => {
+    let endianness = match request
+        .get("endianness")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("big") => Endianness::Big,
+        Some("little") => Endianness::Little,
+        Some(name) => {
+            return Err(format!(
+                "unknown {OPERATION_NAME} endianness {name}; expected one of {}",
+                ENDIANNESSES.join(", ")
+            ))
+        }
+        None => Endianness::Big,
+    };
+    let descriptor = match request
+        .get("descriptor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some(name) => match name {
+            "auto" => None,
+            "luma" => Some(Descriptor::Luma),
+            "rgb" => Some(Descriptor::Rgb),
+            "rgba" => Some(Descriptor::Rgba),
+            "abgr" => Some(Descriptor::Abgr),
+            _ => {
                 return Err(format!(
-                    "unknown {OPERATION_NAME} endianness {name}; expected one of {}",
-                    ENDIANNESSES.join(", ")
+                    "unknown {OPERATION_NAME} descriptor {name}; expected one of {}",
+                    DESCRIPTORS.join(", ")
                 ))
             }
-            None => Endianness::Big,
-        };
-    let descriptor =
-        match request.get("descriptor").and_then(Value::as_str).map(str::trim) {
-            Some(name) => match name {
-                "auto" => None,
-                "luma" => Some(Descriptor::Luma),
-                "rgb" => Some(Descriptor::Rgb),
-                "rgba" => Some(Descriptor::Rgba),
-                "abgr" => Some(Descriptor::Abgr),
-                _ => {
-                    return Err(format!(
-                        "unknown {OPERATION_NAME} descriptor {name}; expected one of {}",
-                        DESCRIPTORS.join(", ")
-                    ))
-                }
-            },
-            None => None,
-        };
-    let transfer = match request.get("transfer").and_then(Value::as_str).map(str::trim) {
+        },
+        None => None,
+    };
+    let transfer = match request
+        .get("transfer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
         Some("linear") => Transfer::Linear,
         Some("bt709") => Transfer::Bt709,
         Some(name) => {
@@ -1895,8 +1915,14 @@ mod tests {
         assert!(hd_fit > 16);
 
         // Unmeasured host capacity falls back safely without panicking or inventing RAM.
-        assert_eq!(res_unmeasured.read_cache_frames, PERFORMANCE_READ_CACHE_FRAMES);
-        assert_eq!(res_unmeasured.probe_cache_frames, PERFORMANCE_PROBE_CACHE_FRAMES);
+        assert_eq!(
+            res_unmeasured.read_cache_frames,
+            PERFORMANCE_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            res_unmeasured.probe_cache_frames,
+            PERFORMANCE_PROBE_CACHE_FRAMES
+        );
 
         // Explicit user overrides in YOLO mode remain respected verbatim.
         let mut explicit = opts.clone();
@@ -1912,8 +1938,15 @@ mod tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("dpx-local-budget-isolation");
         let ppm = data.path.join("primaries.ppm");
-        fs::write(&ppm, b"P6\n4 4\n255\n".iter().copied().chain(std::iter::repeat_n(0x80u8, 4 * 4 * 3)).collect::<Vec<_>>())
-            .expect("write ppm");
+        fs::write(
+            &ppm,
+            b"P6\n4 4\n255\n"
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0x80u8, 4 * 4 * 3))
+                .collect::<Vec<_>>(),
+        )
+        .expect("write ppm");
 
         let saved = memory_budget::shared_config();
         let tight = BudgetConfig {
@@ -1958,7 +1991,8 @@ mod tests {
         let mut auto_opts = ExportOptions::default();
         auto_opts.source = Some(ppm);
         auto_opts.output = auto_out;
-        let err = export(&auto_opts).expect_err("auto request must still enforce tight shared ceiling");
+        let err =
+            export(&auto_opts).expect_err("auto request must still enforce tight shared ceiling");
         assert!(
             err.contains("memory budget") || err.contains("resident memory"),
             "unexpected error: {err}"

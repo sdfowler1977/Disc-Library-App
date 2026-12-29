@@ -480,9 +480,7 @@ impl ProxyToggleMapper {
                 "output frame {output_frame} lies beyond the {output_frames} frame timeline"
             ));
         }
-        let index = self
-            .span_ends
-            .partition_point(|end| *end <= output_frame);
+        let index = self.span_ends.partition_point(|end| *end <= output_frame);
         let keep = &self.keeps[index];
         let span_start = if index == 0 {
             0
@@ -503,8 +501,10 @@ impl ProxyToggleMapper {
         let media_frame = match media {
             MediaSource::Original => source_frame,
             MediaSource::Proxy => {
-                let proxy_frame =
-                    self.proxy.rate.containing_frame(&self.source.rate, source_frame)?;
+                let proxy_frame = self
+                    .proxy
+                    .rate
+                    .containing_frame(&self.source.rate, source_frame)?;
                 if proxy_frame >= self.proxy.frame_count {
                     return Err(format!(
                         "the proxy media of {} frames does not cover source frame {source_frame}",
@@ -651,11 +651,7 @@ impl EditList {
 
     /// The edit list of one trim that keeps the run
     /// `[in_point, out_point)`.
-    pub fn trimmed(
-        source: &SourceMedia,
-        in_point: u64,
-        out_point: u64,
-    ) -> Result<Self, String> {
+    pub fn trimmed(source: &SourceMedia, in_point: u64, out_point: u64) -> Result<Self, String> {
         Self::new(
             source,
             vec![KeptSpan {
@@ -936,7 +932,11 @@ pub struct ProxyWorkflow {
 impl ProxyWorkflow {
     /// Assembles the workflow from validated members.
     pub fn new(source: SourceMedia, proxy: ProxyProfile, edit: EditList) -> Self {
-        Self { source, proxy, edit }
+        Self {
+            source,
+            proxy,
+            edit,
+        }
     }
 
     /// The original media description.

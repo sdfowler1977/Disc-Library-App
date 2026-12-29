@@ -107,9 +107,7 @@ impl ProTuning {
         }
     }
 
-    pub(crate) fn from_registry(
-        reg: &disc_library::settings_registry::SettingsRegistry,
-    ) -> Self {
+    pub(crate) fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
         let mut tuning = Self::default();
         // Unified Standard + Professional controls: Standard Mode gets the
         // exact same quality engines & intent selection with zero downgrade.
@@ -311,11 +309,18 @@ pub(crate) fn active_crop_geometry(
 
 /// Place upscaled active rows (`ow x crop.active_oh`) into a full black
 /// (`ow x oh`) RGB24 frame.
-pub(crate) fn paste_active_rgb(active_hr: &[u8], ow: usize, oh: usize, crop: ActiveCrop) -> Vec<u8> {
+pub(crate) fn paste_active_rgb(
+    active_hr: &[u8],
+    ow: usize,
+    oh: usize,
+    crop: ActiveCrop,
+) -> Vec<u8> {
     let mut full = vec![0u8; ow * oh * 3];
     let row_bytes = ow * 3;
     let dst_start = crop.oy0 * row_bytes;
-    let copy_len = (crop.active_oh * row_bytes).min(active_hr.len()).min(full.len() - dst_start);
+    let copy_len = (crop.active_oh * row_bytes)
+        .min(active_hr.len())
+        .min(full.len() - dst_start);
     full[dst_start..dst_start + copy_len].copy_from_slice(&active_hr[..copy_len]);
     full
 }
@@ -798,10 +803,7 @@ pub(crate) fn resize_rgb24_bicubic(
             let (w0, w1, w2, w3) = (t.w[0], t.w[1], t.w[2], t.w[3]);
             let dst_row = y * stride;
             for i in 0..stride {
-                let v = tmp[r0 + i] * w0
-                    + tmp[r1 + i] * w1
-                    + tmp[r2 + i] * w2
-                    + tmp[r3 + i] * w3;
+                let v = tmp[r0 + i] * w0 + tmp[r1 + i] * w1 + tmp[r2 + i] * w2 + tmp[r3 + i] * w3;
                 // SAFETY: row bands [y0..y1) are disjoint across tasks.
                 unsafe {
                     *out_ptr.offset(dst_row + i) = v.round().clamp(0.0, 255.0) as u8;
@@ -1245,7 +1247,10 @@ mod tests {
             "expected dy_q ~= -8, got {}",
             flow.dy_q[center]
         );
-        assert!(!flow.needs_fresh_anchor(), "clean pan should not force anchor: {flow:?}");
+        assert!(
+            !flow.needs_fresh_anchor(),
+            "clean pan should not force anchor: {flow:?}"
+        );
 
         // Scene cut must immediately force a fresh neural anchor.
         let cut = vec![240u8; sw * sh * 3];
@@ -1260,13 +1265,31 @@ mod tests {
         let npu_workers = vec![(ModelBackend::Npu, None)];
         let cpu_workers: Vec<(ModelBackend, Option<String>)> = Vec::new();
         // Auto selects DeepAi on discrete GPUs & Arm AI workstations, TemporalAi on NPU laptops, Fast on CPU-only.
-        assert_eq!(resolve_effective_mode("auto", &gpu_workers), ResolvedUpscaleMode::DeepAi);
-        assert_eq!(resolve_effective_mode("auto", &npu_workers), ResolvedUpscaleMode::TemporalAi);
-        assert_eq!(resolve_effective_mode("auto", &cpu_workers), ResolvedUpscaleMode::Fast);
+        assert_eq!(
+            resolve_effective_mode("auto", &gpu_workers),
+            ResolvedUpscaleMode::DeepAi
+        );
+        assert_eq!(
+            resolve_effective_mode("auto", &npu_workers),
+            ResolvedUpscaleMode::TemporalAi
+        );
+        assert_eq!(
+            resolve_effective_mode("auto", &cpu_workers),
+            ResolvedUpscaleMode::Fast
+        );
         // Explicit user choices are always respected.
-        assert_eq!(resolve_effective_mode("fast", &gpu_workers), ResolvedUpscaleMode::Fast);
-        assert_eq!(resolve_effective_mode("temporal_ai", &gpu_workers), ResolvedUpscaleMode::TemporalAi);
-        assert_eq!(resolve_effective_mode("deep_ai", &npu_workers), ResolvedUpscaleMode::DeepAi);
+        assert_eq!(
+            resolve_effective_mode("fast", &gpu_workers),
+            ResolvedUpscaleMode::Fast
+        );
+        assert_eq!(
+            resolve_effective_mode("temporal_ai", &gpu_workers),
+            ResolvedUpscaleMode::TemporalAi
+        );
+        assert_eq!(
+            resolve_effective_mode("deep_ai", &npu_workers),
+            ResolvedUpscaleMode::DeepAi
+        );
     }
 
     #[test]
@@ -1274,13 +1297,23 @@ mod tests {
         use disc_library::settings_registry::{Mode, SettingValue, SettingsRegistry};
         let mut reg = SettingsRegistry::new();
         reg.set_mode(Mode::Professional);
-        reg.set_user("upscale.temporal_span", SettingValue::Int(4)).unwrap();
-        reg.set_user("upscale.temporal_motion_threshold", SettingValue::Float(5.0)).unwrap();
-        reg.set_user("upscale.letterbox_crop", SettingValue::Bool(false)).unwrap();
-        reg.set_user("upscale.cas_strength", SettingValue::Float(0.35)).unwrap();
-        reg.set_user("upscale.temporal_strength", SettingValue::Float(0.25)).unwrap();
-        reg.set_user("enc.rate_control", SettingValue::Text("cqp".into())).unwrap();
-        reg.set_user("enc.bitrate_kbps", SettingValue::Int(35000)).unwrap();
+        reg.set_user("upscale.temporal_span", SettingValue::Int(4))
+            .unwrap();
+        reg.set_user(
+            "upscale.temporal_motion_threshold",
+            SettingValue::Float(5.0),
+        )
+        .unwrap();
+        reg.set_user("upscale.letterbox_crop", SettingValue::Bool(false))
+            .unwrap();
+        reg.set_user("upscale.cas_strength", SettingValue::Float(0.35))
+            .unwrap();
+        reg.set_user("upscale.temporal_strength", SettingValue::Float(0.25))
+            .unwrap();
+        reg.set_user("enc.rate_control", SettingValue::Text("cqp".into()))
+            .unwrap();
+        reg.set_user("enc.bitrate_kbps", SettingValue::Int(35000))
+            .unwrap();
         reg.set_user("enc.qp", SettingValue::Int(16)).unwrap();
         reg.set_user("enc.qp_min", SettingValue::Int(8)).unwrap();
         reg.set_user("enc.qp_max", SettingValue::Int(32)).unwrap();
@@ -1361,7 +1394,11 @@ mod tests {
                 }
             }
         }
-        assert!(frames.len() >= 20, "decoded only {} frames from DUNE", frames.len());
+        assert!(
+            frames.len() >= 20,
+            "decoded only {} frames from DUNE",
+            frames.len()
+        );
         let (sw, sh) = (frames[0].1, frames[0].2);
         let (ow, oh) = (1920usize, 1080usize);
         let bounds = detect_active_y_bounds(&frames[10].0, sw, sh);
@@ -1373,13 +1410,29 @@ mod tests {
         // 1. Ground-truth: full 34-layer FP16 NPU on every frame.
         let scope = disc_os_ffi::compute::npu_session_scope();
         let _ = model
-            .upscale_rgb24_on_backend(&frames[0].0, sw, sh, ow, oh, crate::sr_engine::ModelBackend::Npu, None)
+            .upscale_rgb24_on_backend(
+                &frames[0].0,
+                sw,
+                sh,
+                ow,
+                oh,
+                crate::sr_engine::ModelBackend::Npu,
+                None,
+            )
             .expect("npu warm");
         let gt_t0 = std::time::Instant::now();
         let mut gt_frames = Vec::with_capacity(frames.len());
         for (rgb, w, h) in &frames {
             let (hr, _) = model
-                .upscale_rgb24_on_backend(rgb, *w, *h, ow, oh, crate::sr_engine::ModelBackend::Npu, None)
+                .upscale_rgb24_on_backend(
+                    rgb,
+                    *w,
+                    *h,
+                    ow,
+                    oh,
+                    crate::sr_engine::ModelBackend::Npu,
+                    None,
+                )
                 .expect("gt npu");
             gt_frames.push(hr);
         }

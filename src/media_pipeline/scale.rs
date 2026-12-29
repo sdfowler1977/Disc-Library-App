@@ -150,7 +150,14 @@ impl Scratch {
         }
     }
 
-    fn tap_index(&mut self, resampler: Resampler, src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> usize {
+    fn tap_index(
+        &mut self,
+        resampler: Resampler,
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> usize {
         let key = (src_w, src_h, dst_w, dst_h, resampler);
         if let Some(index) = self.taps.iter().position(|set| set.key == key) {
             return index;
@@ -402,15 +409,19 @@ impl Scratch {
                         rows[k] = yidx_y[base + k] as usize;
                         weights[k] = yw_y[base + k];
                     }
-                    vertical_row(plane, dst_w, &rows[..ycount_y], &weights[..ycount_y], row_out);
+                    vertical_row(
+                        plane,
+                        dst_w,
+                        &rows[..ycount_y],
+                        &weights[..ycount_y],
+                        row_out,
+                    );
                 } else {
                     let t = task - dst_h;
                     let plane_id = t / dst_ch;
                     let dy = t % dst_ch;
-                    let plane = std::slice::from_raw_parts(
-                        work.0.add(len_y + plane_id * len_c),
-                        len_c,
-                    );
+                    let plane =
+                        std::slice::from_raw_parts(work.0.add(len_y + plane_id * len_c), len_c);
                     let start = (pad_cy + dy) * stride_c + pad_cx;
                     let out_ptr = if plane_id == 0 {
                         ou.offset(start)
@@ -425,7 +436,13 @@ impl Scratch {
                         rows[k] = yidx_c[base + k] as usize;
                         weights[k] = yw_c[base + k];
                     }
-                    vertical_row(plane, dst_cw, &rows[..ycount_c], &weights[..ycount_c], row_out);
+                    vertical_row(
+                        plane,
+                        dst_cw,
+                        &rows[..ycount_c],
+                        &weights[..ycount_c],
+                        row_out,
+                    );
                 }
             });
         }
@@ -542,7 +559,11 @@ unsafe fn vertical_row_neon(
             vmovn_u32(vreinterpretq_u32_s32(i0)),
             vmovn_u32(vreinterpretq_u32_s32(i1)),
         ));
-        std::ptr::copy_nonoverlapping(narrow_as_bytes(&narrow).as_ptr(), out.as_mut_ptr().add(x), 8);
+        std::ptr::copy_nonoverlapping(
+            narrow_as_bytes(&narrow).as_ptr(),
+            out.as_mut_ptr().add(x),
+            8,
+        );
         x += 8;
     }
     while x < dst_w {
@@ -596,15 +617,7 @@ pub fn upscale_plane_bicubic(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    rescale_plane(
-        topo,
-        Resampler::Bicubic,
-        src,
-        src_w,
-        src_h,
-        dst_w,
-        dst_h,
-    )
+    rescale_plane(topo, Resampler::Bicubic, src, src_w, src_h, dst_w, dst_h)
 }
 
 /// Rescale one plane with the chosen kernel.
@@ -748,12 +761,14 @@ mod tests {
             let mut y = vec![0u8; sw * sh];
             for r in 0..sh {
                 for c in 0..sw {
-                    y[r * sw + c] = (32 + ((c * 180) / sw.max(1)) + ((r * 20) / sh.max(1))).min(235) as u8;
+                    y[r * sw + c] =
+                        (32 + ((c * 180) / sw.max(1)) + ((r * 20) / sh.max(1))).min(235) as u8;
                 }
             }
             let u = vec![96u8; (sw / 2) * (sh / 2)];
             let v = vec![164u8; (sw / 2) * (sh / 2)];
-            let (oy, ou, ov) = rescale_yuv420p(&topo, Resampler::Bicubic, &y, &u, &v, sw, sh, dw, dh);
+            let (oy, ou, ov) =
+                rescale_yuv420p(&topo, Resampler::Bicubic, &y, &u, &v, sw, sh, dw, dh);
             assert_eq!(oy.len(), dw * dh);
             let min_y = *oy.iter().min().unwrap();
             let max_y = *oy.iter().max().unwrap();
@@ -761,8 +776,14 @@ mod tests {
                 max_y > 200 && min_y >= 24 && max_y - min_y > 140,
                 "single-axis bicubic {sw}x{sh} -> {dw}x{dh} corrupted luma: min={min_y}, max={max_y}"
             );
-            assert!(ou.iter().all(|&c| c == 96), "chroma U corrupted on {sw}x{sh}");
-            assert!(ov.iter().all(|&c| c == 164), "chroma V corrupted on {sw}x{sh}");
+            assert!(
+                ou.iter().all(|&c| c == 96),
+                "chroma U corrupted on {sw}x{sh}"
+            );
+            assert!(
+                ov.iter().all(|&c| c == 164),
+                "chroma V corrupted on {sw}x{sh}"
+            );
         }
     }
 }

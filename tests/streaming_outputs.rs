@@ -8,12 +8,12 @@ use disc_library::streaming_outputs;
 use std::sync::{Arc, Mutex};
 
 use streaming_outputs::{
-    normalize_chord, BitrateLadder, CameraConfig, CameraState, CoupledOutputs, CouplingAction,
-    RecordingSplitter, RecordingState, ReconnectController, ReconnectPolicy, FileNameTemplate,
-    SecretRedactor, SplitTrigger, StreamProtocol, StreamTarget, TargetSettings, TemplateContext,
-    VirtualCamera, FanOutManager, FocusPolicy, HotkeyAction, HotkeyBinding, HotkeyEngine,
-    ConnectionState, CongestionLevels, CongestionPolicy, DynamicBitrateController, Frame,
-    FrameSink, NetworkSample, PixelFormat, TelemetryAccumulator, TelemetryConfig,
+    normalize_chord, BitrateLadder, CameraConfig, CameraState, CongestionLevels, CongestionPolicy,
+    ConnectionState, CoupledOutputs, CouplingAction, DynamicBitrateController, FanOutManager,
+    FileNameTemplate, FocusPolicy, Frame, FrameSink, HotkeyAction, HotkeyBinding, HotkeyEngine,
+    NetworkSample, PixelFormat, ReconnectController, ReconnectPolicy, RecordingSplitter,
+    RecordingState, SecretRedactor, SplitTrigger, StreamProtocol, StreamTarget, TargetSettings,
+    TelemetryAccumulator, TelemetryConfig, TemplateContext, VirtualCamera,
 };
 
 /// A sink that keeps every picture it is given, so the test can look at
@@ -92,7 +92,11 @@ fn the_fan_out_reaches_every_destination_at_once() {
             .unwrap();
     }
 
-    assert_eq!(manager.targets().len(), 6, "the manager holds every destination");
+    assert_eq!(
+        manager.targets().len(),
+        6,
+        "the manager holds every destination"
+    );
     assert_eq!(manager.live_count(), 0, "no destination is live yet");
 
     let ids: Vec<String> = manager
@@ -118,7 +122,10 @@ fn the_fan_out_reaches_every_destination_at_once() {
     // rather than copied.
     let picture = frame(1, 1920, 1080, PixelFormat::Nv12);
     let report = manager.publish(&picture);
-    assert_eq!(report.delivered, 6, "every live destination took the picture");
+    assert_eq!(
+        report.delivered, 6,
+        "every live destination took the picture"
+    );
     assert!(report.refused.is_empty());
 
     for recorder in &recorders {
@@ -184,7 +191,10 @@ fn a_destination_walks_the_connection_lifecycle() {
     );
 
     manager.connected("first").unwrap();
-    assert_eq!(manager.target("first").unwrap().state, ConnectionState::Live);
+    assert_eq!(
+        manager.target("first").unwrap().state,
+        ConnectionState::Live
+    );
 
     manager.connection_lost("first", 0).unwrap();
     assert_eq!(
@@ -204,9 +214,12 @@ fn a_destination_walks_the_connection_lifecycle() {
         ConnectionState::Disconnected
     );
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0], streaming_outputs::FanOutEvent::Stopped {
-        target: "first".to_string()
-    });
+    assert_eq!(
+        events[0],
+        streaming_outputs::FanOutEvent::Stopped {
+            target: "first".to_string()
+        }
+    );
 
     // A move the lifecycle does not allow is refused, and the destination
     // stays where it was.
@@ -289,7 +302,10 @@ fn the_rate_steps_down_under_congestion_and_back_up_when_the_network_clears() {
 
     // The rate only walks back up once the network has been clear long
     // enough.
-    assert_eq!(controller.on_sample(&clear), streaming_outputs::RateDecision::Unchanged);
+    assert_eq!(
+        controller.on_sample(&clear),
+        streaming_outputs::RateDecision::Unchanged
+    );
     assert_eq!(
         controller.on_sample(&clear),
         streaming_outputs::RateDecision::SteppedUp {
@@ -346,7 +362,9 @@ fn a_dropped_connection_waits_longer_after_every_try() {
     );
 
     // The try fails and the destination waits longer before the next one.
-    manager.connection_failed("first", "the host refused the connection").unwrap();
+    manager
+        .connection_failed("first", "the host refused the connection")
+        .unwrap();
     assert_eq!(
         manager.target("first").unwrap().state,
         ConnectionState::Reconnecting
@@ -361,7 +379,9 @@ fn a_dropped_connection_waits_longer_after_every_try() {
         }
     );
 
-    manager.connection_failed("first", "the host refused the connection").unwrap();
+    manager
+        .connection_failed("first", "the host refused the connection")
+        .unwrap();
     let events = manager.tick(7000);
     assert_eq!(
         events[0],
@@ -372,12 +392,17 @@ fn a_dropped_connection_waits_longer_after_every_try() {
     );
 
     // The destination used up its tries and is given up on.
-    manager.connection_failed("first", "the host refused the connection").unwrap();
+    manager
+        .connection_failed("first", "the host refused the connection")
+        .unwrap();
     assert_eq!(
         manager.target("first").unwrap().state,
         ConnectionState::Failed
     );
-    assert!(manager.tick(20_000).is_empty(), "a failed destination is not tried again");
+    assert!(
+        manager.tick(20_000).is_empty(),
+        "a failed destination is not tried again"
+    );
 
     // The reason the destination gave carries no key.
     let reason = manager.target("first").unwrap().last_error.clone().unwrap();
@@ -442,7 +467,9 @@ fn a_destination_that_is_never_given_up_on_keeps_being_tried() {
                 attempt
             }
         );
-        manager.connection_failed("first", "the host refused the connection").unwrap();
+        manager
+            .connection_failed("first", "the host refused the connection")
+            .unwrap();
         assert_eq!(
             manager.target("first").unwrap().state,
             ConnectionState::Reconnecting
@@ -500,7 +527,8 @@ fn a_recording_is_split_by_size_and_by_time() {
 
 #[test]
 fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
-    let template = FileNameTemplate::parse("{date}_{time}_{scene}_{profile}_{title}.{ext}").unwrap();
+    let template =
+        FileNameTemplate::parse("{date}_{time}_{scene}_{profile}_{title}.{ext}").unwrap();
     let context = TemplateContext {
         date: "2026-12-19".to_string(),
         time: "20-45-00".to_string(),
@@ -536,7 +564,10 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
         let mut written = context.clone();
         written.extension = extension.to_string();
         assert!(
-            template.render(&written).unwrap().ends_with(&format!(".{extension}")),
+            template
+                .render(&written)
+                .unwrap()
+                .ends_with(&format!(".{extension}")),
             "the product writes {extension} recordings"
         );
     }
@@ -548,7 +579,8 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     let mut missing_extension = context.clone();
     missing_extension.extension.clear();
     assert!(template.render(&missing_extension).is_err());
-    let mut splitter = RecordingSplitter::new(template.clone(), vec![SplitTrigger::Manual]).unwrap();
+    let mut splitter =
+        RecordingSplitter::new(template.clone(), vec![SplitTrigger::Manual]).unwrap();
     let original = splitter.start(&context, 0).unwrap();
     assert!(splitter.split(&unsupported, 1).is_err());
     assert_eq!(splitter.current(), Some(&original));
@@ -612,7 +644,8 @@ fn the_stream_key_never_reaches_a_log() {
 
 #[test]
 fn the_camera_takes_the_picture_without_copying_it() {
-    let config = CameraConfig::new(64, 48, 30, 2, PixelFormat::Nv12, vec![PixelFormat::Nv12]).unwrap();
+    let config =
+        CameraConfig::new(64, 48, 30, 2, PixelFormat::Nv12, vec![PixelFormat::Nv12]).unwrap();
     let mut camera = VirtualCamera::new(config).unwrap();
     assert_eq!(camera.state(), CameraState::Stopped);
 
@@ -654,21 +687,19 @@ fn the_camera_takes_the_picture_without_copying_it() {
 
     // The ring holds a fixed number of pictures, and the older ones are
     // dropped to make room.
-    let mut camera = VirtualCamera::new(CameraConfig::new(
-        64,
-        48,
-        30,
-        2,
-        PixelFormat::I420,
-        vec![PixelFormat::I420],
+    let mut camera = VirtualCamera::new(
+        CameraConfig::new(64, 48, 30, 2, PixelFormat::I420, vec![PixelFormat::I420]).unwrap(),
     )
-    .unwrap())
     .unwrap();
     camera.start().unwrap();
     let first = frame(1, 64, 48, PixelFormat::I420);
     camera.publish(&first, 0).unwrap();
-    camera.publish(&frame(2, 64, 48, PixelFormat::I420), 100).unwrap();
-    let outcome = camera.publish(&frame(3, 64, 48, PixelFormat::I420), 200).unwrap();
+    camera
+        .publish(&frame(2, 64, 48, PixelFormat::I420), 100)
+        .unwrap();
+    let outcome = camera
+        .publish(&frame(3, 64, 48, PixelFormat::I420), 200)
+        .unwrap();
     assert!(outcome.accepted);
     assert!(outcome.overwrote);
     assert_eq!(outcome.dropped_frames, 1);
@@ -681,15 +712,29 @@ fn a_key_acts_only_while_the_window_is_focused() {
     let mut engine = HotkeyEngine::new();
 
     let conflicts = engine.bind(
-        HotkeyBinding::new("Ctrl+Shift+T", HotkeyAction::ToggleStream, FocusPolicy::OnlyWhenFocused)
-            .unwrap(),
+        HotkeyBinding::new(
+            "Ctrl+Shift+T",
+            HotkeyAction::ToggleStream,
+            FocusPolicy::OnlyWhenFocused,
+        )
+        .unwrap(),
     );
     assert!(conflicts.is_empty());
     engine.bind(
-        HotkeyBinding::new("Ctrl+Shift+M", HotkeyAction::PushToTalk, FocusPolicy::AlwaysActive).unwrap(),
+        HotkeyBinding::new(
+            "Ctrl+Shift+M",
+            HotkeyAction::PushToTalk,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
     engine.bind(
-        HotkeyBinding::new("Ctrl+Shift+N", HotkeyAction::PushToMute, FocusPolicy::AlwaysActive).unwrap(),
+        HotkeyBinding::new(
+            "Ctrl+Shift+N",
+            HotkeyAction::PushToMute,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
 
     // While another window has the focus, the key does nothing.
@@ -784,12 +829,20 @@ fn two_keys_that_clash_are_found_and_do_not_act() {
     // The same chord under two policies that can act at the same moment is a
     // clash, and the clash is reported.
     engine.bind(
-        HotkeyBinding::new("ctrl+shift+s", HotkeyAction::ToggleScene, FocusPolicy::AlwaysActive)
-            .unwrap(),
+        HotkeyBinding::new(
+            "ctrl+shift+s",
+            HotkeyAction::ToggleScene,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
     let conflicts = engine.bind(
-        HotkeyBinding::new("ctrl+shift+s", HotkeyAction::ToggleSource, FocusPolicy::AlwaysActive)
-            .unwrap(),
+        HotkeyBinding::new(
+            "ctrl+shift+s",
+            HotkeyAction::ToggleSource,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].chord, "ctrl+shift+s");
@@ -990,10 +1043,7 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(shared.as_slice().len(), 64 * 48 * 3 / 2);
     assert_eq!(picture.pixels.len(), 64 * 48 * 3 / 2);
     assert!(!picture.pixels.is_empty());
-    assert_eq!(
-        streaming_outputs::PixelBuffer::new(Vec::new()).len(),
-        0
-    );
+    assert_eq!(streaming_outputs::PixelBuffer::new(Vec::new()).len(), 0);
     assert!(streaming_outputs::PixelBuffer::new(Vec::new()).is_empty());
 
     // A redactor that is given a mark uses it.
@@ -1001,7 +1051,10 @@ fn the_surface_answers_what_it_holds() {
     assert!(redactor.is_empty());
     redactor.register("key");
     assert!(!redactor.is_empty());
-    assert_eq!(redactor.redact("the key is key"), "the (hidden) is (hidden)");
+    assert_eq!(
+        redactor.redact("the key is key"),
+        "the (hidden) is (hidden)"
+    );
 
     // A destination can be taken out of the manager.
     let mut manager = build_manager(Some(3));
@@ -1041,7 +1094,12 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(controller.current_rung(), 1);
     assert_eq!(controller.current_kbps(), 3000);
     assert_eq!(controller.ladder().highest(), 6000);
-    assert_eq!(TargetSettings::new(3000, 64, 48, 1, 0).unwrap().bitrate_kbps(), 3000);
+    assert_eq!(
+        TargetSettings::new(3000, 64, 48, 1, 0)
+            .unwrap()
+            .bitrate_kbps(),
+        3000
+    );
 
     // A destination that used up its tries is given up on.
     let mut reconnect = ReconnectController::new(
@@ -1106,7 +1164,8 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(coupled.recording().unwrap().bytes, 10);
 
     // The camera answers what it holds, and it can be stopped.
-    let config = CameraConfig::new(64, 48, 25, 2, PixelFormat::I420, vec![PixelFormat::I420]).unwrap();
+    let config =
+        CameraConfig::new(64, 48, 25, 2, PixelFormat::I420, vec![PixelFormat::I420]).unwrap();
     let mut camera = VirtualCamera::new(config).unwrap();
     assert_eq!(camera.config().fps, 25);
     assert_eq!(camera.config().frame_interval_ms(), 40);
@@ -1120,12 +1179,20 @@ fn the_surface_answers_what_it_holds() {
     // The keys answer what they hold.
     let mut engine = HotkeyEngine::new();
     engine.bind(
-        HotkeyBinding::new("ctrl+shift+t", HotkeyAction::ToggleRecord, FocusPolicy::AlwaysActive)
-            .unwrap(),
+        HotkeyBinding::new(
+            "ctrl+shift+t",
+            HotkeyAction::ToggleRecord,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
     engine.bind(
-        HotkeyBinding::new("ctrl+shift+m", HotkeyAction::PushToTalk, FocusPolicy::AlwaysActive)
-            .unwrap(),
+        HotkeyBinding::new(
+            "ctrl+shift+m",
+            HotkeyAction::PushToTalk,
+            FocusPolicy::AlwaysActive,
+        )
+        .unwrap(),
     );
     assert_eq!(engine.bindings().len(), 2);
     assert!(!engine.is_focused());
@@ -1135,7 +1202,8 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(engine.held_actions(), vec![HotkeyAction::PushToTalk]);
 
     // The numbers answer what they hold.
-    let telemetry = TelemetryAccumulator::new(TelemetryConfig::new(10, 500, 1024).unwrap()).unwrap();
+    let telemetry =
+        TelemetryAccumulator::new(TelemetryConfig::new(10, 500, 1024).unwrap()).unwrap();
     assert_eq!(telemetry.config().frame_window, 10);
     assert_eq!(telemetry.config().bitrate_window_ms, 500);
     assert_eq!(telemetry.config().disk_reserve_bytes, 1024);
@@ -1278,9 +1346,7 @@ fn persisted_state_never_serializes_plaintext_stream_key_and_rejects_raw_key_inp
 
 #[test]
 fn fan_out_manager_publish_fails_over_mid_stream_when_established_primary_errors() {
-    use disc_library::simulcast_failover::{
-        FailoverEndpoint, FailoverPolicy, FailoverRecord,
-    };
+    use disc_library::simulcast_failover::{FailoverEndpoint, FailoverPolicy, FailoverRecord};
 
     /// Sink that accepts `ok_before_error` frames and then fails every further submit.
     struct FailAfterSink {
@@ -1365,8 +1431,14 @@ fn fan_out_manager_publish_fails_over_mid_stream_when_established_primary_errors
     // Frame 1 hits send error on established primary -> FanOutManager::publish
     // automatically fails over to backup and delivers frame 1 on backup!
     let r1 = manager.publish(&frame(1, 64, 48, PixelFormat::I420));
-    assert_eq!(r1.delivered, 1, "mid-stream failover must deliver frame 1: {r1:?}");
-    assert!(r1.refused.is_empty(), "mid-stream failover recovered cleanly: {r1:?}");
+    assert_eq!(
+        r1.delivered, 1,
+        "mid-stream failover must deliver frame 1: {r1:?}"
+    );
+    assert!(
+        r1.refused.is_empty(),
+        "mid-stream failover recovered cleanly: {r1:?}"
+    );
 
     // Frame 2 continues on backup.
     let r2 = manager.publish(&frame(2, 64, 48, PixelFormat::I420));

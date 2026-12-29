@@ -189,7 +189,11 @@ impl LayoutScaling {
 
     /// The physical window size a logical window occupies on a monitor with
     /// the given display scale. Each axis is rounded to whole pixels.
-    pub fn window_size(logical_width: u32, logical_height: u32, display: DisplayScale) -> (u32, u32) {
+    pub fn window_size(
+        logical_width: u32,
+        logical_height: u32,
+        display: DisplayScale,
+    ) -> (u32, u32) {
         let f = display.factor().clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
         (
             (logical_width as f32 * f).round().max(1.0) as u32,
@@ -228,7 +232,13 @@ impl LayoutScaling {
 /// Shrink a window size so it fits a screen with a margin on every side,
 /// preserving the aspect ratio. Uses saturating margin doubling and 64-bit
 /// floating-point arithmetic so extreme values never wrap in release builds.
-pub fn fit_window(width: u32, height: u32, screen_w: u32, screen_h: u32, margin: u32) -> (u32, u32) {
+pub fn fit_window(
+    width: u32,
+    height: u32,
+    screen_w: u32,
+    screen_h: u32,
+    margin: u32,
+) -> (u32, u32) {
     let two_margin = margin.saturating_mul(2);
     let avail_w = screen_w.saturating_sub(two_margin) as f64;
     let avail_h = screen_h.saturating_sub(two_margin) as f64;
@@ -269,7 +279,10 @@ pub fn fit_gui_window(
         .min(DESIGN_HEIGHT as u32)
         .max(min_floor_h)
         .min(avail_h);
-    (fw.clamp(min_w.max(1), avail_w), fh.clamp(min_h.max(1), avail_h))
+    (
+        fw.clamp(min_w.max(1), avail_w),
+        fh.clamp(min_h.max(1), avail_h),
+    )
 }
 
 /// Resolved live GUI window and canvas scaling target derived from OS DPI
@@ -733,8 +746,16 @@ pub fn shrink_to_fit(content_w: f32, content_h: f32, available_w: f32, available
     if fits(content_w, content_h, available_w, available_h) {
         return 1.0;
     }
-    let fw = if content_w > 0.0 { available_w / content_w } else { 1.0 };
-    let fh = if content_h > 0.0 { available_h / content_h } else { 1.0 };
+    let fw = if content_w > 0.0 {
+        available_w / content_w
+    } else {
+        1.0
+    };
+    let fh = if content_h > 0.0 {
+        available_h / content_h
+    } else {
+        1.0
+    };
     fw.min(fh).max(0.0).min(1.0)
 }
 
@@ -760,7 +781,10 @@ mod tests {
         assert_eq!(ResolutionClass::classify(1920, 1080), ResolutionClass::Hd);
         assert_eq!(ResolutionClass::classify(2560, 1440), ResolutionClass::Qhd);
         assert_eq!(ResolutionClass::classify(3840, 2160), ResolutionClass::Uhd);
-        assert_eq!(ResolutionClass::classify(7680, 4320), ResolutionClass::EightK);
+        assert_eq!(
+            ResolutionClass::classify(7680, 4320),
+            ResolutionClass::EightK
+        );
         // Rotated panels classify by area, not orientation.
         assert_eq!(ResolutionClass::classify(1080, 1920), ResolutionClass::Hd);
         assert_eq!(ResolutionClass::classify(1440, 2560), ResolutionClass::Qhd);
@@ -788,8 +812,14 @@ mod tests {
         assert_eq!(DisplayScale::from_dpi(192.0), DisplayScale(2.0));
         assert_eq!(DisplayScale::from_dpi(288.0), DisplayScale(3.0));
         // Clamped to the supported range.
-        assert_eq!(DisplayScale::from_dpi(48.0), DisplayScale(MIN_DISPLAY_SCALE));
-        assert_eq!(DisplayScale::from_dpi(960.0), DisplayScale(MAX_DISPLAY_SCALE));
+        assert_eq!(
+            DisplayScale::from_dpi(48.0),
+            DisplayScale(MIN_DISPLAY_SCALE)
+        );
+        assert_eq!(
+            DisplayScale::from_dpi(960.0),
+            DisplayScale(MAX_DISPLAY_SCALE)
+        );
         // A missing or unusable report means 100%.
         assert_eq!(DisplayScale::from_dpi(0.0), DisplayScale(1.0));
         assert_eq!(DisplayScale::from_dpi(-96.0), DisplayScale(1.0));
@@ -963,12 +993,15 @@ mod tests {
             height: 28,
         };
         let at_100 = focus_ring(item, &LayoutMetrics::at(1.0));
-        assert_eq!(at_100, Region {
-            x: 98,
-            y: 48,
-            width: 96,
-            height: 32,
-        });
+        assert_eq!(
+            at_100,
+            Region {
+                x: 98,
+                y: 48,
+                width: 96,
+                height: 32,
+            }
+        );
         let metrics_4k = LayoutMetrics::at(2.88);
         assert_eq!(metrics_4k.focus_ring, 6);
         let at_4k = focus_ring(item, &metrics_4k);
@@ -1035,10 +1068,8 @@ mod tests {
         assert_eq!(empty.press(NavKey::End), NavOutcome::Ignored);
         assert_eq!(empty.press(NavKey::Enter), NavOutcome::Ignored);
         assert_eq!(empty.press(NavKey::Escape), NavOutcome::Dismissed);
-        let mut all_disabled = FocusNavigator::new(vec![
-            FocusItem::disabled(),
-            FocusItem::disabled(),
-        ]);
+        let mut all_disabled =
+            FocusNavigator::new(vec![FocusItem::disabled(), FocusItem::disabled()]);
         assert!(!all_disabled.has_focusable());
         assert_eq!(all_disabled.press(NavKey::Tab), NavOutcome::Ignored);
         assert_eq!(all_disabled.press(NavKey::Enter), NavOutcome::Ignored);
@@ -1119,9 +1150,15 @@ mod tests {
     #[test]
     fn summary_names_the_profile() {
         let p = LayoutScaling::for_window(1200, 750, DisplayScale(1.5));
-        assert_eq!(p.summary(), "1800x1125 1920x1080 at 150% -> layout scale 1.50");
+        assert_eq!(
+            p.summary(),
+            "1800x1125 1920x1080 at 150% -> layout scale 1.50"
+        );
         let q = LayoutScaling::from_client(3840, 2160);
-        assert_eq!(q.summary(), "3840x2160 3840x2160 at 100% -> layout scale 2.88");
+        assert_eq!(
+            q.summary(),
+            "3840x2160 3840x2160 at 100% -> layout scale 2.88"
+        );
     }
 
     #[test]
@@ -1134,7 +1171,10 @@ mod tests {
         assert_eq!(base.type_scale().body, 14);
 
         let dpi144 = GuiLayoutTarget::resolve(1200, 750, 144.0, None, 24);
-        assert_eq!((dpi144.physical_width, dpi144.physical_height), (1800, 1125));
+        assert_eq!(
+            (dpi144.physical_width, dpi144.physical_height),
+            (1800, 1125)
+        );
         assert!((dpi144.scale - 1.5).abs() < 1e-6);
         assert_eq!(dpi144.physical_margin, 36);
         assert!(!dpi144.pinned);
@@ -1143,7 +1183,10 @@ mod tests {
 
         // Pinned 2.0 at 96 DPI scales the physical GUI size, margin, metrics, and type scale.
         let pinned = GuiLayoutTarget::resolve(1200, 750, 96.0, Some(2.0), 24);
-        assert_eq!((pinned.physical_width, pinned.physical_height), (2400, 1500));
+        assert_eq!(
+            (pinned.physical_width, pinned.physical_height),
+            (2400, 1500)
+        );
         assert!((pinned.scale - 2.0).abs() < 1e-6);
         assert!((pinned.display_scale.factor() - 1.0).abs() < 1e-6);
         assert_eq!(pinned.physical_margin, 48);
@@ -1193,7 +1236,13 @@ mod tests {
         let grown = extreme_region.inflated(16);
         assert_eq!(grown.width, i32::MAX);
         assert_eq!(grown.height, i32::MAX);
-        assert!(!Region { x: 0, y: 0, width: -480, height: -480 }.contains(0, 0));
+        assert!(!Region {
+            x: 0,
+            y: 0,
+            width: -480,
+            height: -480
+        }
+        .contains(0, 0));
 
         // P1-2: Out-of-range inputs clamp to physical window bounds and never produce a 1-93 px strip.
         for (raw_w, raw_h, raw_m) in [

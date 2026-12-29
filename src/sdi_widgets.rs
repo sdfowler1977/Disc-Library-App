@@ -164,9 +164,7 @@ pub fn validate_declaration_structure(document: &Value) -> Result<(), String> {
         return Err("SDI input widget format must be dazzle.source.v3".into());
     }
     if document.get("id").and_then(Value::as_str) != Some(SDI_INPUT_WIDGET_ID) {
-        return Err(format!(
-            "SDI input widget id must be {SDI_INPUT_WIDGET_ID}"
-        ));
+        return Err(format!("SDI input widget id must be {SDI_INPUT_WIDGET_ID}"));
     }
     if document
         .pointer("/capabilities/remote_web/authorized_projection")
@@ -180,7 +178,8 @@ pub fn validate_declaration_structure(document: &Value) -> Result<(), String> {
         .ok_or("SDI input widget is missing object_tree")?;
     let mut found_commands = Vec::new();
     collect_commands(tree, &mut found_commands);
-    let expected_commands: Vec<String> = SDI_INPUT_COMMANDS.iter().map(|s| (*s).to_owned()).collect();
+    let expected_commands: Vec<String> =
+        SDI_INPUT_COMMANDS.iter().map(|s| (*s).to_owned()).collect();
     if found_commands != expected_commands {
         return Err(format!(
             "SDI input widget commands mismatch: found {found_commands:?}, expected {expected_commands:?}"
@@ -188,8 +187,10 @@ pub fn validate_declaration_structure(document: &Value) -> Result<(), String> {
     }
     let mut found_contracts = BTreeSet::new();
     collect_contracts(tree, &mut found_contracts);
-    let expected_contracts: BTreeSet<String> =
-        SDI_INPUT_CONTRACTS.iter().map(|s| (*s).to_owned()).collect();
+    let expected_contracts: BTreeSet<String> = SDI_INPUT_CONTRACTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
     if found_contracts != expected_contracts {
         return Err(format!(
             "SDI input widget contracts mismatch: found {found_contracts:?}, expected {expected_contracts:?}"
@@ -219,8 +220,8 @@ pub fn diagnose_shipped_declaration() -> Result<(), String> {
 
 /// Deterministic keyboard focus order for the shipped SDI input widget.
 pub fn focus_order() -> FocusNavigator {
-    let document: Value = serde_json::from_str(SDI_INPUT_EMBEDDED_DECLARATION)
-        .unwrap_or_else(|_| json!({}));
+    let document: Value =
+        serde_json::from_str(SDI_INPUT_EMBEDDED_DECLARATION).unwrap_or_else(|_| json!({}));
     let mut ids = Vec::new();
     if let Some(tree) = document.get("object_tree") {
         collect_focusable(tree, &mut ids);
@@ -253,7 +254,9 @@ impl SdiInputWidgetSurface {
     pub fn from_registry(registry: &SettingsRegistry) -> Self {
         let endpoints = probe_sdi_endpoints();
         let device = registry.get_text("cap.pro.sdi_device").unwrap_or_default();
-        let key_device = registry.get_text("cap.pro.sdi_key_device").unwrap_or_default();
+        let key_device = registry
+            .get_text("cap.pro.sdi_key_device")
+            .unwrap_or_default();
         let input_format = registry
             .get_text("cap.pro.sdi_input_format")
             .ok()
@@ -336,7 +339,10 @@ impl SdiInputWidgetSurface {
             registry.set_mode(crate::settings_registry::Mode::Professional);
         }
         registry
-            .set_user("cap.pro.sdi_device", SettingValue::Text(self.device.clone()))
+            .set_user(
+                "cap.pro.sdi_device",
+                SettingValue::Text(self.device.clone()),
+            )
             .map_err(|e| e.to_string())?;
         registry
             .set_user(
@@ -465,20 +471,27 @@ impl SdiInputWidgetSurface {
                         .trim()
                         .parse::<u64>()
                         .map_err(|_| format!("Invalid key_fill_max_skew_ms '{s}'"))?,
-                    _ => return Err("command 'select_sdi_key_fill_max_skew_ms' requires a non-negative integer".into()),
+                    _ => return Err(
+                        "command 'select_sdi_key_fill_max_skew_ms' requires a non-negative integer"
+                            .into(),
+                    ),
                 };
                 self.key_fill_max_skew_ms = parsed;
             }
             "select_sdi_workers" => {
                 let parsed = match value {
-                    Some(Value::Number(n)) => n
-                        .as_u64()
-                        .ok_or("workers must be a non-negative integer")? as usize,
+                    Some(Value::Number(n)) => {
+                        n.as_u64().ok_or("workers must be a non-negative integer")? as usize
+                    }
                     Some(Value::String(s)) => s
                         .trim()
                         .parse::<usize>()
                         .map_err(|_| format!("Invalid workers value '{s}'"))?,
-                    _ => return Err("command 'select_sdi_workers' requires a non-negative integer".into()),
+                    _ => {
+                        return Err(
+                            "command 'select_sdi_workers' requires a non-negative integer".into(),
+                        )
+                    }
                 };
                 self.workers = parsed;
             }
@@ -561,7 +574,11 @@ impl SdiInputWidgetSurface {
         if let Some(v) = response.get("yolo_mode").and_then(Value::as_bool) {
             self.yolo = v;
         }
-        if let Some(v) = response.get("device").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(v) = response
+            .get("device")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             self.device = v.to_owned();
         }
         if let Some(v) = response
@@ -589,7 +606,10 @@ impl SdiInputWidgetSurface {
             self.latest_timecode = Some(format!("{stc} -> {etc}"));
         }
         if let Some(hw) = response.get("hardware_available").and_then(Value::as_bool) {
-            let count = response.get("device_count").and_then(Value::as_u64).unwrap_or(0);
+            let count = response
+                .get("device_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             self.signal_summary = if hw {
                 format!("{count} SDI device(s) detected")
             } else {
@@ -632,9 +652,13 @@ impl SdiInputWidgetSurface {
         lines.push(format!(
             "Format: {}  ·  Key/Fill: {}  ·  Audio: {}  ·  TC: {}",
             state["sdi.input.format"].as_str().unwrap_or("auto"),
-            state["sdi.input.status.key_fill"].as_str().unwrap_or("external_key_fill"),
+            state["sdi.input.status.key_fill"]
+                .as_str()
+                .unwrap_or("external_key_fill"),
             state["sdi.input.status.audio"].as_str().unwrap_or("1+2"),
-            state["sdi.input.status.timecode"].as_str().unwrap_or("auto (auto)"),
+            state["sdi.input.status.timecode"]
+                .as_str()
+                .unwrap_or("auto (auto)"),
         ));
         lines.push(format!(
             "Sync: {} (skew {} ms)  ·  Workers: {}  ·  YOLO: {}",
@@ -704,7 +728,11 @@ mod tests {
     fn shipped_sdi_widget_declaration_validates_and_binds_all_commands() {
         diagnose_shipped_declaration().expect("shipped sdi-input.dzv3 must validate cleanly");
         let nav = focus_order();
-        assert_eq!(nav.count(), 13, "every interactive SDI control is keyboard focusable");
+        assert_eq!(
+            nav.count(),
+            13,
+            "every interactive SDI control is keyboard focusable"
+        );
 
         let mut reg = SettingsRegistry::new();
         let mut surface = SdiInputWidgetSurface::from_registry(&reg);
@@ -718,19 +746,35 @@ mod tests {
             .dispatch("select_sdi_input_format", Some(&json!("4320p60")), None)
             .unwrap();
         surface
-            .dispatch("select_sdi_key_fill_mode", Some(&json!("premultiplied_key_fill")), None)
+            .dispatch(
+                "select_sdi_key_fill_mode",
+                Some(&json!("premultiplied_key_fill")),
+                None,
+            )
             .unwrap();
         surface
             .dispatch("select_sdi_audio_channels", Some(&json!("3+4")), None)
             .unwrap();
         surface
-            .dispatch("select_sdi_timecode_source", Some(&json!("rp188_vitc")), None)
+            .dispatch(
+                "select_sdi_timecode_source",
+                Some(&json!("rp188_vitc")),
+                None,
+            )
             .unwrap();
         surface
-            .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
+            .dispatch(
+                "select_sdi_timecode_drop_frame",
+                Some(&json!("drop_frame")),
+                None,
+            )
             .unwrap();
         surface
-            .dispatch("select_sdi_key_fill_sync_policy", Some(&json!("strict")), None)
+            .dispatch(
+                "select_sdi_key_fill_sync_policy",
+                Some(&json!("strict")),
+                None,
+            )
             .unwrap();
         surface
             .dispatch("select_sdi_key_fill_max_skew_ms", Some(&json!(12)), None)
@@ -752,14 +796,20 @@ mod tests {
         assert_eq!(state["sdi.input.workers"], 6);
         assert_eq!(state["sdi.input.yolo"], true);
         assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
-        assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
+        assert_eq!(
+            reg.get_text("cap.pro.sdi_key_device").unwrap(),
+            "SDI Capture 2"
+        );
         assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "4320p60");
         assert_eq!(
             reg.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
             "premultiplied_key_fill"
         );
         assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
-        assert_eq!(reg.get_text("cap.pro.sdi_timecode_source").unwrap(), "rp188_vitc");
+        assert_eq!(
+            reg.get_text("cap.pro.sdi_timecode_source").unwrap(),
+            "rp188_vitc"
+        );
         assert_eq!(
             reg.get_text("cap.pro.sdi_timecode_drop_frame").unwrap(),
             "drop_frame"
@@ -773,7 +823,11 @@ mod tests {
         assert!(reg.get_bool("cap.pro.sdi_yolo").unwrap());
 
         assert!(surface
-            .dispatch("select_sdi_key_fill_mode", Some(&json!("invalid_mode")), None)
+            .dispatch(
+                "select_sdi_key_fill_mode",
+                Some(&json!("invalid_mode")),
+                None
+            )
             .is_err());
         assert!(surface.dispatch("unknown_cmd", None, None).is_err());
     }

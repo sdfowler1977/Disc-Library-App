@@ -172,7 +172,10 @@ fn assert_samples(probe: &Value, expected: &[u32], label: &str) {
         let got = sample
             .as_u64()
             .unwrap_or_else(|| panic!("{label}: sample {index} is a number"));
-        assert_eq!(got as u32, *want, "{label}: sample {index} survives the trip");
+        assert_eq!(
+            got as u32, *want,
+            "{label}: sample {index} survives the trip"
+        );
     }
 }
 
@@ -198,7 +201,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -210,7 +215,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -301,7 +308,11 @@ fn a_cineon_sequence_round_trips_sample_for_sample() {
     assert_eq!(probed["file_size"], json!(fs::metadata(cin).unwrap().len()));
 
     // A 16 bit linear picture keeps every sample exactly.
-    assert_samples(&probed, &expected_samples(0, 16), "the 16 bit linear export");
+    assert_samples(
+        &probed,
+        &expected_samples(0, 16),
+        "the 16 bit linear export",
+    );
 
     // The blue channel is constant across the frame, and it names the frame.
     let blue = &probed["channels"][2];
@@ -310,7 +321,9 @@ fn a_cineon_sequence_round_trips_sample_for_sample() {
     assert_eq!(blue["maximum"], json!(fixture_b(0)));
 
     // The three image elements carry the Rec. 709 descriptors.
-    let elements = probed["elements"].as_array().expect("the probe lists elements");
+    let elements = probed["elements"]
+        .as_array()
+        .expect("the probe lists elements");
     assert_eq!(elements.len(), 3);
     for (element, descriptor) in elements.iter().zip([4u64, 5, 6]) {
         assert_eq!(element["descriptor"], json!(descriptor));
@@ -419,8 +432,15 @@ fn orientation_is_recorded_and_recovered() {
                 "orientation": name,
             }),
         );
-        let probed = probe(&data, Path::new(answer["files"][0].as_str().expect("a path")));
-        assert_eq!(probed["orientation"], json!(code), "{name} records its code");
+        let probed = probe(
+            &data,
+            Path::new(answer["files"][0].as_str().expect("a path")),
+        );
+        assert_eq!(
+            probed["orientation"],
+            json!(code),
+            "{name} records its code"
+        );
         assert_eq!(
             probed["stored_width"],
             json!(stored_w),
@@ -434,9 +454,17 @@ fn orientation_is_recorded_and_recovered() {
         // The probe undoes the orientation, so the picture it reports is the
         // original at its original size.
         assert_eq!(probed["width"], json!(WIDTH), "{name} recovers the width");
-        assert_eq!(probed["height"], json!(HEIGHT), "{name} recovers the height");
+        assert_eq!(
+            probed["height"],
+            json!(HEIGHT),
+            "{name} recovers the height"
+        );
         let samples = probed["samples"].as_array().expect("samples");
-        assert_eq!(samples.len(), base_samples.len(), "{name} recovers every sample");
+        assert_eq!(
+            samples.len(),
+            base_samples.len(),
+            "{name} recovers every sample"
+        );
         for (index, (sample, want)) in samples.iter().zip(base_samples.iter()).enumerate() {
             assert_eq!(sample, want, "{name} recovers sample {index}");
         }
@@ -468,8 +496,14 @@ fn the_frame_range_selects_the_right_pictures() {
     );
     assert_eq!(answer["frames"], json!(2));
     let names = file_names(&answer);
-    assert!(names.contains(&"001.cin".to_string()), "the range writes frame 1: {names:?}");
-    assert!(names.contains(&"002.cin".to_string()), "the range writes frame 2: {names:?}");
+    assert!(
+        names.contains(&"001.cin".to_string()),
+        "the range writes frame 1: {names:?}"
+    );
+    assert!(
+        names.contains(&"002.cin".to_string()),
+        "the range writes frame 2: {names:?}"
+    );
     assert!(
         !names.contains(&"000.cin".to_string()),
         "the range skips frame 0: {names:?}"
@@ -479,7 +513,11 @@ fn the_frame_range_selects_the_right_pictures() {
     // the range really did select those two source frames.
     for (name, frame) in [("001.cin", 1usize), ("002.cin", 2)] {
         let probed = probe(&data, &out.join(name));
-        assert_eq!(probed["frame_position"], json!(frame), "{name} names its frame");
+        assert_eq!(
+            probed["frame_position"],
+            json!(frame),
+            "{name} names its frame"
+        );
         assert_eq!(
             probed["channels"][2]["minimum"],
             json!(fixture_b(frame)),
@@ -550,15 +588,20 @@ fn log_encoding_records_the_reference_mapping() {
         }),
     );
     assert_eq!(answer["encoding"], json!("log"));
-    let probed = probe(&data, Path::new(answer["files"][0].as_str().expect("a path")));
+    let probed = probe(
+        &data,
+        Path::new(answer["files"][0].as_str().expect("a path")),
+    );
     assert_eq!(probed["bit_depth"], json!(10));
 
     // The default Kodak reference mapping is recorded: code 685 at log
     // exposure 0.0 and code 940 at log exposure 2.045.
     let elements = probed["elements"].as_array().expect("elements");
     assert_eq!(elements.len(), 3);
-    for ((element, descriptor), name) in
-        elements.iter().zip([4u8, 5, 6]).zip(["Red", "Green", "Blue"])
+    for ((element, descriptor), name) in elements
+        .iter()
+        .zip([4u8, 5, 6])
+        .zip(["Red", "Green", "Blue"])
     {
         assert_eq!(element["descriptor"], json!(descriptor));
         assert_eq!(element["name"], json!(name));
@@ -567,8 +610,14 @@ fn log_encoding_records_the_reference_mapping() {
         let high_data = element["high_data"].as_f64().expect("high data");
         let high_quantity = element["high_quantity"].as_f64().expect("high quantity");
         assert!((low_data - 685.0).abs() < 0.5, "the low code is {low_data}");
-        assert!(low_quantity.abs() < 0.001, "the low quantity is {low_quantity}");
-        assert!((high_data - 940.0).abs() < 0.5, "the high code is {high_data}");
+        assert!(
+            low_quantity.abs() < 0.001,
+            "the low quantity is {low_quantity}"
+        );
+        assert!(
+            (high_data - 940.0).abs() < 0.5,
+            "the high code is {high_data}"
+        );
         assert!(
             (high_quantity - 2.045).abs() < 0.001,
             "the high quantity is {high_quantity}"
@@ -578,8 +627,12 @@ fn log_encoding_records_the_reference_mapping() {
     // The picture still reads back, and a brighter sample carries a higher code
     // than a darker one.
     assert!(probed["samples"].as_array().expect("samples").len() == (WIDTH * HEIGHT * 3) as usize);
-    let red_min = probed["channels"][0]["minimum"].as_u64().expect("a minimum");
-    let red_max = probed["channels"][0]["maximum"].as_u64().expect("a maximum");
+    let red_min = probed["channels"][0]["minimum"]
+        .as_u64()
+        .expect("a minimum");
+    let red_max = probed["channels"][0]["maximum"]
+        .as_u64()
+        .expect("a maximum");
     assert!(red_max > red_min, "the log ramp keeps its order");
 }
 
@@ -592,7 +645,10 @@ fn the_settings_registry_drives_the_export() {
     write_uncompressed_rgba(&source, &fixture_pictures());
 
     // The saved setting supplies the bit depth when the request leaves it out.
-    let answer = cli_ok(&data, &["--settings-set", "cineon_sequence_export.bit_depth=12"]);
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "cineon_sequence_export.bit_depth=12"],
+    );
     assert_eq!(answer["key"], json!("cineon_sequence_export.bit_depth"));
 
     let result = export(
@@ -605,7 +661,11 @@ fn the_settings_registry_drives_the_export() {
             "frame_count": 1,
         }),
     );
-    assert_eq!(result["bit_depth"], json!(12), "the saved depth drives the export");
+    assert_eq!(
+        result["bit_depth"],
+        json!(12),
+        "the saved depth drives the export"
+    );
     assert!(
         Path::new(result["files"][0].as_str().expect("a path")).exists(),
         "the settings-driven export wrote its file"
@@ -623,7 +683,11 @@ fn the_settings_registry_drives_the_export() {
             "frame_count": 1,
         }),
     );
-    assert_eq!(result["bit_depth"], json!(8), "the request outranks the saved depth");
+    assert_eq!(
+        result["bit_depth"],
+        json!(8),
+        "the request outranks the saved depth"
+    );
 }
 
 #[test]
@@ -638,9 +702,15 @@ fn a_bad_request_is_refused_without_writing_a_file() {
     // A request with no source names nothing to export.
     let error = cli_fails(
         &data,
-        &["--cineon-sequence-export", &json!({ "output_dir": out.to_string_lossy() }).to_string()],
+        &[
+            "--cineon-sequence-export",
+            &json!({ "output_dir": out.to_string_lossy() }).to_string(),
+        ],
     );
-    assert!(error.contains("source"), "the refusal names the missing source: {error}");
+    assert!(
+        error.contains("source"),
+        "the refusal names the missing source: {error}"
+    );
     assert!(!out.exists(), "the refused export wrote no folder");
 
     // An action the operation does not carry is refused.
@@ -690,7 +760,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -709,9 +780,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -722,7 +796,11 @@ impl Server {
         }
         let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
     }
 
     fn post(&self, body: &Value) -> (u16, Value) {
@@ -738,8 +816,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -757,7 +839,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -782,7 +867,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -825,7 +913,10 @@ fn the_served_surface_exports_a_cineon_sequence() {
         "frame_count",
         "frame_step",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
 
     let answer = server.call(
@@ -845,8 +936,8 @@ fn the_served_surface_exports_a_cineon_sequence() {
         .iter()
         .filter_map(|part| part["text"].as_str())
         .collect::<String>();
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["action"], json!("export"));
     assert_eq!(result["frames"], json!(1));
     assert_eq!(result["bit_depth"], json!(16));
@@ -864,8 +955,8 @@ fn the_served_surface_exports_a_cineon_sequence() {
         .iter()
         .filter_map(|part| part["text"].as_str())
         .collect::<String>();
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["action"], json!("probe"));
     assert_samples(&result, &expected_samples(0, 16), "the served export");
 }
@@ -1002,13 +1093,41 @@ fn orientation_codes_match_kodak_v45_stored_bytes_and_external_files() {
     // Verify writer stores standard Kodak 4.5 code AND exact stored pixel order.
     let cases: [(&str, u8, u32, u32, [u16; 3], [u16; 3]); 4] = [
         // code 1: left-to-right, bottom-to-top -> stored(0,0)=bottom-left, stored(1,0)=bottom-right
-        ("left_to_right_bottom_to_top", 1, 2, 3, logical[4], logical[5]),
+        (
+            "left_to_right_bottom_to_top",
+            1,
+            2,
+            3,
+            logical[4],
+            logical[5],
+        ),
         // code 2: right-to-left, top-to-bottom -> stored(0,0)=top-right, stored(1,0)=top-left
-        ("right_to_left_top_to_bottom", 2, 2, 3, logical[1], logical[0]),
+        (
+            "right_to_left_top_to_bottom",
+            2,
+            2,
+            3,
+            logical[1],
+            logical[0],
+        ),
         // code 5: top-to-bottom, right-to-left -> stored(0,0)=top-right, stored(1,0)=mid-right
-        ("top_to_bottom_right_to_left", 5, 3, 2, logical[1], logical[3]),
+        (
+            "top_to_bottom_right_to_left",
+            5,
+            3,
+            2,
+            logical[1],
+            logical[3],
+        ),
         // code 6: bottom-to-top, left-to-right -> stored(0,0)=bottom-left, stored(1,0)=mid-left
-        ("bottom_to_top_left_to_right", 6, 3, 2, logical[4], logical[2]),
+        (
+            "bottom_to_top_left_to_right",
+            6,
+            3,
+            2,
+            logical[4],
+            logical[2],
+        ),
     ];
     for (name, expected_code, want_sw, want_sh, want_p0, want_p1) in cases {
         let out = root.join(format!("out-{expected_code}"));
@@ -1029,7 +1148,10 @@ fn orientation_codes_match_kodak_v45_stored_bytes_and_external_files() {
             &0x802A_5FD7u32.to_be_bytes(),
             "{name}: header magic must be big-endian"
         );
-        assert_eq!(raw[192], expected_code, "{name}: Kodak 4.5 orientation byte");
+        assert_eq!(
+            raw[192], expected_code,
+            "{name}: Kodak 4.5 orientation byte"
+        );
         let sw = u32::from_be_bytes(raw[200..204].try_into().unwrap());
         let sh = u32::from_be_bytes(raw[204..208].try_into().unwrap());
         assert_eq!((sw, sh), (want_sw, want_sh), "{name}: stored dimensions");
@@ -1057,12 +1179,16 @@ fn orientation_codes_match_kodak_v45_stored_bytes_and_external_files() {
         (
             1u8,
             "left_to_right_bottom_to_top",
-            [logical[4], logical[5], logical[2], logical[3], logical[0], logical[1]],
+            [
+                logical[4], logical[5], logical[2], logical[3], logical[0], logical[1],
+            ],
         ),
         (
             2u8,
             "right_to_left_top_to_bottom",
-            [logical[1], logical[0], logical[3], logical[2], logical[5], logical[4]],
+            [
+                logical[1], logical[0], logical[3], logical[2], logical[5], logical[4],
+            ],
         ),
     ] {
         let mut body = Vec::new();
@@ -1127,12 +1253,7 @@ fn cineon_writer_produces_standard_big_endian_packing_five_and_probe_decodes_it(
 
     // Independently constructed standard 10-bit packing-5 Cineon file (2x2)
     // must decode to the exact 10-bit sample values via probe.
-    let pixels_10: [[u32; 3]; 4] = [
-        [683, 94, 94],
-        [100, 512, 1023],
-        [0, 333, 666],
-        [1023, 0, 1],
-    ];
+    let pixels_10: [[u32; 3]; 4] = [[683, 94, 94], [100, 512, 1023], [0, 333, 666], [1023, 0, 1]];
     let mut body = Vec::new();
     for [r, g, b] in pixels_10 {
         let word = ((r & 0x3FF) << 22) | ((g & 0x3FF) << 12) | ((b & 0x3FF) << 2);
@@ -1243,8 +1364,15 @@ FCM: NON-DROP FRAME
         }),
     );
     assert_eq!(ans_set["frames"], json!(2));
-    let p0_set = probe(&settings_data, Path::new(ans_set["files"][0].as_str().unwrap()));
-    assert_samples(&p0_set, &expected_samples(0, 16), "settings timeline frame 0");
+    let p0_set = probe(
+        &settings_data,
+        Path::new(ans_set["files"][0].as_str().unwrap()),
+    );
+    assert_samples(
+        &p0_set,
+        &expected_samples(0, 16),
+        "settings timeline frame 0",
+    );
 
     // 4. Served RPC/MCP exposes sources and text_file, executes timeline export,
     // and keeps the server healthy after a scoped missing-reel failure.
@@ -1259,8 +1387,14 @@ FCM: NON-DROP FRAME
         .find(|t| t["name"] == json!("cineon_sequence_export"))
         .unwrap();
     let props = &tool["inputSchema"]["properties"];
-    assert!(props.get("sources").is_some(), "MCP schema publishes sources");
-    assert!(props.get("text_file").is_some(), "MCP schema publishes text_file");
+    assert!(
+        props.get("sources").is_some(),
+        "MCP schema publishes sources"
+    );
+    assert!(
+        props.get("text_file").is_some(),
+        "MCP schema publishes text_file"
+    );
 
     let rpc_out = root.join("rpc-timeline");
     let rpc_ans = server.call(
@@ -1278,7 +1412,11 @@ FCM: NON-DROP FRAME
             "encoding": "linear",
         }),
     );
-    assert_ne!(rpc_ans["isError"], json!(true), "RPC timeline succeeds: {rpc_ans}");
+    assert_ne!(
+        rpc_ans["isError"],
+        json!(true),
+        "RPC timeline succeeds: {rpc_ans}"
+    );
     let rpc_text = rpc_ans["content"]
         .as_array()
         .unwrap()
@@ -1298,8 +1436,15 @@ FCM: NON-DROP FRAME
             "output_dir": bad_out.to_string_lossy(),
         }),
     );
-    assert_eq!(bad["isError"], json!(true), "missing reel is refused: {bad}");
-    assert!(!bad_out.exists(), "refused timeline creates no output directory");
+    assert_eq!(
+        bad["isError"],
+        json!(true),
+        "missing reel is refused: {bad}"
+    );
+    assert!(
+        !bad_out.exists(),
+        "refused timeline creates no output directory"
+    );
     let tools_after = server.tools_list();
     assert!(
         tools_after["tools"]
@@ -1339,11 +1484,17 @@ fn out_of_range_first_frame_is_refused_and_memory_budget_governs_streaming() {
             err.contains("first_frame") || err.to_ascii_lowercase().contains("range"),
             "expected out-of-range refusal for first_frame={bad_first}, got: {err}"
         );
-        assert!(!out.exists(), "out-of-range refusal must not create output_dir");
+        assert!(
+            !out.exists(),
+            "out-of-range refusal must not create output_dir"
+        );
     }
 
     // 2. Tiny Standard memory ceiling must refuse the export before creating output_dir.
-    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4096"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=4096"],
+    );
     let blocked_out = root.join("blocked-budget");
     let req = json!({
         "source": source.to_string_lossy(),
@@ -1354,11 +1505,13 @@ fn out_of_range_first_frame_is_refused_and_memory_budget_governs_streaming() {
     .to_string();
     let err = cli_fails(&data, &["--cineon-sequence-export", &req]);
     assert!(
-        err.to_ascii_lowercase().contains("budget")
-            || err.to_ascii_lowercase().contains("memory"),
+        err.to_ascii_lowercase().contains("budget") || err.to_ascii_lowercase().contains("memory"),
         "expected budget refusal under 4096-byte ceiling, got: {err}"
     );
-    assert!(!blocked_out.exists(), "budget refusal must not create output_dir");
+    assert!(
+        !blocked_out.exists(),
+        "budget refusal must not create output_dir"
+    );
 
     // 3. YOLO mode lifts the software ceiling so the same export succeeds.
     let yolo_res = cli_ok(&data, &["--yolo", "--cineon-sequence-export", &req]);
@@ -1370,7 +1523,10 @@ fn out_of_range_first_frame_is_refused_and_memory_budget_governs_streaming() {
 
     // 4. A tight Standard ceiling that fits the reader and one slot still
     // streams the full sequence cleanly with workers == 1.
-    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=360448"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=360448"],
+    );
     let tight_out = root.join("tight-budget");
     let tight_res = export(
         &data,
@@ -1384,5 +1540,9 @@ fn out_of_range_first_frame_is_refused_and_memory_budget_governs_streaming() {
     assert_eq!(tight_res["frames"], json!(FRAMES));
     assert_eq!(tight_res["workers"], json!(1));
     let probed_tight = probe(&data, Path::new(tight_res["files"][2].as_str().unwrap()));
-    assert_samples(&probed_tight, &expected_samples(2, 16), "tight budget frame 2");
+    assert_samples(
+        &probed_tight,
+        &expected_samples(2, 16),
+        "tight budget frame 2",
+    );
 }

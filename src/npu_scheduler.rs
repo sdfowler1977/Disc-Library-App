@@ -374,9 +374,9 @@ impl TensorShape {
     pub fn elements(&self) -> R<u64> {
         let mut total: u64 = 1;
         for &dim in &self.dims {
-            total = total.checked_mul(u64::from(dim)).ok_or_else(|| {
-                "tensor element count overflows 64 bits".to_string()
-            })?;
+            total = total
+                .checked_mul(u64::from(dim))
+                .ok_or_else(|| "tensor element count overflows 64 bits".to_string())?;
         }
         Ok(total)
     }
@@ -613,10 +613,10 @@ pub fn split_owned(data: &[u8], spec: &TensorSpec, tile: TileShape, halo: u32) -
                 // buffer length, so the usize conversions are lossless.
                 let mut bytes = Vec::with_capacity(region.owned_bytes(bytes_per_element) as usize);
                 for y in owned_y..owned_y + owned_height {
-                    let row_start =
-                        (slice_base + u64::from(y) * u64::from(width) + u64::from(owned_x))
-                            as usize
-                            * bytes_per_element as usize;
+                    let row_start = (slice_base
+                        + u64::from(y) * u64::from(width)
+                        + u64::from(owned_x)) as usize
+                        * bytes_per_element as usize;
                     let row_len = u64::from(owned_width) * bytes_per_element;
                     bytes.extend_from_slice(&data[row_start..row_start + row_len as usize]);
                 }
@@ -655,7 +655,11 @@ pub fn reassemble(split: &TileSplit, spec: &TensorSpec) -> R<Vec<u8>> {
 /// `out`. The tile byte buffers are checked against the output element
 /// width, not the source one, so a split whose tiles were converted to
 /// another quantization assembles into the target format.
-fn assemble_tiles(tiles: &[OwnedTile], spec: &TensorSpec, out: &QuantizationDescriptor) -> R<Vec<u8>> {
+fn assemble_tiles(
+    tiles: &[OwnedTile],
+    spec: &TensorSpec,
+    out: &QuantizationDescriptor,
+) -> R<Vec<u8>> {
     let elements = spec.elements()?;
     let out_bpe = out.bytes_per_element() as usize;
     let (slices, width, height) = spec.shape.tiling()?;
@@ -688,8 +692,7 @@ fn assemble_tiles(tiles: &[OwnedTile], spec: &TensorSpec, out: &QuantizationDesc
                 region.index
             ));
         }
-        let window_bytes =
-            region.owned_width as usize * region.owned_height as usize * out_bpe;
+        let window_bytes = region.owned_width as usize * region.owned_height as usize * out_bpe;
         if tile.bytes.len() != window_bytes {
             return Err(format!(
                 "tile {} carries {} bytes but its owned window holds {window_bytes}",
@@ -703,11 +706,11 @@ fn assemble_tiles(tiles: &[OwnedTile], spec: &TensorSpec, out: &QuantizationDesc
             for x in 0..region.core_width {
                 let plane_x = region.core_x + x;
                 let owned_x = plane_x - region.owned_x;
-                let plane_index =
-                    region.slice * plane_elements + u64::from(plane_y) * u64::from(width)
-                        + u64::from(plane_x);
-                let source = (owned_row as usize * region.owned_width as usize + owned_x as usize)
-                    * out_bpe;
+                let plane_index = region.slice * plane_elements
+                    + u64::from(plane_y) * u64::from(width)
+                    + u64::from(plane_x);
+                let source =
+                    (owned_row as usize * region.owned_width as usize + owned_x as usize) * out_bpe;
                 let target = plane_index as usize * out_bpe;
                 output[target..target + out_bpe]
                     .copy_from_slice(&tile.bytes[source..source + out_bpe]);
@@ -753,11 +756,7 @@ fn encode_element(quant: &QuantizationDescriptor, value: f32, channel: usize) ->
 /// both the source and the target side. INT8 codes decode through their
 /// scale and zero point, FLOAT16 bits decode through IEEE binary16, and
 /// every value re-encodes through the target descriptor.
-pub fn convert_tensor(
-    input: &TensorSpec,
-    data: &[u8],
-    to: &QuantizationDescriptor,
-) -> R<Vec<u8>> {
+pub fn convert_tensor(input: &TensorSpec, data: &[u8], to: &QuantizationDescriptor) -> R<Vec<u8>> {
     let elements = input.shape.elements()?;
     let (_, width, _) = input.shape.tiling()?;
     let source_bpe = input.quant.bytes_per_element();
@@ -778,11 +777,7 @@ pub fn convert_tensor(
             &data[index as usize * source_bpe as usize..],
             channel % input.quant.channels(),
         )?;
-        output.extend_from_slice(&encode_element(
-            to,
-            value,
-            channel % to.channels(),
-        )?);
+        output.extend_from_slice(&encode_element(to, value, channel % to.channels())?);
     }
     Ok(output)
 }
@@ -800,13 +795,11 @@ fn convert_tile(
     let region = &tile.region;
     let source_bpe = from.bytes_per_element() as usize;
     let target_bpe = to.bytes_per_element() as usize;
-    let mut output = Vec::with_capacity(
-        region.owned_width as usize * region.owned_height as usize * target_bpe,
-    );
+    let mut output =
+        Vec::with_capacity(region.owned_width as usize * region.owned_height as usize * target_bpe);
     for y in 0..region.owned_height {
         for x in 0..region.owned_width {
-            let source =
-                (y as usize * region.owned_width as usize + x as usize) * source_bpe;
+            let source = (y as usize * region.owned_width as usize + x as usize) * source_bpe;
             let column = region.owned_x + x;
             let value = decode_element(
                 from,
@@ -1204,9 +1197,7 @@ impl std::fmt::Display for RouteError {
             RouteError::NoEligibleEngine { skipped } => {
                 let reasons: Vec<String> = skipped
                     .iter()
-                    .map(|skip| {
-                        format!("{} ({})", skip.engine.label(), skip.reason.label())
-                    })
+                    .map(|skip| format!("{} ({})", skip.engine.label(), skip.reason.label()))
                     .collect();
                 write!(f, "no eligible engine: {}", reasons.join(", "))
             }
@@ -1347,9 +1338,7 @@ impl ComputeRouter {
                 "a request needs a batch of at least one".to_string(),
             ));
         }
-        let per_sample = request
-            .per_sample_bytes()
-            .map_err(RouteError::Invalid)?;
+        let per_sample = request.per_sample_bytes().map_err(RouteError::Invalid)?;
 
         let mut skipped: Vec<Skipped> = Vec::new();
         let mut candidates = Vec::new();
@@ -1410,11 +1399,7 @@ impl ComputeRouter {
         }
 
         let selected = match request.preferred {
-            Some(preferred)
-                if candidates
-                    .iter()
-                    .any(|(engine, ..)| *engine == preferred) =>
-            {
+            Some(preferred) if candidates.iter().any(|(engine, ..)| *engine == preferred) => {
                 candidates
                     .iter()
                     .position(|(engine, ..)| *engine == preferred)
@@ -1547,11 +1532,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// Build a scheduler with one tile geometry and halo for every job.
     pub fn new(router: ComputeRouter, tile: TileShape, halo: u32) -> Self {
-        Self {
-            router,
-            tile,
-            halo,
-        }
+        Self { router, tile, halo }
     }
 
     /// Build a scheduler over the accelerators the operating system reports.
@@ -1657,9 +1638,7 @@ impl Scheduler {
         let tiles = self.tile_plan(&request.input)?;
         let total_dispatches = u64::from(decision.batch)
             .checked_mul(tiles.tiles_per_sample)
-            .ok_or_else(|| {
-                PlanError::Shape("tile dispatch count overflows 64 bits".to_string())
-            })?;
+            .ok_or_else(|| PlanError::Shape("tile dispatch count overflows 64 bits".to_string()))?;
         Ok(ExecutionPlan {
             device_id: decision.device_id.clone(),
             job: request.id,
@@ -1754,13 +1733,7 @@ impl Scheduler {
 /// * `preferred` — "auto" (the default; the saved accelerator setting),
 ///   "npu", "gpu" or "cpu".
 ///
-const WORKLOAD_SCHEDULER_FIELDS: [&str; 5] = [
-    "action",
-    "width",
-    "height",
-    "channels",
-    "preferred",
-];
+const WORKLOAD_SCHEDULER_FIELDS: [&str; 5] = ["action", "width", "height", "channels", "preferred"];
 
 fn scheduler_text<'a>(
     map: &'a serde_json::Map<String, serde_json::Value>,
@@ -1786,8 +1759,8 @@ fn scheduler_positive_u32(
             if raw == 0 {
                 return Err(format!("{key} must be at least 1"));
             }
-            let parsed = u32::try_from(raw)
-                .map_err(|_| format!("{key} exceeds 32-bit geometry"))?;
+            let parsed =
+                u32::try_from(raw).map_err(|_| format!("{key} exceeds 32-bit geometry"))?;
             Ok(Some(parsed))
         }
         Some(_) => Err(format!("{key} must be a positive integer")),
@@ -1992,9 +1965,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
                 continue;
             }
         };
-        let placement_plan = scheduler
-            .plan(&placed)
-            .map_err(|error| error.to_string())?;
+        let placement_plan = scheduler.plan(&placed).map_err(|error| error.to_string())?;
         placements.push(serde_json::json!({
             "preferred": engine.label(),
             "placed": true,
@@ -2198,13 +2169,23 @@ mod tests {
 
     #[test]
     fn the_report_maps_onto_the_product_engines() {
-        let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
+        let npu = os_accelerator(
+            OsKind::Npu,
+            OsPreference::HighPerformance,
+            false,
+            8u64 << 30,
+        );
         assert_eq!(engine_for(&npu), Some(Engine::Npu));
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
         assert_eq!(engine_for(&gpu), Some(graphics_engine()));
         // A graphics device the system does not expose for compute work
         // makes no engine.
-        let idle = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, false, 8u64 << 30);
+        let idle = os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            false,
+            8u64 << 30,
+        );
         assert_eq!(engine_for(&idle), None);
     }
 
@@ -2240,7 +2221,12 @@ mod tests {
 
     #[test]
     fn the_router_routes_over_the_operating_system_report() {
-        let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
+        let npu = os_accelerator(
+            OsKind::Npu,
+            OsPreference::HighPerformance,
+            false,
+            8u64 << 30,
+        );
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
         let router = ComputeRouter::from_os_report(&[npu, gpu], standard_policy());
         // The neural path carries quantized tensors only, so a
@@ -2286,8 +2272,10 @@ mod tests {
         let unmeasured = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 0, 0, false);
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
 
-        let std_router =
-            ComputeRouter::from_os_report(std::slice::from_ref(&gpu), BudgetPolicy::new(ResourceMode::Standard, unmeasured));
+        let std_router = ComputeRouter::from_os_report(
+            std::slice::from_ref(&gpu),
+            BudgetPolicy::new(ResourceMode::Standard, unmeasured),
+        );
         let std_decision = std_router.route(&req).unwrap();
         assert_eq!(std_decision.engine, graphics_engine());
         assert_eq!(std_decision.budget_bytes, 4u64 << 30);
@@ -2317,9 +2305,20 @@ mod tests {
         // Dual 24 GiB RTX 3090 workstation: aggregate accelerator_total = 48 GiB.
         // Each 24 GiB GPU must still be capped at 12 GiB (50%) in Standard and
         // 22 GiB (2 GiB reserve) in Performance, lifting to 24 GiB in YOLO.
-        let gpu0 = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 24u64 << 30);
-        let gpu1 = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 24u64 << 30);
-        let dual_cap = MemoryCapacity::new(128u64 << 30, 96u64 << 30, 48u64 << 30, 40u64 << 30, false);
+        let gpu0 = os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            true,
+            24u64 << 30,
+        );
+        let gpu1 = os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            true,
+            24u64 << 30,
+        );
+        let dual_cap =
+            MemoryCapacity::new(128u64 << 30, 96u64 << 30, 48u64 << 30, 40u64 << 30, false);
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
 
         let std_decision = ComputeRouter::from_os_report(
@@ -2368,7 +2367,12 @@ mod tests {
         let mut igpu = os_accelerator(OsKind::Gpu, OsPreference::MinimumPower, true, 0);
         igpu.unified = true;
         igpu.shared_bytes = 32u64 << 30;
-        let dgpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 16u64 << 30);
+        let dgpu = os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            true,
+            16u64 << 30,
+        );
         let mut npu = os_accelerator(OsKind::Npu, OsPreference::Unspecified, false, 0);
         npu.unified = true;
         npu.shared_bytes = 32u64 << 30;
@@ -2400,8 +2404,10 @@ mod tests {
             8u64 << 30,
         )];
         let capacity = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false);
-        let standard =
-            ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Standard, capacity));
+        let standard = ComputeRouter::from_os_report(
+            &report,
+            BudgetPolicy::new(ResourceMode::Standard, capacity),
+        );
         let yolo =
             ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Yolo, capacity));
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
@@ -2640,7 +2646,14 @@ mod tests {
         assert_eq!(TensorShape::new(vec![4, 2, 3]).tiling().unwrap(), (4, 2, 3));
         assert_eq!(TensorShape::new(vec![2, 3, 4]).tiling().unwrap(), (2, 3, 4));
         // The tiling invariant holds for every shape.
-        for dims in [vec![], vec![5], vec![2, 3], vec![4, 2, 3], vec![2, 3, 4], vec![3, 0, 4]] {
+        for dims in [
+            vec![],
+            vec![5],
+            vec![2, 3],
+            vec![4, 2, 3],
+            vec![2, 3, 4],
+            vec![3, 0, 4],
+        ] {
             let shape = TensorShape::new(dims);
             let (slices, width, height) = shape.tiling().unwrap();
             assert_eq!(
@@ -3121,7 +3134,9 @@ mod tests {
         {
             RouteError::NoEligibleEngine { skipped } => {
                 assert_eq!(skipped.len(), 4);
-                assert!(skipped.iter().all(|skip| skip.reason == SkipReason::OverBudget));
+                assert!(skipped
+                    .iter()
+                    .all(|skip| skip.reason == SkipReason::OverBudget));
             }
             other => panic!("expected NoEligibleEngine, got {other}"),
         }
@@ -3155,8 +3170,7 @@ mod tests {
             let policy = BudgetPolicy::new(mode, capacity);
             let mut shared = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, true);
             shared.device_id = Some("npu:shared".into());
-            let mut local =
-                DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 16u64 << 30, false);
+            let mut local = DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 16u64 << 30, false);
             local.device_id = Some("gpu:local".into());
             for devices in [
                 vec![shared.clone(), local.clone()],
@@ -3181,11 +3195,9 @@ mod tests {
         let capacity =
             MemoryCapacity::new(32u64 << 30, 32u64 << 30, 24u64 << 30, 24u64 << 30, false);
         let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
-        let mut small =
-            DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 8u64 << 30, false);
+        let mut small = DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 8u64 << 30, false);
         small.device_id = Some("gpu:small".into());
-        let mut large =
-            DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 16u64 << 30, false);
+        let mut large = DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 16u64 << 30, false);
         large.device_id = Some("gpu:large".into());
         let mut quantized = DeviceProfile::accelerator(Engine::Npu, FORMAT_INT8, 0, true);
         quantized.device_id = Some("npu:quantized".into());
@@ -3325,7 +3337,9 @@ mod tests {
         {
             RouteError::NoEligibleEngine { skipped } => {
                 assert_eq!(skipped.len(), 4);
-                assert!(skipped.iter().all(|skip| skip.reason == SkipReason::NotPresent));
+                assert!(skipped
+                    .iter()
+                    .all(|skip| skip.reason == SkipReason::NotPresent));
             }
             other => panic!("expected NoEligibleEngine, got {other}"),
         }
@@ -3734,21 +3748,13 @@ mod tests {
         let source = include_str!("npu_scheduler.rs");
         let product = source.split("#[cfg(test)]").next().unwrap().to_lowercase();
         for token in [
-            "native",
-            "sota",
-            "frontier",
-            "elite",
-            "ultimate",
-            "advanced",
-            "enhanced",
-            "next-gen",
-            "smart",
-            "premium",
-            "turbo",
-            "robust",
-            "seamless",
+            "native", "sota", "frontier", "elite", "ultimate", "advanced", "enhanced", "next-gen",
+            "smart", "premium", "turbo", "robust", "seamless",
         ] {
-            assert!(!product.contains(token), "the naming token {token:?} must not appear");
+            assert!(
+                !product.contains(token),
+                "the naming token {token:?} must not appear"
+            );
         }
     }
 
@@ -3820,40 +3826,67 @@ mod tests {
         };
 
         let std_sched = Scheduler::new(
-            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Standard, host)),
+            ComputeRouter::new(
+                vec![DeviceProfile::cpu()],
+                BudgetPolicy::new(ResourceMode::Standard, host),
+            ),
             tile,
             4,
         );
-        assert!(std_sched.plan(&mid_req).is_err(), "Standard 50% ceiling must refuse mid workload");
+        assert!(
+            std_sched.plan(&mid_req).is_err(),
+            "Standard 50% ceiling must refuse mid workload"
+        );
         let std_huge = std_sched.plan(&huge_req).unwrap_err().to_string();
         assert!(std_huge.contains("over budget"), "{std_huge}");
 
         let perf_sched = Scheduler::new(
-            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Performance, host)),
+            ComputeRouter::new(
+                vec![DeviceProfile::cpu()],
+                BudgetPolicy::new(ResourceMode::Performance, host),
+            ),
             tile,
             4,
         );
-        let perf_mid = perf_sched.plan(&mid_req).expect("Performance must admit mid workload");
+        let perf_mid = perf_sched
+            .plan(&mid_req)
+            .expect("Performance must admit mid workload");
         assert_eq!(perf_mid.engine, Engine::Cpu);
-        assert!(perf_sched.plan(&huge_req).is_err(), "Performance ceiling must still refuse 480 GB workload");
+        assert!(
+            perf_sched.plan(&huge_req).is_err(),
+            "Performance ceiling must still refuse 480 GB workload"
+        );
 
         let yolo_sched = Scheduler::new(
-            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Yolo, host)),
+            ComputeRouter::new(
+                vec![DeviceProfile::cpu()],
+                BudgetPolicy::new(ResourceMode::Yolo, host),
+            ),
             tile,
             4,
         );
-        let yolo_mid = yolo_sched.plan(&mid_req).expect("YOLO must admit mid workload");
+        let yolo_mid = yolo_sched
+            .plan(&mid_req)
+            .expect("YOLO must admit mid workload");
         assert_eq!(yolo_mid.engine, Engine::Cpu);
-        let yolo_huge = yolo_sched.plan(&huge_req).expect("YOLO must admit 200000x200000 workload");
+        let yolo_huge = yolo_sched
+            .plan(&huge_req)
+            .expect("YOLO must admit 200000x200000 workload");
         assert_eq!(yolo_huge.engine, Engine::Cpu);
-        assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
+        assert_eq!(
+            yolo_huge.budget_bytes,
+            crate::memory_budget::UNBOUNDED_CEILING
+        );
         assert!(yolo_huge.total_dispatches > 0);
     }
 
     #[test]
     fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
         let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
-        assert!(null_action.contains("action must be a string"), "{null_action}");
+        assert!(
+            null_action.contains("action must be a string"),
+            "{null_action}"
+        );
 
         let ok_empty = serde_json::Map::new();
         validate_defaults(&ok_empty).expect("empty defaults are valid");

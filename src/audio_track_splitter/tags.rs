@@ -38,7 +38,8 @@ mod base64_bytes {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(deserializer)?;
-        B64.decode(text.as_bytes()).map_err(serde::de::Error::custom)
+        B64.decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -354,7 +355,12 @@ pub fn build_id3v2_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Opt
             push(*b"TDRC", text_payload(Some(&format!("{year:04}"))));
         }
         push(*b"TCON", text_payload(tags.genre.as_deref()));
-        if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(comment) = tags
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
             let mut payload = Vec::with_capacity(5 + comment.len());
             payload.push(0x03);
             payload.extend_from_slice(b"eng");
@@ -459,12 +465,8 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
             body = body.get(ext..)?;
         } else {
             let ext_bytes = body.get(0..4)?;
-            let ext = u32::from_be_bytes([
-                ext_bytes[0],
-                ext_bytes[1],
-                ext_bytes[2],
-                ext_bytes[3],
-            ]) as usize;
+            let ext = u32::from_be_bytes([ext_bytes[0], ext_bytes[1], ext_bytes[2], ext_bytes[3]])
+                as usize;
             let skip = 4usize.checked_add(ext)?;
             body = body.get(skip..)?;
         }
@@ -551,8 +553,8 @@ fn map_text_id(major: u8, id: &str) -> Option<String> {
         id
     };
     match normalized {
-        "TIT2" | "TPE1" | "TPE2" | "TALB" | "TRCK" | "TPOS" | "TDRC" | "TYER" | "TCON"
-        | "COMM" | "USLT" => Some(normalized.to_owned()),
+        "TIT2" | "TPE1" | "TPE2" | "TALB" | "TRCK" | "TPOS" | "TDRC" | "TYER" | "TCON" | "COMM"
+        | "USLT" => Some(normalized.to_owned()),
         _ => None,
     }
 }
@@ -570,8 +572,7 @@ fn decode_text_frame(id: &str, payload: &[u8]) -> Option<String> {
         if wide {
             let mut little_endian = encoding == 0x01;
             if body.len() >= 2
-                && ((body[0] == 0xff && body[1] == 0xfe)
-                    || (body[0] == 0xfe && body[1] == 0xff))
+                && ((body[0] == 0xff && body[1] == 0xfe) || (body[0] == 0xfe && body[1] == 0xff))
             {
                 little_endian = body[0] == 0xff;
                 body = &body[2..];
@@ -837,14 +838,17 @@ pub fn parse_vorbis_comment(bytes: &[u8]) -> Option<TrackTags> {
     if count_end > bytes.len() {
         return None;
     }
-    let field_count = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+    let field_count =
+        u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
     pos = count_end;
     let mut tags = TrackTags::default();
     for _ in 0..field_count {
         if pos + 4 > bytes.len() {
             break;
         }
-        let field_len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let field_len =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
         pos += 4;
         let Some(field_end) = pos.checked_add(field_len) else {
             break;
@@ -973,8 +977,7 @@ pub fn parse_aiff_tags(bytes: &[u8]) -> Option<TrackTags> {
     if bytes.len() < 12 || &bytes[0..4] != b"FORM" {
         return None;
     }
-    let form_size =
-        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let form_size = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let limit = 8usize.saturating_add(form_size).min(bytes.len());
     let mut pos = 12usize;
     while pos + 8 <= limit {

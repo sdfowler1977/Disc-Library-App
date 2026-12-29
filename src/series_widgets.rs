@@ -103,9 +103,7 @@ pub fn series_planner_declaration() -> &'static Declaration {
             WIDGET_CATALOG,
             "widget",
         )
-        .unwrap_or_else(|error| {
-            panic!("the series planner declaration is unreadable: {error}")
-        })
+        .unwrap_or_else(|error| panic!("the series planner declaration is unreadable: {error}"))
     })
 }
 
@@ -122,9 +120,7 @@ pub fn delivery_profiles_declaration() -> &'static Declaration {
             WIDGET_CATALOG,
             "widget",
         )
-        .unwrap_or_else(|error| {
-            panic!("the delivery profiles declaration is unreadable: {error}")
-        })
+        .unwrap_or_else(|error| panic!("the delivery profiles declaration is unreadable: {error}"))
     })
 }
 
@@ -256,7 +252,11 @@ impl SeriesPlanItemRow {
             ("Chapters".to_owned(), self.chapters.to_string()),
             (
                 "Selected".to_owned(),
-                if self.enabled { "On".to_owned() } else { "Off".to_owned() },
+                if self.enabled {
+                    "On".to_owned()
+                } else {
+                    "Off".to_owned()
+                },
             ),
             (
                 "Chapter ranges".to_owned(),
@@ -303,7 +303,10 @@ impl SeriesPlanView {
             ("Season".to_owned(), self.season.clone()),
             ("Disc".to_owned(), disc_label(self.disc)),
             ("Programs".to_owned(), self.items.len().to_string()),
-            ("Runtime".to_owned(), format!("{} min", self.runtime_minutes)),
+            (
+                "Runtime".to_owned(),
+                format!("{} min", self.runtime_minutes),
+            ),
             ("Chapters".to_owned(), self.chapters.to_string()),
         ]
     }
@@ -321,11 +324,19 @@ impl SeriesPlanView {
             format!("Chapters: {}", self.chapters),
             format!(
                 "Approval: {}",
-                if self.approved { "Approved" } else { "Unapproved" }
+                if self.approved {
+                    "Approved"
+                } else {
+                    "Unapproved"
+                }
             ),
             format!(
                 "Confidence: {}",
-                if self.confident { "Confirmed" } else { "Unconfirmed" }
+                if self.confident {
+                    "Confirmed"
+                } else {
+                    "Unconfirmed"
+                }
             ),
             "Program list:".to_owned(),
         ];
@@ -464,10 +475,7 @@ impl SeriesPlannerSurface {
         match self.plan.as_ref() {
             None => vec![
                 ("State".to_owned(), "No plan built".to_owned()),
-                (
-                    "Detail".to_owned(),
-                    "No plan is built yet.".to_owned(),
-                ),
+                ("Detail".to_owned(), "No plan is built yet.".to_owned()),
             ],
             Some(plan) => match capture_series_plan(plan) {
                 Ok(view) => vec![
@@ -729,12 +737,22 @@ impl CapacityCheckView {
     /// The plain lines the check shows, in the readout's field order.
     pub fn lines(&self) -> Vec<(String, String)> {
         vec![
-            ("Required".to_owned(), format!("{} bytes", self.required_bytes)),
+            (
+                "Required".to_owned(),
+                format!("{} bytes", self.required_bytes),
+            ),
             ("Free".to_owned(), format!("{} bytes", self.free_bytes)),
-            ("Reserve".to_owned(), format!("{} bytes", self.reserve_bytes)),
+            (
+                "Reserve".to_owned(),
+                format!("{} bytes", self.reserve_bytes),
+            ),
             (
                 "Verdict".to_owned(),
-                if self.fits { "Fits".to_owned() } else { "Short".to_owned() },
+                if self.fits {
+                    "Fits".to_owned()
+                } else {
+                    "Short".to_owned()
+                },
             ),
             (
                 "Shortfall".to_owned(),
@@ -922,23 +940,29 @@ impl DeliveryProfilesSurface {
             ],
             (Some(record), Some(verdict)) => vec![
                 ("State".to_owned(), "Checked".to_owned()),
-                ("Detail".to_owned(), if verdict.fits {
-                    format!("{} fits on the volume.", record.plan.profile.label())
-                } else {
-                    format!(
-                        "{} is short by {} bytes.",
-                        record.plan.profile.label(),
-                        verdict.shortfall_bytes
-                    )
-                }),
+                (
+                    "Detail".to_owned(),
+                    if verdict.fits {
+                        format!("{} fits on the volume.", record.plan.profile.label())
+                    } else {
+                        format!(
+                            "{} is short by {} bytes.",
+                            record.plan.profile.label(),
+                            verdict.shortfall_bytes
+                        )
+                    },
+                ),
             ],
             (None, Some(verdict)) => vec![
                 ("State".to_owned(), "Checked".to_owned()),
-                ("Detail".to_owned(), if verdict.fits {
-                    "The volume carries the delivery.".to_owned()
-                } else {
-                    format!("The volume is short by {} bytes.", verdict.shortfall_bytes)
-                }),
+                (
+                    "Detail".to_owned(),
+                    if verdict.fits {
+                        "The volume carries the delivery.".to_owned()
+                    } else {
+                        format!("The volume is short by {} bytes.", verdict.shortfall_bytes)
+                    },
+                ),
             ],
         }
     }
@@ -976,7 +1000,9 @@ impl DeliveryProfilesSurface {
         let verdict = crate::delivery_profiles::space_check(total, free, reserve)?;
         self.capacity = Some(verdict);
         Ok(CapacityCheckView::from_verdict(
-            self.capacity.as_ref().expect("the verdict was just recorded"),
+            self.capacity
+                .as_ref()
+                .expect("the verdict was just recorded"),
         ))
     }
 
@@ -1063,8 +1089,21 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.catalog, WIDGET_CATALOG);
         assert_eq!(declaration.schema_version, 2);
-        let slots: Vec<&str> = declaration.slots.iter().map(|slot| slot.id.as_str()).collect();
-        assert_eq!(slots, ["content", "decoration", "status", "actions", "future_extensions"]);
+        let slots: Vec<&str> = declaration
+            .slots
+            .iter()
+            .map(|slot| slot.id.as_str())
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                "content",
+                "decoration",
+                "status",
+                "actions",
+                "future_extensions"
+            ]
+        );
         let root = declaration.root();
         assert_eq!(root.id, SERIES_PLANNER_ID);
         assert_eq!(root.widget_class, "widget");
@@ -1096,8 +1135,10 @@ mod tests {
 
     #[test]
     fn both_declarations_pass_the_strict_widget_contract() {
-        let series_commands: Vec<&str> =
-            SERIES_PLANNER_COMMANDS.iter().map(|(_, command)| *command).collect();
+        let series_commands: Vec<&str> = SERIES_PLANNER_COMMANDS
+            .iter()
+            .map(|(_, command)| *command)
+            .collect();
         let document: Value =
             serde_json::from_str(SERIES_PLANNER_SOURCE).expect("the declaration is JSON");
         validate_widget(
@@ -1108,8 +1149,10 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("the series planner declaration: {error}"));
 
-        let delivery_commands: Vec<&str> =
-            DELIVERY_PROFILES_COMMANDS.iter().map(|(_, command)| *command).collect();
+        let delivery_commands: Vec<&str> = DELIVERY_PROFILES_COMMANDS
+            .iter()
+            .map(|(_, command)| *command)
+            .collect();
         let document: Value =
             serde_json::from_str(DELIVERY_PROFILES_SOURCE).expect("the declaration is JSON");
         validate_widget(
@@ -1139,7 +1182,11 @@ mod tests {
     #[test]
     fn the_declaration_labels_are_neutral_and_carry_no_version() {
         for (source, id, declaration) in [
-            (SERIES_PLANNER_SOURCE, SERIES_PLANNER_ID, series_planner_declaration()),
+            (
+                SERIES_PLANNER_SOURCE,
+                SERIES_PLANNER_ID,
+                series_planner_declaration(),
+            ),
             (
                 DELIVERY_PROFILES_SOURCE,
                 DELIVERY_PROFILES_ID,
@@ -1172,7 +1219,10 @@ mod tests {
         let tampered = serde_json::to_string(&document).expect("the document re-serializes");
         let error = design_widgets::parse(&tampered, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a tampered declaration must be refused");
-        assert!(error.contains("digest"), "the refusal must name the digest: {error}");
+        assert!(
+            error.contains("digest"),
+            "the refusal must name the digest: {error}"
+        );
 
         let mut document: Value =
             serde_json::from_str(DELIVERY_PROFILES_SOURCE).expect("the declaration is JSON");
@@ -1180,7 +1230,10 @@ mod tests {
         let tampered = serde_json::to_string(&document).expect("the document re-serializes");
         let error = design_widgets::parse(&tampered, &WIDGET, WIDGET_CATALOG, "widget")
             .expect_err("a tampered declaration must be refused");
-        assert!(error.contains("digest"), "the refusal must name the digest: {error}");
+        assert!(
+            error.contains("digest"),
+            "the refusal must name the digest: {error}"
+        );
     }
 
     #[test]
@@ -1226,7 +1279,10 @@ mod tests {
         let message = surface
             .run("build_plan", Some(&args.to_string()))
             .expect("build_plan runs");
-        assert!(message.starts_with("The plan holds 3 programs"), "{message}");
+        assert!(
+            message.starts_with("The plan holds 3 programs"),
+            "{message}"
+        );
         // The scratch data directory carries no provider registry, so the
         // suggestion refusal names the missing provider. Either way the
         // command is wired.
@@ -1274,7 +1330,10 @@ mod tests {
         let message = surface
             .run("estimate_delivery", Some(&args.to_string()))
             .expect("estimate_delivery runs");
-        assert!(message.starts_with("Estimated Home Theater 4K HDR"), "{message}");
+        assert!(
+            message.starts_with("Estimated Home Theater 4K HDR"),
+            "{message}"
+        );
         let total = surface
             .estimate_view()
             .expect("the estimate reads")
@@ -1403,7 +1462,9 @@ mod tests {
         assert_eq!(view.first, "4");
         assert_eq!(view.disc, Some(1));
         // A disc of None clears the disc label again.
-        surface.set_identity("3", "5", None).expect("the identity is set");
+        surface
+            .set_identity("3", "5", None)
+            .expect("the identity is set");
         let view = surface.plan_view().expect("the plan reads");
         assert_eq!(view.season, "3");
         assert_eq!(view.disc, None);
@@ -1422,7 +1483,10 @@ mod tests {
         let error = surface
             .set_identity("100", "1", None)
             .expect_err("the season is out of range");
-        assert!(error.contains("season"), "the refusal must name the season: {error}");
+        assert!(
+            error.contains("season"),
+            "the refusal must name the season: {error}"
+        );
         let error = surface
             .set_identity("1", "abc", None)
             .expect_err("the first episode is not a number");
@@ -1433,7 +1497,10 @@ mod tests {
         let error = surface
             .set_identity("1", "1", Some(100))
             .expect_err("the disc is out of range");
-        assert!(error.contains("disc"), "the refusal must name the disc: {error}");
+        assert!(
+            error.contains("disc"),
+            "the refusal must name the disc: {error}"
+        );
         // A refused identity leaves the plan untouched.
         let view = surface.plan_view().expect("the plan reads");
         assert_eq!(view.season, "1");
@@ -1498,7 +1565,10 @@ mod tests {
             "the refusal must name the arguments: {error}"
         );
         let error = surface
-            .run("build_plan", Some(&json!({"titles": series_titles()}).to_string()))
+            .run(
+                "build_plan",
+                Some(&json!({"titles": series_titles()}).to_string()),
+            )
             .expect_err("the label is required");
         assert!(
             error.contains("label"),
@@ -1580,7 +1650,13 @@ mod tests {
         let layouts: Vec<&str> = rows.iter().map(|row| row.audio_layout.as_str()).collect();
         assert_eq!(
             layouts,
-            ["surround-5-1", "surround-5-1", "surround-5-1", "stereo", "surround-5-1"]
+            [
+                "surround-5-1",
+                "surround-5-1",
+                "surround-5-1",
+                "stereo",
+                "surround-5-1"
+            ]
         );
         // Every row renders plain lines.
         assert!(rows[0].lines().len() == 7);
@@ -1589,9 +1665,7 @@ mod tests {
     #[test]
     fn the_delivery_estimate_is_predicted_for_a_source() {
         let mut surface = DeliveryProfilesSurface::new();
-        let error = surface
-            .estimate_view()
-            .expect_err("no estimate is kept");
+        let error = surface.estimate_view().expect_err("no estimate is kept");
         assert_eq!(error, "No delivery is estimated.");
         let view = surface
             .estimate_delivery("home-theater-4k-hdr", 3840, 2160, 3600.0, 6)
@@ -1603,13 +1677,20 @@ mod tests {
         assert!(view.video_kbps > 0);
         assert!(view.total_bytes > 0);
         let lines = view.lines();
-        assert_eq!(lines[0], ("Profile".to_owned(), "Home Theater 4K HDR".to_owned()));
+        assert_eq!(
+            lines[0],
+            ("Profile".to_owned(), "Home Theater 4K HDR".to_owned())
+        );
         assert!(lines[5].1.contains("bytes"), "{}", lines[5].1);
 
         // The status surface follows the estimate.
         let status = surface.status_lines();
         assert_eq!(status[0], ("State".to_owned(), "Estimated".to_owned()));
-        assert!(status[1].1.contains("Home Theater 4K HDR"), "{}", status[1].1);
+        assert!(
+            status[1].1.contains("Home Theater 4K HDR"),
+            "{}",
+            status[1].1
+        );
     }
 
     #[test]
@@ -1618,7 +1699,10 @@ mod tests {
         surface
             .estimate_delivery("home-theater-4k-hdr", 3840, 2160, 3600.0, 6)
             .expect("the first estimate is predicted");
-        let total = surface.estimate_view().expect("the estimate reads").total_bytes;
+        let total = surface
+            .estimate_view()
+            .expect("the estimate reads")
+            .total_bytes;
         surface
             .check_space(total, total * 2, 0)
             .expect("the free-space check runs");
@@ -1640,7 +1724,10 @@ mod tests {
         surface
             .estimate_delivery("home-theater-4k-hdr", 3840, 2160, 3600.0, 6)
             .expect("the estimate is predicted");
-        let total = surface.estimate_view().expect("the estimate reads").total_bytes;
+        let total = surface
+            .estimate_view()
+            .expect("the estimate reads")
+            .total_bytes;
 
         let view = surface
             .check_space(total, total + 1_000_000, 500_000)
@@ -1732,8 +1819,10 @@ mod tests {
         let error = surface
             .run(
                 "estimate_delivery",
-                Some(&json!({"width": 3840, "height": 2160, "seconds": 3600.0, "channels": 6})
-                    .to_string()),
+                Some(
+                    &json!({"width": 3840, "height": 2160, "seconds": 3600.0, "channels": 6})
+                        .to_string(),
+                ),
             )
             .expect_err("the profile is required");
         assert!(
@@ -1743,9 +1832,11 @@ mod tests {
         let error = surface
             .run(
                 "estimate_delivery",
-                Some(&json!({"profile": "portable", "width": 1280, "height": "seven",
+                Some(
+                    &json!({"profile": "portable", "width": 1280, "height": "seven",
                     "seconds": 3600.0, "channels": 2})
-                    .to_string()),
+                    .to_string(),
+                ),
             )
             .expect_err("the height must be a number");
         assert!(
@@ -1753,7 +1844,10 @@ mod tests {
             "the refusal must name the height: {error}"
         );
         let error = surface
-            .run("check_space", Some(&json!({"free": 1000, "reserve": 0}).to_string()))
+            .run(
+                "check_space",
+                Some(&json!({"free": 1000, "reserve": 0}).to_string()),
+            )
             .expect_err("the total is required");
         assert!(
             error.contains("total"),

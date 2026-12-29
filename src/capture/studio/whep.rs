@@ -42,7 +42,9 @@ use super::super::frame::{Frame, R};
 use super::super::upscale;
 use super::sources::FrameSource;
 use super::webrtc::*;
-use super::whip::{build_rtcp_sender_report, is_rtcp_packet, packetize_h264_rtp, parse_rtcp_compound};
+use super::whip::{
+    build_rtcp_sender_report, is_rtcp_packet, packetize_h264_rtp, parse_rtcp_compound,
+};
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use crate::media_pipeline::opus_celt::OpusCeltDecoder;
@@ -91,7 +93,10 @@ const CORS_HEADERS: &[(&str, &str)] = &[
         "Access-Control-Expose-Headers",
         "Location, ETag, Link, Accept-Patch",
     ),
-    ("Accept-Patch", "application/trickle-ice-sdpfrag, application/sdp"),
+    (
+        "Accept-Patch",
+        "application/trickle-ice-sdpfrag, application/sdp",
+    ),
 ];
 
 // ============================================================================
@@ -408,8 +413,10 @@ pub fn parse_sdp_description(sdp: &str) -> R<WhepOffer> {
             }
         } else if let Some(v) = line.strip_prefix("a=rtpmap:") {
             let mut parts = v.split_whitespace();
-            let (pt, codec) = match (parts.next().and_then(|p| p.parse::<u8>().ok()), parts.next())
-            {
+            let (pt, codec) = match (
+                parts.next().and_then(|p| p.parse::<u8>().ok()),
+                parts.next(),
+            ) {
                 (Some(pt), Some(codec)) => (pt, codec.to_ascii_lowercase()),
                 _ => continue,
             };
@@ -555,11 +562,7 @@ pub fn build_sdp_answer_for_direction(
 
         // RFC 3264 §6: reject unsupported or duplicate media sections with port 0
         // while keeping the exact number and order of `m=` lines.
-        let fallback_fmt = sec
-            .fmts
-            .first()
-            .map(String::as_str)
-            .unwrap_or("0");
+        let fallback_fmt = sec.fmts.first().map(String::as_str).unwrap_or("0");
         let proto = if sec.proto.is_empty() {
             "UDP/TLS/RTP/SAVPF"
         } else {
@@ -809,7 +812,8 @@ impl RtpClockTracker {
                     self.last_ts = Some(rtp_ts);
                     self.elapsed_ticks
                 } else {
-                    self.elapsed_ticks.saturating_sub(delta.unsigned_abs() as u64)
+                    self.elapsed_ticks
+                        .saturating_sub(delta.unsigned_abs() as u64)
                 }
             }
         };
@@ -881,8 +885,8 @@ impl RtcpStreamTracker {
     fn snapshot_rr(&mut self, now: Instant) -> Option<(u8, i32, u32, u32, u32, u32)> {
         let base = self.base_ext_seq?;
         let expected = self.max_ext_seq.saturating_sub(base).saturating_add(1);
-        let cumulative_lost = (expected as i64 - i64::from(self.received))
-            .clamp(-0x80_0000, 0x7F_FFFF) as i32;
+        let cumulative_lost =
+            (expected as i64 - i64::from(self.received)).clamp(-0x80_0000, 0x7F_FFFF) as i32;
 
         let expected_interval = expected.saturating_sub(self.expected_prior);
         self.expected_prior = expected;
@@ -1722,7 +1726,14 @@ fn parse_rtp_packet(packet: &[u8]) -> Option<(u8, u16, u32, bool, u32, Vec<u8>)>
     let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
     let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
     let header_len = SrtpContext::rtp_header_len(packet).ok()?;
-    Some((pt, seq, timestamp, marker, ssrc, packet[header_len..].to_vec()))
+    Some((
+        pt,
+        seq,
+        timestamp,
+        marker,
+        ssrc,
+        packet[header_len..].to_vec(),
+    ))
 }
 
 /// Answer an authenticated STUN Binding Request on `socket`.
@@ -2052,8 +2063,12 @@ fn run_whep_egress_loop(
     let mut srtp_tx: Option<SrtpContext> = None;
     let mut srtcp_rx: Option<SrtpContext> = None;
     let mut rtx_ring: VecDeque<(u16, Vec<u8>)> = VecDeque::with_capacity(EGRESS_RTX_RING);
-    let video_ssrc = random_bytes::<4>().map(u32::from_be_bytes).unwrap_or(0x7001_0001);
-    let audio_ssrc = random_bytes::<4>().map(u32::from_be_bytes).unwrap_or(0x7001_0002);
+    let video_ssrc = random_bytes::<4>()
+        .map(u32::from_be_bytes)
+        .unwrap_or(0x7001_0001);
+    let audio_ssrc = random_bytes::<4>()
+        .map(u32::from_be_bytes)
+        .unwrap_or(0x7001_0002);
     let mut video_seq: u16 = 1;
     let mut audio_seq: u16 = 1;
     let mut video_pkts_sent: u32 = 0;
@@ -2092,10 +2107,7 @@ fn run_whep_egress_loop(
                             }
                         }
                         Err(e) => {
-                            eprintln!(
-                                "WHEP egress viewer {} DTLS failed: {e}",
-                                viewer.viewer_id
-                            );
+                            eprintln!("WHEP egress viewer {} DTLS failed: {e}", viewer.viewer_id);
                             return;
                         }
                     }
@@ -2186,9 +2198,7 @@ fn run_whep_egress_loop(
                     let Some(vpt) = negotiated.video_pt else {
                         continue;
                     };
-                    let sp = sps_pps
-                        .as_ref()
-                        .map(|(s, p)| (s.as_slice(), p.as_slice()));
+                    let sp = sps_pps.as_ref().map(|(s, p)| (s.as_slice(), p.as_slice()));
                     let pkts = packetize_h264_rtp(
                         &avcc_sample,
                         sp,
@@ -2228,7 +2238,8 @@ fn run_whep_egress_loop(
                     if codec != neg_codec {
                         continue;
                     }
-                    let rtp = build_audio_rtp_packet(apt, audio_seq, ts_clock, audio_ssrc, &payload);
+                    let rtp =
+                        build_audio_rtp_packet(apt, audio_seq, ts_clock, audio_ssrc, &payload);
                     audio_seq = audio_seq.wrapping_add(1);
                     if let Ok(protected) = tx.protect_rtp(&rtp) {
                         let _ = socket.send_to(&protected, p);
@@ -2576,8 +2587,8 @@ impl WhepClientSession {
         let local_ufrag = random_alnum(8)?;
         let local_pwd = random_alnum(24)?;
 
-        let socket =
-            UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("WHEP viewer UDP bind failed: {e}"))?;
+        let socket = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|e| format!("WHEP viewer UDP bind failed: {e}"))?;
         let local_port = socket
             .local_addr()
             .map_err(|e| format!("WHEP viewer UDP local_addr failed: {e}"))?
@@ -2624,17 +2635,15 @@ impl WhepClientSession {
         let remote_addr = answer.resolve_media_addr(&parsed.host)?;
         let negotiated = answer.negotiated_media();
         if negotiated.video_pt.is_none() && negotiated.audio_pt.is_none() {
-            return Err("WHEP server SDP answer negotiated no supported H.264/Opus/PCMU media".into());
+            return Err(
+                "WHEP server SDP answer negotiated no supported H.264/Opus/PCMU media".into(),
+            );
         }
 
         // ICE / STUN connectivity check (RFC 5389 / RFC 8445).
         let tx_id = random_bytes::<12>()?;
-        let stun_req = build_stun_binding_request(
-            &answer.ice_ufrag,
-            &local_ufrag,
-            &answer.ice_pwd,
-            &tx_id,
-        );
+        let stun_req =
+            build_stun_binding_request(&answer.ice_ufrag, &local_ufrag, &answer.ice_pwd, &tx_id);
         let stun_deadline = Instant::now() + timeout.min(Duration::from_secs(6));
         let mut stun_ok = false;
         let mut rx_buf = [0u8; 2048];
@@ -2734,9 +2743,10 @@ impl WhepClientSession {
         let stats = Arc::new(Mutex::new(WhepSessionStats::default()));
         let established = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let delete_target = reply.location.as_deref().map(|loc| {
-            resolve_http_location(parsed.secure, &parsed.host, parsed.port, loc)
-        });
+        let delete_target = reply
+            .location
+            .as_deref()
+            .map(|loc| resolve_http_location(parsed.secure, &parsed.host, parsed.port, loc));
 
         let mut media = MediaReceiveState::new(
             socket,
@@ -2974,12 +2984,13 @@ fn discover_local_ipv4() -> String {
 impl WhepEndpoint {
     /// Bind the HTTP signaling listener and start serving `/whip/` and `/whep/`.
     pub fn start(config: WhepEndpointConfig) -> R<Arc<Self>> {
-        let listener = TcpListener::bind((config.bind.as_str(), config.http_port)).map_err(|e| {
-            format!(
-                "WHEP/WHIP endpoint could not bind {}:{}: {e}",
-                config.bind, config.http_port
-            )
-        })?;
+        let listener =
+            TcpListener::bind((config.bind.as_str(), config.http_port)).map_err(|e| {
+                format!(
+                    "WHEP/WHIP endpoint could not bind {}:{}: {e}",
+                    config.bind, config.http_port
+                )
+            })?;
         let endpoint = Self::from_bound_listener(config, listener)?;
         let previous = endpoints()
             .lock()
@@ -3214,7 +3225,11 @@ impl WhepEndpoint {
         };
 
         let method = request.method.as_str();
-        let path_only = request.path.split('?').next().unwrap_or(request.path.as_str());
+        let path_only = request
+            .path
+            .split('?')
+            .next()
+            .unwrap_or(request.path.as_str());
 
         if method == "OPTIONS" {
             return write_http_response(&mut stream, 204, "No Content", "", CORS_HEADERS, &[]);
@@ -3543,11 +3558,8 @@ impl WhepEndpoint {
             }
         };
         let ice_ufrag = random_alnum(8)?;
-        let mut server = DtlsServerHandshake::new(
-            self.cert_der.clone(),
-            self.cert_key.clone(),
-            &self.ice_pwd,
-        )?;
+        let mut server =
+            DtlsServerHandshake::new(self.cert_der.clone(), self.cert_key.clone(), &self.ice_pwd)?;
         server.expect_client_fingerprint(offer.fingerprint.clone());
 
         let (answer, negotiated) = build_sdp_answer_for_direction(
@@ -3717,11 +3729,8 @@ impl WhepEndpoint {
             }
         };
         let ice_ufrag = random_alnum(8)?;
-        let mut server = DtlsServerHandshake::new(
-            self.cert_der.clone(),
-            self.cert_key.clone(),
-            &self.ice_pwd,
-        )?;
+        let mut server =
+            DtlsServerHandshake::new(self.cert_der.clone(), self.cert_key.clone(), &self.ice_pwd)?;
 
         let (sdp_out, negotiated) = if is_empty_server_offer {
             let offer_sdp = build_whep_server_offer(
@@ -3975,7 +3984,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default().to_string();
     if method.is_empty() || path.is_empty() {
-        return Err(HttpReadError::BadRequest("Malformed HTTP request line".into()));
+        return Err(HttpReadError::BadRequest(
+            "Malformed HTTP request line".into(),
+        ));
     }
     let mut headers = Vec::new();
     for line in lines {
@@ -3987,9 +3998,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
     {
-        Some((_, v)) => v.trim().parse().map_err(|_| {
-            HttpReadError::BadRequest("Invalid Content-Length header".into())
-        })?,
+        Some((_, v)) => v
+            .trim()
+            .parse()
+            .map_err(|_| HttpReadError::BadRequest("Invalid Content-Length header".into()))?,
         None => 0,
     };
     if content_length > MAX_SDP_BYTES {
@@ -4107,7 +4119,13 @@ impl WhepFrameSource {
 
     /// Connect directly to a remote `draft-ietf-wish-whep` URL as a Studio source.
     pub fn connect_url(url: &str, token: Option<&str>, stop: Arc<AtomicBool>) -> R<Self> {
-        let client = WhepClientSession::connect("studio-source", url, token, false, Duration::from_secs(15))?;
+        let client = WhepClientSession::connect(
+            "studio-source",
+            url,
+            token,
+            false,
+            Duration::from_secs(15),
+        )?;
         Ok(Self {
             mode: WhepFrameSourceMode::DirectViewer(client),
             stop,
@@ -4259,17 +4277,23 @@ pub fn parse_source_id(id: &str) -> R<(String, String)> {
         .or_else(|| trimmed.strip_prefix("whip:"))
         .ok_or_else(|| format!("{id} is not a WHEP/WHIP scene source"))?;
     if rest.starts_with("//") {
-        return Err(format!("{id} is a remote WHEP URL; use parse_source_target"));
+        return Err(format!(
+            "{id} is a remote WHEP URL; use parse_source_target"
+        ));
     }
     match rest.split_once('/') {
         Some((endpoint, resource)) => {
             if endpoint.is_empty() || resource.is_empty() {
-                return Err(format!("WHEP scene source {id} is missing its resource name"));
+                return Err(format!(
+                    "WHEP scene source {id} is missing its resource name"
+                ));
             }
             Ok((endpoint.to_string(), resource.to_string()))
         }
         None if !rest.is_empty() => Ok((DEFAULT_ENDPOINT.to_string(), rest.to_string())),
-        None => Err(format!("WHEP scene source {id} is missing its resource name")),
+        None => Err(format!(
+            "WHEP scene source {id} is missing its resource name"
+        )),
     }
 }
 
@@ -4380,8 +4404,12 @@ pub fn operation(x: &Value) -> Result<Value, String> {
 
             // Connect the new viewer before disconnecting any existing viewer of
             // the same name so a failed connect does not tear down a live feed.
-            let client = WhepClientSession::connect(&name, url, token, yolo, Duration::from_secs(15))?;
-            let previous = viewers().lock().unwrap().insert(name.clone(), client.clone());
+            let client =
+                WhepClientSession::connect(&name, url, token, yolo, Duration::from_secs(15))?;
+            let previous = viewers()
+                .lock()
+                .unwrap()
+                .insert(name.clone(), client.clone());
             if let Some(old) = previous {
                 old.disconnect();
             }
@@ -4609,9 +4637,8 @@ mod tests {
         let mut stream =
             TcpStream::connect(("127.0.0.1", port)).expect("the endpoint accepts connections");
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let mut request = format!(
-            "DELETE {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-        );
+        let mut request =
+            format!("DELETE {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
         if let Some(token) = token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
@@ -4646,8 +4673,15 @@ mod tests {
             "127.0.0.1",
         );
         let m_lines: Vec<&str> = answer.lines().filter(|l| l.starts_with("m=")).collect();
-        assert_eq!(m_lines.len(), 1, "RFC 3264 m= count must match offer: {answer}");
-        assert!(answer.contains("m=video 5004 UDP/TLS/RTP/SAVPF 102"), "{answer}");
+        assert_eq!(
+            m_lines.len(),
+            1,
+            "RFC 3264 m= count must match offer: {answer}"
+        );
+        assert!(
+            answer.contains("m=video 5004 UDP/TLS/RTP/SAVPF 102"),
+            "{answer}"
+        );
         assert!(answer.contains("a=mid:v0"), "{answer}");
         assert!(answer.contains("a=group:BUNDLE v0"), "{answer}");
         assert!(answer.contains("a=rtpmap:102 H264/90000"), "{answer}");
@@ -4684,7 +4718,10 @@ mod tests {
         buffer.insert(65_537, 12000, vec![3], true, now);
         let (p3, l3) = buffer.take(now, Duration::from_millis(50)).unwrap();
         assert_eq!(p3.payload, vec![3]);
-        assert!(l3.is_empty(), "stale packet must not cause NACK storm: {l3:?}");
+        assert!(
+            l3.is_empty(),
+            "stale packet must not cause NACK storm: {l3:?}"
+        );
 
         // Genuine gap reports missing sequence after delay budget expires.
         buffer.insert(65_539, 15000, vec![5], true, now);
@@ -4707,7 +4744,8 @@ mod tests {
     }
 
     #[test]
-    fn whep_h264_depacketizer_preserves_multi_slice_frames_resets_fu_on_loss_and_tracks_sps_change() {
+    fn whep_h264_depacketizer_preserves_multi_slice_frames_resets_fu_on_loss_and_tracks_sps_change()
+    {
         let mut dep = H264Depacketizer::default();
         // STAP-A carrying SPS + PPS.
         let stap_a = [24u8, 0, 4, 0x67, 0x42, 0xE0, 0x1F, 0, 2, 0x68, 0xCE];
@@ -4738,7 +4776,10 @@ mod tests {
             .is_empty());
         dep.on_packet_loss();
         let units = dep.push_with_timestamp(15000, &[0x7C, 0x45, 0xCC], true);
-        assert!(units.is_empty(), "orphan FU-A end fragment after loss must be discarded");
+        assert!(
+            units.is_empty(),
+            "orphan FU-A end fragment after loss must be discarded"
+        );
     }
 
     #[test]
@@ -4784,7 +4825,9 @@ mod tests {
 
         // 3. Per-SSRC BUNDLE isolation: audio SSRC at seq 1 interleaved with video SSRC at seq 150.
         let a1 = tx.protect_rtp(&make_rtp(0xBBBB_0002, 1, b"opus1")).unwrap();
-        let v150 = tx.protect_rtp(&make_rtp(0xAAAA_0001, 150, b"v150")).unwrap();
+        let v150 = tx
+            .protect_rtp(&make_rtp(0xAAAA_0001, 150, b"v150"))
+            .unwrap();
         let a2 = tx.protect_rtp(&make_rtp(0xBBBB_0002, 2, b"opus2")).unwrap();
         assert_eq!(&rx.unprotect_rtp(&a1).unwrap()[12..], b"opus1");
         assert_eq!(&rx.unprotect_rtp(&v150).unwrap()[12..], b"v150");
@@ -4803,7 +4846,8 @@ mod tests {
         let parsed = parse_rtcp_compound(&nack);
         assert_eq!(parsed.nack_seqs, vec![10, 11, 12, 15, 40]);
 
-        let rr = build_rtcp_receiver_report(0x1111_2222, 0x3333_4444, 64, 12, 0x0001_0005, 42, 1, 2);
+        let rr =
+            build_rtcp_receiver_report(0x1111_2222, 0x3333_4444, 64, 12, 0x0001_0005, 42, 1, 2);
         assert_eq!(rr[0], 0x81, "RR must carry V=2 and RC=1");
         assert_eq!(rr[1], 201);
         assert_eq!(u16::from_be_bytes([rr[2], rr[3]]), 7);
@@ -4950,7 +4994,10 @@ mod tests {
         // Valid WHEP viewer POST /whep/cam1 returns 201 Created + a=sendonly!
         let whep_ok = post_raw(port, "/whep/cam1", &viewer_offer, Some("secret-tok"));
         assert!(whep_ok.starts_with("HTTP/1.1 201"), "{whep_ok}");
-        assert!(whep_ok.contains("Location: /whep/cam1/viewers/"), "{whep_ok}");
+        assert!(
+            whep_ok.contains("Location: /whep/cam1/viewers/"),
+            "{whep_ok}"
+        );
         assert!(whep_ok.contains("a=sendonly"), "{whep_ok}");
 
         // Empty POST /whep/cam1 triggers draft-ietf-wish-whep §4.1 server-offer.
@@ -4997,7 +5044,11 @@ mod tests {
         )
         .expect("WHEP viewer client completes POST, ICE, DTLS 1.2, and SRTP");
         assert!(viewer.is_established());
-        assert!(viewer.location.as_deref().unwrap_or("").contains("/whep/camera1/viewers/"));
+        assert!(viewer
+            .location
+            .as_deref()
+            .unwrap_or("")
+            .contains("/whep/camera1/viewers/"));
 
         // 3. Encode two real H.264 frames (40 ms apart -> 25 fps) + 20 ms stereo PCM audio.
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -5083,7 +5134,9 @@ mod tests {
         assert_eq!((f1.width, f1.height), (width as u32, height as u32));
         assert_eq!(f1.pts_ms, 0);
         assert_eq!(f2.pts_ms, 40, "90 kHz PTS delta must be 40 ms (not 1 ms)");
-        let a1 = ingest.take_audio(100).expect("ingest decoded Opus audio chunk");
+        let a1 = ingest
+            .take_audio(100)
+            .expect("ingest decoded Opus audio chunk");
         assert_eq!(a1.sample_rate, 48_000);
         assert_eq!(a1.channels, 2);
         assert!(!a1.samples.is_empty());
@@ -5093,7 +5146,9 @@ mod tests {
         assert_eq!((vf1.width, vf1.height), (width as u32, height as u32));
         assert_eq!(vf1.pts_ms, 0);
         assert_eq!(vf2.pts_ms, 40, "WHEP viewer 90 kHz PTS delta must be 40 ms");
-        let va1 = viewer.take_audio(100).expect("WHEP viewer decoded Opus audio chunk");
+        let va1 = viewer
+            .take_audio(100)
+            .expect("WHEP viewer decoded Opus audio chunk");
         assert_eq!(va1.sample_rate, 48_000);
         assert_eq!(va1.channels, 2);
         assert!(!va1.samples.is_empty());
@@ -5111,7 +5166,10 @@ mod tests {
         );
 
         ep.stop();
-        assert!(ingest.is_stopped(), "endpoint stop must stop ingest media thread");
+        assert!(
+            ingest.is_stopped(),
+            "endpoint stop must stop ingest media thread"
+        );
     }
 
     #[test]

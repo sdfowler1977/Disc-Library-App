@@ -481,7 +481,9 @@ impl GainMap {
             return Err("the standard dynamic range needs a peak light".to_string());
         }
         if hdr_peak <= sdr_peak {
-            return Err("the high dynamic range peak must stand above the standard peak".to_string());
+            return Err(
+                "the high dynamic range peak must stand above the standard peak".to_string(),
+            );
         }
         let mut gains = Vec::with_capacity(expected);
         for sample in luma {
@@ -710,12 +712,20 @@ mod tests {
         assert_eq!(light_to_sdr(1.0), 1.0);
 
         assert_eq!(pq_to_light(0.0), 0.0);
-        assert!(close(pq_to_light(1.0), PQ_PEAK), "pq peak {}", pq_to_light(1.0));
+        assert!(
+            close(pq_to_light(1.0), PQ_PEAK),
+            "pq peak {}",
+            pq_to_light(1.0)
+        );
         // The curve holds a tiny toe at black: the signal for no light is
         // the first coefficient raised to the second exponent, and every
         // signal at or below it decodes to black.
         assert!(light_to_pq(0.0) < 1e-6, "the toe is {}", light_to_pq(0.0));
-        assert!(close(light_to_pq(PQ_PEAK), 1.0), "pq signal {}", light_to_pq(PQ_PEAK));
+        assert!(
+            close(light_to_pq(PQ_PEAK), 1.0),
+            "pq signal {}",
+            light_to_pq(PQ_PEAK)
+        );
     }
 
     #[test]
@@ -961,7 +971,10 @@ mod tests {
         let step = 1e-4;
         let below = (roll_off(knee, knee, 1_000.0) - roll_off(knee - step, knee, 1_000.0)) / step;
         let above = (roll_off(knee + step, knee, 1_000.0) - roll_off(knee, knee, 1_000.0)) / step;
-        assert!((below - 1.0).abs() < 1e-9, "the slope below the knee is {below}");
+        assert!(
+            (below - 1.0).abs() < 1e-9,
+            "the slope below the knee is {below}"
+        );
         assert!(
             (above - 1.0).abs() < 1e-3,
             "the slope above the knee is {above}"
@@ -1041,7 +1054,10 @@ mod tests {
     fn the_gamut_names_are_neutral() {
         assert_eq!(Gamut::StandardDefinition.label(), "standard definition");
         assert_eq!(Gamut::WideGamut.label(), "wide gamut");
-        assert_eq!(format!("{}", Gamut::StandardDefinition), "standard definition");
+        assert_eq!(
+            format!("{}", Gamut::StandardDefinition),
+            "standard definition"
+        );
         assert_eq!(format!("{}", Gamut::WideGamut), "wide gamut");
         for weights in [
             Gamut::StandardDefinition.luma_weights(),
@@ -1130,7 +1146,10 @@ mod tests {
                 "the colour {colour:?} changes to {fitted:?}"
             );
         }
-        assert_eq!(fit_to_gamut([-0.2, -0.2, -0.2], Gamut::WideGamut), [0.0, 0.0, 0.0]);
+        assert_eq!(
+            fit_to_gamut([-0.2, -0.2, -0.2], Gamut::WideGamut),
+            [0.0, 0.0, 0.0]
+        );
     }
 
     #[test]
@@ -1198,7 +1217,10 @@ mod tests {
         let height = 1;
         let luma = [0.0, 0.25, 0.5, 1.0];
         let map = GainMap::from_luma(&luma, width, height, 100.0, 1_000.0).unwrap();
-        assert!(close(map.gain_at(0, 0).unwrap(), 1.0), "black is not neutral");
+        assert!(
+            close(map.gain_at(0, 0).unwrap(), 1.0),
+            "black is not neutral"
+        );
         assert!(
             close(map.gain_at(1, 0).unwrap(), 1.0),
             "the shadow below the knee gained light"
@@ -1277,8 +1299,8 @@ mod tests {
             let bound = max_gain.ln() / GAIN_CODE_SPAN * 1.5 + 1e-6;
             let mut state = 0x2545_F491_4E6D_C703;
             for _ in 0..500 {
-                let gain = 1.0 + (next_state(&mut state) % 100_000) as f64 / 100_000.0
-                    * (max_gain - 1.0);
+                let gain =
+                    1.0 + (next_state(&mut state) % 100_000) as f64 / 100_000.0 * (max_gain - 1.0);
                 let gain = gain as f32;
                 let bytes = encode_gain_map(&[gain], max_gain).unwrap();
                 let recovered = decode_gain_map(&bytes, max_gain).unwrap();

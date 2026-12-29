@@ -8,29 +8,39 @@
 // stay quiet rather than hiding the ones that matter.
 #![allow(dead_code)]
 
-use super::h264_deblock::{
-    deblock_decoded_picture, deblock_frame_yuv420p, DecodedMbDeblock, MbDeblockInfo,
-};
+use super::compute::{parallel_for, parallel_map, ComputeTopology, SyncPtr};
 use super::h264_cabac::{
     init_cabac_contexts, init_cabac_contexts_with_idc, CabacCtx, CabacDecoder, CabacEncoder,
     CabacSliceType,
 };
-use super::compute::{parallel_for, parallel_map, ComputeTopology, SyncPtr};
+use super::h264_deblock::{
+    deblock_decoded_picture, deblock_frame_yuv420p, DecodedMbDeblock, MbDeblockInfo,
+};
 use super::types::ExecReceipt;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-const ZIGZAG_4X4: [usize; 16] = [
-    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
-];
+const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// H.264 8x8 sub-block Z-order for the sixteen 4x4 luma blocks in a macroblock:
 /// returns (blk_x, blk_y) for scan index 0..16.
 const LUMA_4X4_ZORDER: [(usize, usize); 16] = [
-    (0, 0), (1, 0), (0, 1), (1, 1),
-    (2, 0), (3, 0), (2, 1), (3, 1),
-    (0, 2), (1, 2), (0, 3), (1, 3),
-    (2, 2), (3, 2), (2, 3), (3, 3),
+    (0, 0),
+    (1, 0),
+    (0, 1),
+    (1, 1),
+    (2, 0),
+    (3, 0),
+    (2, 1),
+    (3, 1),
+    (0, 2),
+    (1, 2),
+    (0, 3),
+    (1, 3),
+    (2, 2),
+    (3, 2),
+    (2, 3),
+    (3, 3),
 ];
 
 /// The NAL unit types a production sample may carry.
@@ -162,9 +172,7 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
                 || *nal.last().unwrap_or(&0) != 0x80
                 || nal[1..nal.len() - 1].iter().any(|&b| b != 0xFF)
             {
-                return Err(
-                    "malformed filler data NAL unit in a production sample".to_string(),
-                );
+                return Err("malformed filler data NAL unit in a production sample".to_string());
             }
         }
         if nal_type == 6 {
@@ -180,12 +188,11 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-
 /// ITU-T H.264 Table 8-15: mapping qPI (0..=51) to Chroma QP (qPC).
 const QPC_TABLE: [u8; 52] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34,
-    35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39,
+    39, 39,
 ];
 
 /// Forward quantization scaling factors MF[qp % 6][pos_class] (ISO/IEC 14496-10).
@@ -250,178 +257,141 @@ const V16: [[i32; 16]; 6] = [
 /// ITU-T H.264 Table 9-4: Inter 4:2:0 coded_block_pattern -> codeNum.
 /// Indexed by cbp = (cbp_chroma << 4) | cbp_luma (0..48).
 const INTER_CBP_TO_CODENUM: [u32; 48] = [
-    0,  2,  3,  7,  4,  8, 17, 13,  5, 18,  9, 14, 10, 15, 16, 11,
-    1, 32, 33, 36, 34, 37, 44, 40, 35, 45, 38, 41, 39, 42, 43, 19,
-    6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12,
+    0, 2, 3, 7, 4, 8, 17, 13, 5, 18, 9, 14, 10, 15, 16, 11, 1, 32, 33, 36, 34, 37, 44, 40, 35, 45,
+    38, 41, 39, 42, 43, 19, 6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12,
 ];
 
 /// Inverse of INTER_CBP_TO_CODENUM: codeNum (0..48) -> cbp.
 const INTER_CODENUM_TO_CBP: [u8; 48] = [
-    0,  16,  1,  2,  4,  8, 32,  3,  5, 10, 12, 15, 47,  7, 11, 13,
-    14,  6,  9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46,
-    17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
 /// Table 9-4 intra coded block pattern mapping, indexed by Exp-Golomb codeNum.
 const INTRA_CODENUM_TO_CBP: [u8; 48] = [
-    47,31,15,0,23,27,29,30,7,11,13,14,39,43,45,46,
-    16,3,5,10,12,19,21,26,28,35,37,42,44,1,2,4,
-    8,17,18,20,24,6,9,22,25,32,33,34,36,40,38,41,
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
+    35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
 ];
 
 /// ITU-T H.264 Table 9-5: coeff_token bit lengths for nC in {0..1, 2..3, 4..7, >=8}.
 /// Each table has 17*4 entries indexed by total_coeffs*4 + trailing_ones.
 const COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
     [
-        1, 0, 0, 0,
-        6, 2, 0, 0,  8, 6, 3, 0,  9, 8, 7, 5, 10, 9, 8, 6,
-       11,10, 9, 7, 13,11,10, 8, 13,13,11, 9, 13,13,13,10,
-       14,14,13,11, 14,14,14,13, 15,15,14,14, 15,15,15,14,
-       16,15,15,15, 16,16,16,15, 16,16,16,16, 16,16,16,16,
+        1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8,
+        13, 13, 11, 9, 13, 13, 13, 10, 14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15,
+        14, 16, 15, 15, 15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16,
     ],
     [
-        2, 0, 0, 0,
-        6, 2, 0, 0,  6, 5, 3, 0,  7, 6, 6, 4,  8, 6, 6, 4,
-        8, 7, 7, 5,  9, 8, 8, 6, 11, 9, 9, 6, 11,11,11, 7,
-       12,11,11, 9, 12,12,12,11, 12,12,12,11, 13,13,13,12,
-       13,13,13,13, 13,14,13,13, 14,14,14,13, 14,14,14,14,
+        2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11, 9,
+        9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12, 13, 13,
+        13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14,
     ],
     [
-        4, 0, 0, 0,
-        6, 4, 0, 0,  6, 5, 4, 0,  6, 5, 5, 4,  7, 5, 5, 4,
-        7, 5, 5, 4,  7, 6, 6, 4,  7, 6, 6, 4,  8, 7, 7, 5,
-        8, 8, 7, 6,  9, 8, 8, 7,  9, 9, 8, 8,  9, 9, 9, 8,
-       10, 9, 9, 9, 10,10,10,10, 10,10,10,10, 10,10,10,10,
+        4, 0, 0, 0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4, 7, 6,
+        6, 4, 8, 7, 7, 5, 8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9, 10, 10, 10,
+        10, 10, 10, 10, 10, 10, 10, 10, 10,
     ],
     [
-        6, 0, 0, 0,
-        6, 6, 0, 0,  6, 6, 6, 0,  6, 6, 6, 6,  6, 6, 6, 6,
-        6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,
-        6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,
-        6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,
+        6, 0, 0, 0, 6, 6, 0, 0, 6, 6, 6, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6,
     ],
 ];
 
 /// ITU-T H.264 Table 9-5: coeff_token bit values for nC in {0..1, 2..3, 4..7, >=8}.
 const COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
     [
-        1, 0, 0, 0,
-        5, 1, 0, 0,  7, 4, 1, 0,  7, 6, 5, 3,  7, 6, 5, 3,
-        7, 6, 5, 4, 15, 6, 5, 4, 11,14, 5, 4,  8,10,13, 4,
-       15,14, 9, 4, 11,10,13,12, 15,14, 9,12, 11,10,13, 8,
-       15, 1, 9,12, 11,14,13, 8,  7,10, 9,12,  4, 6, 5, 8,
+        1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4, 11,
+        14, 5, 4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8, 15, 1,
+        9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8,
     ],
     [
-        3, 0, 0, 0,
-       11, 2, 0, 0,  7, 7, 3, 0,  7,10, 9, 5,  7, 6, 5, 4,
-        4, 6, 5, 6,  7, 6, 5, 8, 15, 6, 5, 4, 11,14,13, 4,
-       15,10, 9, 4, 11,14,13,12,  8,10, 9, 8, 15,14,13,12,
-       11,10, 9,12,  7,11, 6, 8,  9, 8,10, 1,  7, 6, 5, 4,
+        3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8, 15,
+        6, 5, 4, 11, 14, 13, 4, 15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13, 12, 11, 10,
+        9, 12, 7, 11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4,
     ],
     [
-       15, 0, 0, 0,
-       15,14, 0, 0, 11,15,13, 0,  8,12,14,12, 15,10,11,11,
-       11, 8, 9,10,  9,14,13, 9,  8,10, 9, 8, 15,14,13,13,
-       11,14,10,12, 15,10,13,12, 11,14, 9,12,  8,10,13, 8,
-       13, 7, 9,12,  9,12,11,10,  5, 8, 7, 6,  1, 4, 3, 2,
+        15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0, 8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10, 9,
+        14, 13, 9, 8, 10, 9, 8, 15, 14, 13, 13, 11, 14, 10, 12, 15, 10, 13, 12, 11, 14, 9, 12, 8,
+        10, 13, 8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3, 2,
     ],
     [
-        3, 0, 0, 0,
-        0, 1, 0, 0,  4, 5, 6, 0,  8, 9,10,11, 12,13,14,15,
-       16,17,18,19, 20,21,22,23, 24,25,26,27, 28,29,30,31,
-       32,33,34,35, 36,37,38,39, 40,41,42,43, 44,45,46,47,
-       48,49,50,51, 52,53,54,55, 56,57,58,59, 60,61,62,63,
+        3, 0, 0, 0, 0, 1, 0, 0, 4, 5, 6, 0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+        45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
     ],
 ];
 
 /// ITU-T H.264 Table 9-5: coeff_token for ChromaDC 2x2 (nC == -1), indexed by total_coeffs*4 + trailing_ones.
-const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 20] = [
-    2, 0, 0, 0,
-    6, 1, 0, 0,
-    6, 6, 3, 0,
-    6, 7, 7, 6,
-    6, 8, 8, 7,
-];
+const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 20] =
+    [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7];
 
-const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 20] = [
-    1, 0, 0, 0,
-    7, 1, 0, 0,
-    4, 6, 1, 0,
-    3, 3, 2, 5,
-    2, 3, 2, 0,
-];
+const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 20] =
+    [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0];
 
 /// ITU-T H.264 Tables 9-7 & 9-8: total_zeros bit lengths for 4x4 blocks (total_coeffs = 1..=15).
 const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
-    [1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9],
-    [3,3,3,3,3,4,4,4,4,5,5,6,6,6,6,0],
-    [4,3,3,3,4,4,3,3,4,5,5,6,5,6,0,0],
-    [5,3,4,4,3,3,3,4,3,4,5,5,5,0,0,0],
-    [4,4,4,3,3,3,3,3,4,5,4,5,0,0,0,0],
-    [6,5,3,3,3,3,3,3,4,3,6,0,0,0,0,0],
-    [6,5,3,3,3,2,3,4,3,6,0,0,0,0,0,0],
-    [6,4,5,3,2,2,3,3,6,0,0,0,0,0,0,0],
-    [6,6,4,2,2,3,2,5,0,0,0,0,0,0,0,0],
-    [5,5,3,2,2,2,4,0,0,0,0,0,0,0,0,0],
-    [4,4,3,3,1,3,0,0,0,0,0,0,0,0,0,0],
-    [4,4,2,1,3,0,0,0,0,0,0,0,0,0,0,0],
-    [3,3,1,2,0,0,0,0,0,0,0,0,0,0,0,0],
-    [2,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+    [1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9],
+    [3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 0],
+    [4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6, 0, 0],
+    [5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5, 0, 0, 0],
+    [4, 4, 4, 3, 3, 3, 3, 3, 4, 5, 4, 5, 0, 0, 0, 0],
+    [6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6, 0, 0, 0, 0, 0],
+    [6, 5, 3, 3, 3, 2, 3, 4, 3, 6, 0, 0, 0, 0, 0, 0],
+    [6, 4, 5, 3, 2, 2, 3, 3, 6, 0, 0, 0, 0, 0, 0, 0],
+    [6, 6, 4, 2, 2, 3, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0],
+    [5, 5, 3, 2, 2, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 4, 3, 3, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 4, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 ];
 
 /// ITU-T H.264 Tables 9-7 & 9-8: total_zeros bit values for 4x4 blocks (total_coeffs = 1..=15).
 const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
-    [1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1],
-    [7,6,5,4,3,5,4,3,2,3,2,3,2,1,0,0],
-    [5,7,6,5,4,3,4,3,2,3,2,1,1,0,0,0],
-    [3,7,5,4,6,5,4,3,3,2,2,1,0,0,0,0],
-    [5,4,3,7,6,5,4,3,2,1,1,0,0,0,0,0],
-    [1,1,7,6,5,4,3,2,1,1,0,0,0,0,0,0],
-    [1,1,5,4,3,3,2,1,1,0,0,0,0,0,0,0],
-    [1,1,1,3,3,2,2,1,0,0,0,0,0,0,0,0],
-    [1,0,1,3,2,1,1,1,0,0,0,0,0,0,0,0],
-    [1,0,1,3,2,1,1,0,0,0,0,0,0,0,0,0],
-    [0,1,1,2,1,3,0,0,0,0,0,0,0,0,0,0],
-    [0,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0],
-    [0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0],
-    [0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+    [1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1],
+    [7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0, 0],
+    [5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0, 0, 0],
+    [3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0, 0, 0, 0],
+    [5, 4, 3, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0],
+    [1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0],
+    [1, 1, 5, 4, 3, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 3, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 0, 1, 3, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 0, 1, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 1, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 ];
 
 /// ITU-T H.264 Table 9-9: total_zeros for ChromaDC 2x2 (total_coeffs = 1..=3).
-const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [
-    [1, 2, 3, 3],
-    [1, 2, 2, 0],
-    [1, 1, 0, 0],
-];
+const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [[1, 2, 3, 3], [1, 2, 2, 0], [1, 1, 0, 0]];
 
-const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [
-    [1, 1, 1, 0],
-    [1, 1, 0, 0],
-    [1, 0, 0, 0],
-];
+const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [[1, 1, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]];
 
 /// ITU-T H.264 Table 9-10: run_before bit lengths indexed by [zeros_left.min(7) - 1][run_before].
 const RUN_BEFORE_LEN: [[u8; 15]; 7] = [
-    [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    [1,2,2,0,0,0,0,0,0,0,0,0,0,0,0],
-    [2,2,2,2,0,0,0,0,0,0,0,0,0,0,0],
-    [2,2,2,3,3,0,0,0,0,0,0,0,0,0,0],
-    [2,2,3,3,3,3,0,0,0,0,0,0,0,0,0],
-    [2,3,3,3,3,3,3,0,0,0,0,0,0,0,0],
-    [3,3,3,3,3,3,3,4,5,6,7,8,9,10,11],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11],
 ];
 
 /// ITU-T H.264 Table 9-10: run_before bit values indexed by [zeros_left.min(7) - 1][run_before].
 const RUN_BEFORE_BITS: [[u8; 15]; 7] = [
-    [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    [1,1,0,0,0,0,0,0,0,0,0,0,0,0,0],
-    [3,2,1,0,0,0,0,0,0,0,0,0,0,0,0],
-    [3,2,1,1,0,0,0,0,0,0,0,0,0,0,0],
-    [3,2,3,2,1,0,0,0,0,0,0,0,0,0,0],
-    [3,0,1,3,2,5,4,0,0,0,0,0,0,0,0],
-    [7,6,5,4,3,2,1,1,1,1,1,1,1,1,1],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 2, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 0, 1, 3, 2, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+    [7, 6, 5, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
 ];
 
 /// 0.4.41 bitrate quality preset (quality.rate_id).
@@ -626,7 +596,8 @@ impl Pass1Analyzer {
         } else {
             y[..self.width * self.height].to_vec()
         };
-        let intra_c = measure_plane_spatial_complexity(&scaled, self.pass1_width, self.pass1_height);
+        let intra_c =
+            measure_plane_spatial_complexity(&scaled, self.pass1_width, self.pass1_height);
         let (inter_c, scene_cut) = match self.prev_luma.as_deref() {
             Some(prev) => {
                 let mad = measure_plane_mad(&scaled, prev);
@@ -658,11 +629,7 @@ impl Pass1Analyzer {
     /// Analyze a duplicate CFR frame in Pass 1 (zero temporal delta vs previous).
     pub fn push_duplicate(&mut self, pts_us: u64) {
         let idx = self.stats.len();
-        let intra_c = self
-            .stats
-            .last()
-            .map(|s| s.intra_complexity)
-            .unwrap_or(1.0);
+        let intra_c = self.stats.last().map(|s| s.intra_complexity).unwrap_or(1.0);
         let complexity = (0.20 * intra_c).max(1.0);
         self.stats.push(Pass1FrameStats {
             frame_index: idx,
@@ -1012,7 +979,11 @@ pub fn quantize_4x4(dct: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
     let qp_clamped = usize::from(qp.min(51));
     let qbits = 15 + (qp_clamped / 6);
     let mf = &MF16[qp_clamped % 6];
-    let f = if intra { (1 << qbits) / 3 } else { (1 << qbits) / 6 };
+    let f = if intra {
+        (1 << qbits) / 3
+    } else {
+        (1 << qbits) / 6
+    };
     let mut q = [0i32; 16];
     for i in 0..16 {
         let val = dct[i];
@@ -1027,14 +998,9 @@ pub fn quantize_4x4(dct: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
 
 /// ITU-T H.264 Table 8-14: 8x8 zig-zag scan order for frame macroblocks.
 const ZIGZAG_8X8: [usize; 64] = [
-     0,  1,  8, 16,  9,  2,  3, 10,
-    17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34,
-    27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36,
-    29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46,
-    53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 /// ITU-T H.264 §8.5.12.1 8x8 dequantization scaling factors V8x8[qp%6][pos_class].
@@ -1051,10 +1017,10 @@ const V8X8: [[i32; 6]; 6] = [
 const MF8X8: [[i32; 6]; 6] = [
     [13107, 11428, 20972, 12222, 16777, 15481],
     [11916, 10826, 19174, 11058, 14980, 14290],
-    [10082,  8943, 15978,  9675, 12710, 11985],
-    [ 9362,  8228, 14913,  8931, 11984, 11259],
-    [ 8192,  7346, 13159,  7740, 10486,  9777],
-    [ 7282,  6428, 11570,  6830,  9118,  8640],
+    [10082, 8943, 15978, 9675, 12710, 11985],
+    [9362, 8228, 14913, 8931, 11984, 11259],
+    [8192, 7346, 13159, 7740, 10486, 9777],
+    [7282, 6428, 11570, 6830, 9118, 8640],
 ];
 
 #[inline]
@@ -1078,12 +1044,18 @@ fn pos_class_8x8(r: usize, c: usize) -> usize {
 
 #[inline]
 fn fdct8_1d(x: [i32; 8]) -> [i32; 8] {
-    let s0 = x[0] + x[7]; let d0 = x[0] - x[7];
-    let s1 = x[1] + x[6]; let d1 = x[1] - x[6];
-    let s2 = x[2] + x[5]; let d2 = x[2] - x[5];
-    let s3 = x[3] + x[4]; let d3 = x[3] - x[4];
-    let a0 = s0 + s3; let a3 = s0 - s3;
-    let a1 = s1 + s2; let a2 = s1 - s2;
+    let s0 = x[0] + x[7];
+    let d0 = x[0] - x[7];
+    let s1 = x[1] + x[6];
+    let d1 = x[1] - x[6];
+    let s2 = x[2] + x[5];
+    let d2 = x[2] - x[5];
+    let s3 = x[3] + x[4];
+    let d3 = x[3] - x[4];
+    let a0 = s0 + s3;
+    let a3 = s0 - s3;
+    let a1 = s1 + s2;
+    let a2 = s1 - s2;
     [
         (a0 + a1) * 8,
         12 * d0 + 10 * d1 + 6 * d2 + 3 * d3,
@@ -1107,30 +1079,51 @@ fn idct8_1d(d: [i32; 8]) -> [i32; 8] {
     let f2 = e1 - e2;
     let f3 = e0 - e3;
     let a0 = -d[3] + d[5] - d[7] - (d[7] >> 1);
-    let a1 =  d[1] + d[7] - d[3] - (d[3] >> 1);
+    let a1 = d[1] + d[7] - d[3] - (d[3] >> 1);
     let a2 = -d[1] + d[7] + d[5] + (d[5] >> 1);
-    let a3 =  d[3] + d[5] + d[1] + (d[1] >> 1);
+    let a3 = d[3] + d[5] + d[1] + (d[1] >> 1);
     let b1 = (a3 >> 2) + a0;
-    let b3 =  a1 + (a2 >> 2);
+    let b3 = a1 + (a2 >> 2);
     let b5 = (a1 >> 2) - a2;
-    let b7 =  a3 - (a0 >> 2);
-    [f0 + b7, f1 + b5, f2 + b3, f3 + b1, f3 - b1, f2 - b3, f1 - b5, f0 - b7]
+    let b7 = a3 - (a0 >> 2);
+    [
+        f0 + b7,
+        f1 + b5,
+        f2 + b3,
+        f3 + b1,
+        f3 - b1,
+        f2 - b3,
+        f1 - b5,
+        f0 - b7,
+    ]
 }
 
 pub fn forward_dct_8x8(block: &[i32; 64]) -> [i32; 64] {
     let mut tmp = [0i32; 64];
     for r in 0..8 {
         let row = fdct8_1d([
-            block[r * 8], block[r * 8 + 1], block[r * 8 + 2], block[r * 8 + 3],
-            block[r * 8 + 4], block[r * 8 + 5], block[r * 8 + 6], block[r * 8 + 7],
+            block[r * 8],
+            block[r * 8 + 1],
+            block[r * 8 + 2],
+            block[r * 8 + 3],
+            block[r * 8 + 4],
+            block[r * 8 + 5],
+            block[r * 8 + 6],
+            block[r * 8 + 7],
         ]);
         tmp[r * 8..r * 8 + 8].copy_from_slice(&row);
     }
     let mut out = [0i32; 64];
     for c in 0..8 {
         let col = fdct8_1d([
-            tmp[c], tmp[8 + c], tmp[16 + c], tmp[24 + c],
-            tmp[32 + c], tmp[40 + c], tmp[48 + c], tmp[56 + c],
+            tmp[c],
+            tmp[8 + c],
+            tmp[16 + c],
+            tmp[24 + c],
+            tmp[32 + c],
+            tmp[40 + c],
+            tmp[48 + c],
+            tmp[56 + c],
         ]);
         for r in 0..8 {
             out[r * 8 + c] = col[r];
@@ -1143,16 +1136,28 @@ pub fn inverse_dct_8x8(coeff: &[i32; 64]) -> [i32; 64] {
     let mut tmp = [0i32; 64];
     for r in 0..8 {
         let row = idct8_1d([
-            coeff[r * 8], coeff[r * 8 + 1], coeff[r * 8 + 2], coeff[r * 8 + 3],
-            coeff[r * 8 + 4], coeff[r * 8 + 5], coeff[r * 8 + 6], coeff[r * 8 + 7],
+            coeff[r * 8],
+            coeff[r * 8 + 1],
+            coeff[r * 8 + 2],
+            coeff[r * 8 + 3],
+            coeff[r * 8 + 4],
+            coeff[r * 8 + 5],
+            coeff[r * 8 + 6],
+            coeff[r * 8 + 7],
         ]);
         tmp[r * 8..r * 8 + 8].copy_from_slice(&row);
     }
     let mut out = [0i32; 64];
     for c in 0..8 {
         let col = idct8_1d([
-            tmp[c], tmp[8 + c], tmp[16 + c], tmp[24 + c],
-            tmp[32 + c], tmp[40 + c], tmp[48 + c], tmp[56 + c],
+            tmp[c],
+            tmp[8 + c],
+            tmp[16 + c],
+            tmp[24 + c],
+            tmp[32 + c],
+            tmp[40 + c],
+            tmp[48 + c],
+            tmp[56 + c],
         ]);
         for r in 0..8 {
             out[r * 8 + c] = (col[r] + 32) >> 6;
@@ -1165,7 +1170,11 @@ pub fn quantize_8x8(dct: &[i32; 64], qp: u8, intra: bool) -> [i32; 64] {
     let qper = (qp / 6) as u32;
     let qrem = (qp % 6) as usize;
     let qbits = 22 + qper;
-    let f = if intra { (1i64 << qbits) / 3 } else { (1i64 << qbits) / 6 };
+    let f = if intra {
+        (1i64 << qbits) / 3
+    } else {
+        (1i64 << qbits) / 6
+    };
     let mut out = [0i32; 64];
     for i in 0..64 {
         let pc = pos_class_8x8(i / 8, i % 8);
@@ -1176,10 +1185,19 @@ pub fn quantize_8x8(dct: &[i32; 64], qp: u8, intra: bool) -> [i32; 64] {
     out
 }
 
-
 /// 4x4 Hadamard transform SATD (Sum of Absolute Transformed Differences) — far more accurate RD proxy than pixel SAD.
 #[inline]
-fn satd_4x4(orig: &[u8], w: usize, h: usize, ox: usize, oy: usize, pred: &[u8], pstride: usize, px0: usize, py0: usize) -> u32 {
+fn satd_4x4(
+    orig: &[u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    pred: &[u8],
+    pstride: usize,
+    px0: usize,
+    py0: usize,
+) -> u32 {
     let mut d = [[0i32; 4]; 4];
     for r in 0..4 {
         let y = (oy + r).min(h - 1);
@@ -1217,7 +1235,17 @@ fn mb_satd_16x16(orig: &[u8], w: usize, h: usize, bx: usize, by: usize, pred: &[
     let mut total = 0u32;
     for by4 in 0..4 {
         for bx4 in 0..4 {
-            total += satd_4x4(orig, w, h, bx + bx4 * 4, by + by4 * 4, pred, 16, bx4 * 4, by4 * 4);
+            total += satd_4x4(
+                orig,
+                w,
+                h,
+                bx + bx4 * 4,
+                by + by4 * 4,
+                pred,
+                16,
+                bx4 * 4,
+                by4 * 4,
+            );
         }
     }
     total
@@ -1225,7 +1253,14 @@ fn mb_satd_16x16(orig: &[u8], w: usize, h: usize, bx: usize, by: usize, pred: &[
 
 /// SATD of a 16x16 block against the integer quarter-pel prediction, without
 /// the byte round-trip the old path used. Interior blocks read whole rows.
-fn mb_satd_16x16_i32(orig: &[u8], w: usize, h: usize, bx: usize, by: usize, pred: &[i32; 256]) -> u32 {
+fn mb_satd_16x16_i32(
+    orig: &[u8],
+    w: usize,
+    h: usize,
+    bx: usize,
+    by: usize,
+    pred: &[i32; 256],
+) -> u32 {
     let interior = bx + 16 <= w && by + 16 <= h;
     let mut total = 0u32;
     for by4 in 0..4 {
@@ -1273,7 +1308,6 @@ fn mb_satd_16x16_i32(orig: &[u8], w: usize, h: usize, bx: usize, by: usize, pred
     total
 }
 
-
 /// Precomputed (qstep^2) for QP 0..51: qstep = 0.625 * 2^(qp/6). Eliminates powf() in trellis inner loops.
 #[inline]
 fn qstep_sq_for_qp(qp: u8) -> f64 {
@@ -1308,7 +1342,9 @@ fn sad_16x16_inbounds(src: &[u8], src_stride: usize, ref_p: &[u8], ref_stride: u
     let mut total = 0u32;
     for r in 0..16 {
         let srow: &[u8; 16] = src[r * src_stride..r * src_stride + 16].try_into().unwrap();
-        let rrow: &[u8; 16] = ref_p[r * ref_stride..r * ref_stride + 16].try_into().unwrap();
+        let rrow: &[u8; 16] = ref_p[r * ref_stride..r * ref_stride + 16]
+            .try_into()
+            .unwrap();
         let mut row_sum = 0u32;
         for c in 0..16 {
             row_sum += u32::from(srow[c].abs_diff(rrow[c]));
@@ -1333,10 +1369,12 @@ fn quantize_4x4_trellis(dct: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
     for z in (0..16).rev() {
         let pos = ZIGZAG_4X4[z];
         let c = q[pos];
-        if c == 0 { continue; }
+        if c == 0 {
+            continue;
+        }
         let mf = MF_TABLE[qrem][pos_class(pos)] as f64;
         let step_norm = (1u64 << qbits) as f64 / mf; // exact unquantized step in dct units
-        // Approximate pixel-domain SSD delta from dct-domain error: scale factor ~ 1/16 for 4x4
+                                                     // Approximate pixel-domain SSD delta from dct-domain error: scale factor ~ 1/16 for 4x4
         let raw = (dct[pos].abs() as f64) / step_norm;
         let c_abs = c.abs() as f64;
         let err_keep = (raw - c_abs) * (raw - c_abs);
@@ -1344,7 +1382,11 @@ fn quantize_4x4_trellis(dct: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
         // Convert normalized coeff MSE delta to pixel SSD delta via (step_q^2 / 16)
         let d_delta = (err_drop - err_keep) * qstep_sq;
         let bit_save = if c.abs() == 1 {
-            if last_nz.is_none() { 5.5 } else { 3.2 }
+            if last_nz.is_none() {
+                5.5
+            } else {
+                3.2
+            }
         } else {
             1.2
         };
@@ -1366,7 +1408,7 @@ fn quantize_4x4_trellis(dct: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
             }
         }
         if nz_cnt > 0 && nz_cnt <= 2 && max_abs == 1 {
-                let mut d_zero = 0.0_f64;
+            let mut d_zero = 0.0_f64;
             for i in 0..16 {
                 if q[i] != 0 {
                     let mf = MF_TABLE[qrem][pos_class(i)] as f64;
@@ -1397,7 +1439,9 @@ fn quantize_8x8_trellis(dct: &[i32; 64], qp: u8, intra: bool) -> [i32; 64] {
     for z in (0..64).rev() {
         let pos = ZIGZAG_8X8[z];
         let c = q[pos];
-        if c == 0 { continue; }
+        if c == 0 {
+            continue;
+        }
         let pc = pos_class_8x8(pos / 8, pos % 8);
         let mf = MF8X8[qrem][pc] as f64;
         let raw = (dct[pos].abs() as f64) * mf / ((1u64 << qbits) as f64);
@@ -1406,7 +1450,11 @@ fn quantize_8x8_trellis(dct: &[i32; 64], qp: u8, intra: bool) -> [i32; 64] {
         let err_drop = (raw - (c_abs - 1.0)) * (raw - (c_abs - 1.0));
         let d_delta = (err_drop - err_keep) * qstep_sq;
         let bit_save = if c.abs() == 1 {
-            if last_nz.is_none() { 6.0 } else { 3.5 }
+            if last_nz.is_none() {
+                6.0
+            } else {
+                3.5
+            }
         } else {
             1.2
         };
@@ -1681,8 +1729,16 @@ fn ebsp_to_rbsp(nal: &[u8]) -> Vec<u8> {
 
 /// Compute CAVLC neighbor context nC (ITU-T H.264 Section 9.2.1).
 fn compute_nc(nz: &[u8], stride: usize, bx: usize, by: usize) -> i32 {
-    let left = if bx > 0 { Some(i32::from(nz[by * stride + (bx - 1)])) } else { None };
-    let top = if by > 0 { Some(i32::from(nz[(by - 1) * stride + bx])) } else { None };
+    let left = if bx > 0 {
+        Some(i32::from(nz[by * stride + (bx - 1)]))
+    } else {
+        None
+    };
+    let top = if by > 0 {
+        Some(i32::from(nz[(by - 1) * stride + bx]))
+    } else {
+        None
+    };
     match (left, top) {
         (Some(a), Some(b)) => (a + b + 1) >> 1,
         (Some(a), None) => a,
@@ -1882,7 +1938,11 @@ pub fn frame_complexity_luma(y: &[u8], width: usize, height: usize) -> f64 {
             blocks += 1;
         }
     }
-    let avg_dev = if blocks > 0 { sum_energy / blocks as f64 } else { 12.0 };
+    let avg_dev = if blocks > 0 {
+        sum_energy / blocks as f64
+    } else {
+        12.0
+    };
     (avg_dev / 16.0).clamp(0.25, 4.0)
 }
 
@@ -2019,9 +2079,8 @@ impl TwoPassVbrPlan {
         let qscale_min = qp_to_qscale(f64::from(qmin));
         let qscale_max = qp_to_qscale(f64::from(qmax));
 
-        let total_target_bits = (f64::from(target_bitrate_kbps.max(1)) * 1000.0)
-            * (n as f64)
-            / (fps as f64);
+        let total_target_bits =
+            (f64::from(target_bitrate_kbps.max(1)) * 1000.0) * (n as f64) / (fps as f64);
 
         let mut rd_k = Vec::with_capacity(n);
         let mut weights = Vec::with_capacity(n);
@@ -2038,8 +2097,8 @@ impl TwoPassVbrPlan {
             let mut bits = Vec::with_capacity(n);
             let mut qscales = Vec::with_capacity(n);
             for i in 0..n {
-                let raw_qs = (lambda * (rd_k[i] / weights[i].max(1e-6)))
-                    .clamp(qscale_min, qscale_max);
+                let raw_qs =
+                    (lambda * (rd_k[i] / weights[i].max(1e-6))).clamp(qscale_min, qscale_max);
                 let b = (rd_k[i] / raw_qs).max(128.0);
                 sum += b;
                 bits.push(b);
@@ -2087,7 +2146,11 @@ impl TwoPassVbrPlan {
         let frame_target_bits = alloc_bits.iter().map(|&b| b.round() as u64).collect();
         let frame_qps = alloc_qs
             .iter()
-            .map(|&qs| qscale_to_qp(qs).round().clamp(f64::from(qmin), f64::from(qmax)) as u8)
+            .map(|&qs| {
+                qscale_to_qp(qs)
+                    .round()
+                    .clamp(f64::from(qmin), f64::from(qmax)) as u8
+            })
             .collect();
 
         Self {
@@ -2288,7 +2351,8 @@ pub fn solve_two_pass_plan(
         for &w in &weights {
             let desired = (scale * w).clamp(target_frame_bits * 0.15, max_frame_bits_cap);
             let win_headroom = (max_window_bits - win_sum).max(target_frame_bits * 0.25);
-            let vbv_headroom = (buf_bits - vbv_fill + drain_per_frame).max(target_frame_bits * 0.25);
+            let vbv_headroom =
+                (buf_bits - vbv_fill + drain_per_frame).max(target_frame_bits * 0.25);
             let bits = desired.min(win_headroom).min(vbv_headroom);
             alloc.push(bits);
             total += bits;
@@ -2335,9 +2399,8 @@ pub fn solve_two_pass_plan(
     };
     let qlo = qp_min.min(51);
     let qhi = qp_max.clamp(qlo, 51);
-    let mean_comp = (stats.iter().map(|s| s.combined_complexity).sum::<f64>()
-        / (stats.len() as f64))
-        .max(1.0);
+    let mean_comp =
+        (stats.iter().map(|s| s.combined_complexity).sum::<f64>() / (stats.len() as f64)).max(1.0);
 
     stats
         .iter()
@@ -2430,7 +2493,15 @@ impl RateController {
         qp_min: u8,
         qp_max: u8,
     ) -> Self {
-        Self::with_mode_and_vbv(target_bitrate_kbps, max_bitrate_kbps, None, fps, mode, qp_min, qp_max)
+        Self::with_mode_and_vbv(
+            target_bitrate_kbps,
+            max_bitrate_kbps,
+            None,
+            fps,
+            mode,
+            qp_min,
+            qp_max,
+        )
     }
 
     pub fn with_mode_and_vbv(
@@ -2694,7 +2765,10 @@ impl RateController {
                 }
             }
         }
-        alloc.into_iter().map(|b| b.round().max(256.0) as i64).collect()
+        alloc
+            .into_iter()
+            .map(|b| b.round().max(256.0) as i64)
+            .collect()
     }
 
     /// Supply the exact Pass-2 target bit allocation for the upcoming frame.
@@ -2818,8 +2892,8 @@ impl RateController {
         if fps_num > 0 && fps_den > 0 {
             self.fps_num = fps_num;
             self.fps_den = fps_den;
-            let rounded = ((u64::from(fps_num) + u64::from(fps_den) / 2) / u64::from(fps_den))
-                .max(1) as u32;
+            let rounded =
+                ((u64::from(fps_num) + u64::from(fps_den) / 2) / u64::from(fps_den)).max(1) as u32;
             self.fps = rounded;
         }
     }
@@ -2890,7 +2964,8 @@ impl RateController {
                 if is_idr {
                     q -= 2;
                 }
-                q += self.crf_qp_offset + cap_penalty.max(self.peak_vbv_bump().max(self.max_bitrate_qp_boost()));
+                q += self.crf_qp_offset
+                    + cap_penalty.max(self.peak_vbv_bump().max(self.max_bitrate_qp_boost()));
                 q.clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8
             }
             RateControlMode::CrfTenths { crf_tenths } => {
@@ -3018,7 +3093,9 @@ impl RateController {
                 Some(
                     self.max_bitrate_kbps
                         .filter(|&m| m > 0)
-                        .map_or(self.target_bitrate_kbps, |m| m.min(self.target_bitrate_kbps)),
+                        .map_or(self.target_bitrate_kbps, |m| {
+                            m.min(self.target_bitrate_kbps)
+                        }),
                 )
             }
             _ => self.max_bitrate_kbps.filter(|&m| m > 0),
@@ -3050,7 +3127,9 @@ impl RateController {
             _ if self.window_bits.len() + 1 < win_len => {
                 let slots = (win_len - self.window_bits.len()) as u64;
                 let reserve = (slots - 1) * (avg_frame_bits / 4).min(1024);
-                let budget = max_win_bits.saturating_sub(self.window_bits_sum).saturating_sub(reserve);
+                let budget = max_win_bits
+                    .saturating_sub(self.window_bits_sum)
+                    .saturating_sub(reserve);
                 let paced = if is_idr {
                     (avg_frame_bits * 3).max(max_win_bits / 3)
                 } else {
@@ -3071,13 +3150,14 @@ impl RateController {
             return 0;
         }
         let target_bps = u128::from(self.target_bitrate_kbps).saturating_mul(1000);
-        let target_cum_bits = ((u128::from(self.total_frames) + 1)
-            * target_bps
-            * u128::from(self.fps_den.max(1)))
-            / u128::from(self.fps_num.max(1));
+        let target_cum_bits =
+            ((u128::from(self.total_frames) + 1) * target_bps * u128::from(self.fps_den.max(1)))
+                / u128::from(self.fps_num.max(1));
         let encoded_bits = (encoded_bytes as u64).saturating_mul(8);
         let current_cum_bits = u128::from(self.total_bits).saturating_add(u128::from(encoded_bits));
-        let cap = self.hard_max_bitrate_kbps().unwrap_or(self.target_bitrate_kbps);
+        let cap = self
+            .hard_max_bitrate_kbps()
+            .unwrap_or(self.target_bitrate_kbps);
         let win_budget = self.sliding_window_budget_bits(self.window_budget_bits(cap));
         let win_headroom_bits = win_budget.saturating_sub(encoded_bits);
         let deficit_bits = target_cum_bits
@@ -3098,10 +3178,9 @@ impl RateController {
         if self.mode != RateControlMode::Cbr || self.target_bitrate_kbps == 0 {
             return 0;
         }
-        let target_frame_bits = (f64::from(self.target_bitrate_kbps)
-            * 1000.0
-            * f64::from(self.fps_den.max(1)))
-            / f64::from(self.fps_num.max(1));
+        let target_frame_bits =
+            (f64::from(self.target_bitrate_kbps) * 1000.0 * f64::from(self.fps_den.max(1)))
+                / f64::from(self.fps_num.max(1));
         let coded_bits = (coded_frame_bytes as f64) * 8.0;
         self.cbr_bit_deficit = (self.cbr_bit_deficit + (target_frame_bits - coded_bits))
             .clamp(-target_frame_bits * 2.0, target_frame_bits * 4.0);
@@ -3149,7 +3228,9 @@ impl RateController {
     fn crf_base(&self) -> Option<f64> {
         match self.mode {
             RateControlMode::Crf { crf } => Some(f64::from(crf)),
-            RateControlMode::CrfTenths { crf_tenths } => Some(f64::from(crf_tenths.min(510)) / 10.0),
+            RateControlMode::CrfTenths { crf_tenths } => {
+                Some(f64::from(crf_tenths.min(510)) / 10.0)
+            }
             _ => None,
         }
     }
@@ -3163,8 +3244,9 @@ impl RateController {
         let budget = self.max_allowed_frame_bits(is_idr)?;
         // Bound bursts in variable-rate modes even at the start of a window.
         Some(match self.mode {
-            RateControlMode::Vbr | RateControlMode::Vbr2Pass =>
-                budget.min(self.max_bits_for_next_frame(is_idr).unwrap_or(budget)),
+            RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
+                budget.min(self.max_bits_for_next_frame(is_idr).unwrap_or(budget))
+            }
             _ => budget,
         })
     }
@@ -3189,7 +3271,11 @@ impl RateController {
         let max_kbps = self.strict_max_bitrate_kbps()?;
         let fps_f = self.exact_fps();
         let wcap = self.window_frame_cap() as f64;
-        Some((f64::from(max_kbps) * 1000.0 * (wcap / fps_f)).floor().max(1.0) as u64)
+        Some(
+            (f64::from(max_kbps) * 1000.0 * (wcap / fps_f))
+                .floor()
+                .max(1.0) as u64,
+        )
     }
 
     /// Sum of bits already committed in the sliding window that will remain in
@@ -3287,7 +3373,9 @@ impl RateController {
             } else {
                 0
             };
-            let base = base.round().clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as i32;
+            let base =
+                base.round()
+                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as i32;
             let qp = (base + delta - if is_idr { 2 } else { 0 })
                 .clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8;
             return if self.hard_max_bitrate_kbps().is_some() {
@@ -3301,7 +3389,9 @@ impl RateController {
             RateControlMode::Cqp { qp } => qp.min(51),
             RateControlMode::Crf { .. } | RateControlMode::CrfTenths { .. } => {
                 if is_idr {
-                    self.current_qp.saturating_sub(1).clamp(self.qp_min, self.qp_max)
+                    self.current_qp
+                        .saturating_sub(1)
+                        .clamp(self.qp_min, self.qp_max)
                 } else {
                     self.current_qp.clamp(self.qp_min, self.qp_max)
                 }
@@ -3309,25 +3399,23 @@ impl RateController {
             RateControlMode::Vbr2Pass => {
                 let base = self
                     .pass2_qp_hint
-                    .or_else(|| self.two_pass_plan.get(self.two_pass_cursor).map(|p| p.planned_qp))
+                    .or_else(|| {
+                        self.two_pass_plan
+                            .get(self.two_pass_cursor)
+                            .map(|p| p.planned_qp)
+                    })
                     .unwrap_or(self.current_qp);
                 let peak_bump = self.peak_vbv_bump().max(self.max_bitrate_qp_boost()).max(0) as u8;
-                let base = if is_idr {
-                    base.saturating_sub(2)
-                } else {
-                    base
-                };
-                base.saturating_add(peak_bump).clamp(self.qp_min, self.qp_max)
+                let base = if is_idr { base.saturating_sub(2) } else { base };
+                base.saturating_add(peak_bump)
+                    .clamp(self.qp_min, self.qp_max)
             }
             _ => {
                 if let Some(hint) = self.pass2_qp_hint {
                     let peak_bump = self.peak_vbv_bump().max(0) as u8;
-                    let base = if is_idr {
-                        hint.saturating_sub(2)
-                    } else {
-                        hint
-                    };
-                    base.saturating_add(peak_bump).clamp(self.qp_min, self.qp_max)
+                    let base = if is_idr { hint.saturating_sub(2) } else { hint };
+                    base.saturating_add(peak_bump)
+                        .clamp(self.qp_min, self.qp_max)
                 } else if is_idr {
                     self.current_qp.saturating_sub(2).max(self.qp_min)
                 } else {
@@ -3386,7 +3474,8 @@ impl RateController {
                 let target = base_crf + complexity_delta + motion_delta + f64::from(vbv_boost);
                 let perceptual = target
                     .round()
-                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8;
+                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max))
+                    as u8;
                 if self.max_bitrate_kbps.is_some() {
                     perceptual.max(self.current_qp)
                 } else {
@@ -3414,7 +3503,8 @@ impl RateController {
                 let target = base_crf + complexity_delta + motion_delta + f64::from(vbv_boost);
                 let perceptual = target
                     .round()
-                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8;
+                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max))
+                    as u8;
                 if self.max_bitrate_kbps.is_some() {
                     perceptual.max(self.current_qp)
                 } else {
@@ -3426,7 +3516,8 @@ impl RateController {
                     let peak_bump = self.peak_vbv_bump().max(self.max_bitrate_qp_boost()).max(0);
                     let kf_off = if is_idr { -2 } else { 0 };
                     (i32::from(hint) + peak_bump + kf_off)
-                        .clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8
+                        .clamp(i32::from(self.qp_min), i32::from(self.qp_max))
+                        as u8
                 } else {
                     let planned = self.two_pass_plan.get(self.two_pass_cursor).copied();
                     let base_qp = planned.map(|p| p.planned_qp).unwrap_or(self.current_qp);
@@ -3446,7 +3537,8 @@ impl RateController {
                     adj += self.max_bitrate_qp_boost().max(self.peak_vbv_bump());
                     let kf_off = if is_idr { -2 } else { 0 };
                     (i32::from(base_qp) + adj + kf_off)
-                        .clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8
+                        .clamp(i32::from(self.qp_min), i32::from(self.qp_max))
+                        as u8
                 }
             }
             RateControlMode::Vbr | RateControlMode::Cbr => {
@@ -3606,7 +3698,10 @@ impl RateController {
             self.two_pass_cursor = self.two_pass_cursor.saturating_add(1);
         }
 
-        if matches!(self.mode, RateControlMode::Cqp { .. } | RateControlMode::Lossless) {
+        if matches!(
+            self.mode,
+            RateControlMode::Cqp { .. } | RateControlMode::Lossless
+        ) {
             return;
         }
         // Enforce VBR/CRF `max_bitrate_kbps` ceiling via a 1-second peak leaky bucket.
@@ -3623,8 +3718,7 @@ impl RateController {
             let max_frame_bits = (i64::from(effective_max) * 1000) / i64::from(self.fps);
             self.peak_vbv_bits = (self.peak_vbv_bits + frame_bits as i64 - max_frame_bits)
                 .clamp(0, (i64::from(effective_max) * 1000).max(1));
-            let peak_pct =
-                (self.peak_vbv_bits * 100) / (i64::from(effective_max) * 1000).max(1);
+            let peak_pct = (self.peak_vbv_bits * 100) / (i64::from(effective_max) * 1000).max(1);
             if frame_bits as i64 > max_frame_bits * 3 / 2 || peak_pct > 85 {
                 max_rate_dqp = 3;
             } else if frame_bits as i64 > max_frame_bits || peak_pct > 65 {
@@ -3632,21 +3726,26 @@ impl RateController {
             }
         }
 
-        let peak_overshoot = self.max_bitrate_kbps.filter(|&m| m > 0).map_or(0.0, |max_kbps| {
-            let window_secs = (self.peak_window_bits.len().max(1) as f64) / f64::from(self.fps.max(1));
-            let max_window_bits = (f64::from(max_kbps) * 1000.0 * window_secs).max(1.0);
-            let win_ratio = (self.peak_window_sum as f64) / max_window_bits;
-            if self.peak_window_bits.len() >= window_cap && win_ratio > 0.92 {
-                win_ratio.max(1.01)
-            } else {
-                0.0
-            }
-        });
+        let peak_overshoot = self
+            .max_bitrate_kbps
+            .filter(|&m| m > 0)
+            .map_or(0.0, |max_kbps| {
+                let window_secs =
+                    (self.peak_window_bits.len().max(1) as f64) / f64::from(self.fps.max(1));
+                let max_window_bits = (f64::from(max_kbps) * 1000.0 * window_secs).max(1.0);
+                let win_ratio = (self.peak_window_sum as f64) / max_window_bits;
+                if self.peak_window_bits.len() >= window_cap && win_ratio > 0.92 {
+                    win_ratio.max(1.01)
+                } else {
+                    0.0
+                }
+            });
 
         if let Some(crf_base) = self.crf_base() {
             let base_qp = crf_base
                 .round()
-                .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as i32;
+                .clamp(f64::from(self.qp_min), f64::from(self.qp_max))
+                as i32;
             let avg_bits = (self.total_bits as f64) / (self.total_frames.max(1) as f64);
             let rel_complexity = (frame_bits as f64) / avg_bits.max(1.0);
             let perceptual_delta = if rel_complexity > 1.50 {
@@ -3658,8 +3757,8 @@ impl RateController {
             } else {
                 0
             };
-            let mut desired = (base_qp + perceptual_delta)
-                .clamp(i32::from(self.qp_min), i32::from(self.qp_max));
+            let mut desired =
+                (base_qp + perceptual_delta).clamp(i32::from(self.qp_min), i32::from(self.qp_max));
             if peak_overshoot > 1.0 {
                 let bump = (6.0 * peak_overshoot.log2()).ceil().clamp(2.0, 10.0) as i32;
                 desired = (i32::from(self.current_qp).max(desired) + bump)
@@ -3680,7 +3779,10 @@ impl RateController {
     }
 
     fn update_vbv_with_rate_dqp(&mut self, frame_bits: u64, max_rate_dqp: i32) {
-        if !matches!(self.mode, RateControlMode::Vbr | RateControlMode::Vbr2Pass | RateControlMode::Cbr) {
+        if !matches!(
+            self.mode,
+            RateControlMode::Vbr | RateControlMode::Vbr2Pass | RateControlMode::Cbr
+        ) {
             return;
         }
         let win_kbps = self.rolling_window_bitrate_kbps();
@@ -3690,7 +3792,9 @@ impl RateController {
             0
         };
         let default_target_bits = self.frame_budget_bits(self.target_bitrate_kbps) as i64;
-        let target_frame_bits = self.next_frame_target_bits.take()
+        let target_frame_bits = self
+            .next_frame_target_bits
+            .take()
             .or_else(|| self.pass2_target_bits.map(|b| (b as i64).max(1)))
             .unwrap_or(default_target_bits);
         self.vbv_buffer_bits = (self.vbv_buffer_bits + frame_bits as i64 - target_frame_bits)
@@ -3785,16 +3889,20 @@ impl RateController {
             ((self.avg_qp_f64 + 8.0).round() as i32).min(i32::from(self.qp_max))
         };
         let window_cap = self.window_frame_cap();
-        let peak_overshoot = self.max_bitrate_kbps.filter(|&m| m > 0).map_or(0.0, |max_kbps| {
-            let window_secs = (self.peak_window_bits.len().max(1) as f64) / f64::from(self.fps.max(1));
-            let max_window_bits = (f64::from(max_kbps) * 1000.0 * window_secs).max(1.0);
-            let win_ratio = (self.peak_window_sum as f64) / max_window_bits;
-            if self.peak_window_bits.len() >= window_cap && win_ratio > 0.92 {
-                win_ratio.max(1.01)
-            } else {
-                0.0
-            }
-        });
+        let peak_overshoot = self
+            .max_bitrate_kbps
+            .filter(|&m| m > 0)
+            .map_or(0.0, |max_kbps| {
+                let window_secs =
+                    (self.peak_window_bits.len().max(1) as f64) / f64::from(self.fps.max(1));
+                let max_window_bits = (f64::from(max_kbps) * 1000.0 * window_secs).max(1.0);
+                let win_ratio = (self.peak_window_sum as f64) / max_window_bits;
+                if self.peak_window_bits.len() >= window_cap && win_ratio > 0.92 {
+                    win_ratio.max(1.01)
+                } else {
+                    0.0
+                }
+            });
         if peak_overshoot > 1.0 {
             let bump = (6.0 * peak_overshoot.log2()).ceil().clamp(2.0, 12.0) as i32;
             dqp = dqp.max(bump);
@@ -3809,8 +3917,8 @@ impl RateController {
         if self.peak_window_bits.is_empty() {
             return 0;
         }
-        let bits_per_sec =
-            (self.peak_window_sum * u64::from(self.fps.max(1))) / (self.peak_window_bits.len() as u64);
+        let bits_per_sec = (self.peak_window_sum * u64::from(self.fps.max(1)))
+            / (self.peak_window_bits.len() as u64);
         (bits_per_sec / 1000) as u32
     }
 
@@ -3845,8 +3953,8 @@ pub fn estimate_yuv420p_frame_complexity(
         let mut col = 0usize;
         while col + 1 < width {
             let p = y[base + col];
-            spatial += u64::from(p.abs_diff(y[base + col + 1]))
-                + u64::from(p.abs_diff(y[below + col]));
+            spatial +=
+                u64::from(p.abs_diff(y[base + col + 1])) + u64::from(p.abs_diff(y[below + col]));
             if let Some(prev) = prev_y.filter(|buf| buf.len() >= width * height) {
                 temporal += u64::from(p.abs_diff(prev[base + col]));
             }
@@ -4120,12 +4228,14 @@ impl RealH264Encoder {
         let pictures = 4 * yuv;
         // HpelRef keeps four base planes, all interpolated phases and i16
         // horizontal filter intermediates even while coding the next IDR.
-        let interpolation = pixels * (4 + HPEL_PHASE_PLANES.len() as u128 + size_of::<i16>() as u128)
+        let interpolation = pixels
+            * (4 + HPEL_PHASE_PLANES.len() as u128 + size_of::<i16>() as u128)
             + 16 * size_of::<Vec<u8>>() as u128;
         // SliceScratch has 24 NZ flags, two MV arrays and four MB fields.
         // CabacSliceState adds 24 coded-block flags, 11 scalar fields and MVD.
         let motion = size_of::<(i32, i32)>() as u128;
-        let per_slice = yuv + blocks * (24 + 2 * motion + 4 + 24 + 11 + motion)
+        let per_slice = yuv
+            + blocks * (24 + 2 * motion + 4 + 24 + 11 + motion)
             + (size_of::<SliceScratch>() + size_of::<(usize, usize)>()) as u128;
         let maps = blocks * (1 + size_of::<f64>() + size_of::<MbDeblockInfo>()) as u128
             + (mb_h * size_of::<f64>()) as u128;
@@ -4215,7 +4325,11 @@ impl RealH264Encoder {
             config.qp_min,
             config.qp_max,
         );
-        let keyframe_interval = if config.all_intra { 1 } else { config.keyframe_interval.max(1) };
+        let keyframe_interval = if config.all_intra {
+            1
+        } else {
+            config.keyframe_interval.max(1)
+        };
         let total_mbs = (mb_w * mb_h) as u64;
         let min_p_bits = if config.use_cabac {
             160 + (total_mbs / 16)
@@ -4393,7 +4507,11 @@ impl RealH264Encoder {
         topo: &ComputeTopology,
         mut config: H264EncoderConfig,
         frames: &[(&[u8], &[u8], &[u8], u64)],
-    ) -> (Vec<u8>, Vec<(CompressedFrame, ExecReceipt)>, Vec<TwoPassFramePlan>) {
+    ) -> (
+        Vec<u8>,
+        Vec<(CompressedFrame, ExecReceipt)>,
+        Vec<TwoPassFramePlan>,
+    ) {
         config.rate_control = RateControlMode::Vbr2Pass;
         let mut stats = Vec::with_capacity(frames.len());
         let mut prev_y: Option<&[u8]> = None;
@@ -4411,7 +4529,11 @@ impl RealH264Encoder {
                 config.keyframe_interval,
                 false,
             );
-            frames_since_idr = if s.is_keyframe { 1 } else { frames_since_idr + 1 };
+            frames_since_idr = if s.is_keyframe {
+                1
+            } else {
+                frames_since_idr + 1
+            };
             stats.push(s);
             prev_y = Some(y);
         }
@@ -4534,7 +4656,9 @@ impl RealH264Encoder {
             self.multipass_stats.pass2_target_bits += stat.target_bits;
 
             if is_duplicate && self.has_ref {
-                let dup = self.try_encode_duplicate_frame(pts_us)?.ok_or("Missing reference picture")?;
+                let dup = self
+                    .try_encode_duplicate_frame(pts_us)?
+                    .ok_or("Missing reference picture")?;
                 let bits = (dup.avcc_sample.len() as u64) * 8;
                 self.multipass_stats.pass2_frames += 1;
                 self.multipass_stats.pass2_actual_bits += bits;
@@ -4559,7 +4683,13 @@ impl RealH264Encoder {
             }
 
             let (compressed, receipt) = self.try_encode_yuv420p_with_qp(
-                topo, &y, &u, &v, pts_us, force_kf || stat.keyframe, Some(stat.planned_qp),
+                topo,
+                &y,
+                &u,
+                &v,
+                pts_us,
+                force_kf || stat.keyframe,
+                Some(stat.planned_qp),
             )?;
             let actual_bits = (compressed.avcc_sample.len() as u64) * 8;
             self.multipass_stats.pass2_frames += 1;
@@ -4706,7 +4836,8 @@ impl RealH264Encoder {
         self.frame_count = self.frame_count.wrapping_add(1);
         self.frames_since_idr = 1;
         self.poc_base = self.display_index;
-        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        self.rate_ctrl
+            .update_after_frame((avcc_sample.len() as u64) * 8);
         let composition_offset_frames = self.composition_offset();
         self.pictures_coded = self.pictures_coded.wrapping_add(1);
 
@@ -4835,15 +4966,7 @@ impl RealH264Encoder {
         let is_idr = self.picture_is_idr(y, force_keyframe);
         let all_intra = self.keyframe_interval <= 1;
         let Some(frame_cap) = self.rate_ctrl.strict_frame_bit_ceiling(is_idr, all_intra) else {
-            return self.encode_picture_slice(
-                topo,
-                y,
-                u,
-                v,
-                pts_us,
-                PictureKind::Anchor,
-                is_idr,
-            );
+            return self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
         };
         let hard_rem = self
             .rate_ctrl
@@ -4854,15 +4977,8 @@ impl RealH264Encoder {
         let snap = self.snapshot_encode_state();
         let snap_reencode_passes = snap.rate_ctrl.reencode_passes;
         let initial_qp = self.rate_ctrl.select_qp(is_idr);
-        let first = self.encode_picture_slice(
-            topo,
-            y,
-            u,
-            v,
-            pts_us,
-            PictureKind::Anchor,
-            is_idr,
-        )?;
+        let first =
+            self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)?;
         let mut total_reencode_passes = self.rate_ctrl.reencode_passes;
         if (first.0.avcc_sample.len() as u64) * 8 <= frame_cap {
             return Ok(first);
@@ -4879,15 +4995,8 @@ impl RealH264Encoder {
                 let mid = lo + (hi - lo) / 2;
                 self.restore_encode_state(&snap);
                 self.rate_ctrl.set_next_qp_override(Some(mid));
-                let cand = self.encode_picture_slice(
-                    topo,
-                    y,
-                    u,
-                    v,
-                    pts_us,
-                    PictureKind::Anchor,
-                    is_idr,
-                )?;
+                let cand =
+                    self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)?;
                 let inner_extra = self
                     .rate_ctrl
                     .reencode_passes
@@ -5059,7 +5168,11 @@ impl RealH264Encoder {
                                 cnt += 1;
                             }
                         }
-                        if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128u8 }
+                        if cnt > 0 {
+                            ((sum + cnt / 2) / cnt) as u8
+                        } else {
+                            128u8
+                        }
                     };
                     for dy in 0..16 {
                         let py = (by + dy).min(h - 1);
@@ -5132,7 +5245,11 @@ impl RealH264Encoder {
                                 cnt += 1;
                             }
                         }
-                        if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128u8 }
+                        if cnt > 0 {
+                            ((sum + cnt / 2) / cnt) as u8
+                        } else {
+                            128u8
+                        }
                     };
                     for dy in 0..16 {
                         let py = (by + dy).min(h - 1);
@@ -5179,7 +5296,8 @@ impl RealH264Encoder {
         self.poc_base = self.display_index;
         self.frame_count = self.frame_count.wrapping_add(1);
         self.frames_since_idr = 1;
-        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        self.rate_ctrl
+            .update_after_frame((avcc_sample.len() as u64) * 8);
         let composition_offset_frames = self.composition_offset();
         self.pictures_coded = self.pictures_coded.wrapping_add(1);
 
@@ -5302,7 +5420,8 @@ impl RealH264Encoder {
         self.poc_base = self.display_index;
         self.frame_count = self.frame_count.wrapping_add(1);
         self.frames_since_idr = 1;
-        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        self.rate_ctrl
+            .update_after_frame((avcc_sample.len() as u64) * 8);
         let composition_offset_frames = self.composition_offset();
         self.pictures_coded = self.pictures_coded.wrapping_add(1);
 
@@ -5688,11 +5807,29 @@ impl RealH264Encoder {
                         let keep_ac = tier == IntraCeilingTier::SingleSliceFull;
                         let (u_dc_nz, u_ac_nz, u_dc_q, u_ac_q) =
                             transform_quant_recon_chroma_8x8_mode(
-                                su, &pred_u, &mut recon_u, pcw, pch, mbx, mby, qpc, true, keep_ac,
+                                su,
+                                &pred_u,
+                                &mut recon_u,
+                                pcw,
+                                pch,
+                                mbx,
+                                mby,
+                                qpc,
+                                true,
+                                keep_ac,
                             );
                         let (v_dc_nz, v_ac_nz, v_dc_q, v_ac_q) =
                             transform_quant_recon_chroma_8x8_mode(
-                                sv, &pred_v, &mut recon_v, pcw, pch, mbx, mby, qpc, true, keep_ac,
+                                sv,
+                                &pred_v,
+                                &mut recon_v,
+                                pcw,
+                                pch,
+                                mbx,
+                                mby,
+                                qpc,
+                                true,
+                                keep_ac,
                             );
                         let cbp_c: u8 = if u_ac_nz || v_ac_nz {
                             2
@@ -5714,7 +5851,14 @@ impl RealH264Encoder {
                             recon_u[row..row + 8].copy_from_slice(&pred_u[dy * 8..dy * 8 + 8]);
                             recon_v[row..row + 8].copy_from_slice(&pred_v[dy * 8..dy * 8 + 8]);
                         }
-                        (0u8, 0u8, [0i32; 4], [0i32; 4], [[0i32; 15]; 4], [[0i32; 15]; 4])
+                        (
+                            0u8,
+                            0u8,
+                            [0i32; 4],
+                            [0i32; 4],
+                            [[0i32; 15]; 4],
+                            [[0i32; 15]; 4],
+                        )
                     }
                 };
 
@@ -5849,8 +5993,7 @@ impl RealH264Encoder {
                             let bx4 = mbx * 4 + blk_x;
                             let by4 = mby * 4 + blk_y;
                             let nc = compute_nc(&nz_luma, w4, bx4, by4);
-                            let tc =
-                                write_cavlc_block(&mut bw, nc, &ac_blocks[blk_y * 4 + blk_x]);
+                            let tc = write_cavlc_block(&mut bw, nc, &ac_blocks[blk_y * 4 + blk_x]);
                             nz_luma[by4 * w4 + bx4] = tc as u8;
                         }
                     } else {
@@ -6247,16 +6390,13 @@ impl RealH264Encoder {
                 .set_crf_frame_metrics(spatial_var, temporal_mad, is_idr);
         }
 
-        let max_kbps = self
-            .rate_ctrl
-            .max_bitrate_kbps
-            .filter(|&m| {
-                m > 0
-                    && !matches!(
-                        self.rate_ctrl.mode,
-                        RateControlMode::Cqp { .. } | RateControlMode::Lossless
-                    )
-            });
+        let max_kbps = self.rate_ctrl.max_bitrate_kbps.filter(|&m| {
+            m > 0
+                && !matches!(
+                    self.rate_ctrl.mode,
+                    RateControlMode::Cqp { .. } | RateControlMode::Lossless
+                )
+        });
 
         let Some(cap_kbps) = max_kbps else {
             return self.encode_picture_slice_once(topo, y, u, v, pts_us, kind, is_idr);
@@ -6357,7 +6497,8 @@ impl RealH264Encoder {
         };
         match result {
             Ok(frame) => {
-                self.multipass_stats.peak_window_bitrate_kbps = self.rate_ctrl.peak_1s_bitrate_kbps();
+                self.multipass_stats.peak_window_bitrate_kbps =
+                    self.rate_ctrl.peak_1s_bitrate_kbps();
                 Ok(frame)
             }
             Err(error) => {
@@ -6505,7 +6646,9 @@ impl RealH264Encoder {
         let max_bits = self.rate_ctrl.picture_budget(is_idr);
         let spatial_c = measure_spatial_complexity(y, self.width, self.height, 2);
         let temporal_mad = self.compute_temporal_mad(y);
-        let mut qp = self.rate_ctrl.select_qp_for_picture(is_idr, spatial_c, temporal_mad);
+        let mut qp = self
+            .rate_ctrl
+            .select_qp_for_picture(is_idr, spatial_c, temporal_mad);
         let nal_header: u8 = if is_idr {
             0x65
         } else if kind == PictureKind::Anchor {
@@ -6517,19 +6660,36 @@ impl RealH264Encoder {
         let poc_lsb = (self.poc_lsb() & 0xFF) as u32;
         let saved_idr_pic_id = self.idr_pic_id;
 
-        let (mut avcc_sample, mut next_recon_y, mut next_recon_u, mut next_recon_v, skipped_mbs, intra_mbs, inter_mbs, num_slices);
+        let (
+            mut avcc_sample,
+            mut next_recon_y,
+            mut next_recon_u,
+            mut next_recon_v,
+            skipped_mbs,
+            intra_mbs,
+            inter_mbs,
+            num_slices,
+        );
         let mut attempt = 0u8;
         loop {
             self.idr_pic_id = saved_idr_pic_id;
             let res = self.encode_picture_slice_parallel_cabac_at_qp(
-                topo, y, u, v, kind, is_idr, qp, attempt > 0,
+                topo,
+                y,
+                u,
+                v,
+                kind,
+                is_idr,
+                qp,
+                attempt > 0,
             );
             let coded_bits = (res.0.len() as u64) * 8;
             if let Some(limit_bits) = max_bits {
                 if coded_bits > limit_bits {
                     self.multipass_stats.max_bitrate_clamps += 1;
                     if qp < 51 {
-                        self.rate_ctrl.reencode_passes = self.rate_ctrl.reencode_passes.saturating_add(1);
+                        self.rate_ctrl.reencode_passes =
+                            self.rate_ctrl.reencode_passes.saturating_add(1);
                         let ratio = (coded_bits as f64) / (limit_bits.max(1) as f64);
                         let jump = if attempt >= 6 {
                             51 - qp
@@ -6546,8 +6706,15 @@ impl RealH264Encoder {
                     if is_idr {
                         let (min_sample, min_y, min_u, min_v) = self
                             .enforce_idr_hard_ceiling(
-                                y, u, v, 51, saved_idr_pic_id % 65535, poc_lsb,
-                                limit_bits, res.7 > 1 && self.config.use_cabac, coded_bits,
+                                y,
+                                u,
+                                v,
+                                51,
+                                saved_idr_pic_id % 65535,
+                                poc_lsb,
+                                limit_bits,
+                                res.7 > 1 && self.config.use_cabac,
+                                coded_bits,
                             )
                             .filter(|(sample, ..)| sample.len() as u64 * 8 <= limit_bits)
                             .unwrap_or_else(|| {
@@ -6644,7 +6811,11 @@ impl RealH264Encoder {
             std::mem::swap(&mut self.recon_u, &mut next_recon_u);
             std::mem::swap(&mut self.recon_v, &mut next_recon_v);
             self.has_ref = true;
-            self.frame_num = if is_idr { 1 } else { (self.frame_num + 1) & 0x0F };
+            self.frame_num = if is_idr {
+                1
+            } else {
+                (self.frame_num + 1) & 0x0F
+            };
             if is_idr {
                 self.poc_base = self.display_index;
             }
@@ -6694,7 +6865,16 @@ impl RealH264Encoder {
         is_idr: bool,
         qp: u8,
         retry: bool,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, usize, usize) {
+    ) -> (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) {
         let qp_delta = i32::from(qp) - 26;
         let w = self.width;
         let h = self.height;
@@ -6711,18 +6891,23 @@ impl RealH264Encoder {
         {
             vec![qp; mb_w * mb_h]
         } else {
-            compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
+            compute_frame_vaq_qps(
+                y,
+                w,
+                h,
+                mb_w,
+                mb_h,
+                qp,
+                self.rate_ctrl.qp_min,
+                &self.rate_ctrl,
+            )
         };
         // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
         // prediction, motion-vector prediction, and CABAC probability adaptation
         // stay intact while still saturating CPU cores on 1080p (8 slices) and
         // 4K (10-12 slices). During strict peak-bitrate clamping, collapse to a
         // single slice to eliminate per-slice header and CABAC reset overhead.
-        let num_slices = if retry {
-            1
-        } else {
-            cabac_slices(topo, mb_h)
-        };
+        let num_slices = if retry { 1 } else { cabac_slices(topo, mb_h) };
         let base_rows = mb_h / num_slices;
         let extra_rows = mb_h % num_slices;
         let mut ranges = Vec::with_capacity(num_slices);
@@ -6733,10 +6918,9 @@ impl RealH264Encoder {
             next_row += rows;
         }
         let need_new = self.slice_scratch.len() < num_slices
-            || self
-                .slice_scratch
-                .first()
-                .map_or(true, |slot| slot.recon_y.len() != w * h || slot.nz_luma.len() != w4 * h4);
+            || self.slice_scratch.first().map_or(true, |slot| {
+                slot.recon_y.len() != w * h || slot.nz_luma.len() != w4 * h4
+            });
         if need_new {
             self.slice_scratch = (0..num_slices)
                 .map(|_| SliceScratch::new(w, h, mb_w, mb_h))
@@ -6770,58 +6954,58 @@ impl RealH264Encoder {
                 let (row_lo, row_hi) = ranges[slice_index];
                 let slot = unsafe { &mut *slots_ptr.offset(slice_index) };
                 {
-                        let mut bw = BitWriter::new();
-                        bw.write_ue((row_lo * mb_w) as u32);
-                        bw.write_ue(7); // slice_type = I (all I)
-                        bw.write_ue(0); // pic_parameter_set_id
-                        bw.write_bits(0, 4); // frame_num
-                        bw.write_ue(idr_pic_id); // idr_pic_id
-                        bw.write_bits(poc_lsb, 8); // pic_order_cnt_lsb
-                        bw.write_bit(false); // no_output_of_prior_pics_flag
-                        bw.write_bit(false); // long_term_reference_flag
-                        bw.write_se(qp_delta); // slice_qp_delta
-                        bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
-                        bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
-                        bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
-                        bw.write_cabac_align_one_bits();
-                        let mut cabac = CabacEncoder::new();
-                        let mut ctx = init_cabac_contexts(CabacSliceType::I, qp);
-                        let mut cur_qp = qp;
-                        for mby in row_lo..row_hi {
-                            for mbx in 0..mb_w {
-                                let mbi = mby * mb_w + mbx;
-                                let target_qp = vaq[mbi];
-                                encode_intra_16x16_mb_cabac(
-                                    &mut cabac,
-                                    &mut ctx,
-                                    &mut slot.st,
-                                    y,
-                                    u,
-                                    v,
-                                    &mut slot.recon_y,
-                                    &mut slot.recon_u,
-                                    &mut slot.recon_v,
-                                    &mut slot.nz_luma,
-                                    w,
-                                    h,
-                                    mb_w,
-                                    mbx,
-                                    mby,
-                                    target_qp,
-                                    &mut cur_qp,
-                                    false,
-                                );
-                                slot.mb_qps[mbi] = cur_qp;
-                                slot.mb_is_intra[mbi] = true;
-                                slot.intra += 1;
-                                let is_last = mby + 1 == row_hi && mbx + 1 == mb_w;
-                                cabac.encode_terminate(u8::from(is_last));
-                            }
+                    let mut bw = BitWriter::new();
+                    bw.write_ue((row_lo * mb_w) as u32);
+                    bw.write_ue(7); // slice_type = I (all I)
+                    bw.write_ue(0); // pic_parameter_set_id
+                    bw.write_bits(0, 4); // frame_num
+                    bw.write_ue(idr_pic_id); // idr_pic_id
+                    bw.write_bits(poc_lsb, 8); // pic_order_cnt_lsb
+                    bw.write_bit(false); // no_output_of_prior_pics_flag
+                    bw.write_bit(false); // long_term_reference_flag
+                    bw.write_se(qp_delta); // slice_qp_delta
+                    bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
+                    bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
+                    bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
+                    bw.write_cabac_align_one_bits();
+                    let mut cabac = CabacEncoder::new();
+                    let mut ctx = init_cabac_contexts(CabacSliceType::I, qp);
+                    let mut cur_qp = qp;
+                    for mby in row_lo..row_hi {
+                        for mbx in 0..mb_w {
+                            let mbi = mby * mb_w + mbx;
+                            let target_qp = vaq[mbi];
+                            encode_intra_16x16_mb_cabac(
+                                &mut cabac,
+                                &mut ctx,
+                                &mut slot.st,
+                                y,
+                                u,
+                                v,
+                                &mut slot.recon_y,
+                                &mut slot.recon_u,
+                                &mut slot.recon_v,
+                                &mut slot.nz_luma,
+                                w,
+                                h,
+                                mb_w,
+                                mbx,
+                                mby,
+                                target_qp,
+                                &mut cur_qp,
+                                false,
+                            );
+                            slot.mb_qps[mbi] = cur_qp;
+                            slot.mb_is_intra[mbi] = true;
+                            slot.intra += 1;
+                            let is_last = mby + 1 == row_hi && mbx + 1 == mb_w;
+                            cabac.encode_terminate(u8::from(is_last));
                         }
-                        for byte in cabac.into_bytes() {
-                            bw.write_bits(u32::from(byte), 8);
-                        }
-                        slot.nal = rbsp_to_ebsp(nal_header, &bw.into_bytes());
+                    }
+                    for byte in cabac.into_bytes() {
+                        bw.write_bits(u32::from(byte), 8);
+                    }
+                    slot.nal = rbsp_to_ebsp(nal_header, &bw.into_bytes());
                 }
             });
             self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
@@ -6840,262 +7024,245 @@ impl RealH264Encoder {
                 let (row_lo, row_hi) = ranges[slice_index];
                 let slot = unsafe { &mut *slots_ptr.offset(slice_index) };
                 {
-                        let mut bw = BitWriter::new();
-                        bw.write_ue((row_lo * mb_w) as u32); // first_mb_in_slice
-                        bw.write_ue(5); // slice_type = P (all P)
-                        bw.write_ue(0); // pic_parameter_set_id
-                        bw.write_bits(frame_num, 4); // frame_num
-                        bw.write_bits(poc_lsb, 8); // pic_order_cnt_lsb
-                        bw.write_bit(false); // num_ref_idx_active_override_flag = 0
-                        bw.write_bit(false); // ref_pic_list_modification_flag_l0
-                        if is_anchor {
-                            bw.write_bit(false); // adaptive_ref_pic_marking_mode_flag
-                        }
-                        bw.write_ue(0); // cabac_init_idc = 0
-                        bw.write_se(qp_delta); // slice_qp_delta
-                        bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
-                        bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
-                        bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
-                        bw.write_cabac_align_one_bits();
-                        let mut cabac = CabacEncoder::new();
-                        let mut ctx = init_cabac_contexts(CabacSliceType::P, qp);
-                        let mut cur_qp = qp;
-                        let skip_thresh = u32::from(qp) * 12;
-                        for mby in row_lo..row_hi {
-                            for mbx in 0..mb_w {
-                                let mbi = mby * mb_w + mbx;
-                                let (mvp_x, mvp_y) = predict_mv_16x16_ref(
-                                    &slot.mb_mvs,
-                                    &slot.mb_refs,
+                    let mut bw = BitWriter::new();
+                    bw.write_ue((row_lo * mb_w) as u32); // first_mb_in_slice
+                    bw.write_ue(5); // slice_type = P (all P)
+                    bw.write_ue(0); // pic_parameter_set_id
+                    bw.write_bits(frame_num, 4); // frame_num
+                    bw.write_bits(poc_lsb, 8); // pic_order_cnt_lsb
+                    bw.write_bit(false); // num_ref_idx_active_override_flag = 0
+                    bw.write_bit(false); // ref_pic_list_modification_flag_l0
+                    if is_anchor {
+                        bw.write_bit(false); // adaptive_ref_pic_marking_mode_flag
+                    }
+                    bw.write_ue(0); // cabac_init_idc = 0
+                    bw.write_se(qp_delta); // slice_qp_delta
+                    bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
+                    bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
+                    bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
+                    bw.write_cabac_align_one_bits();
+                    let mut cabac = CabacEncoder::new();
+                    let mut ctx = init_cabac_contexts(CabacSliceType::P, qp);
+                    let mut cur_qp = qp;
+                    let skip_thresh = u32::from(qp) * 12;
+                    for mby in row_lo..row_hi {
+                        for mbx in 0..mb_w {
+                            let mbi = mby * mb_w + mbx;
+                            let (mvp_x, mvp_y) = predict_mv_16x16_ref(
+                                &slot.mb_mvs,
+                                &slot.mb_refs,
+                                mb_w,
+                                mbx,
+                                mby,
+                                0,
+                                row_lo,
+                            );
+                            let (skip_x, skip_y) = predict_skip_mv_ref(
+                                &slot.mb_mvs,
+                                &slot.mb_refs,
+                                mb_w,
+                                mbx,
+                                mby,
+                                row_lo,
+                            );
+                            let skip_sad = sad_at_mv(y, &hpel, w, h, mbx, mby, skip_x, skip_y);
+                            let mut skip_chroma = false;
+                            if skip_sad <= skip_thresh {
+                                skip_chroma = chroma_skip_ok(
+                                    u, v, ref_u, ref_v, w, h, mbx, mby, skip_x, skip_y, qp,
+                                );
+                            }
+                            let pre_skip = skip_sad <= skip_thresh && skip_chroma;
+                            let (mvx, mvy, sad) = if pre_skip {
+                                (skip_x, skip_y, skip_sad)
+                            } else {
+                                diamond_motion_search(y, &hpel, w, h, mbx, mby, mvp_x, mvp_y)
+                            };
+                            let can_skip = pre_skip
+                                || (mvx == skip_x
+                                    && mvy == skip_y
+                                    && sad <= skip_thresh
+                                    && skip_chroma);
+                            let left_not_skip =
+                                mbx > 0 && !slot.st.mb_skipped[slot.st.mb_idx(mbx - 1, mby)];
+                            let top_not_skip =
+                                mby > row_lo && !slot.st.mb_skipped[slot.st.mb_idx(mbx, mby - 1)];
+                            if can_skip {
+                                cabac.encode_mb_skip_flag(
+                                    &mut ctx,
+                                    CabacSliceType::P,
+                                    left_not_skip,
+                                    top_not_skip,
+                                    true,
+                                );
+                                slot.st.mark_skip(mbx, mby);
+                                copy_mb_from_ref(
+                                    ref_y,
+                                    ref_u,
+                                    ref_v,
+                                    &mut slot.recon_y,
+                                    &mut slot.recon_u,
+                                    &mut slot.recon_v,
+                                    w,
+                                    h,
+                                    mbx,
+                                    mby,
+                                    skip_x,
+                                    skip_y,
+                                );
+                                clear_mb_nz(
+                                    &mut slot.nz_luma,
+                                    &mut slot.nz_u,
+                                    &mut slot.nz_v,
                                     mb_w,
                                     mbx,
                                     mby,
-                                    0,
-                                    row_lo,
                                 );
-                                let (skip_x, skip_y) = predict_skip_mv_ref(
-                                    &slot.mb_mvs,
-                                    &slot.mb_refs,
-                                    mb_w,
-                                    mbx,
-                                    mby,
-                                    row_lo,
+                                slot.mb_mvs[mbi] = (skip_x, skip_y);
+                                slot.frame_mvs[mbi] = (skip_x, skip_y);
+                                slot.mb_refs[mbi] = 0;
+                                slot.mb_qps[mbi] = cur_qp;
+                                slot.mb_is_intra[mbi] = false;
+                                slot.mb_is_8x8[mbi] = false;
+                                slot.skipped += 1;
+                            } else {
+                                cabac.encode_mb_skip_flag(
+                                    &mut ctx,
+                                    CabacSliceType::P,
+                                    left_not_skip,
+                                    top_not_skip,
+                                    false,
                                 );
-                                let skip_sad = sad_at_mv(y, &hpel, w, h, mbx, mby, skip_x, skip_y);
-                                let mut skip_chroma = false;
-                                if skip_sad <= skip_thresh {
-                                    skip_chroma = chroma_skip_ok(
+                                let mut inter_pred_i = [0i32; 256];
+                                predict_luma_block_qpel(
+                                    ref_y,
+                                    w,
+                                    h,
+                                    mbx * 16,
+                                    mby * 16,
+                                    mvx,
+                                    mvy,
+                                    &mut inter_pred_i,
+                                );
+                                let inter_satd =
+                                    mb_satd_16x16_i32(y, w, h, mbx * 16, mby * 16, &inter_pred_i);
+                                let lambda_satd = (0.85_f64
+                                    * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0))
+                                .max(1.0) as u32;
+                                // Intra-in-P can only win when the inter residual is
+                                // above the gate. Stop at the first intra mode that
+                                // clears the decision instead of scoring every mode.
+                                let mut prefer_intra = false;
+                                if inter_satd > u32::from(qp) * 48 {
+                                    for mode in [2u8, 0, 1, 3] {
+                                        if (mode == 0 && mby == row_lo)
+                                            || (mode == 1 && mbx == 0)
+                                            || (mode == 3 && (mbx == 0 || mby == row_lo))
+                                        {
+                                            continue;
+                                        }
+                                        let ip = build_intra16_pred(
+                                            &slot.recon_y,
+                                            w,
+                                            h,
+                                            mbx,
+                                            mby,
+                                            u32::from(mode),
+                                            row_lo,
+                                        );
+                                        let isatd = mb_satd_16x16(y, w, h, mbx * 16, mby * 16, &ip);
+                                        if isatd + 12 * lambda_satd < inter_satd {
+                                            prefer_intra = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let target_qp = vaq[mbi];
+                                if prefer_intra {
+                                    encode_intra_16x16_mb_cabac(
+                                        &mut cabac,
+                                        &mut ctx,
+                                        &mut slot.st,
+                                        y,
                                         u,
                                         v,
-                                        ref_u,
-                                        ref_v,
+                                        &mut slot.recon_y,
+                                        &mut slot.recon_u,
+                                        &mut slot.recon_v,
+                                        &mut slot.nz_luma,
                                         w,
                                         h,
+                                        mb_w,
                                         mbx,
                                         mby,
-                                        skip_x,
-                                        skip_y,
-                                        qp,
-                                    );
-                                }
-                                let pre_skip = skip_sad <= skip_thresh && skip_chroma;
-                                let (mvx, mvy, sad) = if pre_skip {
-                                    (skip_x, skip_y, skip_sad)
-                                } else {
-                                    diamond_motion_search(y, &hpel, w, h, mbx, mby, mvp_x, mvp_y)
-                                };
-                                let can_skip = pre_skip
-                                    || (mvx == skip_x
-                                        && mvy == skip_y
-                                        && sad <= skip_thresh
-                                        && skip_chroma);
-                                let left_not_skip = mbx > 0
-                                    && !slot.st.mb_skipped[slot.st.mb_idx(mbx - 1, mby)];
-                                let top_not_skip = mby > row_lo
-                                    && !slot.st.mb_skipped[slot.st.mb_idx(mbx, mby - 1)];
-                                if can_skip {
-                                    cabac.encode_mb_skip_flag(
-                                        &mut ctx,
-                                        CabacSliceType::P,
-                                        left_not_skip,
-                                        top_not_skip,
+                                        target_qp,
+                                        &mut cur_qp,
                                         true,
                                     );
-                                    slot.st.mark_skip(mbx, mby);
-                                    copy_mb_from_ref(
+                                    slot.mb_refs[mbi] = -1;
+                                    slot.mb_qps[mbi] = cur_qp;
+                                    slot.mb_mvs[mbi] = (0, 0);
+                                    slot.frame_mvs[mbi] = (0, 0);
+                                    slot.mb_is_intra[mbi] = true;
+                                    slot.mb_is_8x8[mbi] = false;
+                                    slot.intra += 1;
+                                } else {
+                                    let left_ref_nz = mbx > 0
+                                        && !slot.st.mb_skipped[slot.st.mb_idx(mbx - 1, mby)]
+                                        && slot.mb_refs[mby * mb_w + mbx - 1] > 0;
+                                    let top_ref_nz = mby > row_lo
+                                        && !slot.st.mb_skipped[slot.st.mb_idx(mbx, mby - 1)]
+                                        && slot.mb_refs[(mby - 1) * mb_w + mbx] > 0;
+                                    let used_8x8 = encode_inter_16x16_mb_cabac(
+                                        &mut cabac,
+                                        &mut ctx,
+                                        &mut slot.st,
+                                        y,
+                                        u,
+                                        v,
                                         ref_y,
                                         ref_u,
                                         ref_v,
                                         &mut slot.recon_y,
                                         &mut slot.recon_u,
                                         &mut slot.recon_v,
+                                        &mut slot.nz_luma,
                                         w,
                                         h,
-                                        mbx,
-                                        mby,
-                                        skip_x,
-                                        skip_y,
-                                    );
-                                    clear_mb_nz(
-                                        &mut slot.nz_luma,
-                                        &mut slot.nz_u,
-                                        &mut slot.nz_v,
                                         mb_w,
                                         mbx,
                                         mby,
-                                    );
-                                    slot.mb_mvs[mbi] = (skip_x, skip_y);
-                                    slot.frame_mvs[mbi] = (skip_x, skip_y);
-                                    slot.mb_refs[mbi] = 0;
-                                    slot.mb_qps[mbi] = cur_qp;
-                                    slot.mb_is_intra[mbi] = false;
-                                    slot.mb_is_8x8[mbi] = false;
-                                    slot.skipped += 1;
-                                } else {
-                                    cabac.encode_mb_skip_flag(
-                                        &mut ctx,
-                                        CabacSliceType::P,
-                                        left_not_skip,
-                                        top_not_skip,
-                                        false,
-                                    );
-                                    let mut inter_pred_i = [0i32; 256];
-                                    predict_luma_block_qpel(
-                                        ref_y,
-                                        w,
-                                        h,
-                                        mbx * 16,
-                                        mby * 16,
                                         mvx,
                                         mvy,
-                                        &mut inter_pred_i,
+                                        mvp_x,
+                                        mvp_y,
+                                        target_qp,
+                                        &mut cur_qp,
+                                        false,
+                                        0,
+                                        left_ref_nz,
+                                        top_ref_nz,
+                                        false,
+                                        0,
+                                        Some(&inter_pred_i),
                                     );
-                                    let inter_satd = mb_satd_16x16_i32(
-                                        y,
-                                        w,
-                                        h,
-                                        mbx * 16,
-                                        mby * 16,
-                                        &inter_pred_i,
-                                    );
-                                    let lambda_satd = (0.85_f64
-                                        * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0))
-                                        .max(1.0) as u32;
-                                    // Intra-in-P can only win when the inter residual is
-                                    // above the gate. Stop at the first intra mode that
-                                    // clears the decision instead of scoring every mode.
-                                    let mut prefer_intra = false;
-                                    if inter_satd > u32::from(qp) * 48 {
-                                        for mode in [2u8, 0, 1, 3] {
-                                            if (mode == 0 && mby == row_lo)
-                                                || (mode == 1 && mbx == 0)
-                                                || (mode == 3 && (mbx == 0 || mby == row_lo))
-                                            {
-                                                continue;
-                                            }
-                                            let ip = build_intra16_pred(
-                                                &slot.recon_y,
-                                                w,
-                                                h,
-                                                mbx,
-                                                mby,
-                                                u32::from(mode),
-                                                row_lo,
-                                            );
-                                            let isatd =
-                                                mb_satd_16x16(y, w, h, mbx * 16, mby * 16, &ip);
-                                            if isatd + 12 * lambda_satd < inter_satd {
-                                                prefer_intra = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    let target_qp = vaq[mbi];
-                                    if prefer_intra {
-                                        encode_intra_16x16_mb_cabac(
-                                            &mut cabac,
-                                            &mut ctx,
-                                            &mut slot.st,
-                                            y,
-                                            u,
-                                            v,
-                                            &mut slot.recon_y,
-                                            &mut slot.recon_u,
-                                            &mut slot.recon_v,
-                                            &mut slot.nz_luma,
-                                            w,
-                                            h,
-                                            mb_w,
-                                            mbx,
-                                            mby,
-                                            target_qp,
-                                            &mut cur_qp,
-                                            true,
-                                        );
-                                        slot.mb_refs[mbi] = -1;
-                                        slot.mb_qps[mbi] = cur_qp;
-                                        slot.mb_mvs[mbi] = (0, 0);
-                                        slot.frame_mvs[mbi] = (0, 0);
-                                        slot.mb_is_intra[mbi] = true;
-                                        slot.mb_is_8x8[mbi] = false;
-                                        slot.intra += 1;
-                                    } else {
-                                        let left_ref_nz = mbx > 0
-                                            && !slot.st.mb_skipped[slot.st.mb_idx(mbx - 1, mby)]
-                                            && slot.mb_refs[mby * mb_w + mbx - 1] > 0;
-                                        let top_ref_nz = mby > row_lo
-                                            && !slot.st.mb_skipped[slot.st.mb_idx(mbx, mby - 1)]
-                                            && slot.mb_refs[(mby - 1) * mb_w + mbx] > 0;
-                                        let used_8x8 = encode_inter_16x16_mb_cabac(
-                                            &mut cabac,
-                                            &mut ctx,
-                                            &mut slot.st,
-                                            y,
-                                            u,
-                                            v,
-                                            ref_y,
-                                            ref_u,
-                                            ref_v,
-                                            &mut slot.recon_y,
-                                            &mut slot.recon_u,
-                                            &mut slot.recon_v,
-                                            &mut slot.nz_luma,
-                                            w,
-                                            h,
-                                            mb_w,
-                                            mbx,
-                                            mby,
-                                            mvx,
-                                            mvy,
-                                            mvp_x,
-                                            mvp_y,
-                                            target_qp,
-                                            &mut cur_qp,
-                                            false,
-                                            0,
-                                            left_ref_nz,
-                                            top_ref_nz,
-                                            false,
-                                            0,
-                                            Some(&inter_pred_i),
-                                        );
-                                        slot.mb_refs[mbi] = 0;
-                                        slot.mb_qps[mbi] = cur_qp;
-                                        slot.mb_is_8x8[mbi] = used_8x8;
-                                        slot.mb_is_intra[mbi] = false;
-                                        slot.mb_mvs[mbi] = (mvx, mvy);
-                                        slot.frame_mvs[mbi] = (mvx, mvy);
-                                        slot.inter += 1;
-                                    }
+                                    slot.mb_refs[mbi] = 0;
+                                    slot.mb_qps[mbi] = cur_qp;
+                                    slot.mb_is_8x8[mbi] = used_8x8;
+                                    slot.mb_is_intra[mbi] = false;
+                                    slot.mb_mvs[mbi] = (mvx, mvy);
+                                    slot.frame_mvs[mbi] = (mvx, mvy);
+                                    slot.inter += 1;
                                 }
-                                let is_last = mby + 1 == row_hi && mbx + 1 == mb_w;
-                                cabac.encode_terminate(u8::from(is_last));
                             }
+                            let is_last = mby + 1 == row_hi && mbx + 1 == mb_w;
+                            cabac.encode_terminate(u8::from(is_last));
                         }
-                        for byte in cabac.into_bytes() {
-                            bw.write_bits(u32::from(byte), 8);
-                        }
-                        slot.nal = rbsp_to_ebsp(nal_header, &bw.into_bytes());
+                    }
+                    for byte in cabac.into_bytes() {
+                        bw.write_bits(u32::from(byte), 8);
+                    }
+                    slot.nal = rbsp_to_ebsp(nal_header, &bw.into_bytes());
                 }
             });
             self.hpel_cache = hpel;
@@ -7129,10 +7296,8 @@ impl RealH264Encoder {
             let cy0 = row_lo * 8;
             let cy1 = (row_hi * 8).min(ch);
             if cy0 < cy1 {
-                next_recon_u[cy0 * cw..cy1 * cw]
-                    .copy_from_slice(&slot.recon_u[cy0 * cw..cy1 * cw]);
-                next_recon_v[cy0 * cw..cy1 * cw]
-                    .copy_from_slice(&slot.recon_v[cy0 * cw..cy1 * cw]);
+                next_recon_u[cy0 * cw..cy1 * cw].copy_from_slice(&slot.recon_u[cy0 * cw..cy1 * cw]);
+                next_recon_v[cy0 * cw..cy1 * cw].copy_from_slice(&slot.recon_v[cy0 * cw..cy1 * cw]);
             }
             for mby in row_lo..row_hi {
                 for mbx in 0..mb_w {
@@ -7206,7 +7371,9 @@ impl RealH264Encoder {
         let max_bits = self.rate_ctrl.picture_budget(is_idr);
         let spatial_c = measure_spatial_complexity(y, self.width, self.height, 2);
         let temporal_mad = self.compute_temporal_mad(y);
-        let mut qp = self.rate_ctrl.select_qp_for_picture(is_idr, spatial_c, temporal_mad);
+        let mut qp = self
+            .rate_ctrl
+            .select_qp_for_picture(is_idr, spatial_c, temporal_mad);
         let nal_header = if is_idr {
             0x65
         } else if kind == PictureKind::Anchor {
@@ -7218,17 +7385,36 @@ impl RealH264Encoder {
         let poc_lsb = (self.poc_lsb() & 0xFF) as u32;
         let saved_idr_pic_id = self.idr_pic_id;
 
-        let (mut avcc_sample, next_recon_y, next_recon_u, next_recon_v, skipped_mbs, intra_mbs, inter_mbs, used_threads);
+        let (
+            mut avcc_sample,
+            next_recon_y,
+            next_recon_u,
+            next_recon_v,
+            skipped_mbs,
+            intra_mbs,
+            inter_mbs,
+            used_threads,
+        );
         let mut attempt = 0u8;
         loop {
             self.idr_pic_id = saved_idr_pic_id;
-            let res = self.encode_picture_slice_serial_at_qp(topo, y, u, v, kind, is_idr, qp, attempt > 0);
+            let res = self.encode_picture_slice_serial_at_qp(
+                topo,
+                y,
+                u,
+                v,
+                kind,
+                is_idr,
+                qp,
+                attempt > 0,
+            );
             let coded_bits = (res.0.len() as u64) * 8;
             if let Some(limit_bits) = max_bits {
                 if coded_bits > limit_bits {
                     self.multipass_stats.max_bitrate_clamps += 1;
                     if qp < 51 {
-                        self.rate_ctrl.reencode_passes = self.rate_ctrl.reencode_passes.saturating_add(1);
+                        self.rate_ctrl.reencode_passes =
+                            self.rate_ctrl.reencode_passes.saturating_add(1);
                         let ratio = (coded_bits as f64) / (limit_bits.max(1) as f64);
                         let jump = if attempt >= 6 {
                             51 - qp
@@ -7242,8 +7428,15 @@ impl RealH264Encoder {
                     if is_idr {
                         let (min_sample, min_y, min_u, min_v) = self
                             .enforce_idr_hard_ceiling(
-                                y, u, v, 51, saved_idr_pic_id % 65535, poc_lsb,
-                                limit_bits, res.7 > 1 && self.config.use_cabac, coded_bits,
+                                y,
+                                u,
+                                v,
+                                51,
+                                saved_idr_pic_id % 65535,
+                                poc_lsb,
+                                limit_bits,
+                                res.7 > 1 && self.config.use_cabac,
+                                coded_bits,
                             )
                             .filter(|(sample, ..)| sample.len() as u64 * 8 <= limit_bits)
                             .unwrap_or_else(|| {
@@ -7329,7 +7522,11 @@ impl RealH264Encoder {
             self.recon_u = next_recon_u;
             self.recon_v = next_recon_v;
             self.has_ref = true;
-            self.frame_num = if is_idr { 1 } else { (self.frame_num + 1) & 0x0F };
+            self.frame_num = if is_idr {
+                1
+            } else {
+                (self.frame_num + 1) & 0x0F
+            };
             if is_idr {
                 self.poc_base = self.display_index;
             }
@@ -7380,7 +7577,16 @@ impl RealH264Encoder {
         is_idr: bool,
         qp: u8,
         retry: bool,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, usize, usize) {
+    ) -> (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) {
         let qp_delta = i32::from(qp) - 26;
 
         let mut bw = BitWriter::new();
@@ -7406,7 +7612,16 @@ impl RealH264Encoder {
         {
             vec![qp; self.mb_w * self.mb_h]
         } else {
-            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
+            compute_frame_vaq_qps(
+                y,
+                self.width,
+                self.height,
+                self.mb_w,
+                self.mb_h,
+                qp,
+                self.rate_ctrl.qp_min,
+                &self.rate_ctrl,
+            )
         };
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
 
@@ -7521,7 +7736,7 @@ impl RealH264Encoder {
                 && kind == PictureKind::Anchor;
             if multi_ref {
                 bw.write_bit(true); // num_ref_idx_active_override_flag = 1
-                bw.write_ue(1);     // num_ref_idx_l0_active_minus1 = 1 (2 active L0 refs)
+                bw.write_ue(1); // num_ref_idx_l0_active_minus1 = 1 (2 active L0 refs)
             } else {
                 bw.write_bit(false); // num_ref_idx_active_override_flag = 0
             }
@@ -7555,7 +7770,8 @@ impl RealH264Encoder {
                 std::thread::scope(|sc| {
                     for (chunk_idx, chunk) in out.chunks_mut(rows_per_chunk * mb_w).enumerate() {
                         let start_row = chunk_idx * rows_per_chunk;
-                        let mvs_slice = &mvs[start_row * mb_w..(start_row * mb_w + chunk.len()).min(mvs.len())];
+                        let mvs_slice =
+                            &mvs[start_row * mb_w..(start_row * mb_w + chunk.len()).min(mvs.len())];
                         sc.spawn(move || {
                             for (local_i, slot) in chunk.iter_mut().enumerate() {
                                 let (_, _, sad0) = mvs_slice[local_i];
@@ -7584,24 +7800,53 @@ impl RealH264Encoder {
                 let total_mbs = self.mb_w * self.mb_h;
                 for (idx, &(mvx, mvy, sad)) in mvs.iter().enumerate() {
                     let (mbx, mby) = mb_coords[idx];
-                    let (mvp_x, mvp_y) = predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
-                    let (skip_x, skip_y) = predict_skip_mv_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0);
+                    let (mvp_x, mvp_y) =
+                        predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
+                    let (skip_x, skip_y) =
+                        predict_skip_mv_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0);
                     let skip_thresh = u32::from(qp) * 10;
                     let can_skip = mvx == skip_x
                         && mvy == skip_y
                         && sad <= skip_thresh
-                        && chroma_skip_ok(u, v, &self.recon_u, &self.recon_v, self.width, self.height, mbx, mby, skip_x, skip_y, qp);
+                        && chroma_skip_ok(
+                            u,
+                            v,
+                            &self.recon_u,
+                            &self.recon_v,
+                            self.width,
+                            self.height,
+                            mbx,
+                            mby,
+                            skip_x,
+                            skip_y,
+                            qp,
+                        );
 
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
 
                     if can_skip {
-                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, true);
+                        cabac.encode_mb_skip_flag(
+                            &mut ctx,
+                            CabacSliceType::P,
+                            left_not_skip,
+                            top_not_skip,
+                            true,
+                        );
                         st.mark_skip(mbx, mby);
                         copy_mb_from_ref(
-                            &self.recon_y, &self.recon_u, &self.recon_v,
-                            &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
-                            self.width, self.height, mbx, mby, skip_x, skip_y,
+                            &self.recon_y,
+                            &self.recon_u,
+                            &self.recon_v,
+                            &mut next_recon_y,
+                            &mut next_recon_u,
+                            &mut next_recon_v,
+                            self.width,
+                            self.height,
+                            mbx,
+                            mby,
+                            skip_x,
+                            skip_y,
                         );
                         clear_mb_nz(&mut nz_luma, &mut nz_u, &mut nz_v, self.mb_w, mbx, mby);
                         mb_mvs[idx] = (skip_x, skip_y);
@@ -7610,36 +7855,85 @@ impl RealH264Encoder {
                         mb_qps[idx] = cur_qp;
                         skipped_mbs += 1;
                     } else {
-                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, false);
+                        cabac.encode_mb_skip_flag(
+                            &mut ctx,
+                            CabacSliceType::P,
+                            left_not_skip,
+                            top_not_skip,
+                            false,
+                        );
                         // RDO Intra-in-P: evaluate all available I_16x16 modes (V, H, DC, Plane) with SATD
                         let mut best_intra_satd = u32::MAX;
                         for mode in [2u8, 0, 1, 3] {
-                            if (mode == 0 && mby == 0) || (mode == 1 && mbx == 0) || (mode == 3 && (mbx == 0 || mby == 0)) {
+                            if (mode == 0 && mby == 0)
+                                || (mode == 1 && mbx == 0)
+                                || (mode == 3 && (mbx == 0 || mby == 0))
+                            {
                                 continue;
                             }
-                            let ip = build_intra16_pred(&next_recon_y, self.width, self.height, mbx, mby, u32::from(mode), 0);
-                            let isatd = mb_satd_16x16(y, self.width, self.height, mbx * 16, mby * 16, &ip);
+                            let ip = build_intra16_pred(
+                                &next_recon_y,
+                                self.width,
+                                self.height,
+                                mbx,
+                                mby,
+                                u32::from(mode),
+                                0,
+                            );
+                            let isatd =
+                                mb_satd_16x16(y, self.width, self.height, mbx * 16, mby * 16, &ip);
                             if isatd < best_intra_satd {
                                 best_intra_satd = isatd;
                             }
                         }
                         let mut inter_pred_i = [0i32; 256];
-                        predict_luma_block_qpel(&self.recon_y, self.width, self.height, mbx * 16, mby * 16, mvx, mvy, &mut inter_pred_i);
+                        predict_luma_block_qpel(
+                            &self.recon_y,
+                            self.width,
+                            self.height,
+                            mbx * 16,
+                            mby * 16,
+                            mvx,
+                            mvy,
+                            &mut inter_pred_i,
+                        );
                         let mut inter_pred_mb = [0u8; 256];
                         for i in 0..256 {
                             inter_pred_mb[i] = inter_pred_i[i] as u8;
                         }
-                        let inter_satd = mb_satd_16x16(y, self.width, self.height, mbx * 16, mby * 16, &inter_pred_mb);
-                        let lambda_satd = (0.85_f64 * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0)).max(1.0) as u32;
-                        let prefer_intra = best_intra_satd + 12 * lambda_satd < inter_satd && inter_satd > u32::from(qp) * 48;
+                        let inter_satd = mb_satd_16x16(
+                            y,
+                            self.width,
+                            self.height,
+                            mbx * 16,
+                            mby * 16,
+                            &inter_pred_mb,
+                        );
+                        let lambda_satd =
+                            (0.85_f64 * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0)).max(1.0) as u32;
+                        let prefer_intra = best_intra_satd + 12 * lambda_satd < inter_satd
+                            && inter_satd > u32::from(qp) * 48;
                         if prefer_intra {
                             let target_qp = frame_vaq_qps[mby * self.mb_w + mbx];
                             encode_intra_16x16_mb_cabac(
-                                &mut cabac, &mut ctx, &mut st,
-                                y, u, v,
-                                &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
+                                &mut cabac,
+                                &mut ctx,
+                                &mut st,
+                                y,
+                                u,
+                                v,
+                                &mut next_recon_y,
+                                &mut next_recon_u,
+                                &mut next_recon_v,
                                 &mut nz_luma,
-                                self.width, self.height, self.mb_w, mbx, mby, target_qp, &mut cur_qp, true,
+                                self.width,
+                                self.height,
+                                self.mb_w,
+                                mbx,
+                                mby,
+                                target_qp,
+                                &mut cur_qp,
+                                true,
                             );
                             mb_refs[idx] = -1;
                             mb_qps[idx] = cur_qp;
@@ -7654,7 +7948,9 @@ impl RealH264Encoder {
                             let mut c_mvpx = mvp_x;
                             let mut c_mvpy = mvp_y;
                             if multi_ref && sad > u32::from(qp) * 16 {
-                                let (mvp1_x, mvp1_y) = predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
+                                let (mvp1_x, mvp1_y) = predict_mv_16x16_ref(
+                                    &mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0,
+                                );
                                 let (r1x, r1y, r1_sad) = ref1_mvs[idx];
                                 if r1_sad + 3 * lambda_satd < sad {
                                     chosen_ref = 1;
@@ -7664,23 +7960,53 @@ impl RealH264Encoder {
                                     c_mvpy = mvp1_y;
                                 }
                             }
-                            let left_ref_nz = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && mb_refs[mby * self.mb_w + mbx - 1] > 0;
-                            let top_ref_nz = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && mb_refs[(mby - 1) * self.mb_w + mbx] > 0;
+                            let left_ref_nz = mbx > 0
+                                && !st.mb_skipped[st.mb_idx(mbx - 1, mby)]
+                                && mb_refs[mby * self.mb_w + mbx - 1] > 0;
+                            let top_ref_nz = mby > 0
+                                && !st.mb_skipped[st.mb_idx(mbx, mby - 1)]
+                                && mb_refs[(mby - 1) * self.mb_w + mbx] > 0;
                             let (ry_ref, ru_ref, rv_ref) = if chosen_ref == 1 {
-                                (&self.prev_recon_y[..], &self.prev_recon_u[..], &self.prev_recon_v[..])
+                                (
+                                    &self.prev_recon_y[..],
+                                    &self.prev_recon_u[..],
+                                    &self.prev_recon_v[..],
+                                )
                             } else {
                                 (&self.recon_y[..], &self.recon_u[..], &self.recon_v[..])
                             };
                             let used_8x8 = encode_inter_16x16_mb_cabac(
-                                &mut cabac, &mut ctx, &mut st,
-                                y, u, v,
-                                ry_ref, ru_ref, rv_ref,
-                                &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
+                                &mut cabac,
+                                &mut ctx,
+                                &mut st,
+                                y,
+                                u,
+                                v,
+                                ry_ref,
+                                ru_ref,
+                                rv_ref,
+                                &mut next_recon_y,
+                                &mut next_recon_u,
+                                &mut next_recon_v,
                                 &mut nz_luma,
-                                self.width, self.height, self.mb_w, mbx, mby,
-                                c_mvx, c_mvy, c_mvpx, c_mvpy, target_qp, &mut cur_qp,
-                                multi_ref, chosen_ref, left_ref_nz, top_ref_nz,
-                                false, 0, None,
+                                self.width,
+                                self.height,
+                                self.mb_w,
+                                mbx,
+                                mby,
+                                c_mvx,
+                                c_mvy,
+                                c_mvpx,
+                                c_mvpy,
+                                target_qp,
+                                &mut cur_qp,
+                                multi_ref,
+                                chosen_ref,
+                                left_ref_nz,
+                                top_ref_nz,
+                                false,
+                                0,
+                                None,
                             );
                             mb_refs[idx] = chosen_ref as i8;
                             mb_qps[idx] = cur_qp;
@@ -7696,134 +8022,143 @@ impl RealH264Encoder {
                     bw.write_bits(u32::from(byte), 8);
                 }
             } else {
-            let mut skip_run = 0u32;
+                let mut skip_run = 0u32;
 
+                for (idx, &(mvx, mvy, sad)) in mvs.iter().enumerate() {
+                    let (mbx, mby) = mb_coords[idx];
+                    let (mvp_x, mvp_y) =
+                        predict_mv_16x16(&mb_mvs, &mb_is_intra, self.mb_w, mbx, mby);
+                    let (skip_x, skip_y) =
+                        predict_skip_mv(&mb_mvs, &mb_is_intra, self.mb_w, mbx, mby);
+                    let skip_thresh = u32::from(qp) * 10;
 
-            for (idx, &(mvx, mvy, sad)) in mvs.iter().enumerate() {
-                let (mbx, mby) = mb_coords[idx];
-                let (mvp_x, mvp_y) = predict_mv_16x16(&mb_mvs, &mb_is_intra, self.mb_w, mbx, mby);
-                let (skip_x, skip_y) = predict_skip_mv(&mb_mvs, &mb_is_intra, self.mb_w, mbx, mby);
-                let skip_thresh = u32::from(qp) * 10;
-
-                // Emit P_Skip when skip_mv matches quarter-pel MV and residual is negligible
-                let can_skip = skip_x == mvx
-                    && skip_y == mvy
-                    && sad <= skip_thresh
-                    && chroma_skip_ok(
-                        u,
-                        v,
-                        &self.recon_u,
-                        &self.recon_v,
-                        self.width,
-                        self.height,
-                        mbx,
-                        mby,
-                        mvx,
-                        mvy,
-                        qp,
-                    );
-
-                if can_skip {
-                    copy_mb_from_ref(
-                        &self.recon_y,
-                        &self.recon_u,
-                        &self.recon_v,
-                        &mut next_recon_y,
-                        &mut next_recon_u,
-                        &mut next_recon_v,
-                        self.width,
-                        self.height,
-                        mbx,
-                        mby,
-                        mvx,
-                        mvy,
-                    );
-                    mb_mvs[idx] = (skip_x, skip_y);
-                    clear_mb_nz(&mut nz_luma, &mut nz_u, &mut nz_v, self.mb_w, mbx, mby);
-                    skip_run += 1;
-                    skipped_mbs += 1;
-                } else {
-                    bw.write_ue(skip_run);
-                    skip_run = 0;
-                    // RDO Intra-in-P check: on scene cuts/occlusions, Intra 16x16 beats Inter
-                    let intra_var_sad = {
-                        let mut sum = 0u32;
-                        let mut cnt = 0u32;
-                        let bx0 = mbx * 16;
-                        let by0 = mby * 16;
-                        if mby > 0 {
-                            for dx in 0..16 {
-                                sum += u32::from(next_recon_y[(by0 - 1) * w + (bx0 + dx).min(w - 1)]);
-                                cnt += 1;
-                            }
-                        }
-                        if mbx > 0 {
-                            for dy in 0..16 {
-                                sum += u32::from(next_recon_y[(by0 + dy).min(h - 1) * w + (bx0 - 1)]);
-                                cnt += 1;
-                            }
-                        }
-                        let dc = if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128u8 };
-                        mb_sad(y, w, h, bx0, by0, &[dc; 256])
-                    };
-                    if intra_var_sad + 384 < sad {
-                        encode_intra_16x16_mb(
-                            &mut bw,
-                            y,
+                    // Emit P_Skip when skip_mv matches quarter-pel MV and residual is negligible
+                    let can_skip = skip_x == mvx
+                        && skip_y == mvy
+                        && sad <= skip_thresh
+                        && chroma_skip_ok(
                             u,
                             v,
+                            &self.recon_u,
+                            &self.recon_v,
+                            self.width,
+                            self.height,
+                            mbx,
+                            mby,
+                            mvx,
+                            mvy,
+                            qp,
+                        );
+
+                    if can_skip {
+                        copy_mb_from_ref(
+                            &self.recon_y,
+                            &self.recon_u,
+                            &self.recon_v,
                             &mut next_recon_y,
                             &mut next_recon_u,
                             &mut next_recon_v,
-                            &mut nz_luma,
-                            &mut nz_u,
-                            &mut nz_v,
                             self.width,
                             self.height,
-                            self.mb_w,
                             mbx,
                             mby,
-                            qp,
-                            5,
+                            mvx,
+                            mvy,
                         );
-                        mb_mvs[idx] = (0, 0);
-                        mb_is_intra[idx] = true;
-                        intra_mbs += 1;
+                        mb_mvs[idx] = (skip_x, skip_y);
+                        clear_mb_nz(&mut nz_luma, &mut nz_u, &mut nz_v, self.mb_w, mbx, mby);
+                        skip_run += 1;
+                        skipped_mbs += 1;
                     } else {
-                    encode_inter_16x16_mb(
-                        &mut bw,
-                        y,
-                        u,
-                        v,
-                        &self.recon_y,
-                        &self.recon_u,
-                        &self.recon_v,
-                        &mut next_recon_y,
-                        &mut next_recon_u,
-                        &mut next_recon_v,
-                        &mut nz_luma,
-                        &mut nz_u,
-                        &mut nz_v,
-                        self.width,
-                        self.height,
-                        self.mb_w,
-                        mbx,
-                        mby,
-                        mvx,
-                        mvy,
-                        mvp_x,
-                        mvp_y,
-                        qp,
-                    );
-                    mb_mvs[idx] = (mvx, mvy);
-                    inter_mbs += 1;
+                        bw.write_ue(skip_run);
+                        skip_run = 0;
+                        // RDO Intra-in-P check: on scene cuts/occlusions, Intra 16x16 beats Inter
+                        let intra_var_sad = {
+                            let mut sum = 0u32;
+                            let mut cnt = 0u32;
+                            let bx0 = mbx * 16;
+                            let by0 = mby * 16;
+                            if mby > 0 {
+                                for dx in 0..16 {
+                                    sum += u32::from(
+                                        next_recon_y[(by0 - 1) * w + (bx0 + dx).min(w - 1)],
+                                    );
+                                    cnt += 1;
+                                }
+                            }
+                            if mbx > 0 {
+                                for dy in 0..16 {
+                                    sum += u32::from(
+                                        next_recon_y[(by0 + dy).min(h - 1) * w + (bx0 - 1)],
+                                    );
+                                    cnt += 1;
+                                }
+                            }
+                            let dc = if cnt > 0 {
+                                ((sum + cnt / 2) / cnt) as u8
+                            } else {
+                                128u8
+                            };
+                            mb_sad(y, w, h, bx0, by0, &[dc; 256])
+                        };
+                        if intra_var_sad + 384 < sad {
+                            encode_intra_16x16_mb(
+                                &mut bw,
+                                y,
+                                u,
+                                v,
+                                &mut next_recon_y,
+                                &mut next_recon_u,
+                                &mut next_recon_v,
+                                &mut nz_luma,
+                                &mut nz_u,
+                                &mut nz_v,
+                                self.width,
+                                self.height,
+                                self.mb_w,
+                                mbx,
+                                mby,
+                                qp,
+                                5,
+                            );
+                            mb_mvs[idx] = (0, 0);
+                            mb_is_intra[idx] = true;
+                            intra_mbs += 1;
+                        } else {
+                            encode_inter_16x16_mb(
+                                &mut bw,
+                                y,
+                                u,
+                                v,
+                                &self.recon_y,
+                                &self.recon_u,
+                                &self.recon_v,
+                                &mut next_recon_y,
+                                &mut next_recon_u,
+                                &mut next_recon_v,
+                                &mut nz_luma,
+                                &mut nz_u,
+                                &mut nz_v,
+                                self.width,
+                                self.height,
+                                self.mb_w,
+                                mbx,
+                                mby,
+                                mvx,
+                                mvy,
+                                mvp_x,
+                                mvp_y,
+                                qp,
+                            );
+                            mb_mvs[idx] = (mvx, mvy);
+                            inter_mbs += 1;
+                        }
                     }
                 }
-            }
-            if skip_run > 0 {
-                bw.write_ue(skip_run);
-            }
-            bw.write_rbsp_trailing_bits();
+                if skip_run > 0 {
+                    bw.write_ue(skip_run);
+                }
+                bw.write_rbsp_trailing_bits();
             }
         }
 
@@ -7845,7 +8180,11 @@ impl RealH264Encoder {
                     is_intra: m_intra,
                     qp: mb_qps[mbi],
                     nz_luma_mask: nz_mask,
-                    mv_l0: if m_intra { (0, 0) } else { (frame_mvs[mbi].0 as i16, frame_mvs[mbi].1 as i16) },
+                    mv_l0: if m_intra {
+                        (0, 0)
+                    } else {
+                        (frame_mvs[mbi].0 as i16, frame_mvs[mbi].1 as i16)
+                    },
                     ref_l0: if m_intra { -1 } else { mb_refs[mbi] },
                     mv_l1: (0, 0),
                     ref_l1: -1,
@@ -8067,7 +8406,8 @@ impl RealH264Encoder {
             if let Some(limit_bits) = max_bits {
                 if coded_bits > limit_bits {
                     if qp < 51 {
-                        self.rate_ctrl.reencode_passes = self.rate_ctrl.reencode_passes.saturating_add(1);
+                        self.rate_ctrl.reencode_passes =
+                            self.rate_ctrl.reencode_passes.saturating_add(1);
                         let ratio = (coded_bits as f64) / (limit_bits.max(1) as f64);
                         let jump = if attempt >= 6 {
                             51 - qp
@@ -8207,8 +8547,8 @@ impl RealH264Encoder {
         bw.write_bit(true); // num_ref_idx_active_override_flag = 1
         bw.write_ue(0); // num_ref_idx_l0_active_minus1
         bw.write_ue(0); // num_ref_idx_l1_active_minus1
-        // ITU-T H.264 clause 7.3.3: a B picture carries the flag for each of
-        // its two reference lists whether it is kept as a reference or not.
+                        // ITU-T H.264 clause 7.3.3: a B picture carries the flag for each of
+                        // its two reference lists whether it is kept as a reference or not.
         bw.write_bit(false); // ref_pic_list_modification_flag_l0
         bw.write_bit(false); // ref_pic_list_modification_flag_l1
         bw.write_ue(0); // cabac_init_idc = 0
@@ -8236,10 +8576,8 @@ impl RealH264Encoder {
                 predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
             let (mvp_l1x, mvp_l1y) =
                 predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
-            let cost_l0 = u64::from(sad_l0)
-                + lambda * mvd_bits(mv_l0x - mvp_l0x, mv_l0y - mvp_l0y);
-            let cost_l1 = u64::from(sad_l1)
-                + lambda * mvd_bits(mv_l1x - mvp_l1x, mv_l1y - mvp_l1y);
+            let cost_l0 = u64::from(sad_l0) + lambda * mvd_bits(mv_l0x - mvp_l0x, mv_l0y - mvp_l0y);
+            let cost_l1 = u64::from(sad_l1) + lambda * mvd_bits(mv_l1x - mvp_l1x, mv_l1y - mvp_l1y);
             let list = u8::from(cost_l1 < cost_l0);
             let (mvx, mvy, mvp_x, mvp_y) = if list == 0 {
                 (mv_l0x, mv_l0y, mvp_l0x, mvp_l0y)
@@ -8249,10 +8587,20 @@ impl RealH264Encoder {
 
             let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
             let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-            cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip, false);
+            cabac.encode_mb_skip_flag(
+                &mut ctx,
+                CabacSliceType::B,
+                left_not_skip,
+                top_not_skip,
+                false,
+            );
 
             let (ry_ref, ru_ref, rv_ref) = if list == 0 {
-                (&self.prev_recon_y[..], &self.prev_recon_u[..], &self.prev_recon_v[..])
+                (
+                    &self.prev_recon_y[..],
+                    &self.prev_recon_u[..],
+                    &self.prev_recon_v[..],
+                )
             } else {
                 (&self.recon_y[..], &self.recon_u[..], &self.recon_v[..])
             };
@@ -8443,8 +8791,16 @@ fn predict_mv_16x16(
     let avail_c = mby > 0 && (mbx + 1) < mb_w;
     let avail_d = mby > 0 && mbx > 0;
 
-    let idx_a = if avail_a { Some(mby * mb_w + mbx - 1) } else { None };
-    let idx_b = if avail_b { Some((mby - 1) * mb_w + mbx) } else { None };
+    let idx_a = if avail_a {
+        Some(mby * mb_w + mbx - 1)
+    } else {
+        None
+    };
+    let idx_b = if avail_b {
+        Some((mby - 1) * mb_w + mbx)
+    } else {
+        None
+    };
     let idx_c = if avail_c {
         Some((mby - 1) * mb_w + mbx + 1)
     } else if avail_d {
@@ -8457,9 +8813,21 @@ fn predict_mv_16x16(
     let ref_b = idx_b.is_some_and(|i| !mb_is_intra[i]);
     let ref_c = idx_c.is_some_and(|i| !mb_is_intra[i]);
 
-    let mv_a = if ref_a { mb_mvs[idx_a.unwrap()] } else { (0, 0) };
-    let mv_b = if ref_b { mb_mvs[idx_b.unwrap()] } else { (0, 0) };
-    let mv_c = if ref_c { mb_mvs[idx_c.unwrap()] } else { (0, 0) };
+    let mv_a = if ref_a {
+        mb_mvs[idx_a.unwrap()]
+    } else {
+        (0, 0)
+    };
+    let mv_b = if ref_b {
+        mb_mvs[idx_b.unwrap()]
+    } else {
+        (0, 0)
+    };
+    let mv_c = if ref_c {
+        mb_mvs[idx_c.unwrap()]
+    } else {
+        (0, 0)
+    };
 
     if !avail_b && idx_c.is_none() {
         return mv_a;
@@ -8519,8 +8887,16 @@ fn predict_mv_16x16_ref(
     let avail_c = mby > slice_top && (mbx + 1) < mb_w;
     let avail_d = mby > slice_top && mbx > 0;
 
-    let idx_a = if avail_a { Some(mby * mb_w + mbx - 1) } else { None };
-    let idx_b = if avail_b { Some((mby - 1) * mb_w + mbx) } else { None };
+    let idx_a = if avail_a {
+        Some(mby * mb_w + mbx - 1)
+    } else {
+        None
+    };
+    let idx_b = if avail_b {
+        Some((mby - 1) * mb_w + mbx)
+    } else {
+        None
+    };
     let idx_c = if avail_c {
         Some((mby - 1) * mb_w + mbx + 1)
     } else if avail_d {
@@ -8579,7 +8955,10 @@ fn predict_mv_16x16_ref(
             mv_c
         }
     } else {
-        (median3(mv_a.0, mv_b.0, mv_c.0), median3(mv_a.1, mv_b.1, mv_c.1))
+        (
+            median3(mv_a.0, mv_b.0, mv_c.0),
+            median3(mv_a.1, mv_b.1, mv_c.1),
+        )
     }
 }
 
@@ -8618,12 +8997,20 @@ fn search_ref1_mb(
     let eval_fpel = |dx_f: i32, dy_f: i32| -> u32 {
         let rx0 = bx + dx_f;
         let ry0 = by + dy_f;
-        if bx >= 0 && by >= 0 && (bx as usize) + 16 <= w && (by as usize) + 16 <= h
-            && rx0 >= 0 && ry0 >= 0 && (rx0 as usize) + 16 <= w && (ry0 as usize) + 16 <= h
+        if bx >= 0
+            && by >= 0
+            && (bx as usize) + 16 <= w
+            && (by as usize) + 16 <= h
+            && rx0 >= 0
+            && ry0 >= 0
+            && (rx0 as usize) + 16 <= w
+            && (ry0 as usize) + 16 <= h
         {
             return sad_16x16_inbounds(
-                &y[(by as usize) * w + (bx as usize)..], w,
-                &ref_y[(ry0 as usize) * w + (rx0 as usize)..], w,
+                &y[(by as usize) * w + (bx as usize)..],
+                w,
+                &ref_y[(ry0 as usize) * w + (rx0 as usize)..],
+                w,
             );
         }
         let mut sad = 0u32;
@@ -8647,7 +9034,11 @@ fn search_ref1_mb(
     let mpy = (mvp.1 / 4).clamp(-16, 16);
     if mpx != 0 || mpy != 0 {
         let s = eval_fpel(mpx, mpy);
-        if s < best_sad { best_sad = s; best_fx = mpx; best_fy = mpy; }
+        if s < best_sad {
+            best_sad = s;
+            best_fx = mpx;
+            best_fy = mpy;
+        }
     }
     // 2-step diamond search (step 2, then step 1)
     for step in [4i32, 2, 1] {
@@ -8697,7 +9088,6 @@ fn search_ref1_mb(
     (best_qx, best_qy, best_sad)
 }
 
-
 fn sample_clamped(plane: &[u8], w: usize, h: usize, x: i32, y: i32) -> u8 {
     let cx = x.clamp(0, (w - 1) as i32) as usize;
     let cy = y.clamp(0, (h - 1) as i32) as usize;
@@ -8709,8 +9099,7 @@ fn sample_clamped(plane: &[u8], w: usize, h: usize, x: i32, y: i32) -> u8 {
 #[inline]
 fn hpel_h_raw(plane: &[u8], w: usize, x: usize, y: usize) -> i32 {
     let i = y * w + x;
-    i32::from(plane[i - 2])
-        - 5 * i32::from(plane[i - 1])
+    i32::from(plane[i - 2]) - 5 * i32::from(plane[i - 1])
         + 20 * i32::from(plane[i])
         + 20 * i32::from(plane[i + 1])
         - 5 * i32::from(plane[i + 2])
@@ -8722,8 +9111,7 @@ fn hpel_h_raw(plane: &[u8], w: usize, x: usize, y: usize) -> i32 {
 #[inline]
 fn hpel_v_raw(plane: &[u8], w: usize, x: usize, y: usize) -> i32 {
     let i = y * w + x;
-    i32::from(plane[i - 2 * w])
-        - 5 * i32::from(plane[i - w])
+    i32::from(plane[i - 2 * w]) - 5 * i32::from(plane[i - w])
         + 20 * i32::from(plane[i])
         + 20 * i32::from(plane[i + w])
         - 5 * i32::from(plane[i + 2 * w])
@@ -8784,8 +9172,7 @@ unsafe fn hpel_v_raw_row_neon(
         c += 8;
     }
     while c < cols {
-        let value = i32::from(*r0.add(c))
-            - 5 * i32::from(*r1.add(c))
+        let value = i32::from(*r0.add(c)) - 5 * i32::from(*r1.add(c))
             + 20 * i32::from(*r2.add(c))
             + 20 * i32::from(*r3.add(c))
             - 5 * i32::from(*r4.add(c))
@@ -8826,8 +9213,7 @@ fn predict_luma_block_qpel(
             let py = (by + dy).min(h - 1) as i32;
             for dx in 0..16 {
                 let px = (bx + dx).min(w - 1) as i32;
-                out[dy * 16 + dx] =
-                    i32::from(sample_luma_qpel(plane, w, h, px, py, qmvx, qmvy));
+                out[dy * 16 + dx] = i32::from(sample_luma_qpel(plane, w, h, px, py, qmvx, qmvy));
             }
         }
         return;
@@ -8851,7 +9237,10 @@ fn predict_luma_block_qpel(
                 let row_y = uy - 2 + r;
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
-                    hpel_h_raw_row16_neon(plane.as_ptr().add(row_y * w + ux - 2), hrow.as_mut_ptr());
+                    hpel_h_raw_row16_neon(
+                        plane.as_ptr().add(row_y * w + ux - 2),
+                        hrow.as_mut_ptr(),
+                    );
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 for (c, cell) in hrow.iter_mut().enumerate() {
@@ -8905,9 +9294,7 @@ fn predict_luma_block_qpel(
     let b_at = |dx: usize, r: usize| -> i32 { ((hraw[r][dx] + 16) >> 5).clamp(0, 255) };
     let h1_at = |dx: usize, dy: usize| -> i32 { ((vraw[dy][dx] + 16) >> 5).clamp(0, 255) };
     let j_at = |dx: usize, dy: usize| -> i32 {
-        let j = hraw[dy][dx] - 5 * hraw[dy + 1][dx]
-            + 20 * hraw[dy + 2][dx]
-            + 20 * hraw[dy + 3][dx]
+        let j = hraw[dy][dx] - 5 * hraw[dy + 1][dx] + 20 * hraw[dy + 2][dx] + 20 * hraw[dy + 3][dx]
             - 5 * hraw[dy + 4][dx]
             + hraw[dy + 5][dx];
         ((j + 512) >> 10).clamp(0, 255)
@@ -9053,15 +9440,7 @@ fn luma_hpel_v(plane: &[u8], w: usize, h: usize, x: i32, y: i32) -> i32 {
 }
 
 /// ITU-T H.264 §8.4.2.2.1: exact quarter-pel luma motion compensation for all 16 (fx, fy) positions.
-fn sample_luma_qpel(
-    plane: &[u8],
-    w: usize,
-    h: usize,
-    x: i32,
-    y: i32,
-    qmvx: i32,
-    qmvy: i32,
-) -> u8 {
+fn sample_luma_qpel(plane: &[u8], w: usize, h: usize, x: i32, y: i32, qmvx: i32, qmvy: i32) -> u8 {
     let ix = x + (qmvx >> 2);
     let iy = y + (qmvy >> 2);
     let fx = qmvx & 3;
@@ -9166,12 +9545,8 @@ fn sample_chroma_mc(
     let b = i32::from(sample_clamped(plane, cw, ch, ix + 1, iy));
     let c = i32::from(sample_clamped(plane, cw, ch, ix, iy + 1));
     let d = i32::from(sample_clamped(plane, cw, ch, ix + 1, iy + 1));
-    let val = ((8 - fx) * (8 - fy) * a
-        + fx * (8 - fy) * b
-        + (8 - fx) * fy * c
-        + fx * fy * d
-        + 32)
-        >> 6;
+    let val =
+        ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32) >> 6;
     val.clamp(0, 255) as u8
 }
 
@@ -9206,7 +9581,6 @@ fn chroma_skip_ok(
     sad * 4 <= u32::from(qp) * 8
 }
 
-
 /// Precomputed ITU-T H.264 §8.4.2.2.1 half-pel planes (full, h, v, hv) for O(1) quarter-pel lookup.
 struct HpelRef {
     w: usize,
@@ -9229,7 +9603,8 @@ const HPEL_PHASE_PLANES: [usize; 12] = [1, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15]
 #[inline]
 unsafe fn hpel_h_edge(prow: *const u8, w: usize, x: usize) -> i32 {
     let at = |xx: usize| i32::from(*prow.add(xx.min(w - 1)));
-    at(x.saturating_sub(2)) - 5 * at(x.saturating_sub(1)) + 20 * i32::from(*prow.add(x))
+    at(x.saturating_sub(2)) - 5 * at(x.saturating_sub(1))
+        + 20 * i32::from(*prow.add(x))
         + 20 * at(x + 1)
         - 5 * at(x + 2)
         + at(x + 3)
@@ -9256,10 +9631,7 @@ unsafe fn hpel6_u8x8(
     let outer = vaddq_s16(p0, p5);
     let neg = vaddq_s16(p1, p4);
     let mid = vaddq_s16(p2, p3);
-    vaddq_s16(
-        vsubq_s16(outer, vmulq_n_s16(neg, 5)),
-        vmulq_n_s16(mid, 20),
-    )
+    vaddq_s16(vsubq_s16(outer, vmulq_n_s16(neg, 5)), vmulq_n_s16(mid, 20))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -9278,17 +9650,28 @@ unsafe fn hpel_h_row_neon(prow: *const u8, hh: *mut u8, tmp: *mut i16, w: usize)
             let a4 = vld1q_u8(p.add(4));
             let a5 = vld1q_u8(p.add(5));
             let lo = hpel6_u8x8(
-                vget_low_u8(a0), vget_low_u8(a1), vget_low_u8(a2),
-                vget_low_u8(a3), vget_low_u8(a4), vget_low_u8(a5),
+                vget_low_u8(a0),
+                vget_low_u8(a1),
+                vget_low_u8(a2),
+                vget_low_u8(a3),
+                vget_low_u8(a4),
+                vget_low_u8(a5),
             );
             let hi = hpel6_u8x8(
-                vget_high_u8(a0), vget_high_u8(a1), vget_high_u8(a2),
-                vget_high_u8(a3), vget_high_u8(a4), vget_high_u8(a5),
+                vget_high_u8(a0),
+                vget_high_u8(a1),
+                vget_high_u8(a2),
+                vget_high_u8(a3),
+                vget_high_u8(a4),
+                vget_high_u8(a5),
             );
             vst1q_s16(tmp.add(x), lo);
             vst1q_s16(tmp.add(x + 8), hi);
             vst1_u8(hh.add(x), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(lo, rnd))));
-            vst1_u8(hh.add(x + 8), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(hi, rnd))));
+            vst1_u8(
+                hh.add(x + 8),
+                vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(hi, rnd))),
+            );
             x += 16;
         } else {
             let v = hpel_h_edge(prow, w, x);
@@ -9322,15 +9705,29 @@ unsafe fn hpel_v_row_neon(
         let a4 = vld1q_u8(r4.add(x));
         let a5 = vld1q_u8(r5.add(x));
         let lo = hpel6_u8x8(
-            vget_low_u8(a0), vget_low_u8(a1), vget_low_u8(a2),
-            vget_low_u8(a3), vget_low_u8(a4), vget_low_u8(a5),
+            vget_low_u8(a0),
+            vget_low_u8(a1),
+            vget_low_u8(a2),
+            vget_low_u8(a3),
+            vget_low_u8(a4),
+            vget_low_u8(a5),
         );
         let hi = hpel6_u8x8(
-            vget_high_u8(a0), vget_high_u8(a1), vget_high_u8(a2),
-            vget_high_u8(a3), vget_high_u8(a4), vget_high_u8(a5),
+            vget_high_u8(a0),
+            vget_high_u8(a1),
+            vget_high_u8(a2),
+            vget_high_u8(a3),
+            vget_high_u8(a4),
+            vget_high_u8(a5),
         );
-        vst1_u8(out.add(x), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(lo, rnd))));
-        vst1_u8(out.add(x + 8), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(hi, rnd))));
+        vst1_u8(
+            out.add(x),
+            vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(lo, rnd))),
+        );
+        vst1_u8(
+            out.add(x + 8),
+            vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(hi, rnd))),
+        );
         x += 16;
     }
     while x < w {
@@ -9371,8 +9768,16 @@ unsafe fn avg_plane_row(
             }
         }
         while x < w {
-            let ax = if x + a_shift < w { *a.add(x + a_shift) } else { *a.add(w - 1) };
-            let bx = if x + b_shift < w { *b.add(x + b_shift) } else { *b.add(w - 1) };
+            let ax = if x + a_shift < w {
+                *a.add(x + a_shift)
+            } else {
+                *a.add(w - 1)
+            };
+            let bx = if x + b_shift < w {
+                *b.add(x + b_shift)
+            } else {
+                *b.add(w - 1)
+            };
             *dest.add(x) = ((u32::from(ax) + u32::from(bx) + 1) >> 1) as u8;
             x += 1;
         }
@@ -9381,8 +9786,16 @@ unsafe fn avg_plane_row(
     #[cfg(not(target_arch = "aarch64"))]
     {
         for x in 0..w {
-            let ax = if x + a_shift < w { *a.add(x + a_shift) } else { *a.add(w - 1) };
-            let bx = if x + b_shift < w { *b.add(x + b_shift) } else { *b.add(w - 1) };
+            let ax = if x + a_shift < w {
+                *a.add(x + a_shift)
+            } else {
+                *a.add(w - 1)
+            };
+            let bx = if x + b_shift < w {
+                *b.add(x + b_shift)
+            } else {
+                *b.add(w - 1)
+            };
             *dest.add(x) = ((u32::from(ax) + u32::from(bx) + 1) >> 1) as u8;
         }
     }
@@ -9459,11 +9872,7 @@ impl HpelRef {
                 #[cfg(target_arch = "aarch64")]
                 {
                     hpel_h_row_neon(prow, row_hh.as_mut_ptr(), row_tmp.as_mut_ptr(), w);
-                    hpel_v_row_neon(
-                        r0, r1, r2, r3, r4, r5,
-                        row_hv.as_mut_ptr(),
-                        w,
-                    );
+                    hpel_v_row_neon(r0, r1, r2, r3, r4, r5, row_hv.as_mut_ptr(), w);
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
@@ -9473,8 +9882,7 @@ impl HpelRef {
                         row_hh[x] = ((value + 16) >> 5).clamp(0, 255) as u8;
                     }
                     for x in 0..w {
-                        let value = i32::from(*r0.add(x))
-                            - 5 * i32::from(*r1.add(x))
+                        let value = i32::from(*r0.add(x)) - 5 * i32::from(*r1.add(x))
                             + 20 * i32::from(*r2.add(x))
                             + 20 * i32::from(*r3.add(x))
                             - 5 * i32::from(*r4.add(x))
@@ -9505,8 +9913,7 @@ impl HpelRef {
                 let r4 = &src[yp2..yp2 + w];
                 let r5 = &src[yp3..yp3 + w];
                 for x in 0..w {
-                    let value = i32::from(r0[x])
-                        - 5 * i32::from(r1[x])
+                    let value = i32::from(r0[x]) - 5 * i32::from(r1[x])
                         + 20 * i32::from(r2[x])
                         + 20 * i32::from(r3[x])
                         - 5 * i32::from(r4[x])
@@ -9519,60 +9926,60 @@ impl HpelRef {
         // directly from the four base planes, which keeps the reference
         // working set inside cache instead of touching 30 MB of phase planes.
         if false {
-        let w = self.w;
-        let h = self.h;
-        {
-            let Self {
-                full,
-                half_h,
-                half_v,
-                half_hv,
-                phases,
-                ..
-            } = self;
-            for &index in HPEL_PHASE_PLANES.iter() {
-                phases[index].resize(len, 0);
+            let w = self.w;
+            let h = self.h;
+            {
+                let Self {
+                    full,
+                    half_h,
+                    half_v,
+                    half_hv,
+                    phases,
+                    ..
+                } = self;
+                for &index in HPEL_PHASE_PLANES.iter() {
+                    phases[index].resize(len, 0);
+                }
+                let mut dest_ptrs = [SyncPtr(std::ptr::null_mut::<u8>()); 12];
+                for (slot, &index) in dest_ptrs.iter_mut().zip(HPEL_PHASE_PLANES.iter()) {
+                    *slot = SyncPtr(phases[index].as_mut_ptr());
+                }
+                let full: &[u8] = full;
+                let half_h: &[u8] = half_h;
+                let half_v: &[u8] = half_v;
+                let half_hv: &[u8] = half_hv;
+                parallel_for(12 * h, move |task| unsafe {
+                    let plane_index = task / h;
+                    let y = task % h;
+                    let phase = HPEL_PHASE_PLANES[plane_index];
+                    let dest = dest_ptrs[plane_index].offset(y * w);
+                    let y1 = if y + 1 < h { y + 1 } else { h - 1 };
+                    let row = y * w;
+                    let next_row = y1 * w;
+                    let (a_ptr, a_row, a_shift, b_ptr, b_row, b_shift) = match phase {
+                        1 => (full.as_ptr(), row, 0, half_h.as_ptr(), row, 0),
+                        3 => (full.as_ptr(), row, 1, half_h.as_ptr(), row, 0),
+                        4 => (full.as_ptr(), row, 0, half_v.as_ptr(), row, 0),
+                        12 => (full.as_ptr(), next_row, 0, half_v.as_ptr(), row, 0),
+                        9 => (half_v.as_ptr(), row, 0, half_hv.as_ptr(), row, 0),
+                        11 => (half_v.as_ptr(), row, 1, half_hv.as_ptr(), row, 0),
+                        6 => (half_h.as_ptr(), row, 0, half_hv.as_ptr(), row, 0),
+                        14 => (half_h.as_ptr(), next_row, 0, half_hv.as_ptr(), row, 0),
+                        5 => (half_h.as_ptr(), row, 0, half_v.as_ptr(), row, 0),
+                        7 => (half_h.as_ptr(), row, 0, half_v.as_ptr(), row, 1),
+                        13 => (half_h.as_ptr(), next_row, 0, half_v.as_ptr(), row, 0),
+                        _ => (half_h.as_ptr(), next_row, 0, half_v.as_ptr(), row, 1),
+                    };
+                    avg_plane_row(
+                        dest,
+                        a_ptr.add(a_row),
+                        b_ptr.add(b_row),
+                        w,
+                        a_shift,
+                        b_shift,
+                    );
+                });
             }
-            let mut dest_ptrs = [SyncPtr(std::ptr::null_mut::<u8>()); 12];
-            for (slot, &index) in dest_ptrs.iter_mut().zip(HPEL_PHASE_PLANES.iter()) {
-                *slot = SyncPtr(phases[index].as_mut_ptr());
-            }
-            let full: &[u8] = full;
-            let half_h: &[u8] = half_h;
-            let half_v: &[u8] = half_v;
-            let half_hv: &[u8] = half_hv;
-            parallel_for(12 * h, move |task| unsafe {
-                let plane_index = task / h;
-                let y = task % h;
-                let phase = HPEL_PHASE_PLANES[plane_index];
-                let dest = dest_ptrs[plane_index].offset(y * w);
-                let y1 = if y + 1 < h { y + 1 } else { h - 1 };
-                let row = y * w;
-                let next_row = y1 * w;
-                let (a_ptr, a_row, a_shift, b_ptr, b_row, b_shift) = match phase {
-                    1 => (full.as_ptr(), row, 0, half_h.as_ptr(), row, 0),
-                    3 => (full.as_ptr(), row, 1, half_h.as_ptr(), row, 0),
-                    4 => (full.as_ptr(), row, 0, half_v.as_ptr(), row, 0),
-                    12 => (full.as_ptr(), next_row, 0, half_v.as_ptr(), row, 0),
-                    9 => (half_v.as_ptr(), row, 0, half_hv.as_ptr(), row, 0),
-                    11 => (half_v.as_ptr(), row, 1, half_hv.as_ptr(), row, 0),
-                    6 => (half_h.as_ptr(), row, 0, half_hv.as_ptr(), row, 0),
-                    14 => (half_h.as_ptr(), next_row, 0, half_hv.as_ptr(), row, 0),
-                    5 => (half_h.as_ptr(), row, 0, half_v.as_ptr(), row, 0),
-                    7 => (half_h.as_ptr(), row, 0, half_v.as_ptr(), row, 1),
-                    13 => (half_h.as_ptr(), next_row, 0, half_v.as_ptr(), row, 0),
-                    _ => (half_h.as_ptr(), next_row, 0, half_v.as_ptr(), row, 1),
-                };
-                avg_plane_row(
-                    dest,
-                    a_ptr.add(a_row),
-                    b_ptr.add(b_row),
-                    w,
-                    a_shift,
-                    b_shift,
-                );
-            });
-        }
         }
     }
 
@@ -9606,24 +10013,86 @@ impl HpelRef {
             (2, 0) => Self::get(&self.half_h, w, h, ix, iy) as u8,
             (0, 2) => Self::get(&self.half_v, w, h, ix, iy) as u8,
             (2, 2) => Self::get(&self.half_hv, w, h, ix, iy) as u8,
-            (1, 0) => ((Self::get(&self.full, w, h, ix, iy) + Self::get(&self.half_h, w, h, ix, iy) + 1) >> 1) as u8,
-            (3, 0) => ((Self::get(&self.full, w, h, ix + 1, iy) + Self::get(&self.half_h, w, h, ix, iy) + 1) >> 1) as u8,
-            (0, 1) => ((Self::get(&self.full, w, h, ix, iy) + Self::get(&self.half_v, w, h, ix, iy) + 1) >> 1) as u8,
-            (0, 3) => ((Self::get(&self.full, w, h, ix, iy + 1) + Self::get(&self.half_v, w, h, ix, iy) + 1) >> 1) as u8,
-            (1, 2) => ((Self::get(&self.half_v, w, h, ix, iy) + Self::get(&self.half_hv, w, h, ix, iy) + 1) >> 1) as u8,
-            (3, 2) => ((Self::get(&self.half_v, w, h, ix + 1, iy) + Self::get(&self.half_hv, w, h, ix, iy) + 1) >> 1) as u8,
-            (2, 1) => ((Self::get(&self.half_h, w, h, ix, iy) + Self::get(&self.half_hv, w, h, ix, iy) + 1) >> 1) as u8,
-            (2, 3) => ((Self::get(&self.half_h, w, h, ix, iy + 1) + Self::get(&self.half_hv, w, h, ix, iy) + 1) >> 1) as u8,
-            (1, 1) => ((Self::get(&self.half_h, w, h, ix, iy) + Self::get(&self.half_v, w, h, ix, iy) + 1) >> 1) as u8,
-            (3, 1) => ((Self::get(&self.half_h, w, h, ix, iy) + Self::get(&self.half_v, w, h, ix + 1, iy) + 1) >> 1) as u8,
-            (1, 3) => ((Self::get(&self.half_h, w, h, ix, iy + 1) + Self::get(&self.half_v, w, h, ix, iy) + 1) >> 1) as u8,
-            _ => ((Self::get(&self.half_h, w, h, ix, iy + 1) + Self::get(&self.half_v, w, h, ix + 1, iy) + 1) >> 1) as u8,
+            (1, 0) => {
+                ((Self::get(&self.full, w, h, ix, iy) + Self::get(&self.half_h, w, h, ix, iy) + 1)
+                    >> 1) as u8
+            }
+            (3, 0) => {
+                ((Self::get(&self.full, w, h, ix + 1, iy)
+                    + Self::get(&self.half_h, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (0, 1) => {
+                ((Self::get(&self.full, w, h, ix, iy) + Self::get(&self.half_v, w, h, ix, iy) + 1)
+                    >> 1) as u8
+            }
+            (0, 3) => {
+                ((Self::get(&self.full, w, h, ix, iy + 1)
+                    + Self::get(&self.half_v, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (1, 2) => {
+                ((Self::get(&self.half_v, w, h, ix, iy)
+                    + Self::get(&self.half_hv, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (3, 2) => {
+                ((Self::get(&self.half_v, w, h, ix + 1, iy)
+                    + Self::get(&self.half_hv, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (2, 1) => {
+                ((Self::get(&self.half_h, w, h, ix, iy)
+                    + Self::get(&self.half_hv, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (2, 3) => {
+                ((Self::get(&self.half_h, w, h, ix, iy + 1)
+                    + Self::get(&self.half_hv, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (1, 1) => {
+                ((Self::get(&self.half_h, w, h, ix, iy)
+                    + Self::get(&self.half_v, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (3, 1) => {
+                ((Self::get(&self.half_h, w, h, ix, iy)
+                    + Self::get(&self.half_v, w, h, ix + 1, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            (1, 3) => {
+                ((Self::get(&self.half_h, w, h, ix, iy + 1)
+                    + Self::get(&self.half_v, w, h, ix, iy)
+                    + 1)
+                    >> 1) as u8
+            }
+            _ => {
+                ((Self::get(&self.half_h, w, h, ix, iy + 1)
+                    + Self::get(&self.half_v, w, h, ix + 1, iy)
+                    + 1)
+                    >> 1) as u8
+            }
         }
     }
 }
 
 /// ITU-T H.264 §8.3.3.4: Intra 16x16 Plane prediction (mode 3, requires both top & left).
-fn build_intra16_plane_pred(recon_y: &[u8], w: usize, h: usize, mbx: usize, mby: usize) -> [u8; 256] {
+fn build_intra16_plane_pred(
+    recon_y: &[u8],
+    w: usize,
+    h: usize,
+    mbx: usize,
+    mby: usize,
+) -> [u8; 256] {
     let bx = mbx * 16;
     let by = mby * 16;
     let p = |x: i32, y: i32| -> i32 {
@@ -9645,7 +10114,8 @@ fn build_intra16_plane_pred(recon_y: &[u8], w: usize, h: usize, mbx: usize, mby:
     let mut pred = [128u8; 256];
     for dy in 0..16i32 {
         for dx in 0..16i32 {
-            pred[(dy * 16 + dx) as usize] = ((a + b * (dx - 7) + c * (dy - 7) + 16) >> 5).clamp(0, 255) as u8;
+            pred[(dy * 16 + dx) as usize] =
+                ((a + b * (dx - 7) + c * (dy - 7) + 16) >> 5).clamp(0, 255) as u8;
         }
     }
     pred
@@ -9673,12 +10143,7 @@ fn mb_luma_variance(y: &[u8], w: usize, h: usize, mbx: usize, mby: usize) -> f64
 /// Sum of absolute differences of two interior 16x16 blocks with NEON.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn sad16_block_neon(
-    a: *const u8,
-    b: *const u8,
-    stride_a: usize,
-    stride_b: usize,
-) -> u32 {
+unsafe fn sad16_block_neon(a: *const u8, b: *const u8, stride_a: usize, stride_b: usize) -> u32 {
     use std::arch::aarch64::*;
     let mut acc = vdupq_n_u32(0);
     for row in 0..16 {
@@ -9914,13 +10379,23 @@ fn diamond_motion_search(
 
     let coarse_steps: [i32; 4] = [8, 4, 2, 1];
     let local_steps: [i32; 2] = [2, 1];
-    let steps: &[i32] = if best_sad > 1400 { &coarse_steps } else { &local_steps };
+    let steps: &[i32] = if best_sad > 1400 {
+        &coarse_steps
+    } else {
+        &local_steps
+    };
     for &step in steps {
         loop {
             let mut improved = false;
             let dirs8: [(i32, i32); 8] = [
-                (-1, 0), (1, 0), (0, -1), (0, 1),
-                (-1, -1), (1, 1), (-1, 1), (1, -1),
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1),
             ];
             let dirs4: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
             let dirs: &[(i32, i32)] = if step >= 4 { &dirs8 } else { &dirs4 };
@@ -9986,7 +10461,16 @@ fn diamond_motion_search(
     let mut best_qy = best_dy * 4;
     let mut best_qsad = sad_int(best_dx, best_dy);
     // Half-pel 8-neighbor refinement
-    for &(ox, oy) in &[(-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, 2), (-2, 2), (2, -2)] {
+    for &(ox, oy) in &[
+        (-2, 0),
+        (2, 0),
+        (0, -2),
+        (0, 2),
+        (-2, -2),
+        (2, 2),
+        (-2, 2),
+        (2, -2),
+    ] {
         let s = sad_qpel(best_qx + ox, best_qy + oy) + 12;
         if s < best_qsad {
             best_qsad = s;
@@ -10007,27 +10491,61 @@ fn diamond_motion_search(
 }
 
 /// ITU-T H.264 Section 8.3.4.1: Chroma 8x8 Intra DC prediction (4x4 sub-block rules).
-fn predict_chroma_8x8(recon: &[u8], cw: usize, ch: usize, mbx: usize, mby: usize, mode: u32) -> [u8; 64] {
-    if mode == 0 { return predict_chroma_dc_8x8(recon, cw, ch, mbx, mby, mby > 0); }
-    let bx = mbx * 8; let by = mby * 8;
+fn predict_chroma_8x8(
+    recon: &[u8],
+    cw: usize,
+    ch: usize,
+    mbx: usize,
+    mby: usize,
+    mode: u32,
+) -> [u8; 64] {
+    if mode == 0 {
+        return predict_chroma_dc_8x8(recon, cw, ch, mbx, mby, mby > 0);
+    }
+    let bx = mbx * 8;
+    let by = mby * 8;
     let mut pred = [128u8; 64];
     if mode == 1 && bx > 0 {
-        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = recon[(by + y).min(ch - 1) * cw + bx - 1]; }}
+        for y in 0..8 {
+            for x in 0..8 {
+                pred[y * 8 + x] = recon[(by + y).min(ch - 1) * cw + bx - 1];
+            }
+        }
     } else if mode == 2 && by > 0 {
-        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = recon[(by - 1) * cw + (bx + x).min(cw - 1)]; }}
+        for y in 0..8 {
+            for x in 0..8 {
+                pred[y * 8 + x] = recon[(by - 1) * cw + (bx + x).min(cw - 1)];
+            }
+        }
     } else if mode == 3 && bx > 0 && by > 0 {
         let p = |x: usize, y: usize| i32::from(recon[y.min(ch - 1) * cw + x.min(cw - 1)]);
-        let mut hh = 0i32; let mut vv = 0i32;
-        for i in 0..4 { hh += (i as i32 + 1) * (p(bx + 4 + i, by - 1) - p(bx + 2 - i, by - 1));
-            vv += (i as i32 + 1) * (p(bx - 1, by + 4 + i) - p(bx - 1, by + 2 - i)); }
+        let mut hh = 0i32;
+        let mut vv = 0i32;
+        for i in 0..4 {
+            hh += (i as i32 + 1) * (p(bx + 4 + i, by - 1) - p(bx + 2 - i, by - 1));
+            vv += (i as i32 + 1) * (p(bx - 1, by + 4 + i) - p(bx - 1, by + 2 - i));
+        }
         let a = 16 * (p(bx - 1, by + 7) + p(bx + 7, by - 1));
-        let b = (17 * hh + 16) >> 5; let c = (17 * vv + 16) >> 5;
-        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = ((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5).clamp(0, 255) as u8; }}
+        let b = (17 * hh + 16) >> 5;
+        let c = (17 * vv + 16) >> 5;
+        for y in 0..8 {
+            for x in 0..8 {
+                pred[y * 8 + x] =
+                    ((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5).clamp(0, 255) as u8;
+            }
+        }
     }
     pred
 }
 
-fn predict_chroma_dc_8x8(recon: &[u8], cw: usize, ch: usize, mbx: usize, mby: usize, has_top: bool) -> [u8; 64] {
+fn predict_chroma_dc_8x8(
+    recon: &[u8],
+    cw: usize,
+    ch: usize,
+    mbx: usize,
+    mby: usize,
+    has_top: bool,
+) -> [u8; 64] {
     let bx = mbx * 8;
     let by = mby * 8;
     let has_left = mbx > 0;
@@ -10207,7 +10725,8 @@ fn transform_quant_recon_chroma_8x8_mode(
                     let row = (by + by4 * 4 + dy) * cw + bx + bx4 * 4;
                     let poff = (by4 * 4 + dy) * 8 + bx4 * 4;
                     for dx in 0..4 {
-                        recon[row + dx] = (pred[poff + dx] as i32 + idct[dy * 4 + dx]).clamp(0, 255) as u8;
+                        recon[row + dx] =
+                            (pred[poff + dx] as i32 + idct[dy * 4 + dx]).clamp(0, 255) as u8;
                     }
                 }
             } else {
@@ -10216,7 +10735,8 @@ fn transform_quant_recon_chroma_8x8_mode(
                     for dx in 0..4 {
                         let px = (bx + bx4 * 4 + dx).min(cw - 1);
                         let p = pred[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)];
-                        recon[py * cw + px] = (i32::from(p) + idct[dy * 4 + dx]).clamp(0, 255) as u8;
+                        recon[py * cw + px] =
+                            (i32::from(p) + idct[dy * 4 + dx]).clamp(0, 255) as u8;
                     }
                 }
             }
@@ -10285,8 +10805,16 @@ impl CabacSliceState {
 
     fn cbf_cond_mb(&self, arr: &[u8], mbx: usize, mby: usize, cur_is_intra: bool) -> (u8, u8) {
         let unavail = u8::from(cur_is_intra);
-        let ca = if mbx > 0 { arr[self.mb_idx(mbx - 1, mby)] } else { unavail };
-        let cb = if mby > self.slice_top { arr[self.mb_idx(mbx, mby - 1)] } else { unavail };
+        let ca = if mbx > 0 {
+            arr[self.mb_idx(mbx - 1, mby)]
+        } else {
+            unavail
+        };
+        let cb = if mby > self.slice_top {
+            arr[self.mb_idx(mbx, mby - 1)]
+        } else {
+            unavail
+        };
         (ca, cb)
     }
 
@@ -10299,9 +10827,21 @@ impl CabacSliceState {
         cur_is_intra: bool,
     ) -> (u8, u8) {
         let unavail = u8::from(cur_is_intra);
-        let ca = if bx > 0 { arr[by * stride + (bx - 1)] } else { unavail };
-        let top_by = if stride == self.mb_w * 4 { self.slice_top * 4 } else { self.slice_top * 2 };
-        let cb = if by > top_by { arr[(by - 1) * stride + bx] } else { unavail };
+        let ca = if bx > 0 {
+            arr[by * stride + (bx - 1)]
+        } else {
+            unavail
+        };
+        let top_by = if stride == self.mb_w * 4 {
+            self.slice_top * 4
+        } else {
+            self.slice_top * 2
+        };
+        let cb = if by > top_by {
+            arr[(by - 1) * stride + bx]
+        } else {
+            unavail
+        };
         (ca, cb)
     }
 
@@ -10336,13 +10876,21 @@ impl CabacSliceState {
     fn cbp_chroma_cond(&self, mbx: usize, mby: usize) -> (u8, u8) {
         let ca = if mbx > 0 {
             let li = self.mb_idx(mbx - 1, mby);
-            if self.mb_skipped[li] { 0 } else { self.mb_cbp_chroma[li] }
+            if self.mb_skipped[li] {
+                0
+            } else {
+                self.mb_cbp_chroma[li]
+            }
         } else {
             0
         };
         let cb = if mby > self.slice_top {
             let ti = self.mb_idx(mbx, mby - 1);
-            if self.mb_skipped[ti] { 0 } else { self.mb_cbp_chroma[ti] }
+            if self.mb_skipped[ti] {
+                0
+            } else {
+                self.mb_cbp_chroma[ti]
+            }
         } else {
             0
         };
@@ -10414,7 +10962,16 @@ impl CabacSliceState {
 /// Compute zero-mean per-frame Variance-based Adaptive Quantization (VAQ) QP map.
 /// Lowers QP on smooth/flat macroblocks and raises QP slightly on high-variance textures
 /// while keeping frame-average QP equal to slice_qp (no rate-control bias).
-fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, vaq_floor: u8, control: &RateController) -> Vec<u8> {
+fn compute_frame_vaq_qps(
+    y: &[u8],
+    w: usize,
+    h: usize,
+    mb_w: usize,
+    mb_h: usize,
+    slice_qp: u8,
+    vaq_floor: u8,
+    control: &RateController,
+) -> Vec<u8> {
     let total = mb_w * mb_h;
     if matches!(control.mode, RateControlMode::Cqp { .. }) {
         return vec![slice_qp; total];
@@ -10502,7 +11059,11 @@ fn encode_intra_16x16_mb_cabac(
             dc_cnt += 1;
         }
     }
-    let dc_val = if dc_cnt > 0 { ((dc_sum + dc_cnt / 2) / dc_cnt) as u8 } else { 128u8 };
+    let dc_val = if dc_cnt > 0 {
+        ((dc_sum + dc_cnt / 2) / dc_cnt) as u8
+    } else {
+        128u8
+    };
     let pred_dc = [dc_val; 256];
     let mut best_mode = 2u8;
     let mut best_pred = pred_dc;
@@ -10516,21 +11077,34 @@ fn encode_intra_16x16_mb_cabac(
             }
         }
         let s = mb_sad(y, w, h, bx, by, &pred_v);
-        if s < best_sad { best_sad = s; best_mode = 0; best_pred = pred_v; }
+        if s < best_sad {
+            best_sad = s;
+            best_mode = 0;
+            best_pred = pred_v;
+        }
     }
     if has_left {
         let mut pred_h = [0u8; 256];
         for dy in 0..16 {
             let lv = recon_y[(by + dy).min(h - 1) * w + (bx - 1)];
-            for dx in 0..16 { pred_h[dy * 16 + dx] = lv; }
+            for dx in 0..16 {
+                pred_h[dy * 16 + dx] = lv;
+            }
         }
         let s = mb_sad(y, w, h, bx, by, &pred_h);
-        if s < best_sad { best_sad = s; best_mode = 1; best_pred = pred_h; }
+        if s < best_sad {
+            best_sad = s;
+            best_mode = 1;
+            best_pred = pred_h;
+        }
     }
     if has_top && has_left {
         let pred_p = build_intra16_plane_pred(recon_y, w, h, mbx, mby);
         let s = mb_sad(y, w, h, bx, by, &pred_p);
-        if s < best_sad { best_mode = 3; best_pred = pred_p; }
+        if s < best_sad {
+            best_mode = 3;
+            best_pred = pred_p;
+        }
     }
 
     let mut dc_block = [0i32; 16];
@@ -10558,7 +11132,9 @@ fn encode_intra_16x16_mb_cabac(
             for z in 1..16 {
                 let c = q[ZIGZAG_4X4[z]];
                 ac_blocks[blk_idx][z - 1] = c;
-                if c != 0 { has_luma_ac = true; }
+                if c != 0 {
+                    has_luma_ac = true;
+                }
             }
         }
     }
@@ -10566,13 +11142,19 @@ fn encode_intra_16x16_mb_cabac(
     let dc_had = hadamard_4x4(&dc_block);
     let dc_q = quantize_luma_dc_4x4(&dc_had, qp);
     let mut dc_zz = [0i32; 16];
-    for z in 0..16 { dc_zz[z] = dc_q[ZIGZAG_4X4[z]]; }
+    for z in 0..16 {
+        dc_zz[z] = dc_q[ZIGZAG_4X4[z]];
+    }
     let dq_dc = dequantize_luma_dc_4x4(&dc_q, qp);
 
     for blk_y in 0..4 {
         for blk_x in 0..4 {
             let blk_idx = blk_y * 4 + blk_x;
-            let mut dq = if has_luma_ac { dequantize_4x4(&q_blocks[blk_idx], qp) } else { [0i32; 16] };
+            let mut dq = if has_luma_ac {
+                dequantize_4x4(&q_blocks[blk_idx], qp)
+            } else {
+                [0i32; 16]
+            };
             dq[0] = dq_dc[blk_idx];
             let idct = inverse_dct_4x4(&dq);
             for dy in 0..4 {
@@ -10649,7 +11231,13 @@ fn encode_intra_16x16_mb_cabac(
     let (v_dc_nz, v_ac_nz, v_dc_q, v_ac_q) =
         transform_quant_recon_chroma_8x8(v, &pred_v, recon_v, cw, ch, mbx, mby, qpc, true);
 
-    let cbp_chroma: u8 = if u_ac_nz || v_ac_nz { 2 } else if u_dc_nz || v_dc_nz { 1 } else { 0 };
+    let cbp_chroma: u8 = if u_ac_nz || v_ac_nz {
+        2
+    } else if u_dc_nz || v_dc_nz {
+        1
+    } else {
+        0
+    };
     let idx = st.mb_idx(mbx, mby);
 
     if in_p_slice {
@@ -10657,7 +11245,14 @@ fn encode_intra_16x16_mb_cabac(
     } else {
         let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
         let top_not_i4 = mby > st.slice_top && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
-        cabac.encode_mb_type_i_16x16(ctx, left_not_i4, top_not_i4, best_mode, has_luma_ac, cbp_chroma);
+        cabac.encode_mb_type_i_16x16(
+            ctx,
+            left_not_i4,
+            top_not_i4,
+            best_mode,
+            has_luma_ac,
+            cbp_chroma,
+        );
     }
     let left_cz = mbx > 0
         && st.mb_is_intra[st.mb_idx(mbx - 1, mby)]
@@ -10937,8 +11532,8 @@ fn encode_inter_16x16_mb_cabac(
                     let py = (by + blk_y * 4 + dy).min(h - 1);
                     for dx in 0..4 {
                         let px = (bx + blk_x * 4 + dx).min(w - 1);
-                        res[dy * 4 + dx] =
-                            i32::from(y[py * w + px]) - pred[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx];
+                        res[dy * 4 + dx] = i32::from(y[py * w + px])
+                            - pred[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx];
                     }
                 }
             }
@@ -11017,7 +11612,13 @@ fn encode_inter_16x16_mb_cabac(
         transform_quant_recon_chroma_8x8(u, &pred_u, recon_u, cw, ch, mbx, mby, qpc, false);
     let (v_dc_nz, v_ac_nz, v_dc_q, v_ac_q) =
         transform_quant_recon_chroma_8x8(v, &pred_v, recon_v, cw, ch, mbx, mby, qpc, false);
-    let cbp_chroma: u8 = if u_ac_nz || v_ac_nz { 2 } else if u_dc_nz || v_dc_nz { 1 } else { 0 };
+    let cbp_chroma: u8 = if u_ac_nz || v_ac_nz {
+        2
+    } else if u_dc_nz || v_dc_nz {
+        1
+    } else {
+        0
+    };
 
     let luma_cond = [
         st.cbp_luma_cond(mbx, mby, 0, cbp_luma),
@@ -11030,8 +11631,12 @@ fn encode_inter_16x16_mb_cabac(
 
     let idx = st.mb_idx(mbx, mby);
     if cbp_luma != 0 && st.pps_transform_8x8 {
-        let left_8x8 = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
-        let top_8x8 = mby > st.slice_top && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
+        let left_8x8 = mbx > 0
+            && !st.mb_skipped[st.mb_idx(mbx - 1, mby)]
+            && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
+        let top_8x8 = mby > st.slice_top
+            && !st.mb_skipped[st.mb_idx(mbx, mby - 1)]
+            && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
         cabac.encode_transform_size_8x8_flag(ctx, left_8x8, top_8x8, use_8x8);
     }
 
@@ -11076,7 +11681,13 @@ fn encode_inter_16x16_mb_cabac(
                 let by4 = mby * 4 + blk_y;
                 if (cbp_luma & (1 << sub8)) != 0 {
                     let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, bx4, by4, false);
-                    let cbf = cabac.encode_residual_block(ctx, 2, &luma_4x4_zz[blk_y * 4 + blk_x], ca, cb);
+                    let cbf = cabac.encode_residual_block(
+                        ctx,
+                        2,
+                        &luma_4x4_zz[blk_y * 4 + blk_x],
+                        ca,
+                        cb,
+                    );
                     st.cbf_luma_4x4[by4 * w4 + bx4] = u8::from(cbf);
                     nz_luma[by4 * w4 + bx4] = u8::from(cbf);
                 } else {
@@ -11088,9 +11699,11 @@ fn encode_inter_16x16_mb_cabac(
 
         if cbp_chroma >= 1 {
             let (cau, cbu) = st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, false);
-            st.cbf_chroma_dc_u[idx] = u8::from(cabac.encode_residual_block(ctx, 3, &u_dc_q, cau, cbu));
+            st.cbf_chroma_dc_u[idx] =
+                u8::from(cabac.encode_residual_block(ctx, 3, &u_dc_q, cau, cbu));
             let (cav, cbv) = st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, false);
-            st.cbf_chroma_dc_v[idx] = u8::from(cabac.encode_residual_block(ctx, 3, &v_dc_q, cav, cbv));
+            st.cbf_chroma_dc_v[idx] =
+                u8::from(cabac.encode_residual_block(ctx, 3, &v_dc_q, cav, cbv));
         } else {
             st.cbf_chroma_dc_u[idx] = 0;
             st.cbf_chroma_dc_v[idx] = 0;
@@ -11463,13 +12076,7 @@ fn encode_inter_16x16_mb(
                     let cx = (bx + (blk_x * 4 + dx) as i32).clamp(0, (w - 1) as i32) as usize;
                     let cy = (by + (blk_y * 4 + dy) as i32).clamp(0, (h - 1) as i32) as usize;
                     let ref_p = i32::from(sample_luma_qpel(
-                        ref_y,
-                        w,
-                        h,
-                        cx as i32,
-                        cy as i32,
-                        mvx,
-                        mvy,
+                        ref_y, w, h, cx as i32, cy as i32, mvx, mvy,
                     ));
                     recon_y[cy * w + cx] = (ref_p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
                 }
@@ -11651,15 +12258,8 @@ fn predict_chroma_block(
     }
     for dy in 0..8 {
         for dx in 0..8 {
-            out[dy * 8 + dx] = sample_chroma_mc(
-                plane,
-                cw,
-                ch,
-                (bx + dx) as i32,
-                (by + dy) as i32,
-                mvx,
-                mvy,
-            );
+            out[dy * 8 + dx] =
+                sample_chroma_mc(plane, cw, ch, (bx + dx) as i32, (by + dy) as i32, mvx, mvy);
         }
     }
 }
@@ -11701,8 +12301,8 @@ fn copy_chroma_block(
 /// Write ITU-T H.264 Annex E `hrd_parameters()` syntax block for NAL or VCL HRD.
 fn write_hrd_parameters(bw: &mut BitWriter, bit_rate_bps: u64, cpb_size_bits: u64, cbr_flag: bool) {
     bw.write_ue(0); // cpb_cnt_minus1 = 0 (single CPB schedule)
-    // Keep 64-bit precision for ordinary rates. Scale only where the
-    // unsigned Exp-Golomb value would otherwise exceed its range.
+                    // Keep 64-bit precision for ordinary rates. Scale only where the
+                    // unsigned Exp-Golomb value would otherwise exceed its range.
     let scaled = |bits: u64| {
         let mut scale = 0;
         let mut unit = 64;
@@ -11746,7 +12346,10 @@ pub fn parse_sps_hrd_info(sps_nal: &[u8]) -> Option<H264HrdInfo> {
     let _constraint = br.read_bits(8).ok()?;
     let _level_idc = br.read_bits(8).ok()?;
     let _sps_id = br.read_ue().ok()?;
-    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128
+    ) {
         let chroma_format_idc = br.read_ue().ok()?;
         if chroma_format_idc == 3 {
             let _ = br.read_bit().ok()?;
@@ -12038,7 +12641,11 @@ fn build_sps_nal(
     bw.write_ue(0); // log2_max_frame_num_minus4 = 0 (4 bits)
     bw.write_ue(0); // pic_order_cnt_type = 0
     bw.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
-    bw.write_ue(if use_cabac { u32::from(max_ref_frames.clamp(1, 2)) } else { 1 }); // max_num_ref_frames
+    bw.write_ue(if use_cabac {
+        u32::from(max_ref_frames.clamp(1, 2))
+    } else {
+        1
+    }); // max_num_ref_frames
     bw.write_bit(false); // gaps_in_frame_num_value_allowed_flag
     bw.write_ue((mb_w - 1) as u32);
     bw.write_ue((mb_h - 1) as u32);
@@ -12058,7 +12665,9 @@ fn build_sps_nal(
     // VUI parameters (colorimetry + timing_info -- no encoder/app strings)
     let default_color: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
     let primaries = color_primaries.map(u32::from).unwrap_or(default_color);
-    let transfer = transfer_characteristics.map(u32::from).unwrap_or(default_color);
+    let transfer = transfer_characteristics
+        .map(u32::from)
+        .unwrap_or(default_color);
     let matrix = matrix_coefficients.map(u32::from).unwrap_or(default_color);
     bw.write_bit(true); // vui_parameters_present_flag
     bw.write_bit(false); // aspect_ratio_info_present_flag
@@ -12324,16 +12933,13 @@ fn read_cavlc_block(br: &mut BitReader<'_>, nc: i32, out: &mut [i32]) -> Result<
 }
 
 /// ITU-T H.264 Table 8-13: 4x4 field scan order.
-const FIELD_SCAN_4X4: [usize; 16] = [
-    0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-];
+const FIELD_SCAN_4X4: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
 
 /// ITU-T H.264 Table 8-14: 8x8 field scan order.
 const FIELD_SCAN_8X8: [usize; 64] = [
-     0,  8, 16,  1,  9, 24, 32, 17,  2, 10, 25, 40, 48, 33, 18,  3,
-    11, 26, 41, 56, 49, 34, 19,  4, 12, 27, 42, 57, 50, 35, 20,  5,
-    13, 28, 43, 58, 51, 36, 21,  6, 14, 29, 44, 59, 52, 37, 22,  7,
-    15, 30, 45, 60, 53, 38, 23, 31, 46, 61, 54, 39, 47, 62, 55, 63,
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 10, 25, 40, 48, 33, 18, 3, 11, 26, 41, 56, 49, 34, 19, 4, 12,
+    27, 42, 57, 50, 35, 20, 5, 13, 28, 43, 58, 51, 36, 21, 6, 14, 29, 44, 59, 52, 37, 22, 7, 15,
+    30, 45, 60, 53, 38, 23, 31, 46, 61, 54, 39, 47, 62, 55, 63,
 ];
 
 /// ITU-T H.264 Table 7-3: Default 4x4 Intra/Inter scaling lists (in zigzag scan order).
@@ -12346,15 +12952,13 @@ const DEFAULT_4X4_INTER_ZZ: [u8; 16] = [
 
 /// ITU-T H.264 Table 7-4: Default 8x8 Intra/Inter scaling lists (in zigzag scan order).
 const DEFAULT_8X8_INTRA_ZZ: [u8; 64] = [
-     6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
-    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
-    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25, 25,
+    25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
     31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
 ];
 const DEFAULT_8X8_INTER_ZZ: [u8; 64] = [
-     9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
-    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
-    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22, 22,
+    22, 22, 22, 22, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
     27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
 ];
 
@@ -12399,7 +13003,11 @@ fn read_scaling_list<const N: usize>(
                 return Ok(*default_zz);
             }
         }
-        let cur = if next_scale == 0 { last_scale } else { next_scale };
+        let cur = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
         list_zz[j] = cur as u8;
         last_scale = cur;
     }
@@ -12719,9 +13327,7 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
         let Ok(idc) = br.read_bits(8) else {
             return info;
         };
-        if idc == 255
-            && (br.read_bits(16).is_err() || br.read_bits(16).is_err())
-        {
+        if idc == 255 && (br.read_bits(16).is_err() || br.read_bits(16).is_err()) {
             return info;
         }
     }
@@ -12746,8 +13352,12 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
             return info;
         };
         if colour_desc_present != 0 {
-            let Ok(primaries) = br.read_bits(8) else { return info; };
-            let Ok(transfer) = br.read_bits(8) else { return info; };
+            let Ok(primaries) = br.read_bits(8) else {
+                return info;
+            };
+            let Ok(transfer) = br.read_bits(8) else {
+                return info;
+            };
             let Ok(matrix_coeffs) = br.read_bits(8) else {
                 return info;
             };
@@ -13184,7 +13794,8 @@ impl DecodedYuvFrame {
 
     /// Chroma plane `(width, height)` (`(0, 0)` for monochrome).
     pub const fn chroma_dimensions(&self) -> (usize, usize) {
-        self.chroma_format.chroma_dimensions(self.width, self.height)
+        self.chroma_format
+            .chroma_dimensions(self.width, self.height)
     }
 
     /// True when the frame preserves >8-bit native samples in `y16`/`u16_plane`/`v16_plane`.
@@ -13216,7 +13827,9 @@ impl DecodedYuvFrame {
         let mono = self.chroma_format.is_monochrome();
         let sx = usize::from(self.chroma_format.subsampling_x());
         let sy = usize::from(self.chroma_format.subsampling_y());
-        let count = width.checked_mul(height).ok_or("picture dimensions overflow")?;
+        let count = width
+            .checked_mul(height)
+            .ok_or("picture dimensions overflow")?;
         let chroma = cw.checked_mul(ch).ok_or("chroma dimensions overflow")?;
         let (kr, kb) = match matrix {
             1 => (0.2126, 0.0722),
@@ -13235,10 +13848,17 @@ impl DecodedYuvFrame {
         let c_span = if full_range { max } else { 224.0 * scale };
         let high = self.is_high_bit_depth();
         if high {
-            if self.y16.len() < count || (!mono && (self.u16_plane.len() < chroma || self.v16_plane.len() < chroma)) {
-                return Err("native bit-depth YUV planes are smaller than declared frame geometry".to_owned());
+            if self.y16.len() < count
+                || (!mono && (self.u16_plane.len() < chroma || self.v16_plane.len() < chroma))
+            {
+                return Err(
+                    "native bit-depth YUV planes are smaller than declared frame geometry"
+                        .to_owned(),
+                );
             }
-        } else if self.y.len() < count || (!mono && (self.u.len() < chroma || self.v.len() < chroma)) {
+        } else if self.y.len() < count
+            || (!mono && (self.u.len() < chroma || self.v.len() < chroma))
+        {
             return Err("8-bit YUV planes are smaller than declared frame geometry".to_owned());
         }
         let kg = 1.0 - kr - kb;
@@ -13249,7 +13869,11 @@ impl DecodedYuvFrame {
             let cy = row >> sy;
             for col in 0..width {
                 let yi = row * width + col;
-                let yy = if high { f64::from(self.y16[yi]) } else { f64::from(self.y[yi]) };
+                let yy = if high {
+                    f64::from(self.y16[yi])
+                } else {
+                    f64::from(self.y[yi])
+                };
                 let (uu, vv) = if mono {
                     (c_mid, c_mid)
                 } else {
@@ -13272,7 +13896,8 @@ impl DecodedYuvFrame {
                         _ => {
                             let r = yn + 2.0 * (1.0 - kr) * cr;
                             let b = yn + 2.0 * (1.0 - kb) * cb;
-                            let g = yn - (2.0 * kb * (1.0 - kb) * cb + 2.0 * kr * (1.0 - kr) * cr) / kg;
+                            let g =
+                                yn - (2.0 * kb * (1.0 - kb) * cb + 2.0 * kr * (1.0 - kr) * cr) / kg;
                             (r, g, b)
                         }
                     }
@@ -13451,9 +14076,7 @@ fn parse_slice_header<'a>(
     let mut has_explicit_weights = false;
     let mut weights_l0 = Vec::new();
     let mut weights_l1 = Vec::new();
-    if (pps.weighted_pred && slice_type == 0)
-        || (pps.weighted_bipred_idc == 1 && slice_type == 1)
-    {
+    if (pps.weighted_pred && slice_type == 0) || (pps.weighted_bipred_idc == 1 && slice_type == 1) {
         has_explicit_weights = true;
         luma_log2_wd = br.read_ue()?;
         let has_chroma = sps.chroma_format_idc != 0;
@@ -13463,8 +14086,13 @@ fn parse_slice_header<'a>(
         if luma_log2_wd > 7 || chroma_log2_wd > 7 {
             return Err("invalid prediction weight denominator".into());
         }
-        weights_l0 =
-            read_weight_list(&mut br, num_ref_l0, luma_log2_wd, chroma_log2_wd, has_chroma)?;
+        weights_l0 = read_weight_list(
+            &mut br,
+            num_ref_l0,
+            luma_log2_wd,
+            chroma_log2_wd,
+            has_chroma,
+        )?;
         if slice_type == 1 {
             weights_l1 = read_weight_list(
                 &mut br,
@@ -13781,8 +14409,7 @@ fn mc_luma_block_4x4(
         let sy = iy0 as usize;
         let h6_at = |x: usize, y: usize| -> i32 {
             let r = base_y + y * row_stride + x;
-            i32::from(plane[r - 2])
-                - 5 * i32::from(plane[r - 1])
+            i32::from(plane[r - 2]) - 5 * i32::from(plane[r - 1])
                 + 20 * i32::from(plane[r])
                 + 20 * i32::from(plane[r + 1])
                 - 5 * i32::from(plane[r + 2])
@@ -13790,8 +14417,7 @@ fn mc_luma_block_4x4(
         };
         let v6_at = |x: usize, y: usize| -> i32 {
             let c0 = base_y + (y - 2) * row_stride + x;
-            i32::from(plane[c0])
-                - 5 * i32::from(plane[c0 + row_stride])
+            i32::from(plane[c0]) - 5 * i32::from(plane[c0 + row_stride])
                 + 20 * i32::from(plane[c0 + 2 * row_stride])
                 + 20 * i32::from(plane[c0 + 3 * row_stride])
                 - 5 * i32::from(plane[c0 + 4 * row_stride])
@@ -13865,8 +14491,7 @@ fn mc_luma_block_4x4(
                 for dy in 0..4usize {
                     let y = sy + dy;
                     for dx in 0..4usize {
-                        let c_raw = h6s[dy][dx]
-                            - 5 * h6s[dy + 1][dx]
+                        let c_raw = h6s[dy][dx] - 5 * h6s[dy + 1][dx]
                             + 20 * h6s[dy + 2][dx]
                             + 20 * h6s[dy + 3][dx]
                             - 5 * h6s[dy + 4][dx]
@@ -14189,7 +14814,11 @@ fn intra8_pred_strided(
                         a3(fl[0], fc, ft[0])
                     } else {
                         let k = (-z - 2) as usize;
-                        a3(if k == 0 { fc } else { fl[k - 1] }, fl[k], fl[(k + 1).min(7)])
+                        a3(
+                            if k == 0 { fc } else { fl[k - 1] },
+                            fl[k],
+                            fl[(k + 1).min(7)],
+                        )
                     }
                 }
                 6 => {
@@ -14568,7 +15197,21 @@ impl PicWorkBuf {
     }
 
     /// Return `(base_y_offset_luma, row_stride_luma, h_units_luma, base_y_chroma, row_stride_chroma, h_units_chroma, bx_luma, by_unit_luma, bx_chroma, by_unit_chroma)`.
-    fn mb_plane_geom(&self, mb_addr: usize) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+    fn mb_plane_geom(
+        &self,
+        mb_addr: usize,
+    ) -> (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) {
         let cw = self.coded_w / 2;
         if self.field_pic {
             let mbx = mb_addr % self.mb_w;
@@ -14703,7 +15346,12 @@ impl PicWorkBuf {
     }
 
     /// Locate `(mb_addr, bx4, by4)` covering frame coordinates `(fx, fy)` in coded frame pixels.
-    fn locate_luma_pixel(&self, mb_ref: usize, fx: isize, fy: isize) -> Option<(usize, usize, usize)> {
+    fn locate_luma_pixel(
+        &self,
+        mb_ref: usize,
+        fx: isize,
+        fy: isize,
+    ) -> Option<(usize, usize, usize)> {
         if fx < 0 || fy < 0 || fx >= self.coded_w as isize {
             return None;
         }
@@ -14743,11 +15391,20 @@ impl PicWorkBuf {
     }
 
     /// Return `(fx, fy, row_step)` for the top-left pixel of 4x4 luma sub-block `(bx4, by4)` in `mb_addr`.
-    fn luma_subblock_origin(&self, mb_addr: usize, bx4: usize, by4: usize) -> (isize, isize, isize) {
+    fn luma_subblock_origin(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+    ) -> (isize, isize, isize) {
         if !self.mbaff {
             let mbx = mb_addr % self.mb_w;
             let mby = mb_addr / self.mb_w;
-            return ((mbx * 16 + bx4 * 4) as isize, (mby * 16 + by4 * 4) as isize, 1);
+            return (
+                (mbx * 16 + bx4 * 4) as isize,
+                (mby * 16 + by4 * 4) as isize,
+                1,
+            );
         }
         let (px, py, bot, is_f) = self.mb_coords(mb_addr);
         let fx = (px * 16 + bx4 * 4) as isize;
@@ -14885,8 +15542,9 @@ impl PicWorkBuf {
         if nb.is_none() && nc.is_none() && na.is_some() {
             return mva;
         }
-        let match_cnt =
-            usize::from(ra == target_ref) + usize::from(rb == target_ref) + usize::from(rc == target_ref);
+        let match_cnt = usize::from(ra == target_ref)
+            + usize::from(rb == target_ref)
+            + usize::from(rc == target_ref);
         if match_cnt == 1 {
             if ra == target_ref {
                 return mva;
@@ -14896,14 +15554,19 @@ impl PicWorkBuf {
             }
             return mvc;
         }
-        (
-            median3(mva.0, mvb.0, mvc.0),
-            median3(mva.1, mvb.1, mvc.1),
-        )
+        (median3(mva.0, mvb.0, mvc.0), median3(mva.1, mvb.1, mvc.1))
     }
 
     /// ITU-T H.264 §9.3.3.1.1.7 `amvd` neighbor sum for CABAC MVD context selection.
-    fn cabac_amvd(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, comp: usize, list: usize) -> u32 {
+    fn cabac_amvd(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        pw4: usize,
+        comp: usize,
+        list: usize,
+    ) -> u32 {
         let curr_field = self.mb_coords(mb_addr).3;
         let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
         let mut sum = 0u32;
@@ -14914,11 +15577,19 @@ impl PicWorkBuf {
                 continue;
             }
             let blk = y * 4 + x;
-            let r = if list == 0 { slot.ref_l0[blk] } else { slot.ref_l1[blk] };
+            let r = if list == 0 {
+                slot.ref_l0[blk]
+            } else {
+                slot.ref_l1[blk]
+            };
             if r < 0 {
                 continue;
             }
-            let mvd = if list == 0 { slot.mvd_l0[blk] } else { slot.mvd_l1[blk] };
+            let mvd = if list == 0 {
+                slot.mvd_l0[blk]
+            } else {
+                slot.mvd_l1[blk]
+            };
             let raw = if comp == 0 { mvd.0.abs() } else { mvd.1.abs() };
             let scaled = if comp == 1 && self.mbaff && curr_field != slot.is_field {
                 if !curr_field && slot.is_field {
@@ -14935,14 +15606,26 @@ impl PicWorkBuf {
     }
 
     /// Compute CAVLC `nC` for 4x4 luma (`is_chroma == None`) or 2x2 chroma (`Some(plane)`).
-    fn compute_nc_block(&self, mb_addr: usize, bx: usize, by: usize, chroma_plane: Option<usize>, constrained_intra: bool, curr_intra: bool) -> i32 {
+    fn compute_nc_block(
+        &self,
+        mb_addr: usize,
+        bx: usize,
+        by: usize,
+        chroma_plane: Option<usize>,
+        constrained_intra: bool,
+        curr_intra: bool,
+    ) -> i32 {
         let allow = |cand: usize| -> bool {
             !(curr_intra && constrained_intra && !self.mbs[cand].is_intra)
         };
         if let Some(pl) = chroma_plane {
             let (na, nb) = self.chroma_neighbors(mb_addr, bx, by);
-            let va = na.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
-            let vb = nb.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
+            let va = na
+                .filter(|&(m, _, _)| allow(m))
+                .map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
+            let vb = nb
+                .filter(|&(m, _, _)| allow(m))
+                .map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
             match (va, vb) {
                 (Some(a), Some(b)) => (a + b + 1) >> 1,
                 (Some(a), None) => a,
@@ -14951,8 +15634,12 @@ impl PicWorkBuf {
             }
         } else {
             let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx, by, 1);
-            let va = na.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
-            let vb = nb.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
+            let va = na
+                .filter(|&(m, _, _)| allow(m))
+                .map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
+            let vb = nb
+                .filter(|&(m, _, _)| allow(m))
+                .map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
             match (va, vb) {
                 (Some(a), Some(b)) => (a + b + 1) >> 1,
                 (Some(a), None) => a,
@@ -15081,10 +15768,9 @@ impl PicWorkBuf {
                             (cs.ref_id_l1, cs.mv_l1)
                         };
                         col_mv = (i32::from(cmv.0), i32::from(cmv.1));
-                        if let Some(pos) = ref_l0
-                            .iter()
-                            .position(|&di| dpb.get(dpb_idx_of(di)).is_some_and(|p| p.pic_id == cid))
-                        {
+                        if let Some(pos) = ref_l0.iter().position(|&di| {
+                            dpb.get(dpb_idx_of(di)).is_some_and(|p| p.pic_id == cid)
+                        }) {
                             r0 = pos as i8;
                         }
                     }
@@ -15157,7 +15843,15 @@ impl PicWorkBuf {
         )
     }
 
-    fn cabac_cbf_mb_cond(&self, mb_addr: usize, curr_field: bool, curr_intra: bool, constrained: bool, cat: usize, plane: usize) -> (u8, u8) {
+    fn cabac_cbf_mb_cond(
+        &self,
+        mb_addr: usize,
+        curr_field: bool,
+        curr_intra: bool,
+        constrained: bool,
+        cat: usize,
+        plane: usize,
+    ) -> (u8, u8) {
         let unavail = u8::from(curr_intra);
         let term = |opt: Option<usize>| -> u8 {
             let Some(m) = opt else { return unavail };
@@ -15183,7 +15877,14 @@ impl PicWorkBuf {
         )
     }
 
-    fn cabac_cbf_luma_cond(&self, mb_addr: usize, bx4: usize, by4: usize, curr_intra: bool, constrained: bool) -> (u8, u8) {
+    fn cabac_cbf_luma_cond(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        curr_intra: bool,
+        constrained: bool,
+    ) -> (u8, u8) {
         let unavail = u8::from(curr_intra);
         let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, 1);
         let term = |opt: Option<(usize, usize, usize)>| -> u8 {
@@ -15203,7 +15904,15 @@ impl PicWorkBuf {
         (term(na), term(nb))
     }
 
-    fn cabac_cbf_chroma_ac_cond(&self, mb_addr: usize, plane: usize, cx2: usize, cy2: usize, curr_intra: bool, constrained: bool) -> (u8, u8) {
+    fn cabac_cbf_chroma_ac_cond(
+        &self,
+        mb_addr: usize,
+        plane: usize,
+        cx2: usize,
+        cy2: usize,
+        curr_intra: bool,
+        constrained: bool,
+    ) -> (u8, u8) {
         let unavail = u8::from(curr_intra);
         let (na, nb) = self.chroma_neighbors(mb_addr, cx2, cy2);
         let term = |opt: Option<(usize, usize, usize)>| -> u8 {
@@ -15223,7 +15932,14 @@ impl PicWorkBuf {
         (term(na), term(nb))
     }
 
-    fn cabac_ref_idx_cond(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, list: usize) -> (bool, bool) {
+    fn cabac_ref_idx_cond(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        pw4: usize,
+        list: usize,
+    ) -> (bool, bool) {
         let curr_field = self.mb_coords(mb_addr).3;
         let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
         let term = |opt: Option<(usize, usize, usize)>| -> bool {
@@ -15238,7 +15954,11 @@ impl PicWorkBuf {
             {
                 return false;
             }
-            let raw = if list == 0 { slot.ref_l0[blk] } else { slot.ref_l1[blk] };
+            let raw = if list == 0 {
+                slot.ref_l0[blk]
+            } else {
+                slot.ref_l1[blk]
+            };
             if raw < 0 {
                 return false;
             }
@@ -15251,7 +15971,14 @@ impl PicWorkBuf {
         (term(na), term(nb))
     }
 
-    fn intra_avail_flags(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, constrained: bool) -> (bool, bool, bool, bool) {
+    fn intra_avail_flags(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        pw4: usize,
+        constrained: bool,
+    ) -> (bool, bool, bool, bool) {
         let (na, nb, ntr, ntl) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
         let ok = |opt: Option<(usize, usize, usize)>| -> bool {
             opt.is_some_and(|(m, _, _)| m == mb_addr || !constrained || self.mbs[m].is_intra)
@@ -15259,7 +15986,12 @@ impl PicWorkBuf {
         (ok(nb), ok(na), ok(ntl), ok(ntr))
     }
 
-    fn mb_intra_avail_flags(&self, mb_addr: usize, curr_field: bool, constrained: bool) -> (bool, bool, bool) {
+    fn mb_intra_avail_flags(
+        &self,
+        mb_addr: usize,
+        curr_field: bool,
+        constrained: bool,
+    ) -> (bool, bool, bool) {
         let (na, nb, _, ntl) = self.luma_neighbors(mb_addr, 0, 0, 4);
         let _ = curr_field;
         let ok = |opt: Option<(usize, usize, usize)>| -> bool {
@@ -15268,7 +16000,13 @@ impl PicWorkBuf {
         (ok(nb), ok(na), ok(ntl))
     }
 
-    fn predicted_intra4_mode(&self, mb_addr: usize, bx4: usize, by4: usize, constrained: bool) -> u8 {
+    fn predicted_intra4_mode(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        constrained: bool,
+    ) -> u8 {
         let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, 1);
         let allow = |m: usize| -> bool { m == mb_addr || !constrained || self.mbs[m].is_intra };
         let Some((ma, xa, ya)) = na.filter(|&(m, _, _)| allow(m)) else {
@@ -15319,8 +16057,16 @@ impl PicWorkBuf {
         let qp = i32::from(self.mbs[mb_addr].qp);
         let qpc_u = QPC_TABLE[(qp + pps.chroma_qp_offset_u).clamp(0, 51) as usize];
         let qpc_v = QPC_TABLE[(qp + pps.chroma_qp_offset_v).clamp(0, 51) as usize];
-        let su = if is_intra { &pps.scale4x4[1] } else { &pps.scale4x4[4] };
-        let sv = if is_intra { &pps.scale4x4[2] } else { &pps.scale4x4[5] };
+        let su = if is_intra {
+            &pps.scale4x4[1]
+        } else {
+            &pps.scale4x4[4]
+        };
+        let sv = if is_intra {
+            &pps.scale4x4[2]
+        } else {
+            &pps.scale4x4[5]
+        };
         let u_dc = dequant_chroma_dc_scaled(u_dc_zz, qpc_u, su[0]);
         let v_dc = dequant_chroma_dc_scaled(v_dc_zz, qpc_v, sv[0]);
         for by4 in 0..2 {
@@ -15475,45 +16221,48 @@ impl PicWorkBuf {
             None
         };
 
-        let resolve_ref = |list_refs: &[usize], r_idx: i8| -> Option<(&RefPic, usize, usize, usize, usize, Option<u8>, usize)> {
-            if r_idx < 0 || dpb.is_empty() {
-                return None;
-            }
-            let r_u = r_idx as usize;
-            if self.mbaff && is_field_mb {
-                let frame_idx = r_u >> 1;
-                let ref_bot = (r_u & 1) ^ bot;
-                let &dpb_i = list_refs.get(frame_idx).or_else(|| list_refs.first())?;
-                let pic = dpb.get(dpb_i)?;
-                Some((
-                    pic,
-                    ref_bot * self.coded_w,
-                    2 * self.coded_w,
-                    ref_bot * cw,
-                    2 * cw,
-                    Some(ref_bot as u8),
-                    frame_idx,
-                ))
-            } else if self.field_pic {
-                let &entry = list_refs.get(r_u).or_else(|| list_refs.first())?;
-                let dpb_i = entry >> 1;
-                let ref_par = entry & 1;
-                let pic = dpb.get(dpb_i)?;
-                Some((
-                    pic,
-                    ref_par * self.coded_w,
-                    2 * self.coded_w,
-                    ref_par * cw,
-                    2 * cw,
-                    Some(ref_par as u8),
-                    r_u,
-                ))
-            } else {
-                let &dpb_i = list_refs.get(r_u).or_else(|| list_refs.first())?;
-                let pic = dpb.get(dpb_i)?;
-                Some((pic, 0, self.coded_w, 0, cw, None, r_u))
-            }
-        };
+        let resolve_ref =
+            |list_refs: &[usize],
+             r_idx: i8|
+             -> Option<(&RefPic, usize, usize, usize, usize, Option<u8>, usize)> {
+                if r_idx < 0 || dpb.is_empty() {
+                    return None;
+                }
+                let r_u = r_idx as usize;
+                if self.mbaff && is_field_mb {
+                    let frame_idx = r_u >> 1;
+                    let ref_bot = (r_u & 1) ^ bot;
+                    let &dpb_i = list_refs.get(frame_idx).or_else(|| list_refs.first())?;
+                    let pic = dpb.get(dpb_i)?;
+                    Some((
+                        pic,
+                        ref_bot * self.coded_w,
+                        2 * self.coded_w,
+                        ref_bot * cw,
+                        2 * cw,
+                        Some(ref_bot as u8),
+                        frame_idx,
+                    ))
+                } else if self.field_pic {
+                    let &entry = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                    let dpb_i = entry >> 1;
+                    let ref_par = entry & 1;
+                    let pic = dpb.get(dpb_i)?;
+                    Some((
+                        pic,
+                        ref_par * self.coded_w,
+                        2 * self.coded_w,
+                        ref_par * cw,
+                        2 * cw,
+                        Some(ref_par as u8),
+                        r_u,
+                    ))
+                } else {
+                    let &dpb_i = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                    let pic = dpb.get(dpb_i)?;
+                    Some((pic, 0, self.coded_w, 0, cw, None, r_u))
+                }
+            };
 
         let implicit_weights = |p0: &RefPic, p1: &RefPic| -> (i32, i32) {
             if p0.long_term_idx.is_some() || p1.long_term_idx.is_some() || p0.poc == p1.poc {
@@ -15657,7 +16406,8 @@ impl PicWorkBuf {
                                         } else {
                                             v0 * e0.luma_weight
                                         };
-                                        pred_y[dst_row + dx] = (scaled + e0.luma_offset).clamp(0, 255);
+                                        pred_y[dst_row + dx] =
+                                            (scaled + e0.luma_offset).clamp(0, 255);
                                     }
                                 }
                             } else {
@@ -15700,7 +16450,8 @@ impl PicWorkBuf {
                                         } else {
                                             v1 * e1.luma_weight
                                         };
-                                        pred_y[dst_row + dx] = (scaled + e1.luma_offset).clamp(0, 255);
+                                        pred_y[dst_row + dx] =
+                                            (scaled + e1.luma_offset).clamp(0, 255);
                                     }
                                 }
                             } else {
@@ -15811,12 +16562,30 @@ impl PicWorkBuf {
                             match (c0_ok, c1_ok) {
                                 (Some((p0, _, _, bc0, sc0, rpar0, idx0)), None) => {
                                     let u0 = sample_chroma_mc_strided(
-                                        &p0.u, bc0, sc0, cw, h_units_c, cx, cy, mv0.0, mv0.1,
-                                        curr_parity, rpar0,
+                                        &p0.u,
+                                        bc0,
+                                        sc0,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv0.0,
+                                        mv0.1,
+                                        curr_parity,
+                                        rpar0,
                                     );
                                     let v0 = sample_chroma_mc_strided(
-                                        &p0.v, bc0, sc0, cw, h_units_c, cx, cy, mv0.0, mv0.1,
-                                        curr_parity, rpar0,
+                                        &p0.v,
+                                        bc0,
+                                        sc0,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv0.0,
+                                        mv0.1,
+                                        curr_parity,
+                                        rpar0,
                                     );
                                     if sh.has_explicit_weights {
                                         if let Some(e0) = sh.weights_l0.get(idx0) {
@@ -15831,8 +16600,10 @@ impl PicWorkBuf {
                                             } else {
                                                 v0 * e0.chroma_weight[1]
                                             };
-                                            pred_u[idx_c] = (su + e0.chroma_offset[0]).clamp(0, 255) as u8;
-                                            pred_v[idx_c] = (sv + e0.chroma_offset[1]).clamp(0, 255) as u8;
+                                            pred_u[idx_c] =
+                                                (su + e0.chroma_offset[0]).clamp(0, 255) as u8;
+                                            pred_v[idx_c] =
+                                                (sv + e0.chroma_offset[1]).clamp(0, 255) as u8;
                                         } else {
                                             pred_u[idx_c] = u0 as u8;
                                             pred_v[idx_c] = v0 as u8;
@@ -15844,12 +16615,30 @@ impl PicWorkBuf {
                                 }
                                 (None, Some((p1, _, _, bc1, sc1, rpar1, idx1))) => {
                                     let u1 = sample_chroma_mc_strided(
-                                        &p1.u, bc1, sc1, cw, h_units_c, cx, cy, mv1.0, mv1.1,
-                                        curr_parity, rpar1,
+                                        &p1.u,
+                                        bc1,
+                                        sc1,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv1.0,
+                                        mv1.1,
+                                        curr_parity,
+                                        rpar1,
                                     );
                                     let v1 = sample_chroma_mc_strided(
-                                        &p1.v, bc1, sc1, cw, h_units_c, cx, cy, mv1.0, mv1.1,
-                                        curr_parity, rpar1,
+                                        &p1.v,
+                                        bc1,
+                                        sc1,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv1.0,
+                                        mv1.1,
+                                        curr_parity,
+                                        rpar1,
                                     );
                                     if sh.has_explicit_weights {
                                         if let Some(e1) = sh.weights_l1.get(idx1) {
@@ -15864,8 +16653,10 @@ impl PicWorkBuf {
                                             } else {
                                                 v1 * e1.chroma_weight[1]
                                             };
-                                            pred_u[idx_c] = (su + e1.chroma_offset[0]).clamp(0, 255) as u8;
-                                            pred_v[idx_c] = (sv + e1.chroma_offset[1]).clamp(0, 255) as u8;
+                                            pred_u[idx_c] =
+                                                (su + e1.chroma_offset[0]).clamp(0, 255) as u8;
+                                            pred_v[idx_c] =
+                                                (sv + e1.chroma_offset[1]).clamp(0, 255) as u8;
                                         } else {
                                             pred_u[idx_c] = u1 as u8;
                                             pred_v[idx_c] = v1 as u8;
@@ -15880,49 +16671,92 @@ impl PicWorkBuf {
                                     Some((p1, _, _, bc1, sc1, rpar1, idx1)),
                                 ) => {
                                     let u0 = sample_chroma_mc_strided(
-                                        &p0.u, bc0, sc0, cw, h_units_c, cx, cy, mv0.0, mv0.1,
-                                        curr_parity, rpar0,
+                                        &p0.u,
+                                        bc0,
+                                        sc0,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv0.0,
+                                        mv0.1,
+                                        curr_parity,
+                                        rpar0,
                                     );
                                     let v0 = sample_chroma_mc_strided(
-                                        &p0.v, bc0, sc0, cw, h_units_c, cx, cy, mv0.0, mv0.1,
-                                        curr_parity, rpar0,
+                                        &p0.v,
+                                        bc0,
+                                        sc0,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv0.0,
+                                        mv0.1,
+                                        curr_parity,
+                                        rpar0,
                                     );
                                     let u1 = sample_chroma_mc_strided(
-                                        &p1.u, bc1, sc1, cw, h_units_c, cx, cy, mv1.0, mv1.1,
-                                        curr_parity, rpar1,
+                                        &p1.u,
+                                        bc1,
+                                        sc1,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv1.0,
+                                        mv1.1,
+                                        curr_parity,
+                                        rpar1,
                                     );
                                     let v1 = sample_chroma_mc_strided(
-                                        &p1.v, bc1, sc1, cw, h_units_c, cx, cy, mv1.0, mv1.1,
-                                        curr_parity, rpar1,
+                                        &p1.v,
+                                        bc1,
+                                        sc1,
+                                        cw,
+                                        h_units_c,
+                                        cx,
+                                        cy,
+                                        mv1.0,
+                                        mv1.1,
+                                        curr_parity,
+                                        rpar1,
                                     );
                                     if sh.has_explicit_weights {
-                                        if let (Some(e0), Some(e1)) = (
-                                            sh.weights_l0.get(idx0),
-                                            sh.weights_l1.get(idx1),
-                                        ) {
+                                        if let (Some(e0), Some(e1)) =
+                                            (sh.weights_l0.get(idx0), sh.weights_l1.get(idx1))
+                                        {
                                             let wd = sh.chroma_log2_wd;
                                             pred_u[idx_c] = ((((u0 * e0.chroma_weight[0]
                                                 + u1 * e1.chroma_weight[0]
                                                 + (1 << wd))
                                                 >> (wd + 1))
-                                                + ((e0.chroma_offset[0] + e1.chroma_offset[0] + 1)
+                                                + ((e0.chroma_offset[0]
+                                                    + e1.chroma_offset[0]
+                                                    + 1)
                                                     >> 1))
-                                                .clamp(0, 255)) as u8;
+                                                .clamp(0, 255))
+                                                as u8;
                                             pred_v[idx_c] = ((((v0 * e0.chroma_weight[1]
                                                 + v1 * e1.chroma_weight[1]
                                                 + (1 << wd))
                                                 >> (wd + 1))
-                                                + ((e0.chroma_offset[1] + e1.chroma_offset[1] + 1)
+                                                + ((e0.chroma_offset[1]
+                                                    + e1.chroma_offset[1]
+                                                    + 1)
                                                     >> 1))
-                                                .clamp(0, 255)) as u8;
+                                                .clamp(0, 255))
+                                                as u8;
                                         } else {
                                             pred_u[idx_c] = ((u0 + u1 + 1) >> 1) as u8;
                                             pred_v[idx_c] = ((v0 + v1 + 1) >> 1) as u8;
                                         }
                                     } else if use_implicit_bipred {
                                         let (w0, w1) = implicit_weights(p0, p1);
-                                        pred_u[idx_c] = ((u0 * w0 + u1 * w1 + 32) >> 6).clamp(0, 255) as u8;
-                                        pred_v[idx_c] = ((v0 * w0 + v1 * w1 + 32) >> 6).clamp(0, 255) as u8;
+                                        pred_u[idx_c] =
+                                            ((u0 * w0 + u1 * w1 + 32) >> 6).clamp(0, 255) as u8;
+                                        pred_v[idx_c] =
+                                            ((v0 * w0 + v1 * w1 + 32) >> 6).clamp(0, 255) as u8;
                                     } else {
                                         pred_u[idx_c] = ((u0 + u1 + 1) >> 1) as u8;
                                         pred_v[idx_c] = ((v0 + v1 + 1) >> 1) as u8;
@@ -15952,9 +16786,7 @@ impl PicWorkBuf {
             for sub8 in 0..4usize {
                 let sx = (sub8 % 2) * 8;
                 let sy = (sub8 / 2) * 8;
-                if (cbp_luma & (1 << sub8)) == 0
-                    || !luma_8x8_q[sub8].iter().any(|&c| c != 0)
-                {
+                if (cbp_luma & (1 << sub8)) == 0 || !luma_8x8_q[sub8].iter().any(|&c| c != 0) {
                     for dy in 0..8usize {
                         let row = base_y + (by_y + sy + dy) * stride_y + bx_y + sx;
                         let src = (sy + dy) * 16 + sx;
@@ -15987,7 +16819,8 @@ impl PicWorkBuf {
                     let bidx = blk_y * 4 + blk_x;
                     if (cbp_luma & (1 << quad)) == 0 || luma_4x4_q[bidx] == [0i32; 16] {
                         for dy in 0..4usize {
-                            let row = base_y + (by_y + blk_y * 4 + dy) * stride_y + bx_y + blk_x * 4;
+                            let row =
+                                base_y + (by_y + blk_y * 4 + dy) * stride_y + bx_y + blk_x * 4;
                             let src = (blk_y * 4 + dy) * 16 + blk_x * 4;
                             for dx in 0..4usize {
                                 self.y[row + dx] = pred_y[src + dx] as u8;
@@ -15999,8 +16832,7 @@ impl PicWorkBuf {
                             let row = base_y + (by_y + blk_y * 4 + dy) * stride_y;
                             for dx in 0..4usize {
                                 let col = bx_y + blk_x * 4 + dx;
-                                self.y[row + col] = (pred_y
-                                    [(blk_y * 4 + dy) * 16 + blk_x * 4 + dx]
+                                self.y[row + col] = (pred_y[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx]
                                     + idct[dy * 4 + dx])
                                     .clamp(0, 255)
                                     as u8;
@@ -16204,8 +17036,7 @@ fn decode_slice_cabac(
         1 => CabacSliceType::B,
         _ => CabacSliceType::P,
     };
-    let mut ctx =
-        init_cabac_contexts_with_idc(stype, u32::from(sh.cabac_init_idc), sh.slice_qp);
+    let mut ctx = init_cabac_contexts_with_idc(stype, u32::from(sh.cabac_init_idc), sh.slice_qp);
     let total_mbs = buf.mbs.len();
     let start_mb = if buf.mbaff {
         sh.first_mb.saturating_mul(2)
@@ -16267,7 +17098,16 @@ fn decode_slice_cabac(
                     buf.mbs[2 * pair].is_field = f;
                     buf.mbs[2 * pair + 1].is_field = f;
                     buf.apply_skip_mb(
-                        2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                        2 * pair,
+                        cur_qp,
+                        slice_id,
+                        sh,
+                        sps,
+                        pps,
+                        curr_poc,
+                        ref_l0,
+                        ref_l1,
+                        dpb,
                     );
                     pending_top_skip = false;
                 }
@@ -16297,15 +17137,32 @@ fn decode_slice_cabac(
             buf.mbs[2 * pair + 1].is_field = pair_f;
             if pending_top_skip {
                 buf.apply_skip_mb(
-                    2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                    2 * pair,
+                    cur_qp,
+                    slice_id,
+                    sh,
+                    sps,
+                    pps,
+                    curr_poc,
+                    ref_l0,
+                    ref_l1,
+                    dpb,
                 );
                 pending_top_skip = false;
             }
         }
 
         let is_field_mb = buf.mbs[mb_addr].is_field;
-        let scan4 = if is_field_mb { &FIELD_SCAN_4X4 } else { &ZIGZAG_4X4 };
-        let scan8 = if is_field_mb { &FIELD_SCAN_8X8 } else { &ZIGZAG_8X8 };
+        let scan4 = if is_field_mb {
+            &FIELD_SCAN_4X4
+        } else {
+            &ZIGZAG_4X4
+        };
+        let scan8 = if is_field_mb {
+            &FIELD_SCAN_8X8
+        } else {
+            &ZIGZAG_8X8
+        };
 
         let mb_type = if is_p {
             cabac.decode_mb_type_p(&mut ctx)?
@@ -16327,12 +17184,10 @@ fn decode_slice_cabac(
             cabac.decode_mb_type_i(&mut ctx, l_not_i4, t_not_i4)
         };
 
-        let is_ipcm = (!is_p && !is_b && mb_type == 25)
-            || (is_p && mb_type == 30)
-            || (is_b && mb_type == 48);
-        let is_inxn = (!is_p && !is_b && mb_type == 0)
-            || (is_p && mb_type == 5)
-            || (is_b && mb_type == 23);
+        let is_ipcm =
+            (!is_p && !is_b && mb_type == 25) || (is_p && mb_type == 30) || (is_b && mb_type == 48);
+        let is_inxn =
+            (!is_p && !is_b && mb_type == 0) || (is_p && mb_type == 5) || (is_b && mb_type == 23);
         let i16_base = if is_p {
             (6..=29).contains(&mb_type).then(|| mb_type - 6)
         } else if is_b {
@@ -16364,7 +17219,8 @@ fn decode_slice_cabac(
             };
             let mut modes = [2u8; 16];
             for &(dx, dy) in mode_pos {
-                let predicted = buf.predicted_intra4_mode(mb_addr, dx, dy, pps.constrained_intra_pred);
+                let predicted =
+                    buf.predicted_intra4_mode(mb_addr, dx, dy, pps.constrained_intra_pred);
                 let mode = cabac.decode_intra4x4_pred_mode(&mut ctx, predicted);
                 modes[dy * 4 + dx] = mode;
                 for yy in 0..if use_8x8 { 2 } else { 1 } {
@@ -16374,12 +17230,12 @@ fn decode_slice_cabac(
                 }
             }
             let chroma_mode = if sps.chroma_format_idc != 0 {
-                let l_cz = buf
-                    .mb_neighbor_a(mb_addr, is_field_mb)
-                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
-                let t_cz = buf
-                    .mb_neighbor_b(mb_addr, is_field_mb)
-                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                let l_cz = buf.mb_neighbor_a(mb_addr, is_field_mb).is_some_and(|m| {
+                    buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0
+                });
+                let t_cz = buf.mb_neighbor_b(mb_addr, is_field_mb).is_some_and(|m| {
+                    buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0
+                });
                 cabac.decode_intra_chroma_pred_mode(&mut ctx, l_cz, t_cz)
             } else {
                 0
@@ -16407,7 +17263,10 @@ fn decode_slice_cabac(
                 buf.mb_plane_geom(mb_addr);
             if use_8x8 {
                 let s8 = &pps.scale8x8[0];
-                for (sub8, &(dx, dy)) in [(0usize, 0usize), (2, 0), (0, 2), (2, 2)].iter().enumerate() {
+                for (sub8, &(dx, dy)) in [(0usize, 0usize), (2, 0), (0, 2), (2, 2)]
+                    .iter()
+                    .enumerate()
+                {
                     let mut q = [0i32; 64];
                     let has_nz = (cbp_luma & (1 << sub8)) != 0;
                     if has_nz {
@@ -16459,13 +17318,16 @@ fn decode_slice_cabac(
                     let bi = dy * 4 + dx;
                     let mut q = [0i32; 16];
                     if (cbp_luma & (1 << ((dy / 2) * 2 + dx / 2))) != 0 {
-                        let (ca, cb) =
-                            buf.cabac_cbf_luma_cond(mb_addr, dx, dy, true, pps.constrained_intra_pred);
+                        let (ca, cb) = buf.cabac_cbf_luma_cond(
+                            mb_addr,
+                            dx,
+                            dy,
+                            true,
+                            pps.constrained_intra_pred,
+                        );
                         let mut zz = [0i32; 16];
                         let cbf = if is_field_mb {
-                            cabac.decode_residual_block_mode(
-                                &mut ctx, 2, &mut zz, ca, cb, true,
-                            )
+                            cabac.decode_residual_block_mode(&mut ctx, 2, &mut zz, ca, cb, true)
                         } else {
                             cabac.decode_residual_block(&mut ctx, 2, &mut zz, ca, cb)
                         };
@@ -16539,7 +17401,12 @@ fn decode_slice_cabac(
                                 );
                                 let mut zz = [0i32; 15];
                                 let cbf = cabac.decode_residual_block_mode(
-                                    &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                    &mut ctx,
+                                    4,
+                                    &mut zz,
+                                    ca,
+                                    cb,
+                                    is_field_mb,
                                 );
                                 buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] = u8::from(cbf);
                                 if cbf {
@@ -16598,12 +17465,12 @@ fn decode_slice_cabac(
             buf.mbs[mb_addr].cbp_luma = if has_luma_ac { 0x0F } else { 0 };
             buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
             let chroma_mode = if sps.chroma_format_idc != 0 {
-                let l_cz = buf
-                    .mb_neighbor_a(mb_addr, is_field_mb)
-                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
-                let t_cz = buf
-                    .mb_neighbor_b(mb_addr, is_field_mb)
-                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                let l_cz = buf.mb_neighbor_a(mb_addr, is_field_mb).is_some_and(|m| {
+                    buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0
+                });
+                let t_cz = buf.mb_neighbor_b(mb_addr, is_field_mb).is_some_and(|m| {
+                    buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0
+                });
                 cabac.decode_intra_chroma_pred_mode(&mut ctx, l_cz, t_cz)
             } else {
                 0
@@ -16614,14 +17481,8 @@ fn decode_slice_cabac(
             cur_qp = (i32::from(cur_qp) + dqp).rem_euclid(52) as u8;
             buf.mbs[mb_addr].qp = cur_qp;
 
-            let (ca, cb) = buf.cabac_cbf_mb_cond(
-                mb_addr,
-                is_field_mb,
-                true,
-                pps.constrained_intra_pred,
-                0,
-                0,
-            );
+            let (ca, cb) =
+                buf.cabac_cbf_mb_cond(mb_addr, is_field_mb, true, pps.constrained_intra_pred, 0, 0);
             let mut dc_zz = [0i32; 16];
             let dc_cbf =
                 cabac.decode_residual_block_mode(&mut ctx, 0, &mut dc_zz, ca, cb, is_field_mb);
@@ -16642,9 +17503,8 @@ fn decode_slice_cabac(
                         pps.constrained_intra_pred,
                     );
                     let mut zz = [0i32; 15];
-                    let cbf = cabac.decode_residual_block_mode(
-                        &mut ctx, 1, &mut zz, ca, cb, is_field_mb,
-                    );
+                    let cbf =
+                        cabac.decode_residual_block_mode(&mut ctx, 1, &mut zz, ca, cb, is_field_mb);
                     buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(cbf);
                     buf.mbs[mb_addr].nz_luma[bi] = u8::from(cbf);
                     if cbf {
@@ -16689,7 +17549,12 @@ fn decode_slice_cabac(
                                 );
                                 let mut zz = [0i32; 15];
                                 let cbf = cabac.decode_residual_block_mode(
-                                    &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                    &mut ctx,
+                                    4,
+                                    &mut zz,
+                                    ca,
+                                    cb,
+                                    is_field_mb,
                                 );
                                 buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] = u8::from(cbf);
                                 if cbf {
@@ -16708,7 +17573,17 @@ fn decode_slice_cabac(
                 }
             }
             buf.reconstruct_intra16_mb(
-                mb_addr, pred_mode, chroma_mode, &dc_q, &ac_q, &u_dc, &v_dc, &u_ac, &v_ac, sps, pps,
+                mb_addr,
+                pred_mode,
+                chroma_mode,
+                &dc_q,
+                &ac_q,
+                &u_dc,
+                &v_dc,
+                &u_ac,
+                &v_ac,
+                sps,
+                pps,
             );
         } else {
             // Inter macroblock (P or B)
@@ -16793,7 +17668,9 @@ fn decode_slice_cabac(
                         let sy = (s / 2) * 2;
                         let r = if eff_l0 > 1 && !(is_p && mb_type == 4) {
                             let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, sx, sy, 2, 0);
-                            cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l0 - 1) as u8) as i8
+                            cabac
+                                .decode_ref_idx_l0(&mut ctx, la, ta)
+                                .min((eff_l0 - 1) as u8) as i8
                         } else {
                             0
                         };
@@ -16812,8 +17689,9 @@ fn decode_slice_cabac(
                             let sy = (s / 2) * 2;
                             let r = if eff_l1 > 1 {
                                 let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, sx, sy, 2, 1);
-                                cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l1 - 1) as u8)
-                                    as i8
+                                cabac
+                                    .decode_ref_idx_l0(&mut ctx, la, ta)
+                                    .min((eff_l1 - 1) as u8) as i8
                             } else {
                                 0
                             };
@@ -16910,7 +17788,9 @@ fn decode_slice_cabac(
                     if (dir & 1) != 0 {
                         let r = if eff_l0 > 1 {
                             let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, bx, by, pw, 0);
-                            cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l0 - 1) as u8) as i8
+                            cabac
+                                .decode_ref_idx_l0(&mut ctx, la, ta)
+                                .min((eff_l0 - 1) as u8) as i8
                         } else {
                             0
                         };
@@ -16926,8 +17806,9 @@ fn decode_slice_cabac(
                         if (dir & 2) != 0 {
                             let r = if eff_l1 > 1 {
                                 let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, bx, by, pw, 1);
-                                cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l1 - 1) as u8)
-                                    as i8
+                                cabac
+                                    .decode_ref_idx_l0(&mut ctx, la, ta)
+                                    .min((eff_l1 - 1) as u8) as i8
                             } else {
                                 0
                             };
@@ -17036,7 +17917,12 @@ fn decode_slice_cabac(
                             let (ca, cb) = buf.cabac_cbf_luma_cond(mb_addr, bx4, by4, false, false);
                             let mut zz = [0i32; 16];
                             let cbf = cabac.decode_residual_block_mode(
-                                &mut ctx, 2, &mut zz, ca, cb, is_field_mb,
+                                &mut ctx,
+                                2,
+                                &mut zz,
+                                ca,
+                                cb,
+                                is_field_mb,
                             );
                             buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(cbf);
                             buf.mbs[mb_addr].nz_luma[bi] = u8::from(cbf);
@@ -17056,7 +17942,12 @@ fn decode_slice_cabac(
                                 buf.cabac_cbf_mb_cond(mb_addr, is_field_mb, false, false, 3, pl);
                             let dst = if pl == 0 { &mut u_dc } else { &mut v_dc };
                             let cbf = cabac.decode_residual_block_mode(
-                                &mut ctx, 3, dst, ca, cb, is_field_mb,
+                                &mut ctx,
+                                3,
+                                dst,
+                                ca,
+                                cb,
+                                is_field_mb,
                             );
                             buf.mbs[mb_addr].cbf_chroma_dc[pl] = u8::from(cbf);
                         }
@@ -17070,7 +17961,12 @@ fn decode_slice_cabac(
                                     );
                                     let mut zz = [0i32; 15];
                                     let cbf = cabac.decode_residual_block_mode(
-                                        &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                        &mut ctx,
+                                        4,
+                                        &mut zz,
+                                        ca,
+                                        cb,
+                                        is_field_mb,
                                     );
                                     buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] =
                                         u8::from(cbf);
@@ -17138,7 +18034,6 @@ fn decode_slice_cabac(
     Ok(())
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn decode_slice_cavlc(
     buf: &mut PicWorkBuf,
@@ -17189,7 +18084,15 @@ fn decode_slice_cavlc(
                         buf.mbs[2 * pair].is_field = f;
                         buf.mbs[2 * pair + 1].is_field = f;
                         buf.apply_skip_mb(
-                            2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1,
+                            2 * pair,
+                            cur_qp,
+                            slice_id,
+                            sh,
+                            sps,
+                            pps,
+                            curr_poc,
+                            ref_l0,
+                            ref_l1,
                             dpb,
                         );
                         pending_top_skip = false;
@@ -17224,7 +18127,16 @@ fn decode_slice_cavlc(
             buf.mbs[2 * pair + 1].is_field = pair_f;
             if pending_top_skip {
                 buf.apply_skip_mb(
-                    2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                    2 * pair,
+                    cur_qp,
+                    slice_id,
+                    sh,
+                    sps,
+                    pps,
+                    curr_poc,
+                    ref_l0,
+                    ref_l1,
+                    dpb,
                 );
                 pending_top_skip = false;
             }
@@ -17235,16 +18147,22 @@ fn decode_slice_cavlc(
         }
 
         let is_field_mb = buf.mbs[mb_addr].is_field;
-        let scan4 = if is_field_mb { &FIELD_SCAN_4X4 } else { &ZIGZAG_4X4 };
-        let scan8 = if is_field_mb { &FIELD_SCAN_8X8 } else { &ZIGZAG_8X8 };
+        let scan4 = if is_field_mb {
+            &FIELD_SCAN_4X4
+        } else {
+            &ZIGZAG_4X4
+        };
+        let scan8 = if is_field_mb {
+            &FIELD_SCAN_8X8
+        } else {
+            &ZIGZAG_8X8
+        };
 
         let mb_type = br.read_ue()?;
-        let is_ipcm = (!is_p && !is_b && mb_type == 25)
-            || (is_p && mb_type == 30)
-            || (is_b && mb_type == 48);
-        let is_inxn = (!is_p && !is_b && mb_type == 0)
-            || (is_p && mb_type == 5)
-            || (is_b && mb_type == 23);
+        let is_ipcm =
+            (!is_p && !is_b && mb_type == 25) || (is_p && mb_type == 30) || (is_b && mb_type == 48);
+        let is_inxn =
+            (!is_p && !is_b && mb_type == 0) || (is_p && mb_type == 5) || (is_b && mb_type == 23);
         let i16_base = if is_p {
             (6..=29).contains(&mb_type).then(|| mb_type - 6)
         } else if is_b {
@@ -17296,53 +18214,54 @@ fn decode_slice_cavlc(
             continue;
         }
 
-        let read_cavlc_chroma = |buf: &mut PicWorkBuf,
-                                 br: &mut BitReader<'_>,
-                                 cbp_chroma: u8,
-                                 is_intra: bool|
-         -> Result<([i32; 4], [i32; 4], [[i32; 16]; 4], [[i32; 16]; 4]), String> {
-            let mut u_dc = [0i32; 4];
-            let mut v_dc = [0i32; 4];
-            let mut u_ac = [[0i32; 16]; 4];
-            let mut v_ac = [[0i32; 16]; 4];
-            if sps.chroma_format_idc == 0 {
-                return Ok((u_dc, v_dc, u_ac, v_ac));
-            }
-            if cbp_chroma >= 1 {
-                read_cavlc_block(br, -1, &mut u_dc)?;
-                read_cavlc_block(br, -1, &mut v_dc)?;
-            }
-            if cbp_chroma == 2 {
-                for pl in 0..2 {
-                    for by4 in 0..2 {
-                        for bx4 in 0..2 {
-                            let nc = buf.compute_nc_block(
-                                mb_addr,
-                                bx4,
-                                by4,
-                                Some(pl),
-                                pps.constrained_intra_pred,
-                                is_intra,
-                            );
-                            let mut zz = [0i32; 15];
-                            let tc = read_cavlc_block(br, nc, &mut zz)?;
-                            buf.mbs[mb_addr].nz_chroma[pl][by4 * 2 + bx4] = tc as u8;
-                            if tc > 0 {
-                                let dst = if pl == 0 {
-                                    &mut u_ac[by4 * 2 + bx4]
-                                } else {
-                                    &mut v_ac[by4 * 2 + bx4]
-                                };
-                                for z in 1..16 {
-                                    dst[scan4[z]] = zz[z - 1];
+        let read_cavlc_chroma =
+            |buf: &mut PicWorkBuf,
+             br: &mut BitReader<'_>,
+             cbp_chroma: u8,
+             is_intra: bool|
+             -> Result<([i32; 4], [i32; 4], [[i32; 16]; 4], [[i32; 16]; 4]), String> {
+                let mut u_dc = [0i32; 4];
+                let mut v_dc = [0i32; 4];
+                let mut u_ac = [[0i32; 16]; 4];
+                let mut v_ac = [[0i32; 16]; 4];
+                if sps.chroma_format_idc == 0 {
+                    return Ok((u_dc, v_dc, u_ac, v_ac));
+                }
+                if cbp_chroma >= 1 {
+                    read_cavlc_block(br, -1, &mut u_dc)?;
+                    read_cavlc_block(br, -1, &mut v_dc)?;
+                }
+                if cbp_chroma == 2 {
+                    for pl in 0..2 {
+                        for by4 in 0..2 {
+                            for bx4 in 0..2 {
+                                let nc = buf.compute_nc_block(
+                                    mb_addr,
+                                    bx4,
+                                    by4,
+                                    Some(pl),
+                                    pps.constrained_intra_pred,
+                                    is_intra,
+                                );
+                                let mut zz = [0i32; 15];
+                                let tc = read_cavlc_block(br, nc, &mut zz)?;
+                                buf.mbs[mb_addr].nz_chroma[pl][by4 * 2 + bx4] = tc as u8;
+                                if tc > 0 {
+                                    let dst = if pl == 0 {
+                                        &mut u_ac[by4 * 2 + bx4]
+                                    } else {
+                                        &mut v_ac[by4 * 2 + bx4]
+                                    };
+                                    for z in 1..16 {
+                                        dst[scan4[z]] = zz[z - 1];
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            Ok((u_dc, v_dc, u_ac, v_ac))
-        };
+                Ok((u_dc, v_dc, u_ac, v_ac))
+            };
 
         if is_inxn {
             buf.mbs[mb_addr].is_intra = true;
@@ -17557,14 +18476,7 @@ fn decode_slice_cavlc(
             cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
             buf.mbs[mb_addr].qp = cur_qp;
 
-            let dc_nc = buf.compute_nc_block(
-                mb_addr,
-                0,
-                0,
-                None,
-                pps.constrained_intra_pred,
-                true,
-            );
+            let dc_nc = buf.compute_nc_block(mb_addr, 0, 0, None, pps.constrained_intra_pred, true);
             let mut dc_zz = [0i32; 16];
             read_cavlc_block(br, dc_nc, &mut dc_zz)?;
             let mut dc_q = [0i32; 16];
@@ -17595,7 +18507,17 @@ fn decode_slice_cavlc(
             }
             let (u_dc, v_dc, u_ac, v_ac) = read_cavlc_chroma(buf, br, cbp_chroma, true)?;
             buf.reconstruct_intra16_mb(
-                mb_addr, pred_mode, chroma_mode, &dc_q, &ac_q, &u_dc, &v_dc, &u_ac, &v_ac, sps, pps,
+                mb_addr,
+                pred_mode,
+                chroma_mode,
+                &dc_q,
+                &ac_q,
+                &u_dc,
+                &v_dc,
+                &u_ac,
+                &v_ac,
+                sps,
+                pps,
             );
         } else if is_p || is_b {
             let eff_l0 = if buf.mbaff && is_field_mb {
@@ -18072,8 +18994,8 @@ impl BaselineH264Decoder {
     }
 
     pub fn resident_bytes(&self) -> u64 {
-        let mut bytes = Self::parameter_bytes()
-            + (self.dpb.capacity() * std::mem::size_of::<RefPic>()) as u64;
+        let mut bytes =
+            Self::parameter_bytes() + (self.dpb.capacity() * std::mem::size_of::<RefPic>()) as u64;
         for pic in &self.dpb {
             bytes += (pic.y.capacity()
                 + pic.u.capacity()
@@ -18192,17 +19114,16 @@ impl BaselineH264Decoder {
     /// Nominal frame rate `(num, den)` signalled in the active SPS VUI timing_info, if valid.
     /// Per ITU-T H.264 Annex E, frame rate is `time_scale / (2 * num_units_in_tick)`.
     pub fn vui_fps(&self) -> Option<(u32, u32)> {
-        let sps = self
-            .sps_list
-            .get(self.active_sps_id)
-            .and_then(|s| s.as_ref())
-            .filter(|sps| sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some())
-            .or_else(|| {
-                self.sps_list
-                    .iter()
-                    .flatten()
-                    .find(|sps| sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some())
-            })?;
+        let sps =
+            self.sps_list
+                .get(self.active_sps_id)
+                .and_then(|s| s.as_ref())
+                .filter(|sps| sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some())
+                .or_else(|| {
+                    self.sps_list.iter().flatten().find(|sps| {
+                        sps.vui_num_units_in_tick.is_some() && sps.vui_time_scale.is_some()
+                    })
+                })?;
         let units = u64::from(sps.vui_num_units_in_tick?);
         let scale = u64::from(sps.vui_time_scale?);
         if units == 0 || scale == 0 {
@@ -18242,16 +19163,30 @@ impl BaselineH264Decoder {
 
     /// Colour primaries signalled in the active SPS VUI, if present.
     pub fn vui_primaries(&self) -> Option<u8> {
-        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+        self.sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
             .and_then(|sps| sps.vui_primaries)
-            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_primaries))
+            .or_else(|| {
+                self.sps_list
+                    .iter()
+                    .flatten()
+                    .find_map(|sps| sps.vui_primaries)
+            })
     }
 
     /// Transfer characteristics signalled in the active SPS VUI, if present.
     pub fn vui_transfer(&self) -> Option<u8> {
-        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+        self.sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
             .and_then(|sps| sps.vui_transfer)
-            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_transfer))
+            .or_else(|| {
+                self.sps_list
+                    .iter()
+                    .flatten()
+                    .find_map(|sps| sps.vui_transfer)
+            })
     }
 
     /// `video_full_range_flag` signalled in the active SPS VUI, if present.
@@ -18398,7 +19333,11 @@ impl BaselineH264Decoder {
                 if sh.nal_ref_idc != 0 {
                     if has_mmco5 {
                         self.prev_poc_msb = 0;
-                        self.prev_poc_lsb = if sh.field_pic && sh.bottom_field { 0 } else { tp };
+                        self.prev_poc_lsb = if sh.field_pic && sh.bottom_field {
+                            0
+                        } else {
+                            tp
+                        };
                     } else {
                         self.prev_poc_msb = msb;
                         self.prev_poc_lsb = lsb;
@@ -18470,14 +19409,23 @@ impl BaselineH264Decoder {
             }
         };
         let poc = if sh.field_pic {
-            if sh.bottom_field { bottom_poc } else { top_poc }
+            if sh.bottom_field {
+                bottom_poc
+            } else {
+                top_poc
+            }
         } else {
             top_poc.min(bottom_poc)
         };
         (poc, top_poc, bottom_poc)
     }
 
-    fn build_ref_lists(&self, sh: &SliceHeader, sps: &SpsData, curr_poc: i32) -> (Vec<usize>, Vec<usize>) {
+    fn build_ref_lists(
+        &self,
+        sh: &SliceHeader,
+        sps: &SpsData,
+        curr_poc: i32,
+    ) -> (Vec<usize>, Vec<usize>) {
         if sh.slice_type == 2 || self.dpb.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -18510,7 +19458,11 @@ impl BaselineH264Decoder {
             let curr_par = usize::from(sh.bottom_field);
             let opp_par = 1 - curr_par;
             let has_par = |p: &RefPic, par: usize| {
-                if par == 0 { p.has_top_field } else { p.has_bottom_field }
+                if par == 0 {
+                    p.has_top_field
+                } else {
+                    p.has_bottom_field
+                }
             };
             let same: Vec<usize> = frames
                 .iter()
@@ -18618,7 +19570,11 @@ impl BaselineH264Decoder {
                         }
                         let fw = pic_num_of(p);
                         for f_par in 0..2usize {
-                            let present = if f_par == 0 { p.has_top_field } else { p.has_bottom_field };
+                            let present = if f_par == 0 {
+                                p.has_top_field
+                            } else {
+                                p.has_bottom_field
+                            };
                             if !present {
                                 continue;
                             }
@@ -18638,23 +19594,39 @@ impl BaselineH264Decoder {
                         RplmOp::SubDiff(d) => {
                             let pn = (pred_pn - (d as i32)).rem_euclid(max_pic_num);
                             pred_pn = pn;
-                            let target = if pn > curr_pic_num { pn - max_pic_num } else { pn };
+                            let target = if pn > curr_pic_num {
+                                pn - max_pic_num
+                            } else {
+                                pn
+                            };
                             find_short_field(target)
                         }
                         RplmOp::AddDiff(d) => {
                             let pn = (pred_pn + (d as i32)).rem_euclid(max_pic_num);
                             pred_pn = pn;
-                            let target = if pn > curr_pic_num { pn - max_pic_num } else { pn };
+                            let target = if pn > curr_pic_num {
+                                pn - max_pic_num
+                            } else {
+                                pn
+                            };
                             find_short_field(target)
                         }
                         RplmOp::LongTerm(lt_field) => {
                             let lt_idx = lt_field >> 1;
-                            let f_par = if (lt_field & 1) == 0 { curr_par } else { 1 - curr_par };
+                            let f_par = if (lt_field & 1) == 0 {
+                                curr_par
+                            } else {
+                                1 - curr_par
+                            };
                             self.dpb
                                 .iter()
                                 .position(|p| {
                                     p.long_term_idx == Some(lt_idx)
-                                        && if f_par == 0 { p.has_top_field } else { p.has_bottom_field }
+                                        && if f_par == 0 {
+                                            p.has_top_field
+                                        } else {
+                                            p.has_bottom_field
+                                        }
                                 })
                                 .map(|di| (di << 1) | f_par)
                         }
@@ -18704,10 +19676,9 @@ impl BaselineH264Decoder {
                             .iter()
                             .position(|p| p.long_term_idx.is_none() && pic_num_of(p) == target)
                     }
-                    RplmOp::LongTerm(lt) => self
-                        .dpb
-                        .iter()
-                        .position(|p| p.long_term_idx == Some(lt)),
+                    RplmOp::LongTerm(lt) => {
+                        self.dpb.iter().position(|p| p.long_term_idx == Some(lt))
+                    }
                 };
                 if let Some(dpb_idx) = found {
                     list.insert(ref_idx, dpb_idx);
@@ -18804,7 +19775,16 @@ impl BaselineH264Decoder {
                     fv[r * cw..(r + 1) * cw].copy_from_slice(&buf.v[src..src + cw]);
                 }
             }
-            deblock_decoded_picture(&mut fy, &mut fu, &mut fv, buf.coded_w, fh, &infos, false, true);
+            deblock_decoded_picture(
+                &mut fy,
+                &mut fu,
+                &mut fv,
+                buf.coded_w,
+                fh,
+                &infos,
+                false,
+                true,
+            );
             for r in 0..fh {
                 let dst = (2 * r + par) * buf.coded_w;
                 buf.y[dst..dst + buf.coded_w]
@@ -18854,7 +19834,8 @@ impl BaselineH264Decoder {
                             } else {
                                 slot.mv_l0[b].1
                             })
-                            .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            .clamp(i16::MIN as i32, i16::MAX as i32)
+                                as i16,
                         ),
                         ref_idx_l1: if buf.mbaff && slot.is_field && slot.ref_l1[b] >= 0 {
                             slot.ref_l1[b] >> 1
@@ -18869,7 +19850,8 @@ impl BaselineH264Decoder {
                             } else {
                                 slot.mv_l1[b].1
                             })
-                            .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            .clamp(i16::MIN as i32, i16::MAX as i32)
+                                as i16,
                         ),
                     };
                     let (fx, fy, _) = buf.luma_subblock_origin(mb_addr, bx4, by4);
@@ -18958,7 +19940,10 @@ impl BaselineH264Decoder {
                     let w4 = sps.mb_w * 4;
                     let h4 = coded_h / 4;
                     for gy in 0..h4 {
-                        if (gy & 1) == par && (gy + 1) * w4 <= last.col_grid.len() && (gy + 1) * w4 <= col_grid.len() {
+                        if (gy & 1) == par
+                            && (gy + 1) * w4 <= last.col_grid.len()
+                            && (gy + 1) * w4 <= col_grid.len()
+                        {
                             last.col_grid[gy * w4..(gy + 1) * w4]
                                 .copy_from_slice(&col_grid[gy * w4..(gy + 1) * w4]);
                         }
@@ -18989,7 +19974,10 @@ impl BaselineH264Decoder {
                     MmcoOp::UnmarkLong(lt) => {
                         self.dpb.retain(|p| p.long_term_idx != Some(lt));
                     }
-                    MmcoOp::AssignLong { diff_minus1, lt_idx } => {
+                    MmcoOp::AssignLong {
+                        diff_minus1,
+                        lt_idx,
+                    } => {
                         self.dpb.retain(|p| p.long_term_idx != Some(lt_idx));
                         let target = sh.frame_num - (diff_minus1 as i32 + 1);
                         if let Some(p) = self.dpb.iter_mut().find(|p| {
@@ -19137,13 +20125,17 @@ impl BaselineH264Decoder {
             let is_idr = (nal[0] & 0x1F) == 5;
             let nal_ref_idc = nal[0] >> 5;
             let rbsp = ebsp_to_rbsp(nal);
-            let (sh, mut br) =
-                match parse_slice_header(&rbsp, is_idr, nal_ref_idc, &self.pps_list, &self.sps_list)
-                {
-                    Ok(v) => v,
-                    Err(e) if e == "redundant slice skipped" => continue,
-                    Err(e) => return Err(e),
-                };
+            let (sh, mut br) = match parse_slice_header(
+                &rbsp,
+                is_idr,
+                nal_ref_idc,
+                &self.pps_list,
+                &self.sps_list,
+            ) {
+                Ok(v) => v,
+                Err(e) if e == "redundant slice skipped" => continue,
+                Err(e) => return Err(e),
+            };
             let pps = self.pps_list[sh.pps_id]
                 .as_ref()
                 .ok_or("missing active PPS")?
@@ -19157,9 +20149,9 @@ impl BaselineH264Decoder {
             self.height = sps.height;
 
             // If this slice starts a second opposite-parity PAFF field in the same sample, finalize the first field.
-            let is_new_field = work_buf.as_ref().is_some_and(|b| {
-                b.field_pic && sh.field_pic && b.bottom_field != sh.bottom_field
-            });
+            let is_new_field = work_buf
+                .as_ref()
+                .is_some_and(|b| b.field_pic && sh.field_pic && b.bottom_field != sh.bottom_field);
             if is_new_field {
                 if let (Some(mut b0), Some(sh0)) = (work_buf.take(), last_sh.take()) {
                     two_fields_in_sample = true;
@@ -19214,7 +20206,8 @@ impl BaselineH264Decoder {
                     luma_only,
                 );
                 if sh.field_pic {
-                    if let Some((_, _, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame {
+                    if let Some((_, _, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame
+                    {
                         if prev_bot != sh.bottom_field && py.len() == b.y.len() {
                             b.y.copy_from_slice(py);
                             if !b.luma_only && pu.len() == b.u.len() && pv.len() == b.v.len() {
@@ -19366,15 +20359,7 @@ impl BaselineH264Decoder {
         if sh.nal_ref_idc != 0 {
             let col_grid = self.build_col_grid(&buf);
             self.store_in_dpb(
-                &sh,
-                &sps,
-                curr_poc,
-                top_poc,
-                bottom_poc,
-                buf.y,
-                buf.u,
-                buf.v,
-                col_grid,
+                &sh, &sps, curr_poc, top_poc, bottom_poc, buf.y, buf.u, buf.v, col_grid,
             );
         }
         Ok((cropped, out_poc, out_idr))
@@ -19423,7 +20408,10 @@ impl BaselineH264Decoder {
 
     /// Decode an AVCC sample and materialize only its cropped 8-bit luma plane,
     /// avoiding chroma plane allocation and copy work for luma-only analysis.
-    pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    pub fn decode_avcc_sample_luma(
+        &mut self,
+        sample: &[u8],
+    ) -> Result<(Vec<u8>, usize, usize), String> {
         let nals = self.sample_nals(sample)?;
         let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
@@ -19525,7 +20513,8 @@ impl BaselineH264Decoder {
         let mut cur_has_vcl = false;
         let mut held_half_field: Option<(DecodedYuvFrame, i32, bool)> = None;
 
-        let flush_gop = |gop: &mut Vec<(i32, usize, DecodedYuvFrame)>, out: &mut Vec<DecodedYuvFrame>| {
+        let flush_gop = |gop: &mut Vec<(i32, usize, DecodedYuvFrame)>,
+                         out: &mut Vec<DecodedYuvFrame>| {
             gop.sort_by_key(|(poc, idx, _)| (*poc, *idx));
             for (_, _, f) in gop.drain(..) {
                 out.push(f);
@@ -20036,22 +21025,28 @@ mod tests {
         let c = vec![128; y.len() / 4];
         let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
         for index in 0..2 {
-            let (sample, receipt) = enc.try_encode_yuv420p(
-                &topo, &y, &c, &c, index * 33367, index == 0,
-            ).unwrap();
+            let (sample, receipt) = enc
+                .try_encode_yuv420p(&topo, &y, &c, &c, index * 33367, index == 0)
+                .unwrap();
             assert_eq!(receipt.threads, 2);
             let frame = dec.decode_avcc_sample(&sample.avcc_sample).unwrap();
             assert_eq!((frame.width, frame.height), (64, 258));
         }
         assert_eq!(enc.slice_scratch.len(), 2);
         let second = &enc.slice_scratch[1];
-        let planes = second.recon_y.capacity() + second.recon_u.capacity() + second.recon_v.capacity();
+        let planes =
+            second.recon_y.capacity() + second.recon_u.capacity() + second.recon_v.capacity();
         assert!(parallel - single >= (planes + second.nz_luma.capacity()) as u64);
         assert!(single >= (18 * y.len() + 5 * planes) as u64);
         enc.set_frame_rate(24000, 1001);
         assert_eq!(enc.frame_rate(), (24000, 1001));
         assert_eq!(enc.config.resolved_frame_rate(), enc.frame_rate());
-        assert_eq!(BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap().vui_fps(), Some(enc.frame_rate()));
+        assert_eq!(
+            BaselineH264Decoder::from_avcc(&enc.avcc_record())
+                .unwrap()
+                .vui_fps(),
+            Some(enc.frame_rate())
+        );
 
         let hd = H264EncoderConfig::new(1920, 1080, 30, 8000);
         let eight = RealH264Encoder::streaming_working_bytes(&hd, &topo).unwrap();
@@ -20158,11 +21153,15 @@ mod tests {
             row[17..].iter_mut().step_by(2).for_each(|v| *v = 16);
         }
         for qp in [0, 22, 51] {
-            let mut rc = RateController::with_mode(1500, None, 30, RateControlMode::Cqp { qp }, 0, 51);
+            let mut rc =
+                RateController::with_mode(1500, None, 30, RateControlMode::Cqp { qp }, 0, 51);
             for key in [true, false] {
                 assert_eq!(rc.select_qp(key), qp);
                 assert_eq!(rc.select_qp_for_picture(key, 200., 36.), qp);
-                assert_eq!(compute_frame_vaq_qps(&luma, 32, 16, 2, 1, qp, rc.qp_min, &rc), vec![qp; 2]);
+                assert_eq!(
+                    compute_frame_vaq_qps(&luma, 32, 16, 2, 1, qp, rc.qp_min, &rc),
+                    vec![qp; 2]
+                );
             }
         }
     }
@@ -20212,14 +21211,7 @@ mod tests {
 
         let mut coded: Vec<CompressedFrame> = Vec::new();
         for (index, (y, u, v)) in sources.iter().enumerate() {
-            let frames = enc.encode_picture(
-                &topo,
-                y,
-                u,
-                v,
-                index as u64 * 40_000,
-                index == 0,
-            );
+            let frames = enc.encode_picture(&topo, y, u, v, index as u64 * 40_000, index == 0);
             for (frame, _) in frames {
                 coded.push(frame);
             }
@@ -20269,7 +21261,9 @@ mod tests {
         let mut coded: Vec<CompressedFrame> = Vec::new();
         for index in 0..5usize {
             let (y, u, v) = moving_picture(w, h, index);
-            for (frame, _) in enc.encode_picture(&topo, &y, &u, &v, index as u64 * 40_000, index == 0) {
+            for (frame, _) in
+                enc.encode_picture(&topo, &y, &u, &v, index as u64 * 40_000, index == 0)
+            {
                 coded.push(frame);
             }
         }
@@ -20291,7 +21285,11 @@ mod tests {
                 frame.avcc_sample[3],
             ]) as usize;
             let header = frame.avcc_sample[4];
-            assert_eq!(header >> 5, 0, "the picture that waits must not be a reference");
+            assert_eq!(
+                header >> 5,
+                0,
+                "the picture that waits must not be a reference"
+            );
             assert_eq!(header & 0x1F, 1, "the picture must be a plain slice");
             assert!(4 + length <= frame.avcc_sample.len());
         }
@@ -20339,7 +21337,9 @@ mod tests {
 
             let pts = (f as u64 * 1_000_000) / 30;
             let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts, f == 0);
-            let decoded = dec.decode_avcc_sample(&cf.avcc_sample).expect("decode frame");
+            let decoded = dec
+                .decode_avcc_sample(&cf.avcc_sample)
+                .expect("decode frame");
 
             // Encoder local reconstruction and decoder output must be bit-exact!
             let (ry, ru, rv) = enc.recon_planes();
@@ -20426,8 +21426,10 @@ mod tests {
 
     #[test]
     fn crf_adapts_qp_to_frame_complexity_while_cqp_remains_fixed() {
-        let crf_rc = RateController::with_mode(4_000, None, 30, RateControlMode::Crf { crf: 22 }, 4, 48);
-        let cqp_rc = RateController::with_mode(4_000, None, 30, RateControlMode::Cqp { qp: 22 }, 4, 48);
+        let crf_rc =
+            RateController::with_mode(4_000, None, 30, RateControlMode::Crf { crf: 22 }, 4, 48);
+        let cqp_rc =
+            RateController::with_mode(4_000, None, 30, RateControlMode::Cqp { qp: 22 }, 4, 48);
 
         let crf_flat = crf_rc.select_qp_for_frame(false, 0.25);
         let crf_busy = crf_rc.select_qp_for_frame(false, 3.50);
@@ -20560,8 +21562,14 @@ mod tests {
         let got_sad = unsafe { sad16_block(a.as_ptr(), b.as_ptr(), stride, stride) };
         let got_avg =
             unsafe { sad16_avg_block(a.as_ptr(), b.as_ptr(), c.as_ptr(), stride, stride, stride) };
-        assert_eq!(got_sad, scalar_sad, "sad16_block must match exact 16x16 scalar SAD");
-        assert_eq!(got_avg, scalar_avg, "sad16_avg_block must match exact 16x16 scalar avg SAD");
+        assert_eq!(
+            got_sad, scalar_sad,
+            "sad16_block must match exact 16x16 scalar SAD"
+        );
+        assert_eq!(
+            got_avg, scalar_avg,
+            "sad16_avg_block must match exact 16x16 scalar avg SAD"
+        );
     }
 
     #[test]
@@ -20590,7 +21598,11 @@ mod tests {
         }
         for r in 160..224 {
             for x in 160..256 {
-                y1[r * w + x] = if ((r / 4) + (x / 4)) % 2 == 0 { 220 } else { 40 };
+                y1[r * w + x] = if ((r / 4) + (x / 4)) % 2 == 0 {
+                    220
+                } else {
+                    40
+                };
             }
         }
         let (f0, _) = enc.encode_yuv420p(&topo, &y0, &u0, &v0, 0, true);
@@ -20625,9 +21637,15 @@ mod tests {
         let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
 
         // Rich non-trivial pattern containing 0x00 and 0xFF values (tests EPB escaping too).
-        let y: Vec<u8> = (0..w * h).map(|i| ((i * 37 + (i / w) * 13) & 0xFF) as u8).collect();
-        let u: Vec<u8> = (0..(w / 2) * (h / 2)).map(|i| ((i * 17) & 0xFF) as u8).collect();
-        let v: Vec<u8> = (0..(w / 2) * (h / 2)).map(|i| (255 - ((i * 23) & 0xFF)) as u8).collect();
+        let y: Vec<u8> = (0..w * h)
+            .map(|i| ((i * 37 + (i / w) * 13) & 0xFF) as u8)
+            .collect();
+        let u: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| ((i * 17) & 0xFF) as u8)
+            .collect();
+        let v: Vec<u8> = (0..(w / 2) * (h / 2))
+            .map(|i| (255 - ((i * 23) & 0xFF)) as u8)
+            .collect();
 
         let (frame, receipt) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
         assert_eq!(frame.qp_used, 0);
@@ -20646,7 +21664,13 @@ mod tests {
         // Mix of calm flat frames and a high-detail scene-cut burst.
         let calm = vec![80u8; w * h];
         let busy: Vec<u8> = (0..w * h)
-            .map(|i| if ((i % w) / 4 + (i / w) / 4) % 2 == 0 { 220 } else { 30 })
+            .map(|i| {
+                if ((i % w) / 4 + (i / w) / 4) % 2 == 0 {
+                    220
+                } else {
+                    30
+                }
+            })
             .collect();
         let raw_frames = [
             (&calm[..], &uv[..], &uv[..], 0u64, true),
@@ -20704,7 +21728,11 @@ mod tests {
                     let grad = ((sx * 5 + sy * 3) % 140) as u8;
                     let ripple = (((sx ^ sy) & 7) * 5) as u8;
                     let pulse = ((f * 13 + (c / 8) * 11 + (r / 8) * 7) % 24) as u8;
-                    y[r * w + c] = 32u8.saturating_add(grad).saturating_add(ripple).saturating_add(pulse).min(235);
+                    y[r * w + c] = 32u8
+                        .saturating_add(grad)
+                        .saturating_add(ripple)
+                        .saturating_add(pulse)
+                        .min(235);
                 }
             }
             luma_frames.push(y);
@@ -20807,7 +21835,11 @@ mod tests {
                 .map(|i| {
                     let x = (i % w) + f * 23;
                     let r = (i / w) + f * 17;
-                    if ((x / 8) + (r / 8)) % 2 == 0 { 225 } else { 30 }
+                    if ((x / 8) + (r / 8)) % 2 == 0 {
+                        225
+                    } else {
+                        30
+                    }
                 })
                 .collect();
             frames.push(moving);
@@ -20842,10 +21874,8 @@ mod tests {
             "CQP must hold fixed QP 24 across all frames: {cqp_qps:?}"
         );
         // CRF adapts QP: static P-frames (indices 1..4) get lower QP than fast-motion P-frames (5..8).
-        let avg_static_crf =
-            crf_qps[1..4].iter().map(|&q| f64::from(q)).sum::<f64>() / 3.0;
-        let avg_motion_crf =
-            crf_qps[5..8].iter().map(|&q| f64::from(q)).sum::<f64>() / 3.0;
+        let avg_static_crf = crf_qps[1..4].iter().map(|&q| f64::from(q)).sum::<f64>() / 3.0;
+        let avg_motion_crf = crf_qps[5..8].iter().map(|&q| f64::from(q)).sum::<f64>() / 3.0;
         assert!(
             avg_motion_crf > avg_static_crf + 2.0,
             "CRF must raise QP on fast motion vs static frames (static={avg_static_crf:.1}, motion={avg_motion_crf:.1}, qps={crf_qps:?})"
@@ -20863,7 +21893,13 @@ mod tests {
         let uv = vec![128u8; (w / 2) * (h / 2)];
         // High-contrast checkerboard cannot possibly fit in 1 kbps (~33 bits/frame) even at QP 51.
         let busy: Vec<u8> = (0..w * h)
-            .map(|i| if ((i % w) / 4 + (i / w) / 4) % 2 == 0 { 235 } else { 20 })
+            .map(|i| {
+                if ((i % w) / 4 + (i / w) / 4) % 2 == 0 {
+                    235
+                } else {
+                    20
+                }
+            })
             .collect();
 
         // 1. Single-pass `try_encode_yuv420p` must fail truthfully without committing over-cap state.
@@ -20873,10 +21909,18 @@ mod tests {
         let mut enc = RealH264Encoder::with_config(cfg.clone());
         let err = enc
             .try_encode_yuv420p(&topo, &busy, &uv, &uv, 0, true)
-            .expect_err("impossible 1 kbps IDR cap must return Err instead of emitting over-cap frame");
+            .expect_err(
+                "impossible 1 kbps IDR cap must return Err instead of emitting over-cap frame",
+            );
         assert!(err.contains("max_bitrate_kbps=1"), "{err}");
-        assert_eq!(enc.frame_count, 0, "failed capped encode must roll back frame_count");
-        assert!(!enc.has_ref, "failed capped IDR must not commit reference state");
+        assert_eq!(
+            enc.frame_count, 0,
+            "failed capped encode must roll back frame_count"
+        );
+        assert!(
+            !enc.has_ref,
+            "failed capped IDR must not commit reference state"
+        );
         assert_eq!(enc.rate_ctrl.rolling_window_bitrate_kbps(), 0);
         assert_eq!(enc.multipass_stats().cap_exceeded_frames, 1);
 
@@ -20908,7 +21952,8 @@ mod tests {
                 .map(|i| {
                     let x = i % w;
                     let r = i / w;
-                    let hash = (x.wrapping_mul(37) ^ r.wrapping_mul(73) ^ f.wrapping_mul(131)) & 0xFF;
+                    let hash =
+                        (x.wrapping_mul(37) ^ r.wrapping_mul(73) ^ f.wrapping_mul(131)) & 0xFF;
                     (32 + (hash % 192)) as u8
                 })
                 .collect();
@@ -20922,7 +21967,9 @@ mod tests {
         let mut enc = RealH264Encoder::with_config(cfg);
 
         let mut samples = Vec::new();
-        let (f0, _) = enc.try_encode_yuv420p(&topo, &calm, &uv, &uv, 0, true).unwrap();
+        let (f0, _) = enc
+            .try_encode_yuv420p(&topo, &calm, &uv, &uv, 0, true)
+            .unwrap();
         samples.push(f0);
         for (idx, y) in noisy.iter().enumerate() {
             let (f, _) = enc
@@ -20963,7 +22010,10 @@ mod tests {
         let cqp_static_qp = rc_cqp.select_qp_for_picture(false, 6.0, 0.2);
         let cqp_high_motion_qp = rc_cqp.select_qp_for_picture(false, 48.0, 28.0);
         assert_eq!(cqp_static_qp, 24, "CQP must stay fixed at 24");
-        assert_eq!(cqp_high_motion_qp, 24, "CQP must stay fixed at 24 under high motion");
+        assert_eq!(
+            cqp_high_motion_qp, 24,
+            "CQP must stay fixed at 24 under high motion"
+        );
     }
 
     #[test]
@@ -20996,14 +22046,12 @@ mod tests {
             .iter()
             .map(|(y, u, v, pts)| (y.as_slice(), u.as_slice(), v.as_slice(), *pts))
             .collect();
-        let (avcc, coded, plan) =
-            RealH264Encoder::encode_two_pass_yuv420p(&topo, cfg, &frame_refs);
+        let (avcc, coded, plan) = RealH264Encoder::encode_two_pass_yuv420p(&topo, cfg, &frame_refs);
         assert_eq!(plan.len(), frames.len());
         assert_eq!(coded.len(), frames.len());
 
         // High-complexity second half must receive larger target budgets than static first half
-        let static_budget: f64 =
-            plan[1..5].iter().map(|p| p.target_bits).sum::<u64>() as f64 / 4.0;
+        let static_budget: f64 = plan[1..5].iter().map(|p| p.target_bits).sum::<u64>() as f64 / 4.0;
         let complex_budget: f64 =
             plan[5..10].iter().map(|p| p.target_bits).sum::<u64>() as f64 / 5.0;
         assert!(
@@ -21013,7 +22061,9 @@ mod tests {
 
         let mut dec = BaselineH264Decoder::from_avcc(&avcc).expect("parse avcc");
         for (i, (cf, _)) in coded.iter().enumerate() {
-            let decoded = dec.decode_avcc_sample(&cf.avcc_sample).expect("decode 2-pass frame");
+            let decoded = dec
+                .decode_avcc_sample(&cf.avcc_sample)
+                .expect("decode 2-pass frame");
             let psnr = compute_psnr_db(&frames[i].0, &decoded.y);
             assert!(psnr > 26.0, "2-pass frame {i} PSNR too low: {psnr:.2} dB");
         }
@@ -21154,7 +22204,8 @@ mod tests {
                 .expect("CBR frame with Filler Data NAL must decode cleanly");
             let mut pos = 0usize;
             while pos + 4 <= cf.avcc_sample.len() {
-                let nlen = u32::from_be_bytes(cf.avcc_sample[pos..pos + 4].try_into().unwrap()) as usize;
+                let nlen =
+                    u32::from_be_bytes(cf.avcc_sample[pos..pos + 4].try_into().unwrap()) as usize;
                 let nal = &cf.avcc_sample[pos + 4..pos + 4 + nlen];
                 if (nal[0] & 0x1F) == 12 {
                     assert_eq!(nal[0], 0x0C);
@@ -21219,8 +22270,16 @@ mod tests {
         for i in 0..cw * ch {
             let n1 = next_u8();
             let n2 = next_u8();
-            u[i] = if i & 1 == 0 { 16 + (n1 & 0x7F) } else { 240 - (n1 & 0x7F) };
-            v[i] = if i & 1 == 0 { 240 - (n2 & 0x7F) } else { 16 + (n2 & 0x7F) };
+            u[i] = if i & 1 == 0 {
+                16 + (n1 & 0x7F)
+            } else {
+                240 - (n1 & 0x7F)
+            };
+            v[i] = if i & 1 == 0 {
+                240 - (n2 & 0x7F)
+            } else {
+                16 + (n2 & 0x7F)
+            };
         }
         (y, u, v)
     }
@@ -21231,7 +22290,8 @@ mod tests {
     }
 
     #[test]
-    fn h264_worst_case_qp51_idr_enforces_hard_bitrate_ceiling_across_cabac_cavlc_vbr_cbr_crf_and_all_intra() {
+    fn h264_worst_case_qp51_idr_enforces_hard_bitrate_ceiling_across_cabac_cavlc_vbr_cbr_crf_and_all_intra(
+    ) {
         let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
         let (w, h, fps) = (256usize, 192usize, 10u32);
         let (wy, wu, wv) = worst_case_high_complexity_yuv420p(w, h, 0xCAFE_BABE_0001);
@@ -21285,7 +22345,13 @@ mod tests {
             for (label, mode, qp_min, qp_max, kf_int) in [
                 ("vbr_start_qp51", RateControlMode::Vbr, 51u8, 51u8, 10u32),
                 ("vbr_ramp_to_qp51", RateControlMode::Vbr, 10u8, 46u8, 10u32),
-                ("crf51_capped", RateControlMode::Crf { crf: 51 }, 10u8, 51u8, 10u32),
+                (
+                    "crf51_capped",
+                    RateControlMode::Crf { crf: 51 },
+                    10u8,
+                    51u8,
+                    10u32,
+                ),
                 ("cbr_tight", RateControlMode::Cbr, 10u8, 46u8, 10u32),
                 ("all_intra_vbr", RateControlMode::Vbr, 10u8, 46u8, 1u32),
             ] {
@@ -21309,8 +22375,7 @@ mod tests {
                     let (fy, fu, fv) =
                         worst_case_high_complexity_yuv420p(w, h, 0xCAFE_BABE_0001 + f as u64);
                     let force_kf = f == 0 || kf_int == 1;
-                    let predicted_idr =
-                        force_kf || f == 0 || (f % (kf_int as usize) == 0);
+                    let predicted_idr = force_kf || f == 0 || (f % (kf_int as usize) == 0);
                     let expected_ceiling = enc
                         .rate_controller()
                         .hard_frame_bit_ceiling(predicted_idr)
@@ -21392,7 +22457,8 @@ mod tests {
     }
 
     #[test]
-    fn h264_idr_hard_ceiling_uses_progressive_dc_tiers_before_zero_residual_and_handles_ultra_tight_cap() {
+    fn h264_idr_hard_ceiling_uses_progressive_dc_tiers_before_zero_residual_and_handles_ultra_tight_cap(
+    ) {
         let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
         let (w, h, fps) = (128usize, 96usize, 4u32);
         // Structured high-contrast quadrants overlaid with noise so full QP 51 is large,
@@ -21539,7 +22605,9 @@ mod tests {
             // High-entropy noise + abrupt scene cuts every 12 frames that would normally
             // blow past 1,500+ kbps without hard per-frame re-encoding!
             for px in &mut y {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 *px = if f % 12 == 0 {
                     ((rng >> 33) as u8).wrapping_mul(3)
                 } else {
@@ -21566,7 +22634,8 @@ mod tests {
             cfg.max_bitrate_kbps = Some(max_kbps);
             cfg.keyframe_interval = 24;
             let mut enc = RealH264Encoder::with_config(cfg);
-            let hrd = parse_sps_hrd_info(enc.sps_nal()).expect("SPS must emit VUI HRD when max_bitrate is set");
+            let hrd = parse_sps_hrd_info(enc.sps_nal())
+                .expect("SPS must emit VUI HRD when max_bitrate is set");
             assert!(hrd.nal_hrd_present && hrd.vcl_hrd_present);
             assert!(!hrd.cbr_flag);
             let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
@@ -21597,7 +22666,8 @@ mod tests {
     }
 
     #[test]
-    fn true_cbr_emits_vui_hrd_filler_data_and_holds_constant_bitrate_across_static_and_noisy_scenes() {
+    fn true_cbr_emits_vui_hrd_filler_data_and_holds_constant_bitrate_across_static_and_noisy_scenes(
+    ) {
         let (w, h, fps) = (160usize, 128usize, 24u32);
         let target_kbps = 500u32;
         let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
@@ -21608,8 +22678,14 @@ mod tests {
 
         // Verify SPS Annex E VUI HRD parameters signal true CBR.
         let hrd = parse_sps_hrd_info(enc.sps_nal()).expect("CBR SPS must emit Annex E VUI HRD");
-        assert!(hrd.nal_hrd_present, "CBR must set nal_hrd_parameters_present_flag");
-        assert!(hrd.vcl_hrd_present, "CBR must set vcl_hrd_parameters_present_flag");
+        assert!(
+            hrd.nal_hrd_present,
+            "CBR must set nal_hrd_parameters_present_flag"
+        );
+        assert!(
+            hrd.vcl_hrd_present,
+            "CBR must set vcl_hrd_parameters_present_flag"
+        );
         assert!(hrd.cbr_flag, "CBR must set cbr_flag=1");
         assert!(
             hrd.bit_rate_bps.abs_diff(u64::from(target_kbps) * 1000) <= 1024,
@@ -21637,7 +22713,8 @@ mod tests {
                 }
                 ny
             };
-            let (frame, _) = enc.encode_yuv420p(&topo, &y, &flat_uv, &flat_uv, (i as u64) * 41_667, i == 0);
+            let (frame, _) =
+                enc.encode_yuv420p(&topo, &y, &flat_uv, &flat_uv, (i as u64) * 41_667, i == 0);
             verify_avcc_sample_clean(&frame.avcc_sample).unwrap();
             if avcc_nal_units(&frame.avcc_sample)
                 .iter()
@@ -21679,7 +22756,9 @@ mod tests {
         let mut noisy_u = vec![128u8; (w / 2) * (h / 2)];
         let mut noisy_v = vec![128u8; (w / 2) * (h / 2)];
         for px in &mut noisy_y {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *px = (rng >> 33) as u8;
         }
         for px in &mut noisy_u {
@@ -21727,7 +22806,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("use_cabac={use_cabac} P-frame {i} failed: {e}"));
                 verify_avcc_sample_clean(&pframe.avcc_sample).unwrap();
                 dec.decode_avcc_sample_checked(&pframe.avcc_sample)
-                    .unwrap_or_else(|e| panic!("use_cabac={use_cabac} P-frame {i} decode failed: {e}"));
+                    .unwrap_or_else(|e| {
+                        panic!("use_cabac={use_cabac} P-frame {i} decode failed: {e}")
+                    });
                 bits.push((pframe.avcc_sample.len() as u64) * 8);
             }
             let total_1s_bits: u64 = bits.iter().sum();
@@ -21767,7 +22848,9 @@ mod tests {
 
             let err = enc
                 .try_encode_yuv420p(&topo, &y, &u, &v, 0, true)
-                .expect_err("impossible 1 kbps CBR cap must fail truthfully instead of emitting oversized IDR");
+                .expect_err(
+                "impossible 1 kbps CBR cap must fail truthfully instead of emitting oversized IDR",
+            );
             assert!(
                 err.contains("hard maximum bitrate") && err.contains("IDR"),
                 "unexpected error message: {err}"
@@ -21790,7 +22873,10 @@ mod tests {
         let err = vbr_enc
             .try_encode_yuv420p(&topo, &by, &bu, &bv, 0, true)
             .expect_err("impossible 1 kbps VBR cap on 640x480 must fail truthfully");
-        assert!(err.contains("hard maximum bitrate"), "unexpected error: {err}");
+        assert!(
+            err.contains("hard maximum bitrate"),
+            "unexpected error: {err}"
+        );
         assert_eq!(vbr_enc.frame_count, 0);
     }
 
@@ -21814,8 +22900,8 @@ mod tests {
             assert_eq!(enc.keyframe_interval(), expected_rounded);
             assert_eq!(enc.rate_ctrl.frame_rate(), (fps_num, fps_den));
 
-            let sps_timing = parse_sps_timing_info(enc.sps_nal())
-                .expect("SPS VUI timing info must parse");
+            let sps_timing =
+                parse_sps_timing_info(enc.sps_nal()).expect("SPS VUI timing info must parse");
             assert!(sps_timing.timing_info_present);
             assert!(sps_timing.fixed_frame_rate);
             assert_eq!(sps_timing.num_units_in_tick, fps_den);
@@ -21919,18 +23005,34 @@ mod tests {
             for r in 0..(h / 2) {
                 for c in 0..(w / 2) {
                     u[r * (w / 2) + c] = ((r * 23 + c * 41 + frame_idx * 17) % 256) as u8;
-                    v[r * (w / 2) + c] = ((255 - (r * 13 + c * 29 + frame_idx * 31) % 256)) as u8;
+                    v[r * (w / 2) + c] = (255 - (r * 13 + c * 29 + frame_idx * 31) % 256) as u8;
                 }
             }
-            let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, frame_idx as u64 * 41_667, false);
-            assert!(coded.keyframe, "lossless I_PCM frame {frame_idx} must be an IDR keyframe");
-            assert_eq!(coded.qp_used, 0, "lossless I_PCM frame must report qp_used == 0");
+            let (coded, _) =
+                enc.encode_yuv420p(&topo, &y, &u, &v, frame_idx as u64 * 41_667, false);
+            assert!(
+                coded.keyframe,
+                "lossless I_PCM frame {frame_idx} must be an IDR keyframe"
+            );
+            assert_eq!(
+                coded.qp_used, 0,
+                "lossless I_PCM frame must report qp_used == 0"
+            );
             let decoded = dec
                 .decode_avcc_sample(&coded.avcc_sample)
                 .expect("decode lossless I_PCM H.264");
-            assert_eq!(decoded.y, y, "lossless Y plane mismatch on frame {frame_idx}");
-            assert_eq!(decoded.u, u, "lossless U plane mismatch on frame {frame_idx}");
-            assert_eq!(decoded.v, v, "lossless V plane mismatch on frame {frame_idx}");
+            assert_eq!(
+                decoded.y, y,
+                "lossless Y plane mismatch on frame {frame_idx}"
+            );
+            assert_eq!(
+                decoded.u, u,
+                "lossless U plane mismatch on frame {frame_idx}"
+            );
+            assert_eq!(
+                decoded.v, v,
+                "lossless V plane mismatch on frame {frame_idx}"
+            );
         }
     }
 
@@ -21997,7 +23099,9 @@ mod tests {
             let (coded, _) =
                 enc.encode_yuv420p(&topo, &y, &u, &v, f as u64 * 41_667, f == 0 || f == 8);
             let full = dec_full.decode_avcc_sample(&coded.avcc_sample).unwrap();
-            let (luma, lw, lh) = dec_luma.decode_avcc_sample_luma(&coded.avcc_sample).unwrap();
+            let (luma, lw, lh) = dec_luma
+                .decode_avcc_sample_luma(&coded.avcc_sample)
+                .unwrap();
             assert_eq!((lw, lh), (full.width, full.height));
             assert_eq!(
                 luma, full.y,

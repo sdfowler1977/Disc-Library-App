@@ -188,7 +188,12 @@ pub fn build_vmg_ifo(vts_list: &[VtsSpec], menu_vm_commands: &[[u8; 8]]) -> Vec<
     let mut entries: Vec<(u8, u8, u16, u8)> = Vec::new();
     for vts in vts_list {
         for (pgc_idx, pgc) in vts.pgcs.iter().enumerate() {
-            entries.push((vts.vts_number, (pgc_idx + 1) as u8, pgc.chapters, vts.angles));
+            entries.push((
+                vts.vts_number,
+                (pgc_idx + 1) as u8,
+                pgc.chapters,
+                vts.angles,
+            ));
         }
     }
     let nr_titles = entries.len() as u16;
@@ -216,7 +221,8 @@ pub fn build_vmg_ifo(vts_list: &[VtsSpec], menu_vm_commands: &[[u8; 8]]) -> Vec<
     // LU table at +16: nr_of_srp = 1, end_byte, SRP at +24 pointing to PGC at +32 (offset 16 from LU)
     let lu_base = ut_base + 16;
     buf[lu_base..lu_base + 2].copy_from_slice(&1u16.to_be_bytes());
-    buf[lu_base + 4..lu_base + 8].copy_from_slice(&((16 + 0xEC + 8 + cmd_bytes - 1) as u32).to_be_bytes());
+    buf[lu_base + 4..lu_base + 8]
+        .copy_from_slice(&((16 + 0xEC + 8 + cmd_bytes - 1) as u32).to_be_bytes());
     buf[lu_base + 8] = 0x82; // entry PGC, title menu
     buf[lu_base + 12..lu_base + 16].copy_from_slice(&16u32.to_be_bytes());
     // Menu PGC at lu_base + 16
@@ -488,8 +494,10 @@ where
     let tt_base = tt_sector * SECTOR_SIZE;
     let nr_titles = read_u16_be(&vmg, tt_base)? as usize;
 
-    let mut vts_cache: std::collections::BTreeMap<u8, (AspectRatio, Vec<AudioTrack>, Vec<(u8, usize)>)> =
-        std::collections::BTreeMap::new();
+    let mut vts_cache: std::collections::BTreeMap<
+        u8,
+        (AspectRatio, Vec<AudioTrack>, Vec<(u8, usize)>),
+    > = std::collections::BTreeMap::new();
     let mut titles = Vec::with_capacity(nr_titles);
 
     for i in 0..nr_titles {
@@ -645,7 +653,8 @@ fn pgc_cell_starts_ms(
     let prog_map_rel = read_u16_be(vts, pgc_off + 0xE6).ok()? as usize;
     let mut prog_map = Vec::new();
     if prog_map_rel > 0 && pgc_off + prog_map_rel + prog_count <= vts.len() {
-        prog_map.extend_from_slice(&vts[pgc_off + prog_map_rel..pgc_off + prog_map_rel + prog_count]);
+        prog_map
+            .extend_from_slice(&vts[pgc_off + prog_map_rel..pgc_off + prog_map_rel + prog_count]);
     }
 
     let cell_pb_rel = read_u16_be(vts, pgc_off + 0xE8).ok()? as usize;
@@ -940,9 +949,13 @@ pub fn read_dvd_title_chapters_from_bytes(
                 let base = pgc_base_ms.get(&pgcn).copied().unwrap_or(0);
                 if pgn > 0 && pgn <= prog_map.len() {
                     let start_cell = usize::from(prog_map[pgn - 1]);
-                    cell_starts.get(&start_cell).map(|ms| base.saturating_add(*ms))
+                    cell_starts
+                        .get(&start_cell)
+                        .map(|ms| base.saturating_add(*ms))
                 } else if prog_map.is_empty() && cell_starts.len() >= count {
-                    cell_starts.get(&(idx + 1)).map(|ms| base.saturating_add(*ms))
+                    cell_starts
+                        .get(&(idx + 1))
+                        .map(|ms| base.saturating_add(*ms))
                 } else {
                     None
                 }
@@ -974,8 +987,8 @@ pub fn read_dvd_title_chapters(root: &Path, title: &TitleSummary) -> Result<Titl
     };
     let vmg = fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap_or_default();
     let vts_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.vts_number));
-    let vts = fs::read(&vts_path)
-        .map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
+    let vts =
+        fs::read(&vts_path).map_err(|e| format!("failed to read {}: {e}", vts_path.display()))?;
     read_dvd_title_chapters_from_bytes(&vmg, &vts, title)
 }
 
@@ -1342,13 +1355,11 @@ mod dvd_text_tests {
             let base = lu + TXTDT_LANGUAGE_UNIT_HEADER;
             let mut data = vec![0u8; base + 4 + items.len() * 8];
             data[0x0E..0x10].copy_from_slice(&1u16.to_be_bytes());
-            data[TXTDT_LANGUAGE_POINTERS..TXTDT_LANGUAGE_POINTERS + 2]
-                .copy_from_slice(b"en");
+            data[TXTDT_LANGUAGE_POINTERS..TXTDT_LANGUAGE_POINTERS + 2].copy_from_slice(b"en");
             data[TXTDT_LANGUAGE_POINTERS + 3] = 0x01;
             data[TXTDT_LANGUAGE_POINTERS + 4..TXTDT_LANGUAGE_POINTERS + 8]
                 .copy_from_slice(&(lu as u32).to_be_bytes());
-            data[base..base + 2]
-                .copy_from_slice(&((items.len() as u16) * 2).to_be_bytes());
+            data[base..base + 2].copy_from_slice(&((items.len() as u16) * 2).to_be_bytes());
             for (index, (kind, text)) in items.iter().enumerate() {
                 let item = base + 4 + index * 8;
                 let offset = (data.len() - base) as u16;
@@ -1366,10 +1377,8 @@ mod dvd_text_tests {
     }
 
     fn temp_root(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "disclib-dvd-text-{name}-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("disclib-dvd-text-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root

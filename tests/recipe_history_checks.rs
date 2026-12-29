@@ -8,8 +8,8 @@
 mod recipe_history;
 
 use recipe_history::{
-    source_fingerprint, FORMAT_MARKER, PARAMETER_NAMES, JobOutcome, Recipe, RecipeHistory,
-    WarmBasis, WarmStart,
+    source_fingerprint, JobOutcome, Recipe, RecipeHistory, WarmBasis, WarmStart, FORMAT_MARKER,
+    PARAMETER_NAMES,
 };
 use serde_json::Value;
 use std::fs;
@@ -137,8 +137,7 @@ impl Drop for TempDir {
 fn assert_no_identity(value: &Value) {
     match value {
         Value::String(text) => assert_eq!(
-            text,
-            FORMAT_MARKER,
+            text, FORMAT_MARKER,
             "a non-numeric string leaked into the history file"
         ),
         Value::Number(_) => {}
@@ -153,20 +152,8 @@ fn assert_no_identity(value: &Value) {
             for (key, item) in map {
                 let lower = key.to_lowercase();
                 for token in [
-                    "user",
-                    "host",
-                    "machine",
-                    "author",
-                    "name",
-                    "path",
-                    "time",
-                    "date",
-                    "stamp",
-                    "serial",
-                    "uuid",
-                    "owner",
-                    "creator",
-                    "title",
+                    "user", "host", "machine", "author", "name", "path", "time", "date", "stamp",
+                    "serial", "uuid", "owner", "creator", "title",
                 ] {
                     assert!(
                         !lower.contains(token),
@@ -501,7 +488,10 @@ fn persisted_files_carry_zero_identity_fields() {
     assert_eq!(warm_before.basis, warm_after.basis);
     assert!(same_recipe(&warm_before.recipe, &warm_after.recipe));
     assert_eq!(warm_before.class_anchor, warm_after.class_anchor);
-    assert!(near(warm_before.nearest_distance, warm_after.nearest_distance));
+    assert!(near(
+        warm_before.nearest_distance,
+        warm_after.nearest_distance
+    ));
 }
 
 #[test]
@@ -626,7 +616,12 @@ fn non_finite_numbers_are_refused() {
         .record_job(ANCHOR_A, Recipe::baseline(), Recipe::baseline(), f64::NAN)
         .is_err());
     assert!(history
-        .record_job(ANCHOR_A, Recipe::baseline(), Recipe::baseline(), f64::INFINITY)
+        .record_job(
+            ANCHOR_A,
+            Recipe::baseline(),
+            Recipe::baseline(),
+            f64::INFINITY
+        )
         .is_err());
     assert!(history.records().is_empty());
 }

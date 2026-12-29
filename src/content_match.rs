@@ -295,8 +295,7 @@ impl StoredRecord {
     /// Reads a stored record. A record whose format marker is unknown is
     /// rejected rather than guessed at (R21).
     pub fn from_json(text: &str) -> Result<StoredRecord, String> {
-        let value: Value =
-            serde_json::from_str(text).map_err(|e| format!("Parse record: {e}"))?;
+        let value: Value = serde_json::from_str(text).map_err(|e| format!("Parse record: {e}"))?;
         let record_id = value
             .get("record_id")
             .and_then(Value::as_str)
@@ -410,8 +409,7 @@ fn dct_table(size: usize) -> Vec<Vec<f64>> {
         .map(|k| {
             (0..size)
                 .map(|x| {
-                    ((2.0 * x as f64 + 1.0) * k as f64 * std::f64::consts::PI / (2.0 * n))
-                        .cos()
+                    ((2.0 * x as f64 + 1.0) * k as f64 * std::f64::consts::PI / (2.0 * n)).cos()
                 })
                 .collect::<Vec<f64>>()
         })
@@ -770,7 +768,8 @@ fn title_card_runs(frames: &[Frame], settings: &MatchSettings) -> Vec<(usize, us
         } else {
             mean_absolute_movement(&grid[i - 1], &grid[i])
         };
-        if movement <= settings.card_motion && extreme_share(&grid[i]) >= settings.card_extreme_percent
+        if movement <= settings.card_motion
+            && extreme_share(&grid[i]) >= settings.card_extreme_percent
         {
             candidates.push(i);
         }
@@ -832,7 +831,11 @@ fn silence_runs(sound: &Sound, settings: &MatchSettings) -> Vec<(usize, usize)> 
 /// The chapter hints of one recording: every title-card run and every
 /// silent run, each normalized to a fraction of the runtime it was measured
 /// over, in play order.
-pub fn chapter_hints(frames: &[Frame], sound: &Sound, settings: &MatchSettings) -> Vec<ChapterHint> {
+pub fn chapter_hints(
+    frames: &[Frame],
+    sound: &Sound,
+    settings: &MatchSettings,
+) -> Vec<ChapterHint> {
     let frame_total = frames.len() as f64;
     let sample_total = sound.samples.len() as f64;
     let mut hints = Vec::new();
@@ -855,8 +858,7 @@ pub fn chapter_hints(frames: &[Frame], sound: &Sound, settings: &MatchSettings) 
         }
     }
     hints.sort_by(|a, b| {
-        a.at
-            .partial_cmp(&b.at)
+        a.at.partial_cmp(&b.at)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.kind.label().cmp(b.kind.label()))
     });
@@ -877,7 +879,11 @@ pub fn build_recording(frames: &[Frame], sound: &Sound, settings: &MatchSettings
     let table = dct_table(settings.hash_width as usize);
     let scene_hashes = anchors
         .iter()
-        .filter_map(|&anchor| frames.get(anchor).map(|frame| scene_hash_with(frame, &table, settings)))
+        .filter_map(|&anchor| {
+            frames
+                .get(anchor)
+                .map(|frame| scene_hash_with(frame, &table, settings))
+        })
         .collect();
     let audio_frames = spectral_peaks(sound, settings);
     let chapter_hints = chapter_hints(frames, sound, settings);
@@ -912,8 +918,16 @@ fn directed_scene_share(a: &[u64], b: &[u64], max_distance: u32) -> f64 {
 /// the scene-hash share. Two recordings that carry no pictures at all agree
 /// vacuously; a recording with pictures against one without does not.
 pub fn visual_similarity(a: &Recording, b: &Recording, settings: &MatchSettings) -> f64 {
-    let one = directed_scene_share(&a.scene_hashes, &b.scene_hashes, settings.scene_match_distance);
-    let other = directed_scene_share(&b.scene_hashes, &a.scene_hashes, settings.scene_match_distance);
+    let one = directed_scene_share(
+        &a.scene_hashes,
+        &b.scene_hashes,
+        settings.scene_match_distance,
+    );
+    let other = directed_scene_share(
+        &b.scene_hashes,
+        &a.scene_hashes,
+        settings.scene_match_distance,
+    );
     (one + other) / 2.0
 }
 
@@ -931,12 +945,18 @@ fn frame_peak_similarity(a: &[u8], b: &[u8], tolerance: u32) -> f64 {
     let tol = i64::from(tolerance);
     let one = a
         .iter()
-        .filter(|&&x| b.iter().any(|&y| (i64::from(x) - i64::from(y)).abs() <= tol))
+        .filter(|&&x| {
+            b.iter()
+                .any(|&y| (i64::from(x) - i64::from(y)).abs() <= tol)
+        })
         .count() as f64
         / a.len() as f64;
     let other = b
         .iter()
-        .filter(|&&y| a.iter().any(|&x| (i64::from(x) - i64::from(y)).abs() <= tol))
+        .filter(|&&y| {
+            a.iter()
+                .any(|&x| (i64::from(x) - i64::from(y)).abs() <= tol)
+        })
         .count() as f64
         / b.len() as f64;
     (one + other) / 2.0
@@ -975,8 +995,7 @@ fn opening_frame_limit(recording: &Recording, settings: &MatchSettings) -> usize
     if recording.audio_frame_hop == 0 || recording.audio_sample_rate == 0 {
         return recording.audio_frames.len();
     }
-    let window = settings.opening_seconds as u64
-        * u64::from(recording.audio_sample_rate)
+    let window = settings.opening_seconds as u64 * u64::from(recording.audio_sample_rate)
         / u64::from(recording.audio_frame_hop);
     (window as usize).min(recording.audio_frames.len())
 }
@@ -986,8 +1005,10 @@ fn opening_frame_limit(recording: &Recording, settings: &MatchSettings) -> usize
 /// share.
 pub fn opening_audio_similarity(a: &Recording, b: &Recording, settings: &MatchSettings) -> f64 {
     let limit = opening_frame_limit(a, settings).min(opening_frame_limit(b, settings));
-    let one = directed_audio_similarity(&a.audio_frames[..limit], &b.audio_frames[..limit], settings);
-    let other = directed_audio_similarity(&b.audio_frames[..limit], &a.audio_frames[..limit], settings);
+    let one =
+        directed_audio_similarity(&a.audio_frames[..limit], &b.audio_frames[..limit], settings);
+    let other =
+        directed_audio_similarity(&b.audio_frames[..limit], &a.audio_frames[..limit], settings);
     (one + other) / 2.0
 }
 
@@ -1001,9 +1022,8 @@ fn directed_hint_share(a: &[ChapterHint], b: &[ChapterHint], tolerance: f64) -> 
     let matched = a
         .iter()
         .filter(|hint| {
-            b.iter().any(|other| {
-                other.kind == hint.kind && (other.at - hint.at).abs() <= tolerance
-            })
+            b.iter()
+                .any(|other| other.kind == hint.kind && (other.at - hint.at).abs() <= tolerance)
         })
         .count();
     matched as f64 / a.len() as f64
@@ -1056,7 +1076,8 @@ fn unite(parents: &mut [usize], a: usize, b: usize) {
 /// Assembles the disjoint set into a listing: groups of two or more, ordered
 /// by first member, and the singles.
 fn assemble(parents: &[usize], count: usize) -> Grouping {
-    let mut roots: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut roots: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for i in 0..count {
         let root = find_parent(parents, i);
         roots.entry(root).or_default().push(i);
@@ -1104,8 +1125,8 @@ pub fn copy_grouping(recordings: &[Recording], settings: &MatchSettings) -> Grou
 /// and the chapter hints are compatible. A recording that carries no hints
 /// cannot contradict a layout, so it never blocks a series on that side.
 fn same_series(a: &Recording, b: &Recording, settings: &MatchSettings) -> bool {
-    let opening =
-        opening_audio_similarity(a, b, settings) * 100.0 >= f64::from(settings.series_opening_fraction);
+    let opening = opening_audio_similarity(a, b, settings) * 100.0
+        >= f64::from(settings.series_opening_fraction);
     let hints = chapter_hint_similarity(a, b, settings) * 100.0
         >= f64::from(settings.series_hint_fraction)
         || a.chapter_hints.is_empty()

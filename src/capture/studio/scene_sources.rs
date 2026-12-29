@@ -158,16 +158,7 @@ fn blend_pixel(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, src: [u8; 4]) {
     buf[idx + 3] = out_a.min(255) as u8;
 }
 
-fn fill_rect(
-    buf: &mut [u8],
-    w: u32,
-    h: u32,
-    rx: i32,
-    ry: i32,
-    rw: i32,
-    rh: i32,
-    color: [u8; 4],
-) {
+fn fill_rect(buf: &mut [u8], w: u32, h: u32, rx: i32, ry: i32, rw: i32, rh: i32, color: [u8; 4]) {
     if rw <= 0 || rh <= 0 || color[3] == 0 {
         return;
     }
@@ -197,18 +188,19 @@ fn stroke_rect(
     fill_rect(buf, w, h, rx, ry, rw, t, color);
     fill_rect(buf, w, h, rx, ry + rh - t, rw, t, color);
     fill_rect(buf, w, h, rx, ry + t, t, (rh - 2 * t).max(0), color);
-    fill_rect(buf, w, h, rx + rw - t, ry + t, t, (rh - 2 * t).max(0), color);
+    fill_rect(
+        buf,
+        w,
+        h,
+        rx + rw - t,
+        ry + t,
+        t,
+        (rh - 2 * t).max(0),
+        color,
+    );
 }
 
-fn fill_circle(
-    buf: &mut [u8],
-    w: u32,
-    h: u32,
-    cx: i32,
-    cy: i32,
-    r: i32,
-    color: [u8; 4],
-) {
+fn fill_circle(buf: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
     if r <= 0 || color[3] == 0 {
         return;
     }
@@ -539,7 +531,11 @@ fn decode_tga(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
                     data[pos],
                     data[pos + 1],
                     data[pos + 2],
-                    if bytes_per_px == 4 { data[pos + 3] } else { 255 },
+                    if bytes_per_px == 4 {
+                        data[pos + 3]
+                    } else {
+                        255
+                    },
                 ];
                 pos += bytes_per_px;
                 for _ in 0..count {
@@ -594,7 +590,9 @@ fn decode_bmp(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     let bpp = u16::from_le_bytes([data[28], data[29]]);
     let compression = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
     if raw_w <= 0 || raw_h == 0 || !matches!(bpp, 24 | 32) || !matches!(compression, 0 | 3) {
-        return Err(format!("Unsupported BMP geometry/format {raw_w}x{raw_h} bpp={bpp} comp={compression}"));
+        return Err(format!(
+            "Unsupported BMP geometry/format {raw_w}x{raw_h} bpp={bpp} comp={compression}"
+        ));
     }
     let w = raw_w as u32;
     let h = raw_h.unsigned_abs();
@@ -613,7 +611,11 @@ fn decode_bmp(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
             dst_row[x * 4] = row[x * bytes_per_px];
             dst_row[x * 4 + 1] = row[x * bytes_per_px + 1];
             dst_row[x * 4 + 2] = row[x * bytes_per_px + 2];
-            dst_row[x * 4 + 3] = if bytes_per_px == 4 { row[x * bytes_per_px + 3] } else { 255 };
+            dst_row[x * 4 + 3] = if bytes_per_px == 4 {
+                row[x * bytes_per_px + 3]
+            } else {
+                255
+            };
         }
     }
     Ok((w, h, bgra))
@@ -664,7 +666,11 @@ fn decode_ppm(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
         for i in 0..total {
             let base = pos + i * 3 * bpc;
             let (r, g, b) = if bpc == 1 {
-                (u32::from(data[base]), u32::from(data[base + 1]), u32::from(data[base + 2]))
+                (
+                    u32::from(data[base]),
+                    u32::from(data[base + 1]),
+                    u32::from(data[base + 2]),
+                )
             } else {
                 (
                     u32::from(u16::from_be_bytes([data[base], data[base + 1]])),
@@ -700,7 +706,12 @@ struct InflateBits<'a> {
 
 impl<'a> InflateBits<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit_buf: 0, bit_cnt: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
     }
     fn read_bits(&mut self, n: u8) -> R<u32> {
         while self.bit_cnt < n {
@@ -835,8 +846,12 @@ fn inflate_zlib(zlib: &[u8], max_out: usize) -> R<Vec<u8>> {
         } else if btype == 1 || btype == 2 {
             let (lit_tbl, dist_tbl) = if btype == 1 {
                 let mut lit = vec![8u8; 288];
-                for v in &mut lit[144..256] { *v = 9; }
-                for v in &mut lit[256..280] { *v = 7; }
+                for v in &mut lit[144..256] {
+                    *v = 9;
+                }
+                for v in &mut lit[256..280] {
+                    *v = 7;
+                }
                 let dist = vec![5u8; 32];
                 (HuffTable::build(&lit)?, HuffTable::build(&dist)?)
             } else {
@@ -854,17 +869,24 @@ fn inflate_zlib(zlib: &[u8], max_out: usize) -> R<Vec<u8>> {
                     match sym {
                         0..=15 => all_lens.push(sym as u8),
                         16 => {
-                            let prev = *all_lens.last().ok_or("DEFLATE repeat with empty lengths")?;
+                            let prev =
+                                *all_lens.last().ok_or("DEFLATE repeat with empty lengths")?;
                             let rep = br.read_bits(2)? as usize + 3;
-                            for _ in 0..rep { all_lens.push(prev); }
+                            for _ in 0..rep {
+                                all_lens.push(prev);
+                            }
                         }
                         17 => {
                             let rep = br.read_bits(3)? as usize + 3;
-                            for _ in 0..rep { all_lens.push(0); }
+                            for _ in 0..rep {
+                                all_lens.push(0);
+                            }
                         }
                         18 => {
                             let rep = br.read_bits(7)? as usize + 11;
-                            for _ in 0..rep { all_lens.push(0); }
+                            for _ in 0..rep {
+                                all_lens.push(0);
+                            }
                         }
                         _ => return Err("Invalid code length symbol".into()),
                     }
@@ -920,7 +942,13 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let pa = (p - i32::from(a)).abs();
     let pb = (p - i32::from(b)).abs();
     let pc = (p - i32::from(c)).abs();
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
 }
 
 fn decode_png(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
@@ -936,7 +964,8 @@ fn decode_png(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     let mut trns: Vec<u8> = Vec::new();
     let mut idat = Vec::new();
     while pos + 12 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
         if pos + 12 + len > data.len() {
             return Err("Truncated PNG chunk".into());
@@ -965,7 +994,9 @@ fn decode_png(data: &[u8]) -> R<(u32, u32, Vec<u8>)> {
         pos += 12 + len;
     }
     if w == 0 || h == 0 || bit_depth != 8 {
-        return Err(format!("Unsupported PNG geometry/depth {w}x{h} depth={bit_depth}"));
+        return Err(format!(
+            "Unsupported PNG geometry/depth {w}x{h} depth={bit_depth}"
+        ));
     }
     let bpp = match color_type {
         0 | 3 => 1usize,
@@ -1105,14 +1136,12 @@ impl ImageFrameSource {
                         .map(|e| e.path())
                         .filter(|p| {
                             p.is_file()
-                                && p.extension()
-                                    .and_then(|e| e.to_str())
-                                    .is_some_and(|e| {
-                                        matches!(
-                                            e.to_ascii_lowercase().as_str(),
-                                            "png" | "bmp" | "ppm" | "tga"
-                                        )
-                                    })
+                                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                                    matches!(
+                                        e.to_ascii_lowercase().as_str(),
+                                        "png" | "bmp" | "ppm" | "tga"
+                                    )
+                                })
                         })
                         .collect();
                     entries.sort();
@@ -1123,7 +1152,9 @@ impl ImageFrameSource {
             }
         }
         if paths.is_empty() {
-            return Err(format!("Image source '{spec}' matched no supported image files"));
+            return Err(format!(
+                "Image source '{spec}' matched no supported image files"
+            ));
         }
         let first_frame = decode_image_to_bgra_frame(&paths[0])?;
         let mtime = fs::metadata(&paths[0]).ok().and_then(|m| m.modified().ok());
@@ -1368,7 +1399,9 @@ impl TextFrameSource {
             }
         }
         if self.cfg.scroll_px_per_frame != 0 {
-            self.scroll_offset = self.scroll_offset.wrapping_add(self.cfg.scroll_px_per_frame);
+            self.scroll_offset = self
+                .scroll_offset
+                .wrapping_add(self.cfg.scroll_px_per_frame);
         }
         let pts = self.pts_ms;
         self.pts_ms = self.pts_ms.saturating_add(33);
@@ -1431,7 +1464,9 @@ impl BrowserSourceConfig {
             max_input_bytes: 0,
         };
         if body.starts_with('{') {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(body) {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(body)
+            {
                 let is_local = map
                     .get("is_local_file")
                     .and_then(serde_json::Value::as_bool)
@@ -1615,10 +1650,7 @@ impl BrowserHttpUrl {
 
 pub(crate) fn parse_browser_http_url(raw: &str) -> R<BrowserHttpUrl> {
     let trimmed = raw.trim();
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Browser URL contains invalid whitespace or control characters".into());
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1721,9 +1753,7 @@ pub(crate) fn decode_http_chunked_body(raw: &[u8], max_bytes: usize) -> R<Vec<u8
         if out.len().saturating_add(size) > max_bytes {
             return Err("Browser HTTP chunked response exceeded size limit".into());
         }
-        let data_end = i
-            .checked_add(size)
-            .ok_or("HTTP chunk size overflow")?;
+        let data_end = i.checked_add(size).ok_or("HTTP chunk size overflow")?;
         if data_end + 2 > raw.len() || &raw[data_end..data_end + 2] != b"\r\n" {
             return Err("Truncated HTTP chunked response body".into());
         }
@@ -1741,16 +1771,12 @@ pub(crate) fn parse_http_response(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or("Malformed browser HTTP response: missing header terminator")?;
-    let head_text = std::str::from_utf8(&raw[..sep])
-        .map_err(|_| "Malformed browser HTTP response headers")?;
+    let head_text =
+        std::str::from_utf8(&raw[..sep]).map_err(|_| "Malformed browser HTTP response headers")?;
     let mut lines = head_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or("Empty browser HTTP status line")?;
+    let status_line = lines.next().ok_or("Empty browser HTTP status line")?;
     let mut parts = status_line.split_whitespace();
-    let proto = parts
-        .next()
-        .ok_or("Missing HTTP version in status line")?;
+    let proto = parts.next().ok_or("Missing HTTP version in status line")?;
     if !proto.to_ascii_uppercase().starts_with("HTTP/") {
         return Err(format!("Invalid browser HTTP status line: {status_line}"));
     }
@@ -1832,9 +1858,7 @@ fn percent_decode_bytes(raw: &str) -> Vec<u8> {
 }
 
 fn decode_data_url(url: &str, max_bytes: usize) -> R<FetchedBrowserResource> {
-    let rest = url
-        .get(5..)
-        .ok_or("Invalid data URL")?;
+    let rest = url.get(5..).ok_or("Invalid data URL")?;
     let (meta, payload) = rest
         .split_once(',')
         .ok_or("Data URL missing comma separator")?;
@@ -1912,8 +1936,8 @@ fn decode_file_url_path(raw: &str) -> PathBuf {
 }
 
 fn read_local_bounded(path: &Path, max_bytes: usize) -> R<Vec<u8>> {
-    let file = fs::File::open(path)
-        .map_err(|e| format!("Read browser file {}: {e}", path.display()))?;
+    let file =
+        fs::File::open(path).map_err(|e| format!("Read browser file {}: {e}", path.display()))?;
     if max_bytes < usize::MAX {
         if let Ok(meta) = file.metadata() {
             if meta.len() > max_bytes as u64 {
@@ -2006,7 +2030,9 @@ fn fetch_browser_resource(src: &str, limits: BrowserResourceLimits) -> R<Fetched
             } else {
                 let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
                     .to_socket_addrs()
-                    .map_err(|e| format!("Resolve browser URL {}:{}: {e}", parsed.host, parsed.port))?
+                    .map_err(|e| {
+                        format!("Resolve browser URL {}:{}: {e}", parsed.host, parsed.port)
+                    })?
                     .collect();
                 let addr = addrs.first().ok_or_else(|| {
                     format!(
@@ -2014,9 +2040,10 @@ fn fetch_browser_resource(src: &str, limits: BrowserResourceLimits) -> R<Fetched
                         parsed.host, parsed.port
                     )
                 })?;
-                let mut stream = TcpStream::connect_timeout(addr, connect_timeout).map_err(|e| {
-                    format!("Connect browser URL {}:{}: {e}", parsed.host, parsed.port)
-                })?;
+                let mut stream =
+                    TcpStream::connect_timeout(addr, connect_timeout).map_err(|e| {
+                        format!("Connect browser URL {}:{}: {e}", parsed.host, parsed.port)
+                    })?;
                 let _ = stream.set_read_timeout(limits.timeout);
                 let _ = stream.set_write_timeout(limits.timeout);
                 let req = format!(
@@ -2057,7 +2084,9 @@ fn fetch_browser_resource(src: &str, limits: BrowserResourceLimits) -> R<Fetched
                     && !loc_lower.starts_with("http://")
                     && !loc_lower.starts_with("https://")
                 {
-                    return Err(format!("Browser source redirect to unsupported scheme: {loc}"));
+                    return Err(format!(
+                        "Browser source redirect to unsupported scheme: {loc}"
+                    ));
                 }
                 current = crate::stream_ingest::resolve_url(&current, loc)?;
                 continue;
@@ -2106,7 +2135,9 @@ fn decode_html_entities(s: &str) -> String {
                 "apos" => out.push('\''),
                 "nbsp" => out.push(' '),
                 _ if ent.starts_with('#') => {
-                    let cp = if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    let cp = if let Some(hex) =
+                        ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
+                    {
                         u32::from_str_radix(hex, 16).ok()
                     } else {
                         ent[1..].parse::<u32>().ok()
@@ -2136,7 +2167,10 @@ fn is_remote_url(s: &str) -> bool {
 }
 
 fn resolve_browser_subresource(base: Option<&str>, reference: &str) -> Option<String> {
-    let cleaned = reference.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let cleaned = reference
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
     if cleaned.is_empty() {
         return None;
     }
@@ -2247,13 +2281,21 @@ impl CssLen {
             return v.trim().parse::<f32>().ok().map(CssLen::Px);
         }
         if let Some(v) = s.strip_suffix("pt") {
-            return v.trim().parse::<f32>().ok().map(|pt| CssLen::Px(pt * (96.0 / 72.0)));
+            return v
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|pt| CssLen::Px(pt * (96.0 / 72.0)));
         }
         if let Some(v) = s.strip_suffix("rem") {
             return v.trim().parse::<f32>().ok().map(|r| CssLen::Px(r * 16.0));
         }
         if let Some(v) = s.strip_suffix("em") {
-            return v.trim().parse::<f32>().ok().map(|e| CssLen::Px(e * font_size));
+            return v
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|e| CssLen::Px(e * font_size));
         }
         if let Some(v) = s.strip_suffix('%') {
             return v.trim().parse::<f32>().ok().map(CssLen::Percent);
@@ -2515,7 +2557,12 @@ fn split_css_declarations(decls: &str) -> Vec<(&str, &str)> {
 }
 
 impl CssProps {
-    fn apply_decls(&mut self, decls: &str, origin_base: Option<&str>, vars: &HashMap<String, String>) {
+    fn apply_decls(
+        &mut self,
+        decls: &str,
+        origin_base: Option<&str>,
+        vars: &HashMap<String, String>,
+    ) {
         let mut local_vars = vars.clone();
         for (raw_k, raw_v) in split_css_declarations(decls) {
             if raw_k.starts_with("--") {
@@ -2835,8 +2882,8 @@ impl CssProps {
                     self.hidden = val.eq_ignore_ascii_case("none");
                 }
                 "visibility" => {
-                    self.invisible = val.eq_ignore_ascii_case("hidden")
-                        || val.eq_ignore_ascii_case("collapse");
+                    self.invisible =
+                        val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse");
                 }
                 _ => {}
             }
@@ -2961,7 +3008,10 @@ fn parse_simple_selector(raw: &str) -> Option<SimpleSelector> {
                     i += 1;
                 }
                 if let Some((k, v)) = inside.split_once('=') {
-                    let key = k.trim_end_matches(['~', '|', '^', '$', '*']).trim().to_ascii_lowercase();
+                    let key = k
+                        .trim_end_matches(['~', '|', '^', '$', '*'])
+                        .trim()
+                        .to_ascii_lowercase();
                     let val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
                     if !key.is_empty() {
                         sel.attrs.push((key, Some(val)));
@@ -3105,10 +3155,11 @@ fn simple_matches(sel: &SimpleSelector, elem: &ElemIdentity) -> bool {
     }
     for (k, expected) in &sel.attrs {
         let matched = elem.attrs.iter().any(|(ak, av)| {
-            ak == k && match expected {
-                Some(v) => av == v,
-                None => true,
-            }
+            ak == k
+                && match expected {
+                    Some(v) => av == v,
+                    None => true,
+                }
         });
         if !matched {
             return false;
@@ -3284,7 +3335,11 @@ impl ResourceLoader {
         }
     }
 
-    fn fetch_resolved(&mut self, base: Option<&str>, reference: &str) -> Option<FetchedBrowserResource> {
+    fn fetch_resolved(
+        &mut self,
+        base: Option<&str>,
+        reference: &str,
+    ) -> Option<FetchedBrowserResource> {
         let resolved = resolve_browser_subresource(base, reference)?;
         if let Some(cached) = self.cache.get(&resolved) {
             return cached.clone();
@@ -3372,8 +3427,10 @@ fn parse_stylesheet_rules(
                         if let Some(resolved) = resolve_browser_subresource(origin_base, &href) {
                             if visited_imports.insert(resolved.clone()) {
                                 if let Some(fetched) = loader.fetch_resolved(origin_base, &href) {
-                                    let imported_css = String::from_utf8_lossy(&fetched.bytes).into_owned();
-                                    let child_base = fetched.base_url.as_deref().or(Some(resolved.as_str()));
+                                    let imported_css =
+                                        String::from_utf8_lossy(&fetched.bytes).into_owned();
+                                    let child_base =
+                                        fetched.base_url.as_deref().or(Some(resolved.as_str()));
                                     parse_stylesheet_rules(
                                         &imported_css,
                                         child_base,
@@ -3776,7 +3833,9 @@ fn blit_picture_bgra(
     };
 
     let (draw_x, draw_y, draw_w, draw_h, crop_u0, crop_v0, crop_uw, crop_vh) = match effective_fit {
-        ObjectFit::Fill => (rx as f32, ry as f32, dst_w, dst_h, 0.0f32, 0.0f32, 1.0f32, 1.0f32),
+        ObjectFit::Fill => (
+            rx as f32, ry as f32, dst_w, dst_h, 0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        ),
         ObjectFit::Contain => {
             let scale = (dst_w / nat_w).min(dst_h / nat_h);
             let dw = (nat_w * scale).max(1.0);
@@ -3866,10 +3925,34 @@ fn paint_background_image(
     }
     match size {
         BgSize::Cover => {
-            blit_picture_bgra(buf, w, h, pic, rx, ry, rw, rh, ObjectFit::Cover, radius, opacity);
+            blit_picture_bgra(
+                buf,
+                w,
+                h,
+                pic,
+                rx,
+                ry,
+                rw,
+                rh,
+                ObjectFit::Cover,
+                radius,
+                opacity,
+            );
         }
         BgSize::Contain => {
-            blit_picture_bgra(buf, w, h, pic, rx, ry, rw, rh, ObjectFit::Contain, radius, opacity);
+            blit_picture_bgra(
+                buf,
+                w,
+                h,
+                pic,
+                rx,
+                ry,
+                rw,
+                rh,
+                ObjectFit::Contain,
+                radius,
+                opacity,
+            );
         }
         BgSize::Explicit(opt_w, opt_h) => {
             let tw = opt_w
@@ -3880,12 +3963,16 @@ fn paint_background_image(
                 .and_then(|l| l.resolve(rh as f32, w as f32, h as f32))
                 .unwrap_or(pic.height as i32)
                 .max(1);
-            paint_tiled_picture(buf, w, h, pic, rx, ry, rw, rh, tw, th, repeat, radius, opacity);
+            paint_tiled_picture(
+                buf, w, h, pic, rx, ry, rw, rh, tw, th, repeat, radius, opacity,
+            );
         }
         BgSize::Auto => {
             let tw = pic.width as i32;
             let th = pic.height as i32;
-            paint_tiled_picture(buf, w, h, pic, rx, ry, rw, rh, tw, th, repeat, radius, opacity);
+            paint_tiled_picture(
+                buf, w, h, pic, rx, ry, rw, rh, tw, th, repeat, radius, opacity,
+            );
         }
     }
 }
@@ -3993,7 +4080,8 @@ fn collect_document_stylesheets(
         if tag_name.eq_ignore_ascii_case("base") {
             let attrs = parse_html_attrs(attrs_raw);
             if let Some(href) = find_attr_value(&attrs, "href") {
-                if let Some(resolved) = resolve_browser_subresource(effective_base.as_deref(), href) {
+                if let Some(resolved) = resolve_browser_subresource(effective_base.as_deref(), href)
+                {
                     effective_base = Some(resolved);
                     break;
                 }
@@ -4059,12 +4147,12 @@ fn collect_document_stylesheets(
                         .map(|m| eval_media_query(m, vw, vh))
                         .unwrap_or(true);
                     if media_ok {
-                        if let Some(fetched) = loader.fetch_resolved(effective_base.as_deref(), href) {
+                        if let Some(fetched) =
+                            loader.fetch_resolved(effective_base.as_deref(), href)
+                        {
                             let css_text = String::from_utf8_lossy(&fetched.bytes).into_owned();
-                            let sheet_base = fetched
-                                .base_url
-                                .as_deref()
-                                .or(effective_base.as_deref());
+                            let sheet_base =
+                                fetched.base_url.as_deref().or(effective_base.as_deref());
                             parse_stylesheet_rules(
                                 &css_text,
                                 sheet_base,
@@ -4370,14 +4458,15 @@ fn render_html_css_to_frame_inner(
         } else {
             [255, 255, 255, 255]
         });
-    let base_fg = body_props
-        .color
-        .or(root_props.color)
-        .unwrap_or(if base_bg[3] > 128 && base_bg[0] > 128 {
-            [20, 20, 20, 255]
-        } else {
-            [255, 255, 255, 255]
-        });
+    let base_fg =
+        body_props
+            .color
+            .or(root_props.color)
+            .unwrap_or(if base_bg[3] > 128 && base_bg[0] > 128 {
+                [20, 20, 20, 255]
+            } else {
+                [255, 255, 255, 255]
+            });
     let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
     if base_bg[3] > 0 {
         for px in bgra.chunks_exact_mut(4) {
@@ -4535,10 +4624,7 @@ fn render_html_css_to_frame_inner(
                 continue;
             }
             if tag == "br" {
-                let fs = style_stack
-                    .last()
-                    .and_then(|s| s.font_size)
-                    .unwrap_or(24) as i32;
+                let fs = style_stack.last().and_then(|s| s.font_size).unwrap_or(24) as i32;
                 cursor_y += fs + 4;
                 continue;
             }
@@ -4624,14 +4710,7 @@ fn render_html_css_to_frame_inner(
                                 Some(CssPosition::Absolute | CssPosition::Fixed)
                             );
                             let (rx, ry) = resolve_box_origin(
-                                &props,
-                                positioned,
-                                base_x,
-                                base_right,
-                                cursor_y,
-                                rw,
-                                rh,
-                                w as i32,
+                                &props, positioned, base_x, base_right, cursor_y, rw, rh, w as i32,
                                 h as i32,
                             );
                             blit_picture_bgra(
@@ -4659,10 +4738,18 @@ fn render_html_css_to_frame_inner(
 
             // SVG geometric primitives (<rect>, <circle>, <line>) for direct viewport overlays
             if tag == "rect" {
-                let rx = extract_attr(attrs_raw, "x").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-                let ry = extract_attr(attrs_raw, "y").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-                let rw = extract_attr(attrs_raw, "width").and_then(|v| v.parse::<i32>().ok()).unwrap_or(w as i32);
-                let rh = extract_attr(attrs_raw, "height").and_then(|v| v.parse::<i32>().ok()).unwrap_or(h as i32);
+                let rx = extract_attr(attrs_raw, "x")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let ry = extract_attr(attrs_raw, "y")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let rw = extract_attr(attrs_raw, "width")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(w as i32);
+                let rh = extract_attr(attrs_raw, "height")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(h as i32);
                 let fill = extract_attr(attrs_raw, "fill")
                     .and_then(parse_css_color_bgra)
                     .unwrap_or([200, 160, 60, 255]);
@@ -4676,9 +4763,15 @@ fn render_html_css_to_frame_inner(
                 continue;
             }
             if tag == "circle" {
-                let cx = extract_attr(attrs_raw, "cx").and_then(|v| v.parse::<i32>().ok()).unwrap_or(w as i32 / 2);
-                let cy = extract_attr(attrs_raw, "cy").and_then(|v| v.parse::<i32>().ok()).unwrap_or(h as i32 / 2);
-                let r = extract_attr(attrs_raw, "r").and_then(|v| v.parse::<i32>().ok()).unwrap_or(20);
+                let cx = extract_attr(attrs_raw, "cx")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(w as i32 / 2);
+                let cy = extract_attr(attrs_raw, "cy")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(h as i32 / 2);
+                let r = extract_attr(attrs_raw, "r")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(20);
                 let fill = extract_attr(attrs_raw, "fill")
                     .and_then(parse_css_color_bgra)
                     .unwrap_or([60, 200, 255, 255]);
@@ -4686,10 +4779,18 @@ fn render_html_css_to_frame_inner(
                 continue;
             }
             if tag == "line" {
-                let x1 = extract_attr(attrs_raw, "x1").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-                let y1 = extract_attr(attrs_raw, "y1").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-                let x2 = extract_attr(attrs_raw, "x2").and_then(|v| v.parse::<i32>().ok()).unwrap_or(w as i32);
-                let y2 = extract_attr(attrs_raw, "y2").and_then(|v| v.parse::<i32>().ok()).unwrap_or(h as i32);
+                let x1 = extract_attr(attrs_raw, "x1")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let y1 = extract_attr(attrs_raw, "y1")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let x2 = extract_attr(attrs_raw, "x2")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(w as i32);
+                let y2 = extract_attr(attrs_raw, "y2")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(h as i32);
                 let stroke = extract_attr(attrs_raw, "stroke")
                     .and_then(parse_css_color_bgra)
                     .unwrap_or(base_fg);
@@ -4765,14 +4866,7 @@ fn render_html_css_to_frame_inner(
                                 Some(CssPosition::Absolute | CssPosition::Fixed)
                             );
                             let (rx, ry) = resolve_box_origin(
-                                &props,
-                                positioned,
-                                base_x,
-                                base_right,
-                                cursor_y,
-                                rw,
-                                rh,
-                                w as i32,
+                                &props, positioned, base_x, base_right, cursor_y, rw, rh, w as i32,
                                 h as i32,
                             );
                             if props.bg.is_some()
@@ -4881,14 +4975,7 @@ fn render_html_css_to_frame_inner(
                     Some(CssPosition::Absolute | CssPosition::Fixed)
                 );
                 let (rx, ry) = resolve_box_origin(
-                    &props,
-                    positioned,
-                    base_x,
-                    base_right,
-                    cursor_y,
-                    box_w,
-                    box_h,
-                    w as i32,
+                    &props, positioned, base_x, base_right, cursor_y, box_w, box_h, w as i32,
                     h as i32,
                 );
                 paint_box_background_and_border(
@@ -4974,7 +5061,9 @@ fn render_html_css_to_frame_inner(
                     TextAlign::Center => ((w as i32 - line_px) / 2).max(base_x),
                     TextAlign::Right => (w as i32 - base_right - pad_r - line_px).max(base_x),
                 };
-                draw_text_line(&mut bgra, w, h, x, y, &line, font_size, color, 0, [0; 4], false);
+                draw_text_line(
+                    &mut bgra, w, h, x, y, &line, font_size, color, 0, [0; 4], false,
+                );
                 y += line_h;
                 if y >= h as i32 {
                     break;
@@ -5002,16 +5091,28 @@ fn resolve_box_origin(
     vh: i32,
 ) -> (i32, i32) {
     if positioned {
-        let rx = if let Some(l) = props.left.and_then(|v| v.resolve(vw as f32, vw as f32, vh as f32)) {
+        let rx = if let Some(l) = props
+            .left
+            .and_then(|v| v.resolve(vw as f32, vw as f32, vh as f32))
+        {
             l
-        } else if let Some(r) = props.right.and_then(|v| v.resolve(vw as f32, vw as f32, vh as f32)) {
+        } else if let Some(r) = props
+            .right
+            .and_then(|v| v.resolve(vw as f32, vw as f32, vh as f32))
+        {
             vw - r - box_w
         } else {
             base_x
         };
-        let ry = if let Some(t) = props.top.and_then(|v| v.resolve(vh as f32, vw as f32, vh as f32)) {
+        let ry = if let Some(t) = props
+            .top
+            .and_then(|v| v.resolve(vh as f32, vw as f32, vh as f32))
+        {
             t
-        } else if let Some(b) = props.bottom.and_then(|v| v.resolve(vh as f32, vw as f32, vh as f32)) {
+        } else if let Some(b) = props
+            .bottom
+            .and_then(|v| v.resolve(vh as f32, vw as f32, vh as f32))
+        {
             vh - b - box_h
         } else {
             cursor_y
@@ -5215,25 +5316,35 @@ impl GameCaptureConfig {
                     "foreground" | "active" => GameCaptureMode::Foreground,
                     _ => GameCaptureMode::AnyFullscreen,
                 };
-            } else if let Some(v) = part.strip_prefix("window=").or_else(|| part.strip_prefix("target=")) {
+            } else if let Some(v) = part
+                .strip_prefix("window=")
+                .or_else(|| part.strip_prefix("target="))
+            {
                 cfg.mode = GameCaptureMode::SpecificWindow;
                 cfg.target = v.trim().to_owned();
             } else if let Some(v) = part.strip_prefix("cursor=") {
-                cfg.capture_cursor = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
-            } else if let Some(v) = part.strip_prefix("method=").or_else(|| part.strip_prefix("window_method=")) {
+                cfg.capture_cursor =
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            } else if let Some(v) = part
+                .strip_prefix("method=")
+                .or_else(|| part.strip_prefix("window_method="))
+            {
                 if let Ok(method) = WindowCaptureMethod::parse(v) {
                     cfg.window_method = method;
                 }
             } else if let Some(v) = part.strip_prefix("transparency=") {
-                cfg.allow_transparency = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                cfg.allow_transparency =
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             } else if let Some(v) = part.strip_prefix("srgb=") {
-                cfg.force_srgb = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                cfg.force_srgb =
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             } else if let Some(v) = part.strip_prefix("fps=") {
                 if let Ok(fps) = v.trim().parse::<u32>() {
                     cfg.target_fps = fps.clamp(1, 240);
                 }
             } else if let Some(v) = part.strip_prefix("limit_fps=") {
-                cfg.limit_framerate = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                cfg.limit_framerate =
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             } else {
                 target_parts.push(part);
             }
@@ -5270,15 +5381,18 @@ pub fn resolve_game_capture_target(
                     && (id_target.is_some_and(|id| w.id == id)
                         || (!needle.is_empty() && w.title.to_ascii_lowercase().contains(&needle)))
             })?;
-            Some((matched.bounds.even(), matched.title.clone(), Some(matched.id)))
+            Some((
+                matched.bounds.even(),
+                matched.title.clone(),
+                Some(matched.id),
+            ))
         }
         GameCaptureMode::Foreground => {
             if let Some(title) = foreground_title {
                 let needle = title.to_ascii_lowercase();
-                if let Some(w) = windows
-                    .iter()
-                    .find(|w| w.visible && w.title.to_ascii_lowercase() == needle && w.bounds.width >= 16)
-                {
+                if let Some(w) = windows.iter().find(|w| {
+                    w.visible && w.title.to_ascii_lowercase() == needle && w.bounds.width >= 16
+                }) {
                     return Some((w.bounds.even(), w.title.clone(), Some(w.id)));
                 }
             }
@@ -5438,14 +5552,20 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[1] > 200 && px[2] < 40)
             .count();
-        assert!(green_pixels > 50, "text glyphs must render real green pixels");
+        assert!(
+            green_pixels > 50,
+            "text glyphs must render real green pixels"
+        );
 
         let dir = std::env::temp_dir().join(format!("dl-text-src-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let txt_path = dir.join("title.txt");
         fs::write(&txt_path, "Track One").unwrap();
         let mut file_src = TextFrameSource::from_spec(
-            &format!("file:{}|size=16|color=#ffffff|bg=transparent", txt_path.display()),
+            &format!(
+                "file:{}|size=16|color=#ffffff|bg=transparent",
+                txt_path.display()
+            ),
             240,
             48,
         );
@@ -5479,7 +5599,10 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[2] > 220 && px[1] < 100 && px[0] < 30)
             .count();
-        assert!(orange_px > 200, "CSS styled badge must render orange background");
+        assert!(
+            orange_px > 200,
+            "CSS styled badge must render orange background"
+        );
     }
 
     #[test]
@@ -5512,7 +5635,8 @@ mod tests {
             },
         ];
         let auto_cfg = GameCaptureConfig::parse_spec("game_capture:any_fullscreen");
-        let (rect, title) = resolve_game_capture_rect(&auto_cfg, &monitors, &windows, None).unwrap();
+        let (rect, title) =
+            resolve_game_capture_rect(&auto_cfg, &monitors, &windows, None).unwrap();
         assert_eq!(rect, CaptureRect::new(0, 0, 1920, 1080));
         assert_eq!(title, "Starlight Racer (DX12)");
 
@@ -5593,8 +5717,16 @@ mod tests {
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
         for chunk in bytes.chunks(3) {
             let b0 = u32::from(chunk[0]);
-            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
             let n = (b0 << 16) | (b1 << 8) | b2;
             out.push(TABLE[((n >> 18) & 63) as usize] as char);
             out.push(TABLE[((n >> 12) & 63) as usize] as char);
@@ -5904,9 +6036,13 @@ mod tests {
             "refresh_ms": 0
         })
         .to_string();
-        let mut src =
-            BrowserFrameSource::open_spec(&obs_json_spec, 240, 100, Arc::new(AtomicBool::new(false)))
-                .expect("local HTML with sibling stylesheet, PNG, data URI, and SVG must open");
+        let mut src = BrowserFrameSource::open_spec(
+            &obs_json_spec,
+            240,
+            100,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("local HTML with sibling stylesheet, PNG, data URI, and SVG must open");
         let frame = src.read_frame().unwrap().unwrap();
         // Background from overlay.css (#182028 -> BGRA [0x28, 0x20, 0x18, 0xff])
         assert_eq!(frame.pixel(2, 96), [0x28, 0x20, 0x18, 0xff]);
@@ -5919,7 +6055,10 @@ mod tests {
 
         // Standalone PNG opened directly via BrowserFrameSource
         let mut img_src = BrowserFrameSource::open_spec(
-            &format!("browser:{}|width=64|height=64|refresh_ms=0", png_path.display()),
+            &format!(
+                "browser:{}|width=64|height=64|refresh_ms=0",
+                png_path.display()
+            ),
             64,
             64,
             Arc::new(AtomicBool::new(false)),

@@ -42,9 +42,7 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::hdr_color::{Chromaticity, ColourSpace, Primaries, TransferFunction, QUANTISER_PEAK};
-use crate::memory_budget::{
-    host_cpu_cores, reserve_host_memory, shared_ledger, HostMemoryLease,
-};
+use crate::memory_budget::{host_cpu_cores, reserve_host_memory, shared_ledger, HostMemoryLease};
 use crate::preview_media_io::{read_source_frame, FrameData, FrameSelector};
 
 /// A pixel whose every channel sits below this is stored as a zero pixel.
@@ -379,11 +377,7 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
-fn choice<'a>(
-    value: &'a Value,
-    key: &'a str,
-    allowed: &[&'a str],
-) -> Result<&'a str, String> {
+fn choice<'a>(value: &'a Value, key: &'a str, allowed: &[&'a str]) -> Result<&'a str, String> {
     let found = text(value, key)?;
     if allowed.contains(&found) {
         Ok(found)
@@ -463,14 +457,8 @@ fn parse_frame_rate(found: &str) -> Result<Option<f64>, String> {
     }
     let rate = match trimmed.split_once('/') {
         Some((numerator, denominator)) => {
-            let numerator: f64 = numerator
-                .trim()
-                .parse()
-                .map_err(|_| rate_error(found))?;
-            let denominator: f64 = denominator
-                .trim()
-                .parse()
-                .map_err(|_| rate_error(found))?;
+            let numerator: f64 = numerator.trim().parse().map_err(|_| rate_error(found))?;
+            let denominator: f64 = denominator.trim().parse().map_err(|_| rate_error(found))?;
             if numerator <= 0.0 || denominator <= 0.0 {
                 return Err(rate_error(found));
             }
@@ -545,7 +533,12 @@ fn uses_adaptive_rle(rle: bool, columns: usize) -> bool {
 
 /// Upper bound in bytes on the encoded payload for one picture of size
 /// `columns x rows` plus its header.
-fn encoded_upper_bound(header_len: usize, columns: usize, rows: usize, rle: bool) -> Result<usize, String> {
+fn encoded_upper_bound(
+    header_len: usize,
+    columns: usize,
+    rows: usize,
+    rle: bool,
+) -> Result<usize, String> {
     let scanline_max = if uses_adaptive_rle(rle, columns) {
         let per_channel = columns
             .checked_add(columns.div_ceil(128))
@@ -590,10 +583,7 @@ fn encode_channel_rle(channel: &[u8], out: &mut Vec<u8>) {
         while literal < 128 && pos + literal < len {
             let at = pos + literal;
             let mut ahead = 1;
-            while ahead < MIN_RLE_RUN
-                && at + ahead < len
-                && channel[at + ahead] == channel[at]
-            {
+            while ahead < MIN_RLE_RUN && at + ahead < len && channel[at + ahead] == channel[at] {
                 ahead += 1;
             }
             if ahead >= MIN_RLE_RUN && literal > 0 {
@@ -644,7 +634,7 @@ fn decode_scanline(
                     let count = (code - 128) as usize;
                     if col + count > width {
                         return Err(
-                            "Radiance HDR adaptive RLE repeat overflows scanline width".into(),
+                            "Radiance HDR adaptive RLE repeat overflows scanline width".into()
                         );
                     }
                     let Some(&value) = data.get(*cursor) else {
@@ -659,14 +649,12 @@ fn decode_scanline(
                     let count = code as usize;
                     if col + count > width {
                         return Err(
-                            "Radiance HDR adaptive RLE literal overflows scanline width".into(),
+                            "Radiance HDR adaptive RLE literal overflows scanline width".into()
                         );
                     }
                     let end = *cursor + count;
                     let Some(chunk) = data.get(*cursor..end) else {
-                        return Err(
-                            "Radiance HDR adaptive RLE literal run is truncated".into(),
-                        );
+                        return Err("Radiance HDR adaptive RLE literal run is truncated".into());
                     };
                     *cursor = end;
                     for (offset, &value) in chunk.iter().enumerate() {
@@ -697,14 +685,12 @@ fn decode_scanline(
             if rshift >= usize::BITS {
                 return Err("Radiance HDR old-style RLE repeat count overflows".into());
             }
-            let repeat = (px[3] as usize).checked_shl(rshift).ok_or_else(|| {
-                "Radiance HDR old-style RLE repeat count overflows".to_owned()
-            })?;
+            let repeat = (px[3] as usize)
+                .checked_shl(rshift)
+                .ok_or_else(|| "Radiance HDR old-style RLE repeat count overflows".to_owned())?;
             rshift = rshift.saturating_add(8);
             if repeat == 0 || col.checked_add(repeat).is_none_or(|end| end > width) {
-                return Err(
-                    "Radiance HDR old-style RLE repeat overflows scanline width".into(),
-                );
+                return Err("Radiance HDR old-style RLE repeat overflows scanline width".into());
             }
             let prev = [
                 scanline[(col - 1) * 4],
@@ -1505,9 +1491,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         None => source_fps,
     };
     let covered = (end - start + 1) as f64;
-    let frame_total = (((covered / source_fps) * output_fps)
-        .round()
-        .max(1.0)) as usize;
+    let frame_total = (((covered / source_fps) * output_fps).round().max(1.0)) as usize;
 
     let plan = ExportPlan {
         source: source.clone(),
@@ -1569,8 +1553,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         }
     };
 
-    fs::create_dir_all(&output_dir)
-        .map_err(|e| format!("{}: {e}", output_dir.display()))?;
+    fs::create_dir_all(&output_dir).map_err(|e| format!("{}: {e}", output_dir.display()))?;
 
     // Frames export in parallel across the R16-bounded core count; each worker
     // takes one contiguous slice of the output range and verifies its own
@@ -1611,7 +1594,10 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         Ok(collected)
     })?;
 
-    let files: Vec<String> = outcomes.iter().map(|outcome| outcome.name.clone()).collect();
+    let files: Vec<String> = outcomes
+        .iter()
+        .map(|outcome| outcome.name.clone())
+        .collect();
     let bytes: u64 = outcomes.iter().map(|outcome| outcome.bytes).sum();
     let max_error = outcomes
         .iter()
@@ -1680,11 +1666,11 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
     use crate::memory_budget::{
         apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
         ResourceMode,
     };
+    use std::sync::{Mutex, MutexGuard};
 
     /// Serialises unit tests in this module that share the process-global R16
     /// memory budget and ledger so tight-ceiling tests cannot starve sibling
@@ -1747,9 +1733,9 @@ mod tests {
         assert!(header.starts_with("#?RADIANCE\n"));
         assert!(header.contains("FORMAT=32-bit_rle_rgbe\n"));
         assert!(header.contains("EXPOSURE=1.5\n"));
-        assert!(header.contains(
-            "PRIMARIES=0.7080 0.2920 0.1700 0.7970 0.1310 0.0460 0.3127 0.3290\n"
-        ));
+        assert!(
+            header.contains("PRIMARIES=0.7080 0.2920 0.1700 0.7970 0.1310 0.0460 0.3127 0.3290\n")
+        );
 
         // Verify adaptive scanline RLE header [2, 2, 0, 16] at payload start.
         let payload = &bytes[split + marker.len()..];
@@ -1800,9 +1786,7 @@ mod tests {
         // Old-style RLE scanline: 1 pixel followed by [1, 1, 1, 3] repeating
         // it 3 more times for a 4x1 picture.
         let mut old_rle = Vec::new();
-        old_rle.extend_from_slice(
-            b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n",
-        );
+        old_rle.extend_from_slice(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n");
         old_rle.extend_from_slice(&[128, 128, 128, 130]); // [2.0, 2.0, 2.0]
         old_rle.extend_from_slice(&[1, 1, 1, 3]); // repeat 3 times
         let decoded = decode(&old_rle).expect("decodes old-style RLE RGBE");

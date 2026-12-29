@@ -96,7 +96,9 @@ fn profiles(report: &Value) -> Vec<Map<String, Value>> {
 }
 
 fn number(value: &Value) -> f64 {
-    value.as_f64().unwrap_or_else(|| panic!("expected a number, found {value}"))
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("expected a number, found {value}"))
 }
 
 /// The display factor a reported DPI derives: the report's DPI over the 96
@@ -180,7 +182,10 @@ fn layout_scale_spans_the_resolution_and_display_scale_range() {
             (number(&entry["layout_scale"]) - layout_scale_at(physical_w, physical_h)).abs(),
             "the reported scale is the scale the physical size implies"
         );
-        assert_eq!(number(&entry["derived_scale"]), number(&entry["layout_scale"]));
+        assert_eq!(
+            number(&entry["derived_scale"]),
+            number(&entry["layout_scale"])
+        );
         assert_eq!(entry["pinned"], false);
         assert_eq!(entry["clamped"], false, "{dpi} dpi is inside the range");
         assert_eq!(entry["defaulted"], false);
@@ -201,7 +206,10 @@ fn layout_scale_spans_the_resolution_and_display_scale_range() {
             tiers["badge"].as_i64().expect("badge"),
         ];
         for pair in tier.windows(2) {
-            assert!(pair[0] > pair[1], "{logical_w}x{logical_h} at {dpi}: {tier:?}");
+            assert!(
+                pair[0] > pair[1],
+                "{logical_w}x{logical_h} at {dpi}: {tier:?}"
+            );
         }
         ladder.push((scale, tier));
     }
@@ -253,8 +261,7 @@ fn layout_scale_spans_the_resolution_and_display_scale_range() {
             entry["display_percent"]
         );
         assert!(
-            (number(&entry["layout_scale"]) - layout_scale_at(physical_w, physical_h)).abs()
-                < 1e-4,
+            (number(&entry["layout_scale"]) - layout_scale_at(physical_w, physical_h)).abs() < 1e-4,
             "{dpi} dpi: {}",
             entry["layout_scale"]
         );
@@ -306,13 +313,15 @@ fn layout_scale_spans_the_resolution_and_display_scale_range() {
             assert_eq!((physical_w, physical_h), (desired_w, desired_h));
         }
         assert!(
-            (number(&entry["layout_scale"]) - layout_scale_at(physical_w, physical_h)).abs()
-                < 1e-3,
+            (number(&entry["layout_scale"]) - layout_scale_at(physical_w, physical_h)).abs() < 1e-3,
             "live report: {}",
             entry["layout_scale"]
         );
         let screen_clamped = (physical_w, physical_h) != (desired_w, desired_h);
-        assert_eq!(entry["clamped"], dpi < 48.0 || dpi > 384.0 || screen_clamped);
+        assert_eq!(
+            entry["clamped"],
+            dpi < 48.0 || dpi > 384.0 || screen_clamped
+        );
         assert_eq!(entry["defaulted"], false);
         assert_eq!(entry["summary"], entry["declared_summary"]);
     }
@@ -328,7 +337,13 @@ fn the_same_logical_window_reads_the_same_on_every_monitor() {
     // The design-basis window on monitors from 50% to 400%.
     let percents = [50.0f32, 100.0, 150.0, 200.0, 400.0];
     let factors = [0.5f32, 1.0, 1.5, 2.0, 4.0];
-    let labels = ["1920x1080", "1920x1080", "1920x1080", "2560x1440", "3840x2160"];
+    let labels = [
+        "1920x1080",
+        "1920x1080",
+        "1920x1080",
+        "2560x1440",
+        "3840x2160",
+    ];
     let displays: Vec<Value> = percents
         .iter()
         .zip(factors)
@@ -379,12 +394,27 @@ fn the_same_logical_window_reads_the_same_on_every_monitor() {
     assert_eq!(tiers["caption"], 10);
     assert_eq!(tiers["badge"], 9);
     for pair in [
-        (tiers["page_title"].as_i64().expect("page_title"), tiers["section"].as_i64().expect("section")),
-        (tiers["section"].as_i64().expect("section"), tiers["body"].as_i64().expect("body")),
-        (tiers["body"].as_i64().expect("body"), tiers["caption"].as_i64().expect("caption")),
-        (tiers["caption"].as_i64().expect("caption"), tiers["badge"].as_i64().expect("badge")),
+        (
+            tiers["page_title"].as_i64().expect("page_title"),
+            tiers["section"].as_i64().expect("section"),
+        ),
+        (
+            tiers["section"].as_i64().expect("section"),
+            tiers["body"].as_i64().expect("body"),
+        ),
+        (
+            tiers["body"].as_i64().expect("body"),
+            tiers["caption"].as_i64().expect("caption"),
+        ),
+        (
+            tiers["caption"].as_i64().expect("caption"),
+            tiers["badge"].as_i64().expect("badge"),
+        ),
     ] {
-        assert!(pair.0 > pair.1, "the ladder stays ordered at the floor: {pair:?}");
+        assert!(
+            pair.0 > pair.1,
+            "the ladder stays ordered at the floor: {pair:?}"
+        );
     }
 
     // The same 4K panel at two display scales derives the same layout: the
@@ -494,10 +524,7 @@ fn the_scale_preference_persists_and_releases_cleanly() {
         &std::fs::read_to_string(home.join("studio.json")).expect("studio.json"),
     )
     .expect("studio.json parses");
-    assert_eq!(
-        store["overrides"]["layout.scale_preference"],
-        json!("1.25")
-    );
+    assert_eq!(store["overrides"]["layout.scale_preference"], json!("1.25"));
 
     // A fresh process reads the persisted pin: every display report is
     // pinned to the user's scale, the report says it is pinned, and the
@@ -734,19 +761,31 @@ fn the_serve_rpc_lists_and_calls_the_layout_scaling_tool() {
     let key = std::fs::read_to_string(home.join("server.key")).expect("key");
 
     // The protocol opens with an initialize handshake.
-    let init = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "layout-scaling-e2e", "version": "1"}}
-    }));
+    let init = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "layout-scaling-e2e", "version": "1"}}
+        }),
+    );
     assert!(init.get("result").is_some(), "initialize refused: {init}");
-    let _: Value = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
-    }));
+    let _: Value = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+        }),
+    );
 
-    let listed: Value = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
-    }));
+    let listed: Value = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+        }),
+    );
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
         .expect("tool list")
@@ -759,13 +798,17 @@ fn the_serve_rpc_lists_and_calls_the_layout_scaling_tool() {
     );
 
     // A call returns the structured report the CLI returns.
-    let called: Value = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "layout_scaling", "arguments": {
-            "action": "profile",
-            "displays": [display(1920, 1080, 192.0)]
-        }}
-    }));
+    let called: Value = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "layout_scaling", "arguments": {
+                "action": "profile",
+                "displays": [display(1920, 1080, 192.0)]
+            }}
+        }),
+    );
     let result = &called["result"];
     assert_ne!(result["isError"], true, "the call was refused: {called}");
     let content = result["structuredContent"].clone();
@@ -787,15 +830,22 @@ fn the_serve_rpc_lists_and_calls_the_layout_scaling_tool() {
     assert_eq!(entry["summary"], entry["declared_summary"]);
 
     // A bad action is a typed tool error, not a crash and not a fake receipt.
-    let bad: Value = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "layout_scaling", "arguments": {
-            "action": "bogus",
-            "displays": [display(1920, 1080, 96.0)]
-        }}
-    }));
+    let bad: Value = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "layout_scaling", "arguments": {
+                "action": "bogus",
+                "displays": [display(1920, 1080, 96.0)]
+            }}
+        }),
+    );
     let result = &bad["result"];
-    assert_eq!(result["isError"], true, "the bad action was not refused: {bad}");
+    assert_eq!(
+        result["isError"], true,
+        "the bad action was not refused: {bad}"
+    );
     let text = result["content"][0]["text"].as_str().expect("error text");
     assert!(
         text.contains("bogus"),
@@ -819,7 +869,10 @@ fn malformed_requests_are_refused_with_typed_errors() {
         &home,
         json!({"action": "profile", "displays": {"width": 1920, "height": 1080, "dpi": 96.0}}),
     );
-    assert!(wrong_shape.is_err(), "the object-shaped displays were accepted");
+    assert!(
+        wrong_shape.is_err(),
+        "the object-shaped displays were accepted"
+    );
     assert!(wrong_shape.unwrap_err().contains("array"));
 
     let bad_preference = operation(
@@ -1254,8 +1307,8 @@ fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
             break;
         }
     }
-    let (disp, _xvfb) = started
-        .unwrap_or_else(|| panic!("start private Xvfb display failed: {last_err}"));
+    let (disp, _xvfb) =
+        started.unwrap_or_else(|| panic!("start private Xvfb display failed: {last_err}"));
 
     let set_xft_dpi = |dpi: u32| {
         let mut xrdb = Command::new("xrdb")
@@ -1306,20 +1359,41 @@ fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
         );
         let live: Value = serde_json::from_slice(&live_out.stdout).expect("parse live profile");
         let first = &profiles(&live)[0];
-        assert!((number(&first["dpi"]) - f64::from(xft_dpi)).abs() < 1e-2, "{first:?}");
-        assert!((number(&first["display_percent"]) - want_pct).abs() < 1e-2, "{first:?}");
-        assert_eq!(first["screen_width"], 2560, "monitor width drifted: {first:?}");
-        assert_eq!(first["screen_height"], 1440, "monitor height drifted: {first:?}");
+        assert!(
+            (number(&first["dpi"]) - f64::from(xft_dpi)).abs() < 1e-2,
+            "{first:?}"
+        );
+        assert!(
+            (number(&first["display_percent"]) - want_pct).abs() < 1e-2,
+            "{first:?}"
+        );
+        assert_eq!(
+            first["screen_width"], 2560,
+            "monitor width drifted: {first:?}"
+        );
+        assert_eq!(
+            first["screen_height"], 1440,
+            "monitor height drifted: {first:?}"
+        );
         assert_eq!(first["logical_width"], 1200);
         assert_eq!(first["logical_height"], 750);
-        assert_eq!(first["physical_width"], want_pw, "Xft.dpi={xft_dpi}: {first:?}");
-        assert_eq!(first["physical_height"], want_ph, "Xft.dpi={xft_dpi}: {first:?}");
+        assert_eq!(
+            first["physical_width"], want_pw,
+            "Xft.dpi={xft_dpi}: {first:?}"
+        );
+        assert_eq!(
+            first["physical_height"], want_ph,
+            "Xft.dpi={xft_dpi}: {first:?}"
+        );
         assert!(
             (number(&first["layout_scale"]) - want_scale).abs() < 1e-2,
             "Xft.dpi={xft_dpi}: expected scale {want_scale:.3}, got {}",
             first["layout_scale"]
         );
-        assert_eq!(first["metrics"]["margin"], want_margin, "Xft.dpi={xft_dpi}: {first:?}");
+        assert_eq!(
+            first["metrics"]["margin"], want_margin,
+            "Xft.dpi={xft_dpi}: {first:?}"
+        );
     }
 
     // 2. Live GUI snapshot with Xft.dpi=144 and NO saved layout.* scales to 1800x1125.
@@ -1359,7 +1433,10 @@ fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
     assert_eq!(p0["screen_height"], 1440);
     assert_eq!(p0["physical_width"], 2150);
     assert_eq!(p0["physical_height"], 1344);
-    assert!((number(&p0["layout_scale"]) - (2150.0 / 1200.0)).abs() < 1e-2, "{p0:?}");
+    assert!(
+        (number(&p0["layout_scale"]) - (2150.0 / 1200.0)).abs() < 1e-2,
+        "{p0:?}"
+    );
 
     // 4. Saved layout.* settings MUST be honored even when the live Xvfb monitor exists!
     settings(&home, &["--settings-set", "layout.display_dpi=192"]).expect("save dpi 192");
@@ -1412,7 +1489,10 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared_digest, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared_digest, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 
     let home = scratch_home("strict-cli-mcp");
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").expect("enable mcp");
@@ -1476,17 +1556,29 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     // 4. MCP tools/list exposes strict schema (additionalProperties: false, screen_width, screen_height).
     let server = Serve::start(&home);
     let key = std::fs::read_to_string(home.join("server.key")).expect("key");
-    let _ = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "strict-validation-e2e", "version": "1"}}
-    }));
-    let _ = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
-    }));
-    let listed = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
-    }));
+    let _ = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "strict-validation-e2e", "version": "1"}}
+        }),
+    );
+    let _ = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+        }),
+    );
+    let listed = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+        }),
+    );
     let tool = listed["result"]["tools"]
         .as_array()
         .expect("tools")
@@ -1495,11 +1587,16 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
         .expect("layout_scaling tool");
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], false, "{schema}");
-    assert!(schema["properties"].get("screen_width").is_some(), "{schema}");
-    assert!(schema["properties"].get("screen_height").is_some(), "{schema}");
+    assert!(
+        schema["properties"].get("screen_width").is_some(),
+        "{schema}"
+    );
+    assert!(
+        schema["properties"].get("screen_height").is_some(),
+        "{schema}"
+    );
     assert_eq!(
-        schema["properties"]["displays"]["items"]["additionalProperties"],
-        false,
+        schema["properties"]["displays"]["items"]["additionalProperties"], false,
         "{schema}"
     );
 
@@ -1511,10 +1608,14 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
         .chain(std::iter::once(json!({"input": null})))
     {
         rpc_id += 1;
-        let resp = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-            "params": {"name": "layout_scaling", "arguments": payload}
-        }));
+        let resp = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                "params": {"name": "layout_scaling", "arguments": payload}
+            }),
+        );
         assert_eq!(
             resp["result"]["isError"], true,
             "MCP layout_scaling should reject {payload}: {resp}"
@@ -1539,13 +1640,17 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     ];
     for (setting_key, setting_val) in bad_settings {
         rpc_id += 1;
-        let mcp_resp = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-            "params": {
-                "name": "settings_set",
-                "arguments": {"key": setting_key, "value": setting_val}
-            }
-        }));
+        let mcp_resp = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                "params": {
+                    "name": "settings_set",
+                    "arguments": {"key": setting_key, "value": setting_val}
+                }
+            }),
+        );
         assert_eq!(
             mcp_resp["result"]["isError"], true,
             "MCP settings_set should reject {setting_key}={setting_val}: {mcp_resp}"
@@ -1559,10 +1664,14 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
         );
 
         rpc_id += 1;
-        let dotted_resp = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
-            "params": {"key": setting_key, "value": setting_val}
-        }));
+        let dotted_resp = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
+                "params": {"key": setting_key, "value": setting_val}
+            }),
+        );
         assert!(
             dotted_resp.get("error").is_some(),
             "dotted settings.set should reject {setting_key}={setting_val}: {dotted_resp}"
@@ -1585,21 +1694,35 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     // 7. Valid saved layout_scaling defaults succeed across CLI, MCP settings_set, and dotted settings.set.
     let valid_defaults = r#"{"display_dpi":144,"window_width":1400}"#;
     rpc_id += 1;
-    let mcp_ok = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-        "params": {
-            "name": "settings_set",
-            "arguments": {"key": "layout_scaling", "value": valid_defaults}
-        }
-    }));
-    assert_ne!(mcp_ok["result"]["isError"], true, "MCP settings_set valid defaults failed: {mcp_ok}");
+    let mcp_ok = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+            "params": {
+                "name": "settings_set",
+                "arguments": {"key": "layout_scaling", "value": valid_defaults}
+            }
+        }),
+    );
+    assert_ne!(
+        mcp_ok["result"]["isError"], true,
+        "MCP settings_set valid defaults failed: {mcp_ok}"
+    );
 
     rpc_id += 1;
-    let dotted_ok = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
-        "params": {"key": "layout_scaling", "value": valid_defaults}
-    }));
-    assert!(dotted_ok.get("result").is_some(), "dotted settings.set valid defaults failed: {dotted_ok}");
+    let dotted_ok = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
+            "params": {"key": "layout_scaling", "value": valid_defaults}
+        }),
+    );
+    assert!(
+        dotted_ok.get("result").is_some(),
+        "dotted settings.set valid defaults failed: {dotted_ok}"
+    );
 }
 
 /// P1-2, P2-3, P2-4, P3-10, P3-12, P3-13, P3-15: Pixel/margin upper & lower
@@ -1616,7 +1739,11 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
         serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
             .expect("parse operations.dzv3");
     let controls = ops["controls"].as_object().expect("controls map");
-    assert!(controls.len() >= 40, "expected >=40 controls, got {}", controls.len());
+    assert!(
+        controls.len() >= 40,
+        "expected >=40 controls, got {}",
+        controls.len()
+    );
     assert!(controls.contains_key("library_catalog"));
     assert!(controls.contains_key("layout_scaling"));
 
@@ -1675,19 +1802,31 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
 
     let server = Serve::start(&home);
     let key = std::fs::read_to_string(home.join("server.key")).expect("key");
-    let _ = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "bounds-e2e", "version": "1"}}
-    }));
-    let _ = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
-    }));
+    let _ = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "bounds-e2e", "version": "1"}}
+        }),
+    );
+    let _ = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+        }),
+    );
 
     // P3-10: MCP tools/list exposes upper/lower bounds on pixel integers and pattern on scale_preference.
-    let listed = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
-    }));
+    let listed = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+        }),
+    );
     let schema = &listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1705,10 +1844,22 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     assert_eq!(schema["margin"]["minimum"], 1);
     assert_eq!(schema["margin"]["maximum"], 512);
     assert!(schema["scale_preference"]["pattern"].as_str().is_some());
-    assert_eq!(schema["displays"]["items"]["properties"]["width"]["minimum"], 640);
-    assert_eq!(schema["displays"]["items"]["properties"]["width"]["maximum"], 16384);
-    assert_eq!(schema["displays"]["items"]["properties"]["height"]["minimum"], 480);
-    assert_eq!(schema["displays"]["items"]["properties"]["height"]["maximum"], 16384);
+    assert_eq!(
+        schema["displays"]["items"]["properties"]["width"]["minimum"],
+        640
+    );
+    assert_eq!(
+        schema["displays"]["items"]["properties"]["width"]["maximum"],
+        16384
+    );
+    assert_eq!(
+        schema["displays"]["items"]["properties"]["height"]["minimum"],
+        480
+    );
+    assert_eq!(
+        schema["displays"]["items"]["properties"]["height"]["maximum"],
+        16384
+    );
 
     let mut rpc_id = 10;
     let bad_rpc_settings: &[(&str, Value)] = &[
@@ -1726,18 +1877,32 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     ];
     for (k, v) in bad_rpc_settings {
         rpc_id += 1;
-        let mcp_r = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-            "params": {"name": "settings_set", "arguments": {"key": k, "value": v}}
-        }));
-        assert_eq!(mcp_r["result"]["isError"], true, "MCP settings_set accepted {k}={v}: {mcp_r}");
+        let mcp_r = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                "params": {"name": "settings_set", "arguments": {"key": k, "value": v}}
+            }),
+        );
+        assert_eq!(
+            mcp_r["result"]["isError"], true,
+            "MCP settings_set accepted {k}={v}: {mcp_r}"
+        );
 
         rpc_id += 1;
-        let dot_r = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
-            "params": {"key": k, "value": v}
-        }));
-        assert!(dot_r.get("error").is_some(), "dotted settings.set accepted {k}={v}: {dot_r}");
+        let dot_r = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
+                "params": {"key": k, "value": v}
+            }),
+        );
+        assert!(
+            dot_r.get("error").is_some(),
+            "dotted settings.set accepted {k}={v}: {dot_r}"
+        );
     }
     assert!(!home.join("studio.json").exists());
 
@@ -1763,10 +1928,14 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
             "CLI accepted overflow/invalid payload {payload}"
         );
         rpc_id += 1;
-        let mcp_r = Serve::call(server.address(), key.trim(), json!({
-            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-            "params": {"name": "layout_scaling", "arguments": payload}
-        }));
+        let mcp_r = Serve::call(
+            server.address(),
+            key.trim(),
+            json!({
+                "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+                "params": {"name": "layout_scaling", "arguments": payload}
+            }),
+        );
         assert_eq!(
             mcp_r["result"]["isError"], true,
             "MCP accepted overflow/invalid payload {payload}: {mcp_r}"
@@ -1797,10 +1966,14 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     );
 
     rpc_id += 1;
-    let mcp_prof = Serve::call(server.address(), key.trim(), json!({
-        "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
-        "params": {"name": "layout_scaling", "arguments": prof_args}
-    }));
+    let mcp_prof = Serve::call(
+        server.address(),
+        key.trim(),
+        json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+            "params": {"name": "layout_scaling", "arguments": prof_args}
+        }),
+    );
     assert_eq!(
         mcp_prof["result"]["structuredContent"]["displays"][0]["physical_width"],
         4000
@@ -1831,7 +2004,10 @@ fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
             .args(["--snapshot", snap_path.to_str().unwrap()])
             .output()
             .expect("GUI snapshot env check");
-        assert!(!gui_bad.status.success(), "GUI snapshot accepted {env_k}={env_v}");
+        assert!(
+            !gui_bad.status.success(),
+            "GUI snapshot accepted {env_k}={env_v}"
+        );
     }
 
     // P3-13: Hand-written invalid layout_scaling default in studio.json does not double the layout_scaling prefix.

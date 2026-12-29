@@ -12,8 +12,8 @@ use std::process::Command;
 use super::ac3;
 use super::cleanup::Cleanup;
 use super::metadata;
-use super::mpeg2::{Mpeg2ClipSpec, VideoAspect};
 use super::mp4;
+use super::mpeg2::{Mpeg2ClipSpec, VideoAspect};
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 /// A scratch directory for a test, emptied before the test uses it.
@@ -154,7 +154,12 @@ fn an_encoded_file_carries_only_playback_metadata() {
         "creation time"
     );
     assert_eq!(
-        u32::from_be_bytes([bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15]]),
+        u32::from_be_bytes([
+            bytes[at + 12],
+            bytes[at + 13],
+            bytes[at + 14],
+            bytes[at + 15]
+        ]),
         0,
         "modification time"
     );
@@ -214,10 +219,7 @@ fn write_decoy(path: &Path, mark: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let script = format!(
-            "#!/bin/sh\nprintf started > '{}'\nexit 1\n",
-            mark.display()
-        );
+        let script = format!("#!/bin/sh\nprintf started > '{}'\nexit 1\n", mark.display());
         std::fs::write(path, script).expect("decoy");
         let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
         permissions.set_mode(0o755);
@@ -225,7 +227,10 @@ fn write_decoy(path: &Path, mark: &Path) {
     }
     #[cfg(windows)]
     {
-        let script = format!("@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n", mark.display());
+        let script = format!(
+            "@echo off\r\necho started > \"{}\"\r\nexit /b 1\r\n",
+            mark.display()
+        );
         std::fs::write(path.with_extension("bat"), script).expect("decoy");
     }
     #[cfg(not(any(unix, windows)))]
@@ -247,10 +252,7 @@ fn the_encode_runs_inside_the_process() {
         .unwrap_or_else(|| dir.join("started"));
     let (_output, bytes) = encode_sample(&dir, "encoded.mp4");
     assert!(!bytes.is_empty());
-    assert!(
-        !mark.exists(),
-        "an external media program was started"
-    );
+    assert!(!mark.exists(), "an external media program was started");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -274,7 +276,10 @@ fn the_pipeline_never_starts_an_external_media_program() {
             "--nocapture",
         ])
         .env("DISC_PIPELINE_MARK", &mark)
-        .env("PATH", format!("{}{}{}", dir.display(), std::path::MAIN_SEPARATOR, path))
+        .env(
+            "PATH",
+            format!("{}{}{}", dir.display(), std::path::MAIN_SEPARATOR, path),
+        )
         .status()
         .expect("child");
     assert!(status.success(), "the encode did not finish");
@@ -432,8 +437,14 @@ fn mixed_ntsc_field_clock_produces_exact_zero_drift_durations() {
     }
     let durs = super::build_mixed_ntsc_durations_120k(&fields);
     assert_eq!(durs.len(), fields.len());
-    assert!(durs[..120].iter().all(|&d| d == 4004), "29.97 runs must be exact 4004 ticks");
-    assert!(durs[120..].iter().all(|&d| d == 5005), "23.976 soft-telecine runs must be exact 5005 ticks");
+    assert!(
+        durs[..120].iter().all(|&d| d == 4004),
+        "29.97 runs must be exact 4004 ticks"
+    );
+    assert!(
+        durs[120..].iter().all(|&d| d == 5005),
+        "23.976 soft-telecine runs must be exact 5005 ticks"
+    );
     let total_ticks: u64 = durs.iter().map(|&d| u64::from(d)).sum();
     let expected_ticks: u64 = fields.iter().map(|&f| u64::from(f) * 2002).sum();
     assert_eq!(total_ticks, expected_ticks, "exact zero cumulative drift");

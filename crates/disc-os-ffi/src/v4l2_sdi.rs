@@ -10,10 +10,7 @@
 
 /// FourCC helper matching Linux `v4l2_fourcc(a, b, c, d)`.
 pub const fn fourcc(code: &[u8; 4]) -> u32 {
-    (code[0] as u32)
-        | ((code[1] as u32) << 8)
-        | ((code[2] as u32) << 16)
-        | ((code[3] as u32) << 24)
+    (code[0] as u32) | ((code[1] as u32) << 8) | ((code[2] as u32) << 16) | ((code[3] as u32) << 24)
 }
 
 // Standard V4L2 pixel format FourCCs for broadcast SDI and video capture.
@@ -83,9 +80,7 @@ impl V4l2CapturePixelFormat {
             V4L2_PIX_FMT_R210 => Some(Self::R210),
             V4L2_PIX_FMT_UYVY => Some(Self::Uyvy8),
             V4L2_PIX_FMT_YUYV => Some(Self::Yuyv8),
-            V4L2_PIX_FMT_ABGR32
-            | V4L2_PIX_FMT_XBGR32
-            | V4L2_PIX_FMT_BGRA32
+            V4L2_PIX_FMT_ABGR32 | V4L2_PIX_FMT_XBGR32 | V4L2_PIX_FMT_BGRA32
             | V4L2_PIX_FMT_BGR32 => Some(Self::Bgra8),
             _ => None,
         }
@@ -204,13 +199,7 @@ pub fn fourcc_label(fmt: u32) -> String {
         }
         _ => bytes
             .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() {
-                    b as char
-                } else {
-                    '?'
-                }
-            })
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
             .collect(),
     }
 }
@@ -227,11 +216,9 @@ pub fn derive_v4l2_capabilities(
     pixel_fourccs: Vec<u32>,
     name_indicates_sdi: bool,
 ) -> V4l2DeviceCapabilities {
-    let supports_capture = (device_caps
-        & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE))
-        != 0;
-    let supports_streaming_or_rw =
-        (device_caps & (V4L2_CAP_STREAMING | V4L2_CAP_READWRITE)) != 0;
+    let supports_capture =
+        (device_caps & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE)) != 0;
+    let supports_streaming_or_rw = (device_caps & (V4L2_CAP_STREAMING | V4L2_CAP_READWRITE)) != 0;
     let supports_10bit = pixel_fourccs.iter().any(|&f| {
         matches!(
             f,
@@ -245,8 +232,7 @@ pub fn derive_v4l2_capabilities(
     let has_vbi_or_meta_in = (device_caps
         & (V4L2_CAP_VBI_CAPTURE | V4L2_CAP_SLICED_VBI_CAPTURE | V4L2_CAP_META_CAPTURE))
         != 0;
-    let has_video_out =
-        (device_caps & (V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_VIDEO_OUTPUT_MPLANE)) != 0;
+    let has_video_out = (device_caps & (V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_VIDEO_OUTPUT_MPLANE)) != 0;
     let has_vbi_or_meta_out = (device_caps
         & (V4L2_CAP_VBI_OUTPUT | V4L2_CAP_SLICED_VBI_OUTPUT | V4L2_CAP_META_OUTPUT))
         != 0;
@@ -329,10 +315,7 @@ pub struct V4l2CapturedFrame {
 
 // Linux `<asm-generic/ioctl.h>` encoding (identical on x86_64 and aarch64).
 pub const fn linux_ioc(dir: u32, ty: u8, nr: u8, size: usize) -> usize {
-    ((dir as usize) << 30)
-        | ((size & 0x3FFF) << 16)
-        | ((ty as usize) << 8)
-        | (nr as usize)
+    ((dir as usize) << 30) | ((size & 0x3FFF) << 16) | ((ty as usize) << 8) | (nr as usize)
 }
 pub const IOC_WRITE: u32 = 1;
 pub const IOC_READ: u32 = 2;
@@ -498,24 +481,48 @@ pub struct RawV4l2DvTimings {
 
 pub const VIDIOC_QUERYCAP: usize =
     linux_ioc(IOC_READ, b'V', 0, std::mem::size_of::<RawV4l2Capability>());
-pub const VIDIOC_ENUM_FMT: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 2, std::mem::size_of::<RawV4l2FmtDesc>());
-pub const VIDIOC_G_FMT: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 4, std::mem::size_of::<RawV4l2Format>());
-pub const VIDIOC_S_FMT: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 5, std::mem::size_of::<RawV4l2Format>());
+pub const VIDIOC_ENUM_FMT: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    2,
+    std::mem::size_of::<RawV4l2FmtDesc>(),
+);
+pub const VIDIOC_G_FMT: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    4,
+    std::mem::size_of::<RawV4l2Format>(),
+);
+pub const VIDIOC_S_FMT: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    5,
+    std::mem::size_of::<RawV4l2Format>(),
+);
 pub const VIDIOC_REQBUFS: usize = linux_ioc(
     IOC_READ | IOC_WRITE,
     b'V',
     8,
     std::mem::size_of::<RawV4l2RequestBuffers>(),
 );
-pub const VIDIOC_QUERYBUF: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 9, std::mem::size_of::<RawV4l2Buffer>());
-pub const VIDIOC_QBUF: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 15, std::mem::size_of::<RawV4l2Buffer>());
-pub const VIDIOC_DQBUF: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 17, std::mem::size_of::<RawV4l2Buffer>());
+pub const VIDIOC_QUERYBUF: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    9,
+    std::mem::size_of::<RawV4l2Buffer>(),
+);
+pub const VIDIOC_QBUF: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    15,
+    std::mem::size_of::<RawV4l2Buffer>(),
+);
+pub const VIDIOC_DQBUF: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    17,
+    std::mem::size_of::<RawV4l2Buffer>(),
+);
 pub const VIDIOC_STREAMON: usize = linux_ioc(IOC_WRITE, b'V', 18, std::mem::size_of::<i32>());
 pub const VIDIOC_STREAMOFF: usize = linux_ioc(IOC_WRITE, b'V', 19, std::mem::size_of::<i32>());
 pub const VIDIOC_G_PARM: usize = linux_ioc(
@@ -530,8 +537,12 @@ pub const VIDIOC_S_PARM: usize = linux_ioc(
     22,
     std::mem::size_of::<RawV4l2StreamParm>(),
 );
-pub const VIDIOC_ENUMINPUT: usize =
-    linux_ioc(IOC_READ | IOC_WRITE, b'V', 26, std::mem::size_of::<RawV4l2Input>());
+pub const VIDIOC_ENUMINPUT: usize = linux_ioc(
+    IOC_READ | IOC_WRITE,
+    b'V',
+    26,
+    std::mem::size_of::<RawV4l2Input>(),
+);
 pub const VIDIOC_G_INPUT: usize = linux_ioc(IOC_READ, b'V', 38, std::mem::size_of::<i32>());
 pub const VIDIOC_G_DV_TIMINGS: usize = linux_ioc(
     IOC_READ | IOC_WRITE,
@@ -671,7 +682,10 @@ mod linux_impl {
     fn write_capture_parm(parm: &mut RawV4l2StreamParm, cap: &RawV4l2CaptureParm) {
         // SAFETY: `RawV4l2CaptureParm` is 36 bytes <= 200 bytes in `parm_raw`.
         unsafe {
-            std::ptr::write_unaligned(parm.parm_raw.as_mut_ptr().cast::<RawV4l2CaptureParm>(), *cap);
+            std::ptr::write_unaligned(
+                parm.parm_raw.as_mut_ptr().cast::<RawV4l2CaptureParm>(),
+                *cap,
+            );
         }
     }
 
@@ -708,9 +722,8 @@ mod linux_impl {
             device_caps: 0,
             reserved: [0; 3],
         };
-        xioctl(fd, VIDIOC_QUERYCAP, &mut cap).map_err(|e| {
-            format!("VIDIOC_QUERYCAP failed on '{node_path}': os error {e}")
-        })?;
+        xioctl(fd, VIDIOC_QUERYCAP, &mut cap)
+            .map_err(|e| format!("VIDIOC_QUERYCAP failed on '{node_path}': os error {e}"))?;
         let effective_caps = if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
             cap.device_caps
         } else {
@@ -984,11 +997,12 @@ mod linux_impl {
                     flags: 0,
                     reserved: [0; 3],
                 };
-                xioctl(fd, VIDIOC_REQBUFS, &mut req).map_err(|e| {
-                    format!("VIDIOC_REQBUFS failed on '{node_path}': os error {e}")
-                })?;
+                xioctl(fd, VIDIOC_REQBUFS, &mut req)
+                    .map_err(|e| format!("VIDIOC_REQBUFS failed on '{node_path}': os error {e}"))?;
                 if req.count == 0 {
-                    return Err(format!("V4L2 device '{node_path}' allocated zero MMAP buffers"));
+                    return Err(format!(
+                        "V4L2 device '{node_path}' allocated zero MMAP buffers"
+                    ));
                 }
                 let mut buffers = Vec::with_capacity(req.count as usize);
                 for index in 0..req.count {
@@ -1116,9 +1130,8 @@ mod linux_impl {
                         let used = (buf.bytesused as usize).min(mapped.len);
                         // SAFETY: `mapped.ptr` is a valid live mmap of `mapped.len` bytes
                         // currently dequeued exclusively to userspace.
-                        let slice = unsafe {
-                            std::slice::from_raw_parts(mapped.ptr.cast::<u8>(), used)
-                        };
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(mapped.ptr.cast::<u8>(), used) };
                         let pts_us = (buf.timestamp.tv_sec.max(0) as u64)
                             .saturating_mul(1_000_000)
                             .saturating_add(buf.timestamp.tv_usec.clamp(0, 999_999) as u64);
@@ -1166,9 +1179,10 @@ mod linux_impl {
                     }
                     let used = (n as usize).min(self.size_image.max(n as u32) as usize);
                     let (pixel_format, data) = match self.pixel_format {
-                        V4l2CapturePixelFormat::Yuyv8 => {
-                            (V4l2CapturePixelFormat::Uyvy8, yuyv_to_uyvy(&scratch[..used]))
-                        }
+                        V4l2CapturePixelFormat::Yuyv8 => (
+                            V4l2CapturePixelFormat::Uyvy8,
+                            yuyv_to_uyvy(&scratch[..used]),
+                        ),
                         other => (other, scratch[..used].to_vec()),
                     };
                     let pts_us = std::time::SystemTime::now()
@@ -1196,11 +1210,7 @@ mod linux_impl {
 
     impl Drop for V4l2SdiCapture {
         fn drop(&mut self) {
-            if let CaptureIoMode::Mmap {
-                buffers,
-                streaming,
-            } = &mut self.io_mode
-            {
+            if let CaptureIoMode::Mmap { buffers, streaming } = &mut self.io_mode {
                 if *streaming {
                     let mut buf_type = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
                     let _ = xioctl(self.fd, VIDIOC_STREAMOFF, &mut buf_type);
@@ -1331,7 +1341,10 @@ mod tests {
         };
         assert!(parse_v4l2_timecode(0, &raw).is_none());
         let parsed = parse_v4l2_timecode(V4L2_BUF_FLAG_TIMECODE, &raw).unwrap();
-        assert_eq!((parsed.hours, parsed.minutes, parsed.seconds, parsed.frames), (3, 11, 52, 14));
+        assert_eq!(
+            (parsed.hours, parsed.minutes, parsed.seconds, parsed.frames),
+            (3, 11, 52, 14)
+        );
         assert!(parsed.drop_frame);
 
         let yuyv = [16u8, 128, 235, 140];

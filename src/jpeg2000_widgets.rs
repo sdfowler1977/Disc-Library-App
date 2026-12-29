@@ -18,8 +18,7 @@ use crate::library_widgets::{validate_declaration, BindingError};
 pub const JPEG2000_WIDGET_ID: &str = "widget.disc-library.jpeg2000-codec";
 
 /// Repository-relative path of the JPEG 2000 codec widget declaration.
-pub const JPEG2000_WIDGET_DOCUMENT: &str =
-    "design/widgets/widget.disc-library.jpeg2000-codec.dzv3";
+pub const JPEG2000_WIDGET_DOCUMENT: &str = "design/widgets/widget.disc-library.jpeg2000-codec.dzv3";
 
 /// Embedded `.dzv3` widget declaration for single-binary execution.
 pub const JPEG2000_WIDGET_SOURCE: &str =
@@ -36,11 +35,8 @@ pub const CONTRACT_PRECISION: &str = "codec.jpeg2000.precision";
 pub const CONTRACT_CLEANLINESS: &str = "codec.jpeg2000.cleanliness";
 
 /// Every data contract bound by the JPEG 2000 codec widget.
-pub const JPEG2000_WIDGET_CONTRACTS: [&str; 3] = [
-    CONTRACT_STRUCTURE,
-    CONTRACT_PRECISION,
-    CONTRACT_CLEANLINESS,
-];
+pub const JPEG2000_WIDGET_CONTRACTS: [&str; 3] =
+    [CONTRACT_STRUCTURE, CONTRACT_PRECISION, CONTRACT_CLEANLINESS];
 
 /// Every state value reported on the widget's status surface.
 pub const JPEG2000_WIDGET_STATES: [&str; 4] = ["unprobed", "lossless", "lossy", "unavailable"];
@@ -187,12 +183,12 @@ impl Jpeg2000WidgetView {
             "verify" => {
                 if response.get("probe").is_some_and(Value::is_object) {
                     let mut view = Self::from_probe_json(&response["probe"]);
-                    if let Some(clean) = response.pointer("/metadata/clean").and_then(Value::as_bool) {
-                        if let Some(row) = view
-                            .rows
-                            .iter_mut()
-                            .find(|r| r.contract == CONTRACT_CLEANLINESS && r.field == "metadata_clean")
-                        {
+                    if let Some(clean) =
+                        response.pointer("/metadata/clean").and_then(Value::as_bool)
+                    {
+                        if let Some(row) = view.rows.iter_mut().find(|r| {
+                            r.contract == CONTRACT_CLEANLINESS && r.field == "metadata_clean"
+                        }) {
                             row.value = if clean {
                                 "clean playback-only".to_owned()
                             } else {
@@ -207,7 +203,9 @@ impl Jpeg2000WidgetView {
                         view.rows.push(Jpeg2000WidgetRow {
                             contract: CONTRACT_PRECISION,
                             field: "fidelity",
-                            value: format!("bit_exact={exact}, max_abs_error={max_err}, psnr={psnr}"),
+                            value: format!(
+                                "bit_exact={exact}, max_abs_error={max_err}, psnr={psnr}"
+                            ),
                         });
                     }
                     view
@@ -243,17 +241,23 @@ impl Jpeg2000WidgetView {
                         Jpeg2000WidgetRow {
                             contract: CONTRACT_STRUCTURE,
                             field: "mode",
-                            value: format!("{mode} ({wavelet}), {nl} levels, {order}, {layers} layer(s)"),
+                            value: format!(
+                                "{mode} ({wavelet}), {nl} levels, {order}, {layers} layer(s)"
+                            ),
                         },
                         Jpeg2000WidgetRow {
                             contract: CONTRACT_STRUCTURE,
                             field: "partition",
-                            value: format!("code-block {cbw}x{cbh}, tile {tw}x{th}, rate {fps_num}/{fps_den}"),
+                            value: format!(
+                                "code-block {cbw}x{cbh}, tile {tw}x{th}, rate {fps_num}/{fps_den}"
+                            ),
                         },
                         Jpeg2000WidgetRow {
                             contract: CONTRACT_STRUCTURE,
                             field: "execution",
-                            value: format!("workers={workers}, resource_mode={resource_mode}, yolo={yolo}"),
+                            value: format!(
+                                "workers={workers}, resource_mode={resource_mode}, yolo={yolo}"
+                            ),
                         },
                         Jpeg2000WidgetRow {
                             contract: CONTRACT_PRECISION,
@@ -277,7 +281,8 @@ impl Jpeg2000WidgetView {
                         Jpeg2000WidgetRow {
                             contract: CONTRACT_CLEANLINESS,
                             field: "metadata_policy",
-                            value: "playback-only (no watermarks, geodata, or encoder strings)".to_owned(),
+                            value: "playback-only (no watermarks, geodata, or encoder strings)"
+                                .to_owned(),
                         },
                     ],
                 }
@@ -505,9 +510,7 @@ pub fn validate_shipped_declaration() -> Result<Value, BindingError> {
     if declared_contracts != expected_contracts {
         return Err(BindingError::Field {
             field: "capabilities.data_contracts".to_owned(),
-            message: format!(
-                "declared {declared_contracts:?}, expected {expected_contracts:?}"
-            ),
+            message: format!("declared {declared_contracts:?}, expected {expected_contracts:?}"),
         });
     }
 
@@ -572,10 +575,7 @@ mod tests {
             color_space: ColorSpace::Grayscale,
         };
         let jp2 = encode_jp2(&img, &CodestreamEncodeParams::default()).unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "j2k-widget-test-{}.jp2",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("j2k-widget-test-{}.jp2", std::process::id()));
         std::fs::write(&tmp, jp2).unwrap();
         let view = Jpeg2000WidgetView::from_media_path(&tmp);
         let _ = std::fs::remove_file(&tmp);

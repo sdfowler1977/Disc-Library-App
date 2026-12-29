@@ -166,7 +166,8 @@ pub fn argb_pixels(rgb: &[u8], alpha: Option<&[u8]>) -> Result<Vec<u8>, String> 
         return Err("the colour buffer does not hold whole pixels".into());
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(count * 4).map_err(|e| e.to_string())?;
+    out.try_reserve_exact(count * 4)
+        .map_err(|e| e.to_string())?;
     for index in 0..count {
         let alpha_value = match alpha {
             Some(plane) => {
@@ -192,7 +193,8 @@ pub fn argb_pixels(rgb: &[u8], alpha: Option<&[u8]>) -> Result<Vec<u8>, String> 
 /// of its own.
 fn alpha_picture(alpha: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    out.try_reserve_exact(alpha.len() * 4).map_err(|e| e.to_string())?;
+    out.try_reserve_exact(alpha.len() * 4)
+        .map_err(|e| e.to_string())?;
     for &value in alpha {
         out.push(255);
         out.push(0);
@@ -204,11 +206,16 @@ fn alpha_picture(alpha: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Write chunk headers and payloads straight into the final allocation.
 fn container(chunks: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
-    let size = chunks.iter().try_fold(4usize, |size, (_, body)| {
-        size.checked_add(8 + body.len() + (body.len() & 1))
-    }).and_then(|size| u32::try_from(size).ok()).ok_or("WebP container too large")?;
+    let size = chunks
+        .iter()
+        .try_fold(4usize, |size, (_, body)| {
+            size.checked_add(8 + body.len() + (body.len() & 1))
+        })
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or("WebP container too large")?;
     let mut out = Vec::new();
-    out.try_reserve_exact(size as usize + 8).map_err(|e| e.to_string())?;
+    out.try_reserve_exact(size as usize + 8)
+        .map_err(|e| e.to_string())?;
     out.extend_from_slice(RIFF.as_bytes());
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(WEBP.as_bytes());
@@ -315,24 +322,40 @@ mod tests {
             VP8X_ALPHA,
             "the header names the alpha"
         );
-        assert!(file
-            .windows(4)
-            .any(|window| window == b"ALPH"), "the alpha chunk follows");
-        assert!(file
-            .windows(4)
-            .any(|window| window == b"VP8 "), "the picture follows the alpha");
+        assert!(
+            file.windows(4).any(|window| window == b"ALPH"),
+            "the alpha chunk follows"
+        );
+        assert!(
+            file.windows(4).any(|window| window == b"VP8 "),
+            "the picture follows the alpha"
+        );
     }
 
     #[test]
     fn varied_dimensions_round_trip_every_channel() {
         for (width, height) in [
-            (1usize, 1usize), (2, 1), (2, 2), (3, 3), (4, 4), (8, 8), (32, 32),
-            (32, 31), (33, 32), (16, 16), (45, 23), (16, 63), (16, 64),
+            (1usize, 1usize),
+            (2, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (8, 8),
+            (32, 32),
+            (32, 31),
+            (33, 32),
+            (16, 16),
+            (45, 23),
+            (16, 63),
+            (16, 64),
         ] {
             let pixels = sample(width * height);
             let file = encode_lossless(&pixels, width, height, true).unwrap();
             let frame = disc_library::preview_stills::decode_webp_bytes(&file, 0).unwrap();
-            assert_eq!((frame.width as usize, frame.height as usize), (width, height));
+            assert_eq!(
+                (frame.width as usize, frame.height as usize),
+                (width, height)
+            );
             for (rgba, argb) in frame.rgba16.chunks_exact(4).zip(pixels.chunks_exact(4)) {
                 let expected = [argb[1], argb[2], argb[3], argb[0]].map(|v| u16::from(v) * 257);
                 assert_eq!(rgba, expected, "{width} x {height}");

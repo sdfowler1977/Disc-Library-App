@@ -31,9 +31,7 @@ const MPEG1_L3_BITRATES: [u32; 15] = [
 ];
 
 /// Standard MPEG-2 / MPEG-2.5 Layer III bitrates (kbps), indexed by `1..=14`.
-const MPEG2_L3_BITRATES: [u32; 15] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+const MPEG2_L3_BITRATES: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// Input track descriptor for authoring an MP3 CD.
 #[derive(Debug, Clone)]
@@ -376,7 +374,9 @@ fn best_table_for_region(q: &[i32; 576], start: usize, end: usize) -> (u8, usize
     } else if max_abs <= 15 {
         &[13, 15, 16, 24]
     } else {
-        &[16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+        &[
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        ]
     };
 
     let mut best_id = 31u8;
@@ -505,7 +505,10 @@ fn try_encode_granule_at_gain(xr: &[f64; 576], gain: u8) -> EncodedGranule {
     }
     let r1_start = sfb[r0_cnt + 1].min(big_end);
     let mut r1_cnt = 0usize;
-    while r1_cnt < 7 && r0_cnt + r1_cnt + 2 < 22 && sfb[r0_cnt + r1_cnt + 2] < (big_end * 2 / 3).max(r1_start) {
+    while r1_cnt < 7
+        && r0_cnt + r1_cnt + 2 < 22
+        && sfb[r0_cnt + r1_cnt + 2] < (big_end * 2 / 3).max(r1_start)
+    {
         r1_cnt += 1;
     }
     let r2_start = sfb[(r0_cnt + r1_cnt + 2).min(22)].min(big_end);
@@ -610,7 +613,10 @@ fn encode_granule_best(xr: &[f64; 576], max_bits: usize) -> EncodedGranule {
 }
 
 /// Encode 44,100 Hz stereo floating-point PCM (`[L, R]`) into a compliant MPEG-1 Layer III CBR stream.
-pub fn encode_stereo_44k1_to_mp3(stereo_44k1: &[[f32; 2]], bitrate_kbps: u32) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn encode_stereo_44k1_to_mp3(
+    stereo_44k1: &[[f32; 2]],
+    bitrate_kbps: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
     if stereo_44k1.is_empty() {
         return Err("Cannot encode empty audio track to MP3".to_owned());
     }
@@ -637,12 +643,7 @@ pub fn encode_stereo_44k1_to_mp3(stereo_44k1: &[[f32; 2]], bitrate_kbps: u32) ->
 
         // 4-byte MPEG-1 Layer III header: sync=0xFFE, ID=1 (MPEG-1), layer=01 (III), protection_bit=1 (no CRC),
         // bitrate_index=br_idx, sampling_frequency=00 (44.1 kHz), padding_bit=pad, mode=00 (Stereo).
-        let hdr: [u8; 4] = [
-            0xFF,
-            0xFB,
-            ((br_idx as u8) << 4) | ((pad as u8) << 1),
-            0x00,
-        ];
+        let hdr: [u8; 4] = [0xFF, 0xFB, ((br_idx as u8) << 4) | ((pad as u8) << 1), 0x00];
         out.extend_from_slice(&hdr);
 
         let mut encoded: [[Option<EncodedGranule>; 2]; 2] = [[None, None], [None, None]];
@@ -766,7 +767,13 @@ pub fn verify_mp3_bytes(bytes: &[u8]) -> Result<(u32, u32, u32, u64, &[u8]), Str
     }
     let avg_kbps = (total_kbps / u64::from(frames)) as u32;
     let duration_ms = ((total_samples * 1000) / u64::from(first_sr)).max(1);
-    Ok((frames, first_sr, avg_kbps, duration_ms, &body[start_pos..pos]))
+    Ok((
+        frames,
+        first_sr,
+        avg_kbps,
+        duration_ms,
+        &body[start_pos..pos],
+    ))
 }
 
 fn parse_mp3_frame_header(hdr: &[u8]) -> Option<(usize, u32, u32, u32)> {
@@ -956,9 +963,8 @@ pub fn author_mp3_cd(
             let src_bytes = fs::read(&trk.source_path).map_err(|e| {
                 format!("Cannot read MP3 source {}: {e}", trk.source_path.display())
             })?;
-            let (fc, sr, br, dur, clean_frames) = verify_mp3_bytes(&src_bytes).map_err(|e| {
-                format!("Invalid MP3 source {}: {e}", trk.source_path.display())
-            })?;
+            let (fc, sr, br, dur, clean_frames) = verify_mp3_bytes(&src_bytes)
+                .map_err(|e| format!("Invalid MP3 source {}: {e}", trk.source_path.display()))?;
             let scrubbed_frames = super::mp3_dec::strip_mp3_encoder_tags(clean_frames);
             let (v_fc, v_sr, _, _, _) = verify_mp3_bytes(&scrubbed_frames)?;
             if v_fc != fc || v_sr != sr {
@@ -1071,8 +1077,7 @@ pub fn author_mp3_cd(
         let mut entries = Vec::with_capacity(prepared_files.len());
         for (name, bytes) in &prepared_files {
             let dst = stager.path().join(name);
-            fs::write(&dst, bytes)
-                .map_err(|e| format!("Cannot write {}: {e}", dst.display()))?;
+            fs::write(&dst, bytes).map_err(|e| format!("Cannot write {}: {e}", dst.display()))?;
             let _ = sha256_file(&dst)?;
             entries.push(ImageInputEntry {
                 disc_path: name.clone(),

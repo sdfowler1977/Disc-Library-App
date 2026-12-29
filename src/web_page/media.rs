@@ -179,7 +179,12 @@ fn decode_mp4_first_frame_and_audio(
                         frame.width,
                         frame.height,
                     )?;
-                    picture = Some(rgb24_to_picture(&rgb, frame.width, frame.height, available)?);
+                    picture = Some(rgb24_to_picture(
+                        &rgb,
+                        frame.width,
+                        frame.height,
+                        available,
+                    )?);
                 } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
                     let sample = mp4::read_sample(&mut file, video, 0)?;
                     let (w, h, frames) = hevc::decode_hvcc_samples(&video.avcc_record, &[sample])?;
@@ -224,13 +229,8 @@ fn decode_mkv_first_frame(bytes: &[u8], available: usize) -> R<DecodedMedia> {
         } else {
             let mut dec = BaselineH264Decoder::from_avcc(&video.codec_private)?;
             let frame = dec.decode_avcc_sample(&first.data)?;
-            let rgb = color::yuv420p_to_rgb24(
-                &frame.y,
-                &frame.u,
-                &frame.v,
-                frame.width,
-                frame.height,
-            )?;
+            let rgb =
+                color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?;
             rgb24_to_picture(&rgb, frame.width, frame.height, available)?
         };
         Ok(DecodedMedia {
@@ -298,7 +298,12 @@ fn decode_mpeg_first_frame_and_audio(
                     first.width,
                     first.height,
                 )?;
-                picture = Some(rgb24_to_picture(&rgb, first.width, first.height, available)?);
+                picture = Some(rgb24_to_picture(
+                    &rgb,
+                    first.width,
+                    first.height,
+                    available,
+                )?);
             }
         }
     }
@@ -338,11 +343,7 @@ fn decode_mpeg_first_frame_and_audio(
 
 /// Decode a media resource referenced by `<video>`, `<audio>`, or `<source>`:
 /// extracts a real picture frame (when video is present) and/or PCM audio.
-pub fn decode_media_resource(
-    source: &str,
-    bytes: Vec<u8>,
-    available: usize,
-) -> R<DecodedMedia> {
+pub fn decode_media_resource(source: &str, bytes: Vec<u8>, available: usize) -> R<DecodedMedia> {
     let trimmed = source.trim();
     let lowered = trimmed.to_ascii_lowercase();
     if looks_like_flac(&bytes) || lowered.ends_with(".flac") {

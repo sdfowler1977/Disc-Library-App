@@ -472,8 +472,7 @@ impl RistConfig {
         if self.nack_interval_ms == 0 {
             return Err("RIST nack_interval_ms must be greater than zero".into());
         }
-        if !(MIN_RIST_RTCP_INTERVAL_MS..=MAX_RIST_RTCP_INTERVAL_MS)
-            .contains(&self.rtcp_interval_ms)
+        if !(MIN_RIST_RTCP_INTERVAL_MS..=MAX_RIST_RTCP_INTERVAL_MS).contains(&self.rtcp_interval_ms)
         {
             return Err(format!(
                 "RIST rtcp_interval_ms must be between {MIN_RIST_RTCP_INTERVAL_MS} and {MAX_RIST_RTCP_INTERVAL_MS} ms (VSF TR-06-1 §5.2.1), got {}",
@@ -1085,9 +1084,7 @@ impl RistStats {
     }
 
     pub fn to_json(&self) -> Value {
-        let quality = self
-            .quality_percent()
-            .map(|q| (q * 100.0).round() / 100.0);
+        let quality = self.quality_percent().map(|q| (q * 100.0).round() / 100.0);
         let quality_status = if quality.is_some() {
             "measured"
         } else {
@@ -2593,7 +2590,10 @@ impl RistTunnelCipher {
 
     /// Pre-derive and cache an AES key for an announced future PSK nonce (§7.6).
     pub fn precache_nonce(&mut self, future_nonce: u32) -> R<()> {
-        if !self.is_encrypted() || future_nonce == 0 || self.cached_peer_keys.contains_key(&future_nonce) {
+        if !self.is_encrypted()
+            || future_nonce == 0
+            || self.cached_peer_keys.contains_key(&future_nonce)
+        {
             return Ok(());
         }
         if self.cached_peer_keys.len() >= 8 {
@@ -3512,7 +3512,10 @@ impl JitterBuffer {
         let mut ready = Vec::new();
         while let Some(next_seq) = self.next_release {
             if let Some(entry) = self.slots.get(&next_seq) {
-                if flush_all || buffer_us == 0 || now_us.saturating_sub(entry.arrived_at_us) >= buffer_us {
+                if flush_all
+                    || buffer_us == 0
+                    || now_us.saturating_sub(entry.arrived_at_us) >= buffer_us
+                {
                     let removed = self.slots.remove(&next_seq).expect("checked slot");
                     ready.push(removed.packet);
                     self.next_release = Some(next_seq.wrapping_add(1));
@@ -3571,9 +3574,7 @@ impl JitterBuffer {
             return 0;
         };
         let expected = highest.saturating_sub(base).saturating_add(1) as i64;
-        let unique_recv = self
-            .total_received
-            .saturating_sub(self.duplicate_packets) as i64;
+        let unique_recv = self.total_received.saturating_sub(self.duplicate_packets) as i64;
         (expected - unique_recv).clamp(-8_388_608, 8_388_607) as i32
     }
 }
@@ -3971,10 +3972,9 @@ impl RistSender {
                 let (rtp, rtcp) = bind_rist_simple_pair(bind)?;
                 let p_rtcp = match peer {
                     Some(p) => {
-                        let rtcp_port = p
-                            .port()
-                            .checked_add(1)
-                            .ok_or("Simple profile peer RTP port 65535 has no valid RTCP port + 1")?;
+                        let rtcp_port = p.port().checked_add(1).ok_or(
+                            "Simple profile peer RTP port 65535 has no valid RTCP port + 1",
+                        )?;
                         Some(SocketAddr::new(p.ip(), rtcp_port))
                     }
                     None => None,
@@ -4076,7 +4076,8 @@ impl RistSender {
 
     pub fn local_rtcp_addr(&self) -> R<SocketAddr> {
         if let Some(ref sock) = self.rtcp_socket {
-            sock.local_addr().map_err(|e| format!("rtcp local addr: {e}"))
+            sock.local_addr()
+                .map_err(|e| format!("rtcp local addr: {e}"))
         } else {
             self.local_addr()
         }
@@ -4101,8 +4102,11 @@ impl RistSender {
 
     /// Last decoded Full Datagram (`ipv4_udp`) inner tunnel `(src_ip, dst_ip)` pair from peer.
     pub fn peer_tunnel_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
-        self.last_peer_tunnel_addrs
-            .or_else(|| self.tunnel.as_ref().and_then(GreTunnel::last_peer_tunnel_addrs))
+        self.last_peer_tunnel_addrs.or_else(|| {
+            self.tunnel
+                .as_ref()
+                .and_then(GreTunnel::last_peer_tunnel_addrs)
+        })
     }
 
     pub fn is_peer_connected(&self) -> bool {
@@ -4604,9 +4608,8 @@ impl RistSender {
                     let now_compact = ntp_compact32(ntp_sec, ntp_frac);
                     for rep in reports {
                         if rep.lsr != 0 {
-                            let rtt_fixed = now_compact
-                                .wrapping_sub(rep.lsr)
-                                .wrapping_sub(rep.dlsr);
+                            let rtt_fixed =
+                                now_compact.wrapping_sub(rep.lsr).wrapping_sub(rep.dlsr);
                             let rtt_ms = (rtt_fixed as f64) * 1000.0 / 65536.0;
                             if rtt_ms >= 0.0 && rtt_ms < 60_000.0 {
                                 self.stats.rtt_ms = rtt_ms;
@@ -4740,10 +4743,9 @@ impl RistReceiver {
                 let (rtp, rtcp) = bind_rist_simple_pair(bind)?;
                 let p_rtcp = match peer {
                     Some(p) => {
-                        let rtcp_port = p
-                            .port()
-                            .checked_add(1)
-                            .ok_or("Simple profile peer RTP port 65535 has no valid RTCP port + 1")?;
+                        let rtcp_port = p.port().checked_add(1).ok_or(
+                            "Simple profile peer RTP port 65535 has no valid RTCP port + 1",
+                        )?;
                         Some(SocketAddr::new(p.ip(), rtcp_port))
                     }
                     None => None,
@@ -4847,7 +4849,8 @@ impl RistReceiver {
 
     pub fn local_rtcp_addr(&self) -> R<SocketAddr> {
         if let Some(ref sock) = self.rtcp_socket {
-            sock.local_addr().map_err(|e| format!("rtcp local addr: {e}"))
+            sock.local_addr()
+                .map_err(|e| format!("rtcp local addr: {e}"))
         } else {
             self.local_addr()
         }
@@ -4875,8 +4878,11 @@ impl RistReceiver {
 
     /// Last decoded Full Datagram (`ipv4_udp`) inner tunnel `(src_ip, dst_ip)` pair from peer.
     pub fn peer_tunnel_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
-        self.last_peer_tunnel_addrs
-            .or_else(|| self.tunnel.as_ref().and_then(GreTunnel::last_peer_tunnel_addrs))
+        self.last_peer_tunnel_addrs.or_else(|| {
+            self.tunnel
+                .as_ref()
+                .and_then(GreTunnel::last_peer_tunnel_addrs)
+        })
     }
 
     pub fn reassembler_buffered_bytes(&self) -> usize {
@@ -5189,7 +5195,8 @@ impl RistReceiver {
                                 self.peer_rtp = Some(from);
                                 if self.peer_rtcp.is_none() {
                                     if let Some(rtcp_port) = from.port().checked_add(1) {
-                                        self.peer_rtcp = Some(SocketAddr::new(from.ip(), rtcp_port));
+                                        self.peer_rtcp =
+                                            Some(SocketAddr::new(from.ip(), rtcp_port));
                                     }
                                 }
                             }
@@ -5295,9 +5302,9 @@ impl RistReceiver {
 
         // 1. Emit NACKs immediately when gaps are due.
         let nack_iv = u64::from(self.config.nack_interval_ms) * 1_000;
-        let due_nacks =
-            self.jitter
-                .collect_due_nacks(now_us, nack_iv, self.config.max_retransmits);
+        let due_nacks = self
+            .jitter
+            .collect_due_nacks(now_us, nack_iv, self.config.max_retransmits);
         if !due_nacks.is_empty() && self.peer_rtcp.is_some() {
             match self.config.nack_mode {
                 NackMode::Range => {
@@ -5538,7 +5545,11 @@ fn parse_socket_addr(raw: &str, label: &str) -> R<SocketAddr> {
 
 fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Option<RistUrl>)> {
     let mut cfg = RistConfig::default();
-    let parsed_url = if let Some(url_str) = x.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    let parsed_url = if let Some(url_str) = x
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
         let u = RistUrl::parse(url_str)?;
         u.apply_to(&mut cfg);
         Some(u)
@@ -5546,7 +5557,11 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
         None
     };
 
-    if let Some(p) = x.get("profile").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(p) = x
+        .get("profile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         cfg.profile = RistProfile::parse(p)?;
     }
     if let Some(v) = x.get("buffer_ms").and_then(Value::as_u64) {
@@ -5577,7 +5592,10 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
         cfg.keepalive_startup_burst =
             u32::try_from(v).map_err(|_| "keepalive_startup_burst out of range")?;
     }
-    if let Some(v) = x.get("keepalive_startup_interval_ms").and_then(Value::as_u64) {
+    if let Some(v) = x
+        .get("keepalive_startup_interval_ms")
+        .and_then(Value::as_u64)
+    {
         cfg.keepalive_startup_interval_ms =
             u32::try_from(v).map_err(|_| "keepalive_startup_interval_ms out of range")?;
     }
@@ -5602,7 +5620,11 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
             cfg.passphrase = pass.to_string();
         }
     }
-    if let Some(enc) = x.get("encryption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(enc) = x
+        .get("encryption")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         cfg.encryption = RistEncryption::parse(enc)?;
     } else if !cfg.passphrase.is_empty()
         && cfg.encryption == RistEncryption::None
@@ -5616,22 +5638,38 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
     if let Some(v) = x.get("key_rotation_packets").and_then(Value::as_u64) {
         cfg.key_rotation_packets = v;
     }
-    if let Some(tm) = x.get("tunnel_mode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(tm) = x
+        .get("tunnel_mode")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         cfg.tunnel_mode = TunnelMode::parse(tm)?;
     }
-    if let Some(ip) = x.get("tunnel_src_ip").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    if let Some(ip) = x
+        .get("tunnel_src_ip")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
         cfg.tunnel_src_ip = ip
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| format!("invalid tunnel_src_ip: '{}'", redact_query_value(ip)))?;
     }
-    if let Some(ip) = x.get("tunnel_dst_ip").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+    if let Some(ip) = x
+        .get("tunnel_dst_ip")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
         cfg.tunnel_dst_ip = ip
             .trim()
             .parse::<Ipv4Addr>()
             .map_err(|_| format!("invalid tunnel_dst_ip: '{}'", redact_query_value(ip)))?;
     }
-    if let Some(nm) = x.get("nack_mode").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(nm) = x
+        .get("nack_mode")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         cfg.nack_mode = NackMode::parse(nm)?;
     }
     if let Some(v) = x.get("virt_src_port").and_then(Value::as_u64) {
@@ -5640,7 +5678,11 @@ fn config_from_json(x: &Value, require_passphrase: bool) -> R<(RistConfig, Optio
     if let Some(v) = x.get("virt_dst_port").and_then(Value::as_u64) {
         cfg.virt_dst_port = u16::try_from(v).map_err(|_| "virt_dst_port out of range")?;
     }
-    if let Some(c) = x.get("cname").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(c) = x
+        .get("cname")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         cfg.cname = c.to_string();
     }
     if let Some(v) = x.get("bandwidth_kbps").and_then(Value::as_u64) {
@@ -5667,7 +5709,11 @@ fn resolve_endpoints(
     default_role: RistRole,
     parsed_url: Option<&RistUrl>,
 ) -> R<(RistRole, SocketAddr, Option<SocketAddr>)> {
-    let role = if let Some(r) = x.get("role").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    let role = if let Some(r) = x
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         RistRole::parse(r)?
     } else if let Some(u) = parsed_url.and_then(|u| u.role) {
         u
@@ -6164,11 +6210,7 @@ fn operation_live_send(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>)
 }
 
 fn operation_live_receive(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>) -> R<Value> {
-    let expected_count = x
-        .get("count")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1) as usize;
+    let expected_count = x.get("count").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
     let (role, bind, peer) = resolve_endpoints(x, RistRole::Listener, parsed_url)?;
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let mut receiver = RistReceiver::open(role, bind, peer, cfg.clone())?;
@@ -6368,7 +6410,12 @@ fn operation_stats(x: &Value, cfg: RistConfig, parsed_url: Option<&RistUrl>) -> 
         || totals.auth_failures > 0;
     let observations = if has_observations { "measured" } else { "none" };
     let last_session = matching.last().map(|r| r.to_json());
-    let sessions_json: Vec<Value> = matching.iter().rev().take(16).map(|r| r.to_json()).collect();
+    let sessions_json: Vec<Value> = matching
+        .iter()
+        .rev()
+        .take(16)
+        .map(|r| r.to_json())
+        .collect();
 
     Ok(json!({
         "action": "stats",

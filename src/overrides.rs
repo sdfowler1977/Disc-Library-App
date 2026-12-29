@@ -383,7 +383,14 @@ impl ExtraSettings {
             };
             let raw_value = v;
             let v = v.trim();
-            if matches!(k.trim(), "adv.accelerator" | "adv.accelerator_tile" | "adv.accelerator_halo" | "adv.accelerator_budget_ms" | "adv.denoise_grain_mode") {
+            if matches!(
+                k.trim(),
+                "adv.accelerator"
+                    | "adv.accelerator_tile"
+                    | "adv.accelerator_halo"
+                    | "adv.accelerator_budget_ms"
+                    | "adv.denoise_grain_mode"
+            ) {
                 self.invalid_policy_rows.retain(|(key, _)| key != k.trim());
             }
             match k.trim() {
@@ -416,9 +423,7 @@ impl ExtraSettings {
                 {
                     self.denoise_grain_mode = v.to_owned()
                 }
-                "adv.upscale_mode"
-                    if matches!(v, "auto" | "fast" | "temporal_ai" | "deep_ai") =>
-                {
+                "adv.upscale_mode" if matches!(v, "auto" | "fast" | "temporal_ai" | "deep_ai") => {
                     self.upscale_mode = v.to_owned()
                 }
                 key @ ("adv.accelerator"
@@ -477,7 +482,9 @@ impl ExtraSettings {
                 "adv.capture_container" => {
                     self.capture_container = if v.eq_ignore_ascii_case("wmv") {
                         "mp4".to_owned()
-                    } else if let Some(c) = disc_library::settings_registry::normalize_recording_container(v) {
+                    } else if let Some(c) =
+                        disc_library::settings_registry::normalize_recording_container(v)
+                    {
                         c.to_owned()
                     } else {
                         v.to_owned()
@@ -508,13 +515,33 @@ impl ExtraSettings {
             }
         }
         push_str(&mut out, "adv.data_dir", &self.data_dir);
-        if self.accelerator != "auto" { out.push_str(&format!("adv.accelerator={}\n", self.accelerator)); }
-        if self.accelerator_tile != 256 { out.push_str(&format!("adv.accelerator_tile={}\n", self.accelerator_tile)); }
-        if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
-        if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
-        if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
-        if self.upscale_mode != "auto" { out.push_str(&format!("adv.upscale_mode={}\n", self.upscale_mode)); }
-        for (key, value) in &self.invalid_policy_rows { out.push_str(&format!("{key}={value}\n")); }
+        if self.accelerator != "auto" {
+            out.push_str(&format!("adv.accelerator={}\n", self.accelerator));
+        }
+        if self.accelerator_tile != 256 {
+            out.push_str(&format!("adv.accelerator_tile={}\n", self.accelerator_tile));
+        }
+        if self.accelerator_halo != 16 {
+            out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo));
+        }
+        if self.accelerator_budget_ms != 16.667 {
+            out.push_str(&format!(
+                "adv.accelerator_budget_ms={}\n",
+                self.accelerator_budget_ms
+            ));
+        }
+        if self.denoise_grain_mode != "off" {
+            out.push_str(&format!(
+                "adv.denoise_grain_mode={}\n",
+                self.denoise_grain_mode
+            ));
+        }
+        if self.upscale_mode != "auto" {
+            out.push_str(&format!("adv.upscale_mode={}\n", self.upscale_mode));
+        }
+        for (key, value) in &self.invalid_policy_rows {
+            out.push_str(&format!("{key}={value}\n"));
+        }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
         push_str(&mut out, "adv.ffprobe_path", &self.ffprobe_path);
@@ -573,7 +600,11 @@ impl ExtraSettings {
             out.push_str("adv.capture_mic_fx=true\n");
         }
         push_str(&mut out, "adv.capture_card", &self.capture_card);
-        push_str(&mut out, "adv.capture_encoder_tune", &self.capture_encoder_tune);
+        push_str(
+            &mut out,
+            "adv.capture_encoder_tune",
+            &self.capture_encoder_tune,
+        );
         if self.ai_assist {
             out.push_str("adv.ai_assist=true\n");
         }
@@ -592,9 +623,17 @@ impl ExtraSettings {
             out.push_str(v);
             out.push('\n');
         }
-        push_str(&mut out, "adv.capture_video_bitrate_kbps", &self.capture_video_bitrate_kbps);
+        push_str(
+            &mut out,
+            "adv.capture_video_bitrate_kbps",
+            &self.capture_video_bitrate_kbps,
+        );
         push_str(&mut out, "adv.capture_fps", &self.capture_fps);
-        push_str(&mut out, "adv.capture_rate_control", &self.capture_rate_control);
+        push_str(
+            &mut out,
+            "adv.capture_rate_control",
+            &self.capture_rate_control,
+        );
         push_str(&mut out, "adv.capture_codec", &self.capture_codec);
         push_str(&mut out, "adv.capture_keyframes", &self.capture_keyframes);
         push_str(&mut out, "adv.capture_bframes", &self.capture_bframes);
@@ -608,10 +647,22 @@ impl ExtraSettings {
         };
         let container = norm_container.unwrap_or(self.capture_container.as_str());
         push_str(&mut out, "adv.capture_container", container);
-        push_str(&mut out, "adv.capture_audio_tracks", &self.capture_audio_tracks);
+        push_str(
+            &mut out,
+            "adv.capture_audio_tracks",
+            &self.capture_audio_tracks,
+        );
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
-        push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
-        push_str(&mut out, "adv.capture_audio_bitrate_kbps", &self.capture_audio_bitrate_kbps);
+        push_str(
+            &mut out,
+            "adv.capture_audio_channels",
+            &self.capture_audio_channels,
+        );
+        push_str(
+            &mut out,
+            "adv.capture_audio_bitrate_kbps",
+            &self.capture_audio_bitrate_kbps,
+        );
         out
     }
 }
@@ -757,7 +808,10 @@ pub const ENV_ALIASES: &[(&str, &str)] = &[
 ];
 
 fn legacy_env_name(neutral: &str) -> Option<&'static str> {
-    ENV_ALIASES.iter().find(|(n, _)| *n == neutral).map(|(_, l)| *l)
+    ENV_ALIASES
+        .iter()
+        .find(|(n, _)| *n == neutral)
+        .map(|(_, l)| *l)
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -859,10 +913,19 @@ pub fn load_extra_settings() -> ExtraSettings {
 /// Saved accelerator policy shared by the UI and the headless engine.
 pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
     let saved = load_extra_settings();
-    if let Some((key, value)) = saved.invalid_policy_rows.iter().find(|(key, _)| key != "adv.denoise_grain_mode") {
+    if let Some((key, value)) = saved
+        .invalid_policy_rows
+        .iter()
+        .find(|(key, _)| key != "adv.denoise_grain_mode")
+    {
         return Err(format!("Invalid saved {key} value: {value:?}"));
     }
-    Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
+    Ok((
+        saved.accelerator,
+        saved.accelerator_tile,
+        saved.accelerator_halo,
+        saved.accelerator_budget_ms,
+    ))
 }
 
 /// Whether hardware accelerators are enabled under the active CLI override
@@ -882,11 +945,17 @@ pub fn accelerators_enabled() -> bool {
 /// Saved grain handling for the local picture path.
 pub fn denoise_grain_mode() -> Result<String, String> {
     if let Some(value) = get_cli_override("denoise_grain_mode").map(|(_, value)| value) {
-        if matches!(value.as_str(), "off" | "remove" | "preserve" | "synthesize") { return Ok(value); }
+        if matches!(value.as_str(), "off" | "remove" | "preserve" | "synthesize") {
+            return Ok(value);
+        }
         return Err(format!("Invalid grain override: {value:?}"));
     }
     let saved = load_extra_settings();
-    if let Some((key, value)) = saved.invalid_policy_rows.iter().find(|(key, _)| key == "adv.denoise_grain_mode") {
+    if let Some((key, value)) = saved
+        .invalid_policy_rows
+        .iter()
+        .find(|(key, _)| key == "adv.denoise_grain_mode")
+    {
         return Err(format!("Invalid saved {key} value: {value:?}"));
     }
     Ok(saved.denoise_grain_mode)
@@ -960,7 +1029,9 @@ pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
         "adv.accelerator_budget_ms" => value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0),
         _ => return Err(format!("Unknown accelerator setting: {key}")),
     };
-    if !valid { return Err(format!("Invalid {key} value: {value:?}")); }
+    if !valid {
+        return Err(format!("Invalid {key} value: {value:?}"));
+    }
     save_setting_lines(&[(key, value.to_owned())])
 }
 
@@ -978,7 +1049,9 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            default_base_rows().join("\n")
+        }
         Err(error) => return Err(error.to_string()),
     };
     let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
@@ -1009,19 +1082,42 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
     let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
-    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;
+    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?)
+        .map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            default_base_rows().join("\n")
+        }
         Err(error) => return Err(error.to_string()),
     };
-    let mut lines: Vec<String> = current.lines().filter(|line| !changes.iter().any(|(key, _)| line.starts_with(&format!("{key}=")))).map(str::to_owned).collect();
-    let base_count = lines.iter().position(|line| line.split_once('=').is_some_and(|(key, _)|
-        !key.is_empty() && key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
-    )).unwrap_or(lines.len()).min(16);
+    let mut lines: Vec<String> = current
+        .lines()
+        .filter(|line| {
+            !changes
+                .iter()
+                .any(|(key, _)| line.starts_with(&format!("{key}=")))
+        })
+        .map(str::to_owned)
+        .collect();
+    let base_count = lines
+        .iter()
+        .position(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+            })
+        })
+        .unwrap_or(lines.len())
+        .min(16);
     if base_count < 16 {
         let defaults = default_base_rows();
-        lines.splice(base_count..base_count, defaults[base_count..].iter().map(|row| (*row).to_owned()));
+        lines.splice(
+            base_count..base_count,
+            defaults[base_count..].iter().map(|row| (*row).to_owned()),
+        );
     }
     lines.extend(changes.iter().map(|(key, value)| format!("{key}={value}")));
     let body = format!("{}\n", lines.join("\n"));
@@ -1069,22 +1165,8 @@ pub fn load_capture_rows() -> Vec<(String, String)> {
 /// positional base layout intact without rewriting any saved choice.
 fn default_base_rows() -> [&'static str; 16] {
     [
-        "",
-        "1080",
-        "false",
-        "false",
-        "true",
-        "false",
-        "",
-        "",
-        "false",
-        "false",
-        "false",
-        "false",
-        "cpu",
-        "false",
-        "normal",
-        "off",
+        "", "1080", "false", "false", "true", "false", "", "", "false", "false", "false", "false",
+        "cpu", "false", "normal", "off",
     ]
 }
 
@@ -1461,7 +1543,10 @@ pub fn measured_core_count() -> u32 {
 /// the genuine floor.
 pub fn resolve_parallel_encodes(extra: &ExtraSettings) -> Resolved<u32> {
     if let Some((flag, val)) = get_cli_override("parallel_encodes") {
-        let value = val.trim().parse::<u32>().unwrap_or(DEFAULT_PARALLEL_ENCODES);
+        let value = val
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(DEFAULT_PARALLEL_ENCODES);
         return Resolved {
             value: value.max(1),
             source: OverrideSource::Cli(flag),
@@ -1469,7 +1554,10 @@ pub fn resolve_parallel_encodes(extra: &ExtraSettings) -> Resolved<u32> {
     }
     if let Ok(val) = env::var("DISC_PARALLEL_ENCODES") {
         if !val.trim().is_empty() {
-            let value = val.trim().parse::<u32>().unwrap_or(DEFAULT_PARALLEL_ENCODES);
+            let value = val
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(DEFAULT_PARALLEL_ENCODES);
             return Resolved {
                 value: value.max(1),
                 source: OverrideSource::Env("DISC_PARALLEL_ENCODES".to_owned()),
@@ -1495,7 +1583,10 @@ pub fn resolve_parallel_encodes(extra: &ExtraSettings) -> Resolved<u32> {
 /// one is the genuine floor.
 pub fn resolve_compute_threads(extra: &ExtraSettings) -> Resolved<u32> {
     if let Some((flag, val)) = get_cli_override("compute_threads") {
-        let value = val.trim().parse::<u32>().unwrap_or_else(|_| measured_core_count());
+        let value = val
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| measured_core_count());
         return Resolved {
             value: value.max(1),
             source: OverrideSource::Cli(flag),
@@ -1503,7 +1594,10 @@ pub fn resolve_compute_threads(extra: &ExtraSettings) -> Resolved<u32> {
     }
     if let Ok(val) = env::var("DISC_COMPUTE_THREADS") {
         if !val.trim().is_empty() {
-            let value = val.trim().parse::<u32>().unwrap_or_else(|_| measured_core_count());
+            let value = val
+                .trim()
+                .parse::<u32>()
+                .unwrap_or_else(|_| measured_core_count());
             return Resolved {
                 value: value.max(1),
                 source: OverrideSource::Env("DISC_COMPUTE_THREADS".to_owned()),
@@ -1754,7 +1848,11 @@ mod tests {
         let _data = TestDataDir::new("positional-equals-settings");
         let path = unified_data_dir().join("settings");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "/media/films=mine\n1080\nadv.denoise_grain_mode=preserve\n").unwrap();
+        fs::write(
+            &path,
+            "/media/films=mine\n1080\nadv.denoise_grain_mode=preserve\n",
+        )
+        .unwrap();
         save_accelerator_options("cpu", 2, 3, 5.0).unwrap();
         let lines = fs::read_to_string(&path).unwrap();
         let rows: Vec<&str> = lines.lines().collect();
@@ -1779,16 +1877,30 @@ mod tests {
         let path = unified_data_dir().join("settings");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, format!("{}\nadv.accelerator=unknown\nadv.accelerator_tile=abc\nadv.accelerator_halo=bad\nadv.accelerator_budget_ms=NaN\nadv.denoise_grain_mode=wrong\n", default_base_rows().join("\n"))).unwrap();
-        assert!(accelerator_options().unwrap_err().contains("adv.accelerator"));
-        assert!(denoise_grain_mode().unwrap_err().contains("adv.denoise_grain_mode"));
+        assert!(accelerator_options()
+            .unwrap_err()
+            .contains("adv.accelerator"));
+        assert!(denoise_grain_mode()
+            .unwrap_err()
+            .contains("adv.denoise_grain_mode"));
         let extra = load_extra_settings();
         let serialized = extra.serialize_lines();
-        for row in ["adv.accelerator=unknown", "adv.accelerator_tile=abc", "adv.accelerator_halo=bad", "adv.accelerator_budget_ms=NaN", "adv.denoise_grain_mode=wrong"] {
+        for row in [
+            "adv.accelerator=unknown",
+            "adv.accelerator_tile=abc",
+            "adv.accelerator_halo=bad",
+            "adv.accelerator_budget_ms=NaN",
+            "adv.denoise_grain_mode=wrong",
+        ] {
             assert!(serialized.contains(row));
         }
         save_accelerator_setting("adv.accelerator", "cpu").unwrap();
-        assert!(accelerator_options().unwrap_err().contains("adv.accelerator_tile"));
-        assert!(fs::read_to_string(&path).unwrap().contains("adv.accelerator_budget_ms=NaN"));
+        assert!(accelerator_options()
+            .unwrap_err()
+            .contains("adv.accelerator_tile"));
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("adv.accelerator_budget_ms=NaN"));
         save_accelerator_setting("adv.accelerator_tile", "512").unwrap();
         save_accelerator_setting("adv.accelerator_halo", "3").unwrap();
         save_accelerator_setting("adv.accelerator_budget_ms", "10.5").unwrap();
@@ -1972,7 +2084,13 @@ mod tests {
         assert_eq!(r_gui.source, OverrideSource::Gui);
         assert_eq!(r_gui.source.badge(), None);
 
-        let r_def = resolve_str(None, Some(("DISC_X", None)), Some(("cfg.txt", None)), "", "def_val");
+        let r_def = resolve_str(
+            None,
+            Some(("DISC_X", None)),
+            Some(("cfg.txt", None)),
+            "",
+            "def_val",
+        );
         assert_eq!(r_def.value, "def_val");
         assert_eq!(r_def.source, OverrideSource::Default);
         assert_eq!(r_def.source.badge(), None);
@@ -2092,7 +2210,11 @@ mod tests {
         set_cli_override("search_peer", "--search-peer", "C:\\cli\\search.peer");
         set_cli_override("titles_tsv", "--titles-tsv", "C:\\cli\\titles.tsv");
         set_cli_override("catalog_overrides", "--catalog-tsv", "C:\\cli\\catalog.tsv");
-        set_cli_override("specials_overrides", "--specials-tsv", "C:\\cli\\specials.tsv");
+        set_cli_override(
+            "specials_overrides",
+            "--specials-tsv",
+            "C:\\cli\\specials.tsv",
+        );
         set_cli_override("node_home", "--node-home", "C:\\cli\\node");
         set_cli_override("node_weights", "--node-weights", "C:\\cli\\w.safetensors");
         set_cli_override("node_ip", "--node-ip", "127.0.0.1");
@@ -2101,7 +2223,11 @@ mod tests {
         set_cli_override("import_source", "--import", "F:\\");
         set_cli_override("queen_dvd_source", "--queen-dvd", "G:\\");
         set_cli_override("library_scan_queen", "--library-scan --queen", "false");
-        set_cli_override("upscale_ai_backend", "--upscale-ai-backend", "C:\\cli\\backend");
+        set_cli_override(
+            "upscale_ai_backend",
+            "--upscale-ai-backend",
+            "C:\\cli\\backend",
+        );
         set_cli_override("upscale_denoise", "--upscale-denoise", "false");
         set_cli_override("upscale_sharpen", "--upscale-sharpen", "true");
         set_cli_override("capture_mode", "--capture-mode", "basic");
@@ -2124,23 +2250,54 @@ mod tests {
         );
         set_cli_override("capture_audio_hz", "--capture-audio-hz", "96000");
         set_cli_override("capture_audio_channels", "--capture-audio-channels", "6");
-        set_cli_override("capture_audio_bitrate_kbps", "--capture-audio-bitrate", "320");
+        set_cli_override(
+            "capture_audio_bitrate_kbps",
+            "--capture-audio-bitrate",
+            "320",
+        );
 
-        assert_eq!(resolve_data_dir(&extra).value, PathBuf::from("C:\\cli_data"));
-        assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "C:\\cli\\enc.exe");
-        assert_eq!(resolve_engine("DISC_VLC", &extra).value, "C:\\cli\\reader.exe");
-        assert_eq!(resolve_engine("DISC_FFPROBE", &extra).value, "C:\\cli\\probe.exe");
+        assert_eq!(
+            resolve_data_dir(&extra).value,
+            PathBuf::from("C:\\cli_data")
+        );
+        assert_eq!(
+            resolve_engine("DISC_FFMPEG", &extra).value,
+            "C:\\cli\\enc.exe"
+        );
+        assert_eq!(
+            resolve_engine("DISC_VLC", &extra).value,
+            "C:\\cli\\reader.exe"
+        );
+        assert_eq!(
+            resolve_engine("DISC_FFPROBE", &extra).value,
+            "C:\\cli\\probe.exe"
+        );
         assert_eq!(resolve_planner_runner(&extra).value, "C:\\cli\\runner.exe");
         assert_eq!(resolve_planner_home(&extra).value, "C:\\cli\\planner");
-        assert_eq!(resolve_planner_peer(&tmp, &extra).value, "C:\\cli\\planner.peer");
+        assert_eq!(
+            resolve_planner_peer(&tmp, &extra).value,
+            "C:\\cli\\planner.peer"
+        );
         assert!(!resolve_sequential(&extra).value);
         assert!(resolve_force_software(&extra).value);
         assert_eq!(resolve_play_up(&extra).value, Some(5));
         assert_eq!(resolve_mount_roots(&extra).value, "/mnt/cli");
-        assert_eq!(resolve_search_peer(&tmp, &extra).value, "C:\\cli\\search.peer");
-        assert_eq!(resolve_titles_tsv(&tmp, &extra).value, PathBuf::from("C:\\cli\\titles.tsv"));
-        assert_eq!(resolve_catalog_overrides(&tmp, &extra).value, "C:\\cli\\catalog.tsv");
-        assert_eq!(resolve_specials_overrides(&tmp, &extra).value, "C:\\cli\\specials.tsv");
+        assert_eq!(
+            resolve_search_peer(&tmp, &extra).value,
+            "C:\\cli\\search.peer"
+        );
+        assert_eq!(
+            resolve_titles_tsv(&tmp, &extra).value,
+            PathBuf::from("C:\\cli\\titles.tsv")
+        );
+        assert_eq!(
+            resolve_catalog_overrides(&tmp, &extra).value,
+            "C:\\cli\\catalog.tsv"
+        );
+        assert_eq!(
+            resolve_specials_overrides(&tmp, &extra).value,
+            "C:\\cli\\specials.tsv"
+        );
         assert_eq!(resolve_node_home(&extra).value, "C:\\cli\\node");
         assert_eq!(resolve_node_weights(&extra).value, "C:\\cli\\w.safetensors");
         assert_eq!(resolve_node_ip(&extra).value, "127.0.0.1");
@@ -2190,17 +2347,29 @@ mod tests {
     #[test]
     fn advanced_labels_name_no_model_company_tool_or_inventory_number() {
         let banned = [
-            "queen", "qwen", "ffmpeg", "vlc", "ffprobe", "lavf", "rllm", "mcp",
-            "disc_", "--", ".tsv", ".txt", ".peer", "#",
+            "queen", "qwen", "ffmpeg", "vlc", "ffprobe", "lavf", "rllm", "mcp", "disc_", "--",
+            ".tsv", ".txt", ".peer", "#",
         ];
         let labels = advanced_labels();
-        assert!(labels.len() >= 22, "expected every Advanced label, got {}", labels.len());
+        assert!(
+            labels.len() >= 22,
+            "expected every Advanced label, got {}",
+            labels.len()
+        );
         for label in labels {
             let lower = label.to_lowercase();
             for b in banned {
-                assert!(!lower.contains(b), "label {label:?} contains banned text {b:?}");
+                assert!(
+                    !lower.contains(b),
+                    "label {label:?} contains banned text {b:?}"
+                );
             }
-            assert!(!label.chars().any(|c| c.is_ascii_digit() && label.contains('#')), "{label:?}");
+            assert!(
+                !label
+                    .chars()
+                    .any(|c| c.is_ascii_digit() && label.contains('#')),
+                "{label:?}"
+            );
         }
     }
 
@@ -2216,12 +2385,21 @@ mod tests {
             if t.contains("LBL_") || t.starts_with("self.draw_adv") {
                 let lower = t.to_lowercase();
                 for b in ["queen", "ffmpeg", "ffprobe", "rllm"] {
-                    assert!(!lower.contains(b) || t.contains("adv:"), "ui line leaks {b:?}: {t}");
+                    assert!(
+                        !lower.contains(b) || t.contains("adv:"),
+                        "ui line leaks {b:?}: {t}"
+                    );
                 }
             }
         }
-        assert!(!ui.contains("\"#5"), "inventory numbers must not appear in Advanced labels");
-        assert!(!ui.contains("\"#6"), "inventory numbers must not appear in Advanced labels");
+        assert!(
+            !ui.contains("\"#5"),
+            "inventory numbers must not appear in Advanced labels"
+        );
+        assert!(
+            !ui.contains("\"#6"),
+            "inventory numbers must not appear in Advanced labels"
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2229,20 +2407,49 @@ mod tests {
     fn mount_roots_row_absent_outside_linux() {
         assert!(!advanced_labels().iter().any(|l| l.contains("Mount roots")));
         let ui = include_str!("overrides_ui.rs");
-        let at = ui.find("LBL_MOUNT_ROOTS").expect("mount roots row is referenced behind a cfg gate");
+        let at = ui
+            .find("LBL_MOUNT_ROOTS")
+            .expect("mount roots row is referenced behind a cfg gate");
         let before = &ui[..at];
-        let gate = before.rfind("#[cfg(target_os = \"linux\")]").expect("cfg gate");
-        assert!(before[gate..].lines().count() <= 12, "mount roots row must be gated with cfg(target_os = \"linux\")");
+        let gate = before
+            .rfind("#[cfg(target_os = \"linux\")]")
+            .expect("cfg gate");
+        assert!(
+            before[gate..].lines().count() <= 12,
+            "mount roots row must be gated with cfg(target_os = \"linux\")"
+        );
     }
 
     #[test]
     fn plain_badges_and_tooltip_exact_source() {
-        assert_eq!(OverrideSource::Cli("--cpu".into()).badge().as_deref(), Some("Set by command line"));
-        assert_eq!(OverrideSource::Env("DISC_SEQUENTIAL".into()).badge().as_deref(), Some("Set by environment"));
-        assert_eq!(OverrideSource::ConfigFile("titles.tsv".into()).badge().as_deref(), Some("Set by config file"));
+        assert_eq!(
+            OverrideSource::Cli("--cpu".into()).badge().as_deref(),
+            Some("Set by command line")
+        );
+        assert_eq!(
+            OverrideSource::Env("DISC_SEQUENTIAL".into())
+                .badge()
+                .as_deref(),
+            Some("Set by environment")
+        );
+        assert_eq!(
+            OverrideSource::ConfigFile("titles.tsv".into())
+                .badge()
+                .as_deref(),
+            Some("Set by config file")
+        );
         assert_eq!(OverrideSource::Gui.badge(), None);
-        let t = tooltip_lines("DISC_SEQUENTIAL", &OverrideSource::Env("DISC_SEQUENTIAL".into()));
-        assert_eq!(t, vec!["Can be set by: DISC_SEQUENTIAL".to_string(), "Set by environment: DISC_SEQUENTIAL".to_string()]);
+        let t = tooltip_lines(
+            "DISC_SEQUENTIAL",
+            &OverrideSource::Env("DISC_SEQUENTIAL".into()),
+        );
+        assert_eq!(
+            t,
+            vec![
+                "Can be set by: DISC_SEQUENTIAL".to_string(),
+                "Set by environment: DISC_SEQUENTIAL".to_string()
+            ]
+        );
         let t = tooltip_lines("--cpu", &OverrideSource::Default);
         assert_eq!(t, vec!["Can be set by: --cpu".to_string()]);
     }
@@ -2271,9 +2478,16 @@ mod tests {
     }
 
     const ALIAS_ENV: &[&str] = &[
-        "DISC_PLANNER", "DISC_RLLM", "DISC_PLANNER_HOME", "DISC_RLLM_HOME",
-        "DISC_VIDEO_ENGINE", "DISC_FFMPEG", "DISC_PLAYBACK_ENGINE", "DISC_VLC",
-        "DISC_MEDIA_PROBE", "DISC_FFPROBE",
+        "DISC_PLANNER",
+        "DISC_RLLM",
+        "DISC_PLANNER_HOME",
+        "DISC_RLLM_HOME",
+        "DISC_VIDEO_ENGINE",
+        "DISC_FFMPEG",
+        "DISC_PLAYBACK_ENGINE",
+        "DISC_VLC",
+        "DISC_MEDIA_PROBE",
+        "DISC_FFPROBE",
     ];
 
     #[test]
@@ -2329,7 +2543,10 @@ mod tests {
         assert_eq!(resolve_planner_home(&extra).value, "neutral-home");
         assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "neutral-video");
         assert_eq!(resolve_engine("DISC_VLC", &extra).value, "neutral-play");
-        assert_eq!(resolve_engine("DISC_FFPROBE", &extra).value, "neutral-probe");
+        assert_eq!(
+            resolve_engine("DISC_FFPROBE", &extra).value,
+            "neutral-probe"
+        );
         // Code that still reads the legacy name sees the neutral value after startup mapping.
         apply_env_aliases();
         assert_eq!(env::var("DISC_RLLM").unwrap(), "neutral-runner");
@@ -2350,11 +2567,20 @@ mod tests {
         fs::write(tmp.join("queen.peer"), "legacy").unwrap();
         let legacy = resolve_planner_peer(&tmp, &extra);
         assert_eq!(legacy.value, tmp.join("queen.peer").display().to_string());
-        assert_eq!(legacy.source, OverrideSource::ConfigFile("queen.peer".into()));
+        assert_eq!(
+            legacy.source,
+            OverrideSource::ConfigFile("queen.peer".into())
+        );
         fs::write(tmp.join("planner.peer"), "neutral").unwrap();
         let neutral = resolve_planner_peer(&tmp, &extra);
-        assert_eq!(neutral.value, tmp.join("planner.peer").display().to_string());
-        assert_eq!(neutral.source, OverrideSource::ConfigFile("planner.peer".into()));
+        assert_eq!(
+            neutral.value,
+            tmp.join("planner.peer").display().to_string()
+        );
+        assert_eq!(
+            neutral.source,
+            OverrideSource::ConfigFile("planner.peer".into())
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2381,7 +2607,10 @@ mod tests {
     #[test]
     fn tooltip_shows_neutral_by_default_and_legacy_only_when_in_use() {
         let ui = include_str!("overrides_ui.rs");
-        let defaults: Vec<&str> = ui.lines().filter(|l| l.contains("tooltip_lines(")).collect();
+        let defaults: Vec<&str> = ui
+            .lines()
+            .filter(|l| l.contains("tooltip_lines("))
+            .collect();
         assert!(defaults.len() >= 20);
         for line in &defaults {
             let lower = line.to_lowercase();
@@ -2407,7 +2636,10 @@ mod tests {
 
     #[test]
     fn engines_txt_neutral_key_wins_and_legacy_key_still_works() {
-        let legacy_only: Vec<String> = vec!["DISC_VLC=C:\\legacy\\reader.exe".into(), "DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
+        let legacy_only: Vec<String> = vec![
+            "DISC_VLC=C:\\legacy\\reader.exe".into(),
+            "DISC_FFMPEG=C:\\legacy\\enc.exe".into(),
+        ];
         let both: Vec<String> = vec![
             "DISC_VLC=C:\\legacy\\reader.exe".into(),
             "DISC_PLAYBACK_ENGINE=C:\\neutral\\reader.exe".into(),
@@ -2415,11 +2647,29 @@ mod tests {
             "DISC_VIDEO_ENGINE=C:\\neutral\\enc.exe".into(),
             "DISC_MEDIA_PROBE=C:\\neutral\\probe.exe".into(),
         ];
-        assert_eq!(engines_alias_value(&legacy_only, "DISC_VLC"), Some(("DISC_VLC", "C:\\legacy\\reader.exe".to_string())));
-        assert_eq!(engines_alias_value(&legacy_only, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
-        assert_eq!(engines_alias_value(&both, "DISC_VLC"), Some(("DISC_PLAYBACK_ENGINE", "C:\\neutral\\reader.exe".to_string())));
-        assert_eq!(engines_alias_value(&both, "DISC_FFMPEG"), Some(("DISC_VIDEO_ENGINE", "C:\\neutral\\enc.exe".to_string())));
-        assert_eq!(engines_alias_value(&both, "DISC_FFPROBE"), Some(("DISC_MEDIA_PROBE", "C:\\neutral\\probe.exe".to_string())));
+        assert_eq!(
+            engines_alias_value(&legacy_only, "DISC_VLC"),
+            Some(("DISC_VLC", "C:\\legacy\\reader.exe".to_string()))
+        );
+        assert_eq!(
+            engines_alias_value(&legacy_only, "DISC_FFMPEG"),
+            Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string()))
+        );
+        assert_eq!(
+            engines_alias_value(&both, "DISC_VLC"),
+            Some((
+                "DISC_PLAYBACK_ENGINE",
+                "C:\\neutral\\reader.exe".to_string()
+            ))
+        );
+        assert_eq!(
+            engines_alias_value(&both, "DISC_FFMPEG"),
+            Some(("DISC_VIDEO_ENGINE", "C:\\neutral\\enc.exe".to_string()))
+        );
+        assert_eq!(
+            engines_alias_value(&both, "DISC_FFPROBE"),
+            Some(("DISC_MEDIA_PROBE", "C:\\neutral\\probe.exe".to_string()))
+        );
         assert_eq!(engines_alias_value(&legacy_only, "DISC_FFPROBE"), None);
     }
 
@@ -2459,13 +2709,25 @@ mod tests {
 
         // Peel layers back off in reverse order.
         clear_cli_overrides();
-        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Env("DISC_TITLES_TSV".into()));
+        assert_eq!(
+            resolve_titles_tsv(&data.path, &gui).source,
+            OverrideSource::Env("DISC_TITLES_TSV".into())
+        );
         env::remove_var("DISC_TITLES_TSV");
-        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::ConfigFile("titles.tsv".into()));
+        assert_eq!(
+            resolve_titles_tsv(&data.path, &gui).source,
+            OverrideSource::ConfigFile("titles.tsv".into())
+        );
         fs::remove_file(&default_titles).unwrap();
-        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Gui);
+        assert_eq!(
+            resolve_titles_tsv(&data.path, &gui).source,
+            OverrideSource::Gui
+        );
         gui.titles_tsv.clear();
-        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Default);
+        assert_eq!(
+            resolve_titles_tsv(&data.path, &gui).source,
+            OverrideSource::Default
+        );
 
         // Bool setting: sequential processing. It has no config-file layer; its saved
         // Advanced value (the settings file) is the GUI layer.
@@ -2479,14 +2741,23 @@ mod tests {
 
         env::set_var("DISC_SEQUENTIAL", "false");
         let r = resolve_sequential(&gui);
-        assert_eq!((r.value, r.source), (false, OverrideSource::Env("DISC_SEQUENTIAL".into())));
+        assert_eq!(
+            (r.value, r.source),
+            (false, OverrideSource::Env("DISC_SEQUENTIAL".into()))
+        );
 
         set_cli_override("sequential", "--sequential", "true");
         let r = resolve_sequential(&gui);
-        assert_eq!((r.value, r.source), (true, OverrideSource::Cli("--sequential".into())));
+        assert_eq!(
+            (r.value, r.source),
+            (true, OverrideSource::Cli("--sequential".into()))
+        );
 
         clear_cli_overrides();
-        assert_eq!(resolve_sequential(&gui).source, OverrideSource::Env("DISC_SEQUENTIAL".into()));
+        assert_eq!(
+            resolve_sequential(&gui).source,
+            OverrideSource::Env("DISC_SEQUENTIAL".into())
+        );
         env::remove_var("DISC_SEQUENTIAL");
         assert_eq!(resolve_sequential(&gui).source, OverrideSource::Gui);
         gui.sequential = false;
@@ -2546,11 +2817,17 @@ mod tests {
         ex.parallel_encodes = Some(8);
         let r = resolve_parallel_encodes(&ex);
         assert_eq!(r.value, 6);
-        assert_eq!(r.source, OverrideSource::Env("DISC_PARALLEL_ENCODES".to_owned()));
+        assert_eq!(
+            r.source,
+            OverrideSource::Env("DISC_PARALLEL_ENCODES".to_owned())
+        );
         set_cli_override("parallel_encodes", "--parallel-encodes", "3");
         let r = resolve_parallel_encodes(&ex);
         assert_eq!(r.value, 3);
-        assert_eq!(r.source, OverrideSource::Cli("--parallel-encodes".to_owned()));
+        assert_eq!(
+            r.source,
+            OverrideSource::Cli("--parallel-encodes".to_owned())
+        );
         clear_cli_overrides();
     }
 
@@ -2582,11 +2859,17 @@ mod tests {
         ex.threads = Some(64);
         let r = resolve_compute_threads(&ex);
         assert_eq!(r.value, 4);
-        assert_eq!(r.source, OverrideSource::Env("DISC_COMPUTE_THREADS".to_owned()));
+        assert_eq!(
+            r.source,
+            OverrideSource::Env("DISC_COMPUTE_THREADS".to_owned())
+        );
         set_cli_override("compute_threads", "--compute-threads", "2");
         let r = resolve_compute_threads(&ex);
         assert_eq!(r.value, 2);
-        assert_eq!(r.source, OverrideSource::Cli("--compute-threads".to_owned()));
+        assert_eq!(
+            r.source,
+            OverrideSource::Cli("--compute-threads".to_owned())
+        );
         clear_cli_overrides();
     }
 
@@ -2705,7 +2988,10 @@ mod tests {
 
 /// Read per-operation overrides at dispatch time, including for a live server.
 pub fn studio_environment(key: &str) -> Result<Option<(String, String)>, String> {
-    let variable = format!("DISC_LIBRARY_{}", key.replace('.', "_").to_ascii_uppercase());
+    let variable = format!(
+        "DISC_LIBRARY_{}",
+        key.replace('.', "_").to_ascii_uppercase()
+    );
     match std::env::var(&variable) {
         Ok(raw) => Ok(Some((variable, raw))),
         Err(std::env::VarError::NotPresent) => Ok(None),

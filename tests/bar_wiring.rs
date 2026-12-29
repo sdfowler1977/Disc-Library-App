@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
-#[path = "../src/media_pipeline/mpeg2.rs"]
-pub mod mpeg2;
 #[path = "../src/media_pipeline/aac_lc.rs"]
 mod aac_lc;
+#[path = "../src/media_pipeline/mpeg2.rs"]
+pub mod mpeg2;
 #[path = "../src/media_pipeline/aac.rs"]
 mod product_aac;
 mod media_pipeline {
@@ -60,53 +60,76 @@ fn wave(path: &Path) {
     }
     fs::write(path, data).unwrap();
 }
-fn mp4_samples(bytes: &[u8]) -> (u64,u64,u64,Vec<Vec<u8>>) {
-    fn boxes(data: &[u8]) -> Vec<(&[u8;4],&[u8])> {
-        let mut result=Vec::new(); let mut at=0;
-        while at<data.len() {
-            assert!(data.len()-at>=8);
-            let size=u32::from_be_bytes(data[at..at+4].try_into().unwrap()) as usize;
-            assert!(size>=8 && size<=data.len()-at);
-            result.push((data[at+4..at+8].try_into().unwrap(),&data[at+8..at+size]));
-            at+=size;
+fn mp4_samples(bytes: &[u8]) -> (u64, u64, u64, Vec<Vec<u8>>) {
+    fn boxes(data: &[u8]) -> Vec<(&[u8; 4], &[u8])> {
+        let mut result = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            assert!(data.len() - at >= 8);
+            let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            assert!(size >= 8 && size <= data.len() - at);
+            result.push((
+                data[at + 4..at + 8].try_into().unwrap(),
+                &data[at + 8..at + size],
+            ));
+            at += size;
         }
-        assert_eq!(at,data.len()); result
+        assert_eq!(at, data.len());
+        result
     }
-    fn one<'a>(data: &'a [u8],name: &[u8;4]) -> &'a [u8] {
-        boxes(data).into_iter().find(|(kind,_)|*kind==name).unwrap().1
+    fn one<'a>(data: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
+        boxes(data)
+            .into_iter()
+            .find(|(kind, _)| *kind == name)
+            .unwrap()
+            .1
     }
-    let top=boxes(bytes);
-    assert_eq!(*top[0].0,*b"ftyp");
-    let moov=one(bytes,b"moov");
-    let media=one(bytes,b"mdat");
-    let tracks=boxes(moov).into_iter().filter(|(kind,_)|*kind==b"trak").map(|(_,body)|body).collect::<Vec<_>>();
-    assert_eq!(tracks.len(),2);
-    let mut count=0u64; let mut encoded=0u64; let mut audio=0u64; let mut video_bytes=0usize; let mut audio_sizes=Vec::new();
-    for (index,track) in tracks.iter().enumerate() {
-        let sizes=one(one(one(track,b"mdia"),b"minf"),b"stbl");
-        let table=one(sizes,b"stsz");
-        assert!(table.len()>=12);
-        let samples=u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
-        assert_eq!(table.len(),12+4*samples);
-        assert!(samples>0);
-        count+=samples as u64;
-        if index==1 { audio=samples as u64; }
+    let top = boxes(bytes);
+    assert_eq!(*top[0].0, *b"ftyp");
+    let moov = one(bytes, b"moov");
+    let media = one(bytes, b"mdat");
+    let tracks = boxes(moov)
+        .into_iter()
+        .filter(|(kind, _)| *kind == b"trak")
+        .map(|(_, body)| body)
+        .collect::<Vec<_>>();
+    assert_eq!(tracks.len(), 2);
+    let mut count = 0u64;
+    let mut encoded = 0u64;
+    let mut audio = 0u64;
+    let mut video_bytes = 0usize;
+    let mut audio_sizes = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        let sizes = one(one(one(track, b"mdia"), b"minf"), b"stbl");
+        let table = one(sizes, b"stsz");
+        assert!(table.len() >= 12);
+        let samples = u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
+        assert_eq!(table.len(), 12 + 4 * samples);
+        assert!(samples > 0);
+        count += samples as u64;
+        if index == 1 {
+            audio = samples as u64;
+        }
         for size in table[12..].chunks_exact(4) {
-            let size=u32::from_be_bytes(size.try_into().unwrap());
-            assert!(size>0);
-            encoded+=u64::from(size);
-            if index==0 { video_bytes+=size as usize; } else { audio_sizes.push(size as usize); }
+            let size = u32::from_be_bytes(size.try_into().unwrap());
+            assert!(size > 0);
+            encoded += u64::from(size);
+            if index == 0 {
+                video_bytes += size as usize;
+            } else {
+                audio_sizes.push(size as usize);
+            }
         }
     }
-    assert_eq!(encoded,media.len() as u64);
-    let mut at=video_bytes;
-    let mut frames=Vec::new();
+    assert_eq!(encoded, media.len() as u64);
+    let mut at = video_bytes;
+    let mut frames = Vec::new();
     for size in audio_sizes {
-        frames.push(media[at..at+size].to_vec());
-        at+=size;
+        frames.push(media[at..at + size].to_vec());
+        at += size;
     }
-    assert_eq!(at,media.len());
-    (count,audio,encoded,frames)
+    assert_eq!(at, media.len());
+    (count, audio, encoded, frames)
 }
 fn ppm(path: &Path) {
     fs::write(
@@ -506,15 +529,22 @@ fn commands_and_served_operations_share_settings_and_results() {
         if name == "audio_loudness" {
             // The output meter must describe the exact floating-point WAV
             // samples that a subsequent operation reads back.
-            let measured = cli(&dir, &[
-                "--audio-loudness",
-                &json!({"source": served_path, "output": dir.join("measured.wav"),
-                    "dialogue": false, "limit": false}).to_string(),
-            ]);
+            let measured = cli(
+                &dir,
+                &[
+                    "--audio-loudness",
+                    &json!({"source": served_path, "output": dir.join("measured.wav"),
+                    "dialogue": false, "limit": false})
+                    .to_string(),
+                ],
+            );
             let detail = &measured["detail"];
             assert!(detail["true_peak_before_dbtp"].is_number());
             assert!(detail["measured_lufs"].is_number());
-            assert_eq!(detail["true_peak_before_dbtp"], output["detail"]["true_peak_after_dbtp"]);
+            assert_eq!(
+                detail["true_peak_before_dbtp"],
+                output["detail"]["true_peak_after_dbtp"]
+            );
             assert_eq!(detail["measured_lufs"], output["detail"]["output_lufs"]);
         }
     }
@@ -560,16 +590,31 @@ fn commands_and_served_operations_share_settings_and_results() {
         );
         assert!(receipt["byte_count"].as_u64().unwrap_or(0) > 0, "{reply}");
         let saved = fs::read(receipt["saved"].as_str().unwrap()).unwrap();
-        assert_eq!(receipt["format"],"mp4");
-        assert_eq!(receipt["audio_encoding"],"aac");
-        assert_eq!(Path::new(receipt["saved"].as_str().unwrap()).extension().and_then(|s|s.to_str()),Some("mp4"));
-        let (packets,audio,bytes,frames)=mp4_samples(&saved);
-        assert_eq!(packets,receipt["packet_count"].as_u64().unwrap());
-        assert_eq!(audio,receipt["audio_packet_count"].as_u64().unwrap());
-        assert_eq!(bytes,receipt["byte_count"].as_u64().unwrap());
-        let decoded=aac_lc::decode_audio(&frames,receipt["audio_channels"].as_u64().unwrap() as usize).unwrap();
-        assert!(decoded.iter().any(|sample|sample.abs()>0.0),"the encoded soundtrack is audible");
-        assert_eq!(receipt["duration_ms"],if seconds==2 { 2000 } else { 3000 });
+        assert_eq!(receipt["format"], "mp4");
+        assert_eq!(receipt["audio_encoding"], "aac");
+        assert_eq!(
+            Path::new(receipt["saved"].as_str().unwrap())
+                .extension()
+                .and_then(|s| s.to_str()),
+            Some("mp4")
+        );
+        let (packets, audio, bytes, frames) = mp4_samples(&saved);
+        assert_eq!(packets, receipt["packet_count"].as_u64().unwrap());
+        assert_eq!(audio, receipt["audio_packet_count"].as_u64().unwrap());
+        assert_eq!(bytes, receipt["byte_count"].as_u64().unwrap());
+        let decoded = aac_lc::decode_audio(
+            &frames,
+            receipt["audio_channels"].as_u64().unwrap() as usize,
+        )
+        .unwrap();
+        assert!(
+            decoded.iter().any(|sample| sample.abs() > 0.0),
+            "the encoded soundtrack is audible"
+        );
+        assert_eq!(
+            receipt["duration_ms"],
+            if seconds == 2 { 2000 } else { 3000 }
+        );
     }
     for gain in ["40", "-100"] {
         let result = call("audio_gain", json!({"track":1,"gain_db":gain}));

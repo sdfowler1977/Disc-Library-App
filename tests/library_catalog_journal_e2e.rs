@@ -197,7 +197,8 @@ fn library_tree(library: &Path) -> Vec<(&'static str, Vec<u8>)> {
     for (relative, bytes) in &files {
         let path = library.join(relative);
         fs::create_dir_all(path.parent().expect("every file has a folder")).unwrap();
-        fs::write(&path, bytes).unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
+        fs::write(&path, bytes)
+            .unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
     }
     files
 }
@@ -211,22 +212,18 @@ fn read_bytes(path: &Path) -> Vec<u8> {
 }
 
 fn texts(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .map(|item| item.as_str().unwrap_or_default().to_owned())
-                .collect()
-        })
+    value.as_array().map_or_else(Vec::new, |items| {
+        items
+            .iter()
+            .map(|item| item.as_str().unwrap_or_default().to_owned())
+            .collect()
+    })
 }
 
 fn numbers(value: &Value) -> Vec<u64> {
-    value
-        .as_array()
-        .map_or_else(Vec::new, |items| {
-            items.iter().filter_map(Value::as_u64).collect()
-        })
+    value.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(Value::as_u64).collect()
+    })
 }
 
 fn title<'a>(result: &'a Value, wanted: &str) -> &'a Value {
@@ -265,7 +262,10 @@ fn the_scan_catalogues_real_files_titles_seasons_and_content_duplicates() {
 
     // The state file is a real file in the configured folder. A scan makes
     // no save job, so the journal is not created by a scan alone.
-    assert!(scratch.state_path().is_file(), "the catalog state is on disk");
+    assert!(
+        scratch.state_path().is_file(),
+        "the catalog state is on disk"
+    );
     assert!(
         !scratch.journal_path().exists(),
         "a scan writes no save journal record"
@@ -364,9 +364,8 @@ fn the_scan_catalogues_real_files_titles_seasons_and_content_duplicates() {
 
     // The reported digests are the SHA-256 of the bytes the test wrote.
     // The state file holds the catalog entries as one list of records.
-    let state: Value =
-        serde_json::from_str(&fs::read_to_string(scratch.state_path()).unwrap())
-            .expect("the catalog state parses");
+    let state: Value = serde_json::from_str(&fs::read_to_string(scratch.state_path()).unwrap())
+        .expect("the catalog state parses");
     let entries = state["entries"]
         .as_array()
         .expect("the state holds the entry list");
@@ -414,13 +413,13 @@ fn a_save_is_staged_verified_and_committed_and_the_journal_proves_it() {
 
     let landed = scratch.destination.join("Holder.2024.mp4");
     assert_eq!(saved["action"], "save");
-    assert_eq!(saved["source"], source(&scratch.library, "Movies/Holder.2024.mp4"));
+    assert_eq!(
+        saved["source"],
+        source(&scratch.library, "Movies/Holder.2024.mp4")
+    );
     assert_eq!(saved["destination"], landed.display().to_string());
     assert_eq!(saved["size"], 2048);
-    assert_eq!(
-        saved["digest"],
-        digest_of(&media_bytes("HOLDER-ONE", 2048))
-    );
+    assert_eq!(saved["digest"], digest_of(&media_bytes("HOLDER-ONE", 2048)));
     assert_eq!(
         saved["journal"].as_array().map_or(0, Vec::len),
         4,
@@ -452,11 +451,9 @@ fn a_save_is_staged_verified_and_committed_and_the_journal_proves_it() {
         assert!(record["at_ns"].as_u64().unwrap() > 0);
     }
     assert!(
-        journal[1]["staging"]
-            .as_str()
-            .is_some_and(|path| path.starts_with(
-                scratch.staging_dir().display().to_string().as_str()
-            )),
+        journal[1]["staging"].as_str().is_some_and(
+            |path| path.starts_with(scratch.staging_dir().display().to_string().as_str())
+        ),
         "the staged bytes sat inside the destination root"
     );
     let staging_name = Path::new(journal[1]["staging"].as_str().unwrap())
@@ -515,7 +512,10 @@ fn a_save_is_staged_verified_and_committed_and_the_journal_proves_it() {
 
     // The status action reports the journal the destination proved.
     let status = scratch.operation(json!({ "action": "status" }));
-    assert_eq!(status["catalog_dir"], scratch.catalog_dir().display().to_string());
+    assert_eq!(
+        status["catalog_dir"],
+        scratch.catalog_dir().display().to_string()
+    );
     assert_eq!(status["jobs"], 4);
     assert_eq!(status["job_states"]["committed"], 1);
     assert_eq!(status["journal"].as_array().map_or(0, Vec::len), 4);
@@ -557,9 +557,7 @@ fn recovery_resumes_an_interrupted_save_and_cuts_a_torn_journal_record() {
         .iter()
         .find(|(path, _)| path.ends_with("North.S01E02.mkv"))
         .expect("the episode is in the library");
-    let interrupted_staging = scratch
-        .staging_dir()
-        .join("interrupted-1.part");
+    let interrupted_staging = scratch.staging_dir().join("interrupted-1.part");
     fs::create_dir_all(scratch.staging_dir()).unwrap();
     fs::write(&interrupted_staging, &interrupted_source.1).unwrap();
     let interrupted_destination = scratch.destination.join("North.S01E02.mkv");
@@ -645,10 +643,7 @@ fn recovery_resumes_an_interrupted_save_and_cuts_a_torn_journal_record() {
         file.write_all(torn_record.as_bytes()).unwrap();
     }
     let torn = fs::read_to_string(scratch.journal_path()).unwrap();
-    assert!(
-        !torn.ends_with('\n'),
-        "the journal really ends mid-record"
-    );
+    assert!(!torn.ends_with('\n'), "the journal really ends mid-record");
 
     let recovered = scratch.operation(json!({ "action": "recover" }));
     let jobs = recovered["jobs"].as_array().expect("the recovery report");
@@ -669,8 +664,7 @@ fn recovery_resumes_an_interrupted_save_and_cuts_a_torn_journal_record() {
     assert_eq!(action_of("interrupted-2"), "Resume");
     assert_eq!(action_of("interrupted-3"), "Lost");
     assert!(
-        jobs.iter()
-            .all(|row| row["job"].as_str() != Some("torn-1")),
+        jobs.iter().all(|row| row["job"].as_str() != Some("torn-1")),
         "the torn record was cut before recovery ran"
     );
 
@@ -775,10 +769,13 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
         );
     }
 
-    let scanned = server.call(OPERATION, json!({
-        "action": "scan",
-        "root": scratch.library.display().to_string(),
-    }));
+    let scanned = server.call(
+        OPERATION,
+        json!({
+            "action": "scan",
+            "root": scratch.library.display().to_string(),
+        }),
+    );
     assert_eq!(scanned["scan"]["added"], 7);
     assert_eq!(scanned["catalog"]["entries"], 7);
     assert_eq!(
@@ -788,11 +785,14 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
         2
     );
 
-    let saved = server.call(OPERATION, json!({
-        "action": "save",
-        "source": source(&scratch.library, "Shows/North/Season 01/North.S01E01.mkv"),
-        "destination": scratch.destination.display().to_string(),
-    }));
+    let saved = server.call(
+        OPERATION,
+        json!({
+            "action": "save",
+            "source": source(&scratch.library, "Shows/North/Season 01/North.S01E01.mkv"),
+            "destination": scratch.destination.display().to_string(),
+        }),
+    );
     let landed = scratch.destination.join("North.S01E01.mkv");
     assert!(landed.is_file(), "the served save landed");
     assert_eq!(
@@ -832,13 +832,19 @@ fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
     library_tree(&scratch.library);
     let mut server = LiveServer::start(&scratch.data);
 
-    let scanned = server.call(OPERATION, json!({
-        "action": "scan",
-        "root": scratch.library.display().to_string(),
-        "digest": false,
-    }));
+    let scanned = server.call(
+        OPERATION,
+        json!({
+            "action": "scan",
+            "root": scratch.library.display().to_string(),
+            "digest": false,
+        }),
+    );
     assert_eq!(scanned["scan"]["added"], 7);
-    assert_eq!(scanned["scan"]["digests_taken"], 0, "the served scan honoured digest:false over the saved default");
+    assert_eq!(
+        scanned["scan"]["digests_taken"], 0,
+        "the served scan honoured digest:false over the saved default"
+    );
 
     // The command line reaches the same module through the same allowlist.
     let again = scratch.operation(json!({
@@ -847,7 +853,10 @@ fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
         "digest": false,
     }));
     assert_eq!(again["scan"]["added"], 0);
-    assert_eq!(again["scan"]["digests_taken"], 0, "the command line scan honoured digest:false");
+    assert_eq!(
+        again["scan"]["digests_taken"], 0,
+        "the command line scan honoured digest:false"
+    );
 
     // Explicit null inherits the saved default (digest_content = true) on every surface.
     let cli_null = scratch.operation(json!({
@@ -855,7 +864,10 @@ fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
         "root": scratch.library.display().to_string(),
         "digest": null,
     }));
-    assert_eq!(cli_null["scan"]["digests_taken"], 7, "CLI scan with digest:null inherits saved default");
+    assert_eq!(
+        cli_null["scan"]["digests_taken"], 7,
+        "CLI scan with digest:null inherits saved default"
+    );
 
     // Non-boolean, non-null digest values must be rejected identically on CLI,
     // direct MCP, MCP object envelope, and MCP JSON-string envelope (P1-4 parity).
@@ -961,7 +973,9 @@ impl LiveServer {
 
     fn request(&self, method: &str, params: Value) -> Value {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the port answers");
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1020,10 +1034,7 @@ impl LiveServer {
     }
 
     fn call_direct(&self, tool: &str, arguments: Value) -> Value {
-        let response = self.request(
-            "tools/call",
-            json!({"name": tool, "arguments": arguments}),
-        );
+        let response = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
         assert!(
             response["result"]["isError"] != true,
             "the direct served call was refused: {response}"
@@ -1032,10 +1043,7 @@ impl LiveServer {
     }
 
     fn call_error(&self, tool: &str, arguments: Value) -> Value {
-        let response = self.request(
-            "tools/call",
-            json!({"name": tool, "arguments": arguments}),
-        );
+        let response = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_eq!(
             response["result"]["isError"],
             json!(true),
@@ -1113,13 +1121,19 @@ fn strict_fields_readonly_dirs_midfile_corruption_and_missing_file_report_e2e() 
     assert!(!absent_dir.exists());
     let st = scratch.operation(json!({"action": "status"}));
     assert_eq!(st["catalog"]["entries"], 0);
-    assert!(!scratch.catalog_dir().exists(), "CLI status created default catalog_dir");
+    assert!(
+        !scratch.catalog_dir().exists(),
+        "CLI status created default catalog_dir"
+    );
     let rep = scratch.operation(json!({
         "action": "report",
         "directory": absent_dir.display().to_string(),
     }));
     assert_eq!(rep["catalog"]["entries"], 0);
-    assert!(!absent_dir.exists(), "CLI report created explicit absent directory");
+    assert!(
+        !absent_dir.exists(),
+        "CLI report created explicit absent directory"
+    );
 
     // 2. Strict JSON field allowlist and wrong-type directory fail on CLI (rc != 0).
     for bad in [
@@ -1149,7 +1163,10 @@ fn strict_fields_readonly_dirs_midfile_corruption_and_missing_file_report_e2e() 
     let rep = scratch.operation(json!({"action": "report"}));
     assert_eq!(rep["catalog"]["missing"], 1);
     let holder_title = title(&rep, "Holder 2024");
-    assert_eq!(holder_title["missing"], true, "deleted title must be marked missing: {holder_title}");
+    assert_eq!(
+        holder_title["missing"], true,
+        "deleted title must be marked missing: {holder_title}"
+    );
     assert_eq!(holder_title["present"], false);
     assert_eq!(holder_title["status"], "missing");
     assert_eq!(holder_title["files"].as_array().unwrap().len(), 0);
@@ -1162,7 +1179,12 @@ fn strict_fields_readonly_dirs_midfile_corruption_and_missing_file_report_e2e() 
         "destination": scratch.destination.display().to_string(),
     }));
     let trailing_dest = scratch.destination.join("North.S01E02.mkv");
-    let trailing_bytes = fs::read(scratch.library.join("Shows/North/Season 01/North.S01E02.mkv")).unwrap();
+    let trailing_bytes = fs::read(
+        scratch
+            .library
+            .join("Shows/North/Season 01/North.S01E02.mkv"),
+    )
+    .unwrap();
     fs::write(&trailing_dest, &trailing_bytes).unwrap();
     {
         let mut f = fs::OpenOptions::new()
@@ -1183,17 +1205,27 @@ fn strict_fields_readonly_dirs_midfile_corruption_and_missing_file_report_e2e() 
         "note": null,
     }));
     let st_corrupt = scratch.operation(json!({"action": "status"}));
-    assert_eq!(st_corrupt["journal_integrity"]["state"], "mid_file_corruption");
-    assert_eq!(st_corrupt["jobs"], 5, "all 4 + 1 trailing valid records preserved");
+    assert_eq!(
+        st_corrupt["journal_integrity"]["state"],
+        "mid_file_corruption"
+    );
+    assert_eq!(
+        st_corrupt["jobs"], 5,
+        "all 4 + 1 trailing valid records preserved"
+    );
     let rec = scratch.operation(json!({"action": "recover"}));
     assert_eq!(rec["journal_integrity"]["state"], "quarantined");
     let jobs = rec["jobs"].as_array().unwrap();
     assert!(
-        jobs.iter().any(|j| j["job"] == "trailing-committed-job" && j["action"] == "Confirmed"),
+        jobs.iter()
+            .any(|j| j["job"] == "trailing-committed-job" && j["action"] == "Confirmed"),
         "trailing committed job must not be truncated: {rec}"
     );
     assert!(
-        scratch.catalog_dir().join("journal.quarantine.jsonl").is_file(),
+        scratch
+            .catalog_dir()
+            .join("journal.quarantine.jsonl")
+            .is_file(),
         "corrupt line quarantined"
     );
     assert_eq!(first_save["action"], "save");
@@ -1443,7 +1475,10 @@ fn mcp_settings_set_validates_library_catalog_operation_defaults_without_poisoni
     let alt_cli = scratch.operation(json!({"action": "status"}));
     assert_eq!(alt_cli["catalog_dir"], alt_dir.display().to_string());
     assert_eq!(alt_cli["catalog"]["entries"], 0);
-    assert!(!alt_dir.exists(), "read-only status must not create alt-catalog");
+    assert!(
+        !alt_dir.exists(),
+        "read-only status must not create alt-catalog"
+    );
 
     let alt_mcp = server.call_direct(OPERATION, json!({"action": "status"}));
     assert_eq!(alt_mcp["catalog_dir"], alt_dir.display().to_string());
@@ -1451,7 +1486,10 @@ fn mcp_settings_set_validates_library_catalog_operation_defaults_without_poisoni
     for bad_dir in [json!(null), json!(""), json!("   ")] {
         scratch.operation_error(json!({"action": "status", "directory": bad_dir}));
         server.call_error(OPERATION, json!({"action": "status", "directory": bad_dir}));
-        server.call_error(OPERATION, json!({"input": {"action": "status", "directory": bad_dir}}));
+        server.call_error(
+            OPERATION,
+            json!({"input": {"action": "status", "directory": bad_dir}}),
+        );
         server.call_error(
             OPERATION,
             json!({"input": json!({"action": "status", "directory": bad_dir}).to_string()}),

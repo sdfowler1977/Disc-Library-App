@@ -249,12 +249,19 @@ impl Surface {
         if width == 0 || height == 0 {
             return Err("motion_graphics: a picture must carry at least one pixel".to_string());
         }
-        let count = (width as usize).checked_mul(height as usize)
+        let count = (width as usize)
+            .checked_mul(height as usize)
             .ok_or("motion_graphics: pixel count overflow")?;
         let mut pixels = Vec::new();
-        pixels.try_reserve_exact(count).map_err(|e| format!("motion_graphics: surface allocation: {e}"))?;
+        pixels
+            .try_reserve_exact(count)
+            .map_err(|e| format!("motion_graphics: surface allocation: {e}"))?;
         pixels.resize(count, Pixel::default());
-        Ok(Surface { width, height, pixels })
+        Ok(Surface {
+            width,
+            height,
+            pixels,
+        })
     }
 
     /// The width of the picture in pixels.

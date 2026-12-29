@@ -12,13 +12,14 @@
 #[path = "../src/studio_compositor.rs"]
 mod studio_compositor;
 
-use studio_compositor::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use studio_compositor::*;
 
 /// A frame of the given size holding the given pixels.
 fn frame_of(width: u32, height: u32, pixels: &[u8]) -> Frame {
-    Frame::from_rgba(width, height, pixels.to_vec()).expect("the frame holds the pixels it was given")
+    Frame::from_rgba(width, height, pixels.to_vec())
+        .expect("the frame holds the pixels it was given")
 }
 
 /// A frame of the given size in one colour.
@@ -75,7 +76,12 @@ fn the_compositor_draws_the_layers_over_the_canvas() {
         SourceKind::Color,
         SourceContent::Color(Rgb::new(0.0, 0.0, 1.0)),
     ));
-    let mut camera = Source::new("camera", "Camera", SourceKind::Camera, SourceContent::External);
+    let mut camera = Source::new(
+        "camera",
+        "Camera",
+        SourceKind::Camera,
+        SourceContent::External,
+    );
     camera.transform = Transform {
         position: Vec2::new(2.0, 1.0),
         scale: Vec2::new(1.0, 1.0),
@@ -206,7 +212,12 @@ fn the_chroma_key_cuts_the_backdrop_out_of_the_picture() {
         SourceKind::Color,
         SourceContent::Color(Rgb::new(0.0, 0.0, 1.0)),
     ));
-    let mut camera = Source::new("camera", "Camera", SourceKind::Camera, SourceContent::External);
+    let mut camera = Source::new(
+        "camera",
+        "Camera",
+        SourceKind::Camera,
+        SourceContent::External,
+    );
     camera.filters.push(key);
     scene.add_source(camera);
     compositor.add_scene(scene);
@@ -361,7 +372,10 @@ fn the_lookup_table_maps_the_pixels_through_the_cube() {
 
     let text = cube.to_cube_text();
     let parsed = Lut3d::parse_cube(&text).expect("the cube file parses");
-    assert_eq!(parsed, cube, "the cube file holds the cube it was written from");
+    assert_eq!(
+        parsed, cube,
+        "the cube file holds the cube it was written from"
+    );
 
     let broken = Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n").expect_err("a short cube is refused");
     assert!(
@@ -377,8 +391,8 @@ fn the_crop_the_border_the_sharpen_and_the_size_change_the_picture() {
         4,
         2,
         &[
-            10, 0, 0, 255, 11, 0, 0, 255, 12, 0, 0, 255, 13, 0, 0, 255, 20, 0, 0, 255, 21, 0, 0, 255,
-            22, 0, 0, 255, 23, 0, 0, 255,
+            10, 0, 0, 255, 11, 0, 0, 255, 12, 0, 0, 255, 13, 0, 0, 255, 20, 0, 0, 255, 21, 0, 0,
+            255, 22, 0, 0, 255, 23, 0, 0, 255,
         ],
     );
     apply_filters(
@@ -390,9 +404,19 @@ fn the_crop_the_border_the_sharpen_and_the_size_change_the_picture() {
         }],
     )
     .expect("the crop applies");
-    assert_eq!(picture.width, 2, "the crop takes the picture down to its rectangle");
-    assert_eq!(picture.height, 2, "the crop takes the picture down to its rectangle");
-    assert_eq!(at(&picture, 0, 0)[0], 11, "the crop keeps the pixels inside it");
+    assert_eq!(
+        picture.width, 2,
+        "the crop takes the picture down to its rectangle"
+    );
+    assert_eq!(
+        picture.height, 2,
+        "the crop takes the picture down to its rectangle"
+    );
+    assert_eq!(
+        at(&picture, 0, 0)[0],
+        11,
+        "the crop keeps the pixels inside it"
+    );
     assert_eq!(
         at(&picture, 1, 1)[0],
         22,
@@ -410,8 +434,16 @@ fn the_crop_the_border_the_sharpen_and_the_size_change_the_picture() {
     .expect("the border applies");
     assert_eq!(picture.width, 4, "the border grows the picture");
     assert_eq!(picture.height, 4, "the border grows the picture");
-    assert_eq!(at(&picture, 0, 0)[0], 0, "the border is filled with the fill colour");
-    assert_eq!(at(&picture, 1, 1)[0], 11, "the picture sits inside the border");
+    assert_eq!(
+        at(&picture, 0, 0)[0],
+        0,
+        "the border is filled with the fill colour"
+    );
+    assert_eq!(
+        at(&picture, 1, 1)[0],
+        11,
+        "the picture sits inside the border"
+    );
 
     let outside = picture
         .clone()
@@ -468,7 +500,8 @@ fn the_crop_the_border_the_sharpen_and_the_size_change_the_picture() {
 fn a_picture_carried_as_luma_and_chroma_keeps_its_colour() {
     let red = flat(2, 2, Rgb::new(1.0, 0.0, 0.0));
     let rgba = red.to_rgba();
-    let luma = Frame::from_rgba_bytes(2, 2, PixelFormat::Yuv444p, &rgba).expect("the picture converts");
+    let luma =
+        Frame::from_rgba_bytes(2, 2, PixelFormat::Yuv444p, &rgba).expect("the picture converts");
     let back = luma.to_rgba();
     for index in 0..4 {
         assert!(
@@ -480,7 +513,8 @@ fn a_picture_carried_as_luma_and_chroma_keeps_its_colour() {
             "no green comes out of the red: {back:?}"
         );
     }
-    let half = Frame::from_rgba_bytes(2, 2, PixelFormat::Yuv420p, &rgba).expect("the picture converts");
+    let half =
+        Frame::from_rgba_bytes(2, 2, PixelFormat::Yuv420p, &rgba).expect("the picture converts");
     assert!(
         half.data.len() < luma.data.len(),
         "the half size chroma holds fewer bytes"
@@ -508,8 +542,16 @@ fn the_fade_mixes_the_two_pictures() {
     .expect("the change of scene starts");
     engine.start(0);
 
-    assert_eq!(engine.progress(0), 0.0, "the change of scene starts at nothing");
-    assert_eq!(engine.progress(500), 0.5, "the change of scene moves at its own pace");
+    assert_eq!(
+        engine.progress(0),
+        0.0,
+        "the change of scene starts at nothing"
+    );
+    assert_eq!(
+        engine.progress(500),
+        0.5,
+        "the change of scene moves at its own pace"
+    );
     assert_eq!(engine.progress(2000), 1.0, "the change of scene ends");
     assert!(engine.is_complete(1000), "the change of scene is done");
 
@@ -557,13 +599,21 @@ fn the_swipe_reveals_the_new_picture_behind_the_edge() {
         [0, 0, 255, 255],
         "the new picture is behind the edge"
     );
-    assert_eq!(at(&middle, 1, 0), [0, 0, 255, 255], "the edge is at the middle");
+    assert_eq!(
+        at(&middle, 1, 0),
+        [0, 0, 255, 255],
+        "the edge is at the middle"
+    );
     assert_eq!(
         at(&middle, 2, 0),
         [255, 0, 0, 255],
         "the old picture is ahead of the edge"
     );
-    assert_eq!(at(&middle, 3, 0), [255, 0, 0, 255], "the old picture is ahead of the edge");
+    assert_eq!(
+        at(&middle, 3, 0),
+        [255, 0, 0, 255],
+        "the old picture is ahead of the edge"
+    );
 }
 
 /// The luma wipe follows the map of light, not the place of the pixel.
@@ -648,13 +698,21 @@ fn the_slide_moves_the_two_pictures_across_each_other() {
         [0, 0, 255, 255],
         "the new picture has come half way in"
     );
-    assert_eq!(at(&middle, 1, 0), [0, 0, 255, 255], "the new picture has come half way in");
+    assert_eq!(
+        at(&middle, 1, 0),
+        [0, 0, 255, 255],
+        "the new picture has come half way in"
+    );
     assert_eq!(
         at(&middle, 2, 0),
         [255, 0, 0, 255],
         "the old picture has gone half way out"
     );
-    assert_eq!(at(&middle, 3, 0), [255, 0, 0, 255], "the old picture has gone half way out");
+    assert_eq!(
+        at(&middle, 3, 0),
+        [255, 0, 0, 255],
+        "the old picture has gone half way out"
+    );
 }
 
 /// The stinger plays its clip over the change of scene.
@@ -744,9 +802,7 @@ fn the_mixer_routes_the_sound_to_the_tracks_it_names() {
         routing: AudioRouting::to_monitor(1),
         clip: AudioClip::mono(48000, level(4800, 1, 0.25)),
     };
-    let result = mixer
-        .mix(&[program, monitor])
-        .expect("the mix runs");
+    let result = mixer.mix(&[program, monitor]).expect("the mix runs");
 
     assert!(
         (loudest(&result.output) - 0.5).abs() < 1.0e-4,
@@ -809,8 +865,7 @@ fn a_track_holds_the_sound_back_and_places_it_between_the_channels() {
         result.output[20]
     );
     assert_eq!(
-        result.output[21],
-        0.0,
+        result.output[21], 0.0,
         "the balance puts the sound in the left channel alone"
     );
 }
@@ -1056,14 +1111,21 @@ fn the_show_round_trips_through_its_file_with_more_than_four_sources() {
         source.blend_mode = BlendMode::Screen;
         source.locked = index == 2;
         source.filters.push(Filter::Sharpen { amount: 0.5 });
-        source.filters.push(Filter::LumaKey { low: 0.25, high: 0.75 });
+        source.filters.push(Filter::LumaKey {
+            low: 0.25,
+            high: 0.75,
+        });
         source.routing = AudioRouting {
             output_tracks: 1,
             monitor_tracks: 2,
         };
         main.add_source(source);
     }
-    assert_eq!(main.sources.len(), 6, "the scene holds more than four sources");
+    assert_eq!(
+        main.sources.len(),
+        6,
+        "the scene holds more than four sources"
+    );
     collection.add_scene(main);
     let mut other = Scene::new("other", "Other");
     other.add_source(Source::new(
@@ -1172,19 +1234,36 @@ fn the_scene_takes_sources_at_runtime() {
         SourceKind::Camera,
         SourceContent::External,
     ));
-    assert_eq!(scene.sources.len(), 2, "the scene holds the sources it was given");
+    assert_eq!(
+        scene.sources.len(),
+        2,
+        "the scene holds the sources it was given"
+    );
 
-    scene.set_visible("camera", false).expect("the source is hidden");
+    scene
+        .set_visible("camera", false)
+        .expect("the source is hidden");
     assert!(
         !scene.source("camera").expect("the source is there").visible,
         "the hidden source says so"
     );
-    scene.set_locked("camera", true).expect("the source is locked");
-    let error = scene.remove_source("camera").expect_err("a locked source stays");
+    scene
+        .set_locked("camera", true)
+        .expect("the source is locked");
+    let error = scene
+        .remove_source("camera")
+        .expect_err("a locked source stays");
     assert!(error.contains("locked"), "the error says why: {error}");
-    scene.set_locked("camera", false).expect("the source is unlocked");
-    let taken = scene.remove_source("camera").expect("the source is taken out");
-    assert_eq!(taken.id, "camera", "the source that was taken out is the right one");
+    scene
+        .set_locked("camera", false)
+        .expect("the source is unlocked");
+    let taken = scene
+        .remove_source("camera")
+        .expect("the source is taken out");
+    assert_eq!(
+        taken.id, "camera",
+        "the source that was taken out is the right one"
+    );
     assert_eq!(scene.sources.len(), 1, "the scene holds what is left");
 
     let mut scene = Scene::new("main", "Main");
@@ -1201,8 +1280,13 @@ fn the_scene_takes_sources_at_runtime() {
         SourceContent::Color(Rgb::BLACK),
     ));
     scene.move_source("front", 0).expect("the source moves");
-    assert_eq!(scene.sources[0].id, "front", "the source moved to the place it was given");
-    let error = scene.move_source("front", 5).expect_err("there is no place five");
+    assert_eq!(
+        scene.sources[0].id, "front",
+        "the source moved to the place it was given"
+    );
+    let error = scene
+        .move_source("front", 5)
+        .expect_err("there is no place five");
     assert!(error.contains("place"), "the error says why: {error}");
 }
 
@@ -1251,7 +1335,10 @@ fn a_scene_that_holds_itself_is_refused() {
     let error = compositor
         .render_scene("main", &mut frames)
         .expect_err("the scene is refused");
-    assert!(error.contains("holds itself"), "the error says why: {error}");
+    assert!(
+        error.contains("holds itself"),
+        "the error says why: {error}"
+    );
 }
 
 /// A scene inside a scene is drawn inside its parent.
@@ -1299,20 +1386,41 @@ fn the_studio_holds_the_show_and_writes_it_to_a_file() {
         SourceContent::Color(Rgb::new(0.0, 0.0, 1.0)),
     ));
     studio.compositor.add_scene(scene);
-    studio.compositor.set_program("main").expect("the scene is in the program");
-    studio.compositor.set_preview("main").expect("the scene is in the preview");
+    studio
+        .compositor
+        .set_program("main")
+        .expect("the scene is in the program");
+    studio
+        .compositor
+        .set_preview("main")
+        .expect("the scene is in the preview");
 
     let mut frames = StaticFrames::new();
-    let program = studio.render_program(&mut frames).expect("the program renders");
-    assert_eq!(at(&program, 0, 0), [0, 0, 255, 255], "the program shows the scene");
-    let preview = studio.render_preview(&mut frames).expect("the preview renders");
-    assert_eq!(at(&preview, 0, 0), [0, 0, 255, 255], "the preview shows the scene");
+    let program = studio
+        .render_program(&mut frames)
+        .expect("the program renders");
+    assert_eq!(
+        at(&program, 0, 0),
+        [0, 0, 255, 255],
+        "the program shows the scene"
+    );
+    let preview = studio
+        .render_preview(&mut frames)
+        .expect("the preview renders");
+    assert_eq!(
+        at(&preview, 0, 0),
+        [0, 0, 255, 255],
+        "the preview shows the scene"
+    );
 
     let scratch = scratch_dir("studio");
     let path = scratch.join("evening.json");
     studio.save(&path).expect("the show is written");
     let read = Studio::load(&path, 16, 16, 48000).expect("the show is read");
-    assert_eq!(read.compositor.scenes, studio.compositor.scenes, "the file holds the scenes");
+    assert_eq!(
+        read.compositor.scenes, studio.compositor.scenes,
+        "the file holds the scenes"
+    );
     let _ = fs::remove_dir_all(&scratch);
 }
 
@@ -1337,7 +1445,10 @@ fn the_studio_starts_a_change_of_scene() {
         SourceContent::Color(Rgb::new(0.0, 0.0, 1.0)),
     ));
     studio.compositor.add_scene(second);
-    studio.compositor.set_program("first").expect("the scene is in the program");
+    studio
+        .compositor
+        .set_program("first")
+        .expect("the scene is in the program");
 
     let mut frames = StaticFrames::new();
     let mut engine = studio

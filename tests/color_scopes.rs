@@ -167,7 +167,10 @@ fn eight_bit_pictures_cross_the_sixteen_bit_plane_whole() {
 fn a_picture_that_does_not_hold_its_geometry_is_refused() {
     let error = Frame::from_eight_bit(2, 2, &[0; 4], &[0, 1, 2], &[0; 4])
         .expect_err("a short plane is refused");
-    assert!(error.contains("green"), "the refusal names the plane: {error}");
+    assert!(
+        error.contains("green"),
+        "the refusal names the plane: {error}"
+    );
     assert!(Frame::new(0, 4).is_err(), "a picture of no width");
     assert!(Frame::new(4, 0).is_err(), "a picture of no height");
 }
@@ -203,7 +206,10 @@ fn neutral_grade_leaves_the_picture_alone() {
         let graded = Grade::neutral()
             .apply(&frame, workers)
             .expect("the grading runs");
-        assert_eq!(graded, frame, "the grading moved a sample at {workers} workers");
+        assert_eq!(
+            graded, frame,
+            "the grading moved a sample at {workers} workers"
+        );
     }
 }
 
@@ -346,7 +352,11 @@ fn highlight_wheel_scales_the_highlights() {
     let graded = grade.apply(&frame, 1).expect("the grading runs");
 
     assert_eq!(graded.sample(0, 0), [24576, 12288, 6144], "the scale");
-    assert_eq!(graded.sample(1, 0), [PEAK, PEAK, PEAK], "the top of the range");
+    assert_eq!(
+        graded.sample(1, 0),
+        [PEAK, PEAK, PEAK],
+        "the top of the range"
+    );
 }
 
 /// The three wheels are worked in the order the zones are: shadows, then
@@ -396,11 +406,17 @@ fn wheels_that_turn_the_picture_over_are_refused() {
     let error = grade
         .apply(&frame, 1)
         .expect_err("a pivot at the edge of the picture is refused");
-    assert!(error.contains("midtone control"), "the refusal says why: {error}");
+    assert!(
+        error.contains("midtone control"),
+        "the refusal says why: {error}"
+    );
 
     let mut grade = Grade::neutral();
     grade.lift = Wheel::new(f64::NAN, 0.0, 0.0);
-    assert!(grade.apply(&frame, 1).is_err(), "a wheel that is not a number");
+    assert!(
+        grade.apply(&frame, 1).is_err(),
+        "a wheel that is not a number"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -798,8 +814,7 @@ fn a_straight_table_reads_straight_at_every_sample() {
     for blue in 0..2 {
         for green in 0..2 {
             for red in 0..2 {
-                samples[red + 2 * green + 4 * blue] =
-                    [0.5 * red as f64, green as f64, blue as f64];
+                samples[red + 2 * green + 4 * blue] = [0.5 * red as f64, green as f64, blue as f64];
             }
         }
     }
@@ -928,7 +943,10 @@ fn a_table_file_that_is_not_a_table_is_refused() {
 
     let short = CubeLut::parse("LUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n");
     let error = short.expect_err("a short grid is refused");
-    assert!(error.contains("needs 8"), "the refusal says the count: {error}");
+    assert!(
+        error.contains("needs 8"),
+        "the refusal says the count: {error}"
+    );
 
     let sizeless = CubeLut::parse("TITLE \"nothing\"\n");
     assert!(sizeless.is_err(), "a file with no size");
@@ -1069,16 +1087,28 @@ LUT_3D_SIZE 2\n\
 1.0 1.0 1.0\n";
     let overshoot = CubeLut::parse(overshoot_text).expect("parse overshoot 1D+3D cube");
     let clamped = overshoot.map([PEAK, 0, PEAK]);
-    assert!((clamped[0] - 1.0).abs() < 1e-6, "overshoot R clamped: {clamped:?}");
-    assert!((clamped[1] - 0.0).abs() < 1e-6, "overshoot G clamped: {clamped:?}");
-    assert!((clamped[2] - 1.0).abs() < 1e-6, "overshoot B clamped: {clamped:?}");
+    assert!(
+        (clamped[0] - 1.0).abs() < 1e-6,
+        "overshoot R clamped: {clamped:?}"
+    );
+    assert!(
+        (clamped[1] - 0.0).abs() < 1e-6,
+        "overshoot G clamped: {clamped:?}"
+    );
+    assert!(
+        (clamped[2] - 1.0).abs() < 1e-6,
+        "overshoot B clamped: {clamped:?}"
+    );
 }
 
 /// R1 compliance check: color_scopes modules contain zero subprocess spawning and zero unsafe code.
 #[test]
 fn color_scopes_modules_hold_no_subprocesses_or_unsafe() {
     for (name, source) in [
-        ("src/color_scopes.rs", include_str!("../src/color_scopes.rs")),
+        (
+            "src/color_scopes.rs",
+            include_str!("../src/color_scopes.rs"),
+        ),
         (
             "src/color_scopes_media.rs",
             include_str!("../src/color_scopes_media.rs"),
@@ -1116,7 +1146,10 @@ fn a_table_is_read_from_its_file() {
     assert_eq!(table.title.as_deref(), Some("from a file"));
     assert_eq!(table.size, 2);
     assert_eq!(table.samples.len(), 8);
-    assert!(CubeLut::read(&path.join("nothing.cube")).is_err(), "a missing file");
+    assert!(
+        CubeLut::read(&path.join("nothing.cube")).is_err(),
+        "a missing file"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,8 +1240,7 @@ fn parade_statistics_read_the_picture() {
     red_samples.sort_unstable();
     let middle = red_samples[(count + 1) / 2 - 1];
     assert_eq!(
-        parade.red.statistics.median,
-        middle as f64,
+        parade.red.statistics.median, middle as f64,
         "the middle of the red"
     );
 }
@@ -1289,7 +1321,11 @@ fn vectorscope_puts_the_principals_at_the_edges() {
     assert_eq!(scope.cells, cells);
     assert_eq!(scope.counts.len(), cells * cells);
     let held: u64 = scope.counts.iter().sum();
-    assert_eq!(held as usize, frame.width * frame.height, "every sample is held");
+    assert_eq!(
+        held as usize,
+        frame.width * frame.height,
+        "every sample is held"
+    );
     assert_eq!(scope.statistics.count, frame.width * frame.height);
 
     // The cell of every sample and the measurements of the picture, read
@@ -1351,8 +1387,7 @@ fn vectorscope_puts_the_principals_at_the_edges() {
     let blue_difference = (0.0 - LUMA_WEIGHTS[0]) / BLUE_DIFFERENCE_SCALE;
     let red_cell = cell_of(blue_difference, cells) * cells + cells - 1;
     assert_eq!(
-        scope.counts[red_cell],
-        BAR_SAMPLES as u64,
+        scope.counts[red_cell], BAR_SAMPLES as u64,
         "the red bar is not at the right edge of the plot"
     );
 }
@@ -1414,7 +1449,11 @@ fn histogram_counts_every_sample_at_its_own_level() {
     assert_eq!(histogram.luma, expected_luma_hist, "the luma histogram");
 
     let total: u64 = histogram.red.iter().sum();
-    assert_eq!(total as usize, frame.width * frame.height, "every sample counted");
+    assert_eq!(
+        total as usize,
+        frame.width * frame.height,
+        "every sample counted"
+    );
 
     // A coarser count still counts every sample, and a count of no bins is
     // refused.
@@ -1575,8 +1614,13 @@ fn text(path: &std::path::Path) -> &str {
 /// Writes a picture to a file in the plain sample format the operation reads.
 fn write_plain_picture(path: &std::path::Path, frame: &Frame) {
     let (red, green, blue) = frame.to_eight_bit();
-    let mut bytes =
-        format!("P6\n{} {}\n{}\n", frame.width, frame.height, EIGHT_BIT_LEVELS - 1).into_bytes();
+    let mut bytes = format!(
+        "P6\n{} {}\n{}\n",
+        frame.width,
+        frame.height,
+        EIGHT_BIT_LEVELS - 1
+    )
+    .into_bytes();
     for index in 0..red.len() {
         bytes.push(red[index]);
         bytes.push(green[index]);
@@ -1655,9 +1699,14 @@ fn the_operation_measures_the_scopes_a_request_names() {
     assert_eq!(answer["width"], frame.width as u64);
     assert_eq!(answer["height"], frame.height as u64);
     assert_eq!(answer["frames"], 1);
-    assert_eq!(answer["workers"], 2, "the receipt names the workers it used");
+    assert_eq!(
+        answer["workers"], 2,
+        "the receipt names the workers it used"
+    );
 
-    let scopes = answer["scopes"].as_object().expect("the scopes are an object");
+    let scopes = answer["scopes"]
+        .as_object()
+        .expect("the scopes are an object");
     assert_eq!(
         scopes.len(),
         1,
@@ -1937,7 +1986,10 @@ fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write()
             "output": bad_path,
             "lut_edge": 2,
         });
-        assert!(color_scopes::validate_request(&lut_req).is_err(), "{bad_path}");
+        assert!(
+            color_scopes::validate_request(&lut_req).is_err(),
+            "{bad_path}"
+        );
         let err = color_scopes::operation(&lut_req).expect_err("traversal output refused");
         assert!(err.contains("output") && err.contains(".."), "{err}");
 
@@ -1946,7 +1998,10 @@ fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write()
             "source": source,
             "output": bad_path,
         });
-        assert!(color_scopes::validate_request(&grade_req).is_err(), "{bad_path}");
+        assert!(
+            color_scopes::validate_request(&grade_req).is_err(),
+            "{bad_path}"
+        );
         let err = color_scopes::operation(&grade_req).expect_err("traversal grade output refused");
         assert!(err.contains("output") && err.contains(".."), "{err}");
 
@@ -1956,7 +2011,10 @@ fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write()
             "scopes": "parade",
             "report": bad_path,
         });
-        assert!(color_scopes::validate_request(&measure_report_req).is_err(), "{bad_path}");
+        assert!(
+            color_scopes::validate_request(&measure_report_req).is_err(),
+            "{bad_path}"
+        );
         let err = color_scopes::operation(&measure_report_req)
             .expect_err("traversal measure report refused");
         assert!(err.contains("report") && err.contains(".."), "{err}");
@@ -1968,8 +2026,14 @@ fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write()
             "report": bad_path,
             "lut_edge": 2,
         });
-        assert!(color_scopes::operation(&lut_bad_report).is_err(), "{bad_path}");
-        assert!(!clean_out.exists(), "output must not be created when report has '..'");
+        assert!(
+            color_scopes::operation(&lut_bad_report).is_err(),
+            "{bad_path}"
+        );
+        assert!(
+            !clean_out.exists(),
+            "output must not be created when report has '..'"
+        );
 
         let grade_bad_report = json!({
             "action": "grade",
@@ -1977,8 +2041,14 @@ fn parent_directory_traversal_is_refused_on_output_and_report_before_any_write()
             "output": clean_grade,
             "report": bad_path,
         });
-        assert!(color_scopes::operation(&grade_bad_report).is_err(), "{bad_path}");
-        assert!(!clean_grade.exists(), "graded picture must not be created when report has '..'");
+        assert!(
+            color_scopes::operation(&grade_bad_report).is_err(),
+            "{bad_path}"
+        );
+        assert!(
+            !clean_grade.exists(),
+            "graded picture must not be created when report has '..'"
+        );
     }
 }
 
@@ -1990,12 +2060,21 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
     write_plain_picture(&source, &frame);
 
     // Direct Rust scope calls reject out-of-range counts cleanly without panicking.
-    for bad_bins in [usize::MAX, 20_000_000usize, 99_999usize, color_scopes::MAX_HISTOGRAM_BINS + 1] {
+    for bad_bins in [
+        usize::MAX,
+        20_000_000usize,
+        99_999usize,
+        color_scopes::MAX_HISTOGRAM_BINS + 1,
+    ] {
         let err = color_scopes::measure_histogram(&frame, bad_bins, 2)
             .expect_err("oversized histogram_bins must fail cleanly");
         assert!(err.contains("histogram_bins"), "{bad_bins}: {err}");
     }
-    for bad_cells in [usize::MAX, 4_000usize, color_scopes::MAX_VECTORSCOPE_CELLS + 1] {
+    for bad_cells in [
+        usize::MAX,
+        4_000usize,
+        color_scopes::MAX_VECTORSCOPE_CELLS + 1,
+    ] {
         let err = color_scopes::measure_vectorscope(&frame, bad_cells, 2)
             .expect_err("oversized vectorscope_cells must fail cleanly");
         assert!(err.contains("vectorscope_cells"), "{bad_cells}: {err}");
@@ -2011,7 +2090,10 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
         json!({"action": "export_lut", "output": dir.path().join("huge.cube"), "lut_edge": usize::MAX}),
         json!({"action": "measure", "source": source, "workers": -1}),
     ] {
-        assert!(color_scopes::validate_request(&bad_req).is_err(), "{bad_req}");
+        assert!(
+            color_scopes::validate_request(&bad_req).is_err(),
+            "{bad_req}"
+        );
         assert!(color_scopes::operation(&bad_req).is_err(), "{bad_req}");
     }
 
@@ -2023,7 +2105,10 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
         json!({"lut_edge": usize::MAX}),
         json!({"workers": -1}),
     ] {
-        assert!(color_scopes::validate_defaults(&bad_default).is_err(), "{bad_default}");
+        assert!(
+            color_scopes::validate_defaults(&bad_default).is_err(),
+            "{bad_default}"
+        );
     }
 
     // A valid grid is constrained by addressability and the active memory
@@ -2031,8 +2116,12 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
     color_scopes::validate_defaults(&json!({"lut_edge":512,"workers":usize::MAX})).unwrap();
     color_scopes::validate_request(&json!({
         "action":"export_lut", "output":dir.path().join("large.cube"), "lut_edge":1_000
-    })).unwrap();
-    assert_eq!(color_scopes::worker_count(usize::MAX), memory_budget::host_cpu_cores());
+    }))
+    .unwrap();
+    assert_eq!(
+        color_scopes::worker_count(usize::MAX),
+        memory_budget::host_cpu_cores()
+    );
 
     // R16 memory budget charging refuses allocations exceeding the active ceiling cleanly.
     let policy = memory_budget::BudgetPolicy::with_ceiling(
@@ -2065,8 +2154,13 @@ fn cancellation_and_competing_publishers_leave_only_whole_files() {
     let report = dir.path().join("grade.json");
     write_plain_picture(&source, &test_picture());
     let request = json!({"action":"grade", "source":source, "output":output, "report":report});
-    let staged = || std::fs::read_dir(dir.path()).unwrap()
-        .flatten().filter(|f| f.path().extension().is_some_and(|e| e == "part")).count();
+    let staged = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "part"))
+            .count()
+    };
 
     // Cancel after writing both files, just before committing the primary.
     let result = color_scopes::grade_with_cancel(&request, &|| staged() == 2);
@@ -2093,9 +2187,13 @@ fn cancellation_and_competing_publishers_leave_only_whole_files() {
             std::fs::write(&report, b"prior report").unwrap();
         }
         false
-    }).unwrap();
+    })
+    .unwrap();
     assert!(result["report_error"].is_string());
-    assert_eq!(std::fs::read(&retry).unwrap(), std::fs::read(&source).unwrap());
+    assert_eq!(
+        std::fs::read(&retry).unwrap(),
+        std::fs::read(&source).unwrap()
+    );
     assert_eq!(std::fs::read(&report).unwrap(), b"prior report");
     assert_eq!(staged(), 0);
 }
@@ -2156,7 +2254,9 @@ fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
 
     // R5 report anti-spoofing: non-.json report paths (r.mp4, r.mov, r.png, r.txt, none) are rejected
     // across measure, grade, and export_lut with zero bytes written to report or output.
-    for bad_rep_name in ["r.mp4", "r.mov", "r.mkv", "r.png", "r.ppm", "r.cube", "r.txt", "r_no_ext", ".json"] {
+    for bad_rep_name in [
+        "r.mp4", "r.mov", "r.mkv", "r.png", "r.ppm", "r.cube", "r.txt", "r_no_ext", ".json",
+    ] {
         let bad_rep = dir.path().join(bad_rep_name);
         let untouched_out = dir.path().join("untouched-by-bad-report.png");
         let untouched_lut = dir.path().join("untouched-by-bad-report.cube");
@@ -2165,12 +2265,24 @@ fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
             json!({"action": "grade", "source": source, "output": untouched_out, "report": bad_rep}),
             json!({"action": "export_lut", "output": untouched_lut, "lut_edge": 2, "report": bad_rep}),
         ] {
-            assert!(color_scopes::validate_request(&req).is_err(), "{bad_rep_name}");
+            assert!(
+                color_scopes::validate_request(&req).is_err(),
+                "{bad_rep_name}"
+            );
             let err = color_scopes::operation(&req).expect_err("non-.json report must be refused");
-            assert!(err.contains("report") && err.contains(".json"), "{bad_rep_name}: {err}");
+            assert!(
+                err.contains("report") && err.contains(".json"),
+                "{bad_rep_name}: {err}"
+            );
             assert!(!bad_rep.exists(), "{bad_rep_name} must not be created");
-            assert!(!untouched_out.exists(), "output must not be created when report is rejected");
-            assert!(!untouched_lut.exists(), "lut must not be created when report is rejected");
+            assert!(
+                !untouched_out.exists(),
+                "output must not be created when report is rejected"
+            );
+            assert!(
+                !untouched_lut.exists(),
+                "lut must not be created when report is rejected"
+            );
         }
     }
 
@@ -2273,7 +2385,11 @@ fn hdr_hlg_display_rgb_preserves_bt2100_ootf_and_waveform_renders_complete_nits_
     let (dr, dg, db) = hlg.display_rgb();
     assert_eq!(dr[0], dg[0]);
     assert_eq!(dg[0], db[0]);
-    assert!((i32::from(dr[0]) - 157).abs() <= 2, "neutral HLG display: {}", dr[0]);
+    assert!(
+        (i32::from(dr[0]) - 157).abs() <= 2,
+        "neutral HLG display: {}",
+        dr[0]
+    );
     // Compute exact ITU-R BT.2100 Table 5 HLG OOTF reference independently and verify
     // luminance-coupled OOTF matches (rather than per-channel power 1.2, which darkens B to ~49).
     let inv_hlg = |e: f64| -> f64 {
@@ -2331,8 +2447,8 @@ fn hdr_hlg_display_rgb_preserves_bt2100_ootf_and_waveform_renders_complete_nits_
         .expect("measure hdr waveform");
 
         let bytes = std::fs::read(&scope_png).expect("read scope png");
-        let (decoded, _) =
-            color_scopes::decode_still_picture(&scope_png, &bytes, false).expect("decode scope png");
+        let (decoded, _) = color_scopes::decode_still_picture(&scope_png, &bytes, false)
+            .expect("decode scope png");
         assert_eq!((decoded.width, decoded.height), (768, 320));
         let is_label = |x: usize, y: usize| -> bool {
             let [r, g, b] = decoded.sample(x, y);
@@ -2374,13 +2490,17 @@ fn malformed_progressive_jpeg_with_invalid_dc_category_is_refused_without_panic(
     // Minimal SOF2 (progressive) JPEG whose DC Huffman table maps 1-bit code `0` to symbol 12 (> 11).
     let mut jpg = Vec::new();
     jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-    // DQT table 0 (all 1s)
+                                          // DQT table 0 (all 1s)
     jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
     jpg.extend_from_slice(&[1u8; 64]);
     // SOF2: 8-bit, 8x8, 1 component (id=1, hv=0x11, q=0)
-    jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]);
+    jpg.extend_from_slice(&[
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+    ]);
     // DHT DC table 0: one 1-bit code -> symbol 12 (illegal 8-bit JPEG DC category)
-    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
+    jpg.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+    ]);
     // SOS: 1 component (id=1, td=0, ta=0), Ss=0, Se=0, Ah=0, Al=0
     jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
     // Entropy data: leading 0 bit decodes symbol 12

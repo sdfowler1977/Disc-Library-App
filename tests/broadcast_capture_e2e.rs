@@ -139,7 +139,10 @@ impl McpServer {
         if let Some(err) = reply.get("error") {
             return err.to_string();
         }
-        assert_eq!(reply["result"]["isError"], true, "{name} expected error: {reply}");
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "{name} expected error: {reply}"
+        );
         reply["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -433,7 +436,10 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
         .to_string(),
     ]);
     assert_eq!(disc["action"], "radio_discover");
-    assert_eq!(disc["count"], 2, "expected 2 jazz stations >= 128 kbps: {disc}");
+    assert_eq!(
+        disc["count"], 2,
+        "expected 2 jazz stations >= 128 kbps: {disc}"
+    );
     let stations = disc["stations"].as_array().unwrap();
     let st_a_id = stations[0]["id"].as_str().unwrap().to_owned();
     let st_b_id = stations[1]["id"].as_str().unwrap().to_owned();
@@ -473,7 +479,10 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
     ]);
     assert_eq!(par["action"], "radio_record_parallel", "{par}");
     assert_eq!(par["stations_recorded"], 2, "{par}");
-    assert_eq!(par["tracks_saved"], 4, "2 tracks per station = 4 total: {par}");
+    assert_eq!(
+        par["tracks_saved"], 4,
+        "2 tracks per station = 4 total: {par}"
+    );
     assert_eq!(
         par["wishlist_matches"].as_array().map(|a| a.len()),
         Some(1),
@@ -487,9 +496,19 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
             .expect("first track path"),
     );
     let raw_track = fs::read(&first_track_path).unwrap();
-    assert_eq!(&raw_track[..3], b"ID3", "MP3 track must carry ID3v2 playback tags");
-    assert!(raw_track.windows(4).any(|w| w == b"TIT2"), "missing TIT2 title tag");
-    assert!(raw_track.windows(4).any(|w| w == b"TPE1"), "missing TPE1 artist tag");
+    assert_eq!(
+        &raw_track[..3],
+        b"ID3",
+        "MP3 track must carry ID3v2 playback tags"
+    );
+    assert!(
+        raw_track.windows(4).any(|w| w == b"TIT2"),
+        "missing TIT2 title tag"
+    );
+    assert!(
+        raw_track.windows(4).any(|w| w == b"TPE1"),
+        "missing TPE1 artist tag"
+    );
     let raw_lower = String::from_utf8_lossy(&raw_track).to_ascii_lowercase();
     for forbidden in ["disc-library", "127.0.0.1", "localhost", "users\\"] {
         assert!(
@@ -510,7 +529,10 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
         "wishlist_match",
         &json!({"artist": "Miles Davis", "title": "So What"}).to_string(),
     ]);
-    assert_eq!(wl_q["matched"], true, "wishlist_match must match registered rule: {wl_q}");
+    assert_eq!(
+        wl_q["matched"], true,
+        "wishlist_match must match registered rule: {wl_q}"
+    );
     let par_dup = work.cli(&[
         "--broadcast-capture",
         "radio_record",
@@ -566,7 +588,11 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
             .expect("episode file path"),
     );
     let ep_bytes = fs::read(&ep_path).unwrap();
-    assert_eq!(&ep_bytes[..3], b"ID3", "downloaded podcast episode must carry ID3v2 playback tags");
+    assert_eq!(
+        &ep_bytes[..3],
+        b"ID3",
+        "downloaded podcast episode must carry ID3v2 playback tags"
+    );
 
     // Second sync skips both already-downloaded episodes cleanly
     let sync2 = server.call_ok(
@@ -633,7 +659,10 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
     );
     let after_auto = server.call_ok("broadcast_capture", json!({"action": "schedule_status"}));
     assert!(
-        after_auto["scheduler"]["auto_executed_count"].as_u64().unwrap_or(0) >= 1,
+        after_auto["scheduler"]["auto_executed_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
         "scheduler must report auto_executed_count >= 1: {after_auto}"
     );
     let unattended_track = unattended_dir
@@ -695,19 +724,28 @@ fn broadcast_capture_radio_parallel_wishlist_podcast_and_schedules_cli_and_mcp()
             "output_dir": out_dir
         }),
     );
-    assert_eq!(ran["executed_count"], 2, "both one-time and weekly schedules must execute: {ran}");
+    assert_eq!(
+        ran["executed_count"], 2,
+        "both one-time and weekly schedules must execute: {ran}"
+    );
     let listed = server.call_ok("broadcast_capture", json!({"action": "schedule_list"}));
     let scheds = listed["schedules"].as_array().unwrap();
     let once_after = scheds
         .iter()
         .find(|s| s["name"] == "One-Time Jazz Special")
         .unwrap();
-    assert_eq!(once_after["enabled"], false, "one-time schedule disables after firing");
+    assert_eq!(
+        once_after["enabled"], false,
+        "one-time schedule disables after firing"
+    );
     let weekly_after = scheds
         .iter()
         .find(|s| s["name"] == "Weekly Midnight Jazz")
         .unwrap();
-    assert_eq!(weekly_after["enabled"], true, "weekly schedule stays enabled");
+    assert_eq!(
+        weekly_after["enabled"], true,
+        "weekly schedule stays enabled"
+    );
     assert!(
         weekly_after["next_run_epoch_sec"].as_u64().unwrap() > weekly_next,
         "weekly schedule must advance to its next future occurrence"
@@ -783,12 +821,16 @@ fn find_amf0_number(payload: &[u8], key: &str) -> Option<f64> {
     needle.extend_from_slice(&klen);
     needle.extend_from_slice(kb);
     needle.push(0x00); // AMF0 number marker
-    let pos = payload.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    let pos = payload
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())?;
     let start = pos + needle.len();
     if start + 8 > payload.len() {
         return None;
     }
-    Some(f64::from_be_bytes(payload[start..start + 8].try_into().ok()?))
+    Some(f64::from_be_bytes(
+        payload[start..start + 8].try_into().ok()?,
+    ))
 }
 
 struct RtmpWireVerify {
@@ -803,7 +845,9 @@ fn spawn_rtmp_metadata_listener() -> (u16, thread::JoinHandle<RtmpWireVerify>) {
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
         let mut s1 = vec![0u8; 8];
@@ -971,14 +1015,38 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
     work.cli(&["--settings-set", "output.keyframe_interval_sec=1"]);
 
     // Verify complete independence between stream.* and output.*
-    assert_eq!(work.cli(&["--settings-get", "stream.video_encoder"])["value"], "h264");
-    assert_eq!(work.cli(&["--settings-get", "output.video_encoder"])["value"], "hevc");
-    assert_eq!(work.cli(&["--settings-get", "stream.rate_control"])["value"], "cbr");
-    assert_eq!(work.cli(&["--settings-get", "output.rate_control"])["value"], "vbr");
-    assert_eq!(work.cli(&["--settings-get", "stream.video_bitrate_kbps"])["value"], 2500);
-    assert_eq!(work.cli(&["--settings-get", "output.video_bitrate_kbps"])["value"], 24000);
-    assert_eq!(work.cli(&["--settings-get", "stream.audio_bitrate_kbps"])["value"], 96);
-    assert_eq!(work.cli(&["--settings-get", "output.audio_bitrate_kbps"])["value"], 320);
+    assert_eq!(
+        work.cli(&["--settings-get", "stream.video_encoder"])["value"],
+        "h264"
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "output.video_encoder"])["value"],
+        "hevc"
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "stream.rate_control"])["value"],
+        "cbr"
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "output.rate_control"])["value"],
+        "vbr"
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "stream.video_bitrate_kbps"])["value"],
+        2500
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "output.video_bitrate_kbps"])["value"],
+        24000
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "stream.audio_bitrate_kbps"])["value"],
+        96
+    );
+    assert_eq!(
+        work.cli(&["--settings-get", "output.audio_bitrate_kbps"])["value"],
+        320
+    );
 
     // Start a REAL loopback RTMP live stream WITHOUT per-target bitrate/keyframe overrides
     // and prove that `stream.*` encoder settings (NOT `output.*` recording settings) drive
@@ -1010,13 +1078,34 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
         .to_string(),
     ]);
     let target = &fanout["targets"][0];
-    assert_eq!(target["state"], "live", "stream target must go live: {fanout}");
-    assert_eq!(target["codec"], "h264", "stream must use stream.video_encoder=h264, not output=hevc: {fanout}");
-    assert_eq!(target["rate_control"], "cbr", "stream must use stream.rate_control=cbr, not output=vbr: {fanout}");
-    assert_eq!(target["video_bitrate_kbps"], 2500, "stream must use stream.video_bitrate_kbps=2500: {fanout}");
-    assert_eq!(target["video_max_bitrate_kbps"], 2500, "stream must use stream.video_max_bitrate_kbps=2500: {fanout}");
-    assert_eq!(target["audio_bitrate_kbps"], 96, "stream must use stream.audio_bitrate_kbps=96, not output=320: {fanout}");
-    assert_eq!(target["keyframe_interval_seconds"], 3, "stream must use stream.keyframe_interval_sec=3, not output=1: {fanout}");
+    assert_eq!(
+        target["state"], "live",
+        "stream target must go live: {fanout}"
+    );
+    assert_eq!(
+        target["codec"], "h264",
+        "stream must use stream.video_encoder=h264, not output=hevc: {fanout}"
+    );
+    assert_eq!(
+        target["rate_control"], "cbr",
+        "stream must use stream.rate_control=cbr, not output=vbr: {fanout}"
+    );
+    assert_eq!(
+        target["video_bitrate_kbps"], 2500,
+        "stream must use stream.video_bitrate_kbps=2500: {fanout}"
+    );
+    assert_eq!(
+        target["video_max_bitrate_kbps"], 2500,
+        "stream must use stream.video_max_bitrate_kbps=2500: {fanout}"
+    );
+    assert_eq!(
+        target["audio_bitrate_kbps"], 96,
+        "stream must use stream.audio_bitrate_kbps=96, not output=320: {fanout}"
+    );
+    assert_eq!(
+        target["keyframe_interval_seconds"], 3,
+        "stream must use stream.keyframe_interval_sec=3, not output=1: {fanout}"
+    );
 
     let wire = rtmp_srv.join().expect("RTMP loopback listener finished");
     assert_eq!(
@@ -1029,8 +1118,16 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
         Some(96.0),
         "wire RTMP onMetaData audiodatarate must reflect stream.audio_bitrate_kbps=96"
     );
-    assert!(wire.video_packets >= 3, "expected >= 3 RTMP video packets, got {}", wire.video_packets);
-    assert!(wire.audio_packets >= 1, "expected >= 1 RTMP audio packet, got {}", wire.audio_packets);
+    assert!(
+        wire.video_packets >= 3,
+        "expected >= 3 RTMP video packets, got {}",
+        wire.video_packets
+    );
+    assert!(
+        wire.audio_packets >= 1,
+        "expected >= 1 RTMP audio packet, got {}",
+        wire.audio_packets
+    );
 
     // Verify 6 recording audio tracks and replay-buffer hotkey defaults
     assert_eq!(
@@ -1069,5 +1166,8 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
         "sha256:{:x}",
         Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes())
     );
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 }

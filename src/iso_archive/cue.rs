@@ -83,7 +83,10 @@ pub fn parse(text: &str) -> Result<CueSheet, String> {
                     .next()
                     .and_then(|value| value.parse::<u32>().ok())
                     .ok_or_else(|| {
-                        format!("The cue sheet track on line {} carries no number", number + 1)
+                        format!(
+                            "The cue sheet track on line {} carries no number",
+                            number + 1
+                        )
                     })?;
                 let mode = parts.next().unwrap_or("AUDIO").to_owned();
                 sheet.tracks.push(CueTrack {
@@ -100,7 +103,10 @@ pub fn parse(text: &str) -> Result<CueSheet, String> {
                 let index_num = parts.next().and_then(|value| value.parse::<u32>().ok());
                 let position = parts.next().unwrap_or("00:00:00");
                 let frames = parse_position(position).ok_or_else(|| {
-                    format!("The cue sheet index on line {} is not a position", number + 1)
+                    format!(
+                        "The cue sheet index on line {} is not a position",
+                        number + 1
+                    )
                 })?;
                 let Some(track) = sheet.tracks.last_mut() else {
                     return Err(format!(
@@ -226,12 +232,7 @@ pub fn track_mode(layout_name: &str, audio: bool) -> &'static str {
 ///
 /// The sheet names the file that holds the sectors and the tracks inside it.
 /// It carries no remark about the machine or the tool that wrote it.
-pub fn build(
-    image_name: &str,
-    layout_name: &str,
-    audio: bool,
-    track_starts: &[u64],
-) -> String {
+pub fn build(image_name: &str, layout_name: &str, audio: bool, track_starts: &[u64]) -> String {
     build_with_file_kind(image_name, "BINARY", layout_name, audio, track_starts)
 }
 
@@ -267,9 +268,7 @@ pub fn build_with_file_kind(
 /// The name in a cue sheet is a file name, so it is resolved next to the cue
 /// sheet itself. A name that reaches outside that directory is refused.
 pub fn resolve_image(cue_path: &Path, sheet: &CueSheet) -> Result<PathBuf, String> {
-    let file = sheet
-        .sector_file()
-        .ok_or("The cue sheet names no file")?;
+    let file = sheet.sector_file().ok_or("The cue sheet names no file")?;
     let name = Path::new(&file.name);
     if name.components().count() != 1 || name.is_absolute() {
         return Err(format!(
@@ -320,7 +319,12 @@ mod tests {
 
     #[test]
     fn a_cue_sheet_with_spaces_in_the_file_name_round_trips() {
-        let text = build("My Favorite Album (Disc 1).bin", "raw2352", true, &[0, 75 * 10]);
+        let text = build(
+            "My Favorite Album (Disc 1).bin",
+            "raw2352",
+            true,
+            &[0, 75 * 10],
+        );
         let sheet = parse(&text).expect("quoted file name with spaces parses");
         assert_eq!(sheet.files.len(), 1);
         assert_eq!(sheet.files[0].name, "My Favorite Album (Disc 1).bin");

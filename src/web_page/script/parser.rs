@@ -444,7 +444,8 @@ impl Parser {
                 self.advance();
                 let mut items = Vec::new();
                 let mut rest = None;
-                while *self.peek_kind() != TokenKind::RBracket && *self.peek_kind() != TokenKind::Eof
+                while *self.peek_kind() != TokenKind::RBracket
+                    && *self.peek_kind() != TokenKind::Eof
                 {
                     if self.eat(&TokenKind::Comma) {
                         items.push(None);
@@ -470,7 +471,8 @@ impl Parser {
             TokenKind::LBrace => {
                 self.advance();
                 let mut entries = Vec::new();
-                while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof {
+                while *self.peek_kind() != TokenKind::RBrace && *self.peek_kind() != TokenKind::Eof
+                {
                     if self.eat(&TokenKind::Ellipsis) {
                         let _ = self.parse_pattern()?;
                         let _ = self.eat(&TokenKind::Comma);
@@ -631,7 +633,10 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
 
         // Check for `for (var/let/const pat of/in expr)`
-        if matches!(self.peek_kind(), TokenKind::Var | TokenKind::Let | TokenKind::Const) {
+        if matches!(
+            self.peek_kind(),
+            TokenKind::Var | TokenKind::Let | TokenKind::Const
+        ) {
             let saved = self.pos;
             let kind = match self.advance().kind {
                 TokenKind::Var => VarKind::Var,
@@ -1398,7 +1403,8 @@ impl Parser {
             TokenKind::LBracket => {
                 self.advance();
                 let mut items = Vec::new();
-                while *self.peek_kind() != TokenKind::RBracket && *self.peek_kind() != TokenKind::Eof
+                while *self.peek_kind() != TokenKind::RBracket
+                    && *self.peek_kind() != TokenKind::Eof
                 {
                     if self.eat(&TokenKind::Comma) {
                         items.push(CallArg::Expr(Expr::Ident("undefined".into())));

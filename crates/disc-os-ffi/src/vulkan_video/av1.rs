@@ -932,9 +932,7 @@ pub fn av1_sequence_header_with_profile(
     match seq_profile {
         STD_VIDEO_AV1_PROFILE_MAIN => {
             if bit_depth == 12 || (!mono_chrome && (!subsampling_x || !subsampling_y)) {
-                return Err(
-                    "AV1 Main profile (0) supports 8/10-bit 4:2:0 or monochrome".into(),
-                );
+                return Err("AV1 Main profile (0) supports 8/10-bit 4:2:0 or monochrome".into());
             }
         }
         STD_VIDEO_AV1_PROFILE_HIGH => {
@@ -968,7 +966,10 @@ pub fn av1_sequence_header_with_profile(
     let mut flags = StdVideoAV1SequenceHeaderFlags::default();
     flags.set(StdVideoAV1SequenceHeaderFlags::ENABLE_ORDER_HINT, true);
     flags.set(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF, true);
-    flags.set(StdVideoAV1SequenceHeaderFlags::TIMING_INFO_PRESENT_FLAG, true);
+    flags.set(
+        StdVideoAV1SequenceHeaderFlags::TIMING_INFO_PRESENT_FLAG,
+        true,
+    );
 
     let mut color_flags = StdVideoAV1ColorConfigFlags::default();
     color_flags.set(StdVideoAV1ColorConfigFlags::MONO_CHROME, mono_chrome);
@@ -979,8 +980,16 @@ pub fn av1_sequence_header_with_profile(
     let color_config = StdVideoAV1ColorConfig {
         flags: color_flags,
         bit_depth,
-        subsampling_x: if mono_chrome { 1 } else { u8::from(subsampling_x) },
-        subsampling_y: if mono_chrome { 1 } else { u8::from(subsampling_y) },
+        subsampling_x: if mono_chrome {
+            1
+        } else {
+            u8::from(subsampling_x)
+        },
+        subsampling_y: if mono_chrome {
+            1
+        } else {
+            u8::from(subsampling_y)
+        },
         reserved1: 0,
         color_primaries: STD_VIDEO_AV1_COLOR_PRIMARIES_BT_709,
         transfer_characteristics: STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
@@ -1044,12 +1053,7 @@ pub fn av1_sequence_header_with_profile(
 /// The header carries the picture size, the picture rate and the colour
 /// description, and is written both as the Khronos Vulkan Video Std structures
 /// the driver reads and as the AV1 §5.5.1 `OBU_SEQUENCE_HEADER` a player reads.
-pub fn av1_sequence_header(
-    width: u32,
-    height: u32,
-    fps: u32,
-    ten_bit: bool,
-) -> Av1SequenceHeader {
+pub fn av1_sequence_header(width: u32, height: u32, fps: u32, ten_bit: bool) -> Av1SequenceHeader {
     av1_sequence_header_with_profile(
         width,
         height,
@@ -1127,9 +1131,9 @@ fn av1_sequence_header_obu(
         }
         if decoder_model_present {
             w.write_bit(
-                operating_point
-                    .flags
-                    .get(StdVideoEncodeAV1OperatingPointInfoFlags::DECODER_MODEL_PRESENT_FOR_THIS_OP),
+                operating_point.flags.get(
+                    StdVideoEncodeAV1OperatingPointInfoFlags::DECODER_MODEL_PRESENT_FOR_THIS_OP,
+                ),
             );
         }
         if init_delay_present {
@@ -1225,7 +1229,10 @@ fn av1_sequence_header_obu(
         }
     }
 
-    w.write_bit(std.flags.get(StdVideoAV1SequenceHeaderFlags::ENABLE_SUPERRES));
+    w.write_bit(
+        std.flags
+            .get(StdVideoAV1SequenceHeaderFlags::ENABLE_SUPERRES),
+    );
     w.write_bit(std.flags.get(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF));
     w.write_bit(
         std.flags
@@ -1513,7 +1520,11 @@ pub fn parse_av1_sequence_header_obu(obu: &[u8]) -> Result<ParsedAv1SequenceHead
     // color_config()
     let high_bitdepth = br.read(1)? != 0;
     let bit_depth = if seq_profile == 2 && high_bitdepth {
-        if br.read(1)? != 0 { 12 } else { 10 }
+        if br.read(1)? != 0 {
+            12
+        } else {
+            10
+        }
     } else if high_bitdepth {
         10
     } else {
@@ -1532,9 +1543,7 @@ pub fn parse_av1_sequence_header_obu(obu: &[u8]) -> Result<ParsedAv1SequenceHead
     };
     if mono_chrome {
         let _ = br.read(1)?; // color_range
-    } else if !(color_primaries == 1
-        && transfer_characteristics == 13
-        && matrix_coefficients == 0)
+    } else if !(color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0)
     {
         let _ = br.read(1)?; // color_range
         let (sub_x, sub_y) = if seq_profile == 0 {
@@ -1613,8 +1622,14 @@ mod tests {
         {
             assert_eq!(size_of::<StdVideoAV1SequenceHeader>(), 40);
             assert_eq!(offset_of!(StdVideoAV1SequenceHeader, seq_profile), 4);
-            assert_eq!(offset_of!(StdVideoAV1SequenceHeader, frame_width_bits_minus_1), 8);
-            assert_eq!(offset_of!(StdVideoAV1SequenceHeader, max_frame_width_minus_1), 10);
+            assert_eq!(
+                offset_of!(StdVideoAV1SequenceHeader, frame_width_bits_minus_1),
+                8
+            );
+            assert_eq!(
+                offset_of!(StdVideoAV1SequenceHeader, max_frame_width_minus_1),
+                10
+            );
             assert_eq!(offset_of!(StdVideoAV1SequenceHeader, reserved1), 19);
             assert_eq!(offset_of!(StdVideoAV1SequenceHeader, p_color_config), 24);
             assert_eq!(offset_of!(StdVideoAV1SequenceHeader, p_timing_info), 32);
@@ -1624,14 +1639,23 @@ mod tests {
             assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, ref_order_hint), 34);
             assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, ref_frame_idx), 42);
             assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, reserved1), 49);
-            assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, delta_frame_id_minus_1), 52);
+            assert_eq!(
+                offset_of!(StdVideoEncodeAV1PictureInfo, delta_frame_id_minus_1),
+                52
+            );
             assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, p_tile_info), 80);
-            assert_eq!(offset_of!(StdVideoEncodeAV1PictureInfo, p_buffer_removal_times), 144);
+            assert_eq!(
+                offset_of!(StdVideoEncodeAV1PictureInfo, p_buffer_removal_times),
+                144
+            );
 
             assert_eq!(size_of::<StdVideoEncodeAV1ReferenceInfo>(), 24);
             assert_eq!(offset_of!(StdVideoEncodeAV1ReferenceInfo, order_hint), 12);
             assert_eq!(offset_of!(StdVideoEncodeAV1ReferenceInfo, reserved1), 13);
-            assert_eq!(offset_of!(StdVideoEncodeAV1ReferenceInfo, p_extension_header), 16);
+            assert_eq!(
+                offset_of!(StdVideoEncodeAV1ReferenceInfo, p_extension_header),
+                16
+            );
 
             assert_eq!(size_of::<StdVideoAV1TileInfo>(), 48);
             assert_eq!(offset_of!(StdVideoAV1TileInfo, reserved1), 9);

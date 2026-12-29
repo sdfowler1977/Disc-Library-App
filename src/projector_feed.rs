@@ -23,9 +23,7 @@ use crate::screen_capture::studio::sources::{
     FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource, WebPageFrameSource,
 };
 use crate::screen_capture::studio::stream::{Endpoint, SrtStreamSource};
-use crate::screen_capture::studio::whep::{
-    parse_source_target, WhepFrameSource, WhepSourceTarget,
-};
+use crate::screen_capture::studio::whep::{parse_source_target, WhepFrameSource, WhepSourceTarget};
 use disc_os_ffi::capture_devices::{self as devices, CaptureRect, MonitorInfo, WindowInfo};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -113,21 +111,27 @@ fn resize_rgba_with_workers(
     let mut out = vec![0u8; area];
     let src_row_bytes = src_w as usize * 4;
     let dst_row_bytes = dst_w as usize * 4;
-    run_row_bands(&mut out, dst_row_bytes, dst_h as usize, workers, |start_y, band| {
-        for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
-            let y = start_y + local_y;
-            let sy = ((y as u64 * u64::from(src_h)) / u64::from(dst_h)) as usize;
-            let sy = sy.min(src_h as usize - 1);
-            let src_row = &src[sy * src_row_bytes..(sy + 1) * src_row_bytes];
-            for x in 0..dst_w as usize {
-                let sx = ((x as u64 * u64::from(src_w)) / u64::from(dst_w)) as usize;
-                let sx = sx.min(src_w as usize - 1);
-                let s = sx * 4;
-                let d = x * 4;
-                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+    run_row_bands(
+        &mut out,
+        dst_row_bytes,
+        dst_h as usize,
+        workers,
+        |start_y, band| {
+            for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let y = start_y + local_y;
+                let sy = ((y as u64 * u64::from(src_h)) / u64::from(dst_h)) as usize;
+                let sy = sy.min(src_h as usize - 1);
+                let src_row = &src[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+                for x in 0..dst_w as usize {
+                    let sx = ((x as u64 * u64::from(src_w)) / u64::from(dst_w)) as usize;
+                    let sx = sx.min(src_w as usize - 1);
+                    let s = sx * 4;
+                    let d = x * 4;
+                    dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
             }
-        }
-    });
+        },
+    );
     Ok(out)
 }
 
@@ -281,9 +285,9 @@ fn resolve_window_rect_from_windows(id: &str, windows: &[WindowInfo]) -> R<Captu
                 .find(|w| w.title.eq_ignore_ascii_case(needle))
         })
         .or_else(|| {
-            windows
-                .iter()
-                .find(|w| !needle_lower.is_empty() && w.title.to_ascii_lowercase().contains(&needle_lower))
+            windows.iter().find(|w| {
+                !needle_lower.is_empty() && w.title.to_ascii_lowercase().contains(&needle_lower)
+            })
         })
         .ok_or_else(|| format!("window source '{id}' is unavailable: no matching window found"))?;
     let rect = matched.bounds.even();
@@ -590,12 +594,13 @@ impl ProjectorFeed {
             }
             SourceKind::Browser => {
                 let stop = Arc::new(AtomicBool::new(false));
-                let src = crate::screen_capture::studio::scene_sources::BrowserFrameSource::open_spec(
-                    &spec.id,
-                    1280,
-                    720,
-                    stop.clone(),
-                )?;
+                let src =
+                    crate::screen_capture::studio::scene_sources::BrowserFrameSource::open_spec(
+                        &spec.id,
+                        1280,
+                        720,
+                        stop.clone(),
+                    )?;
                 Ok(LiveHandle {
                     source: Box::new(src),
                     stop: Some(stop),
@@ -614,7 +619,9 @@ impl ProjectorFeed {
                     .to_socket_addrs()
                     .map_err(|err| format!("resolve SRT source '{}': {err}", spec.id))?
                     .next()
-                    .ok_or_else(|| format!("SRT source '{}' resolved no socket address", spec.id))?;
+                    .ok_or_else(|| {
+                        format!("SRT source '{}' resolved no socket address", spec.id)
+                    })?;
                 let passphrase = crate::engine_cli::stream_passphrase()?.unwrap_or_default();
                 let stream = SrtStreamSource::open_listener_async(
                     bind,
@@ -654,12 +661,8 @@ impl ProjectorFeed {
             }
             SourceKind::WebPage => {
                 let registry = crate::engine_cli::runtime_settings().ok();
-                let request = crate::web_page::scene_source_request(
-                    &spec.id,
-                    0,
-                    0,
-                    registry.as_ref(),
-                )?;
+                let request =
+                    crate::web_page::scene_source_request(&spec.id, 0, 0, registry.as_ref())?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
                     source: Box::new(WebPageFrameSource::open(request, clock)?),
@@ -869,7 +872,10 @@ impl ProjectorFeed {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }
-                let mut src = crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id)?;
+                let mut src =
+                    crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(
+                        &spec.id,
+                    )?;
                 if let Some(frame) = src.read_frame()? {
                     self.media_cache.insert(spec.id.clone(), frame.clone());
                     return Ok(Some(frame));
@@ -877,11 +883,10 @@ impl ProjectorFeed {
                 Ok(None)
             }
             SourceKind::Text => {
-                let mut src = crate::screen_capture::studio::scene_sources::TextFrameSource::from_spec(
-                    &spec.id,
-                    canvas_w,
-                    canvas_h,
-                );
+                let mut src =
+                    crate::screen_capture::studio::scene_sources::TextFrameSource::from_spec(
+                        &spec.id, canvas_w, canvas_h,
+                    );
                 src.read_frame()
             }
             SourceKind::NestedScene | SourceKind::Group => {
@@ -899,8 +904,7 @@ impl ProjectorFeed {
                 let pic_err = match crate::output_projector::decode_picture_for_feed(path) {
                     Ok(picture) => {
                         let bgra = rgba_to_bgra(&picture.rgba);
-                        let frame =
-                            StudioFrame::from_bgra(picture.width, picture.height, 0, bgra)?;
+                        let frame = StudioFrame::from_bgra(picture.width, picture.height, 0, bgra)?;
                         self.media_cache.insert(spec.id.clone(), frame.clone());
                         return Ok(Some(frame));
                     }
@@ -1140,7 +1144,9 @@ mod feed_unit_tests {
             kind: SourceKind::Screen,
             id: "monitor:0".into(),
         };
-        scene.layers.push(Layer::full_canvas("Screen0", spec.clone(), 16, 16));
+        scene
+            .layers
+            .push(Layer::full_canvas("Screen0", spec.clone(), 16, 16));
         let scenes = SceneSet {
             scenes: vec![scene],
             active: 0,
@@ -1172,7 +1178,10 @@ mod feed_unit_tests {
         let f2 = feed.raw_picture_for("program").unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         assert_eq!(feed.live_handles.len(), 1);
-        assert_ne!(f1.rgba[2], f2.rgba[2], "second tick must reflect updated live frame");
+        assert_ne!(
+            f1.rgba[2], f2.rgba[2],
+            "second tick must reflect updated live frame"
+        );
     }
 
     #[test]
@@ -1219,7 +1228,10 @@ mod feed_unit_tests {
         let mut srt_feed = make_feed(SourceKind::Srt, "not-an-srt-url");
         assert!(srt_feed.raw_picture_for("program").is_err());
 
-        let mut net_feed = make_feed(SourceKind::NetworkStream, "ftp://unsupported.invalid/stream");
+        let mut net_feed = make_feed(
+            SourceKind::NetworkStream,
+            "ftp://unsupported.invalid/stream",
+        );
         assert!(net_feed.raw_picture_for("program").is_err());
     }
 }

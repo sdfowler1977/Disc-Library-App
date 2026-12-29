@@ -136,11 +136,11 @@ where
                     let first_lba = index * chunk_sectors;
                     let sectors = chunk_sectors.min(plan.sector_count - first_lba);
                     let mut data = vec![0u8; sectors as usize * sector_size];
-                    let (readable, error) =
-                        match source.read(first_lba, sectors, &mut data, policy) {
-                            Ok(()) => (true, None),
-                            Err(reason) => (false, Some(reason)),
-                        };
+                    let (readable, error) = match source.read(first_lba, sectors, &mut data, policy)
+                    {
+                        Ok(()) => (true, None),
+                        Err(reason) => (false, Some(reason)),
+                    };
                     let chunk = Chunk {
                         index,
                         first_lba,

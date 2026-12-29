@@ -200,7 +200,11 @@ impl Server {
 
     fn fails(&self, name: &str, arguments: Value) -> String {
         let result = self.rpc("tools/call", json!({"name":name,"arguments":arguments}));
-        assert_eq!(result["isError"], json!(true), "the {name} call fails: {result}");
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the {name} call fails: {result}"
+        );
         result["content"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -237,7 +241,10 @@ fn a_frame_delay_is_converted_with_the_frame_rate() {
     assert_eq!(spec.effective_delay_ms(), 100);
     let ntsc = RenderDelaySpec::frames(3, 30_000, 1_001);
     assert_eq!(ntsc.effective_delay_ms(), 100);
-    assert_eq!(DelayUnit::parse("frames").expect("a unit"), DelayUnit::Frames);
+    assert_eq!(
+        DelayUnit::parse("frames").expect("a unit"),
+        DelayUnit::Frames
+    );
     assert_eq!(
         DelayUnit::parse("milliseconds").expect("a unit"),
         DelayUnit::Milliseconds
@@ -279,7 +286,13 @@ fn the_delay_is_kept_in_the_settings_registry() {
     let answer = cli(&data, json!({"action":"clear","source":"camera:0"}));
     assert_eq!(answer["removed"], json!(true));
     let answer = cli(&data, json!({"action":"list"}));
-    assert_eq!(answer["sources"].as_array().expect("the listed sources").len(), 0);
+    assert_eq!(
+        answer["sources"]
+            .as_array()
+            .expect("the listed sources")
+            .len(),
+        0
+    );
     let answer = cli(&data, json!({"action":"status"}));
     assert_eq!(answer["default"]["effective_delay_ms"], json!(120));
 
@@ -310,8 +323,7 @@ fn the_command_line_takes_the_action_on_its_own() {
         "--render-delay status failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answer: Value =
-        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("the answer is JSON");
     assert_eq!(answer["ok"], json!(true));
     assert_eq!(answer["action"], json!("status"));
 
@@ -324,8 +336,7 @@ fn the_command_line_takes_the_action_on_its_own() {
         "--render-delay set failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answer: Value =
-        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("the answer is JSON");
     assert_eq!(answer["delay"]["effective_delay_ms"], json!(90));
 
     // The action may also stand in the body, but the two must agree.
@@ -430,10 +441,7 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
     );
 
     // A field the chosen action does not read is refused.
-    let fault = server.fails(
-        "render_delay",
-        json!({"action":"status","delay_ms":120}),
-    );
+    let fault = server.fails("render_delay", json!({"action":"status","delay_ms":120}));
     assert!(
         fault.contains("delay_ms"),
         "the served surface must refuse the field: {fault}"
@@ -445,10 +453,7 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
 fn the_saved_sources_document_names_the_delay_of_each_source() {
     let mut specs = BTreeMap::new();
     specs.insert("camera:0".to_owned(), RenderDelaySpec::milliseconds(120));
-    specs.insert(
-        "screen:0".to_owned(),
-        RenderDelaySpec::frames(3, 30, 1),
-    );
+    specs.insert("screen:0".to_owned(), RenderDelaySpec::frames(3, 30, 1));
     let document = render_delay_filter::sources_to_json(&specs);
     let text = document.to_string();
     let read = render_delay_filter::parse_sources_json(&text).expect("the document reads");
@@ -473,15 +478,21 @@ fn the_control_carries_the_delay_of_every_source() {
     control.set_default(RenderDelaySpec::milliseconds(80));
     control.set("camera:0", RenderDelaySpec::milliseconds(200));
     assert_eq!(
-        control.spec("camera:0").map(|spec| spec.effective_delay_ms()),
+        control
+            .spec("camera:0")
+            .map(|spec| spec.effective_delay_ms()),
         Some(200)
     );
     assert_eq!(
-        control.spec("screen:0").map(|spec| spec.effective_delay_ms()),
+        control
+            .spec("screen:0")
+            .map(|spec| spec.effective_delay_ms()),
         Some(80)
     );
     assert_eq!(
-        control.own_spec("screen:0").map(|spec| spec.effective_delay_ms()),
+        control
+            .own_spec("screen:0")
+            .map(|spec| spec.effective_delay_ms()),
         None
     );
 }
@@ -551,8 +562,7 @@ fn render_delay_cli_and_mcp_enforce_memory_budget_modes_and_preserve_yolo_uncapp
         "--yolo --render-delay set failed: {}",
         String::from_utf8_lossy(&yolo_out.stderr)
     );
-    let yolo_json: Value =
-        serde_json::from_slice(&yolo_out.stdout).expect("yolo output parses");
+    let yolo_json: Value = serde_json::from_slice(&yolo_out.stdout).expect("yolo output parses");
     assert_eq!(yolo_json["ok"], json!(true));
     assert_eq!(yolo_json["delay"]["effective_delay_ms"], json!(500));
     assert_eq!(yolo_json["memory_budget"]["mode"], json!("YOLO"));

@@ -40,12 +40,7 @@ const SPEED: i32 = 3;
 const ANCHOR_X: f64 = 28.5;
 const ANCHOR_Y: f64 = 24.5;
 /// The four corners of the square at the anchor frame, as a planar region.
-const REGION_CORNERS: [[f64; 2]; 4] = [
-    [28.5, 24.5],
-    [37.5, 24.5],
-    [37.5, 33.5],
-    [28.5, 33.5],
-];
+const REGION_CORNERS: [[f64; 2]; 4] = [[28.5, 24.5], [37.5, 24.5], [37.5, 33.5], [28.5, 33.5]];
 /// How far a tracked sample may sit from its known truth, in pixels. The
 /// motion is three pixels per frame, so this still pins the trajectory.
 const TRACK_TOLERANCE: f64 = 3.0;
@@ -69,11 +64,7 @@ fn fixture_frame(frame: usize) -> Vec<u8> {
             let at = (y * WIDTH + x) * 3;
             let light = (x / 4 + y / 4) % 2 == 0;
             let noise = ((x * 31 + y * 17) % 23) as i32 - 11;
-            let (r, g, b) = if light {
-                (96, 100, 108)
-            } else {
-                (40, 44, 52)
-            };
+            let (r, g, b) = if light { (96, 100, 108) } else { (40, 44, 52) };
             out[at] = (r + noise).clamp(0, 255) as u8;
             out[at + 1] = (g + noise).clamp(0, 255) as u8;
             out[at + 2] = (b + noise).clamp(0, 255) as u8;
@@ -130,7 +121,10 @@ fn build_avi(dir: &Path, frames: &[Vec<u8>]) -> PathBuf {
 
     let hdrl = avi_list(
         b"hdrl",
-        &avi_list(b"strl", &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat()),
+        &avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &strh), avi_chunk(b"strf", &strf)].concat(),
+        ),
     );
     let stride = (WIDTH * 3 + 3) & !3;
     let mut movi_frames = Vec::new();
@@ -199,8 +193,14 @@ fn decode_mp4(path: &Path) -> Vec<Vec<u8>> {
         let sample = mp4::read_sample(&mut file, video, index).unwrap();
         let frame = decoder.decode_avcc_sample(&sample).unwrap();
         frames.push(
-            color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, video.width as usize, video.height as usize)
-                .unwrap(),
+            color::yuv420p_to_rgb24(
+                &frame.y,
+                &frame.u,
+                &frame.v,
+                video.width as usize,
+                video.height as usize,
+            )
+            .unwrap(),
         );
     }
     frames
@@ -445,7 +445,10 @@ fn status_answers_with_the_full_operation_surface_on_cli_and_rpc() {
     assert_eq!(defaults["window"], 7);
     assert_eq!(defaults["search_radius"], 48);
     assert_eq!(defaults["workers"], 0);
-    assert_eq!(out["tracker"], "coarse-to-fine pyramid block matching with sub-pixel refinement");
+    assert_eq!(
+        out["tracker"],
+        "coarse-to-fine pyramid block matching with sub-pixel refinement"
+    );
     assert_eq!(out["engine"], "in-house");
 
     // The action-then-body shorthand answers the same status.
@@ -583,7 +586,10 @@ fn the_cli_tracks_a_planar_region_and_fits_a_similarity() {
             );
         }
         let fit_error = sample["fit_error"].as_f64().unwrap();
-        assert!(fit_error.is_finite(), "region frame {frame}: a non-finite fit");
+        assert!(
+            fit_error.is_finite(),
+            "region frame {frame}: a non-finite fit"
+        );
         assert!(
             fit_error < TRACK_TOLERANCE,
             "region frame {frame}: the similarity fit drifted {fit_error}"
@@ -620,8 +626,7 @@ fn track_reports_and_mask_documents_round_trip_through_disk() {
     );
     assert_eq!(out["track_file"], report_path.to_str().unwrap());
     assert!(report_path.is_file(), "the track report was never written");
-    let report: Value =
-        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["width"], WIDTH);
     assert_eq!(report["height"], HEIGHT);
     assert_eq!(report["points"][0]["id"], "corner");
@@ -672,8 +677,7 @@ fn track_reports_and_mask_documents_round_trip_through_disk() {
     assert_eq!(out["path"], masks_path.to_str().unwrap());
 
     // The document on disk carries the tracked mask verbatim.
-    let document: Value =
-        serde_json::from_str(&fs::read_to_string(&masks_path).unwrap()).unwrap();
+    let document: Value = serde_json::from_str(&fs::read_to_string(&masks_path).unwrap()).unwrap();
     let list = document["masks"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     let spot = &list[0];
@@ -1103,9 +1107,15 @@ fn unpack_b64a_frame(sample: &[u8]) -> Vec<[u16; 4]> {
 /// plus a moving textured bright square.
 fn build_v210_mov(dir: &Path) -> PathBuf {
     let path = dir.join("fixture-10bit-v210.mov");
-    let mut writer =
-        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
-            .unwrap();
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_picture_rate(25, 1).unwrap();
     writer.set_color_info(1, 1, 1, false);
@@ -1149,9 +1159,15 @@ fn build_v210_mov(dir: &Path) -> PathBuf {
 /// RGB values and a 16-bit semi-transparent alpha channel.
 fn build_b64a_mov(dir: &Path) -> PathBuf {
     let path = dir.join("fixture-16bit-b64a.mov");
-    let mut writer =
-        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
-            .unwrap();
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_picture_rate(25, 1).unwrap();
     writer.set_color_info(1, 1, 1, true);
@@ -1222,13 +1238,20 @@ fn high_precision_v210_and_b64a_media_preserve_bit_depth_and_alpha() {
     // untouched 10-bit luma codes (301, 302, 303) must survive bit-exactly!
     let tracks = mp4::read_tracks(&out_v210).unwrap();
     let video = tracks.iter().find(|t| t.is_video()).unwrap();
-    assert_eq!(video.codec, "v210", "output must stay 10-bit v210, not H.264");
+    assert_eq!(
+        video.codec, "v210",
+        "output must stay 10-bit v210, not H.264"
+    );
     assert_eq!(video.sizes.len(), FRAME_COUNT);
     let mut file = fs::File::open(&out_v210).unwrap();
     let raw0 = mp4::read_sample(&mut file, video, 0).unwrap();
     let y0 = unpack_v210_y(&raw0, WIDTH, HEIGHT);
     assert_eq!(
-        [y0[48 * WIDTH + 72], y0[48 * WIDTH + 73], y0[48 * WIDTH + 74]],
+        [
+            y0[48 * WIDTH + 72],
+            y0[48 * WIDTH + 73],
+            y0[48 * WIDTH + 74]
+        ],
         [301, 302, 303],
         "fine 10-bit luma values outside mask must not be quantized to 8-bit"
     );
@@ -1260,7 +1283,10 @@ fn high_precision_v210_and_b64a_media_preserve_bit_depth_and_alpha() {
     assert_eq!(applied_hevc["codec"], "hevc_intra");
     let hevc_tracks = mp4::read_tracks(&out_hevc).unwrap();
     let hevc_video = hevc_tracks.iter().find(|t| t.is_video()).unwrap();
-    assert_eq!(hevc_video.codec, "hvc1", "10-bit MP4 output must encode 10-bit HEVC, not H.264");
+    assert_eq!(
+        hevc_video.codec, "hvc1",
+        "10-bit MP4 output must encode 10-bit HEVC, not H.264"
+    );
 
     // --- 2. 16-bit RGBA b64a MOV -> apply -> 16-bit RGBA b64a MOV preserving 16-bit RGB + alpha ---
     let b64a_src = build_b64a_mov(dir.path());
@@ -1334,9 +1360,15 @@ fn high_precision_v210_and_b64a_media_preserve_bit_depth_and_alpha() {
 /// (48, 32) rotates from 0 deg to 45 deg in 9-degree increments.
 fn build_rotating_square_mov(dir: &Path) -> PathBuf {
     let path = dir.join("rotating-square.mov");
-    let mut writer =
-        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
-            .unwrap();
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_picture_rate(25, 1).unwrap();
     writer.set_color_info(1, 1, 1, true);
@@ -1368,8 +1400,13 @@ fn build_rotating_square_mov(dir: &Path) -> PathBuf {
                         (true, true) => 140,
                         (false, true) => 215,
                     };
-                    let near_corner = (lx.abs() - 7.0).abs() <= 1.5 && (ly.abs() - 7.0).abs() <= 1.5;
-                    let fg = if near_corner { 35u16 * 257 } else { quad_base * 257 };
+                    let near_corner =
+                        (lx.abs() - 7.0).abs() <= 1.5 && (ly.abs() - 7.0).abs() <= 1.5;
+                    let fg = if near_corner {
+                        35u16 * 257
+                    } else {
+                        quad_base * 257
+                    };
                     pixels[py * WIDTH + px] = [65535, fg, fg, fg];
                 } else {
                     pixels[py * WIDTH + px] = [65535, bg, bg, bg];
@@ -1409,7 +1446,11 @@ fn rotated_rectangle_and_ellipse_masks_survive_tracking_generation_and_export() 
         }),
     );
     let region_samples = tracked["regions"][0]["samples"].as_array().unwrap();
-    assert_eq!(region_samples.len(), 6, "all 6 rotating frames should be tracked");
+    assert_eq!(
+        region_samples.len(),
+        6,
+        "all 6 rotating frames should be tracked"
+    );
     let final_rot = region_samples[5]["rotation_deg"].as_f64().unwrap();
     assert!(
         (final_rot - 45.0).abs() < 12.0,

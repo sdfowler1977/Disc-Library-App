@@ -18,8 +18,8 @@
 
 use crate::bridge;
 use crate::design_widgets;
-use crate::net;
 use crate::native::Canvas;
+use crate::net;
 use crate::overrides;
 use crate::paint::{AMBER, CYAN, GREEN, LINE, MUTED, SOFT, WHITE};
 use crate::preview_viewport::Rect;
@@ -101,9 +101,8 @@ impl Geometry {
 pub fn geometry() -> &'static Geometry {
     static GEOMETRY: OnceLock<Geometry> = OnceLock::new();
     GEOMETRY.get_or_init(|| {
-        Geometry::read(design_widgets::serve()).unwrap_or_else(|error| {
-            panic!("the serve declaration is incomplete: {error}")
-        })
+        Geometry::read(design_widgets::serve())
+            .unwrap_or_else(|error| panic!("the serve declaration is incomplete: {error}"))
     })
 }
 
@@ -353,9 +352,7 @@ impl Binding {
     /// is read back. Nothing is sent.
     pub fn local() -> Option<Ipv4Addr> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-        socket
-            .connect((Ipv4Addr::new(192, 0, 2, 1), 9))
-            .ok()?;
+        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
         match socket.local_addr().ok()? {
             std::net::SocketAddr::V4(address) => Some(*address.ip()),
             std::net::SocketAddr::V6(_) => None,
@@ -599,7 +596,10 @@ impl ServeControls {
     pub fn status_detail(&self, endpoint: Endpoint, live_addresses: &[String]) -> (String, u32) {
         let line = self.status(endpoint, live_addresses);
         let pending_on = self.enabled[endpoint as usize];
-        let color = match (Self::live_url_for(endpoint, live_addresses).is_some(), pending_on) {
+        let color = match (
+            Self::live_url_for(endpoint, live_addresses).is_some(),
+            pending_on,
+        ) {
             (true, true) => GREEN,
             (true, false) | (false, true) => AMBER,
             (false, false) => MUTED,
@@ -628,7 +628,12 @@ impl ServeControls {
     /// the state's configuration; the listener runs while any endpoint is on.
     pub fn apply(&self, state: &mut bridge::State) -> String {
         let plan = self.listen_plan();
-        state.apply_serve_plan(self.enabled, plan.port, plan.address.is_some(), plan.announce)
+        state.apply_serve_plan(
+            self.enabled,
+            plan.port,
+            plan.address.is_some(),
+            plan.announce,
+        )
     }
 
     /// Whether a peer is paired for task exchange.
@@ -705,9 +710,12 @@ impl ServeControls {
                     let button = Rect::new(
                         area.x,
                         y,
-                        node.minimum_width.expect("the scan button declares a width") as i32,
+                        node.minimum_width
+                            .expect("the scan button declares a width")
+                            as i32,
                         node.minimum_height
-                            .expect("the scan button declares a height") as i32,
+                            .expect("the scan button declares a height")
+                            as i32,
                     );
                     canvas.panel(
                         button.x,
@@ -739,14 +747,7 @@ impl ServeControls {
                         }
                         (_, Some(label)) => {
                             canvas.center(
-                                button.x,
-                                button.y,
-                                button.w,
-                                button.h,
-                                label,
-                                12,
-                                false,
-                                WHITE,
+                                button.x, button.y, button.w, button.h, label, 12, false, WHITE,
                             );
                         }
                         _ => {}
@@ -895,14 +896,7 @@ impl ServeControls {
                 face,
             );
             canvas.center(
-                choice.x,
-                choice.y,
-                choice.w,
-                choice.h,
-                caption,
-                10,
-                chosen,
-                ink,
+                choice.x, choice.y, choice.w, choice.h, caption, 10, chosen, ink,
             );
             regions.push((Control::Binding(index), choice));
         }
@@ -996,16 +990,7 @@ impl ServeControls {
             WHITE,
         );
         canvas.panel(up.x, up.y, up.w, up.h, geometry.corner_radius, LINE, LINE);
-        canvas.center(
-            up.x,
-            up.y,
-            up.w,
-            up.h,
-            glyph("port_raise"),
-            16,
-            true,
-            WHITE,
-        );
+        canvas.center(up.x, up.y, up.w, up.h, glyph("port_raise"), 16, true, WHITE);
         regions.push((Control::PortDown, down));
         regions.push((Control::PortUp, up));
         y + row.h + geometry.row_gap
@@ -1034,7 +1019,15 @@ fn draw_switch(canvas: &mut Canvas, rect: Rect, on: bool) {
     canvas.panel(rect.x, rect.y, rect.w, rect.h, rect.h / 2, edge, edge);
     let knob = if on { rect.right() - rect.h } else { rect.x };
     let fill = if on { WHITE } else { SOFT };
-    canvas.panel(knob + 2, rect.y + 2, rect.h - 4, rect.h - 4, (rect.h - 4) / 2, fill, fill);
+    canvas.panel(
+        knob + 2,
+        rect.y + 2,
+        rect.h - 4,
+        rect.h - 4,
+        (rect.h - 4) / 2,
+        fill,
+        fill,
+    );
 }
 
 #[cfg(test)]
@@ -1069,7 +1062,9 @@ mod tests {
     /// The data folder name is read from the environment, which is shared by
     /// every test in the process, so the test holds the environment lock for
     /// its whole body and the folder guard restores it afterwards.
-    fn isolated(tag: &str) -> (
+    fn isolated(
+        tag: &str,
+    ) -> (
         std::sync::RwLockWriteGuard<'static, ()>,
         crate::overrides::TestDataDir,
     ) {
@@ -1169,7 +1164,9 @@ mod tests {
         assert_eq!(peer.role, "peer");
         assert!(!peer.trusted);
         assert!(Peer::from_value(&serde_json::json!({"role": "x"})).is_none());
-        assert!(Peer::from_value(&serde_json::json!({"url": "http://not-an-address:1/mcp"})).is_none());
+        assert!(
+            Peer::from_value(&serde_json::json!({"url": "http://not-an-address:1/mcp"})).is_none()
+        );
     }
 
     #[test]
@@ -1226,7 +1223,10 @@ mod tests {
         let controls = ServeControls::load(&cfg);
         assert_eq!(controls.enabled, [true, false, false]);
         // Without a tailnet address there is nothing to bind besides loopback.
-        assert!(matches!(controls.binding, Binding::Loopback | Binding::Overlay(_)));
+        assert!(matches!(
+            controls.binding,
+            Binding::Loopback | Binding::Overlay(_)
+        ));
     }
 
     #[test]
@@ -1288,7 +1288,10 @@ mod tests {
             "http://127.0.0.1:18767/a2a".to_owned(),
         ];
 
-        assert_eq!(controls.status_detail(Endpoint::Mcp, &stopped), ("MCP  Off".into(), MUTED));
+        assert_eq!(
+            controls.status_detail(Endpoint::Mcp, &stopped),
+            ("MCP  Off".into(), MUTED)
+        );
         assert!(controls.toggle(Endpoint::Mcp));
         // Unapplied toggle when stopped must report Pending apply in AMBER, never a live URL.
         assert_eq!(
@@ -1302,7 +1305,10 @@ mod tests {
         );
         // Toggling ACP on before Apply while only MCP is live must NEVER paint
         // a green /acp URL.
-        assert_eq!(controls.status_detail(Endpoint::Acp, &mcp_live), ("ACP  Off".into(), MUTED));
+        assert_eq!(
+            controls.status_detail(Endpoint::Acp, &mcp_live),
+            ("ACP  Off".into(), MUTED)
+        );
         assert!(controls.toggle(Endpoint::Acp));
         let (acp_pending, acp_color) = controls.status_detail(Endpoint::Acp, &mcp_live);
         assert_eq!(acp_pending, "ACP  Pending apply");
@@ -1313,7 +1319,10 @@ mod tests {
         // Off; it truthfully shows the live URL with (pending off) in AMBER.
         assert!(!controls.toggle(Endpoint::Mcp));
         let (mcp_stopping, mcp_color) = controls.status_detail(Endpoint::Mcp, &mcp_live);
-        assert_eq!(mcp_stopping, "MCP  http://127.0.0.1:18767/mcp (pending off)");
+        assert_eq!(
+            mcp_stopping,
+            "MCP  http://127.0.0.1:18767/mcp (pending off)"
+        );
         assert_eq!(mcp_color, AMBER);
 
         // Once ACP and A2A are applied and live, both report their real URLs in GREEN.
@@ -1353,7 +1362,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(choices, (0..controls.binding_options().len()).collect::<Vec<_>>());
+        assert_eq!(
+            choices,
+            (0..controls.binding_options().len()).collect::<Vec<_>>()
+        );
         assert!(!choices.is_empty());
         for (_, rect) in &regions {
             assert!(rect.w > 0 && rect.h > 0);
@@ -1435,7 +1447,9 @@ mod tests {
         assert_eq!(drawn, declared);
         assert_eq!(endpoints().len(), 3);
         // The binding names and the port range are the declaration's.
-        let binding = declaration.node("content.disc-library.serve.binding").unwrap();
+        let binding = declaration
+            .node("content.disc-library.serve.binding")
+            .unwrap();
         let forms: Vec<&str> = binding
             .properties
             .get("forms")

@@ -90,7 +90,8 @@ impl PlatformLiveVideoEncoder {
                 u64,
                 u64,
                 bool,
-            ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
+            )
+                -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
             flush_fn: impl Fn(&mut E) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String>,
         ) -> Option<Vec<u8>> {
             if let Some(cfg) = initial.filter(|c| c.len() >= min_cfg_len) {
@@ -120,9 +121,15 @@ impl PlatformLiveVideoEncoder {
         }
 
         // 1. Discrete hardware media encoder
-        if let Ok(mut enc) =
-            NvencLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
-        {
+        if let Ok(mut enc) = NvencLiveVideoEncoder::open_codec(
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            gop,
+        ) {
             let initial = enc.config_record();
             if let Some(cfg) = probe_hw(
                 &mut enc,
@@ -185,9 +192,15 @@ impl PlatformLiveVideoEncoder {
         }
 
         // 3. Driver library hardware video encoder
-        if let Ok(mut enc) =
-            VaapiLiveVideoEncoder::open_codec(codec, pixel_format, width, height, fps, bitrate_kbps, gop)
-        {
+        if let Ok(mut enc) = VaapiLiveVideoEncoder::open_codec(
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            gop,
+        ) {
             if let Some(cfg) = probe_hw(
                 &mut enc,
                 width,
@@ -272,7 +285,10 @@ pub fn encoder_families() -> Vec<EncoderFamily> {
         .chain(driver_library_families())
         .chain(graphics_interface_families())
     {
-        match families.iter_mut().find(|known| known.codec == family.codec) {
+        match families
+            .iter_mut()
+            .find(|known| known.codec == family.codec)
+        {
             Some(known) => {
                 if family.pixel_format == PixelFormat::P010
                     && known.pixel_format != PixelFormat::P010
@@ -605,22 +621,16 @@ struct VkVideoCapabilities {
 }
 
 type VkGetInstanceProcAddr = unsafe extern "C" fn(instance: P, name: *const i8) -> P;
-type VkCreateInstance = unsafe extern "C" fn(
-    info: *const VkInstanceCreateInfo,
-    allocator: P,
-    instance: *mut P,
-) -> i32;
+type VkCreateInstance =
+    unsafe extern "C" fn(info: *const VkInstanceCreateInfo, allocator: P, instance: *mut P) -> i32;
 type VkDestroyInstance = unsafe extern "C" fn(instance: P, allocator: P);
 type VkEnumerateInstanceExtensionProperties = unsafe extern "C" fn(
     layer: *const i8,
     count: *mut u32,
     properties: *mut VkExtensionProperties,
 ) -> i32;
-type VkEnumeratePhysicalDevices = unsafe extern "C" fn(
-    instance: P,
-    count: *mut u32,
-    devices: *mut P,
-) -> i32;
+type VkEnumeratePhysicalDevices =
+    unsafe extern "C" fn(instance: P, count: *mut u32, devices: *mut P) -> i32;
 type VkGetPhysicalDeviceVideoCapabilities = unsafe extern "C" fn(
     device: P,
     profile: *const VkVideoProfileInfo,
@@ -646,8 +656,12 @@ fn graphics_interface_families() -> Vec<EncoderFamily> {
     let (get_proc, create_instance, destroy_instance, enumerate_extensions) = unsafe {
         (
             std::mem::transmute::<P, VkGetInstanceProcAddr>(address),
-            std::mem::transmute::<P, VkCreateInstance>(lookup(handle, "vkCreateInstance").unwrap_or(null_mut())),
-            std::mem::transmute::<P, VkDestroyInstance>(lookup(handle, "vkDestroyInstance").unwrap_or(null_mut())),
+            std::mem::transmute::<P, VkCreateInstance>(
+                lookup(handle, "vkCreateInstance").unwrap_or(null_mut()),
+            ),
+            std::mem::transmute::<P, VkDestroyInstance>(
+                lookup(handle, "vkDestroyInstance").unwrap_or(null_mut()),
+            ),
             std::mem::transmute::<P, VkEnumerateInstanceExtensionProperties>(
                 lookup(handle, "vkEnumerateInstanceExtensionProperties").unwrap_or(null_mut()),
             ),
@@ -670,7 +684,10 @@ fn graphics_interface_families() -> Vec<EncoderFamily> {
     // point is looked up in it.
     unsafe {
         let enumerate = get_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr().cast());
-        let capabilities = get_proc(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr().cast());
+        let capabilities = get_proc(
+            instance,
+            c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr().cast(),
+        );
         if enumerate.is_null() || capabilities.is_null() {
             destroy_instance(instance, null_mut());
             return Vec::new();
@@ -756,7 +773,10 @@ fn open_instance(create_instance: VkCreateInstance) -> Option<P> {
 }
 
 /// The encoders one physical device offers.
-fn device_families(device: P, capabilities: VkGetPhysicalDeviceVideoCapabilities) -> Vec<EncoderFamily> {
+fn device_families(
+    device: P,
+    capabilities: VkGetPhysicalDeviceVideoCapabilities,
+) -> Vec<EncoderFamily> {
     let mut families = Vec::new();
     for (operation, codec) in [
         (OPERATION_ENCODE_H264, VideoCodec::H264),
@@ -1146,7 +1166,8 @@ struct NvEncodeApiFunctionList {
     initialize_encoder: Option<unsafe extern "C" fn(P, *mut NvEncInitParams) -> i32>,
     create_input_buffer: Option<unsafe extern "C" fn(P, *mut NvEncCreateInputBuffer) -> i32>,
     destroy_input_buffer: Option<unsafe extern "C" fn(P, P) -> i32>,
-    create_bitstream_buffer: Option<unsafe extern "C" fn(P, *mut NvEncCreateBitstreamBuffer) -> i32>,
+    create_bitstream_buffer:
+        Option<unsafe extern "C" fn(P, *mut NvEncCreateBitstreamBuffer) -> i32>,
     destroy_bitstream_buffer: Option<unsafe extern "C" fn(P, P) -> i32>,
     encode_picture: Option<unsafe extern "C" fn(P, *mut NvEncPicParams) -> i32>,
     lock_bitstream: Option<unsafe extern "C" fn(P, *mut NvEncLockBitstream) -> i32>,
@@ -1161,7 +1182,8 @@ struct NvEncodeApiFunctionList {
     unmap_input_resource: P,
     destroy_encoder: Option<unsafe extern "C" fn(P) -> i32>,
     invalidate_ref_frames: P,
-    open_encode_session_ex: Option<unsafe extern "C" fn(*mut NvEncOpenSessionExParams, *mut P) -> i32>,
+    open_encode_session_ex:
+        Option<unsafe extern "C" fn(*mut NvEncOpenSessionExParams, *mut P) -> i32>,
     register_resource: P,
     unregister_resource: P,
     reconfigure_encoder: Option<unsafe extern "C" fn(P, *mut NvEncReconfigureParams) -> i32>,
@@ -1171,9 +1193,8 @@ struct NvEncodeApiFunctionList {
     run_me_only: P,
     get_last_error_string: P,
     set_io_cuda_streams: P,
-    get_encode_preset_config_ex: Option<
-        unsafe extern "C" fn(P, NvGuid, NvGuid, u32, *mut NvEncPresetConfig) -> i32,
-    >,
+    get_encode_preset_config_ex:
+        Option<unsafe extern "C" fn(P, NvGuid, NvGuid, u32, *mut NvEncPresetConfig) -> i32>,
     get_sequence_param_ex: P,
     reserved2: [P; 277],
 }
@@ -1201,8 +1222,7 @@ impl Drop for CudaCtxGuard {
 }
 
 fn open_cuda_and_nvenc() -> Result<(CudaCtxGuard, NvEncodeApiFunctionList, P), String> {
-    if std::env::var("CUDA_VISIBLE_DEVICES")
-        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1")
+    if std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1")
     {
         return Err("CUDA disabled by CUDA_VISIBLE_DEVICES".into());
     }
@@ -1224,18 +1244,17 @@ fn open_cuda_and_nvenc() -> Result<(CudaCtxGuard, NvEncodeApiFunctionList, P), S
         return Err("Missing NVENC entry points".into());
     };
     // SAFETY: symbols were loaded from `libcuda.so.1` and `libnvidia-encode.so.1` with exact C ABI.
-    let (cu_init, cu_count, cu_get, cu_ctx_create, cu_ctx_destroy, max_ver_fn, create_inst_fn) =
-        unsafe {
-            (
-                std::mem::transmute::<P, CuInit>(cu_init),
-                std::mem::transmute::<P, CuDeviceGetCount>(cu_count),
-                std::mem::transmute::<P, CuDeviceGet>(cu_get),
-                std::mem::transmute::<P, CuCtxCreate>(cu_ctx_create),
-                std::mem::transmute::<P, CuCtxDestroy>(cu_ctx_destroy),
-                std::mem::transmute::<P, NvEncGetMaxVer>(max_ver_sym),
-                std::mem::transmute::<P, NvEncCreateInstance>(create_inst_sym),
-            )
-        };
+    let (cu_init, cu_count, cu_get, cu_ctx_create, cu_ctx_destroy, max_ver_fn, create_inst_fn) = unsafe {
+        (
+            std::mem::transmute::<P, CuInit>(cu_init),
+            std::mem::transmute::<P, CuDeviceGetCount>(cu_count),
+            std::mem::transmute::<P, CuDeviceGet>(cu_get),
+            std::mem::transmute::<P, CuCtxCreate>(cu_ctx_create),
+            std::mem::transmute::<P, CuCtxDestroy>(cu_ctx_destroy),
+            std::mem::transmute::<P, NvEncGetMaxVer>(max_ver_sym),
+            std::mem::transmute::<P, NvEncCreateInstance>(create_inst_sym),
+        )
+    };
     let mut drv_max_ver = 0u32;
     // SAFETY: `drv_max_ver` is a valid writable u32 slot.
     if unsafe { max_ver_fn(&mut drv_max_ver) } != NV_ENC_SUCCESS {
@@ -1342,7 +1361,9 @@ fn nvenc_families() -> Vec<EncoderFamily> {
     }
     if let Some(destroy) = api.destroy_encoder {
         // SAFETY: close the probed NVENC session before dropping CUDA context.
-        unsafe { let _ = destroy(encoder); }
+        unsafe {
+            let _ = destroy(encoder);
+        }
     }
     families
 }
@@ -1414,7 +1435,9 @@ impl NvencH264LiveEncoder {
         let cleanup_enc = |enc: P| {
             if let Some(destroy) = api.destroy_encoder {
                 // SAFETY: clean up opened NVENC handle on early init error.
-                unsafe { let _ = destroy(enc); }
+                unsafe {
+                    let _ = destroy(enc);
+                }
             }
         };
         let Some(get_preset_ex) = api.get_encode_preset_config_ex else {
@@ -1465,7 +1488,9 @@ impl NvencH264LiveEncoder {
         };
         if st != NV_ENC_SUCCESS {
             cleanup_enc(encoder);
-            return Err(format!("nvEncGetEncodePresetConfigEx({codec:?}) failed ({st})"));
+            return Err(format!(
+                "nvEncGetEncodePresetConfigEx({codec:?}) failed ({st})"
+            ));
         }
 
         let mut encode_cfg = Box::new(preset_cfg.preset_cfg);
@@ -1532,7 +1557,9 @@ impl NvencH264LiveEncoder {
         let st = unsafe { create_in(encoder, &mut in_req) };
         if st != NV_ENC_SUCCESS || in_req.input_buffer.is_null() {
             cleanup_enc(encoder);
-            return Err(format!("nvEncCreateInputBuffer({pixel_format:?}) failed ({st})"));
+            return Err(format!(
+                "nvEncCreateInputBuffer({pixel_format:?}) failed ({st})"
+            ));
         }
 
         let mut bs_req: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
@@ -1540,7 +1567,9 @@ impl NvencH264LiveEncoder {
         let st = unsafe { create_bs(encoder, &mut bs_req) };
         if st != NV_ENC_SUCCESS || bs_req.bitstream_buffer.is_null() {
             if let Some(destroy_in) = api.destroy_input_buffer {
-                unsafe { let _ = destroy_in(encoder, in_req.input_buffer); }
+                unsafe {
+                    let _ = destroy_in(encoder, in_req.input_buffer);
+                }
             }
             cleanup_enc(encoder);
             return Err(format!("nvEncCreateBitstreamBuffer failed ({st})"));
@@ -1747,7 +1776,9 @@ impl NvencH264LiveEncoder {
             Vec::new()
         };
         // SAFETY: pair `nvEncLockBitstream` with `nvEncUnlockBitstream`.
-        unsafe { let _ = unlock_bs(self.encoder, self.bitstream_buf); }
+        unsafe {
+            let _ = unlock_bs(self.encoder, self.bitstream_buf);
+        }
 
         Ok(self.packer.pack(&bytes).into_iter().collect())
     }
@@ -1778,7 +1809,9 @@ impl NvencH264LiveEncoder {
             let mut eos: NvEncPicParams = unsafe { std::mem::zeroed() };
             eos.version = nvenc_struct_ver(6) | (1u32 << 31);
             eos.encode_pic_flags = NV_ENC_PIC_FLAG_EOS;
-            unsafe { let _ = enc_pic(self.encoder, &mut eos); }
+            unsafe {
+                let _ = enc_pic(self.encoder, &mut eos);
+            }
         }
         Ok(Vec::new())
     }
@@ -1794,19 +1827,25 @@ impl Drop for NvencH264LiveEncoder {
         if !self.bitstream_buf.is_null() {
             if let Some(destroy_bs) = self.api.destroy_bitstream_buffer {
                 // SAFETY: destroy output bitstream buffer owned by `self.encoder`.
-                unsafe { let _ = destroy_bs(self.encoder, self.bitstream_buf); }
+                unsafe {
+                    let _ = destroy_bs(self.encoder, self.bitstream_buf);
+                }
             }
         }
         if !self.input_buf.is_null() {
             if let Some(destroy_in) = self.api.destroy_input_buffer {
                 // SAFETY: destroy input buffer owned by `self.encoder`.
-                unsafe { let _ = destroy_in(self.encoder, self.input_buf); }
+                unsafe {
+                    let _ = destroy_in(self.encoder, self.input_buf);
+                }
             }
         }
         if !self.encoder.is_null() {
             if let Some(destroy_enc) = self.api.destroy_encoder {
                 // SAFETY: destroy encoder handle before `_cuda` drops `cuCtxDestroy_v2`.
-                unsafe { let _ = destroy_enc(self.encoder); }
+                unsafe {
+                    let _ = destroy_enc(self.encoder);
+                }
             }
         }
     }
@@ -2410,33 +2449,63 @@ impl VaapiLiveVideoEncoder {
             }
             _ => {
                 unsafe { (api.terminate)(display) };
-                return Err(format!("Unsupported VA-API pair {codec:?}/{pixel_format:?}"));
+                return Err(format!(
+                    "Unsupported VA-API pair {codec:?}/{pixel_format:?}"
+                ));
             }
         };
 
         let mut config_id = VA_INVALID_ID;
         let mut attribs_cbr = [
-            VaConfigAttrib { kind: CONFIG_ATTRIB_RT_FORMAT, value: rt_fmt },
-            VaConfigAttrib { kind: CONFIG_ATTRIB_RATE_CONTROL, value: VA_RC_CBR },
+            VaConfigAttrib {
+                kind: CONFIG_ATTRIB_RT_FORMAT,
+                value: rt_fmt,
+            },
+            VaConfigAttrib {
+                kind: CONFIG_ATTRIB_RATE_CONTROL,
+                value: VA_RC_CBR,
+            },
             VaConfigAttrib {
                 kind: CONFIG_ATTRIB_ENC_PACKED_HEADERS,
                 value: VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE,
             },
         ];
         let mut attribs_vbr = [
-            VaConfigAttrib { kind: CONFIG_ATTRIB_RT_FORMAT, value: rt_fmt },
-            VaConfigAttrib { kind: CONFIG_ATTRIB_RATE_CONTROL, value: VA_RC_VBR },
+            VaConfigAttrib {
+                kind: CONFIG_ATTRIB_RT_FORMAT,
+                value: rt_fmt,
+            },
+            VaConfigAttrib {
+                kind: CONFIG_ATTRIB_RATE_CONTROL,
+                value: VA_RC_VBR,
+            },
         ];
         let mut cfg_ok = false;
         'cfg: for ep in [ENTRY_POINT_ENCODE, ENTRY_POINT_ENCODE_LP] {
-            if unsafe { (api.create_config)(display, profile, ep, attribs_cbr.as_mut_ptr(), 3, &mut config_id) }
-                == STATUS_SUCCESS
+            if unsafe {
+                (api.create_config)(
+                    display,
+                    profile,
+                    ep,
+                    attribs_cbr.as_mut_ptr(),
+                    3,
+                    &mut config_id,
+                )
+            } == STATUS_SUCCESS
             {
                 cfg_ok = true;
                 break 'cfg;
             }
-            if unsafe { (api.create_config)(display, profile, ep, attribs_vbr.as_mut_ptr(), 2, &mut config_id) }
-                == STATUS_SUCCESS
+            if unsafe {
+                (api.create_config)(
+                    display,
+                    profile,
+                    ep,
+                    attribs_vbr.as_mut_ptr(),
+                    2,
+                    &mut config_id,
+                )
+            } == STATUS_SUCCESS
             {
                 cfg_ok = true;
                 break 'cfg;
@@ -2444,7 +2513,9 @@ impl VaapiLiveVideoEncoder {
         }
         if !cfg_ok {
             unsafe { (api.terminate)(display) };
-            return Err(format!("VA-API driver does not support {codec:?}/{pixel_format:?} encode"));
+            return Err(format!(
+                "VA-API driver does not support {codec:?}/{pixel_format:?} encode"
+            ));
         }
 
         let mut surfaces = [VA_INVALID_SURFACE; 3];
@@ -2642,7 +2713,12 @@ impl VaapiLiveVideoEncoder {
         }
     }
 
-    fn push_packed_header(&self, bufs: &mut Vec<u32>, hdr_type: u32, data: &[u8]) -> Result<(), String> {
+    fn push_packed_header(
+        &self,
+        bufs: &mut Vec<u32>,
+        hdr_type: u32,
+        data: &[u8],
+    ) -> Result<(), String> {
         let param = VaEncPackedHeaderParameterBuffer {
             ty: hdr_type,
             bit_length: (data.len() as u32).saturating_mul(8),
@@ -2703,7 +2779,9 @@ impl VaapiLiveVideoEncoder {
         let cleanup_bufs = |api: &VaApi, dpy: P, ids: &[u32]| {
             for &id in ids {
                 if id != VA_INVALID_ID {
-                    unsafe { let _ = (api.destroy_buffer)(dpy, id); }
+                    unsafe {
+                        let _ = (api.destroy_buffer)(dpy, id);
+                    }
                 }
             }
         };
@@ -2738,8 +2816,11 @@ impl VaapiLiveVideoEncoder {
                     40
                 };
                 if is_idr {
-                    let sps_annex =
-                        crate::h264_annexb::build_vaapi_h264_sps_annex_b(self.width, self.height, self.fps);
+                    let sps_annex = crate::h264_annexb::build_vaapi_h264_sps_annex_b(
+                        self.width,
+                        self.height,
+                        self.fps,
+                    );
                     let pps_annex = crate::h264_annexb::build_vaapi_h264_pps_annex_b(26);
                     self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_SEQUENCE, &sps_annex)?;
                     self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_PICTURE, &pps_annex)?;
@@ -2765,7 +2846,11 @@ impl VaapiLiveVideoEncoder {
                     bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
                 }
 
-                let frame_num = if is_idr { 0 } else { (self.frame_idx % 16) as u16 };
+                let frame_num = if is_idr {
+                    0
+                } else {
+                    (self.frame_idx % 16) as u16
+                };
                 let poc = (frame_num as i32) * 2;
                 let curr_pic = VaPictureH264 {
                     picture_id: curr_recon,
@@ -2865,7 +2950,11 @@ impl VaapiLiveVideoEncoder {
                     bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
                 }
 
-                let poc = if is_idr { 0 } else { (self.frame_idx % 256) as i32 };
+                let poc = if is_idr {
+                    0
+                } else {
+                    (self.frame_idx % 256) as i32
+                };
                 let curr_pic = VaPictureHevc {
                     picture_id: curr_recon,
                     pic_order_cnt: poc,
@@ -2887,7 +2976,7 @@ impl VaapiLiveVideoEncoder {
                 pic.coded_buf = self.coded_buf;
                 pic.pic_init_qp = 26;
                 pic.nal_unit_type = if is_idr { 19 } else { 1 }; // IDR_W_RADL=19, TRAIL_R=1
-                // coding_type (1=I, 2=P) | reference_pic_flag (bit 2) | cu_qp_delta_enabled (bit 7)
+                                                                 // coding_type (1=I, 2=P) | reference_pic_flag (bit 2) | cu_qp_delta_enabled (bit 7)
                 pic.pic_fields = (if is_idr { 1 } else { 2 }) | (1 << 2) | (1 << 7);
                 bufs.push(self.create_param_buf(VA_BUF_ENC_PIC, &pic)?);
 
@@ -2908,7 +2997,11 @@ impl VaapiLiveVideoEncoder {
             } else if self.codec == VideoCodec::Av1 {
                 // AV1 Profile 0 (8-bit NV12 / 10-bit P010) for Intel Arc & AMD RDNA3+
                 let main10 = self.pixel_format == PixelFormat::P010;
-                let order_hint = if is_idr { 0u8 } else { (self.frame_idx & 0x7F) as u8 };
+                let order_hint = if is_idr {
+                    0u8
+                } else {
+                    (self.frame_idx & 0x7F) as u8
+                };
                 let refresh_flags: u8 = if is_idr { 0xFF } else { 0x01 };
                 let seq_level_idx: u8 =
                     crate::h264_annexb::av1_level_idx(self.width, self.height, self.fps) as u8;
@@ -2982,7 +3075,9 @@ impl VaapiLiveVideoEncoder {
 
             // SAFETY: vaBeginPicture -> vaRenderPicture -> vaEndPicture -> vaSyncSurface.
             unsafe {
-                if (self.api.begin_picture)(self.display, self.context_id, input_surface) != STATUS_SUCCESS {
+                if (self.api.begin_picture)(self.display, self.context_id, input_surface)
+                    != STATUS_SUCCESS
+                {
                     return Err("vaBeginPicture failed".into());
                 }
                 if (self.api.render_picture)(
@@ -3010,7 +3105,8 @@ impl VaapiLiveVideoEncoder {
 
         // Read compressed bitstream segments out of `self.coded_buf`.
         let mut seg_ptr = null_mut();
-        if unsafe { (self.api.map_buffer)(self.display, self.coded_buf, &mut seg_ptr) } != STATUS_SUCCESS
+        if unsafe { (self.api.map_buffer)(self.display, self.coded_buf, &mut seg_ptr) }
+            != STATUS_SUCCESS
             || seg_ptr.is_null()
         {
             return Err("vaMapBuffer(coded_buf) failed".into());
@@ -3130,7 +3226,9 @@ mod nvenc_abi_tests {
             assert!(rc.vbv_buffer_size > 0);
             assert_eq!(rc.vbv_initial_delay, rc.vbv_buffer_size);
             assert_eq!(
-                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(rc.average_bitrate)),
+                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(
+                    rc.average_bitrate
+                )),
                 requested_kbps
             );
 
@@ -3139,7 +3237,9 @@ mod nvenc_abi_tests {
             assert_eq!(rc.average_bitrate, 48_000);
             assert_eq!(rc.max_bitrate, 48_000);
             assert_eq!(
-                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(rc.average_bitrate)),
+                crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(
+                    rc.average_bitrate
+                )),
                 48
             );
 

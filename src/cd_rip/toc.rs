@@ -122,13 +122,15 @@ impl Toc {
         lead_out_frame: u64,
     ) -> Self {
         let mut tracks = Vec::with_capacity(descriptors.len());
-        for (index, &(number, start_frame, pregap_start_frame, synthetic_pregap_frames, index_point)) in
-            descriptors.iter().enumerate()
+        for (
+            index,
+            &(number, start_frame, pregap_start_frame, synthetic_pregap_frames, index_point),
+        ) in descriptors.iter().enumerate()
         {
             let end_frame = match descriptors.get(index + 1) {
-                Some(&(_, next_start, next_pregap, _, _)) => next_pregap
-                    .unwrap_or(next_start)
-                    .saturating_sub(1),
+                Some(&(_, next_start, next_pregap, _, _)) => {
+                    next_pregap.unwrap_or(next_start).saturating_sub(1)
+                }
                 None => lead_out_frame.saturating_sub(1),
             };
             tracks.push(Track {
@@ -234,10 +236,7 @@ mod tests {
 
     #[test]
     fn synthetic_pregap_does_not_truncate_previous_track() {
-        let toc = Toc::from_descriptors(
-            &[(1, 0, None, 150, 1), (2, 300, None, 150, 1)],
-            600,
-        );
+        let toc = Toc::from_descriptors(&[(1, 0, None, 150, 1), (2, 300, None, 150, 1)], 600);
         assert_eq!(toc.track(1).unwrap().end_frame, 299);
         assert_eq!(toc.track(1).unwrap().frames(), 300);
         assert_eq!(toc.track(1).unwrap().synthetic_pregap_frames, 150);
@@ -250,11 +249,9 @@ mod tests {
     #[test]
     fn drive_entries_skip_data_tracks_and_preserve_audio_boundaries() {
         // CD-Extra: tracks 1 & 2 audio, track 3 data, lead-out at 20000
-        let toc = Toc::from_drive_entries(
-            &[(1, 150, true), (2, 5000, true), (3, 10000, false)],
-            20000,
-        )
-        .expect("audio tracks remain");
+        let toc =
+            Toc::from_drive_entries(&[(1, 150, true), (2, 5000, true), (3, 10000, false)], 20000)
+                .expect("audio tracks remain");
         assert_eq!(toc.tracks.len(), 2);
         assert_eq!(toc.tracks[0].number, 1);
         assert_eq!(toc.tracks[0].end_frame, 4999);
@@ -262,11 +259,9 @@ mod tests {
         assert_eq!(toc.tracks[1].end_frame, 9999);
 
         // Mixed-mode: track 1 data, tracks 2 & 3 audio
-        let mixed = Toc::from_drive_entries(
-            &[(1, 150, false), (2, 5000, true), (3, 10000, true)],
-            15000,
-        )
-        .expect("audio tracks remain");
+        let mixed =
+            Toc::from_drive_entries(&[(1, 150, false), (2, 5000, true), (3, 10000, true)], 15000)
+                .expect("audio tracks remain");
         assert_eq!(mixed.tracks.len(), 2);
         assert_eq!(mixed.tracks[0].number, 2);
         assert_eq!(mixed.tracks[0].start_frame, 5000);

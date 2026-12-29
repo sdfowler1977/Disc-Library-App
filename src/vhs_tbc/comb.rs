@@ -169,13 +169,15 @@ fn basis(period: usize) -> (Vec<i16>, Vec<i16>) {
 /// each channel carries half of the full-window sum. The thresholds are
 /// stored squared so the sample path never takes a square root.
 fn kernel(period: usize, settings: &Settings) -> Kernel {
-    assert!(period >= 1, "the subcarrier period must be at least one sample");
+    assert!(
+        period >= 1,
+        "the subcarrier period must be at least one sample"
+    );
     let taps = (settings.window_periods.max(1) * period).max(2);
     let (cos, sin) = basis(period);
     let floor = (settings.noise_floor.max(0) as i64) * 128 * taps as i64;
-    let ceiling = (settings.crosstalk_ceiling.max(settings.noise_floor.max(0)) as i64)
-        * 128
-        * taps as i64;
+    let ceiling =
+        (settings.crosstalk_ceiling.max(settings.noise_floor.max(0)) as i64) * 128 * taps as i64;
     Kernel {
         cos,
         sin,
@@ -193,12 +195,7 @@ fn kernel(period: usize, settings: &Settings) -> Kernel {
 /// window of the picture ends the vertical reference is truncated, and a
 /// truncated window reads horizontal structure as crosstalk that is not
 /// there: the window does not reach there and the sample reads as clean.
-fn amplitude_squared(
-    diff: &[i32],
-    x: usize,
-    width: usize,
-    kernel: &Kernel,
-) -> i64 {
+fn amplitude_squared(diff: &[i32], x: usize, width: usize, kernel: &Kernel) -> i64 {
     let half = kernel.taps / 2;
     let tail = kernel.taps - half;
     if (x as i64) < half as i64 || (x as i64) + tail as i64 > width as i64 {
@@ -231,12 +228,7 @@ fn amplitude_squared(
 /// pairs is what separates the crosstalk from the real luma edges, and it is
 /// the two-dimensional half of the adaptive comb: the last line of the
 /// picture has no pair below it and is never counted.
-fn evidence_pass(
-    plane: &[u8],
-    width: usize,
-    height: usize,
-    kernel: &Kernel,
-) -> (usize, f64) {
+fn evidence_pass(plane: &[u8], width: usize, height: usize, kernel: &Kernel) -> (usize, f64) {
     let mut count = 0usize;
     let mut sum = 0f64;
     let mut diff = vec![0i32; width];
@@ -323,22 +315,21 @@ fn separate_rows(
         };
         for x in 0..width {
             let squared = amplitude_squared(&diff, x, width, kernel);
-            let consistent = below
-                && amplitude_squared(&next_diff, x, width, kernel) > kernel.floor_squared;
+            let consistent =
+                below && amplitude_squared(&next_diff, x, width, kernel) > kernel.floor_squared;
             let weight: i32 = if !consistent || squared <= kernel.floor_squared {
                 0
             } else if squared >= kernel.ceiling_squared {
                 32767
             } else {
-                (((squared - kernel.floor_squared) * 32767 + kernel.span / 2) / kernel.span)
-                    as i32
+                (((squared - kernel.floor_squared) * 32767 + kernel.span / 2) / kernel.span) as i32
             };
             let current = ((cur[x] as i32) - 128) << 8;
             let previous = ((prev[x] as i32) - 128) << 8;
             // The samples are multiples of 256, so the average is exact.
             let average = (current + previous) >> 1;
-            let value = current
-                + (((weight as i64) * (average - current) as i64 + 16384) >> 15) as i32;
+            let value =
+                current + (((weight as i64) * (average - current) as i64 + 16384) >> 15) as i32;
             // The value stays within one code value of the input range; the
             // clamp guards the rounding at the picture extremes.
             out_row[x] = ((value >> 8) + 128).clamp(0, 255) as u8;
@@ -549,7 +540,13 @@ pub fn separate_planar(
 /// normalised to the amplitude of one line's crosstalk component. A plane
 /// without dot crawl reads at or near zero; a plane carrying a crosstalk of
 /// `a` code values on every pixel reads at `a`.
-pub fn dot_crawl_energy(plane: &[u8], width: usize, height: usize, period: usize, settings: &Settings) -> f64 {
+pub fn dot_crawl_energy(
+    plane: &[u8],
+    width: usize,
+    height: usize,
+    period: usize,
+    settings: &Settings,
+) -> f64 {
     let prepared = kernel(period, settings);
     let (_, amplitude_sum) = evidence_pass(plane, width, height, &prepared);
     let pixels = width * (height - 1);

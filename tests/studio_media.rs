@@ -22,7 +22,8 @@ impl Work {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat").join("tmp")
+            .join("bloat")
+            .join("tmp")
             .join(format!("studio-media-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
@@ -158,7 +159,11 @@ fn served_watch_keeps_scanning_until_stopped() {
     let mut finished = false;
     while std::time::Instant::now() < deadline {
         let status = server.tool("render_queue", json!({"action":"watch_status"}));
-        assert_eq!(status["directory"], json!(folder.canonicalize().unwrap()), "{status}");
+        assert_eq!(
+            status["directory"],
+            json!(folder.canonicalize().unwrap()),
+            "{status}"
+        );
         if status["queue"]["completed"].as_u64().unwrap_or(0) == 2 {
             finished = true;
             break;
@@ -318,11 +323,17 @@ fn scene_listener_records_the_live_program_with_sound() {
     loop {
         let sending = sender.call("studio_status", json!({}));
         if sending["capture"]["running"] != true {
-            panic!("Sender stopped early. {}", sender.call("capture_stop", json!({})));
+            panic!(
+                "Sender stopped early. {}",
+                sender.call("capture_stop", json!({}))
+            );
         }
         let status = receiver.call("studio_status", json!({}));
         if status["capture"]["running"] != true {
-            panic!("Receiver stopped early. {}", receiver.call("capture_stop", json!({})));
+            panic!(
+                "Receiver stopped early. {}",
+                receiver.call("capture_stop", json!({}))
+            );
         }
         // Local silence can fill the replay buffer before the network input
         // arrives. Retain a full second after the program meter sees signal.
@@ -330,14 +341,21 @@ fn scene_listener_records_the_live_program_with_sound() {
             audible_since.get_or_insert_with(std::time::Instant::now);
         }
         if status["replay"]["packet_count"].as_u64().unwrap() > 45
-            && audible_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) {
+            && audible_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+        {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(40), "Receiver {status}. Sender {sending}");
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "Receiver {status}. Sender {sending}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let sent = sender.call("capture_stop", json!({}));
-    assert!(!sent["backend"].as_str().unwrap().contains("stream stopped"), "{sent}");
+    assert!(
+        !sent["backend"].as_str().unwrap().contains("stream stopped"),
+        "{sent}"
+    );
     receiver.call("capture_stop", json!({}));
     let clip = receiver.call("replay_save", json!({"duration_seconds":5,"name":"return"}));
     assert!(clip["audio_packet_count"].as_u64().unwrap() > 0, "{clip}");

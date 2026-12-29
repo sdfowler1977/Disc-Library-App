@@ -46,14 +46,7 @@ fn both_u32(value: u32) -> [u8; 8] {
     let little = value.to_le_bytes();
     let big = value.to_be_bytes();
     [
-        little[0],
-        little[1],
-        little[2],
-        little[3],
-        big[0],
-        big[1],
-        big[2],
-        big[3],
+        little[0], little[1], little[2], little[3], big[0], big[1], big[2], big[3],
     ]
 }
 
@@ -305,7 +298,10 @@ fn an_iso_image_is_browsed_and_extracted_without_mounting() {
         .iter()
         .filter_map(|file| file["path"].as_str())
         .collect();
-    assert!(paths.contains(&"/NOTES.TXT"), "the root file is listed: {paths:?}");
+    assert!(
+        paths.contains(&"/NOTES.TXT"),
+        "the root file is listed: {paths:?}"
+    );
     assert!(
         paths.contains(&"/DATA/HELLO.TXT"),
         "the nested file is listed: {paths:?}"
@@ -349,7 +345,10 @@ fn a_udf_image_is_browsed_and_extracted_without_mounting() {
         .iter()
         .filter_map(|file| file["path"].as_str())
         .collect();
-    assert!(paths.contains(&"/NOTES.TXT"), "the root file is listed: {paths:?}");
+    assert!(
+        paths.contains(&"/NOTES.TXT"),
+        "the root file is listed: {paths:?}"
+    );
     assert!(
         paths.contains(&"/DATA/HELLO.TXT"),
         "the nested file is listed: {paths:?}"
@@ -415,7 +414,10 @@ fn an_output_that_already_exists_is_refused_and_never_overwritten() {
         "output_dir": out.to_string_lossy(),
     }))
     .expect_err("an existing output is refused");
-    assert!(error.contains("already exists"), "the refusal is plain: {error}");
+    assert!(
+        error.contains("already exists"),
+        "the refusal is plain: {error}"
+    );
     assert_eq!(
         fs::read(&image).expect("the older archive is read back"),
         b"the older archive",
@@ -448,7 +450,8 @@ fn the_command_line_dumps_a_disc_and_reads_the_manifest_back() {
         "the dump runs: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: Value = serde_json::from_slice(&output.stdout).expect("the command line answers JSON");
+    let result: Value =
+        serde_json::from_slice(&output.stdout).expect("the command line answers JSON");
     assert_eq!(result["sector_count"], json!(4));
     assert_eq!(
         fs::read(out.join("disc.bin")).expect("the image is written"),
@@ -532,7 +535,10 @@ fn a_cue_sheet_names_the_image_a_run_reads() {
     assert_eq!(result["sector_count"], json!(3));
     assert_eq!(result["audio_only"], json!(true));
     let manifest = scratch.dir.join("out/album.manifest.json");
-    assert!(manifest.exists(), "the manifest is written beside the image");
+    assert!(
+        manifest.exists(),
+        "the manifest is written beside the image"
+    );
     let document: Value =
         serde_json::from_str(&fs::read_to_string(&manifest).expect("the manifest is read"))
             .expect("the manifest is JSON");
@@ -553,7 +559,10 @@ fn the_request_schema_is_closed() {
         "unexpected": true,
     }))
     .expect_err("an unknown field is refused");
-    assert!(error.contains("unknown field"), "the refusal names the field: {error}");
+    assert!(
+        error.contains("unknown field"),
+        "the refusal names the field: {error}"
+    );
 
     let properties = iso_archive::mcp_input_properties();
     let object = properties
@@ -649,10 +658,7 @@ fn regular_file_extraction_honors_overwrite_policy() {
     }))
     .expect("replace overwrite replaces existing file");
     assert_eq!(replaced["file_count"], json!(1));
-    assert_eq!(
-        fs::read(&existing).expect("replaced file readable"),
-        NOTES
-    );
+    assert_eq!(fs::read(&existing).expect("replaced file readable"), NOTES);
 }
 
 #[test]
@@ -719,8 +725,12 @@ fn joliet_iso_image_decodes_ucs2be_names_and_extracts_files() {
         long_notes
     );
     assert_eq!(
-        fs::read(destination.join("Summer Trips").join("Caf\u{00e9} Menu.txt"))
-            .expect("unicode file"),
+        fs::read(
+            destination
+                .join("Summer Trips")
+                .join("Caf\u{00e9} Menu.txt")
+        )
+        .expect("unicode file"),
         cafe_bytes
     );
 }
@@ -785,7 +795,10 @@ fn appended_udf_session_reads_fsd_from_lvd_location() {
         .iter()
         .filter_map(|f| f["path"].as_str())
         .collect();
-    assert!(paths.contains(&"/NOTES.TXT"), "session 1 file missing: {paths:?}");
+    assert!(
+        paths.contains(&"/NOTES.TXT"),
+        "session 1 file missing: {paths:?}"
+    );
     assert!(
         paths.contains(&"/SESSION2/APPENDED.TXT"),
         "session 2 appended file missing: {paths:?}"
@@ -925,11 +938,15 @@ fn udf_reads_long_extended_and_in_icb_allocation_descriptors() {
     assert_eq!(extracted["file_count"], json!(3));
     assert_eq!(fs::read(destination.join("LONG.TXT")).unwrap(), long_bytes);
     assert_eq!(fs::read(destination.join("EXT.TXT")).unwrap(), ext_bytes);
-    assert_eq!(fs::read(destination.join("INLINE.TXT")).unwrap(), inline_bytes);
+    assert_eq!(
+        fs::read(destination.join("INLINE.TXT")).unwrap(),
+        inline_bytes
+    );
 }
 
 #[test]
-fn cdda_final_track_extraction_writes_full_2352_byte_sectors_under_destination_and_converts_endianness() {
+fn cdda_final_track_extraction_writes_full_2352_byte_sectors_under_destination_and_converts_endianness(
+) {
     use disc_library::disc_mastering::cdda::{master_audio_cdda, CddaMasterSpec, CddaTrackSpec};
 
     let scratch = Scratch::new("cdda-extract");
@@ -999,10 +1016,7 @@ fn cdda_final_track_extraction_writes_full_2352_byte_sectors_under_destination_a
     assert_eq!(wav_bytes.len(), 44 + 3 * 2352);
     assert_eq!(&wav_bytes[44..], &mastered_bin[2 * 2352..5 * 2352]);
     // Every 16-bit PCM sample must stay in WAV little-endian order matching the source audio.
-    for (got, orig) in wav_bytes[44..]
-        .chunks_exact(2)
-        .zip(pcm2.chunks_exact(2))
-    {
+    for (got, orig) in wav_bytes[44..].chunks_exact(2).zip(pcm2.chunks_exact(2)) {
         let g = i16::from_le_bytes([got[0], got[1]]) as i32;
         let o = i16::from_le_bytes([orig[0], orig[1]]) as i32;
         assert!(
@@ -1084,7 +1098,10 @@ fn generated_cue_sheet_with_spaces_round_trips_through_dump_manifest_and_verify(
     .expect("verify generated CUE with spaces");
     assert_eq!(verified["matched"], json!(true));
     assert_eq!(verified["sector_count"], json!(4));
-    assert_eq!(fs::read(out.join("My Live Album (1999).bin")).unwrap(), bytes);
+    assert_eq!(
+        fs::read(out.join("My Live Album (1999).bin")).unwrap(),
+        bytes
+    );
 }
 
 #[test]

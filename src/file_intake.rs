@@ -337,8 +337,8 @@ pub fn detect_container(head: &[u8]) -> Container {
     if head.len() >= 16
         && head[..16]
             == [
-                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
-                0x62, 0xCE, 0x6C,
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+                0xCE, 0x6C,
             ]
     {
         return Container::Asf;
@@ -419,7 +419,8 @@ fn read_box_tree(file: &mut File, start: u64, end: u64, depth: usize) -> R<Vec<B
     }
     let mut position = start;
     while position + 8 <= end {
-        file.seek(SeekFrom::Start(position)).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(position))
+            .map_err(|e| e.to_string())?;
         let mut header = [0u8; 16];
         let read = read_up_to(file, &mut header)?;
         if read < 8 {
@@ -482,7 +483,8 @@ fn find_box_path<'a>(nodes: &'a [BoxNode], path: &[&str]) -> Option<&'a BoxNode>
 }
 
 fn payload(file: &mut File, node: &BoxNode) -> R<Vec<u8>> {
-    file.seek(SeekFrom::Start(node.offset)).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(node.offset))
+        .map_err(|e| e.to_string())?;
     let mut buffer = vec![0u8; node.length.min(16 * 1024 * 1024) as usize];
     let read = read_up_to(file, &mut buffer)?;
     buffer.truncate(read);
@@ -602,7 +604,8 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
                         }
                         if be16(body, 8) == Some(2) && body.len() >= 64 {
                             audio.channels = be32(body, 40).filter(|&n| n > 0);
-                            audio.sample_rate = be64(body, 32).map(f64::from_bits)
+                            audio.sample_rate = be64(body, 32)
+                                .map(f64::from_bits)
                                 .filter(|r| r.is_finite() && *r > 0.0 && *r <= u32::MAX as f64)
                                 .map(|r| r.round() as u32);
                         }
@@ -662,12 +665,16 @@ fn ebml_children(data: &[u8], start: usize, end: usize) -> Vec<(u64, usize, usiz
     let data = &data[..end.min(data.len())];
     let mut at = start;
     while let Some((id, size_at)) = read_vint_id(data, at) {
-        let Some((size, payload)) = read_vint_size(data, size_at) else { break };
+        let Some((size, payload)) = read_vint_size(data, size_at) else {
+            break;
+        };
         // The survey can stop partway through a large or open-ended segment.
         // Its track headers are still usable within the bytes actually read.
-        let stop = size.and_then(|n| usize::try_from(n).ok())
+        let stop = size
+            .and_then(|n| usize::try_from(n).ok())
             .and_then(|n| payload.checked_add(n))
-            .unwrap_or(data.len()).min(data.len());
+            .unwrap_or(data.len())
+            .min(data.len());
         out.push((u64::from(id), payload, stop));
         at = stop;
     }
@@ -761,7 +768,8 @@ fn probe_matroska(head: &[u8]) -> MediaInfo {
                             0x86 => codec = ebml_string(head, c, d),
                             0x23E3_83 => {
                                 if let Some(ns) = ebml_uint(head, c, d)
-                                    .and_then(|ns| u32::try_from(ns).ok()).filter(|&ns| ns > 0)
+                                    .and_then(|ns| u32::try_from(ns).ok())
+                                    .filter(|&ns| ns > 0)
                                 {
                                     track.fps = Some((1_000_000_000, ns));
                                 }
@@ -839,7 +847,9 @@ fn riff_chunks(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usi
     let mut out = Vec::new();
     let mut at = start;
     while at + 8 <= end {
-        let kind = String::from_utf8_lossy(&data[at..at + 4]).trim_end().to_owned();
+        let kind = String::from_utf8_lossy(&data[at..at + 4])
+            .trim_end()
+            .to_owned();
         let size = be32(data, at + 4).unwrap_or(0) as usize;
         let body = at + 8;
         if body > end {
@@ -908,7 +918,8 @@ fn probe_avi(head: &[u8]) -> MediaInfo {
                                 if d > c + 24 && video.codec != VideoCodec::Unknown {
                                     let format = be16(head, c + 24).unwrap_or(0);
                                     audio.codec = audio_codec_tag(format);
-                                    audio.channels = Some(u32::from(be16(head, c + 22).unwrap_or(0)));
+                                    audio.channels =
+                                        Some(u32::from(be16(head, c + 22).unwrap_or(0)));
                                     audio.sample_rate = Some(be32(head, c + 26).unwrap_or(0));
                                 }
                             }
@@ -976,11 +987,13 @@ fn probe_asf(head: &[u8]) -> MediaInfo {
         if guid[0] == 0x91 && guid[1] == 0x07 && guid[2] == 0xDC && guid[3] == 0xB7 {
             let stream_type = &head[body..body + 16];
             if stream_type[0] == 0xC0 && stream_type[1] == 0xEA {
-                video.codec = VideoCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
+                video.codec =
+                    VideoCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
                 video.width = be32(head, body + 80).unwrap_or(0);
                 video.height = be32(head, body + 84).unwrap_or(0);
             } else if stream_type[0] == 0x40 && stream_type[1] == 0x9E {
-                audio.codec = AudioCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
+                audio.codec =
+                    AudioCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
                 audio.channels = Some(u32::from(be16(head, body + 68).unwrap_or(0)));
                 audio.sample_rate = Some(be32(head, body + 72).unwrap_or(0));
             }
@@ -1087,7 +1100,9 @@ fn probe_ogg(head: &[u8]) -> MediaInfo {
     if body + 8 > limit {
         return info;
     }
-    let codec = String::from_utf8_lossy(&head[body..body + 8]).trim_end().to_owned();
+    let codec = String::from_utf8_lossy(&head[body..body + 8])
+        .trim_end()
+        .to_owned();
     match codec.as_str() {
         "theora" => {
             if body + 40 <= limit {
@@ -1153,7 +1168,8 @@ fn mpeg_sequence(data: &[u8]) -> Option<VideoTrack> {
             let rate_code = header[3] & 0x0f;
             // A sequence extension (identifier 1) distinguishes MPEG-2.
             // An eight-byte sequence header can end exactly at the probe boundary.
-            let is_mpeg2 = header[8..].windows(5)
+            let is_mpeg2 = header[8..]
+                .windows(5)
                 .find(|bytes| bytes[..3] == [0, 0, 1])
                 .is_some_and(|bytes| bytes[3] == 0xb5 && bytes[4] >> 4 == 1);
             return Some(VideoTrack {
@@ -1531,7 +1547,9 @@ fn probe_wave(head: &[u8]) -> MediaInfo {
         let len = read_le32(head, at + 4).unwrap_or(0) as usize;
         let payload = at + 8;
         if id == b"fmt " && payload + 16 <= head.len() {
-            channels = read_le16(head, payload + 2).map(u32::from).filter(|&c| c > 0);
+            channels = read_le16(head, payload + 2)
+                .map(u32::from)
+                .filter(|&c| c > 0);
             sample_rate = read_le32(head, payload + 4).filter(|&r| r > 0);
             byte_rate = read_le32(head, payload + 8).unwrap_or(0);
         } else if id == b"data" {
@@ -1571,9 +1589,7 @@ fn probe_flac(head: &[u8]) -> MediaInfo {
         let si = &head[8..42];
         // Bytes 10..18 of STREAMINFO: 20-bit sample_rate, 3-bit (channels-1),
         // 5-bit (bps-1), 36-bit total_samples.
-        let sr = (u32::from(si[10]) << 12)
-            | (u32::from(si[11]) << 4)
-            | (u32::from(si[12]) >> 4);
+        let sr = (u32::from(si[10]) << 12) | (u32::from(si[11]) << 4) | (u32::from(si[12]) >> 4);
         let ch = ((si[12] >> 1) & 0x07) + 1;
         let total_samples = ((u64::from(si[13] & 0x0f)) << 32)
             | (u64::from(si[14]) << 24)
@@ -1850,7 +1866,8 @@ pub fn classify(info: &MediaInfo) -> Restoration {
     } else if matches!(
         video.codec,
         VideoCodec::Mpeg4Asp | VideoCodec::H263 | VideoCodec::Mjpeg
-    ) && matches!(info.container, Container::Avi | Container::Flv) {
+    ) && matches!(info.container, Container::Avi | Container::Flv)
+    {
         SourceEra::PersonalComputer
     } else if matches!(video.codec, VideoCodec::H264 | VideoCodec::Hevc) {
         if info.container == Container::Avi {
@@ -1877,8 +1894,7 @@ pub fn classify(info: &MediaInfo) -> Restoration {
     let tape_fields = interlaced
         && (video.codec == VideoCodec::Dv
             || video.height <= 288
-            || (tape_line_count(video.height)
-                && audio.map(|a| a.codec) == Some(AudioCodec::Mp2)));
+            || (tape_line_count(video.height) && audio.map(|a| a.codec) == Some(AudioCodec::Mp2)));
     if tape_fields {
         restoration.issues.push(SignalIssue::TapeFields);
     }
@@ -2136,7 +2152,9 @@ pub fn scan(root: &Path, options: &ScanOptions) -> R<Intake> {
                         Ok(print) => {
                             if let Some(first) = fingerprints.get(&print) {
                                 entry.state = EntryState::Duplicate;
-                                entry.note = format!("The same content is already in the queue at entry {first}");
+                                entry.note = format!(
+                                    "The same content is already in the queue at entry {first}"
+                                );
                                 entry.fingerprint = Some(print);
                             } else {
                                 fingerprints.insert(print.clone(), intake.entries.len());
@@ -2161,7 +2179,10 @@ pub fn scan(root: &Path, options: &ScanOptions) -> R<Intake> {
         intake.entries.push(entry);
     }
     for (folder, entries) in groups {
-        intake.batches.push(Batch { root: folder, entries });
+        intake.batches.push(Batch {
+            root: folder,
+            entries,
+        });
     }
     Ok(intake)
 }
@@ -2237,7 +2258,11 @@ pub fn report(intake: &Intake) -> Value {
         .iter()
         .filter(|e| e.state == EntryState::Rejected)
         .count();
-    let restoration = intake.entries.iter().filter(|e| e.needs_restoration()).count();
+    let restoration = intake
+        .entries
+        .iter()
+        .filter(|e| e.needs_restoration())
+        .count();
     json!({
         "root": intake.root.display().to_string(),
         "scanned": intake.scanned,
@@ -2322,12 +2347,18 @@ mod tests {
 
     #[test]
     fn a_container_is_recognized_from_its_own_magic() {
-        assert_eq!(detect_container(b"\x00\x00\x00\x18ftypmp42"), Container::IsoBaseMedia);
+        assert_eq!(
+            detect_container(b"\x00\x00\x00\x18ftypmp42"),
+            Container::IsoBaseMedia
+        );
         assert_eq!(
             detect_container(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0]),
             Container::Matroska
         );
-        assert_eq!(detect_container(b"RIFF\x10\x00\x00\x00AVI "), Container::Avi);
+        assert_eq!(
+            detect_container(b"RIFF\x10\x00\x00\x00AVI "),
+            Container::Avi
+        );
         assert_eq!(
             detect_container(&[0x00, 0x00, 0x01, 0xBA, 0x21]),
             Container::ProgramStream
@@ -2348,9 +2379,24 @@ mod tests {
     #[test]
     fn the_legacy_extensions_are_accepted() {
         for name in [
-            "movie.mpg", "movie.mpeg", "clip.vob", "movie.m2v", "tape.dv", "capture.m2ts",
-            "movie.asf", "movie.wmv", "movie.flv", "movie.ogv", "movie.avi", "movie.mkv",
-            "movie.mp4", "movie.mov", "movie.webm", "movie.rmvb", "movie.divx", "movie.3gp",
+            "movie.mpg",
+            "movie.mpeg",
+            "clip.vob",
+            "movie.m2v",
+            "tape.dv",
+            "capture.m2ts",
+            "movie.asf",
+            "movie.wmv",
+            "movie.flv",
+            "movie.ogv",
+            "movie.avi",
+            "movie.mkv",
+            "movie.mp4",
+            "movie.mov",
+            "movie.webm",
+            "movie.rmvb",
+            "movie.divx",
+            "movie.3gp",
         ] {
             assert!(accepts(Path::new(name)), "{name} must be accepted");
         }
@@ -2431,7 +2477,10 @@ mod tests {
         let path = write(&dir, "movie.flv", &build_flv());
         let info = probe(&path).unwrap();
         assert_eq!(info.container, Container::Flv);
-        assert_eq!(info.video.expect("the picture track").codec, VideoCodec::H264);
+        assert_eq!(
+            info.video.expect("the picture track").codec,
+            VideoCodec::H264
+        );
         assert_eq!(info.audio.expect("the sound track").codec, AudioCodec::Aac);
         fs::remove_dir_all(&dir).ok();
     }
@@ -2667,11 +2716,7 @@ mod tests {
         // layer(2), alternate_group(2), volume(2), reserved(2)
         tkhd_body.extend_from_slice(&[0u8; 8]);
         // Standard ISO/IEC 14496-12 identity matrix (0x40000000 in final word).
-        for word in [
-            0x0001_0000u32, 0, 0,
-            0, 0x0001_0000, 0,
-            0, 0, 0x4000_0000,
-        ] {
+        for word in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
             tkhd_body.extend_from_slice(&word.to_be_bytes());
         }
         tkhd_body.extend_from_slice(&(640u32 << 16).to_be_bytes());
@@ -2754,10 +2799,7 @@ mod tests {
 
     fn ebml_uint_value(id: &[u8], value: u64) -> Vec<u8> {
         let bytes = value.to_be_bytes();
-        let first = bytes
-            .iter()
-            .position(|b| *b != 0)
-            .unwrap_or(7);
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
         ebml_element(id, &bytes[first..])
     }
 
@@ -2768,7 +2810,10 @@ mod tests {
     #[test]
     fn matroska_survey_handles_long_and_open_ended_segment_sizes() {
         let file = build_matroska(5000.0);
-        let pos = file.windows(4).position(|b| b == [0x18, 0x53, 0x80, 0x67]).unwrap();
+        let pos = file
+            .windows(4)
+            .position(|b| b == [0x18, 0x53, 0x80, 0x67])
+            .unwrap();
         let (_, start) = disc_library::media_pipeline::mkv::read_vint_size(&file, pos + 4).unwrap();
         let body = &file[start..];
         for size in [(1u64 << 56) | body.len() as u64, (1u64 << 57) - 1] {
@@ -2991,4 +3036,3 @@ mod tests {
         out
     }
 }
-

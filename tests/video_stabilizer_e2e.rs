@@ -19,8 +19,7 @@ use std::{
 };
 
 const STABILIZER: &str = "video_stabilizer";
-const STABILIZER_DESCRIPTION: &str =
-    "Two-pass video stabilisation over MP4/MOV/MKV/AVI footage";
+const STABILIZER_DESCRIPTION: &str = "Two-pass video stabilisation over MP4/MOV/MKV/AVI footage";
 
 struct ScratchDir(PathBuf);
 
@@ -119,9 +118,7 @@ fn build_avi_with_audio(
     shifts: &[(i64, i64)],
     mono: &[i16],
 ) {
-    let texture = |x: usize, y: usize| -> u8 {
-        ((x * 37 + y * 91 + x * y * 13) % 197) as u8
-    };
+    let texture = |x: usize, y: usize| -> u8 { ((x * 37 + y * 91 + x * y * 13) % 197) as u8 };
     fn avi_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + body.len() + 1);
         out.extend_from_slice(tag);
@@ -215,13 +212,7 @@ fn build_jitter_avi(path: &Path, width: usize, height: usize, shifts: &[(i64, i6
 /// same handheld jitter in opposite directions.
 fn alternating_jitter(count: usize, dx: i64, dy: i64) -> Vec<(i64, i64)> {
     (0..count)
-        .map(|index| {
-            if index % 2 == 0 {
-                (0, 0)
-            } else {
-                (dx, dy)
-            }
-        })
+        .map(|index| if index % 2 == 0 { (0, 0) } else { (dx, dy) })
         .collect()
 }
 
@@ -316,7 +307,10 @@ impl ServeHarness {
             json!(true),
             "expected RPC video_stabilizer error for {arguments}, got {res}"
         );
-        res["content"][0]["text"].as_str().expect("an error text").to_owned()
+        res["content"][0]["text"]
+            .as_str()
+            .expect("an error text")
+            .to_owned()
     }
 }
 
@@ -400,7 +394,9 @@ fn the_stabiliser_reports_its_contract_and_quiesces_the_jitter() {
     assert_eq!(rerun["frames"], json!(16));
     assert_eq!(rerun["audio_tracks"], json!(1));
     assert_eq!(rerun["silent_audio"], json!(false));
-    let residual = rerun["motion"]["mean_shift_px"].as_f64().unwrap_or(f64::MAX);
+    let residual = rerun["motion"]["mean_shift_px"]
+        .as_f64()
+        .unwrap_or(f64::MAX);
     assert!(
         residual < mean * 0.5,
         "residual {residual} against source {mean}"
@@ -430,8 +426,14 @@ fn every_border_mode_writes_its_program_and_mirror_stands_apart() {
         programs.push(fs::read(&output).expect("the program reads"));
     }
     assert_ne!(programs[0], programs[1], "zoom must preserve aspect ratio");
-    assert_ne!(programs[0], programs[2], "mirror differs from the scaled borders");
-    assert_ne!(programs[1], programs[2], "mirror differs from the scaled borders");
+    assert_ne!(
+        programs[0], programs[2],
+        "mirror differs from the scaled borders"
+    );
+    assert_ne!(
+        programs[1], programs[2],
+        "mirror differs from the scaled borders"
+    );
 }
 
 /// A steady drift gives every picture pair real leading motion, which the
@@ -530,7 +532,10 @@ fn max_shift_clamps_the_correction_and_leaves_the_motion_measured() {
     loose["smoothing_window"] = json!(3);
     let second = cli_ok(&dir.0, &loose);
     let reached = second["correction"]["max_px"].as_f64().unwrap_or(0.0);
-    assert!(reached > 4.5, "without the clamp the correction reaches {reached}");
+    assert!(
+        reached > 4.5,
+        "without the clamp the correction reaches {reached}"
+    );
     assert_eq!(
         second["motion"]["max_shift_px"], first["motion"]["max_shift_px"],
         "the clamp changes the correction, not the measurement"
@@ -695,7 +700,10 @@ fn the_served_surface_lists_and_runs_the_stabiliser() {
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
     assert_eq!(schema["required"], json!([]));
-    assert_eq!(schema["properties"]["input"]["type"], json!(["object", "string"]));
+    assert_eq!(
+        schema["properties"]["input"]["type"],
+        json!(["object", "string"])
+    );
     assert_eq!(
         schema["properties"]["source"]["type"],
         json!("string"),
@@ -713,7 +721,10 @@ fn the_served_surface_lists_and_runs_the_stabiliser() {
         schema["properties"]["estimator"]["enum"],
         json!(["phase", "block", "both"])
     );
-    assert_eq!(schema["properties"]["rolling_shutter"]["type"], json!("boolean"));
+    assert_eq!(
+        schema["properties"]["rolling_shutter"]["type"],
+        json!("boolean")
+    );
     assert!(schema["properties"].get("action").is_none());
 
     let output = dir.0.join("served.mp4");
@@ -722,29 +733,49 @@ fn the_served_surface_lists_and_runs_the_stabiliser() {
     let result = server.call_ok(json!({"input": fields}));
     assert_eq!(result["operation"], json!(STABILIZER));
     assert_eq!(result["frames"], json!(16));
-    assert!(fs::metadata(&output).expect("the served run wrote the program").len() > 4096);
+    assert!(
+        fs::metadata(&output)
+            .expect("the served run wrote the program")
+            .len()
+            > 4096
+    );
 
     let direct = dir.0.join("served-direct.mp4");
     let mut direct_fields = request(&source, &direct);
     direct_fields["smoothing_window"] = json!(5);
     let direct_result = server.call_ok(direct_fields);
     assert_eq!(direct_result["operation"], json!(STABILIZER));
-    assert!(fs::metadata(&direct).expect("the direct run wrote the program").len() > 4096);
+    assert!(
+        fs::metadata(&direct)
+            .expect("the direct run wrote the program")
+            .len()
+            > 4096
+    );
 
     let mut refused = request(&source, &dir.0.join("refused.mp4"));
     refused["shaky"] = json!(true);
     let error = server.call_err(json!({"input": refused}));
-    assert!(error.contains("shaky"), "the RPC refusal names the field: {error}");
+    assert!(
+        error.contains("shaky"),
+        "the RPC refusal names the field: {error}"
+    );
     let missing = request(&dir.join("missing.mkv"), &dir.join("missing.mp4"));
     assert!(server.call_err(missing).contains("readable file"));
     assert!(!dir.join("missing.mp4").exists());
     let settings = server.call_tool("settings_get", json!({"key": "audio.bitrate_kbps"}));
     assert_eq!(settings["isError"], false, "{settings}");
-    assert!(settings["structuredContent"]["value"].is_number(), "{settings}");
+    assert!(
+        settings["structuredContent"]["value"].is_number(),
+        "{settings}"
+    );
     let after = dir.join("after-error.mp4");
     assert_eq!(server.call_ok(request(&source, &after))["frames"], 16);
-    let ready = server.raw_rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}));
-    assert_eq!(ready["result"]["tools"].as_array().unwrap().len(), tools.len());
+    let ready =
+        server.raw_rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}));
+    assert_eq!(
+        ready["result"]["tools"].as_array().unwrap().len(),
+        tools.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -866,12 +897,18 @@ fn parse_sps_vui_timing(avcc: &[u8]) -> Option<(u32, u32)> {
             Some((1u32 << lz) - 1 + suffix)
         }
     }
-    let mut b = Bits { data: &rbsp, pos: 0 };
+    let mut b = Bits {
+        data: &rbsp,
+        pos: 0,
+    };
     let profile_idc = b.bits(8)?;
     let _constraints = b.bits(8)?;
     let _level = b.bits(8)?;
     let _sps_id = b.ue()?;
-    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128
+    ) {
         let chroma = b.ue()?;
         if chroma == 3 {
             let _ = b.bit()?;
@@ -939,7 +976,14 @@ fn parse_sps_vui_timing(avcc: &[u8]) -> Option<(u32, u32)> {
 fn rational_frame_timing_30000_1001_is_preserved_end_to_end() {
     let dir = ScratchDir::new("rational-fps");
     let source = dir.0.join("ntsc-2997.avi");
-    build_jitter_avi_fps(&source, 128, 96, 30_000, 1001, &alternating_jitter(60, 4, 2));
+    build_jitter_avi_fps(
+        &source,
+        128,
+        96,
+        30_000,
+        1001,
+        &alternating_jitter(60, 4, 2),
+    );
 
     let mp4_out = dir.0.join("out.mp4");
     let mut fields = request(&source, &mp4_out);
@@ -970,7 +1014,11 @@ fn rational_frame_timing_30000_1001_is_preserved_end_to_end() {
         if handler == b"vide" {
             saw_video = true;
             assert_eq!(timescale, 30_000, "video timescale preserves 30000");
-            assert_eq!(duration, 60 * 1001, "60 frames at 30000/1001 = 60060 ticks (2.002s)");
+            assert_eq!(
+                duration,
+                60 * 1001,
+                "60 frames at 30000/1001 = 60060 ticks (2.002s)"
+            );
             let stts = parse_stts(find_box(stbl, b"stts").expect("video stts"));
             assert_eq!(stts, vec![(60, 1001)], "every frame delta is 1001 ticks");
             let stsd = find_box(stbl, b"stsd").expect("stsd");
@@ -1099,7 +1147,10 @@ fn streaming_execution_honors_tight_memory_budget_without_clip_cap() {
         err.to_ascii_lowercase().contains("memory budget"),
         "expected honest memory budget error, got: {err}"
     );
-    assert!(!out_fail.exists(), "failed budget check must not leave partial output");
+    assert!(
+        !out_fail.exists(),
+        "failed budget check must not leave partial output"
+    );
 }
 
 fn set_ceiling(dir: &Path, bytes: u64) {
@@ -1108,8 +1159,10 @@ fn set_ceiling(dir: &Path, bytes: u64) {
         json!({"overrides": {
             "memory_budget.mode": "standard",
             "memory_budget.ceiling_bytes": bytes
-        }}).to_string(),
-    ).unwrap();
+        }})
+        .to_string(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1117,7 +1170,9 @@ fn pcm_audio_preserves_partial_packets_in_mov_and_mp4() {
     use disc_library::{audio_codecs::alac::AlacStreamDecoder, media_pipeline::mp4};
     let dir = ScratchDir::new("pcm");
     let source = dir.join("sound.avi");
-    let pcm: Vec<i16> = (0..5760).map(|i| ((i * 31) % 20000 - 10000) as i16).collect();
+    let pcm: Vec<i16> = (0..5760)
+        .map(|i| ((i * 31) % 20000 - 10000) as i16)
+        .collect();
     build_avi_with_audio(&source, 64, 48, 25, 1, &alternating_jitter(3, 2, 1), &pcm);
     for (extension, codec) in [("mov", "alac"), ("mp4", "mp4a")] {
         let output = dir.join(format!("sound.{extension}"));
@@ -1156,7 +1211,9 @@ fn long_matroska_streams_video_and_audio_below_the_compressed_file_size() {
         compute::ComputeTopology,
         h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
         mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
-        mp4, profile::Colour, types::MemoryPolicy,
+        mp4,
+        profile::Colour,
+        types::MemoryPolicy,
     };
     let dir = ScratchDir::new("matroska");
     let source = dir.join("jitter.mkv");
@@ -1168,41 +1225,63 @@ fn long_matroska_streams_video_and_audio_below_the_compressed_file_size() {
     let chroma = vec![128; w * h / 4];
     let mut pictures = Vec::new();
     for shift in [0usize, 2] {
-        let y = (0..w*h).map(|i| {
-            let x = (i % w + shift) % w;
-            ((x * 13 + (i / w) * 19 + x * (i / w)) % 215 + 16) as u8
-        }).collect::<Vec<_>>();
-        let (frame, _) = enc.try_encode_yuv420p(&topo, &y, &chroma, &chroma, 0, true).unwrap();
+        let y = (0..w * h)
+            .map(|i| {
+                let x = (i % w + shift) % w;
+                ((x * 13 + (i / w) * 19 + x * (i / w)) % 215 + 16) as u8
+            })
+            .collect::<Vec<_>>();
+        let (frame, _) = enc
+            .try_encode_yuv420p(&topo, &y, &chroma, &chroma, 0, true)
+            .unwrap();
         assert!(frame.keyframe);
         pictures.push(frame.avcc_sample);
     }
     let aac = AacEncoder::new(48000, 2, 192);
     let tracks = [
         MkvTrackSpec {
-            track_number: 1, codec_id: "V_MPEG4/ISO/AVC".into(),
-            codec_private: enc.avcc_record(), language: *b"und", name: String::new(),
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: enc.avcc_record(),
+            language: *b"und",
+            name: String::new(),
             default_track: true,
             kind: MkvTrackKind::Video {
-                width: w as u32, height: h as u32, default_duration_ns: 40_000_000,
-                colour: Colour::default(), bits_per_channel: 8,
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 40_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
             },
         },
         MkvTrackSpec {
-            track_number: 2, codec_id: "A_AAC".into(),
-            codec_private: aac.audio_specific_config().to_vec(), language: *b"eng",
-            name: "Location".into(), default_track: true,
-            kind: MkvTrackKind::Audio { sample_rate: 48000, channels: 2 },
+            track_number: 2,
+            codec_id: "A_AAC".into(),
+            codec_private: aac.audio_specific_config().to_vec(),
+            language: *b"eng",
+            name: "Location".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48000,
+                channels: 2,
+            },
         },
     ];
     let mut writer = MkvWriter::create(&source, "", &tracks).unwrap();
-    let samples: Vec<i16> = (0..2048).map(|i| ((i / 2 % 64) * 100 - 3200) as i16).collect();
+    let samples: Vec<i16> = (0..2048)
+        .map(|i| ((i / 2 % 64) * 100 - 3200) as i16)
+        .collect();
     let audio = AacPcmStream::new(aac).push(&samples).pop().unwrap().data;
     let mut audio_idx = 0;
     for index in 0..160 {
         let ms = index * 40;
-        writer.write_block(1, ms, true, &pictures[(index % 2) as usize]).unwrap();
+        writer
+            .write_block(1, ms, true, &pictures[(index % 2) as usize])
+            .unwrap();
         while audio_idx * 1024 / 48 < ms + 40 {
-            writer.write_block(2, audio_idx * 1024 / 48, true, &audio).unwrap();
+            writer
+                .write_block(2, audio_idx * 1024 / 48, true, &audio)
+                .unwrap();
             audio_idx += 1;
         }
     }
@@ -1221,11 +1300,17 @@ fn long_matroska_streams_video_and_audio_below_the_compressed_file_size() {
     assert_eq!(result["audio_tracks"], 1);
     assert_eq!(result["motion"]["pairs_measured"], 159);
     let tracks = mp4::read_tracks(&output).unwrap();
-    assert_eq!(tracks.iter().find(|t| t.is_video()).unwrap().sizes.len(), 160);
+    assert_eq!(
+        tracks.iter().find(|t| t.is_video()).unwrap().sizes.len(),
+        160
+    );
     let sound = tracks.iter().find(|t| &t.handler == b"soun").unwrap();
     assert_eq!(sound.sizes.len(), audio_idx as usize);
     let mut file = fs::File::open(&output).unwrap();
-    assert_eq!(mp4::read_sample(&mut file, sound, audio_idx as usize - 1).unwrap(), audio);
+    assert_eq!(
+        mp4::read_sample(&mut file, sound, audio_idx as usize - 1).unwrap(),
+        audio
+    );
 }
 
 #[test]
@@ -1233,7 +1318,8 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
     use disc_library::media_pipeline::{
         compute::ComputeTopology,
         h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder},
-        mp4, types::MemoryPolicy,
+        mp4,
+        types::MemoryPolicy,
     };
     let dir = ScratchDir::new("multi-slice");
     let source = dir.join("portrait.avi");
@@ -1251,7 +1337,10 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
     req["search_range"] = json!(2);
     set_ceiling(&dir, budget - 1);
     let error = cli_err(&dir, &req);
-    assert!(error.contains("h264_encoder") && error.contains("memory budget"), "{error}");
+    assert!(
+        error.contains("h264_encoder") && error.contains("memory budget"),
+        "{error}"
+    );
     assert!(!output.exists());
     // Fail after opening the container, with no room left for one warp batch.
     set_ceiling(&dir, budget + 32 * 1024);
@@ -1259,7 +1348,11 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
     let error = cli_err(&dir, &req);
     assert!(error.contains("memory budget"), "{error}");
     assert!(!dir.join("partial.mkv").exists());
-    assert!(fs::read_dir(&*dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+    assert!(fs::read_dir(&*dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(".tmp-")));
     set_ceiling(&dir, budget + 2 * 1024 * 1024);
     req["output"] = json!(&output);
     assert_eq!(cli_ok(&dir, &req)["frames"], 3);
@@ -1270,12 +1363,16 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
     let mut slices = 0;
     while !rest.is_empty() {
         let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        if rest[4] & 31 == 5 { slices += 1; }
+        if rest[4] & 31 == 5 {
+            slices += 1;
+        }
         rest = &rest[len + 4..];
     }
     assert_eq!(slices, expected);
-    let picture = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap()
-        .decode_avcc_sample(&sample).unwrap();
+    let picture = BaselineH264Decoder::from_avcc(&video.avcc_record)
+        .unwrap()
+        .decode_avcc_sample(&sample)
+        .unwrap();
     assert_eq!((picture.width, picture.height), (w, h));
 
     // Reuse the geometry that failed above, including the full slice count.
@@ -1285,8 +1382,10 @@ fn multi_slice_output_reserves_the_selected_topology_before_publication() {
         json!({"overrides": {
             "memory_budget.mode": "yolo",
             "memory_budget.ceiling_bytes": 262144
-        }}).to_string(),
-    ).unwrap();
+        }})
+        .to_string(),
+    )
+    .unwrap();
     req["output"] = json!(dir.join("unrestricted.mp4"));
     let unrestricted = cli_ok(&dir, &req);
     assert_eq!(unrestricted["yolo"], true);

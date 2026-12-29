@@ -373,7 +373,8 @@ impl PsDemuxer {
             if kind == EsKind::Audio && !self.all_audio {
                 self.audio_filter.get_or_insert(audio_id);
             }
-            if !self.all_audio && matches!(substream, Some(0x80..=0x87))
+            if !self.all_audio
+                && matches!(substream, Some(0x80..=0x87))
                 && !matches!(self.ac3_sync, AudioSync::Aligned)
             {
                 // Only the initial PES needs alignment. Once started, preserve
@@ -873,15 +874,16 @@ pub fn extract_synced_ac3_stream_opt(
                     if scan_pos + info.frame_bytes > audio_pending.len() {
                         break;
                     }
-                    let frame_pts = if !chunk_pts_used && scan_pos >= base_len && chunk.pts.is_some()
-                    {
-                        chunk_pts_used = true;
-                        chunk.pts
-                    } else {
-                        None
-                    };
+                    let frame_pts =
+                        if !chunk_pts_used && scan_pos >= base_len && chunk.pts.is_some() {
+                            chunk_pts_used = true;
+                            chunk.pts
+                        } else {
+                            None
+                        };
                     let offset = raw_audio.len();
-                    raw_audio.extend_from_slice(&audio_pending[scan_pos..scan_pos + info.frame_bytes]);
+                    raw_audio
+                        .extend_from_slice(&audio_pending[scan_pos..scan_pos + info.frame_bytes]);
                     audio_metas.push(AudioFrameMeta {
                         offset,
                         len: info.frame_bytes as u16,
@@ -1013,8 +1015,7 @@ pub fn extract_synced_ac3_stream_opt(
             .find(|(_, m)| m.pts.is_some())
         {
             let a_pts = meta.pts.unwrap();
-            let frame0_ticks = vseg.cum_start_ticks
-                + pts_diff_90k(a_pts, vseg.v0_pts)
+            let frame0_ticks = vseg.cum_start_ticks + pts_diff_90k(a_pts, vseg.v0_pts)
                 - ac3_frames_to_90k(rel_idx as u64, sr);
             initial_offset_ms = ticks_90k_to_ms_signed(frame0_ticks);
         }
@@ -1209,8 +1210,7 @@ pub fn align_synced_ac3_tail(synced: &mut SyncedAc3, target_video_ms: u64) {
             if trimmed > 0 {
                 let new_len: usize = split.frames[..keep_frames].iter().map(Vec::len).sum();
                 synced.bytes.truncate(new_len);
-                let new_ms =
-                    ((ac3_frames_to_90k(keep_frames as u64, sr) + 45) / 90).max(0) as u64;
+                let new_ms = ((ac3_frames_to_90k(keep_frames as u64, sr) + 45) / 90).max(0) as u64;
                 synced.report.trailing_trimmed_ms += cur_ms.saturating_sub(new_ms);
                 synced.report.synced_audio_ms = new_ms;
                 synced.report.modified = true;
@@ -1339,7 +1339,12 @@ mod tests {
         let stereo = generate_ac3_stream(1, Ac3Role::Main);
         let mut six = generate_ac3_stream(1, Ac3Role::Main);
         crate::media_pipeline::ac3::set_channels_for_test(&mut six, 7, true);
-        assert_eq!(crate::media_pipeline::ac3::parse_frame_header(&six).unwrap().channels, 6);
+        assert_eq!(
+            crate::media_pipeline::ac3::parse_frame_header(&six)
+                .unwrap()
+                .channels,
+            6
+        );
         let mut first = vec![0x82, 0, 0, 1];
         first.extend_from_slice(&stereo);
         let mut second = vec![0x80, 0, 0, 1];
@@ -1718,7 +1723,11 @@ mod tests {
         let split = super::super::ac3::split_syncframes(&raw_ac3);
         let mut ps = Vec::new();
         // 10 NTSC frames (20 fields = 333.67 ms), V0 = 25257, A0 = 25257.
-        ps.extend(pes_with_pts(0xE0, 25_257, &video_es_ntsc_fields(&[false; 10])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            25_257,
+            &video_es_ntsc_fields(&[false; 10]),
+        ));
         for (i, frame) in split.frames.iter().enumerate() {
             ps.extend(ac3_pes(25_257 + i as u64 * 2880, frame));
         }
@@ -1740,7 +1749,11 @@ mod tests {
         let raw = generate_ac3_stream(6, Ac3Role::Main);
         let frames = super::super::ac3::split_syncframes(&raw).frames;
         let mut ps = Vec::new();
-        ps.extend(pes_with_pts(0xE0, 25_257, &video_es_ntsc_fields(&[false; 16])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            25_257,
+            &video_es_ntsc_fields(&[false; 16]),
+        ));
         for (i, f) in frames.iter().enumerate() {
             ps.extend(ac3_pes(25_257 + 28_800 + i as u64 * 2880, f));
         }
@@ -1750,14 +1763,23 @@ mod tests {
         assert_eq!(synced.report.initial_offset_ms, 320);
         assert_eq!(synced.report.leading_padded_ms, 320);
         assert_eq!(synced.report.synced_audio_ms, 512); // 10 silent + 6 real
-        assert_eq!(super::super::ac3::validate_stream(&synced.bytes).unwrap().crc_errors, 0);
+        assert_eq!(
+            super::super::ac3::validate_stream(&synced.bytes)
+                .unwrap()
+                .crc_errors,
+            0
+        );
 
         // 2. Negative initial audio pre-roll (-128 ms = 4 AC-3 frames trimmed).
         let pre_path = dir.join("preroll.mpg");
         let raw10 = generate_ac3_stream(10, Ac3Role::Main);
         let frames10 = super::super::ac3::split_syncframes(&raw10).frames;
         let mut ps = Vec::new();
-        ps.extend(pes_with_pts(0xE0, 40_000, &video_es_ntsc_fields(&[false; 6])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            40_000,
+            &video_es_ntsc_fields(&[false; 6]),
+        ));
         for (i, f) in frames10.iter().enumerate() {
             ps.extend(ac3_pes(40_000 - 11_520 + i as u64 * 2880, f));
         }
@@ -1771,7 +1793,11 @@ mod tests {
         // 3. Confirmed mid-movie silent gap (+256 ms = 8 frames) + single unconfirmed outlier ignored.
         let gap_path = dir.join("midgap.mpg");
         let mut ps = Vec::new();
-        ps.extend(pes_with_pts(0xE0, 25_257, &video_es_ntsc_fields(&[false; 20])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            25_257,
+            &video_es_ntsc_fields(&[false; 20]),
+        ));
         for (i, f) in frames10.iter().enumerate() {
             let pts = if i < 4 {
                 25_257 + i as u64 * 2880
@@ -1800,13 +1826,25 @@ mod tests {
         let vob_path = dir.join("vobid.mpg");
         let mut ps = Vec::new();
         // VOBID 1 video ends past PTS 60000 so VOBID 2 reset to 25257 drops by > 27000 ticks.
-        ps.extend(pes_with_pts(0xE0, 25_257, &video_es_ntsc_fields(&[false; 6])));
-        ps.extend(pes_with_pts(0xE0, 60_000, &video_es_ntsc_fields(&[false; 6])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            25_257,
+            &video_es_ntsc_fields(&[false; 6]),
+        ));
+        ps.extend(pes_with_pts(
+            0xE0,
+            60_000,
+            &video_es_ntsc_fields(&[false; 6]),
+        ));
         for (i, f) in frames10[..8].iter().enumerate() {
             ps.extend(ac3_pes(25_257 + i as u64 * 2880, f));
         }
         // VOBID 2 resets PTS back to 25257.
-        ps.extend(pes_with_pts(0xE0, 25_257, &video_es_ntsc_fields(&[false; 4])));
+        ps.extend(pes_with_pts(
+            0xE0,
+            25_257,
+            &video_es_ntsc_fields(&[false; 4]),
+        ));
         for (i, f) in frames10[8..10].iter().enumerate() {
             ps.extend(ac3_pes(25_257 + i as u64 * 2880, f));
         }

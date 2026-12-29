@@ -446,7 +446,9 @@ impl FadeCurve {
             (Self::Linear, FadeDirection::In) => position,
             (Self::Linear, FadeDirection::Out) => 1.0 - position,
             (Self::EqualPower, FadeDirection::In) => (std::f64::consts::FRAC_PI_2 * position).sin(),
-            (Self::EqualPower, FadeDirection::Out) => (std::f64::consts::FRAC_PI_2 * (1.0 - position)).sin(),
+            (Self::EqualPower, FadeDirection::Out) => {
+                (std::f64::consts::FRAC_PI_2 * (1.0 - position)).sin()
+            }
             (Self::SCurve, FadeDirection::In) => smooth_step(position),
             (Self::SCurve, FadeDirection::Out) => 1.0 - smooth_step(position),
             (Self::Exponential, FadeDirection::In) => exponential(position),
@@ -518,7 +520,11 @@ pub fn measure_region(buffer: &AudioBuffer, region: Region) -> R<LoudnessReport>
     });
 
     let weights = channel_weights(channels);
-    let blocks = traces.iter().map(|trace| trace.blocks.len()).max().unwrap_or(0);
+    let blocks = traces
+        .iter()
+        .map(|trace| trace.blocks.len())
+        .max()
+        .unwrap_or(0);
     let mut combined = vec![0.0f64; blocks];
     for (trace, &weight) in traces.iter().zip(weights.iter()) {
         for (block, &mean_square) in trace.blocks.iter().enumerate() {
@@ -533,7 +539,10 @@ pub fn measure_region(buffer: &AudioBuffer, region: Region) -> R<LoudnessReport>
     let (integrated, _gated_blocks) = gated_loudness(&momentary);
 
     let sample_peak = traces.iter().map(|trace| trace.peak).fold(0.0f64, f64::max);
-    let true_peak = traces.iter().map(|trace| trace.true_peak).fold(0.0f64, f64::max);
+    let true_peak = traces
+        .iter()
+        .map(|trace| trace.true_peak)
+        .fold(0.0f64, f64::max);
     let square_sum: f64 = traces.iter().map(|trace| trace.square_sum).sum();
     let rms = (square_sum / (frames as f64 * channels as f64)).sqrt();
 
@@ -708,13 +717,7 @@ const PUBLISHED_SHELF: [f64; 5] = [
     -1.69065929318241,
     0.73248077421585,
 ];
-const PUBLISHED_RUMBLE: [f64; 5] = [
-    1.0,
-    -2.0,
-    1.0,
-    -1.99004745483398,
-    0.99007225036621,
-];
+const PUBLISHED_RUMBLE: [f64; 5] = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621];
 
 /// One two-pole section of a weighting filter, in direct form one.
 struct TwoPole {
@@ -745,7 +748,9 @@ impl TwoPole {
     }
 
     fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
@@ -860,7 +865,8 @@ fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; 4] {
                 (std::f64::consts::PI * argument).sin() / (std::f64::consts::PI * argument)
             };
             let edge = (offset / OVERSAMPLE_RADIUS).abs().min(1.0);
-            let window = bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
+            let window =
+                bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
             *tap = sinc * window;
             sum += *tap;
         }
@@ -1747,9 +1753,9 @@ where
         let mut handles = Vec::new();
         for part in indices.chunks(chunk) {
             let work = &work;
-            handles.push(scope.spawn(move || {
-                part.iter().map(|&index| work(index)).collect::<Vec<T>>()
-            }));
+            handles.push(
+                scope.spawn(move || part.iter().map(|&index| work(index)).collect::<Vec<T>>()),
+            );
         }
         for handle in handles {
             parts.push(handle.join().expect("a worker thread finishes its share"));
@@ -1819,7 +1825,10 @@ pub fn choose_ringtone_window(
     if frames == 0 {
         return Err("the soundtrack holds no frames to cut".to_string());
     }
-    let window_frames = frames_for(settings.target_duration.as_secs_f64() * 1000.0, buffer.sample_rate());
+    let window_frames = frames_for(
+        settings.target_duration.as_secs_f64() * 1000.0,
+        buffer.sample_rate(),
+    );
     if window_frames == 0 {
         return Err("the target length is shorter than one frame".to_string());
     }
@@ -1933,9 +1942,7 @@ impl Mp3Frame {
 const BITRATE_MPEG1: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-const BITRATE_MPEG2: [u32; 15] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+const BITRATE_MPEG2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// The sample rates the standard allows, in hertz.
 const SAMPLE_RATES: [[u32; 3]; 3] = [
@@ -2011,7 +2018,11 @@ pub fn parse_mp3_frame(bytes: &[u8], offset: usize) -> R<Mp3Frame> {
     let length = match layer {
         1 => (12 * bitrate_bps / sample_rate) as usize * 4 + usize::from(padding),
         2 | 3 => {
-            let samples_per_frame = if version == Mp3Version::Mpeg1 { 144 } else { 72 };
+            let samples_per_frame = if version == Mp3Version::Mpeg1 {
+                144
+            } else {
+                72
+            };
             (samples_per_frame * bitrate_bps / sample_rate) as usize + usize::from(padding)
         }
         _ => return Err("the frame names a reserved layer".to_string()),
@@ -2087,9 +2098,7 @@ pub struct Mp3Cut {
 /// without breaking the decoder that reads it.
 pub fn slice_mp3_frames(bytes: &[u8], start: Duration, end: Duration) -> R<Mp3Cut> {
     if end < start {
-        return Err(format!(
-            "the span ends at {end:?} but starts at {start:?}"
-        ));
+        return Err(format!("the span ends at {end:?} but starts at {start:?}"));
     }
     let frames = walk_mp3_frames(bytes)?;
     let mut taken: Vec<Mp3Frame> = Vec::new();
@@ -2158,15 +2167,18 @@ impl AacConfig {
     /// The configuration of a track of low-complexity AAC.
     pub fn low_complexity(sample_rate: u32, channels: usize) -> R<AacConfig> {
         const RATES: [u32; 13] = [
-            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
-            7350,
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
         ];
         let index = RATES
             .iter()
             .position(|&rate| rate == sample_rate)
-            .ok_or_else(|| format!("the sample rate {sample_rate} is not one the standard names"))?;
+            .ok_or_else(|| {
+                format!("the sample rate {sample_rate} is not one the standard names")
+            })?;
         if channels == 0 || channels > 8 {
-            return Err(format!("a track of {channels} channels cannot be described"));
+            return Err(format!(
+                "a track of {channels} channels cannot be described"
+            ));
         }
         // The object type of low-complexity AAC, the index of the sample
         // rate, the number of channels and the three flags that follow.
@@ -2218,7 +2230,10 @@ pub fn build_mp4(track: &Mp4AudioTrack) -> R<Vec<u8>> {
             let entry = aac_sample_entry(config)?;
             (media, sizes, 1024u32, entry, config.sample_rate)
         }
-        Mp4AudioTrack::Pcm { buffer, block_frames } => {
+        Mp4AudioTrack::Pcm {
+            buffer,
+            block_frames,
+        } => {
             if buffer.frames() == 0 {
                 return Err("the track holds no frames".to_string());
             }
@@ -2249,8 +2264,7 @@ pub fn build_mp4(track: &Mp4AudioTrack) -> R<Vec<u8>> {
     let sample_count = sizes.len() as u32;
     let media_duration = sample_count as u64 * sample_delta as u64;
     let movie_timescale = 1000u32;
-    let movie_duration =
-        (media_duration * movie_timescale as u64 / media_timescale as u64) as u32;
+    let movie_duration = (media_duration * movie_timescale as u64 / media_timescale as u64) as u32;
 
     let track = track_box(
         movie_duration,
@@ -2423,11 +2437,7 @@ fn handler_box() -> Vec<u8> {
 }
 
 /// The information box: the table of the samples of the sound.
-fn media_information_box(
-    sample_entry: &[u8],
-    sizes: &[u32],
-    sample_delta: u32,
-) -> Vec<u8> {
+fn media_information_box(sample_entry: &[u8], sizes: &[u32], sample_delta: u32) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&sound_header());
     body.extend_from_slice(&data_information_box());

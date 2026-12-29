@@ -37,10 +37,7 @@ pub struct DecodedMp4Media {
 /// or decoded floating-point PCM for AAC-LC / MP2 / MP3 / non-48k AC-3).
 #[derive(Debug, Clone)]
 pub enum DecodedMp4Audio {
-    Ac3Frames48k {
-        raw_bytes: Vec<u8>,
-        channels: u8,
-    },
+    Ac3Frames48k { raw_bytes: Vec<u8>, channels: u8 },
     Pcm(DecodedPcm),
 }
 
@@ -129,7 +126,9 @@ impl Mp4MediaStream {
         self.audio.take()
     }
 
-    fn pull_next_raw(&mut self) -> Result<Option<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+    fn pull_next_raw(
+        &mut self,
+    ) -> Result<Option<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
         let total = self.video.sizes.len();
         if self.next_display_rank >= total {
             return Ok(None);
@@ -143,7 +142,7 @@ impl Mp4MediaStream {
                 while !reorder_buf.contains_key(&self.next_display_rank) {
                     if self.next_decode_idx >= total {
                         return Err(
-                            "MP4 video decoder returned fewer frames than sample table".to_owned(),
+                            "MP4 video decoder returned fewer frames than sample table".to_owned()
                         );
                     }
                     let idx = self.next_decode_idx;
@@ -329,15 +328,13 @@ fn extract_mp4_audio(
         if atrack.codec == ".mp3" {
             let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&raw)
                 .map_err(|e| format!("Invalid MP3 audio track in {}: {e}", path.display()))?;
-            Ok(Some(DecodedMp4Audio::Pcm(super::mp3_dec::decode_mp3_bytes(
-                clean_frames,
-                path,
-            )?)))
+            Ok(Some(DecodedMp4Audio::Pcm(
+                super::mp3_dec::decode_mp3_bytes(clean_frames, path)?,
+            )))
         } else if let Ok((_, _, _, _, clean_frames)) = super::mp3_cd::verify_mp3_bytes(&raw) {
-            Ok(Some(DecodedMp4Audio::Pcm(super::mp3_dec::decode_mp3_bytes(
-                clean_frames,
-                path,
-            )?)))
+            Ok(Some(DecodedMp4Audio::Pcm(
+                super::mp3_dec::decode_mp3_bytes(clean_frames, path)?,
+            )))
         } else {
             let decoded = mp2::decode_pcm(&raw)?;
             Ok(Some(DecodedMp4Audio::Pcm(DecodedPcm {
@@ -379,8 +376,8 @@ fn open_mp4_stream(path: &Path, with_audio: bool) -> Result<Mp4MediaStream, Stri
         .ok_or_else(|| format!("MP4 input {} contains no video track", path.display()))?;
 
     let timeline = video.presentation_timeline()?;
-    let mut file = File::open(path)
-        .map_err(|e| format!("Cannot open MP4 input {}: {e}", path.display()))?;
+    let mut file =
+        File::open(path).map_err(|e| format!("Cannot open MP4 input {}: {e}", path.display()))?;
     let audio = if with_audio {
         extract_mp4_audio(&mut file, &tracks, path)?
     } else {

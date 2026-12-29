@@ -145,8 +145,7 @@ pub fn analyze_frame(
     let audio_rms = audio.map(|a| a.rms_dbfs_tenths()).unwrap_or(-2000);
     let visual = if mean <= 12 && bright_pct == 0 {
         VisualKind::Black
-    } else if dark_pct >= 65 && bright_pct >= 2 && bright_pct <= 28 && chroma < 18 && energy > 2
-    {
+    } else if dark_pct >= 65 && bright_pct >= 2 && bright_pct <= 28 && chroma < 18 && energy > 2 {
         // Dark background plus a small bright monochrome band that moves is
         // end credits, not a protected window and not an ad.
         VisualKind::ScrollingCredits
@@ -180,8 +179,7 @@ pub fn find_playing_content(
     black_luma: u8,
     min_area_fraction: f32,
 ) -> Option<(Rect, Rect)> {
-    let (raw, _cropped) =
-        detect_motion_and_crop(cur, prev, motion_threshold, step, 4, 16)?;
+    let (raw, _cropped) = detect_motion_and_crop(cur, prev, motion_threshold, step, 4, 16)?;
     // Refinement: strip any near-black bars the motion box still covers. When
     // the box is already tight on the picture, nothing trims and the raw box
     // stands as the crop.
@@ -243,8 +241,14 @@ mod tests {
             *sample = ((i as i32 * 977 % 4_000) - 2_000) as i16;
         }
         let level = tone.rms_dbfs_tenths();
-        assert!(level > AUDIO_GATE_DBFS_TENTHS, "tone should read above the gate, got {level}");
-        assert!(level < 0, "a sub-full-scale tone must read negative dBFS, got {level}");
+        assert!(
+            level > AUDIO_GATE_DBFS_TENTHS,
+            "tone should read above the gate, got {level}"
+        );
+        assert!(
+            level < 0,
+            "a sub-full-scale tone must read negative dBFS, got {level}"
+        );
         assert!(tone.is_active(AUDIO_GATE_DBFS_TENTHS));
         let quiet = AudioChunk {
             sample_rate: 48_000,
@@ -274,7 +278,11 @@ mod tests {
         let cur = noisy_gray(8, 64, 64, 33);
         let c = analyze_frame(&cur, Some(&prev), None);
         assert_eq!(c.visual, VisualKind::ActiveVideo);
-        assert!(c.motion_energy > 8, "noise pair should move, got {}", c.motion_energy);
+        assert!(
+            c.motion_energy > 8,
+            "noise pair should move, got {}",
+            c.motion_energy
+        );
         assert_eq!(c.chroma_saturation, 0);
 
         // Credits: a dark frame whose bright band scrolled between frames.
@@ -282,7 +290,11 @@ mod tests {
         let credits_cur = credits_frame(24, 64, 64, 33);
         let d = analyze_frame(&credits_cur, Some(&credits_prev), None);
         assert_eq!(d.visual, VisualKind::ScrollingCredits);
-        assert!(d.dark_pct >= 65, "credits frame should be mostly dark, got {}", d.dark_pct);
+        assert!(
+            d.dark_pct >= 65,
+            "credits frame should be mostly dark, got {}",
+            d.dark_pct
+        );
         assert!(d.bright_pct >= 2 && d.bright_pct <= 28);
         assert!(d.motion_energy > 2);
 
@@ -356,7 +368,12 @@ mod tests {
         assert_eq!(bright, 50);
         assert_eq!(dark, 50);
         assert_eq!(mean, 127);
-        let empty = Frame { width: 0, height: 0, pts_ms: 0, bgra: vec![] };
+        let empty = Frame {
+            width: 0,
+            height: 0,
+            pts_ms: 0,
+            bgra: vec![],
+        };
         let (mean, dark, bright, chroma) = picture_stats(&empty);
         assert_eq!((mean, dark, bright, chroma), (0, 0, 0, 0));
     }

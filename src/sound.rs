@@ -3,8 +3,7 @@
 //! and outputs support WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC,
 //! OGG, Opus, MP4, MKV, MOV, and legacy media containers.
 use crate::audio_io::{
-    read_media, read_media_container_order, write_media, write_media_preserving_order,
-    MediaProgram,
+    read_media, read_media_container_order, write_media, write_media_preserving_order, MediaProgram,
 };
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
@@ -81,7 +80,14 @@ fn parse_mastering_cleanup(x: &Value) -> Result<crate::audio_mastering::SpeechCl
         hum_frequency: bounded_number(x, "hum_frequency_hz", 50.0, 0.0, false, 500.0)?,
         hum_harmonics: 2,
         hum_resonance: 20.0,
-        presence_frequency: bounded_number(x, "presence_frequency_hz", 3_000.0, 0.0, false, 20_000.0)?,
+        presence_frequency: bounded_number(
+            x,
+            "presence_frequency_hz",
+            3_000.0,
+            0.0,
+            false,
+            20_000.0,
+        )?,
         presence_gain: bounded_number(x, "presence_gain_db", 2.0, -24.0, true, 24.0)?,
         click_threshold: bounded_number(x, "click_threshold", 0.02, 0.0, true, 1.0)?,
         gate_threshold: bounded_number(x, "gate_threshold", 0.001, 0.0, true, 1.0)?,
@@ -210,9 +216,7 @@ fn normalize_collision_path(path: &Path) -> std::path::PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(path)
+        std::env::current_dir().unwrap_or_default().join(path)
     };
     let mut lex = std::path::PathBuf::new();
     for comp in abs.components() {
@@ -429,7 +433,11 @@ pub(crate) fn validate_saved_audio_operation_defaults(
                             .map(|b| b.channels)
                             .max();
                         fmt.validate_bitrate_kbps(br, out_ch, true)?;
-                    } else if !parsed_stem_fmt.as_ref().unwrap_or(&fmt).uses_lossy_bitrate() {
+                    } else if !parsed_stem_fmt
+                        .as_ref()
+                        .unwrap_or(&fmt)
+                        .uses_lossy_bitrate()
+                    {
                         fmt.validate_bitrate_kbps(br, None, true)?;
                     }
                 }
@@ -795,7 +803,12 @@ fn save_program_preserving_order(
     }))
 }
 fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
-    save_program(x, &MediaProgram::audio_only(vec![sound.clone()]), &[], detail)
+    save_program(
+        x,
+        &MediaProgram::audio_only(vec![sound.clone()]),
+        &[],
+        detail,
+    )
 }
 fn band(x: &Value) -> Result<EqBand, String> {
     let kind = match x.get("kind").and_then(Value::as_str).unwrap_or("peaking") {
@@ -1059,8 +1072,7 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
     let settings = VoiceChainSettings::from_values(values).map_err(|e| e.to_string())?;
 
     let program = read_media(Path::new(source_path))?;
-    let selected_tracks =
-        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    let selected_tracks = resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
     if let Some(br) = bitrate_opt {
         for tr in &selected_tracks {
             out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
@@ -1077,8 +1089,10 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
             let mut effective = settings.clone();
             // Narrowband recordings cannot carry a preset's full sibilance
             // band. Fit the crossover below Nyquist unless explicitly set.
-            if !values.contains_key("voice_de_esser_split_hz") && effective.de_esser.enabled
-                && effective.de_esser.split_hz >= f64::from(input.sample_rate) / 2.0 {
+            if !values.contains_key("voice_de_esser_split_hz")
+                && effective.de_esser.enabled
+                && effective.de_esser.split_hz >= f64::from(input.sample_rate) / 2.0
+            {
                 effective.de_esser.split_hz = f64::from(input.sample_rate) * 0.375;
             }
             let mut chain = VoiceChain::new(input.sample_rate, input.channels, &effective)?;
@@ -1154,11 +1168,14 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
 // metering those exact samples so sub-sample differences in f64 calculations
 // cannot change the report for identical PCM.
 fn loudness_output_samples(worked: &mut [f64]) -> Vec<f32> {
-    worked.iter_mut().map(|value| {
-        let sample = *value as f32;
-        *value = f64::from(sample);
-        sample
-    }).collect()
+    worked
+        .iter_mut()
+        .map(|value| {
+            let sample = *value as f32;
+            *value = f64::from(sample);
+            sample
+        })
+        .collect()
 }
 
 #[test]
@@ -1199,8 +1216,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
     let (attack_ms, release_ms, lookahead_ms) = parse_limiter_timings(x)?;
 
     let program = read_media(Path::new(source_path))?;
-    let selected_tracks =
-        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    let selected_tracks = resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
     if let Some(br) = bitrate_opt {
         for tr in &selected_tracks {
             out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
@@ -1257,7 +1273,10 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
             } else {
                 let linear = 10f64.powf(gain_db / 20.0);
                 (
-                    samples.iter().map(|&value| value * linear).collect::<Vec<f64>>(),
+                    samples
+                        .iter()
+                        .map(|&value| value * linear)
+                        .collect::<Vec<f64>>(),
                     gain_db,
                 )
             };
@@ -1403,8 +1422,7 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
         SpeechCleanup::default()
     };
     let program = read_media(Path::new(source_path))?;
-    let selected_tracks =
-        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    let selected_tracks = resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
     if cleanup {
         for tr in &selected_tracks {
             let nyquist = f64::from(tr.sample_rate) * 0.5;
@@ -1811,8 +1829,8 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
             extra_source_tracks.push(Vec::new());
             picked
         } else if downmix && audio_tracks.len() > 1 {
-            let mixed = downmix_soundtracks(&audio_tracks)
-                .map_err(|e| format!("sources[{index}]: {e}"))?;
+            let mixed =
+                downmix_soundtracks(&audio_tracks).map_err(|e| format!("sources[{index}]: {e}"))?;
             extra_source_tracks.push(Vec::new());
             mixed
         } else {
@@ -1889,8 +1907,11 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         .collect::<Result<Vec<_>, String>>()?;
     let report = mixer.mix(&blocks).map_err(|e| e.to_string())?;
 
-    let mut program_track =
-        Soundtrack::new(sample_rate, report.output.channels(), report.output.samples().to_vec());
+    let mut program_track = Soundtrack::new(
+        sample_rate,
+        report.output.channels(),
+        report.output.samples().to_vec(),
+    );
     program_track.language = tracks[0].language;
     program_track.name = if tracks[0].name.is_empty() {
         "Program".to_owned()
@@ -1948,8 +1969,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
                         .map_err(|e| e.to_string())?;
                     let mut samples = tr.samples.clone();
                     samples.resize(layer_frames * tr.channels, 0.0);
-                    sub_blocks
-                        .push(Block::new(tr.channels, samples).map_err(|e| e.to_string())?);
+                    sub_blocks.push(Block::new(tr.channels, samples).map_err(|e| e.to_string())?);
                 }
                 let sub_report = sub_mixer.mix(&sub_blocks).map_err(|e| e.to_string())?;
                 let mut routed = Soundtrack::new(
@@ -2084,7 +2104,10 @@ struct DuckingSource {
     audio_track: Option<usize>,
 }
 
-fn parse_ducking_sources(x: &Value, max_output_tracks: usize) -> Result<Vec<DuckingSource>, String> {
+fn parse_ducking_sources(
+    x: &Value,
+    max_output_tracks: usize,
+) -> Result<Vec<DuckingSource>, String> {
     use disc_library::audio_ducking::GAIN_MAX_DB;
     let items = match x.get("sources") {
         None => return Err("audio_ducking needs a sources list".into()),
@@ -2157,9 +2180,7 @@ fn parse_ducking_sources(x: &Value, max_output_tracks: usize) -> Result<Vec<Duck
 }
 
 fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
-    use disc_library::audio_ducking::{
-        route_and_duck, DuckSettings, SourceInput, SourceRoute,
-    };
+    use disc_library::audio_ducking::{route_and_duck, DuckSettings, SourceInput, SourceRoute};
     let settings = DuckSettings::from_values(x)?;
     let output = field(x, "output")?.to_owned();
     let tracks_dir = optional_str(x, "tracks_dir")?;
@@ -2175,7 +2196,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
         if normalize_collision_path(Path::new(dir)) == normalize_collision_path(Path::new(&output))
         {
             return Err(
-                "Invalid audio_ducking tracks_dir: must differ from the program output".into()
+                "Invalid audio_ducking tracks_dir: must differ from the program output".into(),
             );
         }
     }
@@ -2185,7 +2206,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
         validate_new_output_path(monitor, &source_paths)?;
         if normalize_collision_path(Path::new(monitor)) == norm_output {
             return Err(
-                "Invalid audio_ducking monitor: must differ from the program output".into()
+                "Invalid audio_ducking monitor: must differ from the program output".into(),
             );
         }
     }
@@ -2195,17 +2216,15 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
     // bandwidth or spatial layout before sidechain detection and routing.
     let mut loaded: Vec<(DuckingSource, Soundtrack)> = Vec::with_capacity(parsed.len());
     for (index, source) in parsed.iter().enumerate() {
-        let program = read_media(Path::new(&source.path))
-            .map_err(|e| format!("sources[{index}]: {e}"))?;
+        let program =
+            read_media(Path::new(&source.path)).map_err(|e| format!("sources[{index}]: {e}"))?;
         let audio_tracks = program.audio;
         if audio_tracks.is_empty() {
             return Err(format!("sources[{index}] has no audio"));
         }
         let track = match source.audio_track {
             Some(idx) if idx < audio_tracks.len() => audio_tracks[idx].clone(),
-            Some(idx) => {
-                return Err(format!("sources[{index}] does not have audio track {idx}"))
-            }
+            Some(idx) => return Err(format!("sources[{index}] does not have audio track {idx}")),
             None => audio_tracks.into_iter().next().unwrap(),
         };
         if track.frames() == 0 || track.samples.iter().any(|value| !value.is_finite()) {
@@ -2257,7 +2276,10 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
         }
         (tracks, Some(receipt))
     } else {
-        (loaded.iter().map(|(_, track)| track.clone()).collect(), None)
+        (
+            loaded.iter().map(|(_, track)| track.clone()).collect(),
+            None,
+        )
     };
 
     // Sources without an explicit track are assigned in order across the
@@ -2364,7 +2386,12 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
                     routed.track_samples[position].clone(),
                 );
                 let (_, integrated_lufs) = track_metrics[position];
-                write_media(&stem_path, &MediaProgram::audio_only(vec![stem]), Some("wav"), 0)?;
+                write_media(
+                    &stem_path,
+                    &MediaProgram::audio_only(vec![stem]),
+                    Some("wav"),
+                    0,
+                )?;
                 stems.push(json!({
                     "track": plan.track,
                     "output": stem_path.display().to_string(),
@@ -2386,8 +2413,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
                         monitor_path.display()
                     ));
                 }
-                let monitor_sound =
-                    Soundtrack::new(sample_rate, channels, routed.monitor.clone());
+                let monitor_sound = Soundtrack::new(sample_rate, channels, routed.monitor.clone());
                 write_media(
                     &monitor_path,
                     &MediaProgram::audio_only(vec![monitor_sound]),
@@ -2454,16 +2480,24 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
                 })
             })
             .collect();
-        let output_written_bytes = std::fs::metadata(&norm_output).map(|m| m.len()).unwrap_or(0);
+        let output_written_bytes = std::fs::metadata(&norm_output)
+            .map(|m| m.len())
+            .unwrap_or(0);
         let preserved = program_finite
             && output_written_bytes > 0
             && routed.frames > 0
             && routed.stats.iter().all(|stat| stat.frames <= routed.frames)
-            && routed.tracks.iter().map(|plan| plan.sources.len()).sum::<usize>()
+            && routed
+                .tracks
+                .iter()
+                .map(|plan| plan.sources.len())
+                .sum::<usize>()
                 == routed.stats.len();
         let compute_threads = conform_receipt
             .as_ref()
-            .map_or(measure_receipt.threads, |r| r.threads.max(measure_receipt.threads));
+            .map_or(measure_receipt.threads, |r| {
+                r.threads.max(measure_receipt.threads)
+            });
         Ok(json!({
             "operation": "audio_ducking",
             "action": if duck { "duck" } else { "route" },

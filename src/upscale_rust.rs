@@ -409,9 +409,8 @@ pub fn sharpen(frame: &mut [u8], w: usize, h: usize) -> R<()> {
             let dst_row = (y - ha0) * w;
             for x in 0..w {
                 let p = src_row + x * 3;
-                luma[dst_row + x] = 0.299 * src[p] as f32
-                    + 0.587 * src[p + 1] as f32
-                    + 0.114 * src[p + 2] as f32;
+                luma[dst_row + x] =
+                    0.299 * src[p] as f32 + 0.587 * src[p + 1] as f32 + 0.114 * src[p + 2] as f32;
             }
         }
         // Separable binomial blur [1,2,1] x [1,2,1] / 16.
@@ -679,9 +678,7 @@ impl Engine {
         // The temporal accumulator folds the frame into the one it carried
         // forward, so the flicker of a sequence is taken out while the
         // detail of this frame is kept.
-        out = self
-            .temporal
-            .accumulate(&out, self.plan.ow, self.plan.oh);
+        out = self.temporal.accumulate(&out, self.plan.ow, self.plan.oh);
         if self.sharpen {
             sharpen(&mut out, self.plan.ow, self.plan.oh)?;
         }
@@ -697,20 +694,45 @@ impl Engine {
         self.enlargement_backend = None;
         let mut model_failed = false;
         if let Some(model) = &self.model {
-            let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
+            let scaled = model
+                .upscale_calibrated_report(
+                    frame,
+                    self.plan.sw,
+                    self.plan.sh,
+                    self.plan.ow,
+                    self.plan.oh,
+                    self.execution,
+                )
                 .map(|(pixels, receipt)| {
-                    self.note = format!("model backend {:?}{}: {} device operators, {} CPU operators", receipt.backend, if receipt.device_dispatches > 0 && receipt.cpu_dispatches > 0 { " + CPU (mixed)" } else { "" }, receipt.device_dispatches, receipt.cpu_dispatches);
+                    self.note = format!(
+                        "model backend {:?}{}: {} device operators, {} CPU operators",
+                        receipt.backend,
+                        if receipt.device_dispatches > 0 && receipt.cpu_dispatches > 0 {
+                            " + CPU (mixed)"
+                        } else {
+                            ""
+                        },
+                        receipt.device_dispatches,
+                        receipt.cpu_dispatches
+                    );
                     if let Some(precision) = receipt.device_precision {
-                        self.note.push_str(&format!("; device convolution precision {precision}, FP32 bias/activation"));
+                        self.note.push_str(&format!(
+                            "; device convolution precision {precision}, FP32 bias/activation"
+                        ));
                     }
                     if receipt.cpu_dispatches > 0 {
                         self.note.push_str(match receipt.cpu_precision {
                             sr_engine::Execution::Float => "; CPU execution FP32",
-                            sr_engine::Execution::Integer => "; CPU execution quantized integer weights/activations",
+                            sr_engine::Execution::Integer => {
+                                "; CPU execution quantized integer weights/activations"
+                            }
                         });
                     }
                     if !receipt.errors.is_empty() {
-                        self.note.push_str(&format!("; model accelerator fell back to CPU: {}", receipt.errors.join("; ")));
+                        self.note.push_str(&format!(
+                            "; model accelerator fell back to CPU: {}",
+                            receipt.errors.join("; ")
+                        ));
                     }
                     pixels
                 });
@@ -724,7 +746,8 @@ impl Engine {
                 }
             }
         }
-        if !model_failed && self.plan.ow == self.plan.sw.saturating_mul(2)
+        if !model_failed
+            && self.plan.ow == self.plan.sw.saturating_mul(2)
             && self.plan.oh == self.plan.sh.saturating_mul(2)
         {
             match sr_engine::hardware_upscale_rgb24_report(frame, self.plan.sw, self.plan.sh) {
@@ -784,7 +807,9 @@ impl Engine {
             };
             text.push_str(&format!(
                 " · CPU calibration plan: {weights} ({})",
-                self.deviation.map(|value| format!("measured difference {value:.2} levels")).unwrap_or_else(|| "measurement unavailable".into())
+                self.deviation
+                    .map(|value| format!("measured difference {value:.2} levels"))
+                    .unwrap_or_else(|| "measurement unavailable".into())
             ));
             let layout = match plan.layers.first().map(|layer| layer.weight_layout) {
                 Some(sr_engine::WeightLayout::SignedBytesChannels) => {
@@ -894,7 +919,8 @@ impl ParallelNeuralPool {
             format!("AI backend ({})", backend.command())
         };
         let model = std::sync::Arc::new(sr_engine::SrModel::load(path)?);
-        let grain_mode = crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
+        let grain_mode =
+            crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
         let pro = crate::temporal_vsr::ProTuning::load_active();
         let hardware_profile = disc_os_ffi::compute::cached_hardware_profile();
         let detected_weights = crate::vsr_engine::detect_safetensors_architecture(path).ok();
@@ -990,10 +1016,7 @@ impl ParallelNeuralPool {
             None => (input_cow.as_ref(), sh, oh),
         };
         if backend == sr_engine::ModelBackend::Npu {
-            if let Ok(raw) = self
-                .model
-                .run_npu_raw_f16(eff_rgb, sw, eff_sh, device_id)
-            {
+            if let Ok(raw) = self.model.run_npu_raw_f16(eff_rgb, sw, eff_sh, device_id) {
                 return Ok(WorkerFrameOutput::NpuRaw { raw, crop });
             }
         }
@@ -1270,11 +1293,26 @@ mod tests {
 
     #[test]
     fn kernel_follows_the_resize_direction() {
-        let up = Plan { sw: 720, sh: 480, ow: 1920, oh: 1080 };
+        let up = Plan {
+            sw: 720,
+            sh: 480,
+            ow: 1920,
+            oh: 1080,
+        };
         assert_eq!(Kernel::for_resize(&up), Kernel::Lanczos3);
-        let down = Plan { sw: 1920, sh: 1080, ow: 960, oh: 540 };
+        let down = Plan {
+            sw: 1920,
+            sh: 1080,
+            ow: 960,
+            oh: 540,
+        };
         assert_eq!(Kernel::for_resize(&down), Kernel::Bicubic);
-        let hold = Plan { sw: 720, sh: 480, ow: 720, oh: 480 };
+        let hold = Plan {
+            sw: 720,
+            sh: 480,
+            ow: 720,
+            oh: 480,
+        };
         assert_eq!(Kernel::for_resize(&hold), Kernel::Bicubic);
     }
 
@@ -1321,7 +1359,12 @@ mod tests {
     fn identity_resize_returns_the_same_bytes() {
         // An odd size exercises the border clamps on every side.
         let frame = synthetic(37, 23);
-        let plan = Plan { sw: 37, sh: 23, ow: 37, oh: 23 };
+        let plan = Plan {
+            sw: 37,
+            sh: 23,
+            ow: 37,
+            oh: 23,
+        };
         let out = resample(&frame, &plan).unwrap();
         assert_eq!(out, frame);
     }
@@ -1332,13 +1375,23 @@ mod tests {
         for _ in 0..24 * 16 {
             frame.extend_from_slice(&[90, 140, 220]);
         }
-        let up = Plan { sw: 24, sh: 16, ow: 48, oh: 32 };
+        let up = Plan {
+            sw: 24,
+            sh: 16,
+            ow: 48,
+            oh: 32,
+        };
         let out = resample(&frame, &up).unwrap();
         assert_eq!(out.len(), 48 * 32 * 3);
         for pixel in out.chunks_exact(3) {
             assert_eq!(pixel, &[90, 140, 220]);
         }
-        let down = Plan { sw: 24, sh: 16, ow: 12, oh: 8 };
+        let down = Plan {
+            sw: 24,
+            sh: 16,
+            ow: 12,
+            oh: 8,
+        };
         let out = resample(&frame, &down).unwrap();
         for pixel in out.chunks_exact(3) {
             assert_eq!(pixel, &[90, 140, 220]);
@@ -1348,7 +1401,12 @@ mod tests {
     #[test]
     fn the_480p_to_1080p_ladder_step_completes() {
         let frame = synthetic(720, 480);
-        let plan = Plan { sw: 720, sh: 480, ow: 1920, oh: 1080 };
+        let plan = Plan {
+            sw: 720,
+            sh: 480,
+            ow: 1920,
+            oh: 1080,
+        };
         let out = resample(&frame, &plan).unwrap();
         assert_eq!(out.len(), plan.out_bytes());
         // The solid left half of the source must stay solid after the
@@ -1368,7 +1426,12 @@ mod tests {
     #[test]
     fn resample_is_deterministic() {
         let frame = synthetic(64, 48);
-        let plan = Plan { sw: 64, sh: 48, ow: 128, oh: 96 };
+        let plan = Plan {
+            sw: 64,
+            sh: 48,
+            ow: 128,
+            oh: 96,
+        };
         let a = resample(&frame, &plan).unwrap();
         let b = resample(&frame, &plan).unwrap();
         assert_eq!(a, b);
@@ -1495,19 +1558,34 @@ mod tests {
     fn the_built_in_model_takes_frames_when_weights_exist() {
         let dir = temp_dir("model");
         let path = mini_model(&dir);
-        let frame = vec![
-            10u8, 20, 30, 40, 50, 60,
-            70, 80, 90, 100, 110, 120,
-        ];
-        let plan = Plan { sw: 2, sh: 2, ow: 4, oh: 4 };
+        let frame = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let plan = Plan {
+            sw: 2,
+            sh: 2,
+            ow: 4,
+            oh: 4,
+        };
         let mut engine = Engine::open("", Some(&path), plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::Model);
         let out = engine.upscale_frame(&frame).unwrap();
         let file_input = dir.join("model-input.rgb");
         let file_output = dir.join("model-output.rgb");
         fs::write(&file_input, &frame).unwrap();
-        run_file(&file_input, &file_output, plan, "", Some(&path), false, false).unwrap();
-        assert_eq!(fs::read(&file_output).unwrap(), out, "file route changed loaded model pixels");
+        run_file(
+            &file_input,
+            &file_output,
+            plan,
+            "",
+            Some(&path),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&file_output).unwrap(),
+            out,
+            "file route changed loaded model pixels"
+        );
         assert_eq!(out.len(), 4 * 4 * 3);
         // The top-left 2x2 block must match pixel (0,0) = (10,20,30).
         assert_eq!(&out[0..3], &[10, 20, 30]);
@@ -1519,19 +1597,31 @@ mod tests {
     #[test]
     fn with_nothing_configured_the_software_baseline_runs() {
         let frame = synthetic(16, 12);
-        let plan = Plan { sw: 16, sh: 12, ow: 32, oh: 24 };
+        let plan = Plan {
+            sw: 16,
+            sh: 12,
+            ow: 32,
+            oh: 24,
+        };
         let mut engine = Engine::open("", None, plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::Software);
         assert_eq!(engine.plan(), plan);
         let out = engine.upscale_frame(&frame).unwrap();
         assert_eq!(out.len(), plan.out_bytes());
         if engine.enlargement_backend().is_none() {
-            assert_eq!(out, resample(&frame, &plan).unwrap(), "CPU upscale pixels changed");
+            assert_eq!(
+                out,
+                resample(&frame, &plan).unwrap(),
+                "CPU upscale pixels changed"
+            );
         }
         let text = engine.describe();
         if let Some(backend) = engine.enlargement_backend() {
             assert!(matches!(backend, "gpu" | "npu" | "dsp"));
-            assert!(text.contains(&format!("2x enlargement ran on {backend}")), "{text}");
+            assert!(
+                text.contains(&format!("2x enlargement ran on {backend}")),
+                "{text}"
+            );
         } else {
             assert!(text.contains("software baseline"), "{text}");
         }
@@ -1542,7 +1632,12 @@ mod tests {
 
     #[test]
     fn a_wrong_sized_frame_is_refused() {
-        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+        let plan = Plan {
+            sw: 8,
+            sh: 6,
+            ow: 16,
+            oh: 12,
+        };
         let mut engine = Engine::open("", None, plan, false, false).unwrap();
         assert!(engine.upscale_frame(&vec![0u8; 10]).is_err());
     }
@@ -1554,7 +1649,12 @@ mod tests {
         frame[i] = 255;
         frame[i + 1] = 255;
         frame[i + 2] = 255;
-        let plan = Plan { sw: 12, sh: 9, ow: 24, oh: 18 };
+        let plan = Plan {
+            sw: 12,
+            sh: 9,
+            ow: 24,
+            oh: 18,
+        };
         let mut plain = Engine::open("", None, plan, false, false).unwrap();
         let mut clean = Engine::open("", None, plan, true, false).unwrap();
         let hot = plain.upscale_frame(&frame).unwrap();
@@ -1578,10 +1678,20 @@ mod tests {
         let mut blob = frame.clone();
         blob.extend_from_slice(&frame);
         fs::write(&input, &blob).unwrap();
-        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+        let plan = Plan {
+            sw: 8,
+            sh: 6,
+            ow: 16,
+            oh: 12,
+        };
         let report = run_file(&input, &output, plan, "", None, false, false).unwrap();
-        assert!(report.contains("software baseline") ||
-            ["gpu", "npu", "dsp"].iter().any(|backend| report.contains(&format!("2x enlargement ran on {backend}"))), "{report}");
+        assert!(
+            report.contains("software baseline")
+                || ["gpu", "npu", "dsp"]
+                    .iter()
+                    .any(|backend| report.contains(&format!("2x enlargement ran on {backend}"))),
+            "{report}"
+        );
         let out = fs::read(&output).unwrap();
         assert_eq!(out.len(), 2 * 16 * 12 * 3);
         for pixel in out.chunks_exact(3) {
@@ -1612,15 +1722,15 @@ mod tests {
         // instead. The identity plan holds every pixel, so the engine's
         // output must equal the input frame, not the script's zeros.
         let dir = temp_dir("backend");
-        let liar = script(
-            &dir,
-            "liar-backend",
-            "#!/bin/sh\nhead -c 144 /dev/zero\n",
-        );
+        let liar = script(&dir, "liar-backend", "#!/bin/sh\nhead -c 144 /dev/zero\n");
         let frame = synthetic(8, 6);
-        let plan = Plan { sw: 8, sh: 6, ow: 8, oh: 6 };
-        let mut engine =
-            Engine::open(liar.to_str().unwrap(), None, plan, false, false).unwrap();
+        let plan = Plan {
+            sw: 8,
+            sh: 6,
+            ow: 8,
+            oh: 6,
+        };
+        let mut engine = Engine::open(liar.to_str().unwrap(), None, plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
         assert_eq!(out, frame);
@@ -1639,13 +1749,14 @@ mod tests {
         // never starts it.
         let dir = temp_dir("backend-weights");
         let path = mini_model(&dir);
-        let frame = vec![
-            10u8, 20, 30, 40, 50, 60,
-            70, 80, 90, 100, 110, 120,
-        ];
-        let plan = Plan { sw: 2, sh: 2, ow: 4, oh: 4 };
-        let mut engine =
-            Engine::open("missing-backend", Some(&path), plan, false, false).unwrap();
+        let frame = vec![10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let plan = Plan {
+            sw: 2,
+            sh: 2,
+            ow: 4,
+            oh: 4,
+        };
+        let mut engine = Engine::open("missing-backend", Some(&path), plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
         assert_eq!(out.len(), 4 * 4 * 3);

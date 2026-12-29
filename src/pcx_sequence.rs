@@ -278,9 +278,7 @@ impl Manifest {
         }
         if let Some(rate) = value.get("rate").and_then(Value::as_array) {
             if rate.len() == 2 {
-                if let (Some(numerator), Some(denominator)) =
-                    (rate[0].as_u64(), rate[1].as_u64())
-                {
+                if let (Some(numerator), Some(denominator)) = (rate[0].as_u64(), rate[1].as_u64()) {
                     if let (Ok(numerator), Ok(denominator)) =
                         (u32::try_from(numerator), u32::try_from(denominator))
                     {
@@ -313,7 +311,9 @@ impl Manifest {
     /// Whether the file is one the operation wrote and still holds what it
     /// wrote.
     fn owns(&self, name: &str, digest: &str) -> bool {
-        self.files.get(name).is_some_and(|written| written == digest)
+        self.files
+            .get(name)
+            .is_some_and(|written| written == digest)
     }
 
     /// Name a file the operation wrote.
@@ -330,13 +330,13 @@ impl Manifest {
         });
         let text = serde_json::to_string_pretty(&value)
             .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
-        let nonce = getrandom::u64().map_err(|error| {
-            format!("{OPERATION_NAME}: cannot write the manifest: {error}")
-        })?;
-        let staging = self.path.with_file_name(format!(
-            ".{MANIFEST_NAME}-{nonce:016x}.tmp"
-        ));
-        let result = fs::write(&staging, text.as_bytes()).and_then(|()| fs::rename(&staging, &self.path));
+        let nonce = getrandom::u64()
+            .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
+        let staging = self
+            .path
+            .with_file_name(format!(".{MANIFEST_NAME}-{nonce:016x}.tmp"));
+        let result =
+            fs::write(&staging, text.as_bytes()).and_then(|()| fs::rename(&staging, &self.path));
         if result.is_err() {
             let _ = fs::remove_file(&staging);
         }
@@ -573,10 +573,7 @@ fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<(Image, 
 /// The clip reader retains packet indexes and may decode a whole legacy clip
 /// before returning. Its fallback holds packed RGB and precision frames
 /// together during conversion, plus the source bytes and decoded audio.
-fn reader_peak(
-    header: &crate::footage::PrecisionHeader,
-    source_len: u64,
-) -> Result<u64, String> {
+fn reader_peak(header: &crate::footage::PrecisionHeader, source_len: u64) -> Result<u64, String> {
     let pixels = header.width as u128 * header.height as u128;
     let count = header.frame_count as u128;
     let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
@@ -636,7 +633,11 @@ fn validate_options(options: &Options) -> Result<(), String> {
             "{OPERATION_NAME}: start_number must be a positive number"
         ));
     }
-    validate_name(&options.prefix, options.digits, u64::from(options.start_number))
+    validate_name(
+        &options.prefix,
+        options.digits,
+        u64::from(options.start_number),
+    )
 }
 
 /// The pictures the exporter reads.
@@ -682,7 +683,9 @@ pub fn export(options: &Options) -> Result<Report, String> {
     if (header.width, header.height, header.supports_streaming)
         != (probe.width, probe.height, probe.supports_streaming)
     {
-        return Err(format!("{OPERATION_NAME}: source changed during preparation"));
+        return Err(format!(
+            "{OPERATION_NAME}: source changed during preparation"
+        ));
     }
     drop(probe);
     let (rate, fps) = selection(options, header)?;
@@ -721,16 +724,14 @@ pub fn export(options: &Options) -> Result<Report, String> {
     let loop_result: Result<(), String> = (|| {
         while files.len() < rate.len {
             let start = files.len();
-            let batch_len = topology
-                .resolve_workers(0, rate.len)
-                .min(rate.len - start);
+            let batch_len = topology.resolve_workers(0, rate.len).min(rate.len - start);
             batch.clear();
             for step in start..start + batch_len {
                 let index = options.frame_start as usize + rate.offset(step);
                 batch.push(
-                    reader
-                        .load_frame(index)
-                        .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+                    reader.load_frame(index).map_err(|e| {
+                        format!("{OPERATION_NAME}: cannot read picture {index}: {e}")
+                    })?,
                 );
             }
             let (encoded, _receipt) = compute::parallel_map(
@@ -957,18 +958,20 @@ pub fn import(options: &Options) -> Result<Report, String> {
 
     let staging = staging_path(&options.output)?;
     let mut staging_guard = StagingGuard(Some(staging.clone()));
-    let mut writer = Mp4Writer::create_exclusive(
-        &staging,
-        width,
-        height,
-        fps.0,
-        &MediaTags::default(),
-        &[],
-    )
-    .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
-    writer
-        .set_picture_rate(fps.0, fps.1)
-        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    let mut writer =
+        Mp4Writer::create_exclusive(&staging, width, height, fps.0, &MediaTags::default(), &[])
+            .map_err(|e| {
+                format!(
+                    "{OPERATION_NAME}: cannot write {}: {e}",
+                    options.output.display()
+                )
+            })?;
+    writer.set_picture_rate(fps.0, fps.1).map_err(|e| {
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {e}",
+            options.output.display()
+        )
+    })?;
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
 
     let mut bytes_written = 0u64;
@@ -998,9 +1001,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
             .checked_add(sample.len() as u64)
             .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
     }
-    writer
-        .finish()
-        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    writer.finish().map_err(|e| {
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {e}",
+            options.output.display()
+        )
+    })?;
 
     let name = options
         .output
@@ -1082,7 +1088,10 @@ pub fn import(options: &Options) -> Result<Report, String> {
 /// the file the caller named.
 fn staging_path(output: &Path) -> Result<PathBuf, String> {
     let nonce = getrandom::u64().map_err(|error| {
-        format!("{OPERATION_NAME}: cannot write {}: {error}", output.display())
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {error}",
+            output.display()
+        )
     })?;
     let name = output
         .file_name()
@@ -1186,9 +1195,8 @@ fn settings(request: &Value) -> Result<Options, String> {
         frame_rate: text("frame_rate")?
             .filter(|rate| !rate.is_empty())
             .map(|rate| {
-                crate::autopilot::parse_frame_rate(rate).ok_or_else(|| {
-                    format!("{OPERATION_NAME}: invalid frame rate {rate}")
-                })
+                crate::autopilot::parse_frame_rate(rate)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: invalid frame rate {rate}"))
             })
             .transpose()?,
         prefix: text("prefix")?
@@ -1199,9 +1207,9 @@ fn settings(request: &Value) -> Result<Options, String> {
         digits: number("digits", DEFAULT_DIGITS)?,
         overwrite: match request.get("overwrite") {
             None => Ok(false),
-            Some(value) => value.as_bool().ok_or_else(|| {
-                format!("{OPERATION_NAME}: overwrite must be true or false")
-            }),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("{OPERATION_NAME}: overwrite must be true or false")),
         }?,
         ..Options::default()
     };

@@ -29,14 +29,14 @@
 //! Every drawn row is bound to the data contract its widget node declares,
 //! so the declaration and the drawn value agree on what is being reported.
 
-use crate::library_widgets::{validate_declaration, BindingError};
 use crate::hevc_av1::{
     parse_bitstream, Av1Stream, ColourDescription, HdrMetadata, HevcStream, ParsedBitstream,
 };
 use crate::hw_encoder_tuning::{
-    mode_label, Adjustment, CodecSupport, EncoderPlatform, EncodePlan, GopProfile, QualityLadder,
-    RateController, RateControlMode, RateModel, RateProfile,
+    mode_label, Adjustment, CodecSupport, EncodePlan, EncoderPlatform, GopProfile, QualityLadder,
+    RateControlMode, RateController, RateModel, RateProfile,
 };
+use crate::library_widgets::{validate_declaration, BindingError};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -129,12 +129,7 @@ pub const HDR_COLOR_STATES: [&str; 3] = ["unreported", "declared", "high_dynamic
 /// The state values the telemetry widget's status surface reports: the
 /// encoder has not run, has run and been measured, the negotiation changed
 /// what was asked, or the hardware rejects the picture.
-pub const ENCODER_TELEMETRY_STATES: [&str; 4] = [
-    "unmeasured",
-    "measured",
-    "adjusted",
-    "rejected",
-];
+pub const ENCODER_TELEMETRY_STATES: [&str; 4] = ["unmeasured", "measured", "adjusted", "rejected"];
 
 // ---------------------------------------------------------------------------
 // The drawn value
@@ -506,7 +501,11 @@ impl EncoderTelemetry {
             field: "hardware_path",
             value: hardware_path.to_owned(),
         });
-        let accepted = if self.accepted { "accepted" } else { "rejected" };
+        let accepted = if self.accepted {
+            "accepted"
+        } else {
+            "rejected"
+        };
         rows.push(ReadoutRow {
             contract: ENC_ENCODER_CONTRACT,
             field: "accepted",
@@ -535,10 +534,7 @@ impl EncoderTelemetry {
         rows.push(ReadoutRow {
             contract: ENC_RATE_CONTRACT,
             field: "quantizer_range",
-            value: format!(
-                "{}-{}",
-                self.rate.min_quantizer, self.rate.max_quantizer
-            ),
+            value: format!("{}-{}", self.rate.min_quantizer, self.rate.max_quantizer),
         });
         rows.push(ReadoutRow {
             contract: ENC_GROUPS_CONTRACT,
@@ -620,10 +616,9 @@ fn adjustment_row(adjustment: &Adjustment) -> (&'static str, String) {
                 EncoderTelemetry::rate_control_label(*asked)
             ),
         ),
-        Adjustment::BFrames { asked, allowed } => (
-            "b_frames",
-            format!("lowered from {asked} to {allowed}"),
-        ),
+        Adjustment::BFrames { asked, allowed } => {
+            ("b_frames", format!("lowered from {asked} to {allowed}"))
+        }
         Adjustment::ReferenceFrames { asked, allowed } => (
             "reference_frames",
             format!("lowered from {asked} to {allowed}"),
@@ -632,10 +627,7 @@ fn adjustment_row(adjustment: &Adjustment) -> (&'static str, String) {
             "keyframe_interval",
             format!("dropped the {asked}-frame interval"),
         ),
-        Adjustment::ColourRange => (
-            "colour_range",
-            "narrowed to the limited range".to_owned(),
-        ),
+        Adjustment::ColourRange => ("colour_range", "narrowed to the limited range".to_owned()),
         Adjustment::ColourDescription => (
             "colour_description",
             "the family does not carry one".to_owned(),
@@ -755,10 +747,12 @@ pub fn validate_codec_bounds(document: &Value, widget_id: &str) -> Result<(), Bi
         });
     }
 
-    let tree = document.get("object_tree").ok_or_else(|| BindingError::Field {
-        field: "object_tree".to_owned(),
-        message: "missing".to_owned(),
-    })?;
+    let tree = document
+        .get("object_tree")
+        .ok_or_else(|| BindingError::Field {
+            field: "object_tree".to_owned(),
+            message: "missing".to_owned(),
+        })?;
     let mut bound: BTreeSet<&str> = BTreeSet::new();
     fn walk<'a>(node: &'a Value, bound: &mut BTreeSet<&'a str>) -> Result<(), BindingError> {
         if let Some(contract) = node
@@ -768,7 +762,10 @@ pub fn validate_codec_bounds(document: &Value, widget_id: &str) -> Result<(), Bi
         {
             bound.insert(contract);
         }
-        if let Some(children) = node.get("children").and_then(|children| children.as_array()) {
+        if let Some(children) = node
+            .get("children")
+            .and_then(|children| children.as_array())
+        {
             for child in children {
                 walk(child, bound)?;
             }
@@ -806,7 +803,10 @@ pub fn validate_codec_bounds(document: &Value, widget_id: &str) -> Result<(), Bi
     if matrix_set != state_set {
         return Err(BindingError::Field {
             field: "state_matrix".to_owned(),
-            message: format!("declared {:?}, the binding reports {:?}", matrix_set, state_set),
+            message: format!(
+                "declared {:?}, the binding reports {:?}",
+                matrix_set, state_set
+            ),
         });
     }
     Ok(())
@@ -822,7 +822,11 @@ pub fn validate_hdr_color(document: &Value) -> Result<(), BindingError> {
 /// Validate the shipped encoder telemetry declaration: the library binding's
 /// rules and the codec bounds of this binding.
 pub fn validate_encoder_telemetry(document: &Value) -> Result<(), BindingError> {
-    validate_declaration(document, ENCODER_TELEMETRY_WIDGET, &ENCODER_TELEMETRY_COMMANDS)?;
+    validate_declaration(
+        document,
+        ENCODER_TELEMETRY_WIDGET,
+        &ENCODER_TELEMETRY_COMMANDS,
+    )?;
     validate_codec_bounds(document, ENCODER_TELEMETRY_WIDGET)
 }
 
@@ -882,7 +886,10 @@ fn load_shipped_codec_widget(
     resolve_codec_document_path(document_path)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| parse_and_validate_codec_widget(document_path, &text, validator).ok())
-        .map_or_else(|| parse_and_validate_codec_widget(document_path, embedded_source, validator), Ok)
+        .map_or_else(
+            || parse_and_validate_codec_widget(document_path, embedded_source, validator),
+            Ok,
+        )
 }
 
 /// Validate the compiled codec declarations for this widget operation.
@@ -1122,9 +1129,7 @@ pub fn operation(
             let outcome = match name {
                 "renegotiate_encoder" => {
                     if !matches!(widget, None | Some(ENCODER_TELEMETRY_WIDGET)) {
-                        return Err(format!(
-                            "the codec widgets hold no widget named {widget:?}"
-                        ));
+                        return Err(format!("the codec widgets hold no widget named {widget:?}"));
                     }
                     json!({
                         "outcome": "encoder_renegotiated",
@@ -1134,9 +1139,7 @@ pub fn operation(
                 }
                 "copy_colour_report" => {
                     if !matches!(widget, None | Some(HDR_COLOR_WIDGET)) {
-                        return Err(format!(
-                            "the codec widgets hold no widget named {widget:?}"
-                        ));
+                        return Err(format!("the codec widgets hold no widget named {widget:?}"));
                     }
                     json!({
                         "outcome": "colour_report_copied",
@@ -1145,11 +1148,7 @@ pub fn operation(
                         "rows": rows_json(&report.rows()),
                     })
                 }
-                other => {
-                    return Err(format!(
-                        "the codec widgets hold no command named {other:?}"
-                    ))
-                }
+                other => return Err(format!("the codec widgets hold no command named {other:?}")),
             };
             outcomes.push(outcome);
         }
@@ -1186,15 +1185,15 @@ pub fn operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_widgets::{
-        action_commands, canonical_digest, focus_order, focusable_control_ids, load_widget,
-        scan_user_text,
-    };
     use crate::hevc_av1::{ProfileTierLevel, SequenceHeader, SequenceParameterSet};
     use crate::hw_encoder_tuning::{
         plan, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
     };
     use crate::layout_scaling::{NavKey, NavOutcome};
+    use crate::library_widgets::{
+        action_commands, canonical_digest, focus_order, focusable_control_ids, load_widget,
+        scan_user_text,
+    };
 
     fn hdr_color_document() -> Value {
         load_widget(HDR_COLOR_DOCUMENT).expect("the shipped colour declaration loads")
@@ -1291,11 +1290,7 @@ mod tests {
         })
     }
 
-    fn row_value<'a>(
-        rows: &'a [ReadoutRow],
-        contract: &str,
-        field: &str,
-    ) -> Option<&'a str> {
+    fn row_value<'a>(rows: &'a [ReadoutRow], contract: &str, field: &str) -> Option<&'a str> {
         rows.iter()
             .find(|row| row.contract == contract && row.field == field)
             .map(|row| row.value.as_str())
@@ -1312,7 +1307,10 @@ mod tests {
 
     #[test]
     fn the_shipped_encoder_telemetry_declaration_is_conformant() {
-        assert_eq!(validate_encoder_telemetry(&encoder_telemetry_document()), Ok(()));
+        assert_eq!(
+            validate_encoder_telemetry(&encoder_telemetry_document()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1503,8 +1501,7 @@ mod tests {
     #[test]
     fn a_foreign_action_command_is_refused() {
         let mut document = hdr_color_document();
-        document["object_tree"]["children"][2]["properties"]["command"] =
-            Value::from("save_copy");
+        document["object_tree"]["children"][2]["properties"]["command"] = Value::from("save_copy");
         retampered(&mut document);
         let refused = validate_declaration(&document, HDR_COLOR_WIDGET, &HDR_COLOR_COMMANDS);
         assert!(
@@ -1573,9 +1570,7 @@ mod tests {
         let ids = focusable_control_ids(&document);
         assert_eq!(
             ids,
-            vec![
-                "widget.disc-library.encoder-telemetry.actions.renegotiate".to_owned()
-            ]
+            vec!["widget.disc-library.encoder-telemetry.actions.renegotiate".to_owned()]
         );
         let mut navigator = focus_order(&document);
         assert_eq!(navigator.count(), 1);
@@ -1586,7 +1581,11 @@ mod tests {
     fn the_readouts_hold_no_focus() {
         for document in [hdr_color_document(), encoder_telemetry_document()] {
             let ids = focusable_control_ids(&document);
-            assert_eq!(ids.len(), 1, "only the action of a report widget holds focus");
+            assert_eq!(
+                ids.len(),
+                1,
+                "only the action of a report widget holds focus"
+            );
             assert!(
                 ids[0].contains(".actions."),
                 "a control outside the actions slot holds focus: {:?}",
@@ -1601,18 +1600,31 @@ mod tests {
 
     #[test]
     fn a_standard_range_stream_is_reported_as_declared() {
-        let report = ColourReport::from_hevc_stream(&hdr_stream(8, Some(colour(1, 1, 1, false)), None));
+        let report =
+            ColourReport::from_hevc_stream(&hdr_stream(8, Some(colour(1, 1, 1, false)), None));
         assert_eq!(report.state(), ColourReportState::Declared);
         assert!(!report.is_high_dynamic_range());
         let rows = report.rows();
-        assert_eq!(row_value(&rows, HDR_COLOUR_CONTRACT, "primaries"), Some("bt709"));
-        assert_eq!(row_value(&rows, HDR_COLOUR_CONTRACT, "transfer"), Some("bt709"));
-        assert_eq!(row_value(&rows, HDR_COLOUR_CONTRACT, "matrix"), Some("bt709"));
+        assert_eq!(
+            row_value(&rows, HDR_COLOUR_CONTRACT, "primaries"),
+            Some("bt709")
+        );
+        assert_eq!(
+            row_value(&rows, HDR_COLOUR_CONTRACT, "transfer"),
+            Some("bt709")
+        );
+        assert_eq!(
+            row_value(&rows, HDR_COLOUR_CONTRACT, "matrix"),
+            Some("bt709")
+        );
         assert_eq!(
             row_value(&rows, HDR_COLOUR_CONTRACT, "signal_range"),
             Some("limited")
         );
-        assert_eq!(row_value(&rows, HDR_COLOUR_CONTRACT, "bit_depth"), Some("8 bits"));
+        assert_eq!(
+            row_value(&rows, HDR_COLOUR_CONTRACT, "bit_depth"),
+            Some("8 bits")
+        );
         assert_eq!(
             row_value(&rows, HDR_LIGHT_CONTRACT, "light_levels"),
             Some("not declared")
@@ -1665,7 +1677,8 @@ mod tests {
 
     #[test]
     fn a_ten_bit_hlg_stream_is_reported_as_high_dynamic_range() {
-        let report = ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 18, 9, false)), None));
+        let report =
+            ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 18, 9, false)), None));
         assert_eq!(report.state(), ColourReportState::HighDynamicRange);
         let rows = report.rows();
         assert_eq!(
@@ -1676,7 +1689,8 @@ mod tests {
 
     #[test]
     fn an_eight_bit_hdr_transfer_is_not_high_dynamic_range() {
-        let report = ColourReport::from_hevc_stream(&hdr_stream(8, Some(colour(9, 16, 9, false)), None));
+        let report =
+            ColourReport::from_hevc_stream(&hdr_stream(8, Some(colour(9, 16, 9, false)), None));
         assert!(!report.is_high_dynamic_range());
         assert_eq!(report.state(), ColourReportState::Declared);
         let rows = report.rows();
@@ -1748,7 +1762,8 @@ mod tests {
 
     #[test]
     fn light_levels_are_converted_from_the_payload_units() {
-        let levels = LightLevels::from_metadata(&metadata(10_000_000, 4_000_000, 10_000_000, 5_000_000));
+        let levels =
+            LightLevels::from_metadata(&metadata(10_000_000, 4_000_000, 10_000_000, 5_000_000));
         assert_eq!(levels.max_content_light_level_nits, 1000);
         assert_eq!(levels.max_frame_average_light_level_nits, 400);
         assert_eq!(levels.mastering_display_max_luminance_nits, 1000);
@@ -1762,7 +1777,8 @@ mod tests {
 
     #[test]
     fn a_stream_without_light_levels_reports_none() {
-        let report = ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 16, 9, false)), None));
+        let report =
+            ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 16, 9, false)), None));
         assert_eq!(report.light_levels, None);
         let rows = report.rows();
         assert_eq!(
@@ -1779,7 +1795,10 @@ mod tests {
         let report = ColourReport::from_hevc_stream(&stream);
         assert_eq!(report.colour, Some(description));
         assert_eq!(report.bit_depth, 10);
-        assert_eq!(report.light_levels, Some(LightLevels::from_metadata(&payload)));
+        assert_eq!(
+            report.light_levels,
+            Some(LightLevels::from_metadata(&payload))
+        );
     }
 
     #[test]
@@ -1810,7 +1829,10 @@ mod tests {
         assert_eq!(report.colour, Some(description));
         assert_eq!(report.bit_depth, 10);
         assert_eq!(report.state(), ColourReportState::HighDynamicRange);
-        assert_eq!(report.light_levels, Some(LightLevels::from_metadata(&payload)));
+        assert_eq!(
+            report.light_levels,
+            Some(LightLevels::from_metadata(&payload))
+        );
 
         // A stream that carries no sequence header declares nothing.
         let empty = ColourReport::from_av1_stream(&Av1Stream::default());
@@ -1844,13 +1866,17 @@ mod tests {
 
     #[test]
     fn the_colour_report_json_carries_the_state_and_rows() {
-        let report = ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 16, 9, false)), None));
+        let report =
+            ColourReport::from_hevc_stream(&hdr_stream(10, Some(colour(9, 16, 9, false)), None));
         let view = colour_report_json(&report);
         assert_eq!(view["state"], Value::from("high_dynamic_range"));
         let rows = view["rows"].as_array().expect("the view carries rows");
         assert!(!rows.is_empty());
         for row in rows {
-            assert!(row.get("contract").is_some(), "a drawn row carries no contract");
+            assert!(
+                row.get("contract").is_some(),
+                "a drawn row carries no contract"
+            );
             assert!(row.get("field").is_some(), "a drawn row carries no field");
             assert!(row.get("value").is_some(), "a drawn row carries no value");
         }
@@ -1961,7 +1987,10 @@ mod tests {
         telemetry.record_measurement(&RateController::new(8000, 26, 10, 51));
         assert_eq!(telemetry.state(), EncoderTelemetryState::Measured);
         let rows = telemetry.rows();
-        assert_eq!(row_value(&rows, ENC_MEASURED_CONTRACT, "quantizer"), Some("26"));
+        assert_eq!(
+            row_value(&rows, ENC_MEASURED_CONTRACT, "quantizer"),
+            Some("26")
+        );
         assert_eq!(
             row_value(&rows, ENC_MEASURED_CONTRACT, "target_rate"),
             Some("8000 kb/s")
@@ -2014,8 +2043,14 @@ mod tests {
                 asked: RateControlMode::VariableBitrate,
                 allowed: RateControlMode::ConstantBitrate,
             },
-            Adjustment::BFrames { asked: 3, allowed: 1 },
-            Adjustment::ReferenceFrames { asked: 4, allowed: 2 },
+            Adjustment::BFrames {
+                asked: 3,
+                allowed: 1,
+            },
+            Adjustment::ReferenceFrames {
+                asked: 4,
+                allowed: 2,
+            },
             Adjustment::KeyframeInterval { asked: 48 },
             Adjustment::ColourRange,
             Adjustment::ColourDescription,
@@ -2089,7 +2124,10 @@ mod tests {
         let rows = view["rows"].as_array().expect("the view carries rows");
         assert!(!rows.is_empty());
         for row in rows {
-            assert!(row.get("contract").is_some(), "a drawn row carries no contract");
+            assert!(
+                row.get("contract").is_some(),
+                "a drawn row carries no contract"
+            );
             assert!(row.get("field").is_some(), "a drawn row carries no field");
             assert!(row.get("value").is_some(), "a drawn row carries no value");
         }
@@ -2196,7 +2234,7 @@ mod tests {
             assert!(
                 !trimmed.contains("std::process"),
                 "line {} of the binding starts a program: {trimmed:?}",
-                number +  1
+                number + 1
             );
             assert!(
                 !trimmed.contains("Command::new"),

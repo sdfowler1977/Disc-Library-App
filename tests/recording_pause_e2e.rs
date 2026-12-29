@@ -13,7 +13,7 @@
 //! audio is written, the recorded clock stops, and after a resume the next
 //! picture is a forced keyframe.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -24,12 +24,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[path = "../src/hw_encoder_tuning.rs"]
+pub mod hw_encoder_tuning;
 #[path = "../src/memory_budget.rs"]
 pub mod memory_budget;
 #[path = "../src/overrides.rs"]
 pub mod overrides;
-#[path = "../src/hw_encoder_tuning.rs"]
-pub mod hw_encoder_tuning;
 
 /// The recording sink derives an extra speech-boost track from the primary
 /// audio, and the derivation is written against the crate's own result alias.
@@ -52,6 +52,15 @@ pub mod media_pipeline {
     pub mod ac3;
     #[path = "../../src/media_pipeline/analysis.rs"]
     pub mod analysis;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_dsp.rs"]
+    pub mod av1_dsp;
     #[path = "../../src/media_pipeline/color.rs"]
     pub mod color;
     #[path = "../../src/media_pipeline/compute.rs"]
@@ -62,21 +71,12 @@ pub mod media_pipeline {
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
-    #[allow(dead_code)]
-    #[path = "../../src/media_pipeline/av1_cdf.rs"]
-    pub mod av1_cdf;
-    #[allow(dead_code)]
-    #[path = "../../src/media_pipeline/av1_dsp.rs"]
-    pub mod av1_dsp;
-    #[allow(dead_code)]
-    #[path = "../../src/media_pipeline/av1.rs"]
-    pub mod av1;
-    #[path = "../../src/media_pipeline/hardware_decode.rs"]
-    pub mod hardware_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     pub mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
     pub mod h264_deblock;
+    #[path = "../../src/media_pipeline/hardware_decode.rs"]
+    pub mod hardware_decode;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
     #[path = "../../src/media_pipeline/metadata.rs"]
@@ -93,8 +93,6 @@ pub mod media_pipeline {
     pub mod profile;
     #[path = "../../src/media_pipeline/prores.rs"]
     pub mod prores;
-    #[path = "../../src/media_pipeline/vc3.rs"]
-    pub mod vc3;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
@@ -103,6 +101,8 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/vorbis.rs"]
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
@@ -130,17 +130,15 @@ pub mod output_audit;
 
 pub use disc_library::live_chapter_markers;
 pub use disc_library::recording_pause;
-#[path = "../src/hevc_av1.rs"]
-pub mod hevc_av1;
-#[path = "../src/crash_safe_mp4.rs"]
-pub mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 pub mod container_recording;
+#[path = "../src/crash_safe_mp4.rs"]
+pub mod crash_safe_mp4;
+#[path = "../src/hevc_av1.rs"]
+pub mod hevc_av1;
 
 use container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
-use recording_pause::{
-    PauseAction, PauseController, PauseState, perform_action, status_json,
-};
+use recording_pause::{perform_action, status_json, PauseAction, PauseController, PauseState};
 
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::current_dir()
@@ -239,7 +237,10 @@ fn boxes(data: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> 
         } else {
             (8usize, size32)
         };
-        assert!(size >= header && at + size <= end, "bad box {kind:?} size {size}");
+        assert!(
+            size >= header && at + size <= end,
+            "bad box {kind:?} size {size}"
+        );
         result.push((kind, at + header, at + size));
         at += size;
     }
@@ -388,15 +389,35 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
         | RecordingContainer::HybridMp4
         | RecordingContainer::FragmentedMp4
         | RecordingContainer::QuickTime => {
-            assert_eq!(&bytes[4..8], b"ftyp", "{} is an ISO BMFF file", path.display());
+            assert_eq!(
+                &bytes[4..8],
+                b"ftyp",
+                "{} is an ISO BMFF file",
+                path.display()
+            );
         }
         RecordingContainer::Matroska | RecordingContainer::WebM => {
-            assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{} is EBML", path.display());
+            assert_eq!(
+                &bytes[..4],
+                &[0x1A, 0x45, 0xDF, 0xA3],
+                "{} is EBML",
+                path.display()
+            );
         }
         RecordingContainer::MpegTs => {
-            assert_eq!(bytes[0], 0x47, "{} starts with an MPEG-TS sync byte", path.display());
+            assert_eq!(
+                bytes[0],
+                0x47,
+                "{} starts with an MPEG-TS sync byte",
+                path.display()
+            );
             if bytes.len() > 188 {
-                assert_eq!(bytes[188], 0x47, "{} carries 188-byte packets", path.display());
+                assert_eq!(
+                    bytes[188],
+                    0x47,
+                    "{} carries 188-byte packets",
+                    path.display()
+                );
             }
         }
         RecordingContainer::Flv => assert_eq!(&bytes[..3], b"FLV", "{} is FLV", path.display()),
@@ -411,14 +432,8 @@ fn video_options(
     bitrate: u32,
     audio: Option<(u32, usize)>,
 ) -> ContainerEncodeOptions {
-    let mut options = ContainerEncodeOptions::basic_default(
-        container,
-        width,
-        height,
-        fps,
-        bitrate,
-        audio,
-    );
+    let mut options =
+        ContainerEncodeOptions::basic_default(container, width, height, fps, bitrate, audio);
     options.keyframe_interval_frames = 1000;
     options
 }
@@ -460,7 +475,14 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
     let dir = scratch("pause-multicycle");
     let output = dir.join("session.mp4");
     let (width, height) = (160usize, 96usize);
-    let mut options = video_options(RecordingContainer::Mp4, width, height, (30, 1), 2000, Some((48000, 2)));
+    let mut options = video_options(
+        RecordingContainer::Mp4,
+        width,
+        height,
+        (30, 1),
+        2000,
+        Some((48000, 2)),
+    );
     options.keyframe_interval_frames = 1000;
     let mut sink = ContainerMediaSink::create(&output, options).unwrap();
     let controller = Arc::new(Mutex::new(PauseController::new()));
@@ -472,7 +494,14 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
 
     // 27 active frames (0.9 s at 30 fps), then the recorded clock freezes
     // for a measured ~1.1 s pause.
-    write_frames(&mut sink, &mut frames_written, 27, width, height, audio_per_video_frame);
+    write_frames(
+        &mut sink,
+        &mut frames_written,
+        27,
+        width,
+        height,
+        audio_per_video_frame,
+    );
     let paused = perform_action(&controller, PauseAction::Pause, true).unwrap();
     assert_eq!(paused.state, PauseState::Paused);
     assert_eq!(paused.pause_count, 1);
@@ -491,13 +520,13 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
         "measured pause was {:?}",
         during.paused_duration
     );
-        let paused_max = paused_started.elapsed() + Duration::from_millis(250);
-        assert!(
-            during.paused_duration <= paused_max,
-            "measured pause was {:?} (wall {:?})",
-            during.paused_duration,
-            paused_max
-        );
+    let paused_max = paused_started.elapsed() + Duration::from_millis(250);
+    assert!(
+        during.paused_duration <= paused_max,
+        "measured pause was {:?} (wall {:?})",
+        during.paused_duration,
+        paused_max
+    );
     let paused_error = perform_action(&controller, PauseAction::Pause, true).unwrap_err();
     assert_eq!(paused_error, "The recording is already paused");
     let resumed = perform_action(&controller, PauseAction::Resume, true).unwrap();
@@ -511,7 +540,14 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
     sink.request_keyframe();
 
     // Second active span (15 frames), then a short second pause.
-    write_frames(&mut sink, &mut frames_written, 15, width, height, audio_per_video_frame);
+    write_frames(
+        &mut sink,
+        &mut frames_written,
+        15,
+        width,
+        height,
+        audio_per_video_frame,
+    );
     let paused2 = perform_action(&controller, PauseAction::Pause, true).unwrap();
     std::thread::sleep(Duration::from_millis(320));
     let resumed2 = perform_action(&controller, PauseAction::Resume, true).unwrap();
@@ -529,7 +565,14 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
     resume_indices.push(frames_written);
 
     // Third active span (13 frames), then a shorter third pause.
-    write_frames(&mut sink, &mut frames_written, 13, width, height, audio_per_video_frame);
+    write_frames(
+        &mut sink,
+        &mut frames_written,
+        13,
+        width,
+        height,
+        audio_per_video_frame,
+    );
     let paused3 = perform_action(&controller, PauseAction::Pause, true).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let resumed3 = perform_action(&controller, PauseAction::Resume, true).unwrap();
@@ -547,7 +590,14 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
     resume_indices.push(frames_written);
 
     // Final active span: 70 active frames over four active spans.
-    write_frames(&mut sink, &mut frames_written, 15, width, height, audio_per_video_frame);
+    write_frames(
+        &mut sink,
+        &mut frames_written,
+        15,
+        width,
+        height,
+        audio_per_video_frame,
+    );
     assert_eq!(frames_written, 70);
 
     let status = controller.lock().unwrap().status();
@@ -562,13 +612,19 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
     assert!(paused_spans[1] - paused_spans[0] >= Duration::from_millis(300));
     assert!(paused_spans[2] - paused_spans[1] >= Duration::from_millis(180));
     let wall = start.elapsed();
-    assert!(wall >= paused_total, "wall {wall:?} must include paused {paused_total:?}");
+    assert!(
+        wall >= paused_total,
+        "wall {wall:?} must include paused {paused_total:?}"
+    );
     sink.finish().unwrap();
 
     let summary = parse_mp4(&output);
     assert_eq!(summary.top_kinds[0], *b"ftyp");
     let video = summary.video();
-    assert_eq!(video.total_samples, frames_written, "every active frame was written exactly once");
+    assert_eq!(
+        video.total_samples, frames_written,
+        "every active frame was written exactly once"
+    );
     let frame_interval = video.timescale as f64 / 30.0;
     assert!(video.timescale > 0);
     for (count, delta) in &video.durations {
@@ -614,7 +670,9 @@ fn pause_resume_multi_cycle_audio_video_sync_and_keyframes() {
         video.sync_samples
     );
 
-    let audio = summary.audio().expect("the recording carries an audio track");
+    let audio = summary
+        .audio()
+        .expect("the recording carries an audio track");
     let audio_seconds = audio.seconds();
     let one_audio_frame = 1024.0 / 48000.0;
     assert!(
@@ -635,7 +693,14 @@ fn stop_while_paused_finalizes_normally_and_refuses_invalid_transitions() {
     let dir = scratch("pause-stop");
     let output = dir.join("stopped.mp4");
     let (width, height) = (96usize, 64usize);
-    let options = video_options(RecordingContainer::Mp4, width, height, (30, 1), 800, Some((48000, 2)));
+    let options = video_options(
+        RecordingContainer::Mp4,
+        width,
+        height,
+        (30, 1),
+        800,
+        Some((48000, 2)),
+    );
     let mut sink = ContainerMediaSink::create(&output, options).unwrap();
     let controller = Arc::new(Mutex::new(PauseController::new()));
     assert_eq!(
@@ -654,7 +719,10 @@ fn stop_while_paused_finalizes_normally_and_refuses_invalid_transitions() {
     assert_eq!(still.state, PauseState::Paused);
     assert_eq!(still.pause_count, 1);
     assert!(still.paused_duration >= Duration::from_millis(280));
-    assert_eq!(still.recorded_duration, recorded_at_pause, "paused time is not recorded time");
+    assert_eq!(
+        still.recorded_duration, recorded_at_pause,
+        "paused time is not recorded time"
+    );
     sink.finish().unwrap();
     assert_magic(&output, RecordingContainer::Mp4);
     let summary = parse_mp4(&output);
@@ -705,7 +773,11 @@ fn pause_at_split_boundary_excludes_paused_time_and_starts_part_on_keyframe() {
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "mp4"))
         .collect();
-    assert_eq!(segments.len(), 2, "split produced two segments: {segments:?}");
+    assert_eq!(
+        segments.len(),
+        2,
+        "split produced two segments: {segments:?}"
+    );
     let second = segments
         .iter()
         .find(|path| *path != &output)
@@ -717,9 +789,15 @@ fn pause_at_split_boundary_excludes_paused_time_and_starts_part_on_keyframe() {
     let right = parse_mp4(&second);
     let left_video = left.video();
     let right_video = right.video();
-    assert_eq!(left_video.total_samples, 60, "first segment holds the pre-split second");
+    assert_eq!(
+        left_video.total_samples, 60,
+        "first segment holds the pre-split second"
+    );
     assert!((left_video.seconds() - 60.0).abs() <= 1.0);
-    assert_eq!(right_video.total_samples, 7, "second segment holds every resumed frame");
+    assert_eq!(
+        right_video.total_samples, 7,
+        "second segment holds every resumed frame"
+    );
     assert!(
         right_video.sync_samples.contains(&1),
         "the first resumed frame opens the new segment as a keyframe"
@@ -756,10 +834,17 @@ fn every_container_writes_its_magic_bytes_and_hybrid_keeps_crash_safety_while_pa
         let partial = fs::read(&output).unwrap_or_default();
         let partial_len = partial.len();
         if container == RecordingContainer::HybridMp4 {
-            assert!(partial_len > 0, "hybrid writes its header and durable fragments before pause");
+            assert!(
+                partial_len > 0,
+                "hybrid writes its header and durable fragments before pause"
+            );
             std::thread::sleep(Duration::from_millis(120));
             let during = fs::read(&output).unwrap();
-            assert_eq!(during.len(), partial_len, "no bytes are written while paused");
+            assert_eq!(
+                during.len(),
+                partial_len,
+                "no bytes are written while paused"
+            );
             assert_eq!(&during[4..8], b"ftyp");
         } else {
             std::thread::sleep(Duration::from_millis(40));
@@ -772,9 +857,16 @@ fn every_container_writes_its_magic_bytes_and_hybrid_keeps_crash_safety_while_pa
         }
         sink.finish().unwrap();
         assert_magic(&output, container);
-        if matches!(container, RecordingContainer::Mp4 | RecordingContainer::HybridMp4) {
+        if matches!(
+            container,
+            RecordingContainer::Mp4 | RecordingContainer::HybridMp4
+        ) {
             let summary = parse_mp4(&output);
-            assert_eq!(summary.video().total_samples, 6, "{label} kept every active frame");
+            assert_eq!(
+                summary.video().total_samples,
+                6,
+                "{label} kept every active frame"
+            );
             assert!(
                 summary.video().sync_samples.contains(&3),
                 "{label} resume frame is a keyframe"
@@ -790,9 +882,18 @@ fn settings_hotkeys_and_operations_catalog_persist_and_refuse_pause_when_disable
     let dir = scratch("pause-settings");
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_bool("recording.pause_enabled").unwrap(), true);
-    assert_eq!(registry.get_text("hotkeys.pause_record").unwrap(), "Ctrl+Shift+P");
-    assert_eq!(registry.get_text("hotkeys.resume_record").unwrap(), "Ctrl+Alt+P");
-    assert_eq!(registry.get_text("hotkeys.toggle_record_pause").unwrap(), "Ctrl+Alt+Shift+P");
+    assert_eq!(
+        registry.get_text("hotkeys.pause_record").unwrap(),
+        "Ctrl+Shift+P"
+    );
+    assert_eq!(
+        registry.get_text("hotkeys.resume_record").unwrap(),
+        "Ctrl+Alt+P"
+    );
+    assert_eq!(
+        registry.get_text("hotkeys.toggle_record_pause").unwrap(),
+        "Ctrl+Alt+Shift+P"
+    );
     let operation = disc_library::settings_registry::OPERATIONS
         .iter()
         .find(|(name, _, _)| *name == "recording_pause")
@@ -801,7 +902,11 @@ fn settings_hotkeys_and_operations_catalog_persist_and_refuse_pause_when_disable
     assert_eq!(operation.2, "{}");
 
     registry
-        .set("recording.pause_enabled", SettingValue::Bool(false), Origin::UserOverride)
+        .set(
+            "recording.pause_enabled",
+            SettingValue::Bool(false),
+            Origin::UserOverride,
+        )
         .unwrap();
     registry
         .set(
@@ -814,7 +919,10 @@ fn settings_hotkeys_and_operations_catalog_persist_and_refuse_pause_when_disable
     registry.save_file(&path).unwrap();
     let loaded = SettingsRegistry::load_file(&path).unwrap();
     assert_eq!(loaded.get_bool("recording.pause_enabled").unwrap(), false);
-    assert_eq!(loaded.get_text("hotkeys.pause_record").unwrap(), "Ctrl+Alt+Shift+F9");
+    assert_eq!(
+        loaded.get_text("hotkeys.pause_record").unwrap(),
+        "Ctrl+Alt+Shift+F9"
+    );
 
     let controller = Arc::new(Mutex::new(PauseController::new()));
     let error = perform_action(&controller, PauseAction::Pause, false).unwrap_err();
@@ -860,9 +968,16 @@ impl Serve {
             line.clear();
             let read = reader.read_line(&mut line).unwrap();
             if read > 0 && line.contains("127.0.0.1") {
-                break line.split_whitespace().find(|part| part.contains("127.0.0.1")).unwrap().to_string();
+                break line
+                    .split_whitespace()
+                    .find(|part| part.contains("127.0.0.1"))
+                    .unwrap()
+                    .to_string();
             }
-            assert!(Instant::now() < deadline, "server did not announce its address");
+            assert!(
+                Instant::now() < deadline,
+                "server did not announce its address"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
         let key_path = data.join("server.key");
@@ -873,10 +988,16 @@ impl Serve {
                     break key.trim().to_string();
                 }
             }
-            assert!(Instant::now() < deadline, "server did not write its bearer key");
+            assert!(
+                Instant::now() < deadline,
+                "server did not write its bearer key"
+            );
             std::thread::sleep(Duration::from_millis(20));
         };
-        let address = address.trim_end_matches("/mcp").trim_end_matches('/').to_string();
+        let address = address
+            .trim_end_matches("/mcp")
+            .trim_end_matches('/')
+            .to_string();
         Serve {
             child,
             address,
@@ -892,7 +1013,10 @@ impl Serve {
     }
 
     fn post(&self, body: &Value) -> (u16, Vec<u8>) {
-        let host = self.address.trim_start_matches("http://").trim_start_matches("https://");
+        let host = self
+            .address
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
         let payload = body.to_string();
         let request = format!(
             "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -925,11 +1049,11 @@ impl Serve {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        let reply = self.rpc(
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
+        let reply = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
+        assert!(
+            reply.get("error").is_none(),
+            "transport error for {name}: {reply}"
         );
-        assert!(reply.get("error").is_none(), "transport error for {name}: {reply}");
         reply["result"].clone()
     }
 
@@ -941,15 +1065,18 @@ impl Serve {
 
     fn fails(&self, name: &str, arguments: Value) -> String {
         let result = self.call(name, arguments);
-        assert_eq!(result["isError"], json!(true), "{name} unexpectedly succeeded: {result}");
-        result["content"][0]["text"].as_str().unwrap_or_default().to_string()
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "{name} unexpectedly succeeded: {result}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     }
 
-    fn wait_capture(
-        &self,
-        label: &str,
-        mut predicate: impl FnMut(&Value) -> bool,
-    ) -> Value {
+    fn wait_capture(&self, label: &str, mut predicate: impl FnMut(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let status = self.ok("studio_status", json!({}));
@@ -986,15 +1113,28 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
-    assert!(names.contains(&"capture_pause".to_string()), "tools: {names:?}");
-    assert!(names.contains(&"capture_resume".to_string()), "tools: {names:?}");
-    assert!(names.contains(&"recording_pause".to_string()), "tools: {names:?}");
+    assert!(
+        names.contains(&"capture_pause".to_string()),
+        "tools: {names:?}"
+    );
+    assert!(
+        names.contains(&"capture_resume".to_string()),
+        "tools: {names:?}"
+    );
+    assert!(
+        names.contains(&"recording_pause".to_string()),
+        "tools: {names:?}"
+    );
     let pause_tool = tools
         .iter()
         .find(|tool| tool["name"] == json!("recording_pause"))
         .expect("recording_pause tool present in tools/list");
     let pause_schema = &pause_tool["inputSchema"];
-    assert_eq!(pause_schema["additionalProperties"], json!(false), "{pause_schema}");
+    assert_eq!(
+        pause_schema["additionalProperties"],
+        json!(false),
+        "{pause_schema}"
+    );
     assert_eq!(
         pause_schema["properties"],
         json!({
@@ -1007,7 +1147,10 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
 
     // Honest refusal when nothing records, in both RPC and CLI.
     let no_capture = server.fails("capture_pause", json!({}));
-    assert!(no_capture.contains("No recording is active"), "{no_capture}");
+    assert!(
+        no_capture.contains("No recording is active"),
+        "{no_capture}"
+    );
     let no_resume = server.fails("capture_resume", json!({}));
     assert!(no_resume.contains("No recording is active"), "{no_resume}");
     let (ok, _stdout, stderr) = run_cli(&data, &["--recording-pause", r#"{"action":"status"}"#]);
@@ -1018,15 +1161,24 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let (ok, _stdout, stderr) = run_cli(&data, &["--recording-pause", r#"{"action":"bogus"}"#]);
     assert!(!ok);
     assert!(stderr.contains("Unknown pause action"), "{stderr}");
-    let (ok, _stdout, stderr) = run_cli(&data, &["--recording-pause", r#"{"action":"status","extra":1}"#]);
+    let (ok, _stdout, stderr) = run_cli(
+        &data,
+        &["--recording-pause", r#"{"action":"status","extra":1}"#],
+    );
     assert!(!ok);
     assert!(stderr.contains("extra"), "{stderr}");
 
     // Real Studio capture with the product colour scene renderer as frame
     // source, 320x180 at the default studio rate.
-    server.ok("scene_new", json!({"name":"pause","width":320,"height":180}));
+    server.ok(
+        "scene_new",
+        json!({"name":"pause","width":320,"height":180}),
+    );
     server.ok("scene_switch", json!({"scene":"pause"}));
-    server.ok("source_switch", json!({"kind":"color","id":"c1","layer":"backdrop"}));
+    server.ok(
+        "source_switch",
+        json!({"kind":"color","id":"c1","layer":"backdrop"}),
+    );
     let capture_wall_start = Instant::now();
     let started = server.ok("capture_start", json!({"name":"pause-live"}));
     assert_eq!(started["running"], json!(true));
@@ -1048,7 +1200,10 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     assert_eq!(status["capture"]["pause"]["state"], json!("recording"));
     let live_fps = status["capture_settings"]["fps"].as_u64().unwrap();
     let frames_before_pause = status["capture"]["frames"].as_u64().unwrap();
-    assert!(frames_before_pause > 0, "the studio rendered frames before pausing");
+    assert!(
+        frames_before_pause > 0,
+        "the studio rendered frames before pausing"
+    );
 
     // First cycle through the CLI operation with a connection file: measured
     // >= 2 s pause.
@@ -1065,7 +1220,10 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     assert_eq!(pause_receipt["pause_count"], json!(1));
     assert_eq!(pause_receipt["action"], json!("pause"));
     let recorded_pre_pause = pause_receipt["recorded_duration_ms"].as_u64().unwrap();
-    assert!(recorded_pre_pause >= 300, "recorded {recorded_pre_pause}ms before the pause");
+    assert!(
+        recorded_pre_pause >= 300,
+        "recorded {recorded_pre_pause}ms before the pause"
+    );
 
     // RPC status reports the same paused state and timing.
     let status = server.wait_capture("paused state visible over studio_status", |cap| {
@@ -1087,11 +1245,14 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
 
     // Wait deterministically until the server's paused clock reaches >= 2000 ms
     // while the studio program loop keeps rendering preview frames.
-    server.wait_capture("first pause >= 2000ms while program frames advance", |cap| {
-        cap["state"] == json!("paused")
-            && cap["paused_duration_ms"].as_u64().unwrap_or(0) >= 2000
-            && cap["frames"].as_u64().unwrap_or(0) > frames_at_pause
-    });
+    server.wait_capture(
+        "first pause >= 2000ms while program frames advance",
+        |cap| {
+            cap["state"] == json!("paused")
+                && cap["paused_duration_ms"].as_u64().unwrap_or(0) >= 2000
+                && cap["frames"].as_u64().unwrap_or(0) > frames_at_pause
+        },
+    );
     let still_paused = cli(
         &data,
         &[
@@ -1118,7 +1279,10 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let already = server.fails("capture_pause", json!({}));
     assert!(already.contains("already paused"), "{already}");
     let unknown = server.fails("capture_pause", json!({"bogus":true}));
-    assert!(unknown.contains("Unknown") || unknown.contains("bogus"), "{unknown}");
+    assert!(
+        unknown.contains("Unknown") || unknown.contains("bogus"),
+        "{unknown}"
+    );
 
     // Disabling the setting refuses a new pause but never blocks resume of an
     // already paused recording; the stored setting survives a CLI read.
@@ -1145,7 +1309,10 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let frames_at_resume_one = post_resume_one["capture"]["frames"].as_u64().unwrap();
 
     let refused_pause = server.fails("capture_pause", json!({}));
-    assert!(refused_pause.contains("recording.pause_enabled"), "{refused_pause}");
+    assert!(
+        refused_pause.contains("recording.pause_enabled"),
+        "{refused_pause}"
+    );
     let disabled_cli = run_cli(
         &data,
         &[
@@ -1153,8 +1320,15 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
             &json!({"action":"toggle","connection":connection.display().to_string()}).to_string(),
         ],
     );
-    assert!(!disabled_cli.0, "toggle to pause must refuse while disabled");
-    assert!(disabled_cli.2.contains("recording.pause_enabled"), "{}", disabled_cli.2);
+    assert!(
+        !disabled_cli.0,
+        "toggle to pause must refuse while disabled"
+    );
+    assert!(
+        disabled_cli.2.contains("recording.pause_enabled"),
+        "{}",
+        disabled_cli.2
+    );
     cli(&data, &["--settings-set", "recording.pause_enabled=true"]);
 
     // Deterministically wait for active frames and recorded time to advance
@@ -1176,14 +1350,19 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     let frames_at_pause_two = server.ok("studio_status", json!({}))["capture"]["frames"]
         .as_u64()
         .unwrap();
-    server.wait_capture("second pause >= 500ms while program frames advance", |cap| {
-        cap["state"] == json!("paused")
-            && cap["paused_duration_ms"].as_u64().unwrap_or(0) >= paused_at_two + 500
-            && cap["frames"].as_u64().unwrap_or(0) > frames_at_pause_two
-    });
+    server.wait_capture(
+        "second pause >= 500ms while program frames advance",
+        |cap| {
+            cap["state"] == json!("paused")
+                && cap["paused_duration_ms"].as_u64().unwrap_or(0) >= paused_at_two + 500
+                && cap["frames"].as_u64().unwrap_or(0) > frames_at_pause_two
+        },
+    );
     let during_two = server.ok("studio_status", json!({}));
     assert_eq!(
-        during_two["capture"]["recorded_duration_ms"].as_u64().unwrap(),
+        during_two["capture"]["recorded_duration_ms"]
+            .as_u64()
+            .unwrap(),
         recorded_at_two,
         "recorded clock freezes during second pause"
     );
@@ -1215,13 +1394,20 @@ fn live_studio_recording_pause_resume_cli_rpc_and_status_parity() {
     assert_eq!(op_status["action"], json!("status"));
 
     let running_status = server.ok("studio_status", json!({}));
-    let recorded_ms = running_status["capture"]["recorded_duration_ms"].as_u64().unwrap();
-    let total_paused_ms = running_status["capture"]["paused_duration_ms"].as_u64().unwrap();
+    let recorded_ms = running_status["capture"]["recorded_duration_ms"]
+        .as_u64()
+        .unwrap();
+    let total_paused_ms = running_status["capture"]["paused_duration_ms"]
+        .as_u64()
+        .unwrap();
     assert!(
         recorded_ms >= resumed_recorded_two + 500,
         "recorded time keeps running after resume: {recorded_ms}ms"
     );
-    assert!(total_paused_ms >= 2500, "accumulated pause >= 2.5s: {total_paused_ms}ms");
+    assert!(
+        total_paused_ms >= 2500,
+        "accumulated pause >= 2.5s: {total_paused_ms}ms"
+    );
     let stop_started = Instant::now();
     let stopped = server.ok("capture_stop", json!({}));
     let stop_call_ms = stop_started.elapsed().as_millis() as u64;
@@ -1388,10 +1574,7 @@ fn mcp_recording_pause_strict_schema_and_validation() {
     assert!(cli_err.contains("4096"), "{cli_err}");
 
     // Direct JSON-RPC method `recording_pause` remains routable (not -32601) and enforces schema.
-    let direct_unknown = server.rpc(
-        "recording_pause",
-        json!({"action": "status", "bogus": 1}),
-    );
+    let direct_unknown = server.rpc("recording_pause", json!({"action": "status", "bogus": 1}));
     assert_eq!(
         direct_unknown["error"]["code"],
         json!(-32602),
@@ -1438,11 +1621,23 @@ fn operations_ui_formatter_and_widget_control() {
     assert_eq!(lines[0], "Recording paused.");
     assert!(lines.contains(&"State: Paused".to_string()), "{lines:?}");
     assert!(lines.contains(&"Pause count: 2".to_string()), "{lines:?}");
-    assert!(lines.contains(&"Paused duration: 00:00:02".to_string()), "{lines:?}");
-    assert!(lines.contains(&"Recorded duration: 00:00:07".to_string()), "{lines:?}");
+    assert!(
+        lines.contains(&"Paused duration: 00:00:02".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"Recorded duration: 00:00:07".to_string()),
+        "{lines:?}"
+    );
     let rendered = lines.join("\n");
-    assert!(!rendered.contains('{'), "the UI shows prose, never raw JSON: {rendered}");
-    assert!(!rendered.contains("\"state\""), "no JSON keys leak into the UI: {rendered}");
+    assert!(
+        !rendered.contains('{'),
+        "the UI shows prose, never raw JSON: {rendered}"
+    );
+    assert!(
+        !rendered.contains("\"state\""),
+        "no JSON keys leak into the UI: {rendered}"
+    );
     let resumed = recording_pause::format_operation_lines(&json!({
         "action": "resume",
         "state": "recording",
@@ -1452,7 +1647,10 @@ fn operations_ui_formatter_and_widget_control() {
         "recorded_duration_ms": 9000,
     }));
     assert_eq!(resumed[0], "Recording resumed.");
-    assert!(resumed.contains(&"State: Recording".to_string()), "{resumed:?}");
+    assert!(
+        resumed.contains(&"State: Recording".to_string()),
+        "{resumed:?}"
+    );
     let toggled = recording_pause::format_operation_lines(&json!({
         "action": "toggle",
         "state": "paused",
@@ -1462,7 +1660,10 @@ fn operations_ui_formatter_and_widget_control() {
         "recorded_duration_ms": 0,
     }));
     assert_eq!(toggled[0], "Recording paused.");
-    assert_eq!(recording_pause::format_clock(Duration::from_millis(62_000)), "01:02");
+    assert_eq!(
+        recording_pause::format_clock(Duration::from_millis(62_000)),
+        "01:02"
+    );
 
     let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("design/widgets/widget.disc-library.operations.dzv3");
@@ -1487,14 +1688,20 @@ fn operations_ui_formatter_and_widget_control() {
         "live_chapter_markers",
         "whep_studio",
     ] {
-        assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
+        assert!(
+            controls.contains_key(kept),
+            "master control {kept} must survive the merge"
+        );
     }
     let scopes = &controls["color_scopes"];
     assert_eq!(scopes["label"], json!("Colour grading"));
     assert_eq!(scopes["actions"], json!(["measure", "grade", "export_lut"]));
     let control = &controls["recording_pause"];
     assert_eq!(control["label"], json!("Recording pause"));
-    assert_eq!(control["actions"], json!(["pause", "resume", "toggle", "status"]));
+    assert_eq!(
+        control["actions"],
+        json!(["pause", "resume", "toggle", "status"])
+    );
     assert_eq!(control["fields"], json!(["connection:path"]));
     assert!(controls.contains_key("timeline_edl"));
     assert!(controls.contains_key("memory_budget"));
@@ -1535,5 +1742,8 @@ fn operations_ui_formatter_and_widget_control() {
     let mut serialized = String::new();
     canonical(&body, &mut serialized);
     let calculated = format!("sha256:{:x}", Sha256::digest(serialized.as_bytes()));
-    assert_eq!(digest, calculated, "Operations widget canonical digest matches");
+    assert_eq!(
+        digest, calculated,
+        "Operations widget canonical digest matches"
+    );
 }

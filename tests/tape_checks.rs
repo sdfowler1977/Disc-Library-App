@@ -38,12 +38,7 @@ fn std_dev(values: &[f64]) -> f64 {
         return 0.0;
     }
     let mean = values.iter().sum::<f64>() / values.len() as f64;
-    (values
-        .iter()
-        .map(|v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        / values.len() as f64)
-        .sqrt()
+    (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / values.len() as f64).sqrt()
 }
 
 /// The mean absolute error between two pictures, in code values.
@@ -144,9 +139,7 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
     // Static chroma at half rate: no crosstalk to find there.
     let cw = width / 2;
     let ch = height / 2;
-    let cb: Vec<u8> = (0..cw * ch)
-        .map(|i| ((i % cw) * 4 % 256) as u8)
-        .collect();
+    let cb: Vec<u8> = (0..cw * ch).map(|i| ((i % cw) * 4 % 256) as u8).collect();
     let cr: Vec<u8> = (0..cw * ch)
         .map(|i| (255 - ((i % cw) * 4 % 256)) as u8)
         .collect();
@@ -171,10 +164,19 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
         "the comb must take no detail from the clean chroma planes"
     );
 
-    let before = comb::dot_crawl_energy(&tape, width, height, settings.subcarrier_period, &settings);
-    let after =
-        comb::dot_crawl_energy(&separated.luma, width, height, settings.subcarrier_period, &settings);
-    assert!(before > 0.0, "the simulated tape must carry dot-crawl energy");
+    let before =
+        comb::dot_crawl_energy(&tape, width, height, settings.subcarrier_period, &settings);
+    let after = comb::dot_crawl_energy(
+        &separated.luma,
+        width,
+        height,
+        settings.subcarrier_period,
+        &settings,
+    );
+    assert!(
+        before > 0.0,
+        "the simulated tape must carry dot-crawl energy"
+    );
     assert!(
         after < before,
         "the dot-crawl energy must drop strictly: {} -> {}",
@@ -196,8 +198,7 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
     // because the anti-phase cancellation has no partner there.
     for &y in &[41usize, 42, 50, 51] {
         for x in 8..width - 8 {
-            let error =
-                (separated.luma[y * width + x] as i32 - clean[y * width + x] as i32).abs();
+            let error = (separated.luma[y * width + x] as i32 - clean[y * width + x] as i32).abs();
             assert!(
                 error <= 1,
                 "row {} at sample {} recovered to {} instead of {}",
@@ -210,8 +211,7 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
     }
     for &y in &[40usize, 49] {
         for x in 8..width - 8 {
-            let error =
-                (separated.luma[y * width + x] as i32 - clean[y * width + x] as i32).abs();
+            let error = (separated.luma[y * width + x] as i32 - clean[y * width + x] as i32).abs();
             assert!(
                 error <= 21,
                 "run-head row {} at sample {} kept too much crosstalk: {}",
@@ -283,9 +283,7 @@ fn debug_clean_evidence() {
     let mut worst: (i64, usize, usize) = (0, 0, 0);
     for y in 1..height {
         let diff: Vec<i32> = (0..width)
-            .map(|x| {
-                (clean[y * width + x] as i32 - clean[(y - 1) * width + x] as i32) << 8
-            })
+            .map(|x| (clean[y * width + x] as i32 - clean[(y - 1) * width + x] as i32) << 8)
             .collect();
         for x in 0..width {
             let mut ip: i64 = 0;
@@ -313,7 +311,10 @@ fn debug_clean_evidence() {
             }
         }
     }
-    println!("above floor = {}, worst a2 = {} at row {} x {}", above, worst.0, worst.1, worst.2);
+    println!(
+        "above floor = {}, worst a2 = {} at row {} x {}",
+        above, worst.0, worst.1, worst.2
+    );
 
     // Known-jitter correlation: the measured offsets must track the applied
     // jitter, and the single-resample blur must be small.
@@ -386,7 +387,10 @@ fn debug_clean_evidence() {
             }
         }
         if nonzero > 0 {
-            println!("row {} nonzero_diffs = {} max_abs = {}", y, nonzero, max_abs);
+            println!(
+                "row {} nonzero_diffs = {} max_abs = {}",
+                y, nonzero, max_abs
+            );
         }
     }
 }
@@ -413,8 +417,19 @@ fn debug_refine_static() {
         std_dev(offsets),
         offsets.iter().fold(0.0f64, |m, v| m.max(v.abs()))
     );
-    println!("static confidences: min = {:.3}", measurement.confidence.iter().cloned().fold(f64::MAX, f64::min));
-    let seg_rms = (measurement.segment_offsets.iter().map(|v| v * v).sum::<f64>()
+    println!(
+        "static confidences: min = {:.3}",
+        measurement
+            .confidence
+            .iter()
+            .cloned()
+            .fold(f64::MAX, f64::min)
+    );
+    let seg_rms = (measurement
+        .segment_offsets
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
         / measurement.segment_offsets.len() as f64)
         .sqrt();
     println!("static segment_offset rms = {:.4}", seg_rms);
@@ -424,13 +439,28 @@ fn debug_refine_static() {
             .collect();
         if segs.iter().any(|v| v.abs() > 1e-9) {
             let row: Vec<String> = segs.iter().map(|v| format!("{:8.4}", v)).collect();
-            println!("static seg row {:2}: {}  conf = {:.3}", y, row.join(" "), measurement.confidence[y]);
+            println!(
+                "static seg row {:2}: {}  conf = {:.3}",
+                y,
+                row.join(" "),
+                measurement.confidence[y]
+            );
         }
     }
-    let refined_static =
-        line_refine::refine(&clean, width, height, &downsample(&clean, width, height),
-            &downsample(&clean, width, height), cw, ch, &settings);
-    println!("static refined luma mae = {}", mae(&refined_static.luma, &clean));
+    let refined_static = line_refine::refine(
+        &clean,
+        width,
+        height,
+        &downsample(&clean, width, height),
+        &downsample(&clean, width, height),
+        cw,
+        ch,
+        &settings,
+    );
+    println!(
+        "static refined luma mae = {}",
+        mae(&refined_static.luma, &clean)
+    );
 
     // Jittered source: the same statistics on the real signal.
     let tape = jittered(width, height, &clean, 3.0);
@@ -447,7 +477,11 @@ fn debug_refine_static() {
     );
     println!(
         "jittered confidences: min = {:.3}",
-        measurement.confidence.iter().cloned().fold(f64::MAX, f64::min)
+        measurement
+            .confidence
+            .iter()
+            .cloned()
+            .fold(f64::MAX, f64::min)
     );
 
     // Full per-row profile: confidence, offset, expected, error.
@@ -479,11 +513,7 @@ fn debug_refine_static() {
         }
         println!(
             "row {:2}: conf = {:6.3}, offset = {:8.4}, expected = {:8.4}, err = {:8.4}",
-            y,
-            measurement.confidence[y],
-            measurement.line_offsets[y],
-            expected,
-            err
+            y, measurement.confidence[y], measurement.line_offsets[y], expected, err
         );
     }
     println!(
@@ -655,15 +685,25 @@ fn clean_patterns_pass_through_unchanged() {
         separated.luma_metrics.combed_pixels, 0,
         "no pixel may be combed on a clean source"
     );
-    assert_eq!(separated.luma, clean, "the luma must pass through bit for bit");
-    assert_eq!(separated.cb, cb, "the Cb plane must pass through bit for bit");
-    assert_eq!(separated.cr, cr, "the Cr plane must pass through bit for bit");
+    assert_eq!(
+        separated.luma, clean,
+        "the luma must pass through bit for bit"
+    );
+    assert_eq!(
+        separated.cb, cb,
+        "the Cb plane must pass through bit for bit"
+    );
+    assert_eq!(
+        separated.cr, cr,
+        "the Cr plane must pass through bit for bit"
+    );
     assert!(
         separated.luma_crosstalk.iter().all(|&v| v == 128),
         "the crosstalk plane must hold nothing but the centre value"
     );
 
-    let energy = comb::dot_crawl_energy(&clean, width, height, settings.subcarrier_period, &settings);
+    let energy =
+        comb::dot_crawl_energy(&clean, width, height, settings.subcarrier_period, &settings);
     assert!(
         energy < 1.0,
         "the clean pattern must read near zero: {}",
@@ -697,9 +737,18 @@ fn strip_budget_does_not_change_a_single_byte() {
     let narrow = line_refine::refine(&tape, width, height, &cb, &cr, cw, ch, &small);
     let wide = line_refine::refine(&tape, width, height, &cb, &cr, cw, ch, &large);
 
-    assert_eq!(narrow.luma, wide.luma, "the strip budget must not change a luma byte");
-    assert_eq!(narrow.cb, wide.cb, "the strip budget must not change a Cb byte");
-    assert_eq!(narrow.cr, wide.cr, "the strip budget must not change a Cr byte");
+    assert_eq!(
+        narrow.luma, wide.luma,
+        "the strip budget must not change a luma byte"
+    );
+    assert_eq!(
+        narrow.cb, wide.cb,
+        "the strip budget must not change a Cb byte"
+    );
+    assert_eq!(
+        narrow.cr, wide.cr,
+        "the strip budget must not change a Cr byte"
+    );
     assert!(
         (narrow.metrics.jitter_before - wide.metrics.jitter_before).abs() < 1e-12
             && (narrow.metrics.jitter_after - wide.metrics.jitter_after).abs() < 1e-12
@@ -709,8 +758,7 @@ fn strip_budget_does_not_change_a_single_byte() {
                 - wide.metrics.chroma_misalignment_before)
                 .abs()
                 < 1e-12
-            && (narrow.metrics.chroma_misalignment_after
-                - wide.metrics.chroma_misalignment_after)
+            && (narrow.metrics.chroma_misalignment_after - wide.metrics.chroma_misalignment_after)
                 .abs()
                 < 1e-12,
         "the strip budget must not change any reported measurement"
@@ -825,9 +873,18 @@ fn sparse_crosstalk_backs_off_to_a_unchanged_copy() {
         separated.luma_metrics.combed_pixels, 0,
         "no pixel may be combed on a backed-off frame"
     );
-    assert_eq!(separated.luma, tape, "the frame must pass through bit for bit");
-    assert_eq!(separated.cb, cb, "the Cb plane must pass through bit for bit");
-    assert_eq!(separated.cr, cr, "the Cr plane must pass through bit for bit");
+    assert_eq!(
+        separated.luma, tape,
+        "the frame must pass through bit for bit"
+    );
+    assert_eq!(
+        separated.cb, cb,
+        "the Cb plane must pass through bit for bit"
+    );
+    assert_eq!(
+        separated.cr, cr,
+        "the Cr plane must pass through bit for bit"
+    );
     assert!(
         separated.luma_crosstalk.iter().all(|&v| v == 128),
         "the crosstalk plane must hold nothing but the centre value"

@@ -76,10 +76,17 @@ impl Stream {
 
 impl PacketCursor {
     pub(super) fn new(header: &MatroskaHeader) -> Self {
-        Self { pos: header.segment.start, ..Self::default() }
+        Self {
+            pos: header.segment.start,
+            ..Self::default()
+        }
     }
 
-    pub(super) fn advance(&mut self, file: &mut File, header: &MatroskaHeader) -> R<Option<MkvPacket>> {
+    pub(super) fn advance(
+        &mut self,
+        file: &mut File,
+        header: &MatroskaHeader,
+    ) -> R<Option<MkvPacket>> {
         loop {
             if let Some(packet) = self.block.as_mut().and_then(Iterator::next) {
                 return Ok(Some(packet));
@@ -88,8 +95,7 @@ impl PacketCursor {
                 return Ok(None);
             }
             if self.pos >= self.cluster_end {
-                let (id, mut body, unknown) =
-                    ebml_field(file, self.pos, header.segment.end)?;
+                let (id, mut body, unknown) = ebml_field(file, self.pos, header.segment.end)?;
                 if id == 0x1A45_DFA3 {
                     return Ok(None);
                 }
@@ -117,7 +123,6 @@ impl PacketCursor {
             }
         }
     }
-
 }
 
 impl Stream {

@@ -22,26 +22,26 @@ pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_ELEMENTS: usize = 64;
 /// Khronos `StdVideoH264LevelIdc` enum value expected by Vulkan Video.
 pub fn h264_level_idc_to_std(raw_level_idc: u8) -> u32 {
     match raw_level_idc {
-        10 => 0,  // STD_VIDEO_H264_LEVEL_IDC_1_0
+        10 => 0,     // STD_VIDEO_H264_LEVEL_IDC_1_0
         9 | 11 => 1, // STD_VIDEO_H264_LEVEL_IDC_1_1 (incl. 1b)
-        12 => 2,  // STD_VIDEO_H264_LEVEL_IDC_1_2
-        13 => 3,  // STD_VIDEO_H264_LEVEL_IDC_1_3
-        20 => 4,  // STD_VIDEO_H264_LEVEL_IDC_2_0
-        21 => 5,  // STD_VIDEO_H264_LEVEL_IDC_2_1
-        22 => 6,  // STD_VIDEO_H264_LEVEL_IDC_2_2
-        30 => 7,  // STD_VIDEO_H264_LEVEL_IDC_3_0
-        31 => 8,  // STD_VIDEO_H264_LEVEL_IDC_3_1
-        32 => 9,  // STD_VIDEO_H264_LEVEL_IDC_3_2
-        40 => 10, // STD_VIDEO_H264_LEVEL_IDC_4_0
-        41 => 11, // STD_VIDEO_H264_LEVEL_IDC_4_1
-        42 => 12, // STD_VIDEO_H264_LEVEL_IDC_4_2
-        50 => 13, // STD_VIDEO_H264_LEVEL_IDC_5_0
-        51 => 14, // STD_VIDEO_H264_LEVEL_IDC_5_1
-        52 => 15, // STD_VIDEO_H264_LEVEL_IDC_5_2
-        60 => 16, // STD_VIDEO_H264_LEVEL_IDC_6_0
-        61 => 17, // STD_VIDEO_H264_LEVEL_IDC_6_1
-        62 => 18, // STD_VIDEO_H264_LEVEL_IDC_6_2
-        _ => 10,  // Default Level 4.0 when stream carries an uncommon value
+        12 => 2,     // STD_VIDEO_H264_LEVEL_IDC_1_2
+        13 => 3,     // STD_VIDEO_H264_LEVEL_IDC_1_3
+        20 => 4,     // STD_VIDEO_H264_LEVEL_IDC_2_0
+        21 => 5,     // STD_VIDEO_H264_LEVEL_IDC_2_1
+        22 => 6,     // STD_VIDEO_H264_LEVEL_IDC_2_2
+        30 => 7,     // STD_VIDEO_H264_LEVEL_IDC_3_0
+        31 => 8,     // STD_VIDEO_H264_LEVEL_IDC_3_1
+        32 => 9,     // STD_VIDEO_H264_LEVEL_IDC_3_2
+        40 => 10,    // STD_VIDEO_H264_LEVEL_IDC_4_0
+        41 => 11,    // STD_VIDEO_H264_LEVEL_IDC_4_1
+        42 => 12,    // STD_VIDEO_H264_LEVEL_IDC_4_2
+        50 => 13,    // STD_VIDEO_H264_LEVEL_IDC_5_0
+        51 => 14,    // STD_VIDEO_H264_LEVEL_IDC_5_1
+        52 => 15,    // STD_VIDEO_H264_LEVEL_IDC_5_2
+        60 => 16,    // STD_VIDEO_H264_LEVEL_IDC_6_0
+        61 => 17,    // STD_VIDEO_H264_LEVEL_IDC_6_1
+        62 => 18,    // STD_VIDEO_H264_LEVEL_IDC_6_2
+        _ => 10,     // Default Level 4.0 when stream carries an uncommon value
     }
 }
 
@@ -619,12 +619,30 @@ pub fn parse_sequence_parameter_set(
     let profile_idc = reader.bits(8)? as u8;
     let constraints = reader.bits(8)?;
     set.profile_idc = u32::from(profile_idc);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET0, constraints & 0x80 != 0);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET1, constraints & 0x40 != 0);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET2, constraints & 0x20 != 0);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET3, constraints & 0x10 != 0);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET4, constraints & 0x08 != 0);
-    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET5, constraints & 0x04 != 0);
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET0,
+        constraints & 0x80 != 0,
+    );
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET1,
+        constraints & 0x40 != 0,
+    );
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET2,
+        constraints & 0x20 != 0,
+    );
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET3,
+        constraints & 0x10 != 0,
+    );
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET4,
+        constraints & 0x08 != 0,
+    );
+    set.flags.set(
+        StdVideoH264SpsFlags::CONSTRAINT_SET5,
+        constraints & 0x04 != 0,
+    );
     let raw_level_idc = reader.bits(8)? as u8;
     set.level_idc = h264_level_idc_to_std(raw_level_idc);
     set.seq_parameter_set_id = reader.unsigned()? as u8;
@@ -636,10 +654,8 @@ pub fn parse_sequence_parameter_set(
     if high_profile {
         set.chroma_format_idc = reader.unsigned()?;
         if set.chroma_format_idc == 3 {
-            set.flags.set(
-                StdVideoH264SpsFlags::SEPARATE_COLOUR_PLANE,
-                reader.flag()?,
-            );
+            set.flags
+                .set(StdVideoH264SpsFlags::SEPARATE_COLOUR_PLANE, reader.flag()?);
         }
         set.bit_depth_luma_minus8 = reader.unsigned()? as u8;
         set.bit_depth_chroma_minus8 = reader.unsigned()? as u8;
@@ -651,7 +667,10 @@ pub fn parse_sequence_parameter_set(
             StdVideoH264SpsFlags::SEQ_SCALING_MATRIX_PRESENT,
             reader.flag()?,
         );
-        if set.flags.get(StdVideoH264SpsFlags::SEQ_SCALING_MATRIX_PRESENT) {
+        if set
+            .flags
+            .get(StdVideoH264SpsFlags::SEQ_SCALING_MATRIX_PRESENT)
+        {
             skip_scaling_lists(&mut reader, set.chroma_format_idc)?;
         }
     } else {
@@ -695,22 +714,26 @@ pub fn parse_sequence_parameter_set(
     );
     set.pic_width_in_mbs_minus1 = reader.unsigned()?;
     set.pic_height_in_map_units_minus1 = reader.unsigned()?;
-    set.flags.set(StdVideoH264SpsFlags::FRAME_MBS_ONLY, reader.flag()?);
+    set.flags
+        .set(StdVideoH264SpsFlags::FRAME_MBS_ONLY, reader.flag()?);
     if !set.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
         set.flags.set(
             StdVideoH264SpsFlags::MB_ADAPTIVE_FRAME_FIELD,
             reader.flag()?,
         );
     }
-    set.flags.set(StdVideoH264SpsFlags::DIRECT_8X8_INFERENCE, reader.flag()?);
-    set.flags.set(StdVideoH264SpsFlags::FRAME_CROPPING, reader.flag()?);
+    set.flags
+        .set(StdVideoH264SpsFlags::DIRECT_8X8_INFERENCE, reader.flag()?);
+    set.flags
+        .set(StdVideoH264SpsFlags::FRAME_CROPPING, reader.flag()?);
     if set.flags.get(StdVideoH264SpsFlags::FRAME_CROPPING) {
         set.frame_crop_left_offset = reader.unsigned()?;
         set.frame_crop_right_offset = reader.unsigned()?;
         set.frame_crop_top_offset = reader.unsigned()?;
         set.frame_crop_bottom_offset = reader.unsigned()?;
     }
-    set.flags.set(StdVideoH264SpsFlags::VUI_PARAMETERS_PRESENT, reader.flag()?);
+    set.flags
+        .set(StdVideoH264SpsFlags::VUI_PARAMETERS_PRESENT, reader.flag()?);
     Ok((set, cycle_offsets))
 }
 
@@ -746,7 +769,8 @@ pub fn parse_picture_parameter_set(
     let mut set = StdVideoH264PictureParameterSet::default();
     set.pic_parameter_set_id = reader.unsigned()? as u8;
     set.seq_parameter_set_id = reader.unsigned()? as u8;
-    set.flags.set(StdVideoH264PpsFlags::ENTROPY_CODING_MODE, reader.flag()?);
+    set.flags
+        .set(StdVideoH264PpsFlags::ENTROPY_CODING_MODE, reader.flag()?);
     set.flags.set(
         StdVideoH264PpsFlags::BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT,
         reader.flag()?,
@@ -782,7 +806,8 @@ pub fn parse_picture_parameter_set(
     }
     set.num_ref_idx_l0_default_active_minus1 = reader.unsigned()? as u8;
     set.num_ref_idx_l1_default_active_minus1 = reader.unsigned()? as u8;
-    set.flags.set(StdVideoH264PpsFlags::WEIGHTED_PRED, reader.flag()?);
+    set.flags
+        .set(StdVideoH264PpsFlags::WEIGHTED_PRED, reader.flag()?);
     set.weighted_bipred_idc = reader.bits(2)?;
     set.pic_init_qp_minus26 = reader.signed()? as i8;
     set.pic_init_qs_minus26 = reader.signed()? as i8;
@@ -792,23 +817,29 @@ pub fn parse_picture_parameter_set(
         StdVideoH264PpsFlags::DEBLOCKING_FILTER_CONTROL_PRESENT,
         reader.flag()?,
     );
-    set.flags.set(
-        StdVideoH264PpsFlags::CONSTRAINED_INTRA_PRED,
-        reader.flag()?,
-    );
+    set.flags
+        .set(StdVideoH264PpsFlags::CONSTRAINED_INTRA_PRED, reader.flag()?);
     set.flags.set(
         StdVideoH264PpsFlags::REDUNDANT_PIC_CNT_PRESENT,
         reader.flag()?,
     );
     if reader.more_rbsp_data() {
-        set.flags.set(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE, reader.flag()?);
+        set.flags
+            .set(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE, reader.flag()?);
         set.flags.set(
             StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT,
             reader.flag()?,
         );
-        if set.flags.get(StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT) {
+        if set
+            .flags
+            .get(StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT)
+        {
             let extra = if set.flags.get(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE) {
-                if sequence.chroma_format_idc != 3 { 2 } else { 6 }
+                if sequence.chroma_format_idc != 3 {
+                    2
+                } else {
+                    6
+                }
             } else {
                 0
             };
@@ -860,14 +891,12 @@ pub fn parse_slice_header_with_state(
     let slice_type = reader.unsigned()?;
     header.is_intra = slice_type % 5 == 2 || slice_type % 5 == 4;
     header.pic_parameter_set_id = reader.unsigned()? as u8;
-    let picture = sets
-        .picture(header.pic_parameter_set_id)
-        .ok_or_else(|| {
-            format!(
-                "H.264 slice references unknown picture parameter set {}",
-                header.pic_parameter_set_id
-            )
-        })?;
+    let picture = sets.picture(header.pic_parameter_set_id).ok_or_else(|| {
+        format!(
+            "H.264 slice references unknown picture parameter set {}",
+            header.pic_parameter_set_id
+        )
+    })?;
     header.seq_parameter_set_id = picture.seq_parameter_set_id;
     let sequence = sets.sequence(picture.seq_parameter_set_id).ok_or_else(|| {
         format!(
@@ -886,7 +915,10 @@ pub fn parse_slice_header_with_state(
 
     let frame_num_bits = u32::from(sequence.log2_max_frame_num_minus4) + 4;
     if frame_num_bits > 16 {
-        return Err(format!("Invalid H.264 log2_max_frame_num_minus4: {}", sequence.log2_max_frame_num_minus4));
+        return Err(format!(
+            "Invalid H.264 log2_max_frame_num_minus4: {}",
+            sequence.log2_max_frame_num_minus4
+        ));
     }
     let max_frame_num = 1i32 << frame_num_bits;
     header.frame_num = reader.bits(frame_num_bits)? as u16;
@@ -1116,7 +1148,9 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h264_annexb::{build_vaapi_h264_pps_annex_b, build_vaapi_h264_sps_annex_b, RbspWriter};
+    use crate::h264_annexb::{
+        build_vaapi_h264_pps_annex_b, build_vaapi_h264_sps_annex_b, RbspWriter,
+    };
     use std::mem::{align_of, size_of};
 
     #[test]
@@ -1140,7 +1174,9 @@ mod tests {
         annex_b.extend_from_slice(&build_vaapi_h264_pps_annex_b(26));
         let units = crate::h264_annexb::split_annex_b_nalus(&annex_b);
         let sets = parse_parameter_sets(&units).expect("The parameter sets parse");
-        let sequence = sets.sequence(0).expect("The sequence parameter set is found");
+        let sequence = sets
+            .sequence(0)
+            .expect("The sequence parameter set is found");
         assert_eq!(sequence.profile_idc, 77);
         assert_eq!(sequence.level_idc, 10); // Level 4.0 => STD_VIDEO_H264_LEVEL_IDC_4_0 (10)
         assert_eq!(sequence.chroma_format_idc, 1);

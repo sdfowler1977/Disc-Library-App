@@ -100,7 +100,8 @@ fn scenes_for(rng: &mut Rng) -> Vec<Scene> {
 }
 
 fn scene_pixel(scene: &Scene, x: u32, y: u32, frame: u32) -> u8 {
-    let wave = (f64::from(x) * scene.fx + f64::from(y) * scene.fy
+    let wave = (f64::from(x) * scene.fx
+        + f64::from(y) * scene.fy
         + f64::from(frame) * scene.speed
         + scene.phase)
         * std::f64::consts::TAU;
@@ -253,18 +254,14 @@ fn vhs_frames(frames: &[Frame], rng: &mut Rng) -> Vec<Frame> {
                         let yy = yy.clamp(0, h - 1);
                         i64::from(src[yy * w + xx])
                     };
-                    horizontal[y * w + x] = (
-                        (at(&frame.luma, x.saturating_sub(1), y)
-                            + at(&frame.luma, x, y)
-                            + at(&frame.luma, (x + 1).min(w - 1), y))
-                            / 3
-                    ) as u8;
-                    vertical[y * w + x] = (
-                        (at(&horizontal, x, y.saturating_sub(1))
-                            + at(&horizontal, x, y)
-                            + at(&horizontal, x, (y + 1).min(h - 1)))
-                            / 3
-                    ) as u8;
+                    horizontal[y * w + x] = ((at(&frame.luma, x.saturating_sub(1), y)
+                        + at(&frame.luma, x, y)
+                        + at(&frame.luma, (x + 1).min(w - 1), y))
+                        / 3) as u8;
+                    vertical[y * w + x] = ((at(&horizontal, x, y.saturating_sub(1))
+                        + at(&horizontal, x, y)
+                        + at(&horizontal, x, (y + 1).min(h - 1)))
+                        / 3) as u8;
                 }
             }
             let luma = vertical
@@ -464,10 +461,7 @@ fn unrelated_titles_never_group() {
             .filter(|g| g.members.iter().any(|&m| owners[m] == title))
             .map(|g| g.members.iter().filter(|&&m| owners[m] == title).count())
             .sum::<usize>();
-        assert!(
-            held >= 2,
-            "title {title} holds only {held} grouped copies"
-        );
+        assert!(held >= 2, "title {title} holds only {held} grouped copies");
     }
     assert!(grouped_total > 0);
 }
@@ -524,7 +518,11 @@ fn series_grouping_groups_episodes_and_keeps_series_apart() {
     }
     // Every episode's two copies stand together, and every series stands
     // together as one group.
-    assert_eq!(grouping.groups.len(), 2, "two series, two groups: {grouping:?}");
+    assert_eq!(
+        grouping.groups.len(),
+        2,
+        "two series, two groups: {grouping:?}"
+    );
     for series in 0..2 {
         let members: Vec<usize> = (0..recordings.len())
             .filter(|&m| series_of[m] == series)
@@ -536,12 +534,17 @@ fn series_grouping_groups_episodes_and_keeps_series_apart() {
         assert!(grouped, "series {series} did not group as one");
     }
     for episode in 0..6 {
-        let pair: Vec<usize> = (0..recordings.len()).filter(|&m| episode_of[m] == episode).collect();
+        let pair: Vec<usize> = (0..recordings.len())
+            .filter(|&m| episode_of[m] == episode)
+            .collect();
         let together = grouping.groups.iter().any(|g| {
             let owned: BTreeSet<usize> = g.members.iter().copied().collect();
             pair.iter().all(|m| owned.contains(m))
         });
-        assert!(together, "episode {episode}'s copies did not group together");
+        assert!(
+            together,
+            "episode {episode}'s copies did not group together"
+        );
     }
 }
 
@@ -563,11 +566,21 @@ fn spectral_peaks_pin_the_transform_to_known_tones() {
         for &freq in freqs {
             tone(freq, &mut samples);
         }
-        spectral_peaks(&Sound { samples, sample_rate: RATE }, &settings)
+        spectral_peaks(
+            &Sound {
+                samples,
+                sample_rate: RATE,
+            },
+            &settings,
+        )
     };
     let one = frame_for(&[f64::from(RATE) * 40.0 / (n as f64)]);
     assert_eq!(one.len(), 1);
-    assert_eq!(one[0], vec![slot(40)], "a tone at bin forty lands in slot forty");
+    assert_eq!(
+        one[0],
+        vec![slot(40)],
+        "a tone at bin forty lands in slot forty"
+    );
     let two = frame_for(&[
         f64::from(RATE) * 40.0 / (n as f64),
         f64::from(RATE) * 200.0 / (n as f64),
@@ -626,7 +639,12 @@ fn the_scene_hash_is_stable_under_level_change() {
 #[test]
 fn chapter_hints_carry_the_title_card_and_the_silence() {
     let settings = MatchSettings::default();
-    let data = title_data(0x1234ABCD, [400.0, 600.0, 800.0], [3000.0, 3150.0, 3300.0], 0.75);
+    let data = title_data(
+        0x1234ABCD,
+        [400.0, 600.0, 800.0],
+        [3000.0, 3150.0, 3300.0],
+        0.75,
+    );
     let recording = build_recording(&data.frames, &data.sound, &settings);
     let cards: Vec<_> = recording
         .chapter_hints
@@ -651,7 +669,10 @@ fn chapter_hints_carry_the_title_card_and_the_silence() {
         recording.chapter_hints
     );
     assert!(cards[0].at < 0.05, "the title card opens the recording");
-    assert!((silences[0].at - 0.75).abs() < 0.02, "the silence sits where the recording places it");
+    assert!(
+        (silences[0].at - 0.75).abs() < 0.02,
+        "the silence sits where the recording places it"
+    );
     assert!(silences[0].span > 0.05);
     // The hints survive the simulated capture: the copy carries the same
     // structure at the same positions.
@@ -672,7 +693,12 @@ fn chapter_hints_carry_the_title_card_and_the_silence() {
 #[test]
 fn stored_records_round_trip_with_their_format_markers() {
     let settings = MatchSettings::default();
-    let data = title_data(0x7E57B00D, [400.0, 600.0, 800.0], [3000.0, 3150.0, 3300.0], 0.70);
+    let data = title_data(
+        0x7E57B00D,
+        [400.0, 600.0, 800.0],
+        [3000.0, 3150.0, 3300.0],
+        0.70,
+    );
     let recording = build_recording(&data.frames, &data.sound, &settings);
     let record = StoredRecord::new("SAMPLE_TITLE_RIP", &recording);
     let text = record.to_json();
@@ -705,7 +731,12 @@ fn stored_records_round_trip_with_their_format_markers() {
 #[test]
 fn fingerprints_carry_no_user_or_machine_identity() {
     let settings = MatchSettings::default();
-    let data = title_data(0xC0FFEE01, [400.0, 600.0, 800.0], [3000.0, 3150.0, 3300.0], 0.70);
+    let data = title_data(
+        0xC0FFEE01,
+        [400.0, 600.0, 800.0],
+        [3000.0, 3150.0, 3300.0],
+        0.70,
+    );
     let recording = build_recording(&data.frames, &data.sound, &settings);
     let record = StoredRecord::new("SAMPLE_TITLE_RIP", &recording);
     let value: serde_json::Value = serde_json::from_str(&record.to_json()).expect("parse record");
@@ -730,7 +761,9 @@ fn fingerprints_carry_no_user_or_machine_identity() {
             allowed.contains(&key.as_str()),
             "stored record carries the key {key:?}, which is not measurement data"
         );
-        for forbidden in ["host", "user", "path", "machine", "time", "date", "name", "clock"] {
+        for forbidden in [
+            "host", "user", "path", "machine", "time", "date", "name", "clock",
+        ] {
             assert!(
                 !key.contains(forbidden),
                 "stored record key {key:?} names {forbidden:?}"
@@ -761,7 +794,12 @@ fn collect_keys(value: &serde_json::Value, out: &mut Vec<String>) {
 #[test]
 fn fingerprints_are_deterministic() {
     let settings = MatchSettings::default();
-    let data = title_data(0xDEADBEEF, [400.0, 600.0, 800.0], [3000.0, 3150.0, 3300.0], 0.70);
+    let data = title_data(
+        0xDEADBEEF,
+        [400.0, 600.0, 800.0],
+        [3000.0, 3150.0, 3300.0],
+        0.70,
+    );
     let first = build_recording(&data.frames, &data.sound, &settings);
     let second = build_recording(&data.frames, &data.sound, &settings);
     assert_eq!(

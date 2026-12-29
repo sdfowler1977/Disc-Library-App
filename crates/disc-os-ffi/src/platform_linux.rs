@@ -342,7 +342,9 @@ fn connect_unix_socket(addr: &DisplayAddress) -> Option<UnixStream> {
     if addr.socket_path.len() >= 100 {
         use std::os::unix::io::AsRawFd;
         let path = std::path::Path::new(&addr.socket_path);
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        if let (Some(parent), Some(name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
             if let Ok(dir) = std::fs::File::open(parent) {
                 let proc_path = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
                 if let Ok(stream) = UnixStream::connect(&proc_path) {
@@ -503,9 +505,8 @@ impl X11Connection {
                 reply_prop = dest_prop;
             }
         }
-        let ev = x11_wire::encode_selection_notify_event(
-            time, requestor, selection, target, reply_prop,
-        );
+        let ev =
+            x11_wire::encode_selection_notify_event(time, requestor, selection, target, reply_prop);
         let send = x11_wire::encode_send_event(false, requestor, 0, &ev);
         let _ = self.send(&send);
         let _ = self.flush();
@@ -535,8 +536,7 @@ impl X11Connection {
                 1 => {
                     // Reply packet
                     let rep_seq = u16::from_le_bytes([pkt[2], pkt[3]]);
-                    let extra_words =
-                        u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) as usize;
+                    let extra_words = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) as usize;
                     let mut extra = vec![0u8; extra_words.saturating_mul(4)];
                     if !extra.is_empty() {
                         self.stream.read_exact(&mut extra).map_err(|_| 0u8)?;
@@ -838,19 +838,74 @@ pub fn safe_XCreateWindow(
                     v.push(val);
                 }
             };
-            push(cw::BACK_PIXMAP, a.background_pixmap as u32, &mut mask, &mut values);
-            push(cw::BACK_PIXEL, a.background_pixel as u32, &mut mask, &mut values);
-            push(cw::BORDER_PIXMAP, a.border_pixmap as u32, &mut mask, &mut values);
-            push(cw::BORDER_PIXEL, a.border_pixel as u32, &mut mask, &mut values);
-            push(cw::BIT_GRAVITY, a.bit_gravity as u32, &mut mask, &mut values);
-            push(cw::WIN_GRAVITY, a.win_gravity as u32, &mut mask, &mut values);
-            push(cw::BACKING_STORE, a.backing_store as u32, &mut mask, &mut values);
-            push(cw::BACKING_PLANES, a.backing_planes as u32, &mut mask, &mut values);
-            push(cw::BACKING_PIXEL, a.backing_pixel as u32, &mut mask, &mut values);
-            push(cw::OVERRIDE_REDIRECT, a.override_redirect as u32, &mut mask, &mut values);
+            push(
+                cw::BACK_PIXMAP,
+                a.background_pixmap as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BACK_PIXEL,
+                a.background_pixel as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BORDER_PIXMAP,
+                a.border_pixmap as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BORDER_PIXEL,
+                a.border_pixel as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BIT_GRAVITY,
+                a.bit_gravity as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::WIN_GRAVITY,
+                a.win_gravity as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BACKING_STORE,
+                a.backing_store as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BACKING_PLANES,
+                a.backing_planes as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::BACKING_PIXEL,
+                a.backing_pixel as u32,
+                &mut mask,
+                &mut values,
+            );
+            push(
+                cw::OVERRIDE_REDIRECT,
+                a.override_redirect as u32,
+                &mut mask,
+                &mut values,
+            );
             push(cw::SAVE_UNDER, a.save_under as u32, &mut mask, &mut values);
             push(cw::EVENT_MASK, a.event_mask as u32, &mut mask, &mut values);
-            push(cw::DONT_PROPAGATE, a.do_not_propagate_mask as u32, &mut mask, &mut values);
+            push(
+                cw::DONT_PROPAGATE,
+                a.do_not_propagate_mask as u32,
+                &mut mask,
+                &mut values,
+            );
             push(cw::COLORMAP, a.colormap as u32, &mut mask, &mut values);
             push(cw::CURSOR, a.cursor as u32, &mut mask, &mut values);
         }
@@ -932,11 +987,8 @@ pub fn safe_XMoveWindow(d: P, w: H, x: i32, y: i32) -> i32 {
 
 pub fn safe_XResizeWindow(d: P, w: H, width: u32, height: u32) -> i32 {
     with_conn(d, |c| {
-        let req = x11_wire::encode_configure_window(
-            w as u32,
-            0x000C,
-            &[width.max(1), height.max(1)],
-        );
+        let req =
+            x11_wire::encode_configure_window(w as u32, 0x000C, &[width.max(1), height.max(1)]);
         let _ = c.send(&req);
         1
     })
@@ -1010,8 +1062,11 @@ pub fn safe_XStoreName(d: P, w: H, name: *const c_char) -> i32 {
 
 pub fn safe_XSelectInput(d: P, w: H, bits: H) -> i32 {
     with_conn(d, |c| {
-        let req =
-            x11_wire::encode_change_window_attributes(w as u32, cw::EVENT_MASK as u32, &[bits as u32]);
+        let req = x11_wire::encode_change_window_attributes(
+            w as u32,
+            cw::EVENT_MASK as u32,
+            &[bits as u32],
+        );
         let _ = c.send(&req);
         1
     })
@@ -1170,10 +1225,27 @@ pub fn safe_XCreateBlankCursor(d: P, drawable: H) -> H {
         let pid = c.xids.next_id();
         let gc = c.xids.next_id();
         let cid = c.xids.next_id();
-        let _ = c.send(&x11_wire::encode_create_pixmap(1, pid, drawable as u32, 1, 1));
+        let _ = c.send(&x11_wire::encode_create_pixmap(
+            1,
+            pid,
+            drawable as u32,
+            1,
+            1,
+        ));
         let _ = c.send(&x11_wire::encode_create_gc(gc, pid, 0, &[]));
         // XYBitmap = 0, depth = 1, 1 byte of zeroed bitmap data.
-        let _ = c.send(&x11_wire::encode_put_image(0, pid, gc, 1, 1, 0, 0, 0, 1, &[0u8]));
+        let _ = c.send(&x11_wire::encode_put_image(
+            0,
+            pid,
+            gc,
+            1,
+            1,
+            0,
+            0,
+            0,
+            1,
+            &[0u8],
+        ));
         let _ = c.send(&x11_wire::encode_create_cursor(
             cid,
             pid,
@@ -1248,8 +1320,7 @@ pub fn safe_XNextEvent(d: P, e: *mut i64) -> i32 {
                     X11_LAST_ERROR.store(true, Ordering::SeqCst);
                 }
                 1 => {
-                    let extra_words =
-                        u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) as usize;
+                    let extra_words = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) as usize;
                     let mut discard = vec![0u8; extra_words.saturating_mul(4)];
                     if !discard.is_empty() {
                         let _ = c.stream.read_exact(&mut discard);
@@ -1278,13 +1349,7 @@ pub fn safe_XNextEvent(d: P, e: *mut i64) -> i32 {
     }
 }
 
-pub fn safe_XLookupString(
-    e: *mut i64,
-    s: *mut u8,
-    n: i32,
-    sym: *mut H,
-    _compose: P,
-) -> i32 {
+pub fn safe_XLookupString(e: *mut i64, s: *mut u8, n: i32, sym: *mut H, _compose: P) -> i32 {
     if e.is_null() {
         return 0;
     }
@@ -1334,13 +1399,27 @@ pub fn safe_XGetGeometry(
     let gbw = i32::from(u16::from_le_bytes([rep[20], rep[21]]));
     // SAFETY: each out pointer is null-checked before writing.
     unsafe {
-        if !r.is_null() { *r = root; }
-        if !x.is_null() { *x = gx; }
-        if !y.is_null() { *y = gy; }
-        if !a.is_null() { *a = gw; }
-        if !b.is_null() { *b = gh; }
-        if !bw.is_null() { *bw = gbw; }
-        if !depth.is_null() { *depth = d_val; }
+        if !r.is_null() {
+            *r = root;
+        }
+        if !x.is_null() {
+            *x = gx;
+        }
+        if !y.is_null() {
+            *y = gy;
+        }
+        if !a.is_null() {
+            *a = gw;
+        }
+        if !b.is_null() {
+            *b = gh;
+        }
+        if !bw.is_null() {
+            *bw = gbw;
+        }
+        if !depth.is_null() {
+            *depth = d_val;
+        }
     }
     1
 }
@@ -1406,8 +1485,10 @@ pub fn safe_XPutImage(
     let stride = hdr.bytes_per_line as usize;
     let src_x = src_x.max(0) as usize;
     let src_y = src_y.max(0) as usize;
-    let total_h = (height as usize).min(hdr.height.max(0) as usize - src_y.min(hdr.height.max(0) as usize));
-    let total_w = (width as usize).min(hdr.width.max(0) as usize - src_x.min(hdr.width.max(0) as usize));
+    let total_h =
+        (height as usize).min(hdr.height.max(0) as usize - src_y.min(hdr.height.max(0) as usize));
+    let total_w =
+        (width as usize).min(hdr.width.max(0) as usize - src_x.min(hdr.width.max(0) as usize));
     if total_w == 0 || total_h == 0 {
         return 0;
     }
@@ -1553,7 +1634,11 @@ pub fn safe_read_drawable_rgb(
         let pixel = match bpp {
             4 => {
                 let b = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
-                if msb { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                if msb {
+                    u32::from_be_bytes(b)
+                } else {
+                    u32::from_le_bytes(b)
+                }
             }
             3 => {
                 if msb {
@@ -1568,7 +1653,11 @@ pub fn safe_read_drawable_rgb(
             }
             2 => {
                 let b = [raw[off], raw[off + 1]];
-                u32::from(if msb { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+                u32::from(if msb {
+                    u16::from_be_bytes(b)
+                } else {
+                    u16::from_le_bytes(b)
+                })
             }
             _ => return None,
         };
@@ -1631,7 +1720,9 @@ pub fn safe_XGetWindowPropertyRaw(
             32 => 4usize,
             _ => return None,
         };
-        let byte_len = (nitems as usize).saturating_mul(item_bytes).min(extra.len());
+        let byte_len = (nitems as usize)
+            .saturating_mul(item_bytes)
+            .min(extra.len());
         Some(XRawProperty {
             kind,
             format,
@@ -1884,8 +1975,12 @@ pub fn safe_XGetInputFocus(d: P, focus: *mut H, revert: *mut i32) -> i32 {
     let r = i32::from(rep[1]);
     // SAFETY: out pointers are null-checked before writing.
     unsafe {
-        if !focus.is_null() { *focus = f; }
-        if !revert.is_null() { *revert = r; }
+        if !focus.is_null() {
+            *focus = f;
+        }
+        if !revert.is_null() {
+            *revert = r;
+        }
     }
     1
 }
@@ -1956,7 +2051,8 @@ pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
     }
     let _ = safe_with_nonfatal_xerror(d, || {
         with_conn(d, |c| {
-            let req = x11_wire::encode_ungrab_key(keycode as u8, grab_window as u32, modifiers as u16);
+            let req =
+                x11_wire::encode_ungrab_key(keycode as u8, grab_window as u32, modifiers as u16);
             let _ = c.send(&req);
         });
     });
@@ -2000,13 +2096,8 @@ pub fn clipboard_get_text(d: P, requestor_window: H) -> String {
             if clip == 0 || utf8 == 0 || prop == 0 {
                 return None;
             }
-            let req = x11_wire::encode_convert_selection(
-                requestor_window as u32,
-                clip,
-                utf8,
-                prop,
-                0,
-            );
+            let req =
+                x11_wire::encode_convert_selection(requestor_window as u32, clip, utf8, prop, 0);
             let _ = c.send(&req);
             let _ = c.flush();
             let deadline = Instant::now() + Duration::from_millis(120);

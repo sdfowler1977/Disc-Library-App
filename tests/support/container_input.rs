@@ -257,7 +257,13 @@ mod tests {
             frames,
             audio: vec![Soundtrack::new(8_000, 1, samples.clone())],
         };
-        write(&path, &clip, 400, &crate::media_pipeline::types::MediaTags::default()).unwrap();
+        write(
+            &path,
+            &clip,
+            400,
+            &crate::media_pipeline::types::MediaTags::default(),
+        )
+        .unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 100);
         let decoded = crate::legacy_footage::read(&path).unwrap();
         assert_eq!(

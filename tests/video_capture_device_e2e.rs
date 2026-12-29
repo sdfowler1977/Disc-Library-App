@@ -29,7 +29,9 @@ use serde_json::{json, Value};
 static DEVICE: Mutex<()> = Mutex::new(());
 
 fn device_lock() -> MutexGuard<'static, ()> {
-    DEVICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The shared writer is attached once for the whole test binary and lives until
@@ -44,10 +46,8 @@ impl Work {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "dl-vcam-e2e-{}-{stamp}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dl-vcam-e2e-{}-{stamp}-{tag}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut settings = [""; 11];
         settings[9] = "true";
@@ -61,7 +61,9 @@ impl Work {
 
     fn cmd(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-        command.current_dir(&self.0).env("DISC_LIBRARY_DATA", &self.0);
+        command
+            .current_dir(&self.0)
+            .env("DISC_LIBRARY_DATA", &self.0);
         command
     }
 
@@ -119,7 +121,8 @@ impl McpServer {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         let mut stream = TcpStream::connect(&self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(90)))
@@ -200,7 +203,10 @@ fn deliverable_selection(work: &Work, path: &str) -> (u64, u64, String) {
 /// frames instead, which the product pads — the module's unit tests cover that
 /// path. `-re` paces the writer to the frame rate instead of burning a core.
 fn ensure_writer(device: &Value) -> String {
-    let path = device["path"].as_str().expect("a device names a path").to_owned();
+    let path = device["path"]
+        .as_str()
+        .expect("a device names a path")
+        .to_owned();
     let cell = WRITER.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
@@ -226,7 +232,9 @@ fn ensure_writer(device: &Value) -> String {
             .spawn();
         match spawned {
             Ok(child) => *guard = Some(child),
-            Err(error) => eprintln!("no ffmpeg writer attached ({error}); a real capture card still streams"),
+            Err(error) => {
+                eprintln!("no ffmpeg writer attached ({error}); a real capture card still streams")
+            }
         }
         // Give the writer time to attach and lock the device format before the
         // operation enumerates or streams.
@@ -248,23 +256,33 @@ fn the_cli_lists_a_device_with_formats_or_reports_unavailable() {
         assert_eq!(report["device_count"].as_u64(), Some(devices.len() as u64));
         let device = &devices[0];
         assert!(
-            device["path"].as_str().is_some_and(|p| p.starts_with("/dev/")),
+            device["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("/dev/")),
             "a Linux capture device names a /dev path: {device}"
         );
         let formats = device["formats"].as_array().expect("formats is an array");
         assert!(!formats.is_empty(), "a present device reports formats");
         for format in formats {
-            assert!(format["fourcc"].is_u64(), "every format carries a fourcc: {format}");
+            assert!(
+                format["fourcc"].is_u64(),
+                "every format carries a fourcc: {format}"
+            );
             assert!(
                 format["name"].as_str().is_some_and(|n| !n.is_empty()),
                 "every format carries a name: {format}"
             );
-            assert!(format["sizes"].is_array(), "every format carries a sizes list: {format}");
+            assert!(
+                format["sizes"].is_array(),
+                "every format carries a sizes list: {format}"
+            );
         }
     } else {
         assert_eq!(report["status"], "unavailable", "{report}");
         assert_eq!(report["device_count"], json!(0));
-        let message = report["message"].as_str().expect("the unavailability names a message");
+        let message = report["message"]
+            .as_str()
+            .expect("the unavailability names a message");
         assert!(message.contains("UVC"), "{message}");
         assert!(message.contains("HDMI"), "{message}");
         assert!(message.contains("grabber"), "{message}");
@@ -296,15 +314,24 @@ fn configure_persists_the_selection_and_status_reads_it_back() {
     assert_eq!(configured["available"], true, "{configured}");
     assert_eq!(configured["width"], json!(width), "{configured}");
     assert_eq!(configured["height"], json!(height), "{configured}");
-    assert_eq!(configured["pixel_format"], json!(pixel_format), "{configured}");
+    assert_eq!(
+        configured["pixel_format"],
+        json!(pixel_format),
+        "{configured}"
+    );
 
     // The selection persists to the overrides layer of studio.json.
     let saved: Value =
         serde_json::from_str(&fs::read_to_string(work.file("studio.json")).unwrap()).unwrap();
-    let overrides = saved["overrides"].as_object().expect("studio.json carries overrides");
+    let overrides = saved["overrides"]
+        .as_object()
+        .expect("studio.json carries overrides");
     assert_eq!(overrides["video_capture_device.width"], json!(width));
     assert_eq!(overrides["video_capture_device.height"], json!(height));
-    assert_eq!(overrides["video_capture_device.pixel_format"], json!(pixel_format));
+    assert_eq!(
+        overrides["video_capture_device.pixel_format"],
+        json!(pixel_format)
+    );
     assert_eq!(overrides["video_capture_device.device"], json!(path));
 
     // A fresh process reads the persisted selection back through status.
@@ -403,12 +430,22 @@ fn a_live_recording_moves_device_frames_into_a_container() {
 
     let stopped = server.call_ok("video_capture_device", json!({"action": "stop"}));
     assert_eq!(stopped["status"], "stopped", "{stopped}");
-    let frames = stopped["frames"].as_u64().expect("the stop report counts frames");
-    assert!(frames > 0, "the device delivered frames into the recording: {stopped}");
+    let frames = stopped["frames"]
+        .as_u64()
+        .expect("the stop report counts frames");
+    assert!(
+        frames > 0,
+        "the device delivered frames into the recording: {stopped}"
+    );
 
     // The container holds real encoded media, not just a header.
-    let size = fs::metadata(&output).expect("the recording file exists").len();
-    assert!(size > 32, "the recording grew past its header ({size} bytes)");
+    let size = fs::metadata(&output)
+        .expect("the recording file exists")
+        .len();
+    assert!(
+        size > 32,
+        "the recording grew past its header ({size} bytes)"
+    );
 
     // A second stop in the same live process reports idle, not a stale receipt.
     let idle = server.call_ok("video_capture_device", json!({"action": "stop"}));

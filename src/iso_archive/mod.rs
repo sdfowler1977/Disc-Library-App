@@ -214,7 +214,9 @@ impl ArchiveRequest {
             .ok_or("The archive request is not a JSON object")?;
         for key in object.keys() {
             if !REQUEST_FIELDS.contains(&key.as_str()) {
-                return Err(format!("The archive request carries the unknown field {key}"));
+                return Err(format!(
+                    "The archive request carries the unknown field {key}"
+                ));
             }
         }
         let action = opt_string(object, "action")?.unwrap_or_else(|| "dump".to_owned());
@@ -225,10 +227,14 @@ impl ArchiveRequest {
             ));
         }
         let layout = match opt_string(object, "layout")? {
-            Some(name) if name.trim().to_ascii_lowercase() != "auto" => Some(
-                SectorLayout::parse(&name)
-                    .ok_or_else(|| format!("The archive framing {name} is not one of {}", SectorLayout::NAMES.join(", ")))?,
-            ),
+            Some(name) if name.trim().to_ascii_lowercase() != "auto" => {
+                Some(SectorLayout::parse(&name).ok_or_else(|| {
+                    format!(
+                        "The archive framing {name} is not one of {}",
+                        SectorLayout::NAMES.join(", ")
+                    )
+                })?)
+            }
             _ => None,
         };
         let fill_policy = match opt_string(object, "fill_policy")? {
@@ -257,18 +263,22 @@ impl ArchiveRequest {
             destination: opt_path(object, "destination")?,
             manifest: opt_path(object, "manifest")?,
             layout,
-            sector_stride: opt_u64(object, "sector_stride")?.unwrap_or(DEFAULT_SECTOR_STRIDE).max(1),
-            retry_count: opt_u64(object, "retry_count")?.unwrap_or(u64::from(DEFAULT_RETRY_COUNT)) as u32,
+            sector_stride: opt_u64(object, "sector_stride")?
+                .unwrap_or(DEFAULT_SECTOR_STRIDE)
+                .max(1),
+            retry_count: opt_u64(object, "retry_count")?.unwrap_or(u64::from(DEFAULT_RETRY_COUNT))
+                as u32,
             retry_backoff_ms: opt_u64(object, "retry_backoff_ms")?.unwrap_or(0),
             fill_policy,
             fill_pattern: {
                 let pattern = opt_u64(object, "fill_pattern")?.unwrap_or(0);
-                u8::try_from(pattern).map_err(|_| {
-                    "The fill pattern must be a byte from 0 to 255".to_owned()
-                })?
+                u8::try_from(pattern)
+                    .map_err(|_| "The fill pattern must be a byte from 0 to 255".to_owned())?
             },
             workers: opt_u64(object, "workers")?.unwrap_or(0) as usize,
-            chunk_sectors: opt_u64(object, "chunk_sectors")?.unwrap_or(DEFAULT_CHUNK_SECTORS).max(1),
+            chunk_sectors: opt_u64(object, "chunk_sectors")?
+                .unwrap_or(DEFAULT_CHUNK_SECTORS)
+                .max(1),
             overwrite,
             write_bin: opt_bool(object, "write_bin")?.unwrap_or(true),
             write_iso: opt_bool(object, "write_iso")?.unwrap_or(false),
@@ -752,8 +762,8 @@ fn stage_output(path: &Path) -> Result<StagedOutput, String> {
         }
     }
     let staging = output::staging_path(path);
-    let file = File::create(&staging)
-        .map_err(|e| format!("Cannot create {}: {e}", staging.display()))?;
+    let file =
+        File::create(&staging).map_err(|e| format!("Cannot create {}: {e}", staging.display()))?;
     Ok(StagedOutput {
         staging,
         final_path: path.to_path_buf(),
@@ -819,7 +829,8 @@ fn write_manifest(
                         .error
                         .unwrap_or_else(|| "The disc could not be read".to_owned()));
                 }
-                filled_sectors += source_fill(&source, chunk.sectors, &mut data, &policy, &previous);
+                filled_sectors +=
+                    source_fill(&source, chunk.sectors, &mut data, &policy, &previous);
                 for offset in 0..chunk.sectors {
                     filled_here.push((
                         chunk.first_lba + offset,
@@ -862,7 +873,10 @@ fn write_manifest(
 }
 
 /// Check a disc against a manifest.
-fn verify(request: &ArchiveRequest, on_progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Value, String> {
+fn verify(
+    request: &ArchiveRequest,
+    on_progress: &mut dyn FnMut(&str, u64, u64),
+) -> Result<Value, String> {
     let source = resolve_source(request)?;
     let manifest_path = match &request.manifest {
         Some(path) => path.clone(),
@@ -992,9 +1006,8 @@ fn read_tree(path: &Path, layout: Option<SectorLayout>) -> Result<ImageTree, Str
         }
         Err(reason) => reason,
     };
-    let (primary, supplementary) = iso9660::read_volumes(&mut reader).map_err(|reason| {
-        format!("{reason}; the image holds no UDF volume either: {udf_error}")
-    })?;
+    let (primary, supplementary) = iso9660::read_volumes(&mut reader)
+        .map_err(|reason| format!("{reason}; the image holds no UDF volume either: {udf_error}"))?;
     let (active_volume, joliet) = match supplementary.as_ref() {
         Some(svd) if svd.joliet && svd.root_lba != 0 && svd.root_size > 0 => (svd, true),
         _ => (&primary, false),
@@ -1056,10 +1069,12 @@ fn browse(request: &ArchiveRequest) -> Result<Value, String> {
 /// Whether a file passes the path filters.
 fn keeps(entry: &ImageFile, include: &[String], exclude: &[String]) -> bool {
     let path = entry.path.to_ascii_uppercase();
-    if !include.is_empty() && !include.iter().any(|prefix| {
-        let prefix = prefix.to_ascii_uppercase();
-        path.starts_with(&prefix)
-    }) {
+    if !include.is_empty()
+        && !include.iter().any(|prefix| {
+            let prefix = prefix.to_ascii_uppercase();
+            path.starts_with(&prefix)
+        })
+    {
         return false;
     }
     !exclude.iter().any(|prefix| {
@@ -1141,10 +1156,7 @@ fn extract(
 }
 
 /// Read the bytes of one file of an image.
-fn read_entry_bytes(
-    reader: &mut image::ImageReader,
-    entry: &ImageFile,
-) -> Result<Vec<u8>, String> {
+fn read_entry_bytes(reader: &mut image::ImageReader, entry: &ImageFile) -> Result<Vec<u8>, String> {
     if let Some(inline) = &entry.inline_data {
         return Ok(inline[..entry.size.min(inline.len() as u64) as usize].to_vec());
     }
@@ -1204,9 +1216,7 @@ fn extract_track(
         .map(|track| track.mode.eq_ignore_ascii_case("AUDIO"))
         .unwrap_or(source.audio);
     if !source.tracks.is_empty() && !track_is_audio {
-        return Err(format!(
-            "Track {track_number} is not a CD-DA audio track"
-        ));
+        return Err(format!("Track {track_number} is not a CD-DA audio track"));
     }
     let sector_size = source.layout.sector_size();
     let mut reader = source::SectorSource::open(&source.path, Some(source.layout))?;
@@ -1541,10 +1551,9 @@ fn opt_string_list(object: &Map<String, Value>, key: &str) -> Result<Vec<String>
         Some(Value::Array(values)) => values
             .iter()
             .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("The archive field {key} holds a value that is not a string"))
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    format!("The archive field {key} holds a value that is not a string")
+                })
             })
             .collect(),
         Some(_) => Err(format!("The archive field {key} is not a list")),
@@ -1558,9 +1567,9 @@ fn opt_u64_list(object: &Map<String, Value>, key: &str) -> Result<Vec<u64>, Stri
         Some(Value::Array(values)) => values
             .iter()
             .map(|value| {
-                value
-                    .as_u64()
-                    .ok_or_else(|| format!("The archive field {key} holds a value that is not a number"))
+                value.as_u64().ok_or_else(|| {
+                    format!("The archive field {key} holds a value that is not a number")
+                })
             })
             .collect(),
         Some(_) => Err(format!("The archive field {key} is not a list")),

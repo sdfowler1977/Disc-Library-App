@@ -65,7 +65,10 @@ fn book_of_life_feature_title_ptts_and_audio_tracks() {
     );
     let listed = crate::dvd_reader::parse_vts_audio_tracks(&ifo).unwrap();
     assert_eq!(
-        listed.iter().map(|t| (t.stream_id, t.channels)).collect::<Vec<_>>(),
+        listed
+            .iter()
+            .map(|t| (t.stream_id, t.channels))
+            .collect::<Vec<_>>(),
         vec![(0x80, 6), (0x81, 6), (0x82, 2), (0x83, 2)]
     );
 
@@ -75,7 +78,12 @@ fn book_of_life_feature_title_ptts_and_audio_tracks() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| (0x80 + t["stream"].as_u64().unwrap(), t["channels"].as_u64().unwrap()))
+        .map(|t| {
+            (
+                0x80 + t["stream"].as_u64().unwrap(),
+                t["channels"].as_u64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(streams, vec![(0x80, 6), (0x81, 6), (0x82, 2), (0x83, 2)]);
 }

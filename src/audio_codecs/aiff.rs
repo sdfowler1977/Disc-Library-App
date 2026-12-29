@@ -36,7 +36,11 @@ fn decode_extended_80(bytes: &[u8; 10]) -> f64 {
         return f64::NAN;
     }
     let value = (mantissa as f64) * 2.0f64.powi(exp - 16383 - 63);
-    if sign { -value } else { value }
+    if sign {
+        -value
+    } else {
+        value
+    }
 }
 
 /// Encode a `PcmTrack` into genuine AIFF (24-bit BE PCM) or AIFF-C (32-bit BE IEEE float).
@@ -174,9 +178,10 @@ pub fn decode_aiff(bytes: &[u8]) -> Result<PcmTrack, String> {
                 if chunk.len() < 8 {
                     return Err("AIFF SSND chunk is truncated".into());
                 }
-                let offset =
-                    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                let data_start = 8usize.checked_add(offset).ok_or("AIFF SSND offset overflow")?;
+                let offset = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                let data_start = 8usize
+                    .checked_add(offset)
+                    .ok_or("AIFF SSND offset overflow")?;
                 if data_start > chunk.len() {
                     return Err("AIFF SSND offset past end of chunk".into());
                 }
@@ -304,7 +309,9 @@ pub fn decode_aiff_prefix_from_file(
         b"AIFC" => true,
         _ => return Err("FORM chunk is neither AIFF nor AIFC".into()),
     };
-    let form_size = u64::from(u32::from_be_bytes([header[4], header[5], header[6], header[7]]));
+    let form_size = u64::from(u32::from_be_bytes([
+        header[4], header[5], header[6], header[7],
+    ]));
     let limit = (8u64.saturating_add(form_size)).min(file_len);
 
     let mut channels = 0usize;
@@ -320,7 +327,9 @@ pub fn decode_aiff_prefix_from_file(
         file.read_exact(&mut ch_hdr)
             .map_err(|_| "AIFF chunk header is truncated".to_owned())?;
         bytes_read += 8;
-        let size = u64::from(u32::from_be_bytes([ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7]]));
+        let size = u64::from(u32::from_be_bytes([
+            ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7],
+        ]));
         let pad = size & 1;
         let chunk_start = pos + 8;
         let chunk_end = chunk_start

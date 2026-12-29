@@ -374,8 +374,8 @@ impl<'a> EcDec<'a> {
             let mut sym = self.rem;
             self.rem = self.read_byte();
             sym = ((sym << EC_SYM_BITS) | self.rem) >> (EC_SYM_BITS - EC_CODE_EXTRA);
-            self.val = ((self.val << EC_SYM_BITS).wrapping_add(EC_SYM_MAX & !sym))
-                & (EC_CODE_TOP - 1);
+            self.val =
+                ((self.val << EC_SYM_BITS).wrapping_add(EC_SYM_MAX & !sym)) & (EC_CODE_TOP - 1);
         }
     }
 
@@ -412,7 +412,11 @@ impl<'a> EcDec<'a> {
         }
         self.rng = if ret { s } else { r - s };
         self.normalize();
-        if ret { 1 } else { 0 }
+        if ret {
+            1
+        } else {
+            0
+        }
     }
 
     fn dec_icdf(&mut self, icdf: &[u8], ftb: u32) -> usize {
@@ -839,7 +843,8 @@ fn interp_bits2pulses(
         if band_bits >= thresh[j].max(alloc_floor + (1 << BITRES)) {
             let stop = match ec {
                 EcCtx::Enc(e) => {
-                    let threshold = ((if j < prev { 7 } else { 9 } * band_width) << lm << BITRES) >> 4;
+                    let threshold =
+                        ((if j < prev { 7 } else { 9 } * band_width) << lm << BITRES) >> 4;
                     if band_bits > threshold {
                         e.enc_bit_logp(1, 1);
                         true
@@ -874,7 +879,10 @@ fn interp_bits2pulses(
         match ec {
             EcCtx::Enc(e) => {
                 *intensity = (*intensity).min(coded_bands).max(start);
-                e.enc_uint((*intensity - start) as u32, (coded_bands + 1 - start) as u32);
+                e.enc_uint(
+                    (*intensity - start) as u32,
+                    (coded_bands + 1 - start) as u32,
+                );
             }
             EcCtx::Dec(d) => {
                 *intensity = start + d.dec_uint((coded_bands + 1 - start) as u32) as usize;
@@ -919,7 +927,8 @@ fn interp_bits2pulses(
         if n > 1 {
             excess = (bits[j] - cap[j]).max(0);
             bits[j] -= excess;
-            let den = (c as i32) * n + i32::from(c == 2 && n > 2 && !*dual_stereo && j < *intensity);
+            let den =
+                (c as i32) * n + i32::from(c == 2 && n > 2 && !*dual_stereo && j < *intensity);
             let nc_log_n = den * (LOG_N400[j] + log_m);
             let mut offset = (nc_log_n >> 1) - den * FINE_OFFSET;
             if n == 2 {
@@ -983,7 +992,11 @@ fn compute_allocation(
 ) -> usize {
     total = total.max(0);
     let mut skip_start = start;
-    let skip_rsv = if total >= (1 << BITRES) { 1 << BITRES } else { 0 };
+    let skip_rsv = if total >= (1 << BITRES) {
+        1 << BITRES
+    } else {
+        0
+    };
     total -= skip_rsv;
 
     let mut intensity_rsv = 0i32;
@@ -994,7 +1007,11 @@ fn compute_allocation(
             intensity_rsv = 0;
         } else {
             total -= intensity_rsv;
-            dual_stereo_rsv = if total >= (1 << BITRES) { 1 << BITRES } else { 0 };
+            dual_stereo_rsv = if total >= (1 << BITRES) {
+                1 << BITRES
+            } else {
+                0
+            };
             total -= dual_stereo_rsv;
         }
     }
@@ -1026,7 +1043,8 @@ fn compute_allocation(
         let mid = (lo + hi) >> 1;
         for j in (start..end).rev() {
             let n = (EBANDS_5MS[j + 1] - EBANDS_5MS[j]) as i32;
-            let mut bitsj = ((c as i32) * n * BAND_ALLOCATION[mid as usize * NB_EBANDS + j] << lm) >> 2;
+            let mut bitsj =
+                ((c as i32) * n * BAND_ALLOCATION[mid as usize * NB_EBANDS + j] << lm) >> 2;
             if bitsj > 0 {
                 bitsj = (bitsj + trim_offset[j]).max(0);
             }
@@ -1299,9 +1317,8 @@ fn quant_energy_finalise(
                 let idx = i + ch * NB_EBANDS;
                 let q2 = i32::from(error[idx] >= 0.0);
                 enc.enc_bits(q2 as u32, 1);
-                let offset = (f64::from(q2) - 0.5)
-                    * f64::from(1i32 << (14 - fine_quant[i] - 1))
-                    / 16384.0;
+                let offset =
+                    (f64::from(q2) - 0.5) * f64::from(1i32 << (14 - fine_quant[i] - 1)) / 16384.0;
                 old_e_bands[idx] += offset;
                 bits_left -= 1;
             }
@@ -1331,9 +1348,8 @@ fn unquant_energy_finalise(
             for ch in 0..c {
                 let idx = i + ch * NB_EBANDS;
                 let q2 = dec.dec_bits(1) as i32;
-                let offset = (f64::from(q2) - 0.5)
-                    * f64::from(1i32 << (14 - fine_quant[i] - 1))
-                    / 16384.0;
+                let offset =
+                    (f64::from(q2) - 0.5) * f64::from(1i32 << (14 - fine_quant[i] - 1)) / 16384.0;
                 old_e_bands[idx] += offset;
                 bits_left -= 1;
             }
@@ -1396,8 +1412,7 @@ fn bitexact_log2tan(mut isin: i32, mut icos: i32) -> i32 {
     let ls = ec_ilog(isin as u32);
     icos <<= 15 - lc;
     isin <<= 15 - ls;
-    ((ls - lc) << 11)
-        + frac_mul16(isin, frac_mul16(isin, -2597) + 7932)
+    ((ls - lc) << 11) + frac_mul16(isin, frac_mul16(isin, -2597) + 7932)
         - frac_mul16(icos, frac_mul16(icos, -2597) + 7932)
 }
 
@@ -1503,7 +1518,15 @@ fn extract_collapse_mask(iy: &[i32], n: usize, b: usize) -> u32 {
     mask
 }
 
-fn alg_quant(x: &mut [f64], n: usize, k: usize, spread: i32, b: usize, enc: &mut EcEnc, gain: f64) -> u32 {
+fn alg_quant(
+    x: &mut [f64],
+    n: usize,
+    k: usize,
+    spread: i32,
+    b: usize,
+    enc: &mut EcEnc,
+    gain: f64,
+) -> u32 {
     exp_rotation(x, n, 1, b, k, spread);
     let mut signx = vec![1.0f64; n];
     let mut iy = vec![0i32; n];
@@ -1577,7 +1600,15 @@ fn alg_quant(x: &mut [f64], n: usize, k: usize, spread: i32, b: usize, enc: &mut
     extract_collapse_mask(&iy, n, b)
 }
 
-fn alg_unquant(x: &mut [f64], n: usize, k: usize, spread: i32, b: usize, dec: &mut EcDec<'_>, gain: f64) -> u32 {
+fn alg_unquant(
+    x: &mut [f64],
+    n: usize,
+    k: usize,
+    spread: i32,
+    b: usize,
+    dec: &mut EcDec<'_>,
+    gain: f64,
+) -> u32 {
     let mut iy = vec![0i32; n];
     decode_pulses(&mut iy, n, k, dec);
     let ryy: f64 = iy.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
@@ -1653,10 +1684,7 @@ fn intensity_stereo(x: &mut [f64], y: &[f64], band_e: &[f64], band_id: usize, n:
 }
 
 const ORDERY_TABLE: [usize; 30] = [
-    1, 0,
-    3, 0, 2, 1,
-    7, 0, 4, 3, 6, 1, 5, 2,
-    15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5,
+    1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5,
 ];
 
 fn deinterleave_hadamard(x: &mut [f64], n0: usize, stride: usize, hadamard: bool) {
@@ -1852,7 +1880,12 @@ fn quant_band(
 
     if split {
         let pulse_cap = LOG_N400[i] + lm * (1 << BITRES);
-        let offset = (pulse_cap >> 1) - if stereo && n == 2 { QTHETA_OFFSET_TWOPHASE } else { QTHETA_OFFSET };
+        let offset = (pulse_cap >> 1)
+            - if stereo && n == 2 {
+                QTHETA_OFFSET_TWOPHASE
+            } else {
+                QTHETA_OFFSET
+            };
         let mut qn = compute_qn(n, b, offset, pulse_cap, stereo);
         if stereo && i >= intensity {
             qn = 1;
@@ -1879,8 +1912,16 @@ fn quant_band(
                 match ec {
                     EcCtx::Enc(e) => {
                         let xu = itheta as u32;
-                        let fl = if xu <= x0 { p0 * xu } else { (xu - 1 - x0) + (x0 + 1) * p0 };
-                        let fh = if xu <= x0 { p0 * (xu + 1) } else { (xu - x0) + (x0 + 1) * p0 };
+                        let fl = if xu <= x0 {
+                            p0 * xu
+                        } else {
+                            (xu - 1 - x0) + (x0 + 1) * p0
+                        };
+                        let fh = if xu <= x0 {
+                            p0 * (xu + 1)
+                        } else {
+                            (xu - x0) + (x0 + 1) * p0
+                        };
                         e.encode(fl, fh, ft);
                     }
                     EcCtx::Dec(d) => {
@@ -1890,8 +1931,16 @@ fn quant_band(
                         } else {
                             x0 + 1 + (fs - (x0 + 1) * p0)
                         };
-                        let fl = if xu <= x0 { p0 * xu } else { (xu - 1 - x0) + (x0 + 1) * p0 };
-                        let fh = if xu <= x0 { p0 * (xu + 1) } else { (xu - x0) + (x0 + 1) * p0 };
+                        let fl = if xu <= x0 {
+                            p0 * xu
+                        } else {
+                            (xu - 1 - x0) + (x0 + 1) * p0
+                        };
+                        let fh = if xu <= x0 {
+                            p0 * (xu + 1)
+                        } else {
+                            (xu - x0) + (x0 + 1) * p0
+                        };
                         d.update(fl, fh, ft);
                         itheta = xu as i32;
                     }
@@ -2081,7 +2130,11 @@ fn quant_band(
             let mut sbits = b - mbits;
             *remaining_bits -= qalloc;
 
-            let next_lowband2 = if !stereo { lb_ref.map(|lb| &lb[n..]) } else { None };
+            let next_lowband2 = if !stereo {
+                lb_ref.map(|lb| &lb[n..])
+            } else {
+                None
+            };
             let next_level = if stereo { 0 } else { level + 1 };
             let cm_shift = if stereo { 0 } else { b0 >> 1 };
             let mid_gain = if stereo { 1.0 } else { gain * mid };
@@ -2192,7 +2245,11 @@ fn quant_band(
                 let (x_lo, x_hi) = x.split_at_mut(n);
                 cm = run_sub(x_lo, x_hi, None);
             } else {
-                let lb_out_pass = if stereo { lowband_out.as_deref_mut() } else { None };
+                let lb_out_pass = if stereo {
+                    lowband_out.as_deref_mut()
+                } else {
+                    None
+                };
                 cm = run_sub(x, y.as_deref_mut().unwrap(), lb_out_pass);
             }
         }
@@ -2223,7 +2280,11 @@ fn quant_band(
                 if let Some(lb) = lb_ref {
                     for j in 0..n {
                         *seed = celt_lcg_rand(*seed);
-                        let tmp = if (*seed & 0x8000) != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 };
+                        let tmp = if (*seed & 0x8000) != 0 {
+                            1.0 / 256.0
+                        } else {
+                            -1.0 / 256.0
+                        };
                         x[j] = lb[j] + tmp;
                     }
                     cm = fill;
@@ -2262,8 +2323,8 @@ fn quant_band(
             haar1(x, nb_cur, b_cur);
         }
         const BIT_DEINTERLEAVE: [u32; 16] = [
-            0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F,
-            0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF,
+            0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3,
+            0xFC, 0xFF,
         ];
         for k in 0..recombine {
             cm = BIT_DEINTERLEAVE[(cm & 0xF) as usize];
@@ -2323,7 +2384,9 @@ fn quant_all_bands(
         let mut remaining_bits = total_bits - tell - 1;
         let b = if i < coded_bands {
             let curr_balance = balance / 3.min((coded_bands - i) as i32);
-            (pulses[i] + curr_balance).min(remaining_bits + 1).clamp(0, 16383)
+            (pulses[i] + curr_balance)
+                .min(remaining_bits + 1)
+                .clamp(0, 16383)
         } else {
             0
         };
@@ -2338,8 +2401,8 @@ fn quant_all_bands(
         let (mut x_cm, mut y_cm);
 
         if lowband_offset != 0 && (spread != SPREAD_AGGRESSIVE || b_blocks > 1 || tf_change < 0) {
-            let eff = (m * EBANDS_5MS[start])
-                .max((m * EBANDS_5MS[lowband_offset]).saturating_sub(n));
+            let eff =
+                (m * EBANDS_5MS[start]).max((m * EBANDS_5MS[lowband_offset]).saturating_sub(n));
             effective_lowband = Some(eff);
             let mut fold_start = lowband_offset;
             while fold_start > 0 && m * EBANDS_5MS[fold_start - 1] > eff {
@@ -2967,7 +3030,15 @@ impl CeltStreamEncoder {
             )
         };
 
-        quant_fine_energy(0, NB_EBANDS, &mut self.old_band_e, &mut error, &fine_quant, &mut enc, c);
+        quant_fine_energy(
+            0,
+            NB_EBANDS,
+            &mut self.old_band_e,
+            &mut error,
+            &fine_quant,
+            &mut enc,
+            c,
+        );
 
         let mut collapse_masks = [0u8; 2 * NB_EBANDS];
         {
@@ -3120,7 +3191,8 @@ impl CeltStreamDecoder {
         if start_band == 0 && tell + 16 <= total_bits_i {
             if dec.dec_bit_logp(1) != 0 {
                 let octave = dec.dec_uint(6);
-                postfilter_pitch = ((16usize << octave) + dec.dec_bits(4 + octave) as usize).saturating_sub(1);
+                postfilter_pitch =
+                    ((16usize << octave) + dec.dec_bits(4 + octave) as usize).saturating_sub(1);
                 let qg = dec.dec_bits(3);
                 if dec.tell() + 2 <= total_bits_i {
                     postfilter_tapset = dec.dec_icdf(&TAPSET_ICDF, 2);
@@ -3140,7 +3212,15 @@ impl CeltStreamDecoder {
         let short_blocks = if is_transient { m } else { 0 };
 
         let intra_ener = tell + 3 <= total_bits_i && dec.dec_bit_logp(3) != 0;
-        unquant_coarse_energy(start_band, end_band, &mut self.old_band_e, intra_ener, &mut dec, c, lm);
+        unquant_coarse_energy(
+            start_band,
+            end_band,
+            &mut self.old_band_e,
+            intra_ener,
+            &mut dec,
+            c,
+            lm,
+        );
 
         // TF decode
         let mut tf_res = [0i32; NB_EBANDS];
@@ -3254,7 +3334,14 @@ impl CeltStreamDecoder {
             )
         };
 
-        unquant_fine_energy(start_band, end_band, &mut self.old_band_e, &fine_quant, &mut dec, c);
+        unquant_fine_energy(
+            start_band,
+            end_band,
+            &mut self.old_band_e,
+            &fine_quant,
+            &mut dec,
+            c,
+        );
 
         let mut x_norm = vec![0.0f64; c * n];
         let mut collapse_masks = [0u8; 2 * NB_EBANDS];
@@ -3609,7 +3696,11 @@ fn parse_opus_head(head: &[u8]) -> Result<OpusHead, String> {
     Ok(OpusHead {
         channels,
         pre_skip,
-        orig_sample_rate: if orig_sample_rate == 0 { 48_000 } else { orig_sample_rate },
+        orig_sample_rate: if orig_sample_rate == 0 {
+            48_000
+        } else {
+            orig_sample_rate
+        },
         output_gain,
         streams,
         coupled,
@@ -3628,13 +3719,15 @@ fn parse_opus_tags(tags: &[u8]) -> ([u8; 3], String) {
     if pos + 4 > tags.len() {
         return (language, name);
     }
-    let count = u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]]) as usize;
+    let count =
+        u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]]) as usize;
     pos += 4;
     for _ in 0..count {
         if pos + 4 > tags.len() {
             break;
         }
-        let clen = u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]]) as usize;
+        let clen =
+            u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]]) as usize;
         pos += 4;
         if pos + clen > tags.len() {
             break;
@@ -3737,7 +3830,10 @@ fn parse_opus_subpacket<'a>(
             let l2 = if self_delimited {
                 read_opus_frame_len(packet, pos)?
             } else {
-                packet.len().checked_sub(*pos + l1).ok_or("Opus code-2 frame truncated")?
+                packet
+                    .len()
+                    .checked_sub(*pos + l1)
+                    .ok_or("Opus code-2 frame truncated")?
             };
             if *pos + l1 + l2 > packet.len() {
                 return Err("Opus code-2 frames truncated".into());
@@ -3799,7 +3895,10 @@ fn parse_opus_subpacket<'a>(
                 let len = if self_delimited {
                     read_opus_frame_len(packet, pos)?
                 } else {
-                    let rem = packet.len().checked_sub(*pos + pad).ok_or("Opus code-3 padding overflow")?;
+                    let rem = packet
+                        .len()
+                        .checked_sub(*pos + pad)
+                        .ok_or("Opus code-3 padding overflow")?;
                     if rem % count != 0 {
                         return Err("Opus code-3 CBR length not divisible by frame count".into());
                     }
@@ -3871,11 +3970,7 @@ pub fn encode_opus_packets(
     let total_48k_frames = pcm48.len() / ch;
 
     // Total bytes per 20ms packet distributed across streams proportionally to channels
-    let min_kbps = if ch > 2 {
-        (8 * ch as u32).max(32)
-    } else {
-        32
-    };
+    let min_kbps = if ch > 2 { (8 * ch as u32).max(32) } else { 32 };
     let kbps = if bitrate_kbps == 0 {
         (64 * ch as u32).clamp(64, 320)
     } else if (min_kbps..=510).contains(&bitrate_kbps) {
@@ -4016,7 +4111,8 @@ pub fn decode_opus_packets(
             let out_ch = decoders[s].channels;
             let mut stream_pcm = Vec::new();
             for frame_bytes in sub.frames {
-                let decoded = decoders[s].decode_frame(frame_bytes, start_b, end_b, stream_ch, lm)?;
+                let decoded =
+                    decoders[s].decode_frame(frame_bytes, start_b, end_b, stream_ch, lm)?;
                 stream_pcm.extend_from_slice(&decoded);
             }
             let frames = stream_pcm.len() / out_ch;
@@ -4048,7 +4144,8 @@ pub fn decode_opus_packets(
                         0.0
                     }
                 };
-                pcm48[base + f * head.channels + out_c] = (f64::from(sample) * head.output_gain) as f32;
+                pcm48[base + f * head.channels + out_c] =
+                    (f64::from(sample) * head.output_gain) as f32;
             }
         }
     }
@@ -4200,7 +4297,9 @@ pub fn verify_ogg_opus(bytes: &[u8]) -> Result<(), String> {
         };
         if bos.len() >= 19 && &bos[..8] == b"OpusHead" {
             if s.packets.len() < 3 || !s.packets[1].starts_with(b"OpusTags") {
-                return Err("Ogg Opus verification failed: missing OpusTags or audio packets".into());
+                return Err(
+                    "Ogg Opus verification failed: missing OpusTags or audio packets".into(),
+                );
             }
             let track = decode_opus_stream(
                 &s.packets[0],
@@ -4311,14 +4410,14 @@ mod tests {
 
         // One page per 20 ms packet would write 500 audio pages for 10 s;
         // packed pages carry roughly a second of audio each.
-        let pages = bytes
-            .windows(5)
-            .filter(|w| w == b"OggS\0")
-            .count();
+        let pages = bytes.windows(5).filter(|w| w == b"OggS\0").count();
         assert!(pages < 40, "32 kbps Opus wrote {pages} OggS pages for 10 s");
 
         let actual_kbps = bytes.len() as f64 * 8.0 / 10.0 / 1000.0;
-        eprintln!("measured: {pages} pages, {actual_kbps:.2} kbps, {} bytes", bytes.len());
+        eprintln!(
+            "measured: {pages} pages, {actual_kbps:.2} kbps, {} bytes",
+            bytes.len()
+        );
         assert!(
             actual_kbps < 38.4,
             "32 kbps Opus request produced {actual_kbps} kbps"

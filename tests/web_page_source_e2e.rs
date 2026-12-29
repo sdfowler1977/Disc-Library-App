@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use disc_library::settings_registry::{SettingValue, SettingsRegistry};
 use disc_library::web_page::{
-    self, WebPageRequest, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, DOCUMENT_FORMAT,
-    OPERATION, SOURCE_KIND,
+    self, WebPageRequest, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, DOCUMENT_FORMAT, OPERATION,
+    SOURCE_KIND,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -166,7 +166,9 @@ fn the_status_action_reports_the_source_surface() {
             .is_some_and(|text| text.contains("javascript"))),
         "the report names in-house javascript execution as supported"
     );
-    let unsupported = status["unsupported"].as_array().expect("an unsupported list");
+    let unsupported = status["unsupported"]
+        .as_array()
+        .expect("an unsupported list");
     assert!(
         !unsupported.is_empty(),
         "the report still names genuinely unsupported surfaces"
@@ -204,7 +206,10 @@ fn a_local_document_renders_its_colours() {
     // The red canvas stands behind the box and fills the rest.
     assert_eq!(rendered.pixel(60, 60), [0, 0, 255, 255]);
     // The layout produced the body box and the panel box.
-    assert!(rendered.document.boxes >= 2, "the layout produced real boxes");
+    assert!(
+        rendered.document.boxes >= 2,
+        "the layout produced real boxes"
+    );
 
     // The operation reports the same page with its counts.
     let report = web_page::operation(&json!({
@@ -231,7 +236,10 @@ fn a_local_document_renders_its_colours() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the operation writes its pixmap");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let header = String::from_utf8(pixmap[..13].to_vec()).expect("the header is text");
     assert!(header.starts_with("P6\n64 64\n"), "{header}");
@@ -302,7 +310,10 @@ fn custom_css_overrides_the_page() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the styled render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     // The pixmap is red, green, blue per pixel after its header.
     let pixels = &pixmap[13..];
@@ -343,12 +354,19 @@ fn an_image_url_renders_as_a_picture() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the picture render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let pixels = &pixmap[13..];
-    let pixel = |x: u32, y: u32| [pixels[(y * 64 + x) as usize * 3],
-        pixels[(y * 64 + x) as usize * 3 + 1],
-        pixels[(y * 64 + x) as usize * 3 + 2]];
+    let pixel = |x: u32, y: u32| {
+        [
+            pixels[(y * 64 + x) as usize * 3],
+            pixels[(y * 64 + x) as usize * 3 + 1],
+            pixels[(y * 64 + x) as usize * 3 + 2],
+        ]
+    };
     // The top-left quadrant of the surface holds the red source pixel, the
     // bottom-right quadrant the white one.
     assert_eq!(pixel(16, 16), [255, 0, 0]);
@@ -449,7 +467,10 @@ fn the_refresh_re_reads_the_document() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the second render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let pixels = &pixmap[13..];
     // The canvas is now blue: 0, 0, 255 in red, green, blue order.
@@ -494,13 +515,8 @@ fn a_scene_layer_builds_its_request_from_settings() {
         "height": 240,
         "fps": 60
     });
-    let request = web_page::scene_source_request(
-        &described.to_string(),
-        64,
-        64,
-        Some(&registry),
-    )
-    .expect("the described request is built");
+    let request = web_page::scene_source_request(&described.to_string(), 64, 64, Some(&registry))
+        .expect("the described request is built");
     assert_eq!(request.width, 320);
     assert_eq!(request.height, 240);
     assert_eq!(request.fps, 60);
@@ -562,13 +578,13 @@ fn invalid_requests_are_refused() {
     assert!(error.contains("refresh"), "{error}");
 
     // A request that is not an object at all.
-    let error = web_page::operation(&json!("a bare string"))
-        .expect_err("a non-object request is refused");
+    let error =
+        web_page::operation(&json!("a bare string")).expect_err("a non-object request is refused");
     assert!(error.contains("JSON object"), "{error}");
 
     // An action that is not text.
-    let error = web_page::operation(&json!({"action": 7}))
-        .expect_err("a numeric action is refused");
+    let error =
+        web_page::operation(&json!({"action": 7})).expect_err("a numeric action is refused");
     assert!(error.contains("text"), "{error}");
 }
 
@@ -591,9 +607,18 @@ fn the_settings_registry_holds_validated_web_page_settings() {
     // Every control the source names is a real setting with a built-in
     // default and a reader.
     for (key, expected) in [
-        ("web_page.width", SettingValue::Int(i128::from(DEFAULT_WIDTH as i64))),
-        ("web_page.height", SettingValue::Int(i128::from(DEFAULT_HEIGHT as i64))),
-        ("web_page.fps", SettingValue::Int(i128::from(DEFAULT_FPS as i64))),
+        (
+            "web_page.width",
+            SettingValue::Int(i128::from(DEFAULT_WIDTH as i64)),
+        ),
+        (
+            "web_page.height",
+            SettingValue::Int(i128::from(DEFAULT_HEIGHT as i64)),
+        ),
+        (
+            "web_page.fps",
+            SettingValue::Int(i128::from(DEFAULT_FPS as i64)),
+        ),
         ("web_page.refresh_ms", SettingValue::Int(0)),
         ("web_page.transparent", SettingValue::Bool(true)),
     ] {
@@ -605,7 +630,10 @@ fn the_settings_registry_holds_validated_web_page_settings() {
             .get_with_origin(key)
             .unwrap_or_else(|error| panic!("{key}: {error}"));
         assert_eq!(value, expected, "{key}");
-        assert_eq!(origin, disc_library::settings_registry::Origin::BuiltInDefault);
+        assert_eq!(
+            origin,
+            disc_library::settings_registry::Origin::BuiltInDefault
+        );
     }
     assert!(registry.descriptor("web_page.url").is_some());
     assert!(registry.descriptor("web_page.css").is_some());
@@ -631,7 +659,10 @@ fn the_settings_registry_holds_validated_web_page_settings() {
         .get_with_origin("web_page.width")
         .expect("the saved width is read");
     assert_eq!(value, SettingValue::Int(1920));
-    assert_eq!(origin, disc_library::settings_registry::Origin::UserOverride);
+    assert_eq!(
+        origin,
+        disc_library::settings_registry::Origin::UserOverride
+    );
 
     // An invalid value is refused by the registry, not by the operation.
     let error = registry
@@ -672,7 +703,10 @@ fn the_widget_declaration_carries_the_web_page_control() {
         .iter()
         .map(|value| value.as_str().expect("an action name"))
         .collect();
-    assert_eq!(actions, ["status", "negotiate", "migrate", "inspect", "render"]);
+    assert_eq!(
+        actions,
+        ["status", "negotiate", "migrate", "inspect", "render"]
+    );
     let fields: Vec<&str> = control["fields"]
         .as_array()
         .expect("a field list")
@@ -704,7 +738,10 @@ fn the_widget_declaration_carries_the_web_page_control() {
     map.remove("content_digest");
     let compact = serde_json::to_string(&document).expect("the document is compacted");
     let digest = format!("sha256:{:x}", Sha256::digest(compact.as_bytes()));
-    assert_eq!(declared, digest, "the declared digest covers the shipped document");
+    assert_eq!(
+        declared, digest,
+        "the declared digest covers the shipped document"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -764,10 +801,10 @@ impl Server {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-            .to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server accepts a connection");
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts a connection");
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("the read timeout is set");
@@ -781,7 +818,9 @@ impl Server {
         )
         .expect("the request is written");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("the response is read");
+        stream
+            .read_to_string(&mut response)
+            .expect("the response is read");
         let (_, json_body) = response
             .split_once("\r\n\r\n")
             .unwrap_or_else(|| panic!("the server sent no HTTP separator: {response}"));
@@ -791,7 +830,10 @@ impl Server {
 
     fn tool_call(&self, tool: &str, input: Value) -> Value {
         let result = self
-            .rpc("tools/call", json!({"name": tool, "arguments": {"input": input}}))
+            .rpc(
+                "tools/call",
+                json!({"name": tool, "arguments": {"input": input}}),
+            )
             .get("result")
             .cloned()
             .expect("a tool result");
@@ -867,11 +909,7 @@ fn the_cli_draws_the_page_and_writes_its_pixmap() {
     });
     let run = run_cli(
         &home,
-        &[
-            "--web-page",
-            "render",
-            &action_request.to_string(),
-        ],
+        &["--web-page", "render", &action_request.to_string()],
     );
     assert!(
         run.status.success(),
@@ -883,13 +921,15 @@ fn the_cli_draws_the_page_and_writes_its_pixmap() {
     assert_eq!(action["action"], "render");
     assert_eq!(action["width"], 64);
     let action_pixmap = std::fs::read(&action_output).expect("the action pixmap");
-    assert_eq!(action_pixmap, cli_pixmap, "the action form draws the same page");
+    assert_eq!(
+        action_pixmap, cli_pixmap,
+        "the action form draws the same page"
+    );
 
     // The status action needs no document.
     let run = run_cli(&home, &["--web-page", "{\"action\":\"status\"}"]);
     assert!(run.status.success());
-    let status: Value =
-        serde_json::from_slice(&run.stdout).expect("the status answers with JSON");
+    let status: Value = serde_json::from_slice(&run.stdout).expect("the status answers with JSON");
     assert_eq!(status["format"], DOCUMENT_FORMAT);
 }
 
@@ -908,7 +948,10 @@ fn the_cli_refuses_invalid_input_with_a_nonzero_exit() {
     // A field the operation does not carry.
     let run = run_cli(
         &home,
-        &["--web-page", "{\"action\":\"render\",\"url\":\"x\",\"nonsense\":1}"],
+        &[
+            "--web-page",
+            "{\"action\":\"render\",\"url\":\"x\",\"nonsense\":1}",
+        ],
     );
     assert_eq!(run.status.code(), Some(1), "an unknown field fails");
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -926,7 +969,10 @@ fn the_cli_refuses_invalid_input_with_a_nonzero_exit() {
     // A document that is not there.
     let run = run_cli(
         &home,
-        &["--web-page", "{\"action\":\"render\",\"url\":\"/nowhere/x.html\"}"],
+        &[
+            "--web-page",
+            "{\"action\":\"render\",\"url\":\"/nowhere/x.html\"}",
+        ],
     );
     assert_eq!(run.status.code(), Some(1), "a missing document fails");
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -941,11 +987,8 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
     std::fs::create_dir_all(&home).expect("the home is created");
     // The settings file carries the MCP switch on its tenth line, exactly as
     // the saved settings of a running studio do.
-    std::fs::write(
-        home.join("settings"),
-        "\n\n\n\n\n\n\n\n\ntrue\n",
-    )
-    .expect("the settings file is written");
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n")
+        .expect("the settings file is written");
     let url = page.to_str().expect("the path is text");
 
     let port = pick_port();
@@ -1015,10 +1058,16 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
         serde_json::from_slice(&run.stdout).expect("the command line answers with JSON");
     let mut served_compared = Value::Object(served.clone());
     served_compared["written"] = cli["written"].clone();
-    assert_eq!(served_compared, cli, "the served and command line reports agree");
+    assert_eq!(
+        served_compared, cli,
+        "the served and command line reports agree"
+    );
     let rpc_pixmap = std::fs::read(&rpc_output).expect("the served pixmap");
     let cli_pixmap = std::fs::read(&cli_output).expect("the command line pixmap");
-    assert_eq!(rpc_pixmap, cli_pixmap, "the served and command line pixmaps agree");
+    assert_eq!(
+        rpc_pixmap, cli_pixmap,
+        "the served and command line pixmaps agree"
+    );
 
     drop(server);
 }
@@ -1026,9 +1075,11 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
 fn exclusive_output_and_resource_isolation() {
     let dir = scratch_dir("publication");
     let page = write_page(&dir);
-    let export = |path: &Path| web_page::operation(&json!({
-        "action":"render","url":page,"width":8,"height":8,"output":path
-    }));
+    let export = |path: &Path| {
+        web_page::operation(&json!({
+            "action":"render","url":page,"width":8,"height":8,"output":path
+        }))
+    };
     let target = dir.join("existing");
     std::fs::write(&target, b"original").unwrap();
     assert!(export(&target).is_err());
@@ -1044,8 +1095,12 @@ fn exclusive_output_and_resource_isolation() {
     }
     assert_eq!(std::fs::read(target).unwrap(), b"original");
     let bmp = write_bmp(&dir);
-    let url = format!("data:text/html,<body><img src='file://{}'></body>", bmp.display());
-    let report = web_page::operation(&json!({"action":"inspect","url":url,"width":8,"height":8})).unwrap();
+    let url = format!(
+        "data:text/html,<body><img src='file://{}'></body>",
+        bmp.display()
+    );
+    let report =
+        web_page::operation(&json!({"action":"inspect","url":url,"width":8,"height":8})).unwrap();
     assert_eq!(report["pictures"][0]["decoded"], false);
     export(&dir.join("safe.ppm")).unwrap();
 }
@@ -1053,11 +1108,21 @@ fn exclusive_output_and_resource_isolation() {
 #[test]
 fn saved_large_page_settings_build_a_scene() {
     let mut registry = SettingsRegistry::new();
-    for (name,n) in [("width",99999),("height",4321),("fps",999),("refresh_ms",86400001)] {
-        registry.set_user(&format!("web_page.{name}"), SettingValue::Int(n)).unwrap();
+    for (name, n) in [
+        ("width", 99999),
+        ("height", 4321),
+        ("fps", 999),
+        ("refresh_ms", 86400001),
+    ] {
+        registry
+            .set_user(&format!("web_page.{name}"), SettingValue::Int(n))
+            .unwrap();
     }
-    let r = web_page::scene_source_request("page.html",1,1,Some(&registry)).unwrap();
-    assert_eq!((r.width,r.height,r.fps,r.refresh_ms),(99999,4321,999,86400001));
+    let r = web_page::scene_source_request("page.html", 1, 1, Some(&registry)).unwrap();
+    assert_eq!(
+        (r.width, r.height, r.fps, r.refresh_ms),
+        (99999, 4321, 999, 86400001)
+    );
 }
 
 #[test]
@@ -1091,7 +1156,11 @@ fn local_document_resources_are_isolated_to_document_directory() {
 
     let inside_bmp = write_bmp(&sub_dir);
     let outside_bmp = write_bmp(&outside_dir);
-    std::fs::write(outside_dir.join("secret.css"), "html, body { background: #0000ff; }").unwrap();
+    std::fs::write(
+        outside_dir.join("secret.css"),
+        "html, body { background: #0000ff; }",
+    )
+    .unwrap();
 
     // 1. Subdirectory resource inside document directory decodes cleanly.
     let ok_page = doc_dir.join("ok.html");
@@ -1135,13 +1204,27 @@ fn local_document_resources_are_isolated_to_document_directory() {
     .unwrap();
     let pictures = report["pictures"].as_array().unwrap();
     assert_eq!(pictures.len(), 4, "{pictures:?}");
-    assert_eq!(pictures[0]["decoded"], false, "parent traversal must be blocked: {pictures:?}");
-    assert_eq!(pictures[1]["decoded"], false, "absolute path outside doc dir must be blocked: {pictures:?}");
-    assert_eq!(pictures[2]["decoded"], false, "file:// URL outside doc dir must be blocked: {pictures:?}");
-    assert_eq!(pictures[3]["decoded"], true, "file:// URL inside doc dir must succeed: {pictures:?}");
+    assert_eq!(
+        pictures[0]["decoded"], false,
+        "parent traversal must be blocked: {pictures:?}"
+    );
+    assert_eq!(
+        pictures[1]["decoded"], false,
+        "absolute path outside doc dir must be blocked: {pictures:?}"
+    );
+    assert_eq!(
+        pictures[2]["decoded"], false,
+        "file:// URL outside doc dir must be blocked: {pictures:?}"
+    );
+    assert_eq!(
+        pictures[3]["decoded"], true,
+        "file:// URL inside doc dir must succeed: {pictures:?}"
+    );
     let warnings = report["warnings"].as_array().unwrap();
     assert!(
-        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("secret.css") && s.contains("Blocked"))),
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("secret.css") && s.contains("Blocked"))),
         "parent traversal stylesheet must be blocked: {warnings:?}"
     );
 
@@ -1166,8 +1249,14 @@ fn local_document_resources_are_isolated_to_document_directory() {
         .unwrap();
         let sym_pics = sym_report["pictures"].as_array().unwrap();
         assert_eq!(sym_pics.len(), 2);
-        assert_eq!(sym_pics[0]["decoded"], false, "file symlink escape must be blocked: {sym_pics:?}");
-        assert_eq!(sym_pics[1]["decoded"], false, "dir symlink escape must be blocked: {sym_pics:?}");
+        assert_eq!(
+            sym_pics[0]["decoded"], false,
+            "file symlink escape must be blocked: {sym_pics:?}"
+        );
+        assert_eq!(
+            sym_pics[1]["decoded"], false,
+            "dir symlink escape must be blocked: {sym_pics:?}"
+        );
     }
 }
 
@@ -1343,10 +1432,22 @@ fn resource_limits_are_configurable_across_settings_cli_rpc_and_yolo_uncapped() 
     let std_status = server.tool_call("web_page", json!({"action": "status"}));
     assert_eq!(std_status["isError"], false, "{std_status}");
     assert_eq!(std_status["structuredContent"]["resource_mode"], "standard");
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_http_bytes"], 1048576);
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["fetch_timeout_ms"], 25000);
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_input_bytes"], 16);
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_refreshes"], 2);
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_http_bytes"],
+        1048576
+    );
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["fetch_timeout_ms"],
+        25000
+    );
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_input_bytes"],
+        16
+    );
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_refreshes"],
+        2
+    );
 
     let blocked_in_std = server.tool_call(
         "web_page",
@@ -1395,15 +1496,13 @@ fn baseline_jpeg_8x8(r: u8, g: u8, b: u8) -> Vec<u8> {
     let dc_vals = [y.round() as i32, cb.round() as i32, cr.round() as i32];
 
     let mut out = vec![0xff, 0xd8]; // SOI
-    // DQT table 0: all 8s
+                                    // DQT table 0: all 8s
     out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
     out.extend_from_slice(&[8u8; 64]);
     // SOF0: 8-bit, 8x8, 3 components (4:4:4)
     out.extend_from_slice(&[
-        0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
-        0x01, 0x11, 0x00,
-        0x02, 0x11, 0x00,
-        0x03, 0x11, 0x00,
+        0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11,
+        0x00, 0x03, 0x11, 0x00,
     ]);
     // DHT DC table 0: symbols 0..=8 with fixed 4-bit codes
     out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x1c, 0x00]);
@@ -1419,9 +1518,7 @@ fn baseline_jpeg_8x8(r: u8, g: u8, b: u8) -> Vec<u8> {
     out.push(0x00);
     // SOS
     out.extend_from_slice(&[
-        0xff, 0xda, 0x00, 0x0c, 0x03,
-        0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
-        0x00, 0x3f, 0x00,
+        0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
     ]);
     // Bit-pack the 3 DC values + AC EOB
     let mut bit_buf = 0u32;
@@ -1443,7 +1540,11 @@ fn baseline_jpeg_8x8(r: u8, g: u8, b: u8) -> Vec<u8> {
     };
     for &dc in &dc_vals {
         let abs = dc.unsigned_abs();
-        let cat = if abs == 0 { 0u8 } else { (32 - abs.leading_zeros()) as u8 };
+        let cat = if abs == 0 {
+            0u8
+        } else {
+            (32 - abs.leading_zeros()) as u8
+        };
         push_bits(u32::from(cat), 4, &mut out);
         if cat > 0 {
             let enc = if dc > 0 {
@@ -1478,7 +1579,7 @@ fn gif89a_2x2_transparent() -> Vec<u8> {
     out.push(0x91); // GCT flag=1, color res=1, size=2^(1+1)=4 entries
     out.push(0); // bg
     out.push(0); // aspect
-    // Global color table (4 entries): 0=red, 1=green, 2=blue, 3=transparent key
+                 // Global color table (4 entries): 0=red, 1=green, 2=blue, 3=transparent key
     out.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
     // Graphic Control Extension: transparent index = 3
     out.extend_from_slice(&[0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x03, 0x00]);
@@ -1531,7 +1632,7 @@ fn webp_vp8l_2x2_solid(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
     push(0, 1); // no transforms
     push(0, 1); // no color cache
     push(0, 1); // no meta prefix
-    // 5 simple 1-symbol Huffman trees: green, red, blue, alpha, dist
+                // 5 simple 1-symbol Huffman trees: green, red, blue, alpha, dist
     for sym in [u32::from(g), u32::from(r), u32::from(b), u32::from(a), 0u32] {
         push(1, 1); // simple
         push(0, 1); // 1 symbol
@@ -1608,7 +1709,9 @@ fn write_green_h264_mp4(path: &Path) {
     )
     .expect("MP4 writer opens");
     writer.set_video_config(avcc);
-    writer.write_video_sample(&frame.avcc_sample, true).expect("write video sample");
+    writer
+        .write_video_sample(&frame.avcc_sample, true)
+        .expect("write video sample");
     writer.finish().expect("finish MP4");
 }
 
@@ -1629,7 +1732,10 @@ fn decodes_and_renders_jpeg_gif_webp_and_svg_pictures() {
     .expect("JPEG bare picture renders");
     assert_eq!(jpg_page.document.kind, "picture");
     let px = jpg_page.pixel(8, 8); // BGRA
-    assert!(px[2] > 180 && px[1] < 100 && px[0] < 60 && px[3] == 255, "JPEG pixel={px:?}");
+    assert!(
+        px[2] > 180 && px[1] < 100 && px[0] < 60 && px[3] == 255,
+        "JPEG pixel={px:?}"
+    );
 
     // 2. GIF89a with transparency
     let gif_path = dir.join("badge.gif");
@@ -1672,7 +1778,10 @@ fn decodes_and_renders_jpeg_gif_webp_and_svg_pictures() {
     })
     .expect("WebP VP8 renders");
     let vp8_px = vp8_page.pixel(8, 8);
-    assert!(vp8_px[0] > 180 && vp8_px[2] < 80 && vp8_px[3] == 255, "VP8 blue pixel={vp8_px:?}");
+    assert!(
+        vp8_px[0] > 180 && vp8_px[2] < 80 && vp8_px[3] == 255,
+        "VP8 blue pixel={vp8_px:?}"
+    );
 
     // 5. Standalone SVG picture + inline <svg> element inside HTML
     let svg_path = dir.join("vector.svg");
@@ -1894,11 +2003,21 @@ fn renders_video_frames_audio_waveforms_and_modern_css_features() {
 
     // 1. Real decoded H.264 MP4 green video frame at x=0..32
     let vid_px = rendered.pixel(16, 16);
-    assert!(vid_px[1] > 180 && vid_px[2] < 80 && vid_px[0] < 80 && vid_px[3] == 255, "video frame px={vid_px:?}");
+    assert!(
+        vid_px[1] > 180 && vid_px[2] < 80 && vid_px[0] < 80 && vid_px[3] == 255,
+        "video frame px={vid_px:?}"
+    );
     // 2. Real audio waveform rendered at x=32..64 AND real audio carried to mixer
     let aud_px = rendered.pixel(48, 16);
-    assert_ne!(aud_px, [0, 0, 0, 255], "audio controls must render waveform frame");
-    assert!(rendered.audio.is_some(), "audio stream must still carry to studio mixer");
+    assert_ne!(
+        aud_px,
+        [0, 0, 0, 255],
+        "audio controls must render waveform frame"
+    );
+    assert!(
+        rendered.audio.is_some(),
+        "audio stream must still carry to studio mixer"
+    );
     // 3. @import + CSS custom property var(--accent) magenta at x=64..96
     assert_eq!(rendered.pixel(80, 16), [255, 0, 255, 255]);
     // 4. @supports (display: grid) yellow (not overridden by unsupported rule) at x=96..128
@@ -1966,7 +2085,10 @@ fn shared_scheduler_max_workers_is_configurable_across_settings_cli_and_rpc() {
     );
     assert_eq!(set_w["result"]["isError"], false, "{set_w}");
     let std_status = server.tool_call("web_page", json!({"action": "status"}));
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_workers"], 3);
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_workers"],
+        3
+    );
     assert!(std_status["structuredContent"]["scheduler"]["completed_jobs"].is_u64());
 
     let perf = server.rpc(
@@ -2016,7 +2138,10 @@ fn mcp_source_switch_web_page_requires_url_and_isolates_failure() {
 
     let switch = |args: Value| -> Value {
         server
-            .rpc("tools/call", json!({"name": "source_switch", "arguments": args}))
+            .rpc(
+                "tools/call",
+                json!({"name": "source_switch", "arguments": args}),
+            )
             .get("result")
             .cloned()
             .expect("source_switch result")
@@ -2171,7 +2296,10 @@ fn javascript_updates_dom_styles_classes_and_renders_deterministically() {
     // 2. Deterministic output: repeated render produces byte-for-byte identical pixels & logs.
     let rendered_again = web_page::render(&req).expect("second render succeeds");
     assert_eq!(rendered.bgra, rendered_again.bgra);
-    assert_eq!(rendered.document.console_logs, rendered_again.document.console_logs);
+    assert_eq!(
+        rendered.document.console_logs,
+        rendered_again.document.console_logs
+    );
 
     // 3. Disabling javascript preserves static rendering cleanly.
     let static_req = WebPageRequest {
@@ -2469,9 +2597,9 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
     );
     let loop_json: Value = serde_json::from_slice(&loop_run.stdout).unwrap();
     assert!(
-        loop_json["script_errors"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|e| e.as_str().is_some_and(|s| s.contains("operation limit")))),
+        loop_json["script_errors"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("operation limit")))),
         "expected operation limit error: {loop_json}"
     );
 
@@ -2500,7 +2628,10 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
     );
     assert_eq!(set_ops["result"]["isError"], false, "{set_ops}");
     let std_status = server.tool_call("web_page", json!({"action": "status"}));
-    assert_eq!(std_status["structuredContent"]["effective_limits"]["max_js_ops"], 12345);
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_js_ops"],
+        12345
+    );
 
     let yolo = server.rpc(
         "tools/call",
@@ -2511,14 +2642,16 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
     assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_ops"].is_null());
     assert!(yolo_status["structuredContent"]["effective_limits"]["js_timeout_ms"].is_null());
     assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_string_bytes"].is_null());
-    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null());
+    assert!(
+        yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null()
+    );
 
     drop(server);
 }
 
 #[test]
-fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_never_silently_truncate()
-{
+fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_never_silently_truncate(
+) {
     let dir = scratch_dir("js-string-iterable-limits");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -2574,9 +2707,16 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
                 .to_string(),
             ],
         );
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let body: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(body["title"], "100001", "unexpected output for {page:?}: {body}");
+        assert_eq!(
+            body["title"], "100001",
+            "unexpected output for {page:?}: {body}"
+        );
         assert_eq!(body["script_errors"], json!([]), "{body}");
     }
 
@@ -2604,12 +2744,15 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
         "must not silently truncate repeat output: {capped_repeat_json}"
     );
     assert!(
-        capped_repeat_json["script_errors"].as_array().is_some_and(|arr| {
-            arr.iter().any(|e| {
-                e.as_str()
-                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
-            })
-        }),
+        capped_repeat_json["script_errors"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str().is_some_and(|s| {
+                        s.contains("RangeError") && s.contains("max_js_string_bytes")
+                    })
+                })
+            }),
         "expected scoped RangeError for repeat: {capped_repeat_json}"
     );
 
@@ -2636,12 +2779,15 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
         "must not silently truncate iterable output: {capped_iterable_json}"
     );
     assert!(
-        capped_iterable_json["script_errors"].as_array().is_some_and(|arr| {
-            arr.iter().any(|e| {
-                e.as_str()
-                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_iterable_items"))
-            })
-        }),
+        capped_iterable_json["script_errors"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str().is_some_and(|s| {
+                        s.contains("RangeError") && s.contains("max_js_iterable_items")
+                    })
+                })
+            }),
         "expected scoped RangeError for iterable: {capped_iterable_json}"
     );
 
@@ -2658,7 +2804,11 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
             .to_string(),
         ],
     );
-    assert!(caught.status.success(), "{}", String::from_utf8_lossy(&caught.stderr));
+    assert!(
+        caught.status.success(),
+        "{}",
+        String::from_utf8_lossy(&caught.stderr)
+    );
     let caught_json: Value = serde_json::from_slice(&caught.stdout).unwrap();
     assert!(
         caught_json["title"]
@@ -2720,8 +2870,9 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
         std_iter["structuredContent"]["script_errors"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|e| {
-                e.as_str()
-                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_iterable_items"))
+                e.as_str().is_some_and(|s| {
+                    s.contains("RangeError") && s.contains("max_js_iterable_items")
+                })
             })),
         "{std_iter}"
     );
@@ -2735,7 +2886,9 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
 
     let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
     assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_string_bytes"].is_null());
-    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null());
+    assert!(
+        yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null()
+    );
 
     // Outputs exceeding both the old 100,000 clamp and the saved 50,000 Standard settings succeed in YOLO.
     let yolo_ok = server.tool_call(
@@ -2913,7 +3066,7 @@ fn build_real_solid_square_ttf() -> Vec<u8> {
     glyph1.extend_from_slice(&900i16.to_be_bytes()); // yMax
     glyph1.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3 (4 points)
     glyph1.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
-    // Flags: all 4 points on-curve (0x01), signed 16-bit deltas (no short flags)
+                                                   // Flags: all 4 points on-curve (0x01), signed 16-bit deltas (no short flags)
     glyph1.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
     // x deltas: 0, +900, 0, -900
     for dx in [0i16, 900, 0, -900] {
@@ -3295,10 +3448,7 @@ fn feature_contract_negotiation_and_persisted_source_migration_work_over_mcp_and
         msc["canonical_descriptor"]["schema"],
         "web-page.document.current"
     );
-    assert_eq!(
-        msc["canonical_descriptor"]["url"],
-        page.to_str().unwrap()
-    );
+    assert_eq!(msc["canonical_descriptor"]["url"], page.to_str().unwrap());
     assert_eq!(msc["canonical_descriptor"]["fps"], 24);
     assert_eq!(msc["canonical_descriptor"]["refresh_ms"], 250);
     assert_eq!(msc["canonical_descriptor"]["transparent"], false);

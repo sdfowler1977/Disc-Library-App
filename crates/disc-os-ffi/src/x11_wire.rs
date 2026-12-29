@@ -615,7 +615,13 @@ pub fn encode_open_font(fid: u32, name: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn encode_create_pixmap(depth: u8, pid: u32, drawable: u32, width: u16, height: u16) -> Vec<u8> {
+pub fn encode_create_pixmap(
+    depth: u8,
+    pid: u32,
+    drawable: u32,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
     out.push(53); // CreatePixmap
     out.push(depth);
@@ -895,7 +901,11 @@ impl KeyboardMap {
         let base = self.keysyms[idx];
         let shifted = if self.keysyms_per_keycode > 1 {
             let s = self.keysyms[idx + 1];
-            if s != 0 { s } else { base }
+            if s != 0 {
+                s
+            } else {
+                base
+            }
         } else {
             base
         };
@@ -931,10 +941,10 @@ impl KeyboardMap {
 pub fn keysym_to_bytes(keysym: u32, state: u32) -> Vec<u8> {
     let ctrl = (state & 4) != 0;
     match keysym {
-        0xff08 => vec![8],      // BackSpace
-        0xff09 => vec![b'\t'],  // Tab
+        0xff08 => vec![8],              // BackSpace
+        0xff09 => vec![b'\t'],          // Tab
         0xff0d | 0xff8d => vec![b'\r'], // Return
-        0xff1b => vec![0x1b],   // Escape
+        0xff1b => vec![0x1b],           // Escape
         0x0020..=0x007e => {
             let b = keysym as u8;
             if ctrl {
@@ -1086,9 +1096,8 @@ pub fn wire_event_to_xevent(raw: &[u8; 32], display_ptr: P) -> [i64; 24] {
                     std::mem::size_of::<WireXConfigureEvent>(),
                 )
             };
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), src.len())
-            };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), src.len()) };
             dst.copy_from_slice(src);
         }
         33 => {
@@ -1117,9 +1126,8 @@ pub fn wire_event_to_xevent(raw: &[u8; 32], display_ptr: P) -> [i64; 24] {
                     std::mem::size_of::<WireXClientMessageEvent>(),
                 )
             };
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), src.len())
-            };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), src.len()) };
             dst.copy_from_slice(src);
         }
         _ => {
@@ -1184,7 +1192,10 @@ mod tests {
         push_str(&mut raw, b"workstation");
         push_str(&mut raw, b"0");
         push_str(&mut raw, b"MIT-MAGIC-COOKIE-1");
-        push_str(&mut raw, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        push_str(
+            &mut raw,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        );
 
         let (name, cookie) = parse_xauthority(&raw, "0", Some("workstation")).unwrap();
         assert_eq!(name, b"MIT-MAGIC-COOKIE-1");
@@ -1292,7 +1303,7 @@ mod tests {
         extra.extend_from_slice(&1080u16.to_le_bytes());
         extra.extend_from_slice(&[0u8; 8]); // mm
         extra.extend_from_slice(&77u32.to_le_bytes()); // output id
-        // Monitor 2: secondary at negative X (-1280, 0, 1280x720)
+                                                       // Monitor 2: secondary at negative X (-1280, 0, 1280x720)
         extra.extend_from_slice(&43u32.to_le_bytes());
         extra.extend_from_slice(&[0, 1]);
         extra.extend_from_slice(&1u16.to_le_bytes());
@@ -1307,6 +1318,9 @@ mod tests {
         assert_eq!(mons.len(), 2);
         assert!(mons[0].primary);
         assert_eq!((mons[0].x, mons[0].width, mons[0].height), (0, 1920, 1080));
-        assert_eq!((mons[1].x, mons[1].width, mons[1].height), (-1280, 1280, 720));
+        assert_eq!(
+            (mons[1].x, mons[1].width, mons[1].height),
+            (-1280, 1280, 720)
+        );
     }
 }

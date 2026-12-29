@@ -168,7 +168,10 @@ mod imp {
     /// is never mistaken for a zero-length one.
     pub fn drive_capacity(path: &Path) -> io::Result<u64> {
         let letter = drive_letter(path).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "drive path has no drive letter")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "drive path has no drive letter",
+            )
         })?;
         let dev = format!(r"\\.\{letter}:");
         let w = wide(OsStr::new(&dev));
@@ -319,7 +322,8 @@ mod imp {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "LBA overflow"))?
                 as i64;
             // SAFETY: self.handle is a valid open volume handle.
-            let seek_ok = unsafe { SetFilePointerEx(self.handle, byte_off, &mut new_pos, FILE_BEGIN) };
+            let seek_ok =
+                unsafe { SetFilePointerEx(self.handle, byte_off, &mut new_pos, FILE_BEGIN) };
             if seek_ok == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -750,7 +754,10 @@ mod imp {
                 .replace("\\011", "\t")
                 .replace("\\134", "\\");
             let m = mount.trim_end_matches('/');
-            let matches = canon == m || (m.is_empty() && canon.is_empty()) || canon.starts_with(&format!("{m}/")) || m.is_empty();
+            let matches = canon == m
+                || (m.is_empty() && canon.is_empty())
+                || canon.starts_with(&format!("{m}/"))
+                || m.is_empty();
             if !matches {
                 continue;
             }
@@ -765,7 +772,10 @@ mod imp {
             Some((_, source)) if source.starts_with("/dev/") => Ok(PathBuf::from(source)),
             Some((_, source)) => Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("mount source {source} for {} is not a block device", root.display()),
+                format!(
+                    "mount source {source} for {} is not a block device",
+                    root.display()
+                ),
             )),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -857,8 +867,12 @@ mod imp {
         let info = std::fs::read_to_string("/proc/self/mountinfo")?;
         let mut best: Option<(usize, String, String)> = None;
         for line in info.lines() {
-            let Some((left, right)) = line.split_once(" - ") else { continue; };
-            let Some(mount) = left.split(' ').nth(4) else { continue; };
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let Some(mount) = left.split(' ').nth(4) else {
+                continue;
+            };
             let mount = mount
                 .replace("\\040", " ")
                 .replace("\\011", "\t")
@@ -868,26 +882,34 @@ mod imp {
                 || (m.is_empty() && canon_s.is_empty())
                 || canon_s.starts_with(&format!("{m}/"))
                 || m.is_empty();
-            if !matches { continue; }
-            let Some(source) = right.split(' ').nth(1) else { continue; };
+            if !matches {
+                continue;
+            }
+            let Some(source) = right.split(' ').nth(1) else {
+                continue;
+            };
             if best.as_ref().map_or(true, |(len, _, _)| m.len() >= *len) {
                 best = Some((m.len(), m.to_string(), source.to_string()));
             }
         }
         match best {
-            Some((_, m, source)) if source.starts_with("/dev/") => {
-                Ok((PathBuf::from(if m.is_empty() { "/" } else { &m }), PathBuf::from(source)))
-            }
-            _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("no block mount for {}", root.display()))),
+            Some((_, m, source)) if source.starts_with("/dev/") => Ok((
+                PathBuf::from(if m.is_empty() { "/" } else { &m }),
+                PathBuf::from(source),
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no block mount for {}", root.display()),
+            )),
         }
     }
 
     fn iso9660_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let (mount_root, dev_path) = mount_and_device_for(&canon)?;
-        let rel = canon.strip_prefix(&mount_root).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path outside mount root")
-        })?;
+        let rel = canon
+            .strip_prefix(&mount_root)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path outside mount root"))?;
         let parts: Vec<String> = rel
             .components()
             .filter_map(|c| match c {
@@ -896,13 +918,19 @@ mod imp {
             })
             .collect();
         if parts.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relative path",
+            ));
         }
         let dev = OpenOptions::new().read(true).open(&dev_path)?;
         let mut pvd = [0u8; 2048];
         dev.read_exact_at(&mut pvd, 16 * DVD_SECTOR_SIZE)?;
         if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not ISO9660 PVD"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not ISO9660 PVD",
+            ));
         }
         let mut dir_lba = u32::from_le_bytes(pvd[158..162].try_into().unwrap()) as u64;
         let mut dir_len = u32::from_le_bytes(pvd[166..170].try_into().unwrap()) as usize;
@@ -917,14 +945,23 @@ mod imp {
                     pos = ((pos / 2048) + 1) * 2048;
                     continue;
                 }
-                if pos + rec_len > buf.len() { break; }
+                if pos + rec_len > buf.len() {
+                    break;
+                }
                 let name_len = buf[pos + 32] as usize;
                 if 33 + name_len <= rec_len {
                     let raw_name = String::from_utf8_lossy(&buf[pos + 33..pos + 33 + name_len]);
-                    let clean = raw_name.split(';').next().unwrap_or("").trim_end_matches('.').to_ascii_uppercase();
+                    let clean = raw_name
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches('.')
+                        .to_ascii_uppercase();
                     if clean == *target {
-                        let ext_lba = u32::from_le_bytes(buf[pos + 2..pos + 6].try_into().unwrap()) as u64;
-                        let ext_len = u32::from_le_bytes(buf[pos + 10..pos + 14].try_into().unwrap()) as u64;
+                        let ext_lba =
+                            u32::from_le_bytes(buf[pos + 2..pos + 6].try_into().unwrap()) as u64;
+                        let ext_len =
+                            u32::from_le_bytes(buf[pos + 10..pos + 14].try_into().unwrap()) as u64;
                         found = Some((ext_lba, ext_len));
                         break;
                     }
@@ -932,7 +969,10 @@ mod imp {
                 pos += rec_len;
             }
             let (lba, len) = found.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("ISO9660 entry not found: {target}"))
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("ISO9660 entry not found: {target}"),
+                )
             })?;
             if idx + 1 == parts.len() {
                 return Ok(vec![(lba, len.div_ceil(DVD_SECTOR_SIZE))]);
@@ -940,7 +980,10 @@ mod imp {
             dir_lba = lba;
             dir_len = len as usize;
         }
-        Err(io::Error::new(io::ErrorKind::NotFound, "ISO9660 path not resolved"))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "ISO9660 path not resolved",
+        ))
     }
 
     pub fn file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
@@ -975,7 +1018,13 @@ mod imp {
         cgc.cmd[0] = GPCMD_READ_CAPACITY_10;
         // SAFETY: fd is an open descriptor owned by file; cgc matches Linux struct
         // cdrom_generic_command and resp is a live 8-byte writable output buffer.
-        let rc = unsafe { ioctl(file.as_raw_fd(), CDROM_SEND_PACKET as _, &mut cgc as *mut CdromGenericCommand) };
+        let rc = unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                CDROM_SEND_PACKET as _,
+                &mut cgc as *mut CdromGenericCommand,
+            )
+        };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1096,9 +1145,8 @@ mod imp {
     /// as no readable medium rather than as a zero-length disc.
     pub fn drive_capacity(root: &Path) -> io::Result<u64> {
         let device = device_for(root)?;
-        let file = File::open(&device).map_err(|e| {
-            io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
-        })?;
+        let file = File::open(&device)
+            .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", device.display())))?;
         file_capacity(&file, &device)
     }
 
@@ -1110,16 +1158,18 @@ mod imp {
     impl DvdDriveIo {
         pub fn open(drive_root: &Path) -> io::Result<Self> {
             let device = device_for(drive_root)?;
-            let file = OpenOptions::new().read(true).open(&device).map_err(|e| {
-                io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
-            })?;
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&device)
+                .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", device.display())))?;
             Ok(Self { file, device })
         }
 
         pub fn open_image(path: &Path) -> io::Result<Self> {
-            let file = OpenOptions::new().read(true).open(path).map_err(|e| {
-                io::Error::new(e.kind(), format!("open {}: {e}", path.display()))
-            })?;
+            let file = OpenOptions::new()
+                .read(true)
+                .open(path)
+                .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", path.display())))?;
             Ok(Self {
                 file,
                 device: path.to_path_buf(),
@@ -1203,7 +1253,13 @@ mod imp {
             buf[1] = (agid & 3) as u8;
             // SAFETY: fd is an open descriptor owned by self.file; buf is a live 2056-byte
             // dvd_struct whose disckey member has type at 0, agid at 1 and value at 2..2050.
-            let rc = unsafe { ioctl(self.file.as_raw_fd(), DVD_READ_STRUCT as _, buf.as_mut_ptr()) };
+            let rc = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    DVD_READ_STRUCT as _,
+                    buf.as_mut_ptr(),
+                )
+            };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1226,7 +1282,13 @@ mod imp {
             buf[0] = DVD_STRUCT_COPYRIGHT;
             // SAFETY: fd is an open descriptor owned by self.file; buf is a live dvd_struct-sized
             // buffer whose copyright member has cpst at byte 2.
-            let rc = unsafe { ioctl(self.file.as_raw_fd(), DVD_READ_STRUCT as _, buf.as_mut_ptr()) };
+            let rc = unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    DVD_READ_STRUCT as _,
+                    buf.as_mut_ptr(),
+                )
+            };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1243,12 +1305,11 @@ mod imp {
             ))
         }
     }
-
 }
 
-pub use imp::{drive_capacity, file_extents, DvdDriveIo};
 #[cfg(not(windows))]
 pub use imp::sysfs_block_capacity;
+pub use imp::{drive_capacity, file_extents, DvdDriveIo};
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_capacity_tests {
@@ -1289,7 +1350,10 @@ mod linux_capacity_tests {
             assert!(cap > 0);
             checked += 1;
         }
-        assert!(checked > 0, "expected at least one non-zero Linux block device in /sys/class/block");
+        assert!(
+            checked > 0,
+            "expected at least one non-zero Linux block device in /sys/class/block"
+        );
     }
 
     #[test]
@@ -1301,10 +1365,7 @@ mod linux_capacity_tests {
 
     #[test]
     fn image_backed_io_reports_nonzero_capacity_and_reads_exact_sectors() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-os-ffi-cap-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("disc-os-ffi-cap-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let img = dir.join("disc.iso");
         let sectors = 40usize;

@@ -36,13 +36,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::captions_engine;
+use crate::color_scopes::{self, VideoSelection};
+use crate::memory_budget;
+use crate::motion_graphics::{self as lettering, Font, Glyph, GlyphCoverage};
 use crate::screen_capture::frame::Frame as CaptureFrame;
 use crate::screen_capture::studio::encoder::{
     Packet as CapturePacket, PacketKind as CapturePacketKind, PacketSink,
 };
-use crate::color_scopes::{self, VideoSelection};
-use crate::memory_budget;
-use crate::motion_graphics::{self as lettering, Font, Glyph, GlyphCoverage};
 
 /// The operation error channel: one human sentence per failure.
 pub type R<T> = Result<T, String>;
@@ -729,15 +729,16 @@ fn path_field(input: &Value, key: &str) -> R<Option<PathBuf>> {
 }
 
 fn required_path(input: &Value, key: &str, what: &str) -> R<PathBuf> {
-    path_field(input, key)?
-        .ok_or_else(|| format!("The {what} names a file with {key}"))
+    path_field(input, key)?.ok_or_else(|| format!("The {what} names a file with {key}"))
 }
 
 fn uint_field(input: &Value, key: &str) -> R<Option<u64>> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) if number.is_u64() => Ok(Some(number.as_u64().unwrap())),
-        Some(Value::Number(number)) if number.is_f64() && number.as_f64().unwrap().fract() == 0.0 => {
+        Some(Value::Number(number))
+            if number.is_f64() && number.as_f64().unwrap().fract() == 0.0 =>
+        {
             let value = number.as_f64().unwrap();
             if value < 0.0 || value > u64::MAX as f64 {
                 return Err(format!("The {key} field is out of range"));
@@ -757,7 +758,9 @@ fn int_field(input: &Value, key: &str) -> R<Option<i64>> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) if number.is_i64() => Ok(Some(number.as_i64().unwrap())),
-        Some(Value::Number(number)) if number.is_f64() && number.as_f64().unwrap().fract() == 0.0 => {
+        Some(Value::Number(number))
+            if number.is_f64() && number.as_f64().unwrap().fract() == 0.0 =>
+        {
             Ok(Some(number.as_f64().unwrap() as i64))
         }
         Some(Value::String(text)) => text
@@ -801,11 +804,7 @@ fn color_field(input: &Value, key: &str) -> R<Option<Rgb>> {
         ));
     }
     let value = u32::from_str_radix(hex, 16).unwrap_or(0);
-    Ok(Some([
-        (value >> 16) as u8,
-        (value >> 8) as u8,
-        value as u8,
-    ]))
+    Ok(Some([(value >> 16) as u8, (value >> 8) as u8, value as u8]))
 }
 
 fn choice_field(input: &Value, key: &str, choices: &[&str]) -> R<Option<String>> {
@@ -1129,7 +1128,10 @@ pub fn validate_request(input: &Value) -> R<String> {
     if let Some(ref video_path) = video {
         reject_traversal(video_path, "video")?;
     }
-    let output = if matches!(action.as_str(), "preview" | "burn" | "inject" | "decode_cea") {
+    let output = if matches!(
+        action.as_str(),
+        "preview" | "burn" | "inject" | "decode_cea"
+    ) {
         let path = required_path(input, "output", "caption burn-in")?;
         reject_traversal(&path, "output")?;
         Some(path)
@@ -1185,7 +1187,10 @@ pub fn validate_request(input: &Value) -> R<String> {
                 .map(|value| value.to_ascii_lowercase())
                 .unwrap_or_default();
             if matches!(ext.as_str(), "mov" | "qt") {
-                outputs.push(("embedded_output".to_string(), default_embedded_mp4_path(out_path)));
+                outputs.push((
+                    "embedded_output".to_string(),
+                    default_embedded_mp4_path(out_path),
+                ));
             }
         }
     }
@@ -1423,7 +1428,10 @@ pub fn parse_cea_capture(text: &str, service_column: bool) -> R<Vec<CapturedPack
             .next()
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| {
-                format!("The capture line {} does not start with a timestamp", index + 1)
+                format!(
+                    "The capture line {} does not start with a timestamp",
+                    index + 1
+                )
             })?;
         let service = if service_column {
             let value = parts
@@ -1440,20 +1448,14 @@ pub fn parse_cea_capture(text: &str, service_column: bool) -> R<Vec<CapturedPack
             1
         };
         let hex: String = parts.collect::<Vec<_>>().concat();
-        if hex.is_empty()
-            || hex.len() % 2 != 0
-            || !hex.chars().all(|c| c.is_ascii_hexdigit())
-        {
+        if hex.is_empty() || hex.len() % 2 != 0 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!(
                 "The capture line {} does not carry hex byte pairs",
                 index + 1
             ));
         }
         let payload = (0..hex.len() / 2)
-            .map(|offset| {
-                u8::from_str_radix(&hex[offset * 2..offset * 2 + 2], 16)
-                    .unwrap_or(0)
-            })
+            .map(|offset| u8::from_str_radix(&hex[offset * 2..offset * 2 + 2], 16).unwrap_or(0))
             .collect();
         packets.push(CapturedPacket {
             timestamp_ms,
@@ -1553,7 +1555,10 @@ impl LoadedTrack {
 /// Load a caption track from a sidecar file or a CEA capture dump.
 pub fn load_track(source: &Path, cea_channel: &str) -> R<LoadedTrack> {
     let text = std::fs::read_to_string(source).map_err(|error| {
-        format!("Cannot read the caption source {}: {error}", source.display())
+        format!(
+            "Cannot read the caption source {}: {error}",
+            source.display()
+        )
     })?;
     let extension = source
         .extension()
@@ -1588,13 +1593,7 @@ pub fn load_track(source: &Path, cea_channel: &str) -> R<LoadedTrack> {
         let decoded = captions_engine::decode_cea708(
             &packets
                 .iter()
-                .map(|packet| {
-                    (
-                        packet.payload.clone(),
-                        packet.timestamp_ms,
-                        packet.service,
-                    )
-                })
+                .map(|packet| (packet.payload.clone(), packet.timestamp_ms, packet.service))
                 .collect::<Vec<_>>(),
         );
         return Ok(LoadedTrack {
@@ -1659,18 +1658,16 @@ impl Canvas {
         }
         let count = usize::try_from(width)
             .map_err(|_| "Picture width overflow".to_string())?
-            .checked_mul(usize::try_from(height).map_err(|_| "Picture height overflow".to_string())?)
+            .checked_mul(
+                usize::try_from(height).map_err(|_| "Picture height overflow".to_string())?,
+            )
             .ok_or_else(|| "Picture byte count overflows memory accounting".to_string())?
             * 3;
         let mut rgb = vec![0u8; count];
         for pixel in rgb.chunks_exact_mut(3) {
             pixel.copy_from_slice(&color);
         }
-        Ok(Canvas {
-            width,
-            height,
-            rgb,
-        })
+        Ok(Canvas { width, height, rgb })
     }
 
     /// A picture from a decoded video frame held as 16-bit colour planes.
@@ -1685,11 +1682,7 @@ impl Canvas {
             rgb.push(green[index]);
             rgb.push(blue[index]);
         }
-        Ok(Canvas {
-            width,
-            height,
-            rgb,
-        })
+        Ok(Canvas { width, height, rgb })
     }
 
     /// A picture from a live BGRA capture buffer (`[B, G, R, A]` per pixel).
@@ -1740,8 +1733,9 @@ impl Canvas {
         for channel in 0..3 {
             let source = color[channel] as f32;
             let destination = self.rgb[index + channel] as f32;
-            self.rgb[index + channel] =
-                (source * opacity + destination * (1.0 - opacity)).round().min(255.0) as u8;
+            self.rgb[index + channel] = (source * opacity + destination * (1.0 - opacity))
+                .round()
+                .min(255.0) as u8;
         }
     }
 
@@ -1857,8 +1851,7 @@ impl Canvas {
 
     /// The picture as a P6 binary PPM document.
     pub fn to_ppm(&self) -> Vec<u8> {
-        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height)
-            .into_bytes();
+        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
         out.extend_from_slice(&self.rgb);
         out
     }
@@ -1892,7 +1885,9 @@ impl Canvas16 {
     ) -> R<Canvas16> {
         let pixels = usize::try_from(width)
             .map_err(|_| "Picture width overflow".to_string())?
-            .checked_mul(usize::try_from(height).map_err(|_| "Picture height overflow".to_string())?)
+            .checked_mul(
+                usize::try_from(height).map_err(|_| "Picture height overflow".to_string())?,
+            )
             .ok_or_else(|| "Picture dimensions overflow".to_string())?;
         if red.len() < pixels || green.len() < pixels || blue.len() < pixels {
             return Err("Decoded 16-bit RGB planes are shorter than picture dimensions".into());
@@ -2214,7 +2209,12 @@ pub struct BlockLayout {
 /// fine offsets; a block that fits the picture is kept fully on it, and a
 /// stack wider or taller than the picture is allowed to run off the edge it
 /// cannot fit.
-pub fn layout_blocks(style: &Style, canvas_width: u32, canvas_height: u32, texts: &[String]) -> Vec<BlockLayout> {
+pub fn layout_blocks(
+    style: &Style,
+    canvas_width: u32,
+    canvas_height: u32,
+    texts: &[String],
+) -> Vec<BlockLayout> {
     let scale = style.glyph_scale();
     let cell = CELL_ROWS * scale;
     let usable = style.usable_width(canvas_width);
@@ -2222,7 +2222,11 @@ pub fn layout_blocks(style: &Style, canvas_width: u32, canvas_height: u32, texts
         .iter()
         .map(|text| {
             let lines = wrap_text(text, usable, style.wrap_chars, scale);
-            let width = lines.iter().map(|line| measure_line(line, scale)).max().unwrap_or(0);
+            let width = lines
+                .iter()
+                .map(|line| measure_line(line, scale))
+                .max()
+                .unwrap_or(0);
             let height = lines.len() as u32 * cell
                 + lines.len().saturating_sub(1) as u32 * style.line_spacing;
             BlockLayout {
@@ -2244,14 +2248,16 @@ pub fn layout_blocks(style: &Style, canvas_width: u32, canvas_height: u32, texts
     let base_x = match style.anchor {
         Anchor::Left => i64::from(style.margin_x),
         Anchor::Center => i64::from(canvas_width.saturating_sub(stack_width) / 2),
-        Anchor::Right => i64::from(canvas_width.saturating_sub(style.margin_x.saturating_add(stack_width))),
+        Anchor::Right => {
+            i64::from(canvas_width.saturating_sub(style.margin_x.saturating_add(stack_width)))
+        }
     } + i64::from(style.offset_x);
     let base_y = match style.position {
         Position::Top => i64::from(style.margin_y),
         Position::Middle => i64::from(canvas_height.saturating_sub(stack_height) / 2),
-        Position::Bottom => i64::from(
-            canvas_height.saturating_sub(style.margin_y.saturating_add(stack_height)),
-        ),
+        Position::Bottom => {
+            i64::from(canvas_height.saturating_sub(style.margin_y.saturating_add(stack_height)))
+        }
     } + i64::from(style.offset_y);
     let clamp_x = clamp_placement(base_x, stack_width, canvas_width);
     let clamp_y = clamp_placement(base_y, stack_height, canvas_height);
@@ -2305,9 +2311,20 @@ pub fn render_cues(canvas: &mut Canvas, style: &Style, cues: &[&LoadedCue]) -> R
         for block in &blocks {
             let x = block.x - i64::from(style.box_padding_x);
             let y = block.y - i64::from(style.box_padding_y);
-            let width = block.width.saturating_add(style.box_padding_x.saturating_mul(2));
-            let height = block.height.saturating_add(style.box_padding_y.saturating_mul(2));
-            canvas.fill_rect(x, y, width.max(1), height.max(1), style.background_color, style.background_opacity);
+            let width = block
+                .width
+                .saturating_add(style.box_padding_x.saturating_mul(2));
+            let height = block
+                .height
+                .saturating_add(style.box_padding_y.saturating_mul(2));
+            canvas.fill_rect(
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                style.background_color,
+                style.background_opacity,
+            );
         }
     }
     for block in &blocks {
@@ -2332,16 +2349,42 @@ pub fn render_cues(canvas: &mut Canvas, style: &Style, cues: &[&LoadedCue]) -> R
                                 continue;
                             }
                             match glyph {
-                                Some(glyph) => canvas.draw_glyph(glyph, pen + dx, line_y + dy, scale, style.edge_color, style.edge_opacity),
-                                None => canvas.draw_missing_glyph(pen + dx, line_y + dy, scale, style.edge_color, style.edge_opacity),
+                                Some(glyph) => canvas.draw_glyph(
+                                    glyph,
+                                    pen + dx,
+                                    line_y + dy,
+                                    scale,
+                                    style.edge_color,
+                                    style.edge_opacity,
+                                ),
+                                None => canvas.draw_missing_glyph(
+                                    pen + dx,
+                                    line_y + dy,
+                                    scale,
+                                    style.edge_color,
+                                    style.edge_opacity,
+                                ),
                             }
                         }
                     }
                 }
                 if style.fill_opacity > 0.0 {
                     match glyph {
-                        Some(glyph) => canvas.draw_glyph(glyph, pen, line_y, scale, style.fill_color, style.fill_opacity),
-                        None => canvas.draw_missing_glyph(pen, line_y, scale, style.fill_color, style.fill_opacity),
+                        Some(glyph) => canvas.draw_glyph(
+                            glyph,
+                            pen,
+                            line_y,
+                            scale,
+                            style.fill_color,
+                            style.fill_opacity,
+                        ),
+                        None => canvas.draw_missing_glyph(
+                            pen,
+                            line_y,
+                            scale,
+                            style.fill_color,
+                            style.fill_opacity,
+                        ),
                     }
                     report.glyphs += 1;
                 }
@@ -2354,7 +2397,11 @@ pub fn render_cues(canvas: &mut Canvas, style: &Style, cues: &[&LoadedCue]) -> R
 }
 
 /// Composite the visible caption texts onto a full-precision 16-bit picture.
-pub fn render_cues_16(canvas: &mut Canvas16, style: &Style, cues: &[&LoadedCue]) -> R<RenderReport> {
+pub fn render_cues_16(
+    canvas: &mut Canvas16,
+    style: &Style,
+    cues: &[&LoadedCue],
+) -> R<RenderReport> {
     let texts: Vec<String> = cues.iter().map(|cue| cue.text.clone()).collect();
     let blocks = layout_blocks(style, canvas.width, canvas.height, &texts);
     let scale = style.glyph_scale();
@@ -2364,8 +2411,12 @@ pub fn render_cues_16(canvas: &mut Canvas16, style: &Style, cues: &[&LoadedCue])
         for block in &blocks {
             let x = block.x - i64::from(style.box_padding_x);
             let y = block.y - i64::from(style.box_padding_y);
-            let width = block.width.saturating_add(style.box_padding_x.saturating_mul(2));
-            let height = block.height.saturating_add(style.box_padding_y.saturating_mul(2));
+            let width = block
+                .width
+                .saturating_add(style.box_padding_x.saturating_mul(2));
+            let height = block
+                .height
+                .saturating_add(style.box_padding_y.saturating_mul(2));
             canvas.fill_rect(
                 x,
                 y,
@@ -2385,8 +2436,7 @@ pub fn render_cues_16(canvas: &mut Canvas16, style: &Style, cues: &[&LoadedCue])
                 Anchor::Center => block.x + i64::from(block.width.saturating_sub(line_width) / 2),
                 Anchor::Right => block.x + i64::from(block.width.saturating_sub(line_width)),
             };
-            let line_y =
-                block.y + index as i64 * (i64::from(cell) + i64::from(style.line_spacing));
+            let line_y = block.y + index as i64 * (i64::from(cell) + i64::from(style.line_spacing));
             let mut pen = line_x;
             for ch in line.chars() {
                 let glyph = glyph_for(ch);
@@ -2654,12 +2704,8 @@ fn rgb16_to_yuv420p_8bit(
                     cb_sum += (b - luma) / cb_div;
                     cr_sum += (r - luma) / cr_div;
                 }
-                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25))
-                    .round()
-                    .clamp(c_lo, c_hi) as u8;
-                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25))
-                    .round()
-                    .clamp(c_lo, c_hi) as u8;
+                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25)).round().clamp(c_lo, c_hi) as u8;
+                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25)).round().clamp(c_lo, c_hi) as u8;
             }
         }
     };
@@ -2713,9 +2759,7 @@ fn rgb16_to_yuv_planar_u16(
     let pixels = width
         .checked_mul(height)
         .ok_or("YUV luma dimensions overflow")?;
-    let chroma_pixels = cw
-        .checked_mul(ch)
-        .ok_or("YUV chroma dimensions overflow")?;
+    let chroma_pixels = cw.checked_mul(ch).ok_or("YUV chroma dimensions overflow")?;
 
     let mut y_out = if let Some((oy, _, _)) = orig {
         if oy.len() == pixels {
@@ -2766,75 +2810,76 @@ fn rgb16_to_yuv_planar_u16(
     let cb_div = 2.0 * (1.0 - kb);
     let cr_div = 2.0 * (1.0 - kr);
 
-    let convert_band = |cy0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
-        for (local_cy, (u_row, v_row)) in cb_band
-            .chunks_exact_mut(cw)
-            .zip(cr_band.chunks_exact_mut(cw))
-            .enumerate()
-        {
-            let cy = cy0 + local_cy;
-            let y0 = cy * sub_y;
-            for cx in 0..cw {
-                let x0 = cx * sub_x;
-                let mut cell_touched = !has_exact_orig;
-                if !cell_touched {
-                    for dy in 0..sub_y {
-                        let py = (y0 + dy).min(height - 1);
-                        for dx in 0..sub_x {
-                            let px = (x0 + dx).min(width - 1);
-                            if touched[py * width + px] {
-                                cell_touched = true;
+    let convert_band =
+        |cy0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+            for (local_cy, (u_row, v_row)) in cb_band
+                .chunks_exact_mut(cw)
+                .zip(cr_band.chunks_exact_mut(cw))
+                .enumerate()
+            {
+                let cy = cy0 + local_cy;
+                let y0 = cy * sub_y;
+                for cx in 0..cw {
+                    let x0 = cx * sub_x;
+                    let mut cell_touched = !has_exact_orig;
+                    if !cell_touched {
+                        for dy in 0..sub_y {
+                            let py = (y0 + dy).min(height - 1);
+                            for dx in 0..sub_x {
+                                let px = (x0 + dx).min(width - 1);
+                                if touched[py * width + px] {
+                                    cell_touched = true;
+                                    break;
+                                }
+                            }
+                            if cell_touched {
                                 break;
                             }
                         }
-                        if cell_touched {
-                            break;
-                        }
                     }
-                }
-                if !cell_touched {
-                    continue;
-                }
-                let mut cb_sum = 0.0;
-                let mut cr_sum = 0.0;
-                let mut count = 0.0;
-                for dy in 0..sub_y {
-                    let py = y0 + dy;
-                    if py >= height {
+                    if !cell_touched {
                         continue;
                     }
-                    let local_y_row = (local_cy * sub_y + dy) * width;
-                    for dx in 0..sub_x {
-                        let px = x0 + dx;
-                        if px >= width {
+                    let mut cb_sum = 0.0;
+                    let mut cr_sum = 0.0;
+                    let mut count = 0.0;
+                    for dy in 0..sub_y {
+                        let py = y0 + dy;
+                        if py >= height {
                             continue;
                         }
-                        let pidx = py * width + px;
-                        let at = pidx * 3;
-                        let r = f64::from(rgb[at]) / 65535.0;
-                        let g = f64::from(rgb[at + 1]) / 65535.0;
-                        let b = f64::from(rgb[at + 2]) / 65535.0;
-                        let luma = kr * r + kg * g + kb * b;
-                        if !has_exact_orig || touched[pidx] {
-                            y_band[local_y_row + px] =
-                                (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                        let local_y_row = (local_cy * sub_y + dy) * width;
+                        for dx in 0..sub_x {
+                            let px = x0 + dx;
+                            if px >= width {
+                                continue;
+                            }
+                            let pidx = py * width + px;
+                            let at = pidx * 3;
+                            let r = f64::from(rgb[at]) / 65535.0;
+                            let g = f64::from(rgb[at + 1]) / 65535.0;
+                            let b = f64::from(rgb[at + 2]) / 65535.0;
+                            let luma = kr * r + kg * g + kb * b;
+                            if !has_exact_orig || touched[pidx] {
+                                y_band[local_y_row + px] =
+                                    (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                            }
+                            cb_sum += (b - luma) / cb_div;
+                            cr_sum += (r - luma) / cr_div;
+                            count += 1.0;
                         }
-                        cb_sum += (b - luma) / cb_div;
-                        cr_sum += (r - luma) / cr_div;
-                        count += 1.0;
+                    }
+                    if count > 0.0 {
+                        u_row[cx] = (c_mid + c_span * (cb_sum / count))
+                            .round()
+                            .clamp(c_lo, c_hi) as u16;
+                        v_row[cx] = (c_mid + c_span * (cr_sum / count))
+                            .round()
+                            .clamp(c_lo, c_hi) as u16;
                     }
                 }
-                if count > 0.0 {
-                    u_row[cx] = (c_mid + c_span * (cb_sum / count))
-                        .round()
-                        .clamp(c_lo, c_hi) as u16;
-                    v_row[cx] = (c_mid + c_span * (cr_sum / count))
-                        .round()
-                        .clamp(c_lo, c_hi) as u16;
-                }
             }
-        }
-    };
+        };
 
     let threads = workers.max(1).min(ch.max(1));
     if ch >= 16 && threads > 1 {
@@ -2973,7 +3018,13 @@ fn burn_mp4_encoder_config_with_options(
     cfg.transfer_characteristics = transfer.and_then(|v| u8::try_from(v).ok());
     cfg.matrix_coefficients = u8::try_from(matrix).ok();
     cfg.full_range = full_range;
-    (cfg, rc_label, effective_bitrate, effective_quality, effective_gop)
+    (
+        cfg,
+        rc_label,
+        effective_bitrate,
+        effective_quality,
+        effective_gop,
+    )
 }
 
 /// Decoded source picture preserving full native precision (8/10/12/16-bit)
@@ -3054,30 +3105,25 @@ fn burn_mp4(
         ),
         "hvc1" | "hev1" => {
             let (depth, chroma) = hevc_track_info(&video_track.avcc_record);
-            let mut input_file = std::fs::File::open(video_path).map_err(|error| {
-                format!("Cannot read video {}: {error}", video_path.display())
-            })?;
+            let mut input_file = std::fs::File::open(video_path)
+                .map_err(|error| format!("Cannot read video {}: {error}", video_path.display()))?;
             let first_sample = mp4::read_sample(&mut input_file, video_track, 0)?;
-            let is_precision_exact = hevc::try_decode_hvcc_precision_exact(
-                &video_track.avcc_record,
-                &[first_sample],
-            )?
-            .is_some();
+            let is_precision_exact =
+                hevc::try_decode_hvcc_precision_exact(&video_track.avcc_record, &[first_sample])?
+                    .is_some();
             if is_precision_exact || chroma != ChromaSubsampling::Yuv420 || depth > 10 {
                 let mut samples = Vec::with_capacity(total_frames);
                 for idx in 0..total_frames {
                     samples.push(mp4::read_sample(&mut input_file, video_track, idx)?);
                 }
-                let frames = hevc::try_decode_hvcc_precision_exact(
-                    &video_track.avcc_record,
-                    &samples,
-                )?
-                .ok_or_else(|| {
-                    format!(
+                let frames =
+                    hevc::try_decode_hvcc_precision_exact(&video_track.avcc_record, &samples)?
+                        .ok_or_else(|| {
+                            format!(
                         "HEVC {depth}-bit {:?} bitstream could not be decoded at native precision",
                         chroma
                     )
-                })?;
+                        })?;
                 let actual_depth = frames.first().map_or(depth, |f| f.bit_depth);
                 let actual_chroma = frames.first().map_or(chroma, |f| f.chroma);
                 (
@@ -3222,8 +3268,14 @@ fn burn_mp4(
         .iter()
         .enumerate()
         .map(|(index, &duration)| {
-            let pts =
-                tick + i128::from(video_track.composition_offsets.get(index).copied().unwrap_or(0));
+            let pts = tick
+                + i128::from(
+                    video_track
+                        .composition_offsets
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0),
+                );
             tick += i128::from(duration);
             (pts, index)
         })
@@ -3237,12 +3289,17 @@ fn burn_mp4(
     let effective_workers = topology.default_workers.max(1);
 
     let tags = crate::media_pipeline::MediaTags::default();
-    let mut writer = mp4::Mp4Writer::create_exclusive(staged_output, width, height, fps, &tags, &[])?;
+    let mut writer =
+        mp4::Mp4Writer::create_exclusive(staged_output, width, height, fps, &tags, &[])?;
     let _ = writer.set_picture_rate(rate.0, rate.1);
 
     enum BurnEncoder {
         H264(Box<RealH264Encoder>),
-        Hevc(Box<HevcPrecisionIntraEncoder>, ChromaSubsampling, ColorMetadata),
+        Hevc(
+            Box<HevcPrecisionIntraEncoder>,
+            ChromaSubsampling,
+            ColorMetadata,
+        ),
         ProRes(Box<prores::ProResEncoder>),
         Png,
     }
@@ -3524,10 +3581,7 @@ fn burn_mp4(
             BurnDecoder::HevcStream(hevc_dec) => {
                 let convert_signal =
                     |pic: crate::legacy_footage::hevc::SignalPicture| -> R<DecodedBurnFrame> {
-                        if pic.depth > 8
-                            && output_depth <= 8
-                            && options.output_depth.is_none()
-                        {
+                        if pic.depth > 8 && output_depth <= 8 && options.output_depth.is_none() {
                             return Err(format!(
                                 "Decoded HEVC picture carries {}-bit samples, which exceeds the 8-bit output depth",
                                 pic.depth
@@ -3540,15 +3594,8 @@ fn burn_mp4(
                             video_track.color_description,
                         );
                         let (r16, g16, b16) = color::yuv420p_matrix_to_rgb16(
-                            &pic.y,
-                            &pic.u,
-                            &pic.v,
-                            pic.width,
-                            pic.height,
-                            pic.depth,
-                            matrix,
-                            full_range,
-                            transfer,
+                            &pic.y, &pic.u, &pic.v, pic.width, pic.height, pic.depth, matrix,
+                            full_range, transfer,
                         )?;
                         let canvas = Canvas16::from_planar_rgb16(
                             u32::try_from(pic.width)
@@ -3614,8 +3661,7 @@ fn burn_mp4(
                     Some(frame.color.transfer_characteristics),
                 )?;
                 let canvas = Canvas16::from_planar_rgb16(
-                    u32::try_from(frame.width)
-                        .map_err(|_| "Picture width overflow".to_string())?,
+                    u32::try_from(frame.width).map_err(|_| "Picture width overflow".to_string())?,
                     u32::try_from(frame.height)
                         .map_err(|_| "Picture height overflow".to_string())?,
                     output_depth,
@@ -4099,11 +4145,7 @@ fn write_checkpoint_snapshot_locked(
 
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|error| format!("Cannot serialize live caption session: {error}"))?;
-    let _lease = reserve_budget(
-        bytes.len() as u64,
-        "live caption session checkpoint",
-        yolo,
-    )?;
+    let _lease = reserve_budget(bytes.len() as u64, "live caption session checkpoint", yolo)?;
     let written = staged_write(&state_path, &bytes, "live caption session", true)?;
 
     // Truncate the append-only journal now that the checkpoint captures all
@@ -4255,15 +4297,18 @@ fn load_persisted_live_session_locked(
         Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
     };
     let _read_lease = reserve_budget(checkpoint_bytes, "live caption checkpoint load", false).ok();
-    let raw = std::fs::read(&path)
-        .map_err(|error| format!("Cannot read live caption session {}: {error}", path.display()))?;
+    let raw = std::fs::read(&path).map_err(|error| {
+        format!(
+            "Cannot read live caption session {}: {error}",
+            path.display()
+        )
+    })?;
     let snapshot: PersistedLiveSession = serde_json::from_slice(&raw)
         .map_err(|error| format!("Invalid live caption session {}: {error}", path.display()))?;
     let yolo = snapshot.config.yolo;
     drop(_read_lease);
 
-    let mut session =
-        LiveCaptionSession::new(snapshot.config, snapshot.source_path.as_deref())?;
+    let mut session = LiveCaptionSession::new(snapshot.config, snapshot.source_path.as_deref())?;
     session.persisted = true;
     session.persisted_path = Some(path.clone());
     session.session_id = if snapshot.session_id == 0 {
@@ -4291,9 +4336,10 @@ fn load_persisted_live_session_locked(
         ];
         session.cea708.clear();
         for (service, (snap708, last_ts)) in decoder_state.cea708 {
-            session
-                .cea708
-                .insert(service, (captions_engine::Cea708::from_snapshot(&snap708)?, last_ts));
+            session.cea708.insert(
+                service,
+                (captions_engine::Cea708::from_snapshot(&snap708)?, last_ts),
+            );
         }
         session.dtvcc_buf = decoder_state.dtvcc_buf;
         session.dtvcc_expected = decoder_state.dtvcc_expected;
@@ -4541,10 +4587,8 @@ impl LiveCaptionSession {
                 pts_ms,
             } => {
                 if let Ok(bytes) = parse_hex_bytes(triplets_hex, "triplets_hex") {
-                    let triplets: Vec<[u8; 3]> = bytes
-                        .chunks_exact(3)
-                        .map(|c| [c[0], c[1], c[2]])
-                        .collect();
+                    let triplets: Vec<[u8; 3]> =
+                        bytes.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
                     let _ = self.ingest_sei_triplets(&triplets, *pts_ms);
                 }
             }
@@ -4740,7 +4784,11 @@ impl LiveCaptionSession {
                 }
                 3 => {
                     let size_code = usize::from(d1 & 0x3F);
-                    self.dtvcc_expected = if size_code == 0 { 127 } else { size_code * 2 - 1 };
+                    self.dtvcc_expected = if size_code == 0 {
+                        127
+                    } else {
+                        size_code * 2 - 1
+                    };
                     self.dtvcc_buf.clear();
                     self.dtvcc_buf.push(d2);
                     self.dtvcc_pts_ms = pts_ms;
@@ -4803,7 +4851,10 @@ impl LiveCaptionSession {
             if let Some(live) = self.cea608[idx].current_visible(pts_ms) {
                 if live.start_ms <= pts_ms {
                     let text = live.rows.join("\n");
-                    if !visible.iter().any(|c| c.text == text && c.start_ms == live.start_ms) {
+                    if !visible
+                        .iter()
+                        .any(|c| c.text == text && c.start_ms == live.start_ms)
+                    {
                         visible.push(LoadedCue {
                             start_ms: live.start_ms,
                             end_ms: live.end_ms,
@@ -4928,7 +4979,10 @@ impl LiveCaptionSession {
         if let Some(idx) = self.selected_cea608_index() {
             if let Some(live) = self.cea608[idx].current_visible(end_ts) {
                 let text = live.rows.join("\n");
-                if !cues.iter().any(|c| c.start_ms == live.start_ms && c.text == text) {
+                if !cues
+                    .iter()
+                    .any(|c| c.start_ms == live.start_ms && c.text == text)
+                {
                     cues.push(LoadedCue {
                         start_ms: live.start_ms,
                         end_ms: live.end_ms,
@@ -5099,9 +5153,7 @@ impl PacketSink for CaptionBurnInPacketSink {
                     return self.inner.write_packet(packet);
                 }
                 if let Some(session) = self.resolve_session() {
-                    let mut guard = session
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
+                    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
                     if guard.has_visible_burn_at(packet.pts_ms) {
                         let mut burned = packet.clone();
                         guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
@@ -5112,9 +5164,7 @@ impl PacketSink for CaptionBurnInPacketSink {
                 }
                 self.inner.write_packet(packet)
             }
-            CapturePacketKind::Config | CapturePacketKind::Audio => {
-                self.inner.write_packet(packet)
-            }
+            CapturePacketKind::Config | CapturePacketKind::Audio => self.inner.write_packet(packet),
         }
     }
 
@@ -5135,15 +5185,17 @@ impl PacketSink for CaptionBurnInPacketSink {
             return finalize_live_recording_for_session(&session, recorded_path);
         }
         let (track, config, source_path) = {
-            let mut guard = session
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
             let last_pts = guard.last_pts_ms;
             let track = guard.flush(last_pts);
             (track, guard.config.clone(), guard.source_path.clone())
         };
         if !track.cues.is_empty() && !config.sidecars.is_empty() {
-            if let Some(anchor) = config.output.as_deref().or(config.embedded_output.as_deref()) {
+            if let Some(anchor) = config
+                .output
+                .as_deref()
+                .or(config.embedded_output.as_deref())
+            {
                 let sidecar_paths =
                     resolve_sidecar_paths(anchor, config.sidecar_dir.as_deref(), &config.sidecars)?;
                 for (fmt, path) in sidecar_paths {
@@ -5249,8 +5301,7 @@ fn sync_live_session_locked(
                 return Ok(None);
             }
             if let Some(meta) = read_session_meta_locked(store)? {
-                if meta.session_id == prev_session_id
-                    && meta.checkpoint_seq == prev_checkpoint_seq
+                if meta.session_id == prev_session_id && meta.checkpoint_seq == prev_checkpoint_seq
                 {
                     let journal_len = journal_file_len_locked(store)?;
                     if journal_len == prev_journal_offset {
@@ -5598,7 +5649,13 @@ fn finalize_live_recording_for_session(
                 .clone()
                 .unwrap_or_else(|| recorded_path.to_path_buf());
             let staged = unique_staged_path(&target, "live-mp4")?;
-            let mux = inject_mp4(&track, Some(recorded_path), &staged, &config.style, config.yolo);
+            let mux = inject_mp4(
+                &track,
+                Some(recorded_path),
+                &staged,
+                &config.style,
+                config.yolo,
+            );
             match mux {
                 Ok(_) => {
                     let allow_overwrite = config.overwrite || same_path(&target, recorded_path);
@@ -6129,8 +6186,7 @@ fn inject_mp4(
                     ))
                 }
             }
-            if let Some((primaries, transfer, matrix, full_range)) = video_track.color_description
-            {
+            if let Some((primaries, transfer, matrix, full_range)) = video_track.color_description {
                 let _ =
                     writer.set_color_info(primaries, transfer, matrix, full_range.unwrap_or(true));
             }
@@ -6437,7 +6493,11 @@ fn preview_action(input: &Value) -> R<Value> {
     let yolo = bool_field(input, "yolo")?.unwrap_or(false);
     refuse_existing(&output, "output", overwrite)?;
     let rendered = build_canvas(input, &style, &track, timestamp_ms)?;
-    let _lease = reserve_budget(rendered.canvas.rgb.len() as u64 * 4, "caption picture", yolo)?;
+    let _lease = reserve_budget(
+        rendered.canvas.rgb.len() as u64 * 4,
+        "caption picture",
+        yolo,
+    )?;
     let bytes = rendered.canvas.to_ppm();
     let written = staged_write(&output, &bytes, "caption picture", overwrite)?;
     Ok(json!({
@@ -6499,8 +6559,7 @@ fn burn_action(input: &Value) -> R<Value> {
         }
         None => None,
     };
-    let sidecar_paths =
-        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
+    let sidecar_paths = resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
 
     // Preflight every destination before writing any file.
     refuse_existing(&output, "output", overwrite)?;
@@ -6644,7 +6703,11 @@ fn burn_action(input: &Value) -> R<Value> {
         ));
     }
     let rendered = build_canvas(input, &style, &track, timestamp_ms)?;
-    let _lease = reserve_budget(rendered.canvas.rgb.len() as u64 * 4, "caption picture", yolo)?;
+    let _lease = reserve_budget(
+        rendered.canvas.rgb.len() as u64 * 4,
+        "caption picture",
+        yolo,
+    )?;
     let bytes = rendered.canvas.to_ppm();
     let written = staged_write(&output, &bytes, "caption picture", overwrite)?;
     let mut receipt = json!({
@@ -6671,14 +6734,8 @@ fn burn_action(input: &Value) -> R<Value> {
         "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
     });
     if let Some(ref emb_path) = separate_embedded_output {
-        let (emb_report, emb_written) = staged_inject_mp4(
-            &track,
-            video.as_deref(),
-            emb_path,
-            &style,
-            overwrite,
-            yolo,
-        )?;
+        let (emb_report, emb_written) =
+            staged_inject_mp4(&track, video.as_deref(), emb_path, &style, overwrite, yolo)?;
         receipt["embedded_output"] = json!({
             "output": emb_path.display().to_string(),
             "output_format": "mp4",
@@ -6717,8 +6774,7 @@ fn inject_action(input: &Value) -> R<Value> {
     let video_options = resolve_burn_video_options(input)?;
     let video = path_field(input, "video")?;
 
-    let sidecar_paths =
-        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
+    let sidecar_paths = resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
 
     // Preflight all destinations before touching disk.
     refuse_existing(&output, "output", overwrite)?;
@@ -6786,9 +6842,9 @@ fn inject_action(input: &Value) -> R<Value> {
             "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
         });
         if let Some(ref b_out) = burned_output {
-            let video_path = video.as_deref().ok_or_else(|| {
-                "Writing burned_output requires video".to_string()
-            })?;
+            let video_path = video
+                .as_deref()
+                .ok_or_else(|| "Writing burned_output requires video".to_string())?;
             let b_ext = b_out
                 .extension()
                 .and_then(|v| v.to_str())
@@ -6898,8 +6954,7 @@ fn decode_cea_action(input: &Value) -> R<Value> {
     let yolo = bool_field(input, "yolo")?.unwrap_or(false);
     let sidecar_dir = path_field(input, "sidecar_dir")?;
     let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
-    let sidecar_paths =
-        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
+    let sidecar_paths = resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
     refuse_existing(&output, "output", overwrite)?;
     for (fmt, path) in &sidecar_paths {
         refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
@@ -6907,15 +6962,13 @@ fn decode_cea_action(input: &Value) -> R<Value> {
     let track = load_track(&source, &channel)?;
     let packet_count = match track.kind {
         TrackKind::Sidecar => 0,
-        TrackKind::Cea608 | TrackKind::Cea708 => {
-            std::fs::read_to_string(&source)
-                .map(|text| {
-                    parse_cea_capture(&text, track.kind == TrackKind::Cea708)
-                        .map(|packets| packets.len())
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0)
-        }
+        TrackKind::Cea608 | TrackKind::Cea708 => std::fs::read_to_string(&source)
+            .map(|text| {
+                parse_cea_capture(&text, track.kind == TrackKind::Cea708)
+                    .map(|packets| packets.len())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0),
     };
     write_sidecar(&track, &source, &output, &format, strip_metadata, overwrite)?;
     let written = std::fs::metadata(&output)
@@ -6964,7 +7017,8 @@ fn live_start_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let mut session = LiveCaptionSession::new(config, source.as_deref())?;
     session.persisted = true;
     let snapshot = session.build_checkpoint_snapshot(session.checkpoint_seq);
-    let (state_path, written) = write_checkpoint_snapshot_locked(&store, &snapshot, session.config.yolo)?;
+    let (state_path, written) =
+        write_checkpoint_snapshot_locked(&store, &snapshot, session.config.yolo)?;
     session.persisted_path = Some(state_path.clone());
     session.checkpoint_bytes = written;
     session.journal_offset = 0;
@@ -7014,8 +7068,7 @@ fn parse_one_live_item(
     ops: &mut Vec<ParsedLiveIngestOp>,
 ) -> R<u64> {
     let timestamp_ms = uint_field(item, "timestamp_ms")?.unwrap_or(default_pts_ms);
-    let channel = text_field(item, "cea_channel")?
-        .unwrap_or_else(|| default_channel.to_string());
+    let channel = text_field(item, "cea_channel")?.unwrap_or_else(|| default_channel.to_string());
     let mut next_pts = default_pts_ms.max(timestamp_ms);
     if let Some(sei_hex) = text_field(item, "sei_hex")? {
         let bytes = parse_hex_bytes(&sei_hex, "sei_hex")?;
@@ -7096,9 +7149,7 @@ fn live_ingest_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
         }
     }
     if ops.is_empty() {
-        return Err(
-            "The live_ingest action requires packet_hex, sei_hex, text, or packets".into(),
-        );
+        return Err("The live_ingest action requires packet_hex, sei_hex, text, or packets".into());
     }
     let count = ops.len();
     let mut records = Vec::with_capacity(count);
@@ -7290,8 +7341,7 @@ fn live_stop_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let output = path_field(input, "output")?.or_else(|| cfg.output.clone());
     let embedded_output =
         path_field(input, "embedded_output")?.or_else(|| cfg.embedded_output.clone());
-    let embed_subtitle =
-        bool_field(input, "embed_subtitle")?.unwrap_or(cfg.embed_subtitle);
+    let embed_subtitle = bool_field(input, "embed_subtitle")?.unwrap_or(cfg.embed_subtitle);
     let req_sidecars = sidecar_formats_field(input, "sidecars")?;
     let sidecars = if req_sidecars.is_empty() {
         cfg.sidecars.clone()
@@ -7299,19 +7349,12 @@ fn live_stop_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
         req_sidecars
     };
     let sidecar_dir = path_field(input, "sidecar_dir")?.or_else(|| cfg.sidecar_dir.clone());
-    let strip_metadata =
-        bool_field(input, "strip_metadata")?.unwrap_or(cfg.strip_metadata);
+    let strip_metadata = bool_field(input, "strip_metadata")?.unwrap_or(cfg.strip_metadata);
     let overwrite = bool_field(input, "overwrite")?.unwrap_or(cfg.overwrite);
     let yolo = bool_field(input, "yolo")?.unwrap_or(cfg.yolo);
     let style = cfg.style.clone();
 
-    let mp4_target = embedded_output.or_else(|| {
-        if embed_subtitle {
-            output.clone()
-        } else {
-            None
-        }
-    });
+    let mp4_target = embedded_output.or_else(|| if embed_subtitle { output.clone() } else { None });
     let sidecar_anchor = output.as_deref().or(mp4_target.as_deref());
     let sidecar_paths = match sidecar_anchor {
         Some(anchor) if !sidecars.is_empty() => {
@@ -7412,9 +7455,15 @@ mod tests {
     #[test]
     fn colour_parsing_accepts_both_forms() {
         let input = json!({ "fill_color": "#1AB2CE" });
-        assert_eq!(color_field(&input, "fill_color").unwrap(), Some([0x1A, 0xB2, 0xCE]));
+        assert_eq!(
+            color_field(&input, "fill_color").unwrap(),
+            Some([0x1A, 0xB2, 0xCE])
+        );
         let input = json!({ "fill_color": "1AB2CE" });
-        assert_eq!(color_field(&input, "fill_color").unwrap(), Some([0x1A, 0xB2, 0xCE]));
+        assert_eq!(
+            color_field(&input, "fill_color").unwrap(),
+            Some([0x1A, 0xB2, 0xCE])
+        );
         let input = json!({ "fill_color": "#12345" });
         assert!(color_field(&input, "fill_color").is_err());
         let input = json!({ "fill_color": "#GGHHII" });
@@ -7569,10 +7618,8 @@ mod tests {
 
     #[test]
     fn same_path_detects_equivalent_paths_symlinks_and_hardlinks() {
-        let dir = std::env::temp_dir().join(format!(
-            "caption-burn-in-same-path-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("caption-burn-in-same-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real_sub = dir.join("real");
         std::fs::create_dir_all(&real_sub).unwrap();
@@ -7606,10 +7653,8 @@ mod tests {
         let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::screen_capture::studio::encoder::MemorySink;
 
-        let dir = std::env::temp_dir().join(format!(
-            "caption-burn-in-live-pkt-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("caption-burn-in-live-pkt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out_anchor = dir.join("live_capture.mp4");
@@ -7685,13 +7730,25 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
             .count();
-        assert_eq!(white_before, 0, "frame before live caption arrival stays black");
-        assert!(white_after > 10, "live capture packet after CEA-608 EOC must carry burned glyphs");
+        assert_eq!(
+            white_before, 0,
+            "frame before live caption arrival stays black"
+        );
+        assert!(
+            white_after > 10,
+            "live capture packet after CEA-608 EOC must carry burned glyphs"
+        );
 
         let srt = std::fs::read_to_string(dir.join("live_capture.srt")).unwrap();
         let vtt = std::fs::read_to_string(dir.join("live_capture.vtt")).unwrap();
-        assert!(srt.contains("HI"), "live SRT sidecar carries decoded cue: {srt}");
-        assert!(vtt.starts_with("WEBVTT") && vtt.contains("HI"), "live VTT sidecar carries decoded cue: {vtt}");
+        assert!(
+            srt.contains("HI"),
+            "live SRT sidecar carries decoded cue: {srt}"
+        );
+        assert!(
+            vtt.starts_with("WEBVTT") && vtt.contains("HI"),
+            "live VTT sidecar carries decoded cue: {vtt}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7728,7 +7785,10 @@ mod tests {
                 self.1.finish()
             }
         }
-        studio.add_sink(Box::new(SharedSink(collector.clone(), MemorySink::default())));
+        studio.add_sink(Box::new(SharedSink(
+            collector.clone(),
+            MemorySink::default(),
+        )));
 
         let mut cfg = LiveCaptionConfig::default();
         cfg.style.width = 160;
@@ -7789,10 +7849,8 @@ mod tests {
         use crate::screen_capture::studio::scene::SceneSet;
         use crate::screen_capture::studio::{backdrop_source, StudioSession};
 
-        let dir = std::env::temp_dir().join(format!(
-            "caption-burn-in-prod-mp4-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("caption-burn-in-prod-mp4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mp4_path = dir.join("live_burned_recording.mp4");
@@ -7823,12 +7881,11 @@ mod tests {
         impl PacketSink for RealMp4Sink {
             fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
                 match packet.kind {
-                    CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => {
-                        self.0
-                            .as_mut()
-                            .ok_or("sink closed")?
-                            .push_bgra(&packet.bytes)
-                    }
+                    CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => self
+                        .0
+                        .as_mut()
+                        .ok_or("sink closed")?
+                        .push_bgra(&packet.bytes),
                     CapturePacketKind::Config | CapturePacketKind::Audio => Ok(()),
                 }
             }
@@ -7884,11 +7941,18 @@ mod tests {
 
         let (processed, burned, glyphs) = {
             let guard = session.lock().unwrap();
-            (guard.frames_processed, guard.frames_burned, guard.glyphs_burned)
+            (
+                guard.frames_processed,
+                guard.frames_burned,
+                guard.glyphs_burned,
+            )
         };
         set_active_live_session(None);
 
-        assert_eq!(processed, 11, "all 11 video frames passed through CaptionBurnInPacketSink");
+        assert_eq!(
+            processed, 11,
+            "all 11 video frames passed through CaptionBurnInPacketSink"
+        );
         assert_eq!(burned, 6, "only the 6 post-EOC frames burned live captions");
         assert!(glyphs > 0, "glyphs burned counter must be positive");
 
@@ -7948,8 +8012,14 @@ mod tests {
 
         let srt = std::fs::read_to_string(dir.join("live_burned_recording.srt")).unwrap();
         let vtt = std::fs::read_to_string(dir.join("live_burned_recording.vtt")).unwrap();
-        assert!(srt.contains("ON AIR"), "SRT sidecar must contain ON AIR: {srt}");
-        assert!(vtt.contains("ON AIR"), "VTT sidecar must contain ON AIR: {vtt}");
+        assert!(
+            srt.contains("ON AIR"),
+            "SRT sidecar must contain ON AIR: {srt}"
+        );
+        assert!(
+            vtt.contains("ON AIR"),
+            "VTT sidecar must contain ON AIR: {vtt}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8209,7 +8279,9 @@ mod tests {
             "persisted SEI writes must scale linearly, not quadratically (first={bytes_after_first_half}, second={bytes_second_half})"
         );
         let state_len = std::fs::metadata(live_session_state_path()).unwrap().len();
-        let journal_len = std::fs::metadata(live_session_journal_path()).unwrap().len();
+        let journal_len = std::fs::metadata(live_session_journal_path())
+            .unwrap()
+            .len();
         assert!(
             state_len + journal_len < 32_768,
             "compacted on-disk footprint must stay proportional to decoded state (state={state_len}, journal={journal_len})"
@@ -8272,7 +8344,9 @@ mod tests {
             "mid-cue padding stream must trigger geometric checkpoint compaction"
         );
         assert_eq!(
-            std::fs::metadata(live_session_journal_path()).unwrap().len(),
+            std::fs::metadata(live_session_journal_path())
+                .unwrap()
+                .len(),
             0,
             "compaction must truncate the journal after writing the checkpoint"
         );
@@ -8290,7 +8364,10 @@ mod tests {
                 "mid-cue CEA-608 state must survive compaction and cold reload: {vis:?}"
             );
             let report = g.burn_into_bgra(160, 96, &mut bgra, 25_400).unwrap();
-            assert!(report.glyphs > 0, "reloaded live caption must burn glyphs onto BGRA pixels");
+            assert!(
+                report.glyphs > 0,
+                "reloaded live caption must burn glyphs onto BGRA pixels"
+            );
         }
 
         let stopped = operation_with_runtime(
@@ -8474,10 +8551,8 @@ mod tests {
             mp4, MediaTags,
         };
 
-        let dir = std::env::temp_dir().join(format!(
-            "caption-burn-in-gop-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("caption-burn-in-gop-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -8488,9 +8563,15 @@ mod tests {
         let (w, h, fps) = (64usize, 64usize, 24u32);
         let topo = crate::media_pipeline::active_topology(false);
         let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, fps, 400));
-        let mut writer =
-            mp4::Mp4Writer::create_exclusive(&src_mp4, w as u32, h as u32, fps, &MediaTags::default(), &[])
-                .unwrap();
+        let mut writer = mp4::Mp4Writer::create_exclusive(
+            &src_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_video_config(enc.avcc_record());
         let y = vec![32u8; w * h];
         let u = vec![128u8; (w / 2) * (h / 2)];
@@ -8613,9 +8694,15 @@ mod tests {
         let (sample0, _) = hevc_enc.encode_idr_hvcc_rc(&pic).unwrap();
         let (sample1, _) = hevc_enc.encode_idr_hvcc_rc(&pic).unwrap();
 
-        let mut writer =
-            mp4::Mp4Writer::create_exclusive(&src_mp4, w as u32, h as u32, fps, &MediaTags::default(), &[])
-                .unwrap();
+        let mut writer = mp4::Mp4Writer::create_exclusive(
+            &src_mp4,
+            w as u32,
+            h as u32,
+            fps,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_video_codec(*b"hvc1", *b"hvcC", hevc_enc.hvcc());
         writer.set_color_info(1, 1, 1, false);
         writer.write_video_sample(&sample0, true).unwrap();

@@ -115,9 +115,9 @@ impl Md5 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         const S: [u32; 64] = [
-            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14,
-            20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
-            16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+            5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
         ];
         const K: [u32; 64] = [
             0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -328,11 +328,7 @@ impl<'a> BitReader<'a> {
         }
         let sign_bit = 1u64 << (bits - 1);
         if (raw & sign_bit) != 0 {
-            let ext = if bits >= 64 {
-                0
-            } else {
-                !((1u64 << bits) - 1)
-            };
+            let ext = if bits >= 64 { 0 } else { !((1u64 << bits) - 1) };
             Ok((raw | ext) as i64)
         } else {
             Ok(raw as i64)
@@ -734,7 +730,10 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
         ));
     }
     if track.sample_rate == 0 || track.sample_rate > 655_350 {
-        return Err(format!("Unsupported FLAC sample rate {}", track.sample_rate));
+        return Err(format!(
+            "Unsupported FLAC sample rate {}",
+            track.sample_rate
+        ));
     }
     let total_frames = track.frames();
     let channels = track.channels;
@@ -1022,9 +1021,7 @@ fn decode_subframe(
             }
             let shift = br.read_signed(5)?;
             if shift < 0 {
-                return Err(FrameDecodeError::Invalid(
-                    "Negative FLAC LPC shift".into(),
-                ));
+                return Err(FrameDecodeError::Invalid("Negative FLAC LPC shift".into()));
             }
             let shift = shift as u32;
             let mut coefs = Vec::with_capacity(order);
@@ -1226,13 +1223,15 @@ fn parse_vorbis_comments(body: &[u8], language: &mut [u8; 3], name: &mut String)
     if pos + 4 > body.len() {
         return;
     }
-    let count = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+    let count =
+        u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
     pos += 4;
     for _ in 0..count {
         if pos + 4 > body.len() {
             break;
         }
-        let len = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+        let len =
+            u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
         if pos + len > body.len() {
             break;
@@ -1302,9 +1301,7 @@ pub fn read_flac_header<R: Read>(reader: &mut R) -> Result<FlacStreamHeader, Str
             .map_err(|_| "FLAC metadata header is truncated".to_owned())?;
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
-        let length = (usize::from(hdr[1]) << 16)
-            | (usize::from(hdr[2]) << 8)
-            | usize::from(hdr[3]);
+        let length = (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
         match block_type {
             0 => {
                 if length < 34 {
@@ -1735,9 +1732,7 @@ pub fn decode_flac_prefix_from_file(
         bytes_read += 4;
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
-        let length = (usize::from(hdr[1]) << 16)
-            | (usize::from(hdr[2]) << 8)
-            | usize::from(hdr[3]);
+        let length = (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
         if block_type == 0 {
             if length > 64 * 1024 {
                 return Err("FLAC STREAMINFO block is unexpectedly large".into());
@@ -1945,7 +1940,10 @@ mod tests {
             "peak working bytes {peak_working} exceeded 512 KiB streaming bound"
         );
         for (a, b) in src.samples.iter().zip(&streamed) {
-            assert!((a - b).abs() < 1e-6, "streaming lossless mismatch {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "streaming lossless mismatch {a} vs {b}"
+            );
         }
 
         // Verify refusal when the caller's memory budget rejects the working set.

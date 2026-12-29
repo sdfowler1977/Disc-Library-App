@@ -34,9 +34,11 @@ const WAVE_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
 pub(super) fn aac_bitrate_bounds(sample_rate: u32, channels: u16) -> (u32, u32) {
     // ISO/IEC 14496-3 limits an AAC-LC raw_data_block to 6144 bits per channel.
     let block_bits = (6144u64 * u64::from(channels)).min(8184 * 8);
-    let max_kbps = ((block_bits * u64::from(sample_rate)) / (AAC_FRAMES as u64 * 1000))
-        .max(1) as u32;
-    let min_kbps = (16u32.saturating_mul(u32::from(channels))).min(max_kbps).max(16);
+    let max_kbps =
+        ((block_bits * u64::from(sample_rate)) / (AAC_FRAMES as u64 * 1000)).max(1) as u32;
+    let min_kbps = (16u32.saturating_mul(u32::from(channels)))
+        .min(max_kbps)
+        .max(16);
     (min_kbps, max_kbps)
 }
 
@@ -513,9 +515,15 @@ mod tests {
         // fmt chunk starts at offset 48 (RIFF 12 + JUNK 36)
         assert_eq!(&bytes[48..52], b"fmt ");
         assert_eq!(u32::from_le_bytes(bytes[52..56].try_into().unwrap()), 40);
-        assert_eq!(u16::from_le_bytes(bytes[56..58].try_into().unwrap()), 0xFFFE);
+        assert_eq!(
+            u16::from_le_bytes(bytes[56..58].try_into().unwrap()),
+            0xFFFE
+        );
         assert_eq!(u16::from_le_bytes(bytes[58..60].try_into().unwrap()), 6);
-        assert_eq!(u32::from_le_bytes(bytes[60..64].try_into().unwrap()), 96_000);
+        assert_eq!(
+            u32::from_le_bytes(bytes[60..64].try_into().unwrap()),
+            96_000
+        );
         assert_eq!(u16::from_le_bytes(bytes[70..72].try_into().unwrap()), 24);
         assert_eq!(u16::from_le_bytes(bytes[72..74].try_into().unwrap()), 22);
         assert_eq!(u16::from_le_bytes(bytes[74..76].try_into().unwrap()), 24);
@@ -557,8 +565,12 @@ mod tests {
     fn flac_roundtrips_all_depths_multichannel_and_high_sample_rates() {
         let mut input = vec![0.0; STEREO_BLOCK];
         input.extend((0..STEREO_BLOCK + 2).map(|n| (n as f32 * 0.013).sin()));
-        input[STEREO_BLOCK..STEREO_BLOCK + 4]
-            .copy_from_slice(&[-1.0, 1.0, 1.0 / 65536.0, -1.0 / 65536.0]);
+        input[STEREO_BLOCK..STEREO_BLOCK + 4].copy_from_slice(&[
+            -1.0,
+            1.0,
+            1.0 / 65536.0,
+            -1.0 / 65536.0,
+        ]);
         for depth in [16, 24, 32] {
             let bytes = recording("flac", depth, 192, &input, 137);
             let fields = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
@@ -587,14 +599,23 @@ mod tests {
         let bytes51 = recording_with("flac", 96_000, 6, &map51, 24, 192, &surround, 600);
         // Verify VORBIS_COMMENT block carries empty vendor string (zero provenance)
         // and preserves the multichannel speaker mask required for playback.
-        assert_eq!(bytes51[4] & 0x80, 0, "STREAMINFO must not be last when comment follows");
-        assert_eq!(bytes51[42], 0x84, "expected final VORBIS_COMMENT metadata block");
-        let comment_len = ((bytes51[43] as usize) << 16)
-            | ((bytes51[44] as usize) << 8)
-            | (bytes51[45] as usize);
+        assert_eq!(
+            bytes51[4] & 0x80,
+            0,
+            "STREAMINFO must not be last when comment follows"
+        );
+        assert_eq!(
+            bytes51[42], 0x84,
+            "expected final VORBIS_COMMENT metadata block"
+        );
+        let comment_len =
+            ((bytes51[43] as usize) << 16) | ((bytes51[44] as usize) << 8) | (bytes51[45] as usize);
         let comment_body = &bytes51[46..46 + comment_len];
         let vendor_len = u32::from_le_bytes(comment_body[0..4].try_into().unwrap());
-        assert_eq!(vendor_len, 0, "FLAC VORBIS_COMMENT vendor string must be empty");
+        assert_eq!(
+            vendor_len, 0,
+            "FLAC VORBIS_COMMENT vendor string must be empty"
+        );
         let tag_count = u32::from_le_bytes(comment_body[4..8].try_into().unwrap());
         assert_eq!(tag_count, 1);
         let tag_len = u32::from_le_bytes(comment_body[8..12].try_into().unwrap()) as usize;
@@ -613,7 +634,16 @@ mod tests {
         assert_eq!(decoded51.samples.len(), surround.len());
 
         // FLAC enforces its real RFC 9639 655,350 Hz maximum.
-        let bytes_max = recording_with("flac", FLAC_MAX_SAMPLE_RATE, 2, &default_channel_map(2), 16, 192, &input[..64], 64);
+        let bytes_max = recording_with(
+            "flac",
+            FLAC_MAX_SAMPLE_RATE,
+            2,
+            &default_channel_map(2),
+            16,
+            192,
+            &input[..64],
+            64,
+        );
         let decoded_max = disc_library::audio_codecs::flac::decode_flac(&bytes_max).unwrap();
         assert_eq!(decoded_max.sample_rate, FLAC_MAX_SAMPLE_RATE);
         assert!(validate_format_compatibility("flac", FLAC_MAX_SAMPLE_RATE + 1, 2, 16).is_err());

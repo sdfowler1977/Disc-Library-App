@@ -245,8 +245,12 @@ impl BroadcastState {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read broadcast capture state {}: {e}", path.display()))?;
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "Cannot read broadcast capture state {}: {e}",
+                path.display()
+            )
+        })?;
         serde_json::from_str(&raw)
             .map_err(|e| format!("Corrupt broadcast capture state {}: {e}", path.display()))
     }
@@ -293,10 +297,7 @@ fn state_mutex_for(data_dir: &Path) -> Arc<Mutex<()>> {
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 #[derive(Debug)]
@@ -444,8 +445,12 @@ pub fn ensure_schedule_runner(
     poll_interval_ms: u64,
     resource_mode: ResourceMode,
 ) -> R<Value> {
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Cannot create schedule runner data_dir {}: {e}", data_dir.display()))?;
+    fs::create_dir_all(data_dir).map_err(|e| {
+        format!(
+            "Cannot create schedule runner data_dir {}: {e}",
+            data_dir.display()
+        )
+    })?;
     let key = normalize_dir_key(data_dir);
     let poll_ms = clamp_poll_interval_ms(if poll_interval_ms == 0 {
         DEFAULT_SCHEDULE_POLL_MS
@@ -553,15 +558,13 @@ pub fn ensure_schedule_runner(
                 let next_due = {
                     let state_lock = state_mutex_for(&t_dir);
                     let _g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    BroadcastState::load(&t_dir)
-                        .ok()
-                        .and_then(|st| {
-                            st.schedules
-                                .iter()
-                                .filter(|s| s.enabled && s.next_run_epoch_sec > 0)
-                                .map(|s| s.next_run_epoch_sec)
-                                .min()
-                        })
+                    BroadcastState::load(&t_dir).ok().and_then(|st| {
+                        st.schedules
+                            .iter()
+                            .filter(|s| s.enabled && s.next_run_epoch_sec > 0)
+                            .map(|s| s.next_run_epoch_sec)
+                            .min()
+                    })
                 };
 
                 let (lock, cvar) = &*t_wake;
@@ -574,7 +577,8 @@ pub fn ensure_schedule_runner(
                     retry_after.clear();
                     continue;
                 }
-                let poll_dur = Duration::from_millis(clamp_poll_interval_ms(guard.poll_interval_ms));
+                let poll_dur =
+                    Duration::from_millis(clamp_poll_interval_ms(guard.poll_interval_ms));
                 let sleep_dur = match next_due {
                     Some(due_sec) => {
                         let cur = now_epoch_sec();
@@ -582,7 +586,9 @@ pub fn ensure_schedule_runner(
                             poll_dur
                         } else {
                             let until = Duration::from_secs(due_sec.saturating_sub(cur));
-                            poll_dur.min(until).max(Duration::from_millis(MIN_SCHEDULE_POLL_MS))
+                            poll_dur
+                                .min(until)
+                                .max(Duration::from_millis(MIN_SCHEDULE_POLL_MS))
                         }
                     }
                     None => poll_dur,
@@ -1052,7 +1058,9 @@ pub fn parse_utc_timestamp(raw: &str) -> R<u64> {
     }
     let days = days_from_civil(y, m, d);
     if days < 0 {
-        return Err(format!("Timestamp before 1970-01-01 is unsupported: {raw:?}"));
+        return Err(format!(
+            "Timestamp before 1970-01-01 is unsupported: {raw:?}"
+        ));
     }
     Ok((days as u64) * 86_400 + hh * 3600 + mm * 60 + ss)
 }
@@ -1075,7 +1083,9 @@ fn parse_weekday_token(raw: &str) -> R<(&'static str, u8)> {
 fn parse_time_of_day(raw: &str) -> R<(u64, u64, u64)> {
     let parts: Vec<&str> = raw.trim().split(':').collect();
     if parts.len() < 2 || parts.len() > 3 {
-        return Err(format!("Invalid time_of_day {raw:?} (expected HH:MM or HH:MM:SS)"));
+        return Err(format!(
+            "Invalid time_of_day {raw:?} (expected HH:MM or HH:MM:SS)"
+        ));
     }
     let hh: u64 = parts[0]
         .parse()
@@ -1157,7 +1167,8 @@ pub fn parse_radio_directory(body: &[u8], base_url: &str) -> R<Vec<RadioStation>
                     if listen.is_empty() {
                         continue;
                     }
-                    let stream_url = resolve_url(base_url, listen).unwrap_or_else(|_| listen.to_owned());
+                    let stream_url =
+                        resolve_url(base_url, listen).unwrap_or_else(|_| listen.to_owned());
                     let name = item
                         .get("server_name")
                         .or_else(|| item.get("name"))
@@ -1174,7 +1185,10 @@ pub fn parse_radio_directory(body: &[u8], base_url: &str) -> R<Vec<RadioStation>
                     let bitrate_kbps = item
                         .get("bitrate")
                         .or_else(|| item.get("ice-bitrate"))
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0) as u32;
                     let codec = item
                         .get("server_type")
@@ -1263,7 +1277,10 @@ pub fn parse_radio_directory(body: &[u8], base_url: &str) -> R<Vec<RadioStation>
                         bitrate_kbps: item
                             .get("bitrate_kbps")
                             .or_else(|| item.get("bitrate"))
-                            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                            })
                             .unwrap_or(0) as u32,
                         homepage: item
                             .get("homepage")
@@ -1280,15 +1297,23 @@ pub fn parse_radio_directory(body: &[u8], base_url: &str) -> R<Vec<RadioStation>
 
     // 3. PLS playlist (`[playlist]` / `File1=...` / `Title1=...`)
     if trimmed.to_ascii_lowercase().contains("[playlist]") {
-        let mut files: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
-        let mut titles: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+        let mut files: std::collections::BTreeMap<usize, String> =
+            std::collections::BTreeMap::new();
+        let mut titles: std::collections::BTreeMap<usize, String> =
+            std::collections::BTreeMap::new();
         for line in trimmed.lines() {
             let line = line.trim();
             if let Some((k, v)) = line.split_once('=') {
                 let kl = k.trim().to_ascii_lowercase();
-                if let Some(num) = kl.strip_prefix("file").and_then(|n| n.parse::<usize>().ok()) {
+                if let Some(num) = kl
+                    .strip_prefix("file")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
                     files.insert(num, v.trim().to_owned());
-                } else if let Some(num) = kl.strip_prefix("title").and_then(|n| n.parse::<usize>().ok()) {
+                } else if let Some(num) = kl
+                    .strip_prefix("title")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
                     titles.insert(num, v.trim().to_owned());
                 }
             }
@@ -1399,7 +1424,10 @@ fn xml_unescape(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&#39;", "'");
-    if let Some(inner) = out.strip_prefix("<![CDATA[").and_then(|v| v.strip_suffix("]]>")) {
+    if let Some(inner) = out
+        .strip_prefix("<![CDATA[")
+        .and_then(|v| v.strip_suffix("]]>"))
+    {
         out = inner.to_owned();
     }
     out
@@ -1527,14 +1555,12 @@ pub fn parse_podcast_feed(xml_bytes: &[u8], base_url: &str) -> R<ParsedPodcastFe
 
         let mut episodes = Vec::new();
         for (idx, item) in extract_xml_blocks(&channel, "item").into_iter().enumerate() {
-            let enc_tag = find_xml_open_tags(&item, "enclosure")
-                .into_iter()
-                .next();
+            let enc_tag = find_xml_open_tags(&item, "enclosure").into_iter().next();
             let Some(enc_url_raw) = enc_tag.and_then(|t| parse_xml_attr(t, "url")) else {
                 continue;
             };
-            let enclosure_url =
-                resolve_url(base_url, enc_url_raw.trim()).unwrap_or_else(|_| enc_url_raw.trim().to_owned());
+            let enclosure_url = resolve_url(base_url, enc_url_raw.trim())
+                .unwrap_or_else(|_| enc_url_raw.trim().to_owned());
             let mime_type = enc_tag
                 .and_then(|t| parse_xml_attr(t, "type"))
                 .unwrap_or_else(|| "audio/mpeg".to_owned());
@@ -1553,8 +1579,8 @@ pub fn parse_podcast_feed(xml_bytes: &[u8], base_url: &str) -> R<ParsedPodcastFe
             let episode_number = extract_xml_tag_text(&item, "itunes:episode")
                 .and_then(|s| s.parse::<u16>().ok())
                 .or(Some((idx + 1) as u16));
-            let season_number = extract_xml_tag_text(&item, "itunes:season")
-                .and_then(|s| s.parse::<u16>().ok());
+            let season_number =
+                extract_xml_tag_text(&item, "itunes:season").and_then(|s| s.parse::<u16>().ok());
             episodes.push(PodcastEpisode {
                 guid,
                 title: ep_title,
@@ -1591,17 +1617,14 @@ pub fn parse_podcast_feed(xml_bytes: &[u8], base_url: &str) -> R<ParsedPodcastFe
         let description = extract_xml_tag_text(header_slice, "subtitle").unwrap_or_default();
         let mut episodes = Vec::new();
         for (idx, entry) in extract_xml_blocks(&xml, "entry").into_iter().enumerate() {
-            let link_tag = find_xml_open_tags(&entry, "link")
-                .into_iter()
-                .find(|t| {
-                    parse_xml_attr(t, "rel")
-                        .is_some_and(|r| r.eq_ignore_ascii_case("enclosure"))
-                });
+            let link_tag = find_xml_open_tags(&entry, "link").into_iter().find(|t| {
+                parse_xml_attr(t, "rel").is_some_and(|r| r.eq_ignore_ascii_case("enclosure"))
+            });
             let Some(href_raw) = link_tag.and_then(|t| parse_xml_attr(t, "href")) else {
                 continue;
             };
-            let enclosure_url =
-                resolve_url(base_url, href_raw.trim()).unwrap_or_else(|_| href_raw.trim().to_owned());
+            let enclosure_url = resolve_url(base_url, href_raw.trim())
+                .unwrap_or_else(|_| href_raw.trim().to_owned());
             let mime_type = link_tag
                 .and_then(|t| parse_xml_attr(t, "type"))
                 .unwrap_or_else(|| "audio/mpeg".to_owned());
@@ -1682,7 +1705,9 @@ pub fn parse_podcast_directory(body: &[u8], base_url: &str) -> R<Vec<Value>> {
             }
         }
     }
-    if trimmed.to_ascii_lowercase().contains("<opml") || trimmed.to_ascii_lowercase().contains("<outline") {
+    if trimmed.to_ascii_lowercase().contains("<opml")
+        || trimmed.to_ascii_lowercase().contains("<outline")
+    {
         let mut out = Vec::new();
         for tag in find_xml_open_tags(trimmed, "outline") {
             let Some(xml_url) = parse_xml_attr(tag, "xmlUrl") else {
@@ -1885,13 +1910,17 @@ fn open_icy_stream(
         let mut tmp = [0u8; 1024];
         let header_end = loop {
             if hdr_buf.len() > 32 * 1024 {
-                return Err(format!("Radio stream response header exceeded 32 KiB for {current}"));
+                return Err(format!(
+                    "Radio stream response header exceeded 32 KiB for {current}"
+                ));
             }
             let n = conn
                 .read(&mut tmp)
                 .map_err(|e| format!("Failed reading radio stream header from {current}: {e}"))?;
             if n == 0 {
-                return Err(format!("Radio stream closed before sending headers: {current}"));
+                return Err(format!(
+                    "Radio stream closed before sending headers: {current}"
+                ));
             }
             hdr_buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1940,7 +1969,9 @@ fn open_icy_stream(
             }
         }
         if !(200..300).contains(&status_code) {
-            return Err(format!("Radio stream returned HTTP {status_code} for {current}"));
+            return Err(format!(
+                "Radio stream returned HTTP {status_code} for {current}"
+            ));
         }
 
         return Ok((
@@ -2034,9 +2065,17 @@ fn write_radio_track_file(
         TrackTags::default()
     };
 
-    let dest_dir = req.output_dir.join("Radio").join(&station_dir).join(&artist_dir);
-    fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Cannot create radio output folder {}: {e}", dest_dir.display()))?;
+    let dest_dir = req
+        .output_dir
+        .join("Radio")
+        .join(&station_dir)
+        .join(&artist_dir);
+    fs::create_dir_all(&dest_dir).map_err(|e| {
+        format!(
+            "Cannot create radio output folder {}: {e}",
+            dest_dir.display()
+        )
+    })?;
 
     let req_fmt = req.output_format.trim().to_ascii_lowercase();
     let detected = detect_format(raw_audio);
@@ -2077,7 +2116,10 @@ fn write_radio_track_file(
                 "Cannot transcode radio segment to {req_fmt}: unrecognized input audio format ({content_type})"
             )
         })?;
-        let dummy_path = PathBuf::from(format!("track.{}", extension_for_mime(content_type, raw_audio)));
+        let dummy_path = PathBuf::from(format!(
+            "track.{}",
+            extension_for_mime(content_type, raw_audio)
+        ));
         let pcm = decode_input(in_fmt, raw_audio, &dummy_path)?;
         let requested_fmt = OutputFormat::from_option(&req_fmt)?;
         let src_codec = if in_fmt == InputFormat::Ogg {
@@ -2165,7 +2207,10 @@ fn capture_single_radio_station(req: &RadioCaptureRequest) -> R<StationCaptureRe
     }
 
     if raw_stream.is_empty() {
-        return Err(format!("Radio station {} returned zero audio bytes", req.stream_url));
+        return Err(format!(
+            "Radio station {} returned zero audio bytes",
+            req.stream_url
+        ));
     }
 
     // Demux ICY metadata blocks if `icy-metaint` was advertised.
@@ -2303,7 +2348,11 @@ fn capture_single_radio_station(req: &RadioCaptureRequest) -> R<StationCaptureRe
 
     if saved_tracks.is_empty() {
         let total = segments.len().min(u16::MAX as usize) as u16;
-        let split_src = if saw_icy_title { "icy_metadata" } else { "single_stream" };
+        let split_src = if saw_icy_title {
+            "icy_metadata"
+        } else {
+            "single_stream"
+        };
         let mut req_eff = req.clone();
         req_eff.bitrate_kbps = bitrate_kbps;
         for (idx, seg) in segments.iter().enumerate() {
@@ -2383,8 +2432,9 @@ fn rule_matches_track(
     if !rule.enabled {
         return false;
     }
-    let has_criterion =
-        !rule.artist.trim().is_empty() || !rule.title.trim().is_empty() || !rule.genre.trim().is_empty();
+    let has_criterion = !rule.artist.trim().is_empty()
+        || !rule.title.trim().is_empty()
+        || !rule.genre.trim().is_empty();
     if !has_criterion {
         return false;
     }
@@ -2394,7 +2444,9 @@ fn rule_matches_track(
     let artist_l = artist.to_ascii_lowercase();
     let title_l = title.to_ascii_lowercase();
     let genre_l = genre.to_ascii_lowercase();
-    if !rule.artist.trim().is_empty() && !artist_l.contains(&rule.artist.trim().to_ascii_lowercase()) {
+    if !rule.artist.trim().is_empty()
+        && !artist_l.contains(&rule.artist.trim().to_ascii_lowercase())
+    {
         return false;
     }
     if !rule.title.trim().is_empty() && !title_l.contains(&rule.title.trim().to_ascii_lowercase()) {
@@ -2441,7 +2493,15 @@ fn apply_wishlist_to_tracks(
                     .path
                     .file_name()
                     .map(|n| n.to_os_string())
-                    .unwrap_or_else(|| format!("{:02} - {}.{}", track.index, sanitize_name(&track.title, "Track"), track.format).into()),
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{:02} - {}.{}",
+                            track.index,
+                            sanitize_name(&track.title, "Track"),
+                            track.format
+                        )
+                        .into()
+                    }),
             );
             let copied = fs::copy(&track.path, &wl_path).is_ok();
             let saved_path = if copied {
@@ -2484,7 +2544,10 @@ fn download_podcast_episode(
 ) -> R<(PathBuf, u64, bool)> {
     let bytes = fetch_url(&ep.enclosure_url, &[], timeout)?;
     if bytes.is_empty() {
-        return Err(format!("Podcast episode {} returned empty body", ep.enclosure_url));
+        return Err(format!(
+            "Podcast episode {} returned empty body",
+            ep.enclosure_url
+        ));
     }
     if max_bytes > 0 && bytes.len() > max_bytes {
         return Err(format!(
@@ -2641,7 +2704,11 @@ fn resolve_resource_limits(mode: ResourceMode) -> (usize, usize, usize) {
 
 /// Authoritative operation entry point called from CLI (`--broadcast-capture`),
 /// MCP/ACP/A2A bridge, and the UI Operations panel.
-pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: ResourceMode) -> R<Value> {
+pub fn operation_in(
+    input: &Value,
+    default_data_dir: &Path,
+    resource_mode: ResourceMode,
+) -> R<Value> {
     let started = Instant::now();
     let fields = input
         .as_object()
@@ -2722,7 +2789,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         }
         "schedule_run_due" => {
             let now = opt_u64(fields, "now_epoch_sec")?.unwrap_or_else(now_epoch_sec);
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let outcome = run_due_schedules_internal(
                 &data_dir,
                 &output_dir,
@@ -2780,7 +2848,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         }
 
         "radio_discover" => {
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let query = opt_str(fields, "query").map(str::to_ascii_lowercase);
             let genre_f = opt_str(fields, "genre").map(str::to_ascii_lowercase);
             let country_f = opt_str(fields, "country").map(str::to_ascii_lowercase);
@@ -2790,7 +2859,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
             let limit = opt_u64(fields, "limit")?.unwrap_or(100) as usize;
             let save_results = opt_bool(fields, "save_results", false)?;
 
-            let (source_label, mut candidates) = if let Some(dir_url) = opt_str(fields, "directory_url").or_else(|| opt_str(fields, "url")) {
+            let (source_label, mut candidates) = if let Some(dir_url) =
+                opt_str(fields, "directory_url").or_else(|| opt_str(fields, "url"))
+            {
                 let valid = validate_http_url(dir_url, "directory_url")?;
                 let body = fetch_url(&valid, &[], timeout)?;
                 let parsed = parse_radio_directory(&body, &valid)?;
@@ -2925,13 +2996,16 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 Some(v) if v > 0 => v as usize,
                 _ => default_stream_cap,
             };
-            let output_format = opt_str(fields, "output_format").unwrap_or("source").to_owned();
+            let output_format = opt_str(fields, "output_format")
+                .unwrap_or("source")
+                .to_owned();
             let auto_split = opt_bool(fields, "auto_split", true)?;
             let acoustic_split = opt_bool(fields, "acoustic_split", true)?;
             let write_tags = opt_bool(fields, "write_tags", true)?;
             let track_sheet = opt_bool(fields, "track_sheet", true)?;
             let apply_wishlist = opt_bool(fields, "apply_wishlist", true)?;
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
 
             let mut requests: Vec<RadioCaptureRequest> = Vec::new();
             if let Some(arr) = fields.get("stations").and_then(Value::as_array) {
@@ -2958,10 +3032,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned(),
-                        bitrate_kbps: obj
-                            .get("bitrate_kbps")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32,
+                        bitrate_kbps: obj.get("bitrate_kbps").and_then(Value::as_u64).unwrap_or(0)
+                            as u32,
                         output_dir: output_dir.clone(),
                         output_format: output_format.clone(),
                         duration_seconds,
@@ -2976,9 +3048,7 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
             }
             if let Some(ids) = fields.get("station_ids").and_then(Value::as_array) {
                 for id_val in ids {
-                    let id = id_val
-                        .as_str()
-                        .ok_or("station_ids entries must be text")?;
+                    let id = id_val.as_str().ok_or("station_ids entries must be text")?;
                     let st = state
                         .stations
                         .iter()
@@ -3023,7 +3093,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                         track_sheet,
                         timeout,
                     });
-                } else if let Some(url) = opt_str(fields, "stream_url").or_else(|| opt_str(fields, "url")) {
+                } else if let Some(url) =
+                    opt_str(fields, "stream_url").or_else(|| opt_str(fields, "url"))
+                {
                     let valid = validate_http_url(url, "stream_url")?;
                     requests.push(RadioCaptureRequest {
                         station_name: opt_str(fields, "name").unwrap_or("").to_owned(),
@@ -3071,8 +3143,7 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
             let mut all_wl_matches = Vec::new();
             if apply_wishlist && !state.wishlist.is_empty() {
                 for st_res in &results {
-                    let matched =
-                        apply_wishlist_to_tracks(&mut state, &st_res.tracks, &output_dir);
+                    let matched = apply_wishlist_to_tracks(&mut state, &st_res.tracks, &output_dir);
                     all_wl_matches.extend(matched);
                 }
                 if !all_wl_matches.is_empty() {
@@ -3187,7 +3258,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         }
 
         "podcast_discover" => {
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let query = opt_str(fields, "query").map(str::to_ascii_lowercase);
             let genre_f = opt_str(fields, "genre").map(str::to_ascii_lowercase);
             let limit = opt_u64(fields, "limit")?.unwrap_or(100) as usize;
@@ -3259,7 +3331,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                     .ok_or("podcast_subscribe requires feed_url or url")?,
                 "feed_url",
             )?;
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let body = fetch_url(&feed_url, &[], timeout)?;
             let parsed = parse_podcast_feed(&body, &feed_url)?;
             let id = opt_str(fields, "id")
@@ -3277,7 +3350,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 downloaded_guids: Vec::new(),
                 last_sync_epoch_sec: now_epoch_sec(),
             };
-            state.podcasts.retain(|p| p.id != id && p.feed_url != sub.feed_url);
+            state
+                .podcasts
+                .retain(|p| p.id != id && p.feed_url != sub.feed_url);
             state.podcasts.push(sub.clone());
             state.save(&data_dir)?;
             Ok(json!({
@@ -3312,7 +3387,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         })),
 
         "podcast_download" => {
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let write_tags = opt_bool(fields, "write_tags", true)?;
             let max_episodes = opt_u64(fields, "max_episodes")?.unwrap_or(1).max(1) as usize;
             let ep_guid = opt_str(fields, "episode_guid");
@@ -3357,7 +3433,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 }));
             }
 
-            let sub_idx = if let Some(pid) = opt_str(fields, "podcast_id").or_else(|| opt_str(fields, "id")) {
+            let sub_idx = if let Some(pid) =
+                opt_str(fields, "podcast_id").or_else(|| opt_str(fields, "id"))
+            {
                 Some(
                     state
                         .podcasts
@@ -3374,7 +3452,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 validate_http_url(
                     opt_str(fields, "feed_url")
                         .or_else(|| opt_str(fields, "url"))
-                        .ok_or("podcast_download requires podcast_id, feed_url, or enclosure_url")?,
+                        .ok_or(
+                            "podcast_download requires podcast_id, feed_url, or enclosure_url",
+                        )?,
                     "feed_url",
                 )?
             };
@@ -3432,7 +3512,8 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
         }
 
         "podcast_sync" => {
-            let timeout = Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
+            let timeout =
+                Duration::from_millis(opt_u64(fields, "timeout_ms")?.unwrap_or(15_000).max(500));
             let write_tags = opt_bool(fields, "write_tags", true)?;
             let max_episodes = opt_u64(fields, "max_episodes")?.unwrap_or(10).max(1) as usize;
             let filter_id = opt_str(fields, "podcast_id").or_else(|| opt_str(fields, "id"));
@@ -3489,7 +3570,10 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 }));
             }
             if filter_id.is_some() && synced_shows == 0 {
-                return Err(format!("Podcast subscription {:?} not found", filter_id.unwrap()));
+                return Err(format!(
+                    "Podcast subscription {:?} not found",
+                    filter_id.unwrap()
+                ));
             }
             state.save(&data_dir)?;
             Ok(json!({
@@ -3510,22 +3594,23 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
             if !matches!(kind.as_str(), "once" | "weekly") {
                 return Err("schedule_kind must be 'once' or 'weekly'".into());
             }
-            let (station_id, stream_url, default_name) = if let Some(sid) = opt_str(fields, "station_id") {
-                let st = state
-                    .stations
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .ok_or_else(|| format!("Radio station {sid:?} not found"))?;
-                (Some(st.id.clone()), st.stream_url.clone(), st.name.clone())
-            } else {
-                let url = validate_http_url(
-                    opt_str(fields, "stream_url")
-                        .or_else(|| opt_str(fields, "url"))
-                        .ok_or("schedule_add requires station_id or stream_url/url")?,
-                    "stream_url",
-                )?;
-                (None, url, "Scheduled Station".to_owned())
-            };
+            let (station_id, stream_url, default_name) =
+                if let Some(sid) = opt_str(fields, "station_id") {
+                    let st = state
+                        .stations
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .ok_or_else(|| format!("Radio station {sid:?} not found"))?;
+                    (Some(st.id.clone()), st.stream_url.clone(), st.name.clone())
+                } else {
+                    let url = validate_http_url(
+                        opt_str(fields, "stream_url")
+                            .or_else(|| opt_str(fields, "url"))
+                            .ok_or("schedule_add requires station_id or stream_url/url")?,
+                        "stream_url",
+                    )?;
+                    (None, url, "Scheduled Station".to_owned())
+                };
             let duration_seconds = opt_u64(fields, "duration_seconds")?.unwrap_or(60).max(1);
             let now = opt_u64(fields, "now_epoch_sec")?.unwrap_or_else(now_epoch_sec);
 
@@ -3553,7 +3638,11 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                         .filter(|p| !p.trim().is_empty())
                         .map(|p| parse_weekday_token(p).map(|(tok, _)| tok.to_owned()))
                         .collect::<R<Vec<_>>>()?,
-                    _ => return Err("Weekly schedule requires weekdays (e.g. ['mon','wed','fri'])".into()),
+                    _ => {
+                        return Err(
+                            "Weekly schedule requires weekdays (e.g. ['mon','wed','fri'])".into(),
+                        )
+                    }
                 };
                 if raw_days.is_empty() {
                     return Err("Weekly schedule requires at least one weekday".into());
@@ -3581,7 +3670,9 @@ pub fn operation_in(input: &Value, default_data_dir: &Path, resource_mode: Resou
                 duration_seconds,
                 max_bytes: opt_u64(fields, "max_bytes")?.map(|v| v as usize),
                 output_dir: output_dir.display().to_string(),
-                output_format: opt_str(fields, "output_format").unwrap_or("source").to_owned(),
+                output_format: opt_str(fields, "output_format")
+                    .unwrap_or("source")
+                    .to_owned(),
                 auto_split: opt_bool(fields, "auto_split", true)?,
                 write_tags: opt_bool(fields, "write_tags", true)?,
                 enabled: opt_bool(fields, "enabled", true)?,
@@ -3857,7 +3948,8 @@ mod tests {
         assert_eq!(rec["stations_recorded"], 2);
         assert_eq!(rec["tracks_saved"], 3);
         assert_eq!(rec["wishlist_matches"].as_array().unwrap().len(), 1);
-        let first_track_path = PathBuf::from(rec["stations"][0]["tracks"][0]["path"].as_str().unwrap());
+        let first_track_path =
+            PathBuf::from(rec["stations"][0]["tracks"][0]["path"].as_str().unwrap());
         let tagged = parse_id3v2(&fs::read(&first_track_path).unwrap()).unwrap();
         assert_eq!(tagged.artist.as_deref(), Some("Blue Quartet"));
         assert_eq!(tagged.title.as_deref(), Some("Night Train"));
@@ -3955,8 +4047,12 @@ mod tests {
         });
 
         // Before starting the runner, continuation_mode must honestly report one-shot-cli.
-        let before = operation_in(&json!({"action": "schedule_status"}), &dir, ResourceMode::Standard)
-            .unwrap();
+        let before = operation_in(
+            &json!({"action": "schedule_status"}),
+            &dir,
+            ResourceMode::Standard,
+        )
+        .unwrap();
         assert_eq!(before["continuation_mode"], "one-shot-cli");
         assert_eq!(before["scheduler"]["running"], false);
 
@@ -3992,8 +4088,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut fired = false;
         while Instant::now() < deadline {
-            let list = operation_in(&json!({"action": "schedule_list"}), &dir, ResourceMode::Standard)
-                .unwrap();
+            let list = operation_in(
+                &json!({"action": "schedule_list"}),
+                &dir,
+                ResourceMode::Standard,
+            )
+            .unwrap();
             let s = &list["schedules"][0];
             if s["run_count"].as_u64() == Some(1) && s["enabled"] == false {
                 fired = true;
@@ -4001,12 +4101,22 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(fired, "background schedule runner did not execute due schedule unattended");
-
-        let status = operation_in(&json!({"action": "schedule_status"}), &dir, ResourceMode::Standard)
-            .unwrap();
         assert!(
-            status["scheduler"]["auto_executed_count"].as_u64().unwrap_or(0) >= 1,
+            fired,
+            "background schedule runner did not execute due schedule unattended"
+        );
+
+        let status = operation_in(
+            &json!({"action": "schedule_status"}),
+            &dir,
+            ResourceMode::Standard,
+        )
+        .unwrap();
+        assert!(
+            status["scheduler"]["auto_executed_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
             "scheduler must report auto_executed_count >= 1: {status}"
         );
 
@@ -4015,13 +4125,21 @@ mod tests {
             .join("Unattended Night Pulse")
             .join("Trio North")
             .join("01 - Dawn Pulse.mp3");
-        assert!(track_path.is_file(), "expected unattended track at {}", track_path.display());
+        assert!(
+            track_path.is_file(),
+            "expected unattended track at {}",
+            track_path.display()
+        );
         let tagged = parse_id3v2(&fs::read(&track_path).unwrap()).unwrap();
         assert_eq!(tagged.artist.as_deref(), Some("Trio North"));
         assert_eq!(tagged.title.as_deref(), Some("Dawn Pulse"));
 
-        let stopped = operation_in(&json!({"action": "schedule_stop"}), &dir, ResourceMode::Standard)
-            .unwrap();
+        let stopped = operation_in(
+            &json!({"action": "schedule_stop"}),
+            &dir,
+            ResourceMode::Standard,
+        )
+        .unwrap();
         assert_eq!(stopped["continuation_mode"], "one-shot-cli");
         assert_eq!(stopped["scheduler"]["running"], false);
 

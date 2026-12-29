@@ -252,7 +252,10 @@ fn require_path_field<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&
 }
 
 /// Parses operational settings from a JSON request object overlaid on `base`.
-pub fn config_from_request(fields: &Map<String, Value>, base: &Jpeg2000Config) -> Result<Jpeg2000Config, String> {
+pub fn config_from_request(
+    fields: &Map<String, Value>,
+    base: &Jpeg2000Config,
+) -> Result<Jpeg2000Config, String> {
     let mut cfg = base.clone();
     if let Some(mode) = fields.get("mode").and_then(Value::as_str) {
         cfg.encode.lossless = match mode {
@@ -488,7 +491,12 @@ pub fn compare_images(orig: &J2kImage, test: &J2kImage) -> Result<Value, String>
     let mut per_component = Vec::with_capacity(orig.components.len());
     let mut max_peak = 0.0f64;
 
-    for (idx, (a, b)) in orig.components.iter().zip(test.components.iter()).enumerate() {
+    for (idx, (a, b)) in orig
+        .components
+        .iter()
+        .zip(test.components.iter())
+        .enumerate()
+    {
         if a.samples.len() != b.samples.len() {
             return Err(format!("component {idx} sample length mismatch"));
         }
@@ -545,11 +553,7 @@ pub fn compare_images(orig: &J2kImage, test: &J2kImage) -> Result<Value, String>
 /// `FORBIDDEN_STRINGS` appear anywhere in the file (constant O(256 KiB) memory).
 fn stream_scan_forbidden_strings(path: &Path) -> Result<Option<String>, String> {
     let mut file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let max_needle = FORBIDDEN_STRINGS
-        .iter()
-        .map(|n| n.len())
-        .max()
-        .unwrap_or(0);
+    let max_needle = FORBIDDEN_STRINGS.iter().map(|n| n.len()).max().unwrap_or(0);
     let overlap = max_needle.saturating_sub(1);
     const CHUNK_SIZE: usize = 256 * 1024;
     let mut buf = vec![0u8; overlap + CHUNK_SIZE];
@@ -745,12 +749,8 @@ fn stream_inspect_jp2(path: &Path) -> Result<(Jp2HeaderInfo, (u64, u64)), String
         match &tag {
             b"jp2h" => {
                 let body_len = (blen - hlen) as usize;
-                let (mut body, _jp2h_lease) = try_alloc_zeroed::<u8>(
-                    body_len,
-                    "jpeg2000.jp2h",
-                    "JP2 header box",
-                    false,
-                )?;
+                let (mut body, _jp2h_lease) =
+                    try_alloc_zeroed::<u8>(body_len, "jpeg2000.jp2h", "JP2 header box", false)?;
                 file.seek(SeekFrom::Start(pos + hlen))
                     .map_err(|e| format!("seek jp2h failed: {e}"))?;
                 file.read_exact(&mut body)
@@ -821,9 +821,8 @@ pub fn verify_output_clean(path: &Path) -> Result<Value, String> {
         }
         let mut reader = Mjp2Reader::open(path)?;
         if reader.has_provenance {
-            violations.push(
-                "MP4/MOV container contains provenance boxes or non-zero timestamps".into(),
-            );
+            violations
+                .push("MP4/MOV container contains provenance boxes or non-zero timestamps".into());
         }
         let com_count = reader.count_frame_com_markers()?;
         if com_count > 0 {
@@ -1162,7 +1161,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let ref_frame_meta = first_img.clone();
 
             let frame_working_bytes = estimate_frame_working_bytes(width, height, components);
-            let plan = compute_video_batch_plan(frame_working_bytes, frame_paths.len(), &cfg.encode);
+            let plan =
+                compute_video_batch_plan(frame_working_bytes, frame_paths.len(), &cfg.encode);
 
             let mut writer = Mjp2Writer::create_with_buffer_size(
                 output,
@@ -1191,77 +1191,78 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
                     }
                 }
 
-                let encoded_batch: Vec<Result<Vec<u8>, String>> =
-                    if loaded.len() > 1 && plan.workers > 1 {
-                        let frame_threads = plan.workers.min(loaded.len());
-                        let inner_workers = (plan.workers / frame_threads).max(1);
-                        let mut per_frame_params = cfg.encode.clone();
-                        per_frame_params.workers = inner_workers;
+                let encoded_batch: Vec<Result<Vec<u8>, String>> = if loaded.len() > 1
+                    && plan.workers > 1
+                {
+                    let frame_threads = plan.workers.min(loaded.len());
+                    let inner_workers = (plan.workers / frame_threads).max(1);
+                    let mut per_frame_params = cfg.encode.clone();
+                    per_frame_params.workers = inner_workers;
 
-                        let next_idx = AtomicUsize::new(0);
-                        let active_frame_threads = AtomicUsize::new(0);
-                        let mut results: Vec<Option<Result<(Vec<u8>, CodestreamExecStats), String>>> =
-                            (0..loaded.len()).map(|_| None).collect();
-                        let p_ref = &per_frame_params;
+                    let next_idx = AtomicUsize::new(0);
+                    let active_frame_threads = AtomicUsize::new(0);
+                    let mut results: Vec<Option<Result<(Vec<u8>, CodestreamExecStats), String>>> =
+                        (0..loaded.len()).map(|_| None).collect();
+                    let p_ref = &per_frame_params;
 
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(frame_threads);
-                            for _ in 0..frame_threads {
-                                let next_ref = &next_idx;
-                                let active_ref = &active_frame_threads;
-                                let loaded_ref = &loaded;
-                                handles.push(scope.spawn(move || {
-                                    let mut local = Vec::new();
-                                    let mut ran = false;
-                                    loop {
-                                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                                        if i >= loaded_ref.len() {
-                                            break;
-                                        }
-                                        ran = true;
-                                        local.push((
-                                            i,
-                                            encode_codestream_with_stats(&loaded_ref[i], p_ref),
-                                        ));
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(frame_threads);
+                        for _ in 0..frame_threads {
+                            let next_ref = &next_idx;
+                            let active_ref = &active_frame_threads;
+                            let loaded_ref = &loaded;
+                            handles.push(scope.spawn(move || {
+                                let mut local = Vec::new();
+                                let mut ran = false;
+                                loop {
+                                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if i >= loaded_ref.len() {
+                                        break;
                                     }
-                                    if ran {
-                                        active_ref.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    local
-                                }));
-                            }
-                            for h in handles {
-                                for (i, r) in h.join().expect("video frame encode worker panicked") {
-                                    results[i] = Some(r);
+                                    ran = true;
+                                    local.push((
+                                        i,
+                                        encode_codestream_with_stats(&loaded_ref[i], p_ref),
+                                    ));
                                 }
+                                if ran {
+                                    active_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                                local
+                            }));
+                        }
+                        for h in handles {
+                            for (i, r) in h.join().expect("video frame encode worker panicked") {
+                                results[i] = Some(r);
                             }
-                        });
+                        }
+                    });
 
-                        let mut max_inner = 1usize;
-                        let flat: Vec<Result<Vec<u8>, String>> = results
-                            .into_iter()
-                            .map(|r| {
-                                r.unwrap().map(|(bytes, stats)| {
-                                    max_inner = max_inner.max(stats.workers_used);
-                                    bytes
-                                })
+                    let mut max_inner = 1usize;
+                    let flat: Vec<Result<Vec<u8>, String>> = results
+                        .into_iter()
+                        .map(|r| {
+                            r.unwrap().map(|(bytes, stats)| {
+                                max_inner = max_inner.max(stats.workers_used);
+                                bytes
                             })
-                            .collect();
-                        let active = active_frame_threads.load(Ordering::Relaxed).max(1);
-                        let batch_peak = active.saturating_mul(max_inner).min(plan.workers).max(1);
-                        max_workers_used = max_workers_used.max(batch_peak);
-                        flat
-                    } else {
-                        loaded
-                            .iter()
-                            .map(|f| {
-                                encode_codestream_with_stats(f, &cfg.encode).map(|(b, s)| {
-                                    max_workers_used = max_workers_used.max(s.workers_used);
-                                    b
-                                })
+                        })
+                        .collect();
+                    let active = active_frame_threads.load(Ordering::Relaxed).max(1);
+                    let batch_peak = active.saturating_mul(max_inner).min(plan.workers).max(1);
+                    max_workers_used = max_workers_used.max(batch_peak);
+                    flat
+                } else {
+                    loaded
+                        .iter()
+                        .map(|f| {
+                            encode_codestream_with_stats(f, &cfg.encode).map(|(b, s)| {
+                                max_workers_used = max_workers_used.max(s.workers_used);
+                                b
                             })
-                            .collect()
-                    };
+                        })
+                        .collect()
+                };
 
                 for (frame, cs_res) in loaded.iter().zip(encoded_batch.into_iter()) {
                     let cs = cs_res?;
@@ -1341,7 +1342,8 @@ pub fn operation(request: &Value, base_config: &Jpeg2000Config) -> Result<Value,
             let mut components = 0usize;
 
             for idx in start..end {
-                let (img, stats) = reader.decode_frame_with_options(idx, workers_requested, yolo)?;
+                let (img, stats) =
+                    reader.decode_frame_with_options(idx, workers_requested, yolo)?;
                 max_workers_used = max_workers_used.max(stats.workers_used);
                 if width == 0 {
                     width = img.width;
@@ -1481,7 +1483,11 @@ fn collect_video_source_paths(fields: &Map<String, Value>) -> Result<Vec<PathBuf
         for v in arr {
             let s = v
                 .as_str()
-                .or_else(|| v.as_object().and_then(|o| o.get("source")).and_then(Value::as_str))
+                .or_else(|| {
+                    v.as_object()
+                        .and_then(|o| o.get("source"))
+                        .and_then(Value::as_str)
+                })
                 .ok_or("each entry in 'sources' must be a path string or {\"source\": path}")?;
             if s.trim().is_empty() {
                 return Err("source path entry must not be empty".into());

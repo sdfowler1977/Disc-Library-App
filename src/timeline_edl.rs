@@ -95,10 +95,7 @@ impl Rational {
 
     /// The fraction of a whole number.
     pub fn from_int(value: i64) -> Rational {
-        Rational {
-            num: value,
-            den: 1,
-        }
+        Rational { num: value, den: 1 }
     }
 
     /// The numerator.
@@ -386,12 +383,9 @@ impl Timebase {
     /// The clock reading of the given frame index, on a clock that skips
     /// numbers or one that does not.
     pub fn timecode_with(&self, index: i64, drop_frame: bool) -> Result<Timecode, TimelineError> {
-        let nominal = self.nominal_rate().ok_or_else(|| {
-            invalid(format!(
-                "the frame rate {} carries no clock",
-                self.fps
-            ))
-        })?;
+        let nominal = self
+            .nominal_rate()
+            .ok_or_else(|| invalid(format!("the frame rate {} carries no clock", self.fps)))?;
         if drop_frame {
             Ok(drop_frame_timecode(index, nominal))
         } else {
@@ -401,17 +395,10 @@ impl Timebase {
 
     /// The frame index the given clock reading holds, on a clock that skips
     /// numbers or one that does not.
-    pub fn index_with(
-        &self,
-        reading: Timecode,
-        drop_frame: bool,
-    ) -> Result<i64, TimelineError> {
-        let nominal = self.nominal_rate().ok_or_else(|| {
-            invalid(format!(
-                "the frame rate {} carries no clock",
-                self.fps
-            ))
-        })?;
+    pub fn index_with(&self, reading: Timecode, drop_frame: bool) -> Result<i64, TimelineError> {
+        let nominal = self
+            .nominal_rate()
+            .ok_or_else(|| invalid(format!("the frame rate {} carries no clock", self.fps)))?;
         if drop_frame {
             drop_frame_index(reading, nominal)
         } else {
@@ -561,11 +548,7 @@ fn drop_frame_timecode(index: i64, nominal: u32) -> Timecode {
 fn drop_frame_index(reading: Timecode, nominal: u32) -> Result<i64, TimelineError> {
     let dropped = drop_count(nominal);
     let minutes = i64::from(reading.hours) * 60 + i64::from(reading.minutes);
-    if dropped > 0
-        && reading.seconds == 0
-        && reading.frames < dropped
-        && minutes % 10 != 0
-    {
+    if dropped > 0 && reading.seconds == 0 && reading.frames < dropped && minutes % 10 != 0 {
         return Err(invalid(format!(
             "the clock reading {} names a frame the skipping clock never reaches",
             reading.to_text(true)
@@ -725,9 +708,8 @@ impl TrackKind {
         if text == "V" {
             return Ok(TrackKind::Video);
         }
-        let channel = AudioChannel::from_designation(text).ok_or_else(|| {
-            malformed(format!("the track name {text:?} names no known track"))
-        })?;
+        let channel = AudioChannel::from_designation(text)
+            .ok_or_else(|| malformed(format!("the track name {text:?} names no known track")))?;
         Ok(TrackKind::Audio(channel))
     }
 }
@@ -1360,7 +1342,11 @@ impl Timeline {
     /// ends where its last clip ends.
     pub fn length(&self) -> Rational {
         let mut end = Rational::from_int(0);
-        for track in self.tracks.iter().filter(|track| track.kind == TrackKind::Video) {
+        for track in self
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+        {
             for clip in &track.clips {
                 let out = clip.timeline_out();
                 if out > end {
@@ -1413,11 +1399,15 @@ impl Timeline {
             return Err(invalid("the clip ends before it starts"));
         }
         if clip.timeline_in < Rational::from_int(0) {
-            return Err(invalid("the clip would stand before the start of the timeline"));
+            return Err(invalid(
+                "the clip would stand before the start of the timeline",
+            ));
         }
         let mut clip = clip;
         clip.reel = reel_label(&clip.reel);
-        let position = slot.clips.partition_point(|held| held.timeline_in <= clip.timeline_in);
+        let position = slot
+            .clips
+            .partition_point(|held| held.timeline_in <= clip.timeline_in);
         slot.clips.insert(position, clip);
         Ok(position)
     }
@@ -1464,7 +1454,9 @@ impl Timeline {
             return Err(invalid("the clip ends before it starts"));
         }
         if at < Rational::from_int(0) {
-            return Err(invalid("the clip would stand before the start of the timeline"));
+            return Err(invalid(
+                "the clip would stand before the start of the timeline",
+            ));
         }
         let mut clip = clip;
         clip.reel = reel_label(&clip.reel);
@@ -1604,7 +1596,9 @@ impl Timeline {
             .checked_add(&delta)
             .ok_or_else(|| invalid("the slip would reach past the end of the source"))?;
         if new_in < Rational::from_int(0) {
-            return Err(invalid("the slip would reach before the start of the source"));
+            return Err(invalid(
+                "the slip would reach before the start of the source",
+            ));
         }
         slot.clips[clip].source_in = new_in;
         slot.clips[clip].source_out = new_out;
@@ -1630,7 +1624,9 @@ impl Timeline {
             .checked_add(&delta)
             .ok_or_else(|| invalid("the slide would reach past the end of the timeline"))?;
         if start < Rational::from_int(0) {
-            return Err(invalid("the slide would reach before the start of the timeline"));
+            return Err(invalid(
+                "the slide would reach before the start of the timeline",
+            ));
         }
         if clip > 0 {
             let previous = &slot.clips[clip - 1];
@@ -1644,7 +1640,9 @@ impl Timeline {
                 }
                 slot.clips[clip - 1].source_out = new_out;
             } else if start < previous.timeline_out() {
-                return Err(invalid("the slide would run the clip into the one before it"));
+                return Err(invalid(
+                    "the slide would run the clip into the one before it",
+                ));
             }
         }
         let end = start
@@ -1653,7 +1651,9 @@ impl Timeline {
         if clip + 1 < slot.clips.len() {
             let next = &slot.clips[clip + 1];
             if next.timeline_in < end {
-                return Err(invalid("the slide would run the clip into the one after it"));
+                return Err(invalid(
+                    "the slide would run the clip into the one after it",
+                ));
             }
         }
         slot.clips[clip].timeline_in = start;
@@ -1864,7 +1864,10 @@ impl Timeline {
                     out.push_str(&format!(" sequence=\"{}\"", escape_attribute(sequence)));
                 }
                 if clip.transition != "C" {
-                    out.push_str(&format!(" transition=\"{}\"", escape_attribute(&clip.transition)));
+                    out.push_str(&format!(
+                        " transition=\"{}\"",
+                        escape_attribute(&clip.transition)
+                    ));
                 }
                 out.push_str("/>\n");
             }
@@ -1977,10 +1980,7 @@ impl Timeline {
                             source_out: parse_rational(entry.require("source-out")?)?,
                             timeline_in: parse_rational(entry.require("timeline-in")?)?,
                             sequence: entry.attribute("sequence").map(plain_label),
-                            transition: entry
-                                .attribute("transition")
-                                .unwrap_or("C")
-                                .to_owned(),
+                            transition: entry.attribute("transition").unwrap_or("C").to_owned(),
                         };
                         timeline.add_clip(slot, clip)?;
                     }
@@ -1993,15 +1993,17 @@ impl Timeline {
                                 entry.name
                             )));
                         }
-                        let color = MarkerColor::from_text(entry.require("color")?).ok_or_else(
-                            || malformed("the document names a colour that is not a colour"),
-                        )?;
+                        let color =
+                            MarkerColor::from_text(entry.require("color")?).ok_or_else(|| {
+                                malformed("the document names a colour that is not a colour")
+                            })?;
                         let mut marker = Marker::new(
                             entry.require("name")?,
                             parse_rational(entry.require("position")?)?,
                             color,
                         );
-                        if entry.attribute("range-start").is_some() || entry.attribute("range-end").is_some()
+                        if entry.attribute("range-start").is_some()
+                            || entry.attribute("range-end").is_some()
                         {
                             let start = parse_rational(entry.require("range-start")?)?;
                             let end = parse_rational(entry.require("range-end")?)?;
@@ -2027,10 +2029,9 @@ impl Timeline {
                                 )));
                             }
                             let time = parse_rational(key.require("time")?)?;
-                            let value: f64 = key
-                                .require("value")?
-                                .parse()
-                                .map_err(|_| malformed("the document carries a value that is not a number"))?;
+                            let value: f64 = key.require("value")?.parse().map_err(|_| {
+                                malformed("the document carries a value that is not a number")
+                            })?;
                             let interpolation = match key.require("interpolation")? {
                                 "linear" => Interpolation::Linear,
                                 "bezier" => {
@@ -2054,8 +2055,8 @@ impl Timeline {
                                 }
                                 other => {
                                     return Err(malformed(format!(
-                                        "the document names the shape {other:?}, which is not a shape"
-                                    )))
+                                    "the document names the shape {other:?}, which is not a shape"
+                                )))
                                 }
                             };
                             curve.add_key(Keyframe::new(time, value, interpolation));
@@ -2065,8 +2066,8 @@ impl Timeline {
                 }
                 other => {
                     return Err(malformed(format!(
-                        "the document carries the element {other:?}, which is not part of a timeline"
-                    )))
+                    "the document carries the element {other:?}, which is not part of a timeline"
+                )))
                 }
             }
         }
@@ -2274,9 +2275,9 @@ impl Edl {
             if let Some(rest) = line.strip_prefix('*') {
                 let comment = rest.trim();
                 if comment.starts_with(CLIP_NAME_TAG) {
-                    let event = events
-                        .last_mut()
-                        .ok_or_else(|| malformed("a comment names a source with no event to name it for"))?;
+                    let event = events.last_mut().ok_or_else(|| {
+                        malformed("a comment names a source with no event to name it for")
+                    })?;
                     event.comment = Some(comment.to_owned());
                 } else if let Some(name) = comment.strip_prefix(SEQUENCE_TAG) {
                     let event = events.last_mut().ok_or_else(|| {
@@ -2344,15 +2345,14 @@ impl Edl {
                 let source_out = timebase.index_with(event.source_out, self.drop_frame)?;
                 let record_in = timebase.index_with(event.record_in, self.drop_frame)?;
                 let record_out = timebase.index_with(event.record_out, self.drop_frame)?;
-                let source_start = source_in
-                    .checked_sub(origin)
-                    .ok_or_else(|| invalid("the source time reaches before the start of the source"))?;
+                let source_start = source_in.checked_sub(origin).ok_or_else(|| {
+                    invalid("the source time reaches before the start of the source")
+                })?;
                 let source_start = timebase.seconds_of_index(source_start);
-                let source_end = timebase.seconds_of_index(
-                    source_out
-                        .checked_sub(origin)
-                        .ok_or_else(|| invalid("the source time reaches before the start of the source"))?,
-                );
+                let source_end =
+                    timebase.seconds_of_index(source_out.checked_sub(origin).ok_or_else(|| {
+                        invalid("the source time reaches before the start of the source")
+                    })?);
                 let timeline_in = timebase.seconds_of_index(record_in);
                 let timeline_out = timebase.seconds_of_index(record_out);
                 let length = source_end
@@ -2362,9 +2362,7 @@ impl Edl {
                     .checked_sub(&timeline_in)
                     .ok_or_else(|| invalid("the record ends before it starts"))?;
                 if length != recorded {
-                    return Err(invalid(
-                        "the record and the source hold different lengths",
-                    ));
+                    return Err(invalid("the record and the source hold different lengths"));
                 }
                 let name = match &event.comment {
                     Some(comment) => match comment.strip_prefix(CLIP_NAME_TAG) {
@@ -2475,10 +2473,7 @@ fn read_marker_comment(
             let (start, end) = text
                 .split_once("..")
                 .ok_or_else(|| malformed("the comment names a span that has no two ends"))?;
-            Some((
-                parse_rational(start)?,
-                parse_rational(end)?,
-            ))
+            Some((parse_rational(start)?, parse_rational(end)?))
         }
         None => None,
     };
@@ -2567,8 +2562,11 @@ fn parse_rational(text: &str) -> Result<Rational, TimelineError> {
         .trim()
         .parse()
         .map_err(|_| malformed(format!("the fraction {text:?} has no denominator")))?;
-    Rational::checked_new(num, den)
-        .ok_or_else(|| malformed(format!("the fraction {text:?} has no denominator to divide by")))
+    Rational::checked_new(num, den).ok_or_else(|| {
+        malformed(format!(
+            "the fraction {text:?} has no denominator to divide by"
+        ))
+    })
 }
 
 /// An element of a document.
@@ -2679,10 +2677,7 @@ fn read_name(characters: &[char], cursor: &mut usize) -> Result<String, Timeline
 }
 
 /// Reads the value of an attribute.
-fn read_attribute_value(
-    characters: &[char],
-    cursor: &mut usize,
-) -> Result<String, TimelineError> {
+fn read_attribute_value(characters: &[char], cursor: &mut usize) -> Result<String, TimelineError> {
     let quote = match characters.get(*cursor) {
         Some('"') => '"',
         Some('\'') => '\'',
@@ -2719,16 +2714,20 @@ fn decode_entities(text: &str) -> Result<String, TimelineError> {
             "quot" => '"',
             "apos" => '\'',
             other => {
-                let number = other
-                    .strip_prefix('#')
-                    .ok_or_else(|| malformed(format!("the document holds the unknown part {other:?}")))?;
-                let code = if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+                let number = other.strip_prefix('#').ok_or_else(|| {
+                    malformed(format!("the document holds the unknown part {other:?}"))
+                })?;
+                let code = if let Some(hex) = number
+                    .strip_prefix('x')
+                    .or_else(|| number.strip_prefix('X'))
+                {
                     u32::from_str_radix(hex, 16).ok()
                 } else {
                     number.parse::<u32>().ok()
                 };
-                let code = code
-                    .ok_or_else(|| malformed(format!("the document holds the unknown part {other:?}")))?;
+                let code = code.ok_or_else(|| {
+                    malformed(format!("the document holds the unknown part {other:?}"))
+                })?;
                 char::from_u32(code).ok_or_else(|| {
                     malformed(format!("the document holds the unknown part {other:?}"))
                 })?
@@ -2773,9 +2772,7 @@ fn read_element(characters: &[char], cursor: &mut usize) -> Result<XmlNode, Time
                 let key = read_name(characters, cursor)?;
                 skip_space(characters, cursor);
                 if characters.get(*cursor) != Some(&'=') {
-                    return Err(malformed(format!(
-                        "the attribute {key:?} carries no value"
-                    )));
+                    return Err(malformed(format!("the attribute {key:?} carries no value")));
                 }
                 *cursor += 1;
                 skip_space(characters, cursor);

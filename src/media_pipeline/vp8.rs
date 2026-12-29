@@ -7,25 +7,21 @@
 //! arithmetic coding with the standard probability tables.
 
 const DC_QLOOKUP: [i32; 128] = [
-    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
-    18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
-    29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43,
-    44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
-    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
-    75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-    91, 93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118,
-    122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23,
+    23, 24, 25, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+    68, 69, 70, 71, 72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91,
+    93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130,
+    132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
 ];
 
 const AC_QLOOKUP: [i32; 128] = [
-    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-    36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
-    52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76,
-    78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108,
-    110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152,
-    155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
-    213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+    53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94,
+    96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140,
+    143, 146, 149, 152, 155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205,
+    209, 213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
 ];
 
 const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
@@ -778,11 +774,7 @@ fn predict_intra<const N: usize>(
                 let sum: u32 = above.iter().map(|&v| u32::from(v)).sum();
                 ((sum + (N as u32 / 2)) / N as u32) as u8
             } else {
-                let sum: u32 = above
-                    .iter()
-                    .chain(left.iter())
-                    .map(|&v| u32::from(v))
-                    .sum();
+                let sum: u32 = above.iter().chain(left.iter()).map(|&v| u32::from(v)).sum();
                 ((sum + N as u32) / (2 * N as u32)) as u8
             };
             for row in &mut pred {
@@ -857,14 +849,7 @@ impl Vp8Encoder {
         } else {
             crate::media_pipeline::h264::RateControlMode::Vbr
         };
-        let mut enc = Self::with_rate_control(
-            width,
-            height,
-            25,
-            bitrate_kbps.max(64),
-            None,
-            mode,
-        );
+        let mut enc = Self::with_rate_control(width, height, 25, bitrate_kbps.max(64), None, mode);
         if qp_crf > 0 && qp_crf <= 51 {
             enc.q_index = ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8;
             enc.last_qp = qp_crf;
@@ -1123,11 +1108,15 @@ impl Vp8Encoder {
                 // Gather source 16x16 luma block and reconstructed borders.
                 let mut block_y = [[0u8; 16]; 16];
                 for r in 0..16 {
-                    block_y[r].copy_from_slice(&src_y[(y0 + r) * coded_w + x0..(y0 + r) * coded_w + x0 + 16]);
+                    block_y[r].copy_from_slice(
+                        &src_y[(y0 + r) * coded_w + x0..(y0 + r) * coded_w + x0 + 16],
+                    );
                 }
                 let mut above_row_y = [127u8; 16];
                 if has_above {
-                    above_row_y.copy_from_slice(&rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16]);
+                    above_row_y.copy_from_slice(
+                        &rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16],
+                    );
                 }
                 let mut left_col_y = [129u8; 16];
                 if has_left {
@@ -1177,14 +1166,22 @@ impl Vp8Encoder {
                 let mut block_u = [[0u8; 8]; 8];
                 let mut block_v = [[0u8; 8]; 8];
                 for r in 0..8 {
-                    block_u[r].copy_from_slice(&src_u[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8]);
-                    block_v[r].copy_from_slice(&src_v[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8]);
+                    block_u[r].copy_from_slice(
+                        &src_u[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8],
+                    );
+                    block_v[r].copy_from_slice(
+                        &src_v[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8],
+                    );
                 }
                 let mut above_row_u = [127u8; 8];
                 let mut above_row_v = [127u8; 8];
                 if has_above {
-                    above_row_u.copy_from_slice(&rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
-                    above_row_v.copy_from_slice(&rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+                    above_row_u.copy_from_slice(
+                        &rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8],
+                    );
+                    above_row_v.copy_from_slice(
+                        &rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8],
+                    );
                 }
                 let mut left_col_u = [129u8; 8];
                 let mut left_col_v = [129u8; 8];
@@ -1317,7 +1314,8 @@ impl Vp8Encoder {
                             for c in 0..4 {
                                 let recon = (i32::from(best_y_pred[by * 4 + r][bx * 4 + c])
                                     + residual[r * 4 + c])
-                                    .clamp(0, 255) as u8;
+                                    .clamp(0, 255)
+                                    as u8;
                                 rec_y[(y0 + by * 4 + r) * coded_w + (x0 + bx * 4 + c)] = recon;
                             }
                         }
@@ -1326,8 +1324,20 @@ impl Vp8Encoder {
 
                 // Quantize, encode, and reconstruct U and V 4x4 subblocks.
                 for (block_c, pred_c, rec_c, above_c, left_c) in [
-                    (&block_u, &best_u_pred, &mut rec_u, &mut above_u, &mut left_u),
-                    (&block_v, &best_v_pred, &mut rec_v, &mut above_v, &mut left_v),
+                    (
+                        &block_u,
+                        &best_u_pred,
+                        &mut rec_u,
+                        &mut above_u,
+                        &mut left_u,
+                    ),
+                    (
+                        &block_v,
+                        &best_v_pred,
+                        &mut rec_v,
+                        &mut above_v,
+                        &mut left_v,
+                    ),
                 ] {
                     for by in 0..2 {
                         for bx in 0..2 {
@@ -1363,7 +1373,8 @@ impl Vp8Encoder {
                                         + residual[r * 4 + c])
                                         .clamp(0, 255)
                                         as u8;
-                                    rec_c[(cy0 + by * 4 + r) * coded_cw + (cx0 + bx * 4 + c)] = recon;
+                                    rec_c[(cy0 + by * 4 + r) * coded_cw + (cx0 + bx * 4 + c)] =
+                                        recon;
                                 }
                             }
                         }
@@ -1453,7 +1464,11 @@ impl<'a> BoolDecoder<'a> {
 
     fn read_signed_literal(&mut self, bits: u32) -> i32 {
         let v = self.read_literal(bits) as i32;
-        if self.read_flag() { -v } else { v }
+        if self.read_flag() {
+            -v
+        } else {
+            v
+        }
     }
 }
 
@@ -1556,7 +1571,9 @@ fn decode_coeff_block(
 }
 
 /// Pure-Rust RFC 6386 VP8 keyframe decoder returning `(width, height, y, u, v)` YUV420p planes.
-pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+pub fn decode_vp8_keyframe(
+    data: &[u8],
+) -> Result<(usize, usize, Vec<u8>, Vec<u8>, Vec<u8>), String> {
     if data.len() < 12 {
         return Err("Truncated VP8 frame".into());
     }
@@ -1623,11 +1640,31 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
     let log2_parts = p0.read_literal(2) as usize;
     let num_parts = 1usize << log2_parts;
     let y_ac_qi = p0.read_literal(7) as i32;
-    let y_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
-    let y2_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
-    let y2_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
-    let uv_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
-    let uv_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let y_dc_delta = if p0.read_flag() {
+        p0.read_signed_literal(4)
+    } else {
+        0
+    };
+    let y2_dc_delta = if p0.read_flag() {
+        p0.read_signed_literal(4)
+    } else {
+        0
+    };
+    let y2_ac_delta = if p0.read_flag() {
+        p0.read_signed_literal(4)
+    } else {
+        0
+    };
+    let uv_dc_delta = if p0.read_flag() {
+        p0.read_signed_literal(4)
+    } else {
+        0
+    };
+    let uv_ac_delta = if p0.read_flag() {
+        p0.read_signed_literal(4)
+    } else {
+        0
+    };
     let _refresh_probs = p0.read_flag();
 
     let mut coeff_probs = DEFAULT_COEFF_PROBS;
@@ -1643,7 +1680,11 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
         }
     }
     let mb_no_skip_coeff = p0.read_flag();
-    let prob_skip_false = if mb_no_skip_coeff { p0.read_literal(8) as u8 } else { 0 };
+    let prob_skip_false = if mb_no_skip_coeff {
+        p0.read_literal(8) as u8
+    } else {
+        0
+    };
 
     // Locate DCT token partitions.
     let mut part_offset = 10 + part0_size;
@@ -1721,7 +1762,8 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
 
             let mut above_row_y = [127u8; 16];
             if has_above {
-                above_row_y.copy_from_slice(&rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16]);
+                above_row_y
+                    .copy_from_slice(&rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16]);
             }
             let mut left_col_y = [129u8; 16];
             if has_left {
@@ -1736,13 +1778,24 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
             } else {
                 rec_y[(y0 - 1) * coded_w + (x0 - 1)]
             };
-            let y_pred = predict_intra(y_mode, has_above, has_left, &above_row_y, &left_col_y, above_left_y);
+            let y_pred = predict_intra(
+                y_mode,
+                has_above,
+                has_left,
+                &above_row_y,
+                &left_col_y,
+                above_left_y,
+            );
 
             let mut above_row_u = [127u8; 8];
             let mut above_row_v = [127u8; 8];
             if has_above {
-                above_row_u.copy_from_slice(&rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
-                above_row_v.copy_from_slice(&rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+                above_row_u.copy_from_slice(
+                    &rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8],
+                );
+                above_row_v.copy_from_slice(
+                    &rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8],
+                );
             }
             let mut left_col_u = [129u8; 8];
             let mut left_col_v = [129u8; 8];
@@ -1762,8 +1815,22 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
                     rec_v[(cy0 - 1) * coded_cw + (cx0 - 1)],
                 )
             };
-            let u_pred = predict_intra(uv_mode, has_above, has_left, &above_row_u, &left_col_u, above_left_u);
-            let v_pred = predict_intra(uv_mode, has_above, has_left, &above_row_v, &left_col_v, above_left_v);
+            let u_pred = predict_intra(
+                uv_mode,
+                has_above,
+                has_left,
+                &above_row_u,
+                &left_col_u,
+                above_left_u,
+            );
+            let v_pred = predict_intra(
+                uv_mode,
+                has_above,
+                has_left,
+                &above_row_v,
+                &left_col_v,
+                above_left_v,
+            );
 
             if skip {
                 above_y2[mb_x] = 0;
@@ -1846,7 +1913,8 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
                         let res = idct4x4(&cdq);
                         for r in 0..4 {
                             for c in 0..4 {
-                                let val = (i32::from(pred_c[by * 4 + r][bx * 4 + c]) + res[r * 4 + c])
+                                let val = (i32::from(pred_c[by * 4 + r][bx * 4 + c])
+                                    + res[r * 4 + c])
                                     .clamp(0, 255) as u8;
                                 rec_c[(cy0 + by * 4 + r) * coded_cw + (cx0 + bx * 4 + c)] = val;
                             }
@@ -1875,8 +1943,8 @@ pub fn decode_vp8_keyframe(data: &[u8]) -> Result<(usize, usize, Vec<u8>, Vec<u8
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::h264::RateControlMode;
+    use super::*;
 
     #[test]
     fn dct_and_wht_round_trip_accurately() {
@@ -1916,7 +1984,8 @@ mod tests {
         assert_eq!(&frame[3..6], &[0x9D, 0x01, 0x2A], "VP8 start code");
         assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) & 0x3FFF, 128);
         assert_eq!(u16::from_le_bytes([frame[8], frame[9]]) & 0x3FFF, 96);
-        let (dw, dh, dy, du, dv) = decode_vp8_keyframe(&frame).expect("VP8 keyframe decodes cleanly");
+        let (dw, dh, dy, du, dv) =
+            decode_vp8_keyframe(&frame).expect("VP8 keyframe decodes cleanly");
         assert_eq!((dw, dh), (128, 96));
         assert_eq!(dy.len(), 128 * 96);
         assert_eq!(du.len(), 64 * 48);
@@ -1941,15 +2010,13 @@ mod tests {
             .map(|i| ((i * 11) % 180 + 40) as u8)
             .collect();
         let v: Vec<u8> = (0..(w / 2) * (h / 2))
-            .map(|i| ((220 - (i * 13) % 180)) as u8)
+            .map(|i| (220 - (i * 13) % 180) as u8)
             .collect();
 
-        let mut enc_hi = Vp8Encoder::with_rate_control(
-            w, h, 24, 1200, None, RateControlMode::Cqp { qp: 12 },
-        );
-        let mut enc_lo = Vp8Encoder::with_rate_control(
-            w, h, 24, 1200, None, RateControlMode::Cqp { qp: 44 },
-        );
+        let mut enc_hi =
+            Vp8Encoder::with_rate_control(w, h, 24, 1200, None, RateControlMode::Cqp { qp: 12 });
+        let mut enc_lo =
+            Vp8Encoder::with_rate_control(w, h, 24, 1200, None, RateControlMode::Cqp { qp: 44 });
         let f_hi = enc_hi.encode_keyframe(&y, &u, &v);
         let f_lo = enc_lo.encode_keyframe(&y, &u, &v);
         assert!(
@@ -1959,9 +2026,7 @@ mod tests {
             f_lo.len()
         );
 
-        let mut enc_ovr = Vp8Encoder::with_rate_control(
-            w, h, 24, 1200, None, RateControlMode::Vbr,
-        );
+        let mut enc_ovr = Vp8Encoder::with_rate_control(w, h, 24, 1200, None, RateControlMode::Vbr);
         enc_ovr.set_next_qp_override(Some(10));
         let ovr_hi = enc_ovr.encode_keyframe(&y, &u, &v);
         enc_ovr.set_next_qp_override(Some(48));
@@ -1973,9 +2038,8 @@ mod tests {
             ovr_lo.len()
         );
 
-        let mut enc_cap = Vp8Encoder::with_rate_control(
-            w, h, 24, 150, Some(240), RateControlMode::Vbr,
-        );
+        let mut enc_cap =
+            Vp8Encoder::with_rate_control(w, h, 24, 150, Some(240), RateControlMode::Vbr);
         let mut cap_bytes = 0usize;
         for _ in 0..24 {
             cap_bytes += enc_cap.encode_keyframe(&y, &u, &v).len();

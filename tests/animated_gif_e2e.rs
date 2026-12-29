@@ -218,16 +218,16 @@ fn read_gif(bytes: &[u8]) -> Gif {
     let width = u16::from_le_bytes([bytes[6], bytes[7]]);
     let height = u16::from_le_bytes([bytes[8], bytes[9]]);
     let packed = bytes[10];
-    assert_ne!(packed & 0x80, 0, "the logical screen carries a colour table");
+    assert_ne!(
+        packed & 0x80,
+        0,
+        "the logical screen carries a colour table"
+    );
     let table_entries = 1usize << ((packed & 0x07) + 1);
     let mut table = Vec::new();
     let mut position = 13usize;
     for _ in 0..table_entries {
-        table.push([
-            bytes[position],
-            bytes[position + 1],
-            bytes[position + 2],
-        ]);
+        table.push([bytes[position], bytes[position + 1], bytes[position + 2]]);
         position += 3;
     }
     let mut gif = Gif {
@@ -288,7 +288,8 @@ fn read_gif(bytes: &[u8]) -> Gif {
                 let frame_packed = bytes[position + 8];
                 position += 9;
                 assert_eq!(
-                    frame_packed & 0x80, 0,
+                    frame_packed & 0x80,
+                    0,
                     "the frames carry no local colour table"
                 );
                 assert_eq!(frame_packed & 0x40, 0, "the frames are not interlaced");
@@ -314,8 +315,8 @@ fn read_gif(bytes: &[u8]) -> Gif {
                 for row in 0..frame_height {
                     for column in 0..frame_width {
                         let entry = table[usize::from(
-                            indices[usize::from(row) * usize::from(frame_width)
-                                + usize::from(column)],
+                            indices
+                                [usize::from(row) * usize::from(frame_width) + usize::from(column)],
                         )];
                         let target = ((u32::from(top) + u32::from(row)) * u32::from(width)
                             + u32::from(left)
@@ -337,7 +338,11 @@ fn read_gif(bytes: &[u8]) -> Gif {
             other => panic!("unexpected GIF block {other:#04x} at {position}"),
         }
     }
-    assert_eq!(bytes[bytes.len() - 1], 0x3B, "the file closes with the trailer");
+    assert_eq!(
+        bytes[bytes.len() - 1],
+        0x3B,
+        "the file closes with the trailer"
+    );
     gif
 }
 
@@ -404,7 +409,11 @@ fn lzw_decode(minimum_code_size: u8, data: &[u8], expected: usize) -> Vec<u8> {
         }
         previous = Some(code);
     }
-    assert_eq!(out.len(), expected, "the frame decodes to its whole picture");
+    assert_eq!(
+        out.len(),
+        expected,
+        "the frame decodes to its whole picture"
+    );
     out
 }
 
@@ -419,7 +428,11 @@ fn mean_colour(frame: &GifFrame) -> [u32; 3] {
         blue += u64::from(chunk[2]);
     }
     let count = (frame.rgb.len() / 3) as u64;
-    [(red / count) as u32, (green / count) as u32, (blue / count) as u32]
+    [
+        (red / count) as u32,
+        (green / count) as u32,
+        (blue / count) as u32,
+    ]
 }
 
 /// The greatest spread any one channel of one frame carries around its mean.
@@ -428,7 +441,9 @@ fn spread(frame: &GifFrame) -> u32 {
     let mut worst = 0u32;
     for chunk in frame.rgb.chunks_exact(3) {
         for channel in 0..3 {
-            worst = worst.max(u32::from(chunk[channel])).saturating_sub(mean[channel]);
+            worst = worst
+                .max(u32::from(chunk[channel]))
+                .saturating_sub(mean[channel]);
             worst = worst.max(mean[channel].saturating_sub(u32::from(chunk[channel])));
         }
     }
@@ -647,7 +662,11 @@ fn a_real_sequence_exports_to_an_animated_gif_that_decodes_back() {
     let gif = read_gif(&bytes);
     assert_eq!((gif.width, gif.height), (64, 36));
     assert_eq!(gif.table_entries, 256);
-    assert_eq!(gif.loop_count, Some(3), "the loop extension carries the count");
+    assert_eq!(
+        gif.loop_count,
+        Some(3),
+        "the loop extension carries the count"
+    );
     assert_eq!(
         gif.frames.len(),
         4,
@@ -800,7 +819,8 @@ fn a_real_video_exports_to_an_animated_gif() {
         "the exported animation must actually advance: {means:?}"
     );
     assert_eq!(
-        nearest_slide(means[0]), 0,
+        nearest_slide(means[0]),
+        0,
         "the first picture of the movie is the first fixture: {:?}",
         means[0]
     );
@@ -925,7 +945,8 @@ fn the_frame_rate_size_palette_loop_and_dither_are_all_configurable() {
     for frame in &grayscale_gif.frames {
         for chunk in frame.rgb.chunks_exact(3) {
             assert_eq!(
-                chunk[0], chunk[1],
+                chunk[0],
+                chunk[1],
                 "a greyscale table cannot carry a colour: {:?}",
                 &chunk[0..3]
             );
@@ -1301,7 +1322,10 @@ fn the_settings_registry_carries_the_knobs() {
     );
 
     // The saved defaults of the operation read their own fields.
-    let defaults = cli(dir.path(), &["--settings-set", r#"animated_gif={"dither_amount":50}"#]);
+    let defaults = cli(
+        dir.path(),
+        &["--settings-set", r#"animated_gif={"dither_amount":50}"#],
+    );
     assert_eq!(defaults["key"], "animated_gif");
 
     // The paths and the action belong to each job, so a saved default may not
@@ -1466,10 +1490,7 @@ fn the_operations_widget_declares_the_operation() {
         "sha256:{:x}",
         Sha256::digest(serde_json::to_string(&canonical).unwrap().as_bytes())
     );
-    assert_eq!(
-        digest, recomputed,
-        "the widget digest must still verify"
-    );
+    assert_eq!(digest, recomputed, "the widget digest must still verify");
 }
 
 #[test]
@@ -1493,7 +1514,10 @@ fn dimensions_above_gif_16bit_limit_are_refused_on_real_video() {
         refusal.contains("65535"),
         "width 65536 must be refused naming the 65535 GIF89a limit: {refusal}"
     );
-    assert!(!too_wide.exists(), "a refused oversized export must not create a file");
+    assert!(
+        !too_wide.exists(),
+        "a refused oversized export must not create a file"
+    );
 
     let probe_refusal = refused(
         dir.path(),
@@ -1609,7 +1633,10 @@ fn high_frame_rates_play_back_faithfully_without_64x_truncation() {
                 "frame_rate": rate,
             }),
         );
-        assert!(probe_err.contains("100"), "probe must also refuse {rate} fps: {probe_err}");
+        assert!(
+            probe_err.contains("100"),
+            "probe must also refuse {rate} fps: {probe_err}"
+        );
     }
 
     // 60 fps on the real H.264 MP4 uses telescoping cumulative centisecond delays (1 & 2 cs)
@@ -1657,9 +1684,13 @@ fn high_frame_rates_play_back_faithfully_without_64x_truncation() {
     let slides: Vec<Value> = (0..SLIDES.len())
         .map(|index| {
             Value::String(
-                write_slide(dir.path(), &format!("slow1fps-slide{index}.ppm"), SLIDES[index])
-                    .to_string_lossy()
-                    .into_owned(),
+                write_slide(
+                    dir.path(),
+                    &format!("slow1fps-slide{index}.ppm"),
+                    SLIDES[index],
+                )
+                .to_string_lossy()
+                .into_owned(),
             )
         })
         .collect();
@@ -1821,7 +1852,10 @@ fn per_operation_yolo_and_memory_budget_policy_are_enforced_end_to_end() {
         budget_refusal.contains("memory budget") || budget_refusal.contains("pixel budget"),
         "Standard mode must refuse when the active memory budget is exceeded: {budget_refusal}"
     );
-    assert!(!tight_std.exists(), "refused budget export must leave no output file");
+    assert!(
+        !tight_std.exists(),
+        "refused budget export must leave no output file"
+    );
 
     let tight_yolo = dir.join("tight-yolo.gif");
     let tight_yolo_receipt = operation(
@@ -1970,8 +2004,14 @@ fn runtime_configurable_pixel_budget_and_palette_samples_with_yolo_lift() {
     );
 
     // Settings registry propagates pixel_budget and palette_samples into subsequent CLI runs.
-    cli(dir.path(), &["--settings-set", "animated_gif.palette_samples=2048"]);
-    cli(dir.path(), &["--settings-set", "animated_gif.pixel_budget=8192"]);
+    cli(
+        dir.path(),
+        &["--settings-set", "animated_gif.palette_samples=2048"],
+    );
+    cli(
+        dir.path(),
+        &["--settings-set", "animated_gif.pixel_budget=8192"],
+    );
     let from_settings = dir.join("from-settings.gif");
     let from_settings_receipt = operation(
         dir.path(),
