@@ -6429,7 +6429,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "radio_hub",
-        "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
+        "Internet radio catalog, ICY live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
     ),
     (
@@ -11162,6 +11162,66 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "radio.recording_folder",
+        "Radio and podcast recording folder (empty for app storage)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.duration_seconds",
+        "Radio recording duration in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(3600),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.transport_timeout_ms",
+        "Radio and podcast network transport timeout in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(15_000),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.scheduler_enabled",
+        "Run scheduled radio and podcast recordings while open",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.station_directory_url",
+        "Radio station directory URL or local file path (empty unless configured)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "radio.podcast_directory_url",
+        "Podcast directory URL or local file path (empty unless configured)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "organizer.extensions",
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
@@ -12470,6 +12530,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("pro.")
         || key.starts_with("replay.")
         || key.starts_with("recording.")
+        || key.starts_with("radio.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
         || key.starts_with("midi.")
