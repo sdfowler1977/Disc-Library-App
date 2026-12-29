@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:661e0e024f6af68ffed711fc390797a13116ccb16f2a1e58864b1fc320cef630",
+  "content_digest": "sha256:e8a279ecba3eeddefb9420da0b5a4689b3e2df504bb5663a1a13b8a6896d0903",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -645,6 +645,38 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "farbfeld_sequence": {
+      "label": "Farbfeld sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "encoding:choice:raw|gzip|zlib",
+        "compression:uint",
+        "alpha:choice:source|opaque|unpremultiply",
+        "bit_depth:choice:8|16",
+        "conversion:choice:scale|shift",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "queue_depth:uint",
+        "memory_budget_mb:uint",
+        "yolo:bool"
       ]
     },
     "keyframe_motion": {

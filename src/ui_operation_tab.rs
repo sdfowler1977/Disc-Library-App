@@ -2398,6 +2398,108 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a farbfeld sequence result into the lines the operations page shows.
+fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(16);
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    let encoding = response["encoding"].as_str().unwrap_or("raw");
+    let compression = response["compression"].as_u64().unwrap_or(0);
+    let encoding_label = match encoding {
+        "gzip" => format!("encoding gzip  ·  compression {compression}"),
+        "zlib" => format!("encoding zlib  ·  compression {compression}"),
+        _ => "encoding raw".to_owned(),
+    };
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Farbfeld sequence ready  ·  {depth} bit  ·  alpha {alpha}  ·  {encoding_label}"
+            ),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            let start_number = response["start_number"].as_u64().unwrap_or(0);
+            let ext = match encoding {
+                "gzip" => "ff.gz",
+                "zlib" => "ff.zz",
+                _ => "ff",
+            };
+            let sample_name = if digits <= 255 {
+                format!("{prefix}{start_number:0width$}.{ext}", width = digits as usize)
+            } else {
+                format!("{prefix}<{digits} digits>.{ext}")
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Names {sample_name}  ·  first number {start_number}  ·  {digits} digits"),
+            );
+        }
+        return lines;
+    }
+    if response["action"].as_str() == Some("import") {
+        let frames = response["frames"].as_u64().unwrap_or(0);
+        let width = response["width"].as_u64().unwrap_or(0);
+        let height = response["height"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} farbfeld picture{} read  ·  {width} × {height}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(output) = response["output"].as_str() {
+            push_wrapped(&mut lines, format!("Movie {output}"));
+        }
+        if let Some(bytes) = response["bytes"].as_u64() {
+            push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}  ·  {encoding_label}",
+            if frames == 1 { "" } else { "s" }
+        ),
+    );
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let queue_summary = if response["queue_uncapped"].as_bool() == Some(true) {
+            "queue uncapped".to_owned()
+        } else if let Some(depth) = response["queue_depth"].as_u64() {
+            format!("queue {depth}")
+        } else {
+            String::new()
+        };
+        if queue_summary.is_empty() {
+            push_wrapped(&mut lines, format!("Resource mode {mode}"));
+        } else {
+            push_wrapped(&mut lines, format!("Resource mode {mode}  ·  {queue_summary}"));
+        }
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10060,6 +10162,12 @@ fn operation_result_lines(
                 return Some((lines, "Documents"));
             }
         }
+        if kind == "farbfeld_sequence" {
+            let lines = format_farbfeld_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -12499,6 +12607,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "farbfeld_sequence" {
+            if let Ok(allowed) = crate::farbfeld_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12655,6 +12771,7 @@ impl OperationPanel {
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
                 | "psd_sequence"
+                | "farbfeld_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -12855,7 +12972,7 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence") && key == "sources"
+                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence") && key == "sources"
                     {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
@@ -13281,7 +13398,7 @@ impl OperationPanel {
             if !rows.is_empty() {
                 if matches!(
                     self.kind,
-                    "timeline_edl" | "nested_sequences" | "qoi_sequence" | "cineon_sequence_export"
+                    "timeline_edl" | "nested_sequences" | "qoi_sequence" | "cineon_sequence_export" | "farbfeld_sequence"
                 ) && key == "sources"
                 {
                     let mut map = serde_json::Map::new();
@@ -14538,6 +14655,8 @@ impl App {
                 "export"
             } else if value == "psd_sequence" {
                 "export"
+            } else if value == "farbfeld_sequence" {
+                "export"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -14637,6 +14756,19 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("preserve_alpha".into(), preserve_alpha);
+            }
+            if value == "farbfeld_sequence" {
+                // Saved switches belong to the saved settings, so the panel
+                // shows what a run will do rather than bare false values.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let overwrite = settings
+                    .get_bool("farbfeld_sequence.overwrite")
+                    .unwrap_or(false);
+                let yolo = settings
+                    .get_bool("farbfeld_sequence.yolo")
+                    .unwrap_or(false);
+                self.operation.bool_defaults.insert("overwrite".into(), overwrite);
+                self.operation.bool_defaults.insert("yolo".into(), yolo);
             }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -16839,6 +16971,8 @@ impl App {
                             format_bmp_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "psd_sequence" {
                             format_psd_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "farbfeld_sequence" {
+                            format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -17666,6 +17800,9 @@ impl App {
                 ("psd_sequence", "export") => "Export frames",
                 ("psd_sequence", "export_timeline") => "Export timeline",
                 ("psd_sequence", "import") => "Read frames",
+                ("farbfeld_sequence", "export") => "Export frames",
+                ("farbfeld_sequence", "export_timeline") => "Export timeline",
+                ("farbfeld_sequence", "import") => "Import pictures",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -33939,6 +34076,213 @@ mod operation_tests {
             .expect("the import details format");
         assert!(imp_lines[0].contains("h264"), "{imp_lines:?}");
         assert!(imp_lines.iter().any(|l| l.contains("350 kbps")), "{imp_lines:?}");
+    }
+
+    #[test]
+    fn farbfeld_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_frames() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("farbfeld-sequence-gui");
+        let source = data.path.join("farbfeld-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u16 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16 + frame * 256,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        // A saved depth that the panel does not choose must not overrule the
+        // depth the panel does choose.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"farbfeld_sequence.bit_depth":"8"}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:farbfeld_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the farbfeld sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the farbfeld sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:encoding:raw")
+                && app.hits.iter().any(|h| h.action == "op:choice:encoding:gzip")
+                && app.hits.iter().any(|h| h.action == "op:choice:encoding:zlib"),
+            "the export action offers standard raw, gzip (.ff.gz), and zlib (.ff.zz) encoding"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:compression"),
+            "the export action offers the compression level"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the export action does not offer the field of the timeline export"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the export action does not offer the reel list of the timeline export"
+        );
+
+        // The timeline export offers the timeline and the reels it draws from.
+        app.action("op:action:export_timeline").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the timeline export offers the timeline field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the timeline export offers the reel list"
+        );
+
+        // The import action reads a folder and writes a movie; it carries no
+        // writer configuration.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the import action offers the source folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "the import action offers the overwrite policy"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:choice:encoding:raw"),
+            "the import action carries no writer encoding option"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:compression"),
+            "the import action carries no writer configuration"
+        );
+
+        // The status action asks for no path at all.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the status action offers no timeline"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:bit_depth:8"
+                    || h.action == "op:choice:bit_depth:16"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the mezzanine master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-farbfeld-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(
+            response["encoding"], "raw",
+            "default GUI farbfeld export writes standard raw farbfeld"
+        );
+        assert_eq!(
+            response["bit_depth"], 16,
+            "the depth the panel chooses outranks the saved setting"
+        );
+        for number in 1..=3u16 {
+            let frame_path = output.join(format!("frame{number:04}.ff"));
+            assert!(
+                frame_path.is_file(),
+                "the GUI farbfeld sequence export must write frame {number}"
+            );
+            let frame_bytes = fs::read(&frame_path).unwrap();
+            assert_eq!(
+                frame_bytes.len(),
+                16 + 8 * 4 * 8,
+                "default GUI farbfeld frame {number} must have exact raw payload size"
+            );
+            assert_eq!(&frame_bytes[0..8], b"farbfeld");
+        }
+        assert!(
+            !output.join("frame0004.ff").is_file(),
+            "the export stops at the last picture of the source"
+        );
+
+        let (lines, label) = operation_result_lines("farbfeld_sequence", Some(response), "")
+            .expect("the farbfeld sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("16 bit"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Confirm the DLNA formatter also remains wired alongside farbfeld_sequence.
+        let dlna_sample = serde_json::json!({
+            "status": "stopped",
+            "http_port": 8200,
+            "item_count": 0
+        });
+        let (dlna_lines, dlna_label) =
+            operation_result_lines("dlna", Some(&dlna_sample), "")
+                .expect("the dlna details format remains wired");
+        assert_eq!(dlna_label, "Details");
+        assert!(
+            !dlna_lines.is_empty() && dlna_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "dlna details must format cleanly: {dlna_lines:?}"
+        );
     }
 
     #[test]
