@@ -2374,7 +2374,7 @@ const UPSCALE_FILTER: [[i16; 8]; 64] = [
 ];
 
 /// Exact AV1 Spec Section 7.16 horizontal super-resolution upscaling process.
-fn upscale_plane_superres(
+pub(crate) fn upscale_plane_superres(
     src: &[u16],
     src_stride: usize,
     downscaled_w: usize,
@@ -2400,7 +2400,7 @@ fn upscale_plane_superres(
             - err / 2;
     initial_subpel_x &= SUPERRES_SCALE_MASK;
 
-    let max_x = (src_stride as i64) - 1;
+    let max_x = (downscaled_w.min(src_stride) as i64) - 1;
     let max_pix = ((1u32 << bit_depth) - 1) as i32;
     let mut out = vec![0u16; upscaled_w * plane_h];
     for y in 0..plane_h {

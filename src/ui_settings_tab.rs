@@ -242,12 +242,12 @@ impl App {
         sync_text(&mut self.studio_settings, "accelerator", &extra.accelerator, "auto");
         if extra.accelerator_tile == 256 {
             self.studio_settings.clear_user_override("accelerator_tile");
-        } else if let Ok(v) = i64::try_from(extra.accelerator_tile) {
+        } else if let Ok(v) = i128::try_from(extra.accelerator_tile) {
             let _ = self.studio_settings.set_user("accelerator_tile", SettingValue::Int(v));
         }
         if extra.accelerator_halo == 16 {
             self.studio_settings.clear_user_override("accelerator_halo");
-        } else if let Ok(v) = i64::try_from(extra.accelerator_halo) {
+        } else if let Ok(v) = i128::try_from(extra.accelerator_halo) {
             let _ = self.studio_settings.set_user("accelerator_halo", SettingValue::Int(v));
         }
         if (extra.accelerator_budget_ms - 16.667).abs() <= 1e-6 {

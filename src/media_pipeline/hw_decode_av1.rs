@@ -9,10 +9,13 @@
 
 use disc_os_ffi::video_decode::{
     self, BitDepth, BufferKind, CropRect, DecodeRequest, DecoderBuffer, PixelFormat, PlanarFrame,
-    SurfaceFootprint, VideoCodec,
+    Planes, SurfaceFootprint, VideoCodec,
 };
 
 use crate::hevc_av1::{parse_av1c, split_obu};
+use crate::media_pipeline::av1_cpu::{
+    upscale_plane_superres, Av1FrameGeometry, Av1SoftwareEncoder,
+};
 use crate::media_pipeline::h264::DecodedYuvFrame;
 
 use super::{
@@ -1531,6 +1534,19 @@ pub(crate) fn parse_tile_group_payload(
     Ok(())
 }
 
+/// Measured per-session hardware AV1 super-resolution execution mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardwareSuperresMode {
+    /// Not yet measured on the active hardware session.
+    Unprobed,
+    /// Active driver executes DXVA AV1 in-loop super-resolution natively.
+    Native,
+    /// Active driver decodes coded planes at `FrameWidth` without in-loop
+    /// super-resolution scaling; apply AV1 §7.16 horizontal upscaling on the
+    /// hardware-decoded coded plane and write back the upscaled reference.
+    CodedDecodeThenUpscale,
+}
+
 /// Hardware decoder for AV1 8-bit and 10-bit 4:2:0 streams.
 pub struct HardwareAv1 {
     decoder: Option<video_decode::Decoder>,
@@ -1539,6 +1555,8 @@ pub struct HardwareAv1 {
     next_surface_hint: u32,
     seq: Option<Av1SeqHeader>,
     refs: [Option<Av1RefSlot>; 8],
+    superres_mode: HardwareSuperresMode,
+    reserved_prime_surface: Option<u8>,
     feedback_number: u32,
     width: usize,
     height: usize,
@@ -1558,6 +1576,8 @@ impl HardwareAv1 {
             next_surface_hint: 0,
             seq: None,
             refs: Default::default(),
+            superres_mode: HardwareSuperresMode::Unprobed,
+            reserved_prime_surface: None,
             feedback_number: 0,
             width: 0,
             height: 0,
@@ -1783,24 +1803,92 @@ impl HardwareAv1 {
         let is_keyframe = fh.frame_type == 0;
         self.open_session_for(&seq, bitstream.len(), is_keyframe)?;
 
+        let is_superres = fh.use_superres && fh.upscaled_width > fh.frame_width;
+        if self.reserved_prime_surface.is_none()
+            && (fh.frame_width < seq.max_frame_width || fh.frame_height < seq.max_frame_height)
+        {
+            let surf0_in_use = self.refs.iter().flatten().any(|slot| slot.surface == 0);
+            if !surf0_in_use {
+                let _ = self.prime_session_max_dimensions(&seq, 0);
+            }
+            self.reserved_prime_surface = Some(0);
+            if self.next_surface_hint == 0 && self.surfaces > 1 {
+                self.next_surface_hint = 1;
+            }
+        }
         let place = self.next_surface()?;
-        let next_feedback = self.feedback_number.wrapping_add(1).max(1);
-        let params = av1_picture_parameters(&seq, fh, place, &self.refs, next_feedback);
+        if is_superres && self.superres_mode == HardwareSuperresMode::Unprobed {
+            let probe_surface = self.next_surface_excluding(place).unwrap_or(place);
+            self.superres_mode = self.probe_native_superres_mode(&seq, probe_surface);
+        }
 
+        let next_feedback = self.feedback_number.wrapping_add(1).max(1);
+        self.feedback_number = next_feedback;
         let mut tile_control = Vec::with_capacity(tiles.len() * 16);
         for tile in tiles {
             tile_control.extend_from_slice(&av1_tile_entry(*tile));
         }
 
-        let Some(decoder) = self.decoder.as_mut() else {
+        let (frame, ref_surface) = if is_superres
+            && self.superres_mode == HardwareSuperresMode::CodedDecodeThenUpscale
+        {
+            if fh.lr_type.iter().any(|&t| t != 0) {
+                return Err(
+                    "active AV1 hardware decoder does not execute in-loop super-resolution before loop restoration"
+                        .into(),
+                );
+            }
+            let mut coded_fh = fh.clone();
+            coded_fh.upscaled_width = fh.frame_width;
+            coded_fh.use_superres = false;
+            coded_fh.superres_denom = SUPERRES_NUM;
+            let coded_crop = CropRect {
+                left: 0,
+                top: 0,
+                width: fh.frame_width,
+                height: fh.frame_height,
+            };
+            let params = av1_picture_parameters(&seq, &coded_fh, place, &self.refs, next_feedback);
+            let Some(decoder) = self.decoder.as_mut() else {
+                return Err("the AV1 hardware decoder is not open".into());
+            };
+            let buffers = [
+                DecoderBuffer::new(BufferKind::PictureParameters, &params),
+                DecoderBuffer::new(BufferKind::Bitstream, bitstream),
+                DecoderBuffer::new(BufferKind::SliceControl, &tile_control),
+            ];
+            let coded_frame = decoder.decode_with_crop(u32::from(place), &buffers, coded_crop)?;
+            let upscaled = upscale_planar_frame_superres(
+                &coded_frame,
+                fh.upscaled_width,
+                seq.bit_depth,
+            )?;
+            let target_ref_surface = if fh.refresh_frame_flags != 0 {
+                let dst_surface = self.next_surface_excluding(place).unwrap_or(place);
+                self.populate_hw_reference_surface(&seq, dst_surface, &upscaled)?;
+                dst_surface
+            } else {
+                place
+            };
+            (upscaled, target_ref_surface)
+        } else {
+            let params = av1_picture_parameters(&seq, fh, place, &self.refs, next_feedback);
+            let Some(decoder) = self.decoder.as_mut() else {
+                return Err("the AV1 hardware decoder is not open".into());
+            };
+            let buffers = [
+                DecoderBuffer::new(BufferKind::PictureParameters, &params),
+                DecoderBuffer::new(BufferKind::Bitstream, bitstream),
+                DecoderBuffer::new(BufferKind::SliceControl, &tile_control),
+            ];
+            (
+                decoder.decode_with_crop(u32::from(place), &buffers, frame_crop)?,
+                place,
+            )
+        };
+        let Some(decoder) = self.decoder.as_ref() else {
             return Err("the AV1 hardware decoder is not open".into());
         };
-        let buffers = [
-            DecoderBuffer::new(BufferKind::PictureParameters, &params),
-            DecoderBuffer::new(BufferKind::Bitstream, bitstream),
-            DecoderBuffer::new(BufferKind::SliceControl, &tile_control),
-        ];
-        let frame = decoder.decode_with_crop(u32::from(place), &buffers, frame_crop)?;
         let footprint = decoder.surface_footprint();
         if let Some(ref mut reservation) = self.budget {
             if let Err(err) =
@@ -1811,16 +1899,15 @@ impl HardwareAv1 {
             }
         }
 
-        self.feedback_number = next_feedback;
         if self.surfaces > 0 {
-            self.next_surface_hint = (u32::from(place) + 1) % self.surfaces;
+            self.next_surface_hint = (u32::from(ref_surface) + 1) % self.surfaces;
         }
         let cached_frame = if !fh.show_frame || fh.showable_frame {
             Some(frame.clone())
         } else {
             None
         };
-        let slot_val = Av1RefSlot::from_frame_header(place, fh, cached_frame);
+        let slot_val = Av1RefSlot::from_frame_header(ref_surface, fh, cached_frame);
         for bit in 0..8 {
             if (fh.refresh_frame_flags & (1u8 << bit)) != 0 {
                 self.refs[bit] = Some(slot_val.clone());
@@ -1838,8 +1925,354 @@ impl HardwareAv1 {
         self.decoder = None;
         self.budget = None;
         self.refs = Default::default();
+        self.superres_mode = HardwareSuperresMode::Unprobed;
+        self.reserved_prime_surface = None;
         self.surfaces = 0;
         self.next_surface_hint = 0;
+    }
+
+    /// Submit one tiny all-skip keyframe at `seq.max_frame_width x seq.max_frame_height`
+    /// onto an unused surface before the first smaller dynamic-resolution frame.
+    ///
+    /// Some D3D11VA AV1 drivers latch internal inter-prediction reference fetch
+    /// bounds from the first picture decoded on a session; priming at the
+    /// sequence maximum ensures later dynamic frame-size increases (for example
+    /// 160x96 -> 192x96) never clamp reference motion compensation to the
+    /// smaller initial frame's width.
+    fn prime_session_max_dimensions(
+        &mut self,
+        seq: &Av1SeqHeader,
+        scratch_surface: u8,
+    ) -> Result<(), String> {
+        let w = seq.max_frame_width as usize;
+        let h = seq.max_frame_height as usize;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let mid = 1u16 << (seq.bit_depth - 1);
+        let y = vec![mid; w * h];
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let u = vec![mid; cw * ch];
+        let v = vec![mid; cw * ch];
+        let mut enc = Av1SoftwareEncoder::new_with_superres(w, h, seq.bit_depth, 0, 1, 1, false)?;
+        let (pkt, _) = enc.encode_yuv420p_u16_with_geometry(
+            &y,
+            &u,
+            &v,
+            true,
+            Av1FrameGeometry::sequence_default(w, h),
+        )?;
+        let empty_refs: [Option<Av1RefSlot>; 8] = Default::default();
+        let mut pos = 0usize;
+        let mut pseq: Option<Av1SeqHeader> = None;
+        let mut pfh: Option<Av1FrameHeader> = None;
+        let mut pbs = Vec::new();
+        let mut ptiles = Vec::new();
+        while pos < pkt.len() {
+            let obu = split_obu(&pkt[pos..])?;
+            pos += obu.length;
+            match obu.header.unit_type {
+                OBU_SEQUENCE_HEADER => {
+                    pseq = Some(parse_av1_seq_header_payload(obu.payload)?);
+                }
+                OBU_FRAME => {
+                    let s = pseq.as_ref().ok_or("AV1 prime frame missing seq header")?;
+                    let fh = parse_av1_uncompressed_header(obu.payload, s, &empty_refs)?;
+                    let tg = obu
+                        .payload
+                        .get(fh.header_bytes_consumed..)
+                        .ok_or("AV1 prime frame truncated")?;
+                    parse_tile_group_payload(tg, &fh, &mut pbs, &mut ptiles)?;
+                    pfh = Some(fh);
+                }
+                _ => {}
+            }
+        }
+        let (Some(pseq), Some(pfh)) = (pseq, pfh) else {
+            return Ok(());
+        };
+        let pad = (128 - pbs.len() % 128) % 128;
+        if pad > 0 {
+            pbs.extend(std::iter::repeat(0u8).take(pad));
+        }
+        let mut tc = Vec::with_capacity(ptiles.len() * 16);
+        for t in &ptiles {
+            tc.extend_from_slice(&av1_tile_entry(*t));
+        }
+        let next_fb = self.feedback_number.wrapping_add(1).max(1);
+        self.feedback_number = next_fb;
+        let params = av1_picture_parameters(&pseq, &pfh, scratch_surface, &empty_refs, next_fb);
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Ok(());
+        };
+        let buffers = [
+            DecoderBuffer::new(BufferKind::PictureParameters, &params),
+            DecoderBuffer::new(BufferKind::Bitstream, &pbs),
+            DecoderBuffer::new(BufferKind::SliceControl, &tc),
+        ];
+        decoder.decode_to_surface(u32::from(scratch_surface), &buffers)
+    }
+
+    /// Measure directly on the open hardware session (using an unused surface
+    /// slice so active DPB references remain untouched) whether the driver
+    /// executes DXVA AV1 in-loop super-resolution natively or requires coded-plane
+    /// hardware decode followed by AV1 §7.16 horizontal upscaling and reference
+    /// surface write-back.
+    fn probe_native_superres_mode(
+        &mut self,
+        seq: &Av1SeqHeader,
+        free_surface: u8,
+    ) -> HardwareSuperresMode {
+        let probe_uw = (seq.max_frame_width.min(192) & !1) as usize;
+        let probe_h = (seq.max_frame_height.min(64) & !1) as usize;
+        let probe_denom = 12u8;
+        let probe_cw = (probe_uw * 8 + usize::from(probe_denom / 2)) / usize::from(probe_denom);
+        if probe_uw <= probe_cw || probe_cw < 16 || probe_h < 16 {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        }
+        let max_pix = (1u16 << seq.bit_depth) - 1;
+        let dark = (max_pix / 6).max(16);
+        let bright = (max_pix * 4 / 5).min(max_pix);
+        let mid = 1u16 << (seq.bit_depth - 1);
+        let mut y_in = vec![dark; probe_cw * probe_h];
+        for r in 0..probe_h {
+            for c in (probe_cw / 2)..probe_cw {
+                y_in[r * probe_cw + c] = bright;
+            }
+        }
+        let u_in = vec![mid; probe_cw.div_ceil(2) * probe_h.div_ceil(2)];
+        let v_in = vec![mid; probe_cw.div_ceil(2) * probe_h.div_ceil(2)];
+
+        let Ok(mut enc) = Av1SoftwareEncoder::new_with_superres(
+            seq.max_frame_width as usize,
+            seq.max_frame_height as usize,
+            seq.bit_depth,
+            0,
+            1,
+            1,
+            true,
+        ) else {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        };
+        let geom = Av1FrameGeometry {
+            frame_size_override: probe_uw != seq.max_frame_width as usize
+                || probe_h != seq.max_frame_height as usize,
+            inherit_ref_idx: None,
+            upscaled_width: probe_uw,
+            frame_height: probe_h,
+            superres_denom: Some(probe_denom),
+            render_size: None,
+            refresh_frame_flags: 0,
+            ref_frame_idx: [0; 7],
+        };
+        let Ok((pkt, _)) =
+            enc.encode_yuv420p_u16_with_geometry(&y_in, &u_in, &v_in, true, geom)
+        else {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        };
+
+        let empty_refs: [Option<Av1RefSlot>; 8] = Default::default();
+        let mut pos = 0usize;
+        let mut probe_seq: Option<Av1SeqHeader> = None;
+        let mut probe_fh: Option<Av1FrameHeader> = None;
+        let mut probe_bs = Vec::new();
+        let mut probe_tiles = Vec::new();
+        while pos < pkt.len() {
+            let Ok(obu) = split_obu(&pkt[pos..]) else {
+                return HardwareSuperresMode::CodedDecodeThenUpscale;
+            };
+            pos += obu.length;
+            match obu.header.unit_type {
+                OBU_SEQUENCE_HEADER => {
+                    probe_seq = parse_av1_seq_header_payload(obu.payload).ok();
+                }
+                OBU_FRAME => {
+                    let Some(ref pseq) = probe_seq else {
+                        return HardwareSuperresMode::CodedDecodeThenUpscale;
+                    };
+                    let Ok(fh) = parse_av1_uncompressed_header(obu.payload, pseq, &empty_refs)
+                    else {
+                        return HardwareSuperresMode::CodedDecodeThenUpscale;
+                    };
+                    let Some(tg) = obu.payload.get(fh.header_bytes_consumed..) else {
+                        return HardwareSuperresMode::CodedDecodeThenUpscale;
+                    };
+                    if parse_tile_group_payload(tg, &fh, &mut probe_bs, &mut probe_tiles).is_err() {
+                        return HardwareSuperresMode::CodedDecodeThenUpscale;
+                    }
+                    probe_fh = Some(fh);
+                }
+                _ => {}
+            }
+        }
+        let (Some(pseq), Some(pfh)) = (probe_seq, probe_fh) else {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        };
+        let pad = (128 - probe_bs.len() % 128) % 128;
+        if pad > 0 {
+            probe_bs.extend(std::iter::repeat(0u8).take(pad));
+        }
+        let mut tc = Vec::with_capacity(probe_tiles.len() * 16);
+        for t in &probe_tiles {
+            tc.extend_from_slice(&av1_tile_entry(*t));
+        }
+        let next_fb = self.feedback_number.wrapping_add(1).max(1);
+        self.feedback_number = next_fb;
+        let params = av1_picture_parameters(&pseq, &pfh, free_surface, &empty_refs, next_fb);
+        let Some(decoder) = self.decoder.as_mut() else {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        };
+        let buffers = [
+            DecoderBuffer::new(BufferKind::PictureParameters, &params),
+            DecoderBuffer::new(BufferKind::Bitstream, &probe_bs),
+            DecoderBuffer::new(BufferKind::SliceControl, &tc),
+        ];
+        let crop = CropRect {
+            left: 0,
+            top: 0,
+            width: probe_uw as u32,
+            height: probe_h as u32,
+        };
+        let Ok(decoded) = decoder.decode_with_crop(u32::from(free_surface), &buffers, crop) else {
+            return HardwareSuperresMode::CodedDecodeThenUpscale;
+        };
+
+        let expected_y =
+            upscale_plane_superres(&y_in, probe_cw, probe_cw, probe_uw, probe_h, seq.bit_depth);
+        let peak = f64::from(max_pix);
+        let mse = match &decoded.planes {
+            Planes::Eight { y, .. } if y.len() == expected_y.len() => {
+                y.iter()
+                    .zip(expected_y.iter())
+                    .map(|(&a, &b)| {
+                        let d = f64::from(a) - f64::from(b);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / expected_y.len().max(1) as f64
+            }
+            Planes::Ten { y, .. } if y.len() == expected_y.len() => {
+                y.iter()
+                    .zip(expected_y.iter())
+                    .map(|(&a, &b)| {
+                        let d = f64::from(a) - f64::from(b);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / expected_y.len().max(1) as f64
+            }
+            _ => return HardwareSuperresMode::CodedDecodeThenUpscale,
+        };
+        let psnr = if mse == 0.0 {
+            99.9
+        } else {
+            10.0 * (peak * peak / mse).log10()
+        };
+        if psnr >= 40.0 {
+            HardwareSuperresMode::Native
+        } else {
+            HardwareSuperresMode::CodedDecodeThenUpscale
+        }
+    }
+
+    /// Populate GPU DPB surface `surface` with the post-superres `upscaled`
+    /// picture through the hardware video decoder itself (a lossless intra
+    /// AV1 picture at `upscaled.width x upscaled.height` without superres).
+    ///
+    /// Decoding directly into `surface` populates the VPU's native internal
+    /// tiled/compressed reference storage so subsequent inter frames predict
+    /// bit-exact from the upscaled reference. Falls back to staging upload if
+    /// the lossless intra bitstream exceeds the open session's bitstream buffer.
+    fn populate_hw_reference_surface(
+        &mut self,
+        seq: &Av1SeqHeader,
+        surface: u8,
+        upscaled: &PlanarFrame,
+    ) -> Result<(), String> {
+        let mut enc = Av1SoftwareEncoder::new_with_superres(
+            seq.max_frame_width as usize,
+            seq.max_frame_height as usize,
+            seq.bit_depth,
+            0,
+            1,
+            1,
+            false,
+        )?;
+        let geom = Av1FrameGeometry {
+            frame_size_override: upscaled.width != seq.max_frame_width
+                || upscaled.height != seq.max_frame_height,
+            inherit_ref_idx: None,
+            upscaled_width: upscaled.width as usize,
+            frame_height: upscaled.height as usize,
+            superres_denom: None,
+            render_size: None,
+            refresh_frame_flags: 0,
+            ref_frame_idx: [0; 7],
+        };
+        let (pkt, _) = match &upscaled.planes {
+            Planes::Eight { y, u, v } => {
+                enc.encode_yuv420p_8bit_with_geometry(y, u, v, true, geom)?
+            }
+            Planes::Ten { y, u, v } => {
+                enc.encode_yuv420p_u16_with_geometry(y, u, v, true, geom)?
+            }
+        };
+
+        let empty_refs: [Option<Av1RefSlot>; 8] = Default::default();
+        let mut pos = 0usize;
+        let mut ref_seq: Option<Av1SeqHeader> = None;
+        let mut ref_fh: Option<Av1FrameHeader> = None;
+        let mut ref_bs = Vec::new();
+        let mut ref_tiles = Vec::new();
+        while pos < pkt.len() {
+            let obu = split_obu(&pkt[pos..])?;
+            pos += obu.length;
+            match obu.header.unit_type {
+                OBU_SEQUENCE_HEADER => {
+                    ref_seq = Some(parse_av1_seq_header_payload(obu.payload)?);
+                }
+                OBU_FRAME => {
+                    let rseq = ref_seq
+                        .as_ref()
+                        .ok_or("AV1 reference sync frame arrived before sequence header")?;
+                    let rfh = parse_av1_uncompressed_header(obu.payload, rseq, &empty_refs)?;
+                    let tg = obu
+                        .payload
+                        .get(rfh.header_bytes_consumed..)
+                        .ok_or("AV1 reference sync frame truncated before tile group")?;
+                    parse_tile_group_payload(tg, &rfh, &mut ref_bs, &mut ref_tiles)?;
+                    ref_fh = Some(rfh);
+                }
+                _ => {}
+            }
+        }
+        let (Some(rseq), Some(rfh)) = (ref_seq, ref_fh) else {
+            return Err("AV1 reference sync frame missing header".into());
+        };
+        let pad = (128 - ref_bs.len() % 128) % 128;
+        if pad > 0 {
+            ref_bs.extend(std::iter::repeat(0u8).take(pad));
+        }
+        let mut tc = Vec::with_capacity(ref_tiles.len() * 16);
+        for t in &ref_tiles {
+            tc.extend_from_slice(&av1_tile_entry(*t));
+        }
+        let next_fb = self.feedback_number.wrapping_add(1).max(1);
+        self.feedback_number = next_fb;
+        let params = av1_picture_parameters(&rseq, &rfh, surface, &empty_refs, next_fb);
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err("the AV1 hardware decoder is not open".into());
+        };
+        let buffers = [
+            DecoderBuffer::new(BufferKind::PictureParameters, &params),
+            DecoderBuffer::new(BufferKind::Bitstream, &ref_bs),
+            DecoderBuffer::new(BufferKind::SliceControl, &tc),
+        ];
+        if decoder.decode_to_surface(u32::from(surface), &buffers).is_ok() {
+            return Ok(());
+        }
+        decoder.write_surface(u32::from(surface), upscaled)
     }
 
     fn open_session_for(
@@ -1871,8 +2304,9 @@ impl HardwareAv1 {
             return Err(dec_plan.reason);
         }
 
-        // AV1 holds up to 8 reference frames plus current output + safety slot (12 surfaces).
-        let needed_surfaces = 12u32;
+        // AV1 holds up to 8 reference frames plus current output, superres
+        // scratch/repopulate slots, and optional max-dimension anchor surface (13 surfaces).
+        let needed_surfaces = 13u32;
         let coded_width = (seq.max_frame_width + 1) & !1;
         let coded_height = (seq.max_frame_height + 1) & !1;
         let crop = CropRect {
@@ -1951,6 +2385,9 @@ impl HardwareAv1 {
         let start = self.next_surface_hint % addressable;
         for offset in 0..addressable {
             let candidate = ((start + offset) % addressable) as u8;
+            if self.reserved_prime_surface == Some(candidate) {
+                continue;
+            }
             let in_use = self
                 .refs
                 .iter()
@@ -1962,12 +2399,90 @@ impl HardwareAv1 {
         }
         Err("all AV1 hardware decoder surfaces are held as active references".into())
     }
+
+    fn next_surface_excluding(&self, exclude: u8) -> Option<u8> {
+        let addressable = self.surfaces.min(255);
+        if addressable == 0 {
+            return None;
+        }
+        let start = (u32::from(exclude) + 1) % addressable;
+        for offset in 0..addressable {
+            let candidate = ((start + offset) % addressable) as u8;
+            if candidate == exclude || self.reserved_prime_surface == Some(candidate) {
+                continue;
+            }
+            let in_use = self
+                .refs
+                .iter()
+                .flatten()
+                .any(|slot| slot.surface == candidate);
+            if !in_use {
+                return Some(candidate);
+            }
+        }
+        None
+    }
 }
 
 impl Default for HardwareAv1 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Apply exact AV1 Spec Section 7.16 horizontal super-resolution upscaling to a
+/// hardware-decoded coded `PlanarFrame` (`FrameWidth x FrameHeight` ->
+/// `UpscaledWidth x FrameHeight`) for both 8-bit and 10-bit 4:2:0 planes.
+pub(crate) fn upscale_planar_frame_superres(
+    coded: &PlanarFrame,
+    upscaled_width: u32,
+    bit_depth: u8,
+) -> Result<PlanarFrame, String> {
+    let coded_w = coded.width as usize;
+    let frame_h = coded.height as usize;
+    let disp_w = upscaled_width as usize;
+    if coded_w == 0 || frame_h == 0 || disp_w < coded_w {
+        return Err(format!(
+            "invalid AV1 superres dimensions: coded {coded_w}x{frame_h} -> upscaled {disp_w}x{frame_h}"
+        ));
+    }
+    if disp_w == coded_w {
+        return Ok(coded.clone());
+    }
+    let coded_cw = coded_w.div_ceil(2);
+    let disp_cw = disp_w.div_ceil(2);
+    let disp_ch = frame_h.div_ceil(2);
+    let planes = match &coded.planes {
+        Planes::Eight { y, u, v } => {
+            let y16: Vec<u16> = y.iter().map(|&s| u16::from(s)).collect();
+            let u16v: Vec<u16> = u.iter().map(|&s| u16::from(s)).collect();
+            let v16v: Vec<u16> = v.iter().map(|&s| u16::from(s)).collect();
+            let up_y = upscale_plane_superres(&y16, coded_w, coded_w, disp_w, frame_h, 8);
+            let up_u = upscale_plane_superres(&u16v, coded_cw, coded_cw, disp_cw, disp_ch, 8);
+            let up_v = upscale_plane_superres(&v16v, coded_cw, coded_cw, disp_cw, disp_ch, 8);
+            Planes::Eight {
+                y: up_y.into_iter().map(|s| s.min(255) as u8).collect(),
+                u: up_u.into_iter().map(|s| s.min(255) as u8).collect(),
+                v: up_v.into_iter().map(|s| s.min(255) as u8).collect(),
+            }
+        }
+        Planes::Ten { y, u, v } => {
+            let bd = bit_depth.max(10);
+            let up_y = upscale_plane_superres(y, coded_w, coded_w, disp_w, frame_h, bd);
+            let up_u = upscale_plane_superres(u, coded_cw, coded_cw, disp_cw, disp_ch, bd);
+            let up_v = upscale_plane_superres(v, coded_cw, coded_cw, disp_cw, disp_ch, bd);
+            Planes::Ten {
+                y: up_y,
+                u: up_u,
+                v: up_v,
+            }
+        }
+    };
+    Ok(PlanarFrame {
+        width: upscaled_width,
+        height: coded.height,
+        planes,
+    })
 }
 
 /// Compute the per-frame readback crop for an AV1 picture inside the sequence
@@ -2442,5 +2957,75 @@ mod tests {
         assert_eq!(&pp2[288..292], &192u32.to_le_bytes());
         assert_eq!(&pp2[292..296], &96u32.to_le_bytes());
         assert_eq!(pp2[540], 2); // RefFrameMapTextureIndex[0] == surface 2
+    }
+
+    #[test]
+    fn upscale_planar_frame_superres_matches_spec_clamping_for_unaligned_coded_widths() {
+        // Coded width 154 (non-multiple of 8, padded stride 160 in CPU decoder)
+        // upscaled to 192 (superres denom 10): tight readback stride (154) must
+        // match padded CPU stride (160) bit-for-bit across both 8-bit and 10-bit.
+        let (cw, uw, h) = (154usize, 192usize, 32usize);
+        let padded_w = 160usize;
+        let mut tight_y = vec![0u8; cw * h];
+        let mut padded_y = vec![0u16; padded_w * h];
+        for r in 0..h {
+            for c in 0..cw {
+                let v = ((r * 7 + c * 5 + 23) % 220 + 16) as u8;
+                tight_y[r * cw + c] = v;
+                padded_y[r * padded_w + c] = u16::from(v);
+            }
+            // Deliberately fill padding columns with an extreme value to catch
+            // out-of-bounds clamping to src_stride instead of downscaled_w.
+            for c in cw..padded_w {
+                padded_y[r * padded_w + c] = 255;
+            }
+        }
+        let u = vec![112u8; (cw / 2) * (h / 2)];
+        let v = vec![148u8; (cw / 2) * (h / 2)];
+        let frame8 = PlanarFrame {
+            width: cw as u32,
+            height: h as u32,
+            planes: Planes::Eight {
+                y: tight_y,
+                u,
+                v,
+            },
+        };
+        let up8 = upscale_planar_frame_superres(&frame8, uw as u32, 8).expect("8-bit upscale");
+        let ref_y8: Vec<u8> = upscale_plane_superres(&padded_y, padded_w, cw, uw, h, 8)
+            .into_iter()
+            .map(|s| s.min(255) as u8)
+            .collect();
+        match &up8.planes {
+            Planes::Eight { y, .. } => {
+                assert_eq!(y, &ref_y8, "8-bit superres clamping diverged at padded boundary");
+            }
+            other => panic!("expected 8-bit planes, got {other:?}"),
+        }
+
+        // 10-bit path
+        let tight_y10: Vec<u16> = (0..cw * h).map(|i| 64 + ((i * 11) % 880) as u16).collect();
+        let mut padded_y10 = vec![1023u16; padded_w * h];
+        for r in 0..h {
+            padded_y10[r * padded_w..r * padded_w + cw]
+                .copy_from_slice(&tight_y10[r * cw..r * cw + cw]);
+        }
+        let frame10 = PlanarFrame {
+            width: cw as u32,
+            height: h as u32,
+            planes: Planes::Ten {
+                y: tight_y10,
+                u: vec![512u16; (cw / 2) * (h / 2)],
+                v: vec![512u16; (cw / 2) * (h / 2)],
+            },
+        };
+        let up10 = upscale_planar_frame_superres(&frame10, uw as u32, 10).expect("10-bit upscale");
+        let ref_y10 = upscale_plane_superres(&padded_y10, padded_w, cw, uw, h, 10);
+        match &up10.planes {
+            Planes::Ten { y, .. } => {
+                assert_eq!(y, &ref_y10, "10-bit superres clamping diverged at padded boundary");
+            }
+            other => panic!("expected 10-bit planes, got {other:?}"),
+        }
     }
 }

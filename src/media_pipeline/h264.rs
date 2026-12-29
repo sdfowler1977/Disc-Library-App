@@ -22472,7 +22472,7 @@ mod tests {
         let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
         let sps_nal = &avcc[8..8 + sps_len];
         assert_eq!(sps_nal[0] & 0x1F, 7, "expected SPS NAL unit");
-        let rbsp = ebsp_to_rbsp(&sps_nal[1..]);
+        let rbsp = ebsp_to_rbsp(sps_nal);
         let sps = parse_sps_rbsp(&rbsp).expect("parse encoded SPS RBSP");
         assert!(sps.level_idc > 0);
         assert_eq!(sps.bit_depth_luma, 8);
@@ -22482,6 +22482,48 @@ mod tests {
         assert_eq!(sps.vui_num_units_in_tick, Some(1001));
         assert_eq!(sps.vui_time_scale, Some(48000));
         assert!(sps.vui_fixed_frame_rate);
+    }
+
+    #[test]
+    fn parse_sps_rbsp_accepts_emitted_profiles_crops_hrd_and_rejects_invalid_poc() {
+        for (profile, use_cabac, width, height, fps_num, fps_den, rate_control) in [
+            (66u8, false, 160usize, 120usize, 24000u32, 1001u32, RateControlMode::Crf { crf: 22 }),
+            (77u8, true, 192usize, 108usize, 30000u32, 1001u32, RateControlMode::Vbr),
+            (100u8, true, 320usize, 180usize, 60000u32, 1001u32, RateControlMode::Cbr),
+            (244u8, false, 128usize, 96usize, 25u32, 1u32, RateControlMode::Lossless),
+        ] {
+            let mut cfg = H264EncoderConfig::new_rational(width, height, fps_num, fps_den, 1200);
+            cfg.profile_idc = Some(profile);
+            cfg.use_cabac = use_cabac;
+            cfg.rate_control = rate_control;
+            let enc = RealH264Encoder::with_config(cfg);
+            let sps_nal = enc.sps_nal();
+            assert_eq!(sps_nal[0] & 0x1F, 7);
+            let rbsp = ebsp_to_rbsp(sps_nal);
+            let sps = parse_sps_rbsp(&rbsp)
+                .unwrap_or_else(|e| panic!("failed to parse emitted profile {profile} SPS: {e}"));
+            assert!(sps.level_idc >= 42);
+            assert_eq!(sps.bit_depth_luma, 8);
+            assert_eq!(sps.bit_depth_chroma, 8);
+            assert_eq!((sps.width, sps.height), (width, height));
+            assert!(sps.vui_timing_present);
+            let (exp_units, exp_scale) = vui_timing_info(fps_num, fps_den);
+            assert_eq!(sps.vui_num_units_in_tick, Some(exp_units));
+            assert_eq!(sps.vui_time_scale, Some(exp_scale));
+            assert!(sps.vui_fixed_frame_rate);
+        }
+
+        // Crafted SPS RBSP with invalid pic_order_cnt_type = 3 must still be rejected.
+        let mut bw = BitWriter::new();
+        bw.write_bits(66, 8); // Baseline profile_idc
+        bw.write_bits(0xC0, 8); // constraint flags
+        bw.write_bits(42, 8); // level_idc
+        bw.write_ue(0); // sps_id
+        bw.write_ue(0); // log2_max_frame_num_minus4
+        bw.write_ue(3); // invalid pic_order_cnt_type (> 2)
+        bw.write_rbsp_trailing_bits();
+        let err = parse_sps_rbsp(&bw.into_bytes()).expect_err("invalid POC type must fail");
+        assert!(err.contains("pic_order_cnt_type"), "unexpected error: {err}");
     }
 
     #[test]

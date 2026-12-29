@@ -3067,3 +3067,181 @@ fn runtime_hardware_decode_config_disables_d3d11va_under_auto_policy_on_real_med
     hw_decode::set_session_accelerator(None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn av1_dynamic_superres_surface_pool_wraparound_preserves_hw_cpu_parity() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    let dir = temp_test_dir("av1-dynamic-superres-wraparound");
+    let (max_w, max_h) = (256usize, 144usize);
+    let mut enc = Av1SoftwareEncoder::new_with_superres(max_w, max_h, 8, 0, 1, 1, true)
+        .expect("AV1 superres encoder");
+    let av1c = enc.av1c_record().to_vec();
+
+    // 16 frames exceeds the 13-surface decoder pool so surface allocation wraps
+    // around while mixing smaller overrides, superres keyframes, inherited-ref
+    // inter frames, and scaled-ref superres inter frames.
+    let mut samples: Vec<(Vec<u8>, bool, u32, u32)> = Vec::with_capacity(16);
+    for cycle in 0..4usize {
+        let base = cycle * 4;
+        // 0: override 160x96 keyframe
+        let (y0, u0, v0) = synthetic_yuv_frame(160, 96, base);
+        let (s0, k0) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y0,
+                &u0,
+                &v0,
+                true,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: None,
+                    upscaled_width: 160,
+                    frame_height: 96,
+                    superres_denom: None,
+                    render_size: Some((144, 80)),
+                    refresh_frame_flags: 0xFF,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode wraparound frame 0");
+        samples.push((s0, k0, 160, 96));
+
+        // 1: superres 128->192 keyframe
+        let (y1, u1, v1) = synthetic_yuv_frame(128, 96, base + 1);
+        let (s1, k1) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y1,
+                &u1,
+                &v1,
+                true,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: None,
+                    upscaled_width: 192,
+                    frame_height: 96,
+                    superres_denom: Some(12),
+                    render_size: Some((180, 90)),
+                    refresh_frame_flags: 0xFF,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode wraparound frame 1");
+        samples.push((s1, k1, 192, 96));
+
+        // 2: inherited-ref 192x96 inter frame
+        let (y2, u2, v2) = synthetic_yuv_frame(192, 96, base + 2);
+        let (s2, k2) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y2,
+                &u2,
+                &v2,
+                false,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: Some(0),
+                    upscaled_width: 192,
+                    frame_height: 96,
+                    superres_denom: None,
+                    render_size: None,
+                    refresh_frame_flags: 0x02,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode wraparound frame 2");
+        samples.push((s2, k2, 192, 96));
+
+        // 3: inherited-ref + superres 154->192 inter frame
+        let (y3, u3, v3) = synthetic_yuv_frame(154, 96, base + 3);
+        let (s3, k3) = enc
+            .encode_yuv420p_8bit_with_geometry(
+                &y3,
+                &u3,
+                &v3,
+                false,
+                Av1FrameGeometry {
+                    frame_size_override: true,
+                    inherit_ref_idx: Some(0),
+                    upscaled_width: 192,
+                    frame_height: 96,
+                    superres_denom: Some(10),
+                    render_size: None,
+                    refresh_frame_flags: 0x04,
+                    ref_frame_idx: [0; 7],
+                },
+            )
+            .expect("encode wraparound frame 3");
+        samples.push((s3, k3, 192, 96));
+    }
+
+    let mp4_path = dir.join("av1_dynamic_superres_wraparound.mp4");
+    let mut writer = Mp4Writer::create(
+        &mp4_path,
+        max_w as u32,
+        max_h as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("mp4 writer");
+    writer.set_video_codec(*b"av01", *b"av1C", av1c);
+    for (sample, key, _, _) in &samples {
+        writer
+            .write_video_sample_at(sample, *key, 0)
+            .expect("write wraparound sample");
+    }
+    writer.finish().expect("finish wraparound mp4");
+
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let cpu_planar = video_track::decode_video_planar(&mp4_path).expect("CPU wraparound decode");
+    assert_eq!(cpu_planar.frames.len(), 16);
+
+    hw_decode::set_session_accelerator(Some("auto"));
+    let has_av1_hw =
+        hw_decode::select_adapter_for_policy(VideoCodec::Av1, BitDepth::Eight, "auto").is_some();
+    let auto_planar = video_track::decode_video_planar(&mp4_path).expect("auto wraparound decode");
+    let receipt = hw_decode::execution_telemetry()
+        .last
+        .expect("wraparound receipt");
+    assert_eq!(auto_planar.frames.len(), 16);
+    if has_av1_hw {
+        assert_eq!(receipt.actual_decoder, "hardware");
+        assert!(receipt.fallback_reason.is_none());
+        assert_eq!(receipt.frames_decoded, 16);
+    }
+    for (idx, ((got, cpu), &(_, _, ew, eh))) in auto_planar
+        .frames
+        .iter()
+        .zip(cpu_planar.frames.iter())
+        .zip(samples.iter())
+        .enumerate()
+    {
+        assert_eq!((got.width, got.height), (ew, eh), "frame {idx} dims");
+        match (&got.planes, &cpu.planes) {
+            (
+                Planes::Eight {
+                    y: gy,
+                    u: gu,
+                    v: gv,
+                },
+                Planes::Eight {
+                    y: cy,
+                    u: cu,
+                    v: cv,
+                },
+            ) => {
+                let yp = compute_psnr_db(gy, cy);
+                let up = compute_psnr_db(gu, cu);
+                let vp = compute_psnr_db(gv, cv);
+                assert!(
+                    yp >= 45.0 && up >= 45.0 && vp >= 45.0,
+                    "wraparound frame {idx} HW-vs-CPU parity mismatch: Y={yp:.2}dB U={up:.2}dB V={vp:.2}dB"
+                );
+            }
+            other => panic!("unexpected planes: {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    hw_decode::set_session_accelerator(None);
+}

@@ -977,6 +977,52 @@ impl Decoder {
         self.inner.decode_with_crop(surface, buffers, crop)
     }
 
+    /// Decode one access unit into GPU decoder surface `surface` without
+    /// staging readback (used to populate a hardware DPB reference slice in
+    /// the VPU's native internal surface layout).
+    pub fn decode_to_surface(
+        &mut self,
+        surface: u32,
+        buffers: &[DecoderBuffer<'_>],
+    ) -> Result<(), String> {
+        if buffers.is_empty() {
+            return Err("hardware decoder needs at least one buffer".into());
+        }
+        let bitstream = buffers
+            .iter()
+            .find(|buffer| buffer.kind == BufferKind::Bitstream)
+            .ok_or("hardware decoder needs the compressed data")?;
+        if bitstream.payload.is_empty() {
+            return Err("hardware decoder received empty compressed data".into());
+        }
+        for buffer in buffers {
+            if buffer.kind != BufferKind::Bitstream && buffer.payload.is_empty() {
+                return Err(format!(
+                    "hardware decoder received an empty {:?} buffer",
+                    buffer.kind
+                ));
+            }
+        }
+        self.inner.decode_to_surface(surface, buffers)
+    }
+
+    /// Upload planar YUV samples into a decoder reference surface array slice
+    /// (for example, post-superres reference pictures when the driver's hardware
+    /// decoder decodes coded planes without in-loop super-resolution scaling).
+    pub fn write_surface(&mut self, surface: u32, frame: &PlanarFrame) -> Result<(), String> {
+        let (surf_w, surf_h) = self.inner.surface_dimensions();
+        if frame.width == 0 || frame.height == 0 {
+            return Err("hardware decoder surface write requires non-empty frame dimensions".into());
+        }
+        if frame.width > surf_w || frame.height > surf_h {
+            return Err(format!(
+                "hardware decoder surface write ({}x{}) exceeds allocated surface ({surf_w}x{surf_h})",
+                frame.width, frame.height
+            ));
+        }
+        self.inner.write_surface(surface, frame)
+    }
+
     /// The request the session was opened for (with `surface_count` raised to
     /// the driver's minimum render-target count when required).
     pub fn request(&self) -> &DecodeRequest {
@@ -1194,6 +1240,132 @@ pub fn planar_from_p010(
     Ok(Planes::Ten { y, u, v })
 }
 
+/// Pack 8-bit 4:2:0 planar samples into a DXGI NV12 staging surface, replicating
+/// edge samples into any padding beyond `frame.width x frame.height`.
+pub fn pack_nv12_from_planar(
+    frame: &PlanarFrame,
+    dst: &mut [u8],
+    stride: usize,
+    surface_width: u32,
+    surface_height: u32,
+) -> Result<(), String> {
+    let Planes::Eight { y, u, v } = &frame.planes else {
+        return Err("nv12 surface write requires 8-bit planar samples".into());
+    };
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let sw = surface_width as usize;
+    let sh = surface_height as usize;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 || sh % 2 != 0 || sw % 2 != 0 {
+        return Err("nv12 surface write requires positive even surface dimensions".into());
+    }
+    if fw > sw || fh > sh || sw > stride {
+        return Err("nv12 surface write exceeds allocated surface bounds".into());
+    }
+    let fcw = fw.div_ceil(2);
+    let fch = fh.div_ceil(2);
+    if y.len() < fw * fh || u.len() < fcw * fch || v.len() < fcw * fch {
+        return Err("nv12 surface write received truncated planar buffers".into());
+    }
+    let chroma_base = stride
+        .checked_mul(sh)
+        .ok_or("nv12 surface size overflows")?;
+    let needed = chroma_base
+        .checked_add(stride.checked_mul(sh / 2).ok_or("nv12 surface size overflows")?)
+        .ok_or("nv12 surface size overflows")?;
+    if dst.len() < needed {
+        return Err("nv12 destination buffer is shorter than its coded rows".into());
+    }
+    for row in 0..sh {
+        let src_row = row.min(fh - 1);
+        let src = &y[src_row * fw..src_row * fw + fw];
+        let dst_off = row * stride;
+        dst[dst_off..dst_off + fw].copy_from_slice(src);
+        let edge = src[fw - 1];
+        dst[dst_off + fw..dst_off + sw].fill(edge);
+    }
+    let scw = sw / 2;
+    let sch = sh / 2;
+    for row in 0..sch {
+        let src_row = row.min(fch - 1);
+        let dst_row = chroma_base + row * stride;
+        for col in 0..scw {
+            let src_col = col.min(fcw - 1);
+            let idx = src_row * fcw + src_col;
+            dst[dst_row + col * 2] = u[idx];
+            dst[dst_row + col * 2 + 1] = v[idx];
+        }
+    }
+    Ok(())
+}
+
+/// Pack LSB-aligned 10-bit 4:2:0 planar samples into a DXGI P010 staging surface
+/// (MSB-aligned in `u16`, shifted left by 6), replicating edge samples into padding.
+pub fn pack_p010_from_planar(
+    frame: &PlanarFrame,
+    dst: &mut [u8],
+    stride: usize,
+    surface_width: u32,
+    surface_height: u32,
+) -> Result<(), String> {
+    let Planes::Ten { y, u, v } = &frame.planes else {
+        return Err("p010 surface write requires 10-bit planar samples".into());
+    };
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let sw = surface_width as usize;
+    let sh = surface_height as usize;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 || sh % 2 != 0 || sw % 2 != 0 {
+        return Err("p010 surface write requires positive even surface dimensions".into());
+    }
+    if fw > sw || fh > sh || sw.saturating_mul(2) > stride {
+        return Err("p010 surface write exceeds allocated surface bounds".into());
+    }
+    let fcw = fw.div_ceil(2);
+    let fch = fh.div_ceil(2);
+    if y.len() < fw * fh || u.len() < fcw * fch || v.len() < fcw * fch {
+        return Err("p010 surface write received truncated planar buffers".into());
+    }
+    let chroma_base = stride
+        .checked_mul(sh)
+        .ok_or("p010 surface size overflows")?;
+    let needed = chroma_base
+        .checked_add(stride.checked_mul(sh / 2).ok_or("p010 surface size overflows")?)
+        .ok_or("p010 surface size overflows")?;
+    if dst.len() < needed {
+        return Err("p010 destination buffer is shorter than its coded rows".into());
+    }
+    for row in 0..sh {
+        let src_row = row.min(fh - 1);
+        let src = &y[src_row * fw..src_row * fw + fw];
+        let dst_off = row * stride;
+        for col in 0..sw {
+            let sample = src[col.min(fw - 1)].min(1023) << 6;
+            let bytes = sample.to_le_bytes();
+            dst[dst_off + col * 2] = bytes[0];
+            dst[dst_off + col * 2 + 1] = bytes[1];
+        }
+    }
+    let scw = sw / 2;
+    let sch = sh / 2;
+    for row in 0..sch {
+        let src_row = row.min(fch - 1);
+        let dst_row = chroma_base + row * stride;
+        for col in 0..scw {
+            let src_col = col.min(fcw - 1);
+            let idx = src_row * fcw + src_col;
+            let ub = (u[idx].min(1023) << 6).to_le_bytes();
+            let vb = (v[idx].min(1023) << 6).to_le_bytes();
+            let off = dst_row + col * 4;
+            dst[off] = ub[0];
+            dst[off + 1] = ub[1];
+            dst[off + 2] = vb[0];
+            dst[off + 3] = vb[1];
+        }
+    }
+    Ok(())
+}
+
 /// The operating system side of the decoder on Direct3D 11 hosts.
 #[cfg(target_os = "windows")]
 mod platform {
@@ -1272,8 +1444,10 @@ mod platform {
     const D3D11_USAGE_DEFAULT: u32 = 0;
     const D3D11_USAGE_STAGING: u32 = 3;
     const D3D11_BIND_DECODER: u32 = 0x200;
+    const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
     const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
     const D3D11_MAP_READ: u32 = 1;
+    const D3D11_MAP_WRITE: u32 = 2;
     const D3D11_FEATURE_D3D11_OPTIONS2: u32 = 14;
     const DXGI_FORMAT_NV12: u32 = 0x67;
     const DXGI_FORMAT_P010: u32 = 0x68;
@@ -1971,6 +2145,7 @@ mod platform {
         views: Vec<Object>,
         surface_array: Object,
         staging: Object,
+        upload_staging: Option<Object>,
         decoder: Object,
         video_context: Object,
         device: Device,
@@ -2187,6 +2362,7 @@ mod platform {
                 views,
                 surface_array,
                 staging,
+                upload_staging: None,
                 decoder,
                 video_context,
                 device,
@@ -2282,6 +2458,27 @@ mod platform {
                 return Err("the hardware decoder has no such surface".into());
             }
             validate_readback_crop(crop, self.surface_width, self.surface_height)?;
+            self.submit_decode_buffers(index, buffers)?;
+            self.read_back(index, crop)
+        }
+
+        pub fn decode_to_surface(
+            &mut self,
+            surface: u32,
+            buffers: &[DecoderBuffer<'_>],
+        ) -> Result<(), String> {
+            let index = surface as usize;
+            if index >= self.views.len() {
+                return Err("the hardware decoder has no such surface".into());
+            }
+            self.submit_decode_buffers(index, buffers)
+        }
+
+        fn submit_decode_buffers(
+            &mut self,
+            index: usize,
+            buffers: &[DecoderBuffer<'_>],
+        ) -> Result<(), String> {
             self.begin_frame(index)?;
             let mut descs = Vec::with_capacity(buffers.len());
             let mut submitted = false;
@@ -2377,7 +2574,7 @@ mod platform {
             if !submitted {
                 return Err("the adapter decoded no picture".into());
             }
-            self.read_back(index, crop)
+            Ok(())
         }
 
         fn begin_frame(&mut self, surface: usize) -> Result<(), String> {
@@ -2501,6 +2698,100 @@ mod platform {
                 height: crop.height,
                 planes,
             })
+        }
+
+        pub fn write_surface(&mut self, surface: u32, frame: &PlanarFrame) -> Result<(), String> {
+            let index = surface as usize;
+            if index >= self.views.len() {
+                return Err("the hardware decoder has no such surface".into());
+            }
+            if self.upload_staging.is_none() {
+                let format = match self.request.pixel_format {
+                    PixelFormat::Nv12 => DXGI_FORMAT_NV12,
+                    PixelFormat::P010 => DXGI_FORMAT_P010,
+                };
+                self.upload_staging = Some(create_texture(
+                    &self.device.device,
+                    self.surface_width,
+                    self.surface_height,
+                    1,
+                    format,
+                    D3D11_USAGE_STAGING,
+                    0,
+                    D3D11_CPU_ACCESS_WRITE,
+                )?);
+            }
+            let upload_staging = self
+                .upload_staging
+                .as_ref()
+                .ok_or("hardware decoder upload staging texture is missing")?;
+            let mut mapped = MappedSubresource::default();
+            // ID3D11DeviceContext::Map is vtable slot 14.
+            let hr = call!(
+                self.device.context,
+                14,
+                P => upload_staging.0,
+                u32 => 0u32,
+                u32 => D3D11_MAP_WRITE,
+                u32 => 0u32,
+                *mut MappedSubresource => &mut mapped
+            );
+            if hr < 0 || mapped.data.is_null() {
+                return Err(format!(
+                    "the adapter refused a surface upload map (HRESULT 0x{:08x})",
+                    hr as u32
+                ));
+            }
+            let _guard = MappedGuard {
+                context: &self.device.context,
+                resource: upload_staging,
+            };
+            let stride = mapped.row_pitch as usize;
+            let height = self.surface_height as usize;
+            let bytes = stride
+                .checked_mul(height)
+                .and_then(|luma| luma.checked_add(stride.checked_mul(height / 2)?))
+                .ok_or("the surface upload size overflows")?;
+            // SAFETY: `Map(D3D11_MAP_WRITE)` succeeded on an NV12/P010 staging texture
+            // of height `surface_height` and row pitch `stride`, exposing `height * 3 / 2`
+            // writable rows until `_guard` drops and calls `Unmap`.
+            let surface_bytes =
+                unsafe { std::slice::from_raw_parts_mut(mapped.data.cast::<u8>(), bytes) };
+            match self.request.pixel_format {
+                PixelFormat::Nv12 => pack_nv12_from_planar(
+                    frame,
+                    surface_bytes,
+                    stride,
+                    self.surface_width,
+                    self.surface_height,
+                )?,
+                PixelFormat::P010 => pack_p010_from_planar(
+                    frame,
+                    surface_bytes,
+                    stride,
+                    self.surface_width,
+                    self.surface_height,
+                )?,
+            }
+            drop(_guard);
+
+            // ID3D11DeviceContext::CopySubresourceRegion is vtable slot 46.
+            // Copy slice 0 of the upload staging texture into slice `surface`
+            // of the decoder texture array so subsequent hardware reference
+            // reads observe the updated picture.
+            call_void!(
+                self.device.context,
+                46,
+                P => self.surface_array.0,
+                u32 => surface,
+                u32 => 0u32,
+                u32 => 0u32,
+                u32 => 0u32,
+                P => upload_staging.0,
+                u32 => 0u32,
+                CP => std::ptr::null()
+            );
+            Ok(())
         }
     }
 
@@ -2806,6 +3097,22 @@ mod platform {
             _buffers: &[DecoderBuffer<'_>],
             _crop: CropRect,
         ) -> Result<PlanarFrame, String> {
+            Err("hardware video decoding is not available on this platform".into())
+        }
+
+        pub fn decode_to_surface(
+            &mut self,
+            _surface: u32,
+            _buffers: &[DecoderBuffer<'_>],
+        ) -> Result<(), String> {
+            Err("hardware video decoding is not available on this platform".into())
+        }
+
+        pub fn write_surface(
+            &mut self,
+            _surface: u32,
+            _frame: &PlanarFrame,
+        ) -> Result<(), String> {
             Err("hardware video decoding is not available on this platform".into())
         }
     }
@@ -3608,6 +3915,44 @@ mod tests {
         let probe_fn: fn(&mut platform::Session) -> Result<u32, String> =
             platform::Session::probe_bitstream_buffer_size;
         let _ = probe_fn;
+    }
+
+    #[test]
+    fn pack_nv12_and_p010_roundtrip_with_odd_dimensions_and_padding() {
+        // 8-bit NV12 with odd frame dimensions inside larger even surface
+        let frame8 = PlanarFrame {
+            width: 11,
+            height: 7,
+            planes: Planes::Eight {
+                y: (0..77u8).map(|i| 16 + i * 2).collect(),
+                u: (0..24u8).map(|i| 80 + i * 3).collect(),
+                v: (0..24u8).map(|i| 140 + i * 2).collect(),
+            },
+        };
+        let stride8 = 32usize;
+        let mut nv12 = vec![0u8; stride8 * 12 * 3 / 2];
+        pack_nv12_from_planar(&frame8, &mut nv12, stride8, 16, 12).expect("pack nv12");
+        let unpacked8 = planar_from_nv12(&nv12, stride8, 12, crop(11, 7)).expect("unpack nv12");
+        assert_eq!(unpacked8, frame8.planes);
+        // Verify edge replication into padded column 11..16 on row 0
+        assert_eq!(nv12[11], nv12[10]);
+        assert_eq!(nv12[15], nv12[10]);
+
+        // 10-bit P010 with odd frame dimensions inside larger even surface
+        let frame10 = PlanarFrame {
+            width: 11,
+            height: 7,
+            planes: Planes::Ten {
+                y: (0..77u16).map(|i| 64 + i * 9).collect(),
+                u: (0..24u16).map(|i| 300 + i * 11).collect(),
+                v: (0..24u16).map(|i| 600 + i * 7).collect(),
+            },
+        };
+        let stride10 = 64usize;
+        let mut p010 = vec![0u8; stride10 * 12 * 3 / 2];
+        pack_p010_from_planar(&frame10, &mut p010, stride10, 16, 12).expect("pack p010");
+        let unpacked10 = planar_from_p010(&p010, stride10, 12, crop(11, 7)).expect("unpack p010");
+        assert_eq!(unpacked10, frame10.planes);
     }
 
     #[cfg(not(target_os = "windows"))]
