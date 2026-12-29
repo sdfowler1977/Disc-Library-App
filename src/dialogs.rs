@@ -30,7 +30,7 @@ impl App {
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
-            548
+            600
         } else if self.page == Page::Capture {
             540
         } else {
@@ -45,7 +45,7 @@ impl App {
         c.txt(
             x,
             t + 17,
-            s - 66,
+            if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
                 Page::Preview => "Video preview",
@@ -275,6 +275,11 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
+            if let Some(viewing) = &self.viewing {
+                let watched = viewing.playback.item.watched;
+                self.btn(c, x + 418, t + 18, 164, 34, "pv:watched",
+                    if watched { "Mark unwatched" } else { "Mark watched" }, 0);
+            }
             self.preview_view.viewport.area =
                 crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
             self.preview_view.message = if self.prev_error.is_empty() {
@@ -370,7 +375,7 @@ impl App {
                 t + 516,
                 106,
                 38,
-                if self.stream.is_none() { "" } else { "pause" },
+                if self.stream.is_none() && !self.preview_seek { "" } else { "pause" },
                 if self.paused { "Resume" } else { "Pause" },
                 0,
             );
@@ -625,6 +630,10 @@ impl App {
         self.btn(c, x + s - 146, t + 432, 146, 44, k, label, 1)
     }
     fn close(&mut self) {
+        if self.page == Page::Preview {
+            self.flush_watch();
+            self.viewing = None;
+        }
         self.stream = None;
         self.focus = usize::MAX;
         self.cap_editing.clear();
@@ -3620,12 +3629,19 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
+            "pv:watched" => self.toggle_preview_watched()?,
             "pause" => {
                 self.paused = !self.paused;
                 if self.paused {
                     self.preview_view.transport.pause();
+                    self.flush_watch();
                 } else {
                     self.preview_view.transport.play();
+                    if self.preview_seek {
+                        if let Some(path) = self.preview_source.clone() {
+                            self.preview_stream(path, self.ms.max(0) as u64);
+                        }
+                    }
                 }
             }
             "pv:step_back" | "pv:step_forward" | "pv:compare" => {
