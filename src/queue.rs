@@ -12,13 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub fn home() -> PathBuf {
-    let mut ex = crate::overrides::ExtraSettings::default();
-    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
-        if let Ok(s) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
-            ex.load_from_lines(s.lines().skip(16));
-        }
-    }
-    crate::overrides::resolve_data_dir(&ex).value
+    crate::overrides::data_home()
 }
 pub fn id() -> String {
     format!(
@@ -447,6 +441,10 @@ pub struct Job {
     pub donor: Option<PathBuf>,
     pub program: Option<(usize,usize)>,
     pub duplicate_resolution: DuplicateResolution,
+    /// Bonus extras found on the job's disc, waiting for the user's review.
+    pub extras: Vec<crate::bonus_extras::Extra>,
+    /// Per-title failure details from the most recent bonus extras export attempt.
+    pub extras_failed: Vec<crate::bonus_extras::FailedExtra>,
 }
 impl Job {
     pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
@@ -494,7 +492,11 @@ impl Job {
             && j.drive.as_ref().is_some_and(|d| d.key == disc.key && d.kind == disc.kind))
     }
     pub fn needs_review(&self, jobs: &[Job]) -> bool {
-        !self.active() && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
+        !self.active()
+            && !matches!(
+                self.phase.as_str(),
+                "Saved" | "Archived" | "Bonus disc" | "Skipped"
+            )
             && self.resolved_menu(jobs).is_none()
     }
     pub fn active(&self) -> bool {
@@ -567,10 +569,20 @@ impl Job {
             return Err("This job was already saved. Refreshing the queue.".into());
         }
         fs::create_dir_all(&dir).msg()?;
+        let extras = if self.extras.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.extras).map_err(|e| e.to_string())?
+        };
+        let extras_failed = if self.extras_failed.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.extras_failed).map_err(|e| e.to_string())?
+        };
         save(
             &dir.join("job"),
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.label,
                 self.source.display(),
@@ -582,7 +594,13 @@ impl Job {
                 self.remote_id,
                 self.pick,
                 self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
-                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or("")
+                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or(""),
+                self.donor
+                    .as_ref()
+                    .map(|x| x.display().to_string())
+                    .unwrap_or_default(),
+                extras,
+                extras_failed
             ),
         )
     }
@@ -673,6 +691,67 @@ impl Job {
             }
         });
     }
+    fn export_bonus_disc_extras(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        d: &Drive,
+        scan: &crate::bonus_extras::Scan,
+    ) -> R<()> {
+        self.event(tx, "Bonus extras", 0.05, "Saving the bonus extras from this disc");
+        let scratch = self.local().join("extras");
+        let options = crate::bonus_extras::ExportOptions {
+            movie: crate::bonus_extras::movie_name_from_label(&d.label),
+            folder: crate::bonus_extras::configured_folder(),
+            name_template: crate::bonus_extras::configured_name_template(),
+            container: "auto".into(),
+            height: 0,
+            replace: false,
+            titles: vec![],
+        };
+        let result = crate::bonus_extras::export_disc(
+            &d.root,
+            Path::new(&cfg.dest),
+            &scratch,
+            scan,
+            &options,
+            |f, stage| {
+                self.event(tx, "Bonus extras", f, stage);
+                Ok(())
+            },
+        );
+        let _ = fs::remove_dir_all(&scratch);
+        let report = result?;
+        if report.saved.is_empty() {
+            return Err("No bonus extras were saved".into());
+        }
+        let mut note = format!("{} bonus extras saved", report.saved.len());
+        if report.duplicates_skipped > 0 {
+            note.push_str(&format!(" · {} duplicate skipped", report.duplicates_skipped));
+        }
+        for s in &report.saved {
+            if let Ok(Some(p)) = crate::library::on_save(Path::new(&cfg.dest), &s.path) {
+                let _ = p;
+            }
+        }
+        self.saved = report.saved.first().map(|s| s.path.clone()).unwrap_or_default();
+        if !report.failed.is_empty() {
+            self.extras =
+                crate::bonus_extras::retain_failed_extras(&scan.extras, &report.failed);
+            self.extras_failed = report.failed.clone();
+            note.push_str(&format!(
+                " · {} failed: {}",
+                report.failed.len(),
+                crate::bonus_extras::format_failed_extras(&report.failed)
+            ));
+            self.event(tx, "Extras review", 0.5, &note);
+        } else {
+            self.extras.clear();
+            self.extras_failed.clear();
+            self.event(tx, "Saved", 1., &note);
+        }
+        Ok(())
+    }
     fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
         self.check()?;
         if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
@@ -683,13 +762,32 @@ impl Job {
             if let Some(d)=self.drive.clone().filter(|d|crate::playback::bonus_disc(d)) {
                 self.check()?;
                 if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
-                    let mut note="Insert the movie disc. This DVD contains special features.";
-                    if cfg.eject {
-                        let result=release_disc(&d);
-                        crate::reliability::step(self,result,"");
-                        if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                    let policy=crate::bonus_extras::configured_policy();
+                    let scan=if policy=="skip" {
+                        None
+                    } else {
+                        Some(crate::bonus_extras::scan_disc(&d.root,Some(&d.label))?)
+                            .filter(|s|!s.extras.is_empty())
+                    };
+                    match scan {
+                        Some(scan) if policy=="auto" => {
+                            self.export_bonus_disc_extras(tx, cfg, &d, &scan)?;
+                        }
+                        Some(scan) => {
+                            self.extras=scan.extras;
+                            let n=self.extras.len();
+                            self.event(tx,"Extras review",0.5,&format!("{n} bonus extras found. Review them before saving."));
+                        }
+                        None => {
+                            let mut note="Insert the movie disc. This DVD contains special features.";
+                            if cfg.eject {
+                                let result=release_disc(&d);
+                                crate::reliability::step(self,result,"");
+                                if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                            }
+                            self.event(tx,"Bonus disc",0.,note);
+                        }
                     }
-                    self.event(tx,"Bonus disc",0.,note);
                     return Ok(())
                 }
             }
@@ -1201,6 +1299,65 @@ impl Job {
                 Err(e)=>{note.push_str(" · Library review needed");crate::reliability::step(self,"organize_pending",&e);}
             }
         }
+        // The same disc may carry bonus material. Offer it while the tray is
+        // still open: save it automatically, or hand the decision to the user.
+        if self.trigger!="episode" && self.extras.is_empty() {
+            if let Some(d)=self.drive.clone().filter(|d|d.kind=="DVD") {
+                if let Ok(scan)=crate::bonus_extras::scan_disc(&d.root,Some(&d.label)) {
+                    if !scan.extras.is_empty() {
+                        match crate::bonus_extras::configured_policy().as_str() {
+                            "auto" => {
+                                let movie=if self.name.trim().is_empty() {
+                                    crate::bonus_extras::movie_name_from_label(&self.label)
+                                } else {
+                                    self.name.clone()
+                                };
+                                let output=self.saved.parent().unwrap_or(Path::new(&cfg.dest)).to_path_buf();
+                                let scratch=self.local().join("extras");
+                                let options=crate::bonus_extras::ExportOptions{
+                                    movie,
+                                    folder:crate::bonus_extras::configured_folder(),
+                                    name_template:crate::bonus_extras::configured_name_template(),
+                                    container:"auto".into(),
+                                    height:0,
+                                    replace:false,
+                                    titles:vec![],
+                                };
+                                match crate::bonus_extras::export_disc(&d.root,&output,&scratch,&scan,&options,|_,_|Ok(())) {
+                                    Ok(report)=>{
+                                        for s in &report.saved {
+                                            if let Ok(Some(p))=crate::library::on_save(&output,&s.path) {let _=p;}
+                                        }
+                                        let _=fs::remove_dir_all(&scratch);
+                                        if !report.saved.is_empty() {
+                                            note.push_str(&format!(" · {} bonus extras saved",report.saved.len()));
+                                        }
+                                        if !report.failed.is_empty() {
+                                            self.extras=crate::bonus_extras::retain_failed_extras(&scan.extras,&report.failed);
+                                            self.extras_failed=report.failed.clone();
+                                            note.push_str(&format!(
+                                                " · {} failed: {}",
+                                                report.failed.len(),
+                                                crate::bonus_extras::format_failed_extras(&report.failed)
+                                            ));
+                                        }
+                                    }
+                                    Err(e)=>{
+                                        let _=fs::remove_dir_all(&scratch);
+                                        self.extras=scan.extras;
+                                        note.push_str(&format!(" · Bonus extras failed: {e}"));
+                                    }
+                                }
+                            }
+                            "review" => {
+                                self.extras=scan.extras;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if let Some(d)=self.drive.clone().filter(|_|cfg.eject) {
             // Record publication before invoking an OS tray command. An
             // interruption during ejection must never resubmit the movie.
@@ -1284,13 +1441,32 @@ fn read_job(dir: &Path) -> Option<Job> {
         ..Default::default()
     };
     let disc_key = next();
+    let disc_kind = next();
     if !disc_key.is_empty() {
         j.drive = Some(Drive {
             root: j.source.clone(),
             label: j.label.clone(),
             key: disc_key,
-            kind: next(),
+            kind: disc_kind,
         });
+    }
+    let donor = next();
+    if !donor.is_empty() {
+        j.donor = Some(donor.into());
+    }
+    let extras_raw = next();
+    if !extras_raw.trim().is_empty() {
+        if let Ok(extras) = serde_json::from_str::<Vec<crate::bonus_extras::Extra>>(&extras_raw) {
+            j.extras = extras;
+        }
+    }
+    let extras_failed_raw = next();
+    if !extras_failed_raw.trim().is_empty() {
+        if let Ok(failed) =
+            serde_json::from_str::<Vec<crate::bonus_extras::FailedExtra>>(&extras_failed_raw)
+        {
+            j.extras_failed = failed;
+        }
     }
     if j.phase.is_empty() { return None; }
     if j.phase == "Saved" {
@@ -1312,6 +1488,16 @@ pub(crate) fn moved(from:&Path,to:&Path){
 }
 fn saved_job(dir: &Path) -> Option<Job> {
     read_job(dir).filter(|j| j.phase == "Saved")
+}
+
+/// The cache folder of one movie job.
+pub fn job_folder(id: &str) -> PathBuf {
+    home().join("cache").join(id)
+}
+
+/// Load one movie job from its cache folder.
+pub fn load_job(id: &str) -> R<Job> {
+    read_job(&job_folder(id)).ok_or_else(|| format!("No movie job {id:?}"))
 }
 // Reconcile successful saves from another worker without resetting live jobs,
 // in-memory review choices or the pause/cancel flags of a running conversion.
@@ -2427,5 +2613,165 @@ mod settings_default_tests {
         assert_eq!(effective_target_height(&mk(2560, 1440, (1, 1)), 2160), 2160);
         // Anamorphic 1440x1080 (PAR 4:3 -> display 1920x1080) expands cleanly to 1920x1080.
         assert_eq!(effective_target_height(&mk(1440, 1080, (4, 3)), 1080), 1080);
+    }
+
+    #[test]
+    fn bonus_disc_auto_export_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bonus-queue-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+        // No VTS_01_1.VOB: scan succeeds, export creates scratch and fails.
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let scan = crate::bonus_extras::scan_disc(&disc, Some(&drive.label)).unwrap();
+        assert_eq!(scan.extras.len(), 1);
+        let mut job = Job::new(disc.clone(), Some(drive.clone()));
+        let mut cfg = Config::load();
+        cfg.dest = data.path.join("out").display().to_string();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let err = job
+            .export_bonus_disc_extras(&tx, &cfg, &drive, &scan)
+            .unwrap_err();
+        assert!(
+            err.contains("No bonus extra could be exported"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !job.local().join("extras").exists(),
+            "queue bonus export left scratch behind on error"
+        );
+    }
+
+    #[test]
+    fn job_persist_and_read_job_round_trip_bonus_extras() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bonus-extras-persist");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let expected = vec![
+            crate::bonus_extras::Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 120,
+                source: "bonus_disc".into(),
+            },
+            crate::bonus_extras::Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "Behind the Scenes: Part 1".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 645,
+                source: "bonus_disc".into(),
+            },
+        ];
+
+        let expected_failed = vec![crate::bonus_extras::FailedExtra {
+            title: 3,
+            kind: "behind_the_scenes".into(),
+            error: "VOB sector read truncated".into(),
+        }];
+
+        // With an optical drive attached (typical Extras review job).
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-persist-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut with_drive = Job::new(disc.clone(), Some(drive));
+        with_drive.phase = "Extras review".into();
+        with_drive.note = "1 bonus extras saved · 1 failed: Title 3 (Behind the Scenes): VOB sector read truncated".into();
+        with_drive.extras = expected.clone();
+        with_drive.extras_failed = expected_failed.clone();
+        with_drive.persist().unwrap();
+
+        let restored = read_job(&with_drive.local()).expect("persisted Extras review job reads back");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, expected);
+        assert_eq!(restored.extras_failed, expected_failed);
+        assert!(restored.drive.is_some());
+        assert!(
+            history()
+                .iter()
+                .any(|j| j.id == with_drive.id
+                    && j.phase == "Extras review"
+                    && j.extras == expected
+                    && j.extras_failed == expected_failed),
+            "history() must restore persisted Job.extras and Job.extras_failed"
+        );
+
+        // Without an optical drive (ensures empty drive lines do not shift the extras lines).
+        let mut without_drive = Job::new(disc.clone(), None);
+        without_drive.phase = "Extras review".into();
+        without_drive.extras = expected.clone();
+        without_drive.extras_failed = expected_failed.clone();
+        without_drive.persist().unwrap();
+        let restored_no_drive =
+            read_job(&without_drive.local()).expect("persisted job without drive reads back");
+        assert!(restored_no_drive.drive.is_none());
+        assert_eq!(restored_no_drive.extras, expected);
+        assert_eq!(restored_no_drive.extras_failed, expected_failed);
+
+        // Clearing extras and failures and persisting again clears them on disk too.
+        with_drive.extras.clear();
+        with_drive.extras_failed.clear();
+        with_drive.phase = "Bonus disc".into();
+        with_drive.note = "Bonus extras skipped.".into();
+        with_drive.persist().unwrap();
+        let cleared = read_job(&with_drive.local()).expect("cleared job reads back");
+        assert_eq!(cleared.phase, "Bonus disc");
+        assert!(cleared.extras.is_empty());
+        assert!(cleared.extras_failed.is_empty());
+
+        // Legacy 12-line job files without extras lines continue to load cleanly.
+        let legacy_dir = home().join("cache").join("999999999-1");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("job"),
+            "Sample\nSAMPLE\n/disc\n\n\nExtras review\nOld format\n0\n\n0\nkey1\nDVD\n",
+        )
+        .unwrap();
+        let legacy = read_job(&legacy_dir).expect("legacy 12-line job file reads back");
+        assert_eq!(legacy.phase, "Extras review");
+        assert!(legacy.extras.is_empty());
+        assert!(legacy.extras_failed.is_empty());
     }
 }
