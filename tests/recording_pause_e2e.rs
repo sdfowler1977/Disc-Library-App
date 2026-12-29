@@ -100,6 +100,10 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
     pub mod source;
+    #[path = "../../src/media_pipeline/dts.rs"]
+    pub mod dts;
+    #[path = "../../src/media_pipeline/dts_tables.rs"]
+    pub(crate) mod dts_tables;
     #[path = "../../src/media_pipeline/transport.rs"]
     pub mod transport;
     #[path = "../../src/media_pipeline/types.rs"]

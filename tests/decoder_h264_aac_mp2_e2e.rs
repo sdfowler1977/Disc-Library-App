@@ -36,6 +36,10 @@ pub mod mp2;
 pub mod mp4;
 #[path = "../src/media_pipeline/ac3.rs"]
 pub mod ac3;
+#[path = "../src/media_pipeline/dts.rs"]
+pub mod dts;
+#[path = "../src/media_pipeline/dts_tables.rs"]
+pub(crate) mod dts_tables;
 #[path = "../src/media_pipeline/transport.rs"]
 pub mod transport;
 #[path = "../src/media_pipeline/mpeg2.rs"]

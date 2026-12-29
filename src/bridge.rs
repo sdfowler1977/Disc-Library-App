@@ -11311,6 +11311,21 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "frame_count": {"type": "integer", "minimum": 1},
                     "output_format": {"type": "string", "enum": ["pam", "png", "ppm", "pgm"]}
                 });
+            } else if name == "dts_decode" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::dts_decode::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "mode": {"type": "string", "enum": ["decode", "passthrough"]},
+                    "channels": {"type": "integer", "minimum": 0, "maximum": 8}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});

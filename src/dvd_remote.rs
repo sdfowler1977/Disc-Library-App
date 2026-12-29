@@ -22,6 +22,7 @@ use crate::bdmv_reader::{parse_playlist, parse_title_index, MoviePlaylist, Strea
 use crate::disc_optical::ifo::{
     read_dvd_structure_with, read_dvd_title_chapters_from_bytes, DvdSummary, TitleSummary,
 };
+use crate::media_pipeline::dts;
 use crate::settings_registry::SettingsRegistry;
 
 pub use playback_engine::{
@@ -270,6 +271,10 @@ fn execute(
         .disc
         .bluray_playlist_for(remote.session.current_title);
 
+    // The decoder reads the DTS settings of the product, so the live playback
+    // engine follows the same choice the rest of the product shows.
+    apply_dts_playback_settings(dir);
+
     let (measured_ms, playback, decoded_frame) = sync_live_playback(
         dir,
         PlaybackRequest {
@@ -416,6 +421,29 @@ struct Settings {
     resume_last_position: bool,
     #[serde(default = "repeat_delay_default")]
     repeat_delay_ms: i64,
+}
+
+/// Hand the DTS settings of the product to the decoder.
+///
+/// The settings live in the registry beside the session, so the playback
+/// engine reads the same values the rest of the product shows.
+pub(crate) fn apply_dts_playback_settings(dir: &Path) {
+    let Ok(registry) = load_registry(dir) else {
+        return;
+    };
+    let mode = registry
+        .get("dts.mode")
+        .ok()
+        .and_then(|value| value.as_text().map(str::to_owned))
+        .and_then(|text| dts::DtsPlaybackMode::from_name(&text))
+        .unwrap_or_default();
+    let channels = registry
+        .get("dts.channels")
+        .ok()
+        .and_then(|value| value.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(0);
+    dts::set_shared_playback_config(dts::DtsPlaybackConfig { mode, channels });
 }
 
 fn repeat_delay_default() -> i64 {

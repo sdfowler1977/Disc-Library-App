@@ -5,9 +5,10 @@
 //! progressively decodes video windows across cells and clips (MPEG-2 / H.264 /
 //! HEVC) under R16 Standard / Performance / YOLO memory budgets with on-demand
 //! residency ledger eviction and unloading; decodes real audio samples (AC-3 /
-//! Blu-ray E-AC3 AC-3 core / MP2 / 16-, 20-, and 24-bit DVD & Blu-ray LPCM at
-//! 48/96/192 kHz) with truthful bitstream-only reporting for undecoded DTS or
-//! pure E-AC3 streams; composites DVD SPU subpictures with PCI menu highlights
+//! Blu-ray E-AC3 AC-3 core / MP2 / DTS Coherent Acoustics core / 16-, 20-, and
+//! 24-bit DVD & Blu-ray LPCM at 48/96/192 kHz) with truthful bitstream-only
+//! reporting for a DTS stream that is passed through and for pure E-AC3
+//! streams; composites DVD SPU subpictures with PCI menu highlights
 //! and Blu-ray PGS subtitles; tracks a live monotonic playback clock with honest
 //! end-of-stream handling (never modulo-looping a cached prefix); and exports
 //! lossless PNG frames for both headless verification and native UI rendering.
@@ -27,7 +28,7 @@ use crate::disc_optical::ifo::{
     parse_vts_audio_format, parse_vts_audio_map_for_pgc, AudioCoding, ResolvedAudioTrack,
     TitleSummary,
 };
-use crate::media_pipeline::{ac3, color, h264, mp2, mpeg2, transport};
+use crate::media_pipeline::{ac3, color, dts, h264, mp2, mpeg2, transport};
 use crate::memory_budget::{
     self, BudgetPolicy, ResourceMode, UNBOUNDED_CEILING, YOLO_DELIVERY_CHUNK_BYTES,
 };
@@ -411,6 +412,7 @@ struct DvdTitleStream {
     cell_cursor: usize,
     byte_in_cell: u64,
     mpeg2_reader: mpeg2::Mpeg2Reader,
+    dts_decoder: Option<dts::DtsStreamDecoder>,
     pending_pics: VecDeque<(mpeg2::DecodedFrame, FrameOrigin)>,
     audio_sub: Option<u8>,
     chosen_audio: Option<ResolvedAudioTrack>,
@@ -540,6 +542,7 @@ impl DvdTitleStream {
                     &demuxed.lpcm_packets,
                     self.chosen_audio.as_ref(),
                     self.ifo_audio_format,
+                    &mut self.dts_decoder,
                 );
             }
             if self.subpic_sub.is_some() && !demuxed.subpicture.is_empty() {
@@ -1949,6 +1952,7 @@ fn decode_dvd_title(
         cell_cursor: 0,
         byte_in_cell: 0,
         mpeg2_reader: mpeg2::Mpeg2Reader::new(),
+        dts_decoder: None,
         pending_pics: VecDeque::new(),
         audio_sub,
         chosen_audio,
@@ -2386,8 +2390,9 @@ fn decode_mpeg2_frames(video_es: &[u8], limit: usize) -> Result<Vec<DecodedFrame
 }
 
 // ---------------------------------------------------------------------------
-// Truthful audio decoding (AC-3, Blu-ray E-AC3 AC-3 core, MP2, 16/20/24-bit
-// DVD & Blu-ray LPCM at 48/96/192 kHz) and bitstream-only DTS / E-AC3 parsing
+// Truthful audio decoding (AC-3, Blu-ray E-AC3 AC-3 core, MP2, DTS core,
+// 16/20/24-bit DVD & Blu-ray LPCM at 48/96/192 kHz) and bitstream-only
+// passthrough of DTS / E-AC3
 // ---------------------------------------------------------------------------
 
 fn decode_dvd_audio(
@@ -2395,6 +2400,7 @@ fn decode_dvd_audio(
     lpcm_packets: &[(DvdLpcmHeader, Vec<u8>)],
     resolved: Option<&ResolvedAudioTrack>,
     ifo_format: Option<(u32, u16)>,
+    dts_decoder: &mut Option<dts::DtsStreamDecoder>,
 ) -> AudioDecodeResult {
     let coding = resolved.map(|r| r.track.coding);
     match coding {
@@ -2546,7 +2552,7 @@ fn decode_dvd_audio(
             if audio_es.is_empty() {
                 return AudioDecodeResult::none();
             }
-            inspect_dts_bitstream_honestly(audio_es)
+            decode_dts_core(audio_es, dts_decoder)
         }
         Some(AudioCoding::Unknown(_)) => AudioDecodeResult::none(),
     }
@@ -2790,11 +2796,103 @@ fn decode_bluray_lpcm(bytes: &[u8]) -> AudioDecodeResult {
     }
 }
 
+/// Decode the DTS core audio of a disc stream.
+///
+/// The decoder keeps the state of the reconstruction, so a frame that spans
+/// two chunks is not lost.  The settings decide whether the core is decoded
+/// or handed on unchanged, and how many channels the sound carries.
+fn decode_dts_core(
+    audio_es: &[u8],
+    decoder: &mut Option<dts::DtsStreamDecoder>,
+) -> AudioDecodeResult {
+    let config = dts::shared_playback_config();
+    if config.mode == dts::DtsPlaybackMode::Passthrough {
+        return describe_dts_bitstream(audio_es);
+    }
+    let holder = decoder.get_or_insert_with(dts::DtsStreamDecoder::new);
+    if let Err(err) = holder.decode_chunk_planes(audio_es) {
+        // A stream the decoder cannot read stays broken, so the next chunk
+        // starts from a clean decoder.
+        *decoder = None;
+        return AudioDecodeResult {
+            codec: Some("dts"),
+            decoded: false,
+            status: "decode_failed",
+            samples_decoded: 0,
+            sample_rate: 0,
+            channels: 0,
+            bit_depth: 0,
+            peak_dbfs: None,
+            bitstream_frames: 0,
+            stream_sample_rate: 0,
+            stream_channels: 0,
+            stream_bit_depth: 0,
+            note: Some(format!("DTS decode failed: {err}")),
+            pcm_i16: Vec::new(),
+        };
+    }
+    let speakers = holder.wave_speakers();
+    let planes = holder.take_wave_planes();
+    let planes = match dts::downmix(&planes, &speakers, config.channels) {
+        Ok(planes) => planes,
+        Err(err) => {
+            return AudioDecodeResult {
+                codec: Some("dts"),
+                decoded: false,
+                status: "decode_failed",
+                samples_decoded: 0,
+                sample_rate: 0,
+                channels: 0,
+                bit_depth: 0,
+                peak_dbfs: None,
+                bitstream_frames: 0,
+                stream_sample_rate: holder.sample_rate().unwrap_or(0),
+                stream_channels: holder.channels().unwrap_or(0),
+                stream_bit_depth: 0,
+                note: Some(err),
+                pcm_i16: Vec::new(),
+            }
+        }
+    };
+    let samples = planes.first().map_or(0, Vec::len);
+    let mut peak = 0u32;
+    for plane in &planes {
+        for &sample in plane {
+            peak = peak.max(i32::from(sample).unsigned_abs());
+        }
+    }
+    let pcm_i16 = if samples > 0 {
+        interleave_planar_i16(&planes)
+    } else {
+        Vec::new()
+    };
+    AudioDecodeResult {
+        codec: Some("dts"),
+        decoded: samples > 0,
+        status: if samples > 0 { "decoded" } else { "decode_failed" },
+        samples_decoded: samples,
+        sample_rate: if samples > 0 {
+            holder.sample_rate().unwrap_or(0)
+        } else {
+            0
+        },
+        channels: if samples > 0 { planes.len() } else { 0 },
+        bit_depth: if samples > 0 { 16 } else { 0 },
+        peak_dbfs: (samples > 0).then(|| peak_to_dbfs(peak as f32 / 32768.0)),
+        bitstream_frames: 0,
+        stream_sample_rate: holder.sample_rate().unwrap_or(0),
+        stream_channels: holder.channels().unwrap_or(0),
+        stream_bit_depth: 16,
+        note: None,
+        pcm_i16,
+    }
+}
+
 /// Inspect a DTS Coherent Acoustics (ETSI TS 102 114) bitstream truthfully:
 /// parses real core syncframes (16-bit BE/LE and 14-bit BE/LE) to report real
 /// stream metadata while truthfully reporting `decoded: false` and `0` decoded
 /// PCM samples (never fabricating `bytes.len() / 4`).
-fn inspect_dts_bitstream_honestly(bytes: &[u8]) -> AudioDecodeResult {
+fn describe_dts_bitstream(bytes: &[u8]) -> AudioDecodeResult {
     const DTS_SFREQ: [u32; 16] = [
         0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 0, 0,
     ];
@@ -2884,7 +2982,7 @@ fn inspect_dts_bitstream_honestly(bytes: &[u8]) -> AudioDecodeResult {
         stream_channels: stream_ch,
         stream_bit_depth: stream_bits,
         note: Some(if frames > 0 {
-            "DTS bitstream syncframes parsed; PCM decode unavailable for DTS core".into()
+            "DTS bitstream syncframes parsed; the stream is passed through".into()
         } else {
             "no valid DTS core syncframes found; PCM not decoded".into()
         }),
@@ -3103,7 +3201,10 @@ fn decode_bluray_audio(track: &transport::Track) -> AudioDecodeResult {
                 pcm_i16: Vec::new(),
             },
         },
-        transport::Codec::Dts => inspect_dts_bitstream_honestly(&track.bytes),
+        transport::Codec::Dts => {
+            let mut decoder = None;
+            decode_dts_core(&track.bytes, &mut decoder)
+        }
         _ => AudioDecodeResult::none(),
     }
 }
@@ -3902,9 +4003,10 @@ mod tests {
         set_bits(&mut dts, 85, 2, 1); // lff = 1 (+LFE -> 6 channels)
         set_bits(&mut dts, 95, 3, 6); // pcmr = 6 (24-bit)
 
-        let res = inspect_dts_bitstream_honestly(&dts);
+        // The passthrough path hands the stream on and claims no sound.
+        let res = describe_dts_bitstream(&dts);
         assert_eq!(res.codec, Some("dts"));
-        assert!(!res.decoded, "DTS must never claim decoded PCM");
+        assert!(!res.decoded, "the passthrough path must not claim decoded PCM");
         assert_eq!(res.status, "bitstream_only");
         assert_eq!(res.samples_decoded, 0, "DTS must not fabricate audio_es.len()/4");
         assert_eq!(res.sample_rate, 0);
@@ -3914,6 +4016,30 @@ mod tests {
         assert_eq!(res.stream_sample_rate, 48_000);
         assert_eq!(res.stream_channels, 6);
         assert_eq!(res.stream_bit_depth, 24);
+
+        // The decode path reports the sound the core carries, or reports that
+        // it carries none; it never invents a count.
+        let previous = dts::set_shared_playback_config(dts::DtsPlaybackConfig {
+            mode: dts::DtsPlaybackMode::Decode,
+            channels: 0,
+        });
+        let mut decoder = None;
+        let decoded = decode_dts_core(&dts, &mut decoder);
+        dts::set_shared_playback_config(previous);
+        assert_eq!(decoded.codec, Some("dts"));
+        assert_eq!(
+            decoded.pcm_i16.len(),
+            decoded.samples_decoded * decoded.channels,
+            "the reported sound must match the decoded sound"
+        );
+        if decoded.decoded {
+            assert_eq!(decoded.status, "decoded");
+            assert_eq!(decoded.sample_rate, 48_000);
+        } else {
+            assert_eq!(decoded.status, "decode_failed");
+            assert_eq!(decoded.samples_decoded, 0);
+            assert!(decoded.pcm_i16.is_empty());
+        }
 
         // Pure E-AC3 syncframe (bsid=16, frmsiz=15 -> 32 bytes, fscod=0 -> 48kHz, acmod=7 (5ch) + lfe=1 -> 6ch)
         let mut eac3 = vec![0u8; 32];

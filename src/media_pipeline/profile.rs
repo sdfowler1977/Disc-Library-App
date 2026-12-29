@@ -125,6 +125,20 @@ pub fn profile(path: &Path) -> R<Profile> {
             pixel_aspect: None,
             interlaced: false,
         }),
+        SourceKind::DtsElementary => Ok(Profile {
+            width: 0,
+            height: 0,
+            video: String::new(),
+            audio: "dts".into(),
+            audio_tracks: 1,
+            subtitles: 0,
+            duration: None,
+            colour: Colour::default(),
+            format: "fltp".into(),
+            frame_rate: None,
+            pixel_aspect: None,
+            interlaced: false,
+        }),
         SourceKind::Legacy(kind) => {
             let info = match kind {
                 super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {

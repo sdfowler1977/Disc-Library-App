@@ -979,7 +979,9 @@ fn encode_with_pool_inner(
         SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
-        SourceKind::Ac3Elementary => Err("The source has no video".into()),
+        SourceKind::Ac3Elementary | SourceKind::DtsElementary => {
+            Err("The source has no video".into())
+        }
         SourceKind::Legacy(kind) => Err(match kind {
             legacy::Legacy::Bink1 | legacy::Legacy::Bink2 => {
                 "This Bink video cannot be decoded in process"
@@ -1088,7 +1090,9 @@ fn transcode_with_pool_inner(
         SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
-        SourceKind::Ac3Elementary => Err("The source has no video".into()),
+        SourceKind::Ac3Elementary | SourceKind::DtsElementary => {
+            Err("The source has no video".into())
+        }
         SourceKind::Legacy(kind) => Err(match kind {
             legacy::Legacy::Bink1 | legacy::Legacy::Bink2 => {
                 "This Bink video cannot be decoded in process"

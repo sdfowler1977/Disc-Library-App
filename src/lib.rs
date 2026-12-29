@@ -127,6 +127,12 @@ pub mod media_pipeline {
     pub mod deinterlace;
     #[path = "dnxhr_tables.rs"]
     pub(crate) mod dnxhr_tables;
+    #[path = "dts.rs"]
+    pub mod dts;
+    #[path = "dts_encoder.rs"]
+    pub mod dts_encoder;
+    #[path = "dts_tables.rs"]
+    pub(crate) mod dts_tables;
     #[path = "dv.rs"]
     pub mod dv;
     #[path = "ffv1.rs"]

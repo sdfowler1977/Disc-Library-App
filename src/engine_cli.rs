@@ -7446,6 +7446,26 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --adaptive-stream-export SOURCE OUTPUT or a JSON object".into()),
         };
     }
+    if name == "dts_decode" {
+        return match args {
+            [] => Ok(json!({"action":"status"}).to_string()),
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [action, source, output]
+                if crate::dts_decode::ACTIONS.contains(&action.as_str()) =>
+            {
+                Ok(json!({"action":action, "source":source, "output":output}).to_string())
+            }
+            [action, source] if crate::dts_decode::ACTIONS.contains(&action.as_str()) => {
+                Ok(json!({"action":action, "source":source}).to_string())
+            }
+            [action] if crate::dts_decode::ACTIONS.contains(&action.as_str()) =>
+                Ok(json!({"action":action}).to_string()),
+            [source] => Ok(json!({"action":"inspect","source":source}).to_string()),
+            [source, output] =>
+                Ok(json!({"action":"decode","source":source,"output":output}).to_string()),
+            _ => Err("Use --dts-decode [ACTION] SOURCE [OUTPUT] or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -7509,6 +7529,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
+            | "dts_decode"
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
@@ -8740,6 +8761,23 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 saved.to_json()
             };
             fields.insert(field.into(), value);
+        }
+    }
+    if name == "dts_decode" {
+        // The saved preferences of the decoder fill the request fields the
+        // caller omits; a field the request names itself is left alone.
+        for (field, key) in [("mode", "dts.mode"), ("channels", "dts.channels")] {
+            if explicit.contains_key(field) {
+                continue;
+            }
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            if origin == Origin::BuiltInDefault {
+                continue;
+            }
+            if field == "channels" && saved.as_int() == Some(0) {
+                continue;
+            }
+            fields.insert(field.into(), saved.to_json());
         }
     }
     if matches!(
@@ -10513,6 +10551,7 @@ fn run_operation_inner(
         "streaming_outputs" => streaming_outputs_operation(&x),
         "stream_health" => stream_health_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),
+        "dts_decode" => dts_decode_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "preview_viewport" => {
@@ -11586,6 +11625,22 @@ fn jpeg2000_operation(input: &Value) -> R<Value> {
         }
     }
     crate::jpeg2000::operation(input, &cfg)
+}
+
+/// Load runtime-configured DTS decoder settings from `studio.json` and execute
+/// a `dts_decode` operation (CLI, RPC/MCP, or Operations UI).
+fn dts_decode_operation(input: &Value) -> R<Value> {
+    let settings = runtime_settings()?;
+    let mut cfg = crate::dts_decode::DtsDecodeConfig::default();
+    if let Ok(mode) = settings.get_text("dts.mode") {
+        if let Some(mode) = crate::dts_decode::DtsMode::from_name(&mode) {
+            cfg.mode = mode;
+        }
+    }
+    if let Ok(channels) = settings.get_int("dts.channels") {
+        cfg.channels = channels.max(0) as usize;
+    }
+    crate::dts_decode::operation(input, &cfg)
 }
 
 /// Read the persisted health record (caller holds `studio.lock`).

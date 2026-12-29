@@ -76,6 +76,10 @@ mod legacy;
 #[path = "../src/media_pipeline/transport.rs"] mod transport;
 #[path = "../src/media_pipeline/source.rs"]
 mod source;
+#[path = "../src/media_pipeline/dts.rs"]
+pub(crate) mod dts;
+#[path = "../src/media_pipeline/dts_tables.rs"]
+pub(crate) mod dts_tables;
 #[path = "../src/media_pipeline/profile.rs"]
 mod profile;
 #[path = "../src/media_pipeline/containers.rs"]

@@ -16,7 +16,7 @@
 
 use crate::audio_mastering::{MasteringRequest, Soundtrack};
 use crate::disc::R;
-use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, profile, ps, source};
+use crate::media_pipeline::{self, aac, aac_lc, ac3, dts, mkv, mp2, mp4, profile, ps, source};
 use crate::quality::Quality;
 use crate::conversion_resources::{self, Profile};
 use crate::media_pipeline::compute::ConversionSchedule;
@@ -1573,6 +1573,7 @@ fn encode_video_with_export_settings(
 
 enum ExtractedAudio {
     Ac3(Vec<u8>),
+    Dts(Vec<u8>),
     Mp2(Vec<u8>),
     Aac {
         samples: Vec<Vec<u8>>,
@@ -1641,6 +1642,9 @@ fn extract_audio_track(
     match source::detect(path)? {
         source::SourceKind::Ac3Elementary => {
             Ok(ExtractedAudio::Ac3(conversion_resources::read(path)?))
+        }
+        source::SourceKind::DtsElementary => {
+            Ok(ExtractedAudio::Dts(conversion_resources::read(path)?))
         }
         source::SourceKind::ProgramStream => {
             let info = ps::PsDemuxer::probe(path)?;
@@ -1880,6 +1884,27 @@ fn decode_audio(audio: ExtractedAudio) -> R<DecodedPcm> {
         }
         ExtractedAudio::Ac3(raw) => {
             let pcm = ac3::decode_pcm(&raw)?.into_wave();
+            let ch = pcm.channels.max(1);
+            let samples_per_ch = pcm.planes.first().map(|p| p.len()).unwrap_or(0);
+            let mut native = Vec::with_capacity(samples_per_ch * ch);
+            let mut floats = Vec::with_capacity(samples_per_ch * ch);
+            for i in 0..samples_per_ch {
+                for c in 0..ch {
+                    let v = pcm.planes[c][i];
+                    native.push(i32::from(v));
+                    floats.push(f32::from(v) / 32_768.0);
+                }
+            }
+            Ok(DecodedPcm {
+                sample_rate: pcm.sample_rate.max(1),
+                channels: ch as u16,
+                native_bits: 16,
+                native_i32: Some(native),
+                float_samples: floats,
+            })
+        }
+        ExtractedAudio::Dts(raw) => {
+            let pcm = dts::decode_pcm(&raw)?.into_wave();
             let ch = pcm.channels.max(1);
             let samples_per_ch = pcm.planes.first().map(|p| p.len()).unwrap_or(0);
             let mut native = Vec::with_capacity(samples_per_ch * ch);
@@ -3684,6 +3709,7 @@ fn convert_audio_only(
         ExtractedAudio::Aac { samples, channels, .. } => samples.len() as u64 * u64::from(*channels) * 1024,
         ExtractedAudio::Ac3(raw) if fmt == TargetFormat::Ac3 => raw.len() as u64,
         ExtractedAudio::Ac3(raw) | ExtractedAudio::Mp2(raw) => raw.len() as u64 * 16,
+        ExtractedAudio::Dts(raw) => raw.len() as u64 * 16,
     };
     let bytes_per_sample = if req.loudness_lufs.is_some() || req.audio_restore != AudioRestorePreset::Off {
         64

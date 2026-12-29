@@ -5,8 +5,8 @@ use super::{
 use crate::{
     container_recording::{ContainerMediaSink, ExtraAudioTrackConfig, RecordingAudioCodec},
     media_pipeline::{
-        aac_lc, ac3, analysis, audio_sync, color, ffv1, h264, mkv, mp2, mp4, mpeg2, prores, ps,
-        source, vc3,
+        aac_lc, ac3, analysis, audio_sync, color, dts, ffv1, h264, mkv, mp2, mp4, mpeg2, prores,
+        ps, source, vc3,
     },
 };
 use std::{
@@ -1410,6 +1410,56 @@ fn read_ac3_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
     })
 }
 
+fn read_dts_audio_stream(path: &Path, export: bool) -> R<AudioTrackStream> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let info = dts::inspect_stream(&data)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| check_text(s).is_ok())
+        .unwrap_or("Audio")
+        .to_owned();
+    let channels = info.channels + usize::from(info.has_lfe);
+    if export {
+        // Every core frame carries one subband sample per block, and every
+        // subband sample becomes 32 samples of the reconstructed sound.
+        let total_frames = info.frames * info.blocks as usize * 32;
+        if total_frames == 0 || info.sample_rate == 0 || channels == 0 {
+            return Err("Empty or invalid DTS audio stream".into());
+        }
+        return Ok(AudioTrackStream {
+            sample_rate: info.sample_rate,
+            channels,
+            total_frames,
+            language: *b"und",
+            name,
+            backing: AudioBacking::MetadataOnly,
+        });
+    }
+    let pcm = dts::decode_pcm(&data)?.into_wave();
+    let frames = pcm.planes.first().map_or(0, Vec::len);
+    let mut samples = Vec::with_capacity(frames * pcm.channels);
+    for index in 0..frames {
+        for plane in &pcm.planes {
+            samples.push(f32::from(plane[index]) / 32768.0);
+        }
+    }
+    let mut writer = PcmSpoolWriter::create(pcm.channels)?;
+    writer.write_samples(&samples)?;
+    let spool = writer.finish()?;
+    Ok(AudioTrackStream {
+        sample_rate: pcm.sample_rate,
+        channels: spool.channels,
+        total_frames: spool.total_frames,
+        language: *b"und",
+        name,
+        backing: AudioBacking::Spool {
+            spool,
+            skip_frames: 0,
+        },
+    })
+}
+
 fn read_source(path: &Path, export: bool) -> R<Source> {
     let head = read_file_head(path, 16)?;
     if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
@@ -1468,6 +1518,10 @@ fn read_source(path: &Path, export: bool) -> R<Source> {
     };
     if kind == source::SourceKind::Ac3Elementary {
         let track = read_ac3_audio_stream(path, export)?;
+        return audio_only_source(vec![track], vec![0]);
+    }
+    if kind == source::SourceKind::DtsElementary {
+        let track = read_dts_audio_stream(path, export)?;
         return audio_only_source(vec![track], vec![0]);
     }
     if kind == source::SourceKind::Mpeg2Elementary {

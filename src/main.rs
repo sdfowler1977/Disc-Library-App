@@ -103,6 +103,8 @@ mod detail_reconstruct;
 mod dlna;
 mod engine_cli;
 mod operation_contract;
+mod dts_decode;
+mod dts_widgets;
 mod streaming_backend;
 mod studio_remote;
 use screen_capture::studio::program_camera;

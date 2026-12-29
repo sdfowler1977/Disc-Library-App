@@ -2252,6 +2252,17 @@ fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a DTS core decoder result into contract-bound lines for the Operations
+/// panel via `widget.disc-library.dts-decoder` (`dts_widgets`).
+fn format_dts_lines(response: &OperationValue) -> Vec<String> {
+    let view = crate::dts_widgets::DtsWidgetView::from_operation_json(response);
+    let mut lines = Vec::new();
+    for line in view.render_lines() {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 /// Turn a bitmap sequence result into the lines the operations page shows.
 fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10988,6 +10999,12 @@ fn operation_result_lines(
                 return Some((lines, "Readout"));
             }
         }
+        if kind == "dts_decode" {
+            let lines = format_dts_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Readout"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -11152,6 +11169,14 @@ fn operation_result_lines(
             }
             return Some((lines, "Readout"));
         }
+        if kind == "dts_decode" {
+            let view = crate::dts_widgets::DtsWidgetView::from_error(err);
+            let mut lines = Vec::new();
+            for line in view.render_lines() {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Readout"));
+        }
         if kind == "drive_health" {
             let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
                 ("unavailable", rest)
@@ -11250,6 +11275,16 @@ fn operation_result_lines(
     if kind == "jpeg2000" && response.is_none() && raw_result.is_empty() {
         let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
             &crate::jpeg2000::Jpeg2000Config::default(),
+        );
+        let mut lines = Vec::new();
+        for line in view.render_lines() {
+            push_wrapped(&mut lines, line);
+        }
+        return Some((lines, "Readout"));
+    }
+    if kind == "dts_decode" && response.is_none() && raw_result.is_empty() {
+        let view = crate::dts_widgets::DtsWidgetView::from_config(
+            &crate::media_pipeline::dts::DtsPlaybackConfig::default(),
         );
         let mut lines = Vec::new();
         for line in view.render_lines() {
@@ -13212,6 +13247,7 @@ impl OperationPanel {
                 | "contact_sheet"
                 | "hdr_metadata"
                 | "target_quality_encoding"
+                | "dts_decode"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -15066,6 +15102,7 @@ impl App {
                 || value == "radio_podcast"
                 || value == "stream_health"
                 || value == "jpeg2000"
+                || value == "dts_decode"
                 || value == "sdi_input"
             {
                 "status"
@@ -16584,6 +16621,25 @@ impl App {
             self.operation.result = view.render_lines().join("\n");
             return Ok(());
         }
+        if let Some(cmd) = key.strip_prefix("op:dts_decode:") {
+            let op_action = crate::dts_widgets::command_to_operation_action(cmd)
+                .ok_or_else(|| format!("Unknown dts decoder widget command '{cmd}'"))?;
+            self.operation.kind = "dts_decode";
+            self.operation.action = op_action;
+            self.operation.action_explicit = true;
+            self.operation.field_page = 0;
+            if !self.operation.source.trim().is_empty() {
+                return self.action("op:execute");
+            }
+            self.operation.editing = "source";
+            self.operation.dynamic_editing.clear();
+            let view = crate::dts_widgets::DtsWidgetView::from_config(
+                &crate::media_pipeline::dts::DtsPlaybackConfig::default(),
+            );
+            self.operation.last_response = None;
+            self.operation.result = view.render_lines().join("\n");
+            return Ok(());
+        }
         if let Some(value) = key.strip_prefix("op:role:") {
             self.operation.role = match value {
                 "caller" => "caller",
@@ -17503,6 +17559,8 @@ impl App {
                             format_stream_health_lines(&v).join("\n")
                         } else if self.operation.kind == "jpeg2000" {
                             format_jpeg2000_lines(&v).join("\n")
+                        } else if self.operation.kind == "dts_decode" {
+                            format_dts_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "psd_sequence" {
@@ -19553,6 +19611,24 @@ impl App {
                 let label = crate::jpeg2000_widgets::command_label(cmd).unwrap_or(cmd);
                 let action_key = format!("op:jpeg2000:{cmd}");
                 let selected = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                    .is_some_and(|a| self.operation.action == a);
+                self.btn(
+                    c,
+                    x + 198 + idx as i32 * 168,
+                    submit_y,
+                    160,
+                    40,
+                    if self.operation.running { "" } else { &action_key },
+                    label,
+                    if selected { 2 } else { 0 },
+                );
+            }
+        }
+        if self.operation.kind == "dts_decode" {
+            for (idx, cmd) in crate::dts_widgets::DTS_WIDGET_COMMANDS.iter().enumerate() {
+                let label = crate::dts_widgets::command_label(cmd).unwrap_or(cmd);
+                let action_key = format!("op:dts_decode:{cmd}");
+                let selected = crate::dts_widgets::command_to_operation_action(cmd)
                     .is_some_and(|a| self.operation.action == a);
                 self.btn(
                     c,

@@ -95,6 +95,10 @@ pub(crate) fn detect_ingest_kind(path: &Path) -> R<IngestSourceKind> {
             "premiere_ingest: {} holds no picture track (bare AC-3 audio stream)",
             path.display()
         )),
+        SourceKind::DtsElementary => Err(format!(
+            "premiere_ingest: {} holds no picture track (bare DTS audio stream)",
+            path.display()
+        )),
         SourceKind::Legacy(Legacy::Dv) => Ok(IngestSourceKind::Dv),
         SourceKind::Legacy(Legacy::Flv) => Ok(IngestSourceKind::Flv),
         SourceKind::Legacy(Legacy::Bink1 | Legacy::Bink2) => Ok(IngestSourceKind::ProbeOnly("bink")),

@@ -1357,6 +1357,31 @@ fn audio_of(path: &Path) -> R<AudioReading> {
             }
             decode_reading(&buffer)?
         }
+        SourceKind::DtsElementary => {
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+            let mut buffer = Vec::new();
+            let mut block = vec![0u8; 4 << 20];
+            loop {
+                let read = file
+                    .read(&mut block)
+                    .map_err(|e| format!("Cannot read the source: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&block[..read]);
+                if buffer.len() > 8 << 20 {
+                    break;
+                }
+            }
+            if buffer.is_empty() {
+                return Ok(AudioReading {
+                    levels: Vec::new(),
+                    note: Some("The audio track is empty".to_owned()),
+                });
+            }
+            decode_dts_reading(&buffer)?
+        }
         SourceKind::Mpeg2Elementary => AudioReading {
             levels: Vec::new(),
             note: Some("The bare video stream carries no audio".to_owned()),
@@ -1376,6 +1401,40 @@ fn decode_reading(stream: &[u8]) -> R<AudioReading> {
             levels: audio_levels(&frames),
             note: None,
         }),
+        Err(fault) => Ok(AudioReading {
+            levels: Vec::new(),
+            note: Some(format!("The audio could not be decoded: {fault}")),
+        }),
+    }
+}
+
+/// Decodes one DTS core stream into per-frame energy.
+///
+/// The chapter detector reads the energy of fixed runs of samples, so the
+/// reconstructed sound is measured in the same units the AC-3 path measures.
+fn decode_dts_reading(stream: &[u8]) -> R<AudioReading> {
+    const SAMPLES_PER_READING: usize = 1024;
+    match crate::media_pipeline::dts::decode_pcm(stream) {
+        Ok(pcm) => {
+            let frames = pcm.planes.first().map_or(0, Vec::len);
+            let mut levels = Vec::new();
+            let mut start = 0usize;
+            while start < frames {
+                let end = (start + SAMPLES_PER_READING).min(frames);
+                let mut energy = 0f64;
+                for plane in &pcm.planes {
+                    for &sample in &plane[start..end] {
+                        let value = f64::from(sample) / 32768.0;
+                        energy += value * value;
+                    }
+                }
+                levels.push(
+                    (energy * 1_000_000_000_000.0).min(u64::from(u32::MAX) as f64) as u32,
+                );
+                start = end;
+            }
+            Ok(AudioReading { levels, note: None })
+        }
         Err(fault) => Ok(AudioReading {
             levels: Vec::new(),
             note: Some(format!("The audio could not be decoded: {fault}")),

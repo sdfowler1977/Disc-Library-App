@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3d4b97d407434360fe8ec9ef8fa034e24929b2c1e125e96ec5d7c2c662c3791c",
+  "content_digest": "sha256:6c095d52db8f9223a36edf08c566d03e626b6e3affd1ad0aada50ce2eea0888e",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1370,6 +1370,20 @@
         "frame_start:uint",
         "frame_count:uint",
         "output_format:choice:pam|png|ppm|pgm"
+      ]
+    },
+    "dts_decode": {
+      "label": "DTS core decoder",
+      "actions": [
+        "status",
+        "inspect",
+        "decode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:decode|passthrough",
+        "channels:uint"
       ]
     },
     "motion_graphics": {

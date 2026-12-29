@@ -2,7 +2,7 @@
 use crate::audio_mastering::{Soundtrack, WaveFormat};
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
-    ac3, color,
+    ac3, color, dts,
     compute::ComputeTopology,
     h264::RealH264Encoder,
     mp4::{self, AudioTrackSpec, Mp4Writer},
@@ -411,6 +411,18 @@ pub fn unpack_yuv16(
 
 pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     let pcm = ac3::decode_pcm(bytes)?.into_wave();
+    let frames = pcm.planes.first().map_or(0, Vec::len);
+    let mut samples = Vec::with_capacity(frames * pcm.channels);
+    for index in 0..frames {
+        for plane in &pcm.planes {
+            samples.push(f32::from(plane[index]) / 32768.0);
+        }
+    }
+    Ok(Soundtrack::new(pcm.sample_rate, pcm.channels, samples))
+}
+
+pub(crate) fn pcm_from_dts(bytes: &[u8]) -> Result<Soundtrack, String> {
+    let pcm = dts::decode_pcm(bytes)?.into_wave();
     let frames = pcm.planes.first().map_or(0, Vec::len);
     let mut samples = Vec::with_capacity(frames * pcm.channels);
     for index in 0..frames {
@@ -4639,6 +4651,15 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             fps: (0, 1),
             frames: Vec::new(),
             audio: vec![pcm_from_ac3(
+                &std::fs::read(path).map_err(|e| e.to_string())?,
+            )?],
+        }),
+        SourceKind::DtsElementary => Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![pcm_from_dts(
                 &std::fs::read(path).map_err(|e| e.to_string())?,
             )?],
         }),

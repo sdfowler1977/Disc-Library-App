@@ -37,6 +37,7 @@ use crate::media_pipeline::aac_lc;
 use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
 use crate::media_pipeline::compute::ComputeTopology;
+use crate::media_pipeline::dts;
 use crate::media_pipeline::h264::{
     BitratePreset, DecodedYuvFrame, EncoderPreference, H264EncoderConfig, H264FieldOrder,
     RealH264Encoder, YuvChromaFormat,
@@ -810,6 +811,7 @@ enum AudioDecodeJob {
     PsMp2 { stream_id: u8 },
     PsAc3 { stream_id: u8 },
     ElementaryAc3,
+    ElementaryDts,
 }
 
 struct SourcePlan {
@@ -1060,8 +1062,20 @@ fn build_source_plan(source: &Path) -> R<SourcePlan> {
             audio_jobs: vec![AudioDecodeJob::ElementaryAc3],
             duration_hint_us: 0,
         }),
+        SourceKind::DtsElementary => Ok(SourcePlan {
+            kind,
+            video: None,
+            video_job: None,
+            audio: vec![AudioFacts {
+                language: "und".to_owned(),
+                sample_rate: 0,
+                channels: 0,
+            }],
+            audio_jobs: vec![AudioDecodeJob::ElementaryDts],
+            duration_hint_us: 0,
+        }),
         other => Err(format!(
-            "This export reads MP4, program stream, MPEG-2 and AC-3 sources; the file is {:?}",
+            "This export reads MP4, program stream, MPEG-2, AC-3 and DTS sources; the file is {:?}",
             other
         )),
     }
@@ -3265,6 +3279,16 @@ fn decode_audio(source: &Path, job: &AudioDecodeJob) -> R<PcmAudio> {
             let data = std::fs::read(source)
                 .map_err(|error| format!("The source cannot be read: {error}"))?;
             let decoded = ac3::decode_pcm(&data)?;
+            Ok(PcmAudio {
+                sample_rate: decoded.sample_rate,
+                channels: decoded.channels as u32,
+                samples: interleave_planes(&decoded.planes),
+            })
+        }
+        AudioDecodeJob::ElementaryDts => {
+            let data = std::fs::read(source)
+                .map_err(|error| format!("The source cannot be read: {error}"))?;
+            let decoded = dts::decode_pcm(&data)?.into_wave();
             Ok(PcmAudio {
                 sample_rate: decoded.sample_rate,
                 channels: decoded.channels as u32,

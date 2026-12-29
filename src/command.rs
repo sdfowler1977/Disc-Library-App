@@ -176,6 +176,8 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         crate::jpeg2000_widgets::validate_shipped_declaration()
             .map_err(|e| format!("the shipped jpeg2000 codec widget declaration drifted: {e}"))?;
+        crate::dts_widgets::validate_shipped_declaration()
+            .map_err(|e| format!("the shipped dts decoder widget declaration drifted: {e}"))?;
         crate::monitor_picker::diagnose_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         crate::restore_widgets::validate_shipped_restore_declarations()

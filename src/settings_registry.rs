@@ -3120,6 +3120,28 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // The DTS core decoder: whether the core stream is decoded or passed
+        // through, and the channel count the decoded sound carries.
+        descriptor(
+            "dts.mode",
+            "DTS core handling (decode or passthrough)",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("decode".into()),
+            Rule::Choice(&["decode", "passthrough"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dts.channels",
+            "DTS output channels (0 keeps the arrangement of the stream)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::IntChoice(&[0, 1, 2, 6]),
+            BOTH_MODES,
+            1,
+        ),
         // The voice: the suppressor, the de-esser and the loudness ride.
         descriptor(
             "audio.voice_preset",
@@ -6851,6 +6873,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "jpeg2000",
         "JPEG 2000 image and Motion JPEG 2000 video codec (probe, encode_image, decode_image, encode_video, decode_video, transcode, verify, status) across raw J2K codestreams, JP2 files, and MP4/MOV/MJ2 containers with lossless 5/3 and lossy 9/7 wavelets, alpha channels, and high bit depths",
         "{}",
+    ),
+    (
+        "dts_decode",
+        "DTS Coherent Acoustics core decoder (status, inspect, decode) for a bare DTS core stream; the core is decoded to a wave file and the extension substreams of DTS-HD and of DTS-ES are reported but not reconstructed",
+        r#"{"action":"status","source":"","output":"","mode":"decode","channels":0}"#,
     ),
     (
         "disc_mastering",

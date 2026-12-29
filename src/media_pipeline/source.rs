@@ -30,6 +30,8 @@ pub enum SourceKind {
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
     Ac3Elementary,
+    /// A bare DTS core audio elementary stream.
+    DtsElementary,
     /// One of the older containers and codecs the library still holds.
     Legacy(super::legacy::Legacy),
 }
@@ -197,6 +199,9 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     }
     if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
         return Ok(SourceKind::Ac3Elementary);
+    }
+    if super::dts::looks_like_dts(&bytes) {
+        return Ok(SourceKind::DtsElementary);
     }
     // The older containers the library still holds are recognised by their
     // own bytes. None of them is refused by name.
@@ -430,6 +435,7 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::DtsElementary => probe_dts_elementary(path),
         SourceKind::Legacy(kind) => match kind {
             super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
                 super::legacy::probe_bink(path)
@@ -591,6 +597,21 @@ fn probe_ac3_elementary(path: &Path) -> R<Info> {
         ticks: 0,
         video: 0,
         audio: AUDIO_AC3,
+    })
+}
+
+/// Read what the pipeline needs to know about a DTS core stream.
+fn probe_dts_elementary(path: &Path) -> R<Info> {
+    let window = head(path, 64 * 1024)?;
+    super::dts::parse_frame_header(&window)
+        .ok_or_else(|| "The DTS stream has no core frame".to_string())?;
+    Ok(Info {
+        size: (0, 0),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks: 0,
+        video: 0,
+        audio: AUDIO_DTS,
     })
 }
 
