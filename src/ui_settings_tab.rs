@@ -493,6 +493,12 @@ impl App {
         if key == "memory_budget.mode" {
             crate::overrides::remove_cli_override("memory_budget_mode");
         }
+        if key == "compute.parallel_encodes" {
+            crate::overrides::remove_cli_override("parallel_encodes");
+        }
+        if key == "compute.io_chunk_bytes" {
+            crate::overrides::remove_cli_override("io_chunk_bytes");
+        }
         if key == "stream.max_fanout_frames" {
             crate::overrides::remove_cli_override("stream_max_fanout_frames");
         }
@@ -519,7 +525,9 @@ impl App {
             }
             _ => {}
         }
-        if key.starts_with("memory_budget.") {
+        if key.starts_with("memory_budget.")
+            || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+        {
             crate::engine_cli::sync_memory_budget_settings()?;
             self.enforce_preview_cache_budget();
         }
@@ -1533,6 +1541,7 @@ impl App {
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::BoundedFloat { .. }
                     | crate::settings_registry::Rule::MinInt { .. }
                     | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
@@ -2198,6 +2207,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if let crate::settings_registry::Rule::BoundedFloat { min, max } = rule {
+                        next = next.clamp(min, max);
                     } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
                         next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
@@ -2323,6 +2334,12 @@ impl App {
             if setting_key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
+            if setting_key == "compute.parallel_encodes" {
+                crate::overrides::remove_cli_override("parallel_encodes");
+            }
+            if setting_key == "compute.io_chunk_bytes" {
+                crate::overrides::remove_cli_override("io_chunk_bytes");
+            }
             match setting_key {
                 "stream.max_buffer_frames" => {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
@@ -2348,7 +2365,12 @@ impl App {
                 if crate::capture_select::is_capture_setting_key(setting_key) {
                     self.load_cap_selection();
                 }
-                if setting_key.starts_with("memory_budget.") {
+                if setting_key.starts_with("memory_budget.")
+                    || matches!(
+                        setting_key,
+                        "compute.parallel_encodes" | "compute.io_chunk_bytes"
+                    )
+                {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.enforce_preview_cache_budget();
                 }

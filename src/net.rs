@@ -503,11 +503,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_ducking"
                 | "auto_reframe"
                 | "speech_boost"
+                | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "library_export"
+                | "library_search"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
@@ -714,7 +716,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
-            "multicam_sync" | "scene_transitions" | "time_remap" => {
+            "multicam_sync" | "scene_transitions" | "time_remap" | "frame_interpolation" => {
                 if name == "time_remap" {
                     enrich_time_remap_properties(props);
                 }
@@ -1173,7 +1175,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" => &["action"],
+        "library_catalog" | "whep_studio" | "library_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
