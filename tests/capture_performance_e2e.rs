@@ -88,13 +88,22 @@ fn command(data: &Path) -> Command {
         command.env_remove(key);
     }
     command.env("DISC_LIBRARY_DATA", data);
-    // The recording proofs capture a real display; the host X session is
-    // the material they capture.
-    command.env(
-        "DISPLAY",
-        std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned()),
-    );
+    if !display_available() {
+        command.env_remove("DISPLAY");
+    }
     command
+}
+
+fn display_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| !disc_os_ffi::capture_devices::enumerate_monitors().is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 fn cp_ok(data: &Path, request: Value) -> Value {
@@ -200,6 +209,9 @@ fn server(data: &Path) -> Server {
 fn post(port: u16, key: &str, body: Value) -> Value {
     let body = body.to_string();
     let stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .unwrap();
     let mut writer =
         std::io::BufWriter::new(stream.try_clone().expect("the connection is duplicated"));
     write!(
@@ -458,6 +470,99 @@ fn threshold_patches_round_trip_through_flat_and_nested_spellings() {
 // Real media
 // ---------------------------------------------------------------------------
 
+// File-backed Studio capture uses the same live compositor and output writer
+// when the host session has no available desktop. Feed a playable elementary
+// video stream through the product's media reader, never canned measurements.
+fn start_media_scene(server: &Server, data: &Path, name: &str) -> Value {
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    let video = data.join("source.m2v");
+    fs::write(
+        &video,
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 160,
+            height: 96,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 90,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 112,
+        }),
+    )
+    .unwrap();
+    rpc_ok(
+        server,
+        "scene_new",
+        json!({"name":"Performance","width":160,"height":96}),
+    );
+    rpc_ok(
+        server,
+        "source_switch",
+        json!({"kind":"media","id":video,"scene":"Performance"}),
+    );
+    rpc_ok(
+        server,
+        "capture_start",
+        json!({"name":name,"scene":"Performance"}),
+    )
+}
+
+fn record_clip(data: &Path, name: &str, block_summary: bool) -> PathBuf {
+    let media = if display_available() {
+        let path = data.join(format!("{name}.mp4"));
+        if block_summary {
+            fs::create_dir(path.with_extension("capture-performance.json")).unwrap();
+        }
+        let output = command(data)
+            .args(["--capture-test", path.to_str().unwrap(), "2"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("Captured"),
+            "{text}"
+        );
+        assert!(
+            text.contains("moov=true") && text.contains("mdat=true"),
+            "{text}"
+        );
+        path
+    } else {
+        seed_connections(data);
+        let server = server(data);
+        let started = start_media_scene(&server, data, name);
+        let directory = Path::new(started["output_directory"].as_str().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let path = loop {
+            let path = fs::read_dir(directory)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "mp4"));
+            if let Some(path) = path {
+                break path;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no recording in {directory:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        if block_summary {
+            fs::create_dir(path.with_extension("capture-performance.json")).unwrap();
+        }
+        thread::sleep(Duration::from_secs(2));
+        let stopped = rpc_ok(&server, "capture_stop", json!({}));
+        assert_eq!(stopped["output"].as_str().unwrap(), path.to_str().unwrap());
+        path
+    };
+    verify_picture(&media);
+    media
+}
+
 #[test]
 fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
     let scratch = Scratch::new("record");
@@ -465,39 +570,8 @@ fn a_real_recording_reports_metrics_and_writes_the_diagnostic_sidecar() {
     // The operator asks for a diagnostic summary next to the media.
     settings_set(&data, "capture_performance.record_summary", "true");
 
-    let out = data.join("proof.mp4");
-    let run = command(&data)
-        .args(["--capture-test", out.to_str().unwrap(), "2"])
-        .output()
-        .expect("the capture runs");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert!(run.status.success(), "the recording completes: {text}");
-    assert!(
-        text.contains("Captured"),
-        "the recording reports itself: {text}"
-    );
-    assert!(
-        text.contains("moov=true"),
-        "the media carries a moov box: {text}"
-    );
-    assert!(
-        text.contains("mdat=true"),
-        "the media carries an mdat box: {text}"
-    );
-    assert!(out.is_file(), "the media lands on disk");
-    verify_picture(&out);
-
-    // The diagnostic summary rides next to the media: measurements only,
-    // never a hostname, a username or a path that identifies the operator.
-    let sidecar = data.join("proof.capture-performance.json");
-    assert!(
-        sidecar.is_file(),
-        "the diagnostic sidecar lands next to the media: {text}"
-    );
+    let out = record_clip(&data, "proof", false);
+    let sidecar = out.with_extension("capture-performance.json");
     let sidecar_text = fs::read_to_string(&sidecar).expect("the sidecar reads");
     let summary: Value = serde_json::from_str(&sidecar_text).expect("the sidecar parses");
     assert_eq!(summary["ok"], json!(true));
@@ -564,20 +638,8 @@ fn unavailable_sidecar_leaves_playable_media_and_a_scoped_diagnostic() {
     let data = scratch.data();
     settings_set(&data, "capture_performance.record_summary", "true");
     settings_set(&data, "capture_performance.sample_every_frames", "2");
-    let blocked = data.join("recording.capture-performance.json");
-    fs::create_dir(&blocked).unwrap();
-    let media = data.join("recording.mp4");
-    let run = command(&data)
-        .args(["--capture-test", media.to_str().unwrap(), "2"])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    verify_picture(&media);
-    assert!(blocked.is_dir());
+    let media = record_clip(&data, "recording", true);
+    assert!(media.with_extension("capture-performance.json").is_dir());
     let summary = cp_ok(&data, json!({"action": "summary"}));
     assert!(summary["sidecar_error"].is_string());
     assert_eq!(summary["active"], false);
@@ -598,37 +660,8 @@ fn warnings_never_stop_the_recording() {
     settings_set(&data, "capture_performance.encoder_ms_warn", "0");
     settings_set(&data, "capture_performance.record_summary", "true");
 
-    let out = data.join("noisy.mp4");
-    let run = command(&data)
-        .args(["--capture-test", out.to_str().unwrap(), "2"])
-        .output()
-        .expect("the capture runs");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert!(
-        run.status.success(),
-        "the warning level never stops the recording: {text}"
-    );
-    assert!(
-        text.contains("Captured"),
-        "the warned recording still reports itself: {text}"
-    );
-    assert!(out.is_file(), "the warned recording still lands on disk");
-    verify_picture(&out);
-    assert!(
-        text.contains("moov=true"),
-        "the warned media carries a moov box: {text}"
-    );
-
-    // The sidecar carries the fired warnings with their severities.
-    let sidecar = data.join("noisy.capture-performance.json");
-    assert!(
-        sidecar.is_file(),
-        "the warned recording still writes its summary: {text}"
-    );
+    let out = record_clip(&data, "noisy", false);
+    let sidecar = out.with_extension("capture-performance.json");
     let summary: Value =
         serde_json::from_str(&fs::read_to_string(&sidecar).expect("the sidecar reads"))
             .expect("the sidecar parses");
@@ -824,7 +857,7 @@ fn the_served_capture_records_frames_and_a_summary_over_rpc() {
         json!({"key": "capture_performance.record_summary", "value": "true"}),
     );
 
-    rpc_ok(&server, "capture_start", json!({"name": "perf-proof"}));
+    start_media_scene(&server, &data, "perf-proof");
     // A scoped refusal during recording must leave the same capture running.
     let refusal = rpc_err(
         &server,
