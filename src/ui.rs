@@ -344,6 +344,8 @@ struct App {
     test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_moved_media_picker: Option<Box<dyn FnMut(bool, &str) -> Option<PathBuf>>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -684,6 +686,8 @@ impl App {
             test_before_poll_reconcile_stop: None,
             #[cfg(test)]
             test_before_guided_reconcile_stop: None,
+            #[cfg(test)]
+            test_moved_media_picker: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into();
@@ -9643,6 +9647,159 @@ audio_mute track=3 mute=true
                 app.status
             );
         }
+    }
+
+    #[test]
+    fn moved_media_gui_relinks_donor_folder_with_folder_picker() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-donor-relink");
+        let library = data.path.join("library");
+        let incoming = data.path.join("incoming");
+        let donor_orig = incoming.join("donor_disc");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(donor_orig.join("VIDEO_TS")).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 110,
+        });
+        let primary_clip = incoming.join("primary.mpg");
+        fs::write(&primary_clip, &media_bytes).unwrap();
+        fs::write(donor_orig.join("VIDEO_TS/VTS_01_1.VOB"), &media_bytes).unwrap();
+        let batch_clip = incoming.join("queued.mpg");
+        fs::write(&batch_clip, &media_bytes).unwrap();
+
+        // Persist a movie job with a repair donor folder, and a batch file item.
+        let job_id = "1700000000099-1";
+        let job_dir = data.path.join("cache").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let job_lines = [
+            "Repair Movie".to_owned(),
+            String::new(),
+            primary_clip.display().to_string(),
+            String::new(),
+            String::new(),
+            "Queued".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            String::new(),
+            donor_orig.display().to_string(),
+        ];
+        fs::write(job_dir.join("job"), job_lines.join("\n")).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let batch_item = bq.enqueue_file("Queued Clip", &batch_clip).unwrap();
+        let batch_record_id = format!("batch:{}", batch_item.id);
+        let donor_record_id = format!("movie:{job_id}{}", crate::moved_media::DONOR_SUFFIX);
+
+        let mut cfg = Config::load();
+        cfg.dest = library.display().to_string();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let initial = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(initial.present, 3);
+
+        // Move both the repair donor folder and the batch clip into the library.
+        let donor_moved = library.join("relocated_donor_disc");
+        let batch_moved = library.join("relocated_queued.mpg");
+        fs::rename(&donor_orig, &donor_moved).unwrap();
+        fs::rename(&batch_clip, &batch_moved).unwrap();
+
+        let after_move = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(after_move.missing, 2);
+
+        // Open the moved-media recovery panel in the real GUI App and draw it.
+        let mut app = App::new(start(true));
+        app.cfg.dest = library.display().to_string();
+        app.action("mm:open").unwrap();
+        assert!(app.moved_media_open);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        let donor_action = format!("mm:relink:{donor_record_id}");
+        let batch_action = format!("mm:relink:{batch_record_id}");
+        assert!(
+            app.hits.iter().any(|h| h.action == donor_action),
+            "recovery panel must render a Relink button for the repair donor folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == batch_action),
+            "recovery panel must render a Relink button for the batch file item"
+        );
+
+        // Capture the folder flag and dialog title requested by the GUI picker.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+        let recorded_cb = recorded.clone();
+        let donor_target = donor_moved.clone();
+        let batch_target = batch_moved.clone();
+        app.test_moved_media_picker = Some(Box::new(move |folder, title| {
+            recorded_cb
+                .lock()
+                .unwrap()
+                .push((folder, title.to_owned()));
+            if folder {
+                Some(donor_target.clone())
+            } else {
+                Some(batch_target.clone())
+            }
+        }));
+
+        // Relink the repair donor folder via the GUI action path.
+        app.action(&donor_action).unwrap();
+        // Relink the file item via the GUI action path.
+        app.action(&batch_action).unwrap();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].0,
+            "relinking a donor folder must open the folder picker (folder=true), got {:?}",
+            calls[0]
+        );
+        assert!(
+            !calls[1].0,
+            "relinking a file item must open the file picker (folder=false), got {:?}",
+            calls[1]
+        );
+
+        // Verify persisted movie job donor path and recovery ledger state.
+        let reloaded_job = crate::queue::load_job(job_id).unwrap();
+        assert_eq!(
+            reloaded_job.donor.as_deref().and_then(|p| p.canonicalize().ok()),
+            Some(donor_moved.canonicalize().unwrap()),
+            "movie job donor path must be updated to the moved donor folder"
+        );
+        let reloaded_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let donor_rec = reloaded_store.record(&donor_record_id).unwrap();
+        assert_eq!(donor_rec.state, crate::moved_media::RecoveryState::Linked);
+        assert!(donor_rec.identity.is_folder);
+        assert!(donor_rec.identity.digest.is_some());
+        let panel_donor = app
+            .moved_media
+            .iter()
+            .find(|r| r.id == donor_record_id)
+            .expect("relinked donor remains visible in the recovery panel");
+        assert_eq!(panel_donor.state, crate::moved_media::RecoveryState::Linked);
     }
 }
 

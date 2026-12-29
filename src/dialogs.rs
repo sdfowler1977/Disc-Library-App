@@ -1955,6 +1955,21 @@ impl App {
             busy.store(false, Ordering::Relaxed);
         });
     }
+    /// Whether the moved-media record `id` tracks a folder (such as a repair
+    /// donor folder) rather than a single file.
+    fn moved_media_relink_folder(&self, id: &str) -> bool {
+        if let Some(record) = self.moved_media.iter().find(|r| r.id == id) {
+            return record.expects_folder();
+        }
+        if let Ok(store) = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        ) {
+            if let Some(record) = store.record(id) {
+                return record.expects_folder();
+            }
+        }
+        id.ends_with(crate::moved_media::DONOR_SUFFIX)
+    }
     /// Run one moved-media action through the engine and report the outcome.
     /// The ledger is reloaded so the panel always shows the stored truth.
     fn moved_media_run(&mut self, key: &str, args: serde_json::Value) -> R<()> {
@@ -1967,6 +1982,25 @@ impl App {
             ),
             Err(error) => error.clone(),
         };
+        if outcome.is_ok() {
+            if let Some(id) = args.get("id").and_then(serde_json::Value::as_str) {
+                if let Some(rest) = id.strip_prefix("movie:") {
+                    let job_id = rest
+                        .strip_suffix(crate::moved_media::DONOR_SUFFIX)
+                        .unwrap_or(rest);
+                    if let Ok(reloaded) = crate::queue::load_job(job_id) {
+                        if let Some(existing) =
+                            self.jobs.iter_mut().find(|j| j.id == job_id && !j.active())
+                        {
+                            existing.source = reloaded.source;
+                            existing.ready = reloaded.ready;
+                            existing.donor = reloaded.donor;
+                            existing.phase = reloaded.phase;
+                        }
+                    }
+                }
+            }
+        }
         self.reload_moved_media();
         outcome.map(|_| ())
     }
@@ -1997,7 +2031,21 @@ impl App {
             }
             other => {
                 if let Some(id) = other.strip_prefix("relink:") {
-                    return match pick(self.win, false, "Choose the replacement source") {
+                    let folder = self.moved_media_relink_folder(id);
+                    let title = if folder {
+                        "Choose the replacement repair donor folder"
+                    } else {
+                        "Choose the replacement source"
+                    };
+                    #[cfg(test)]
+                    let picked = if let Some(picker) = self.test_moved_media_picker.as_mut() {
+                        picker(folder, title)
+                    } else {
+                        pick(self.win, folder, title)
+                    };
+                    #[cfg(not(test))]
+                    let picked = pick(self.win, folder, title);
+                    return match picked {
                         Some(path) => self.moved_media_run(
                             "moved_media_relink",
                             serde_json::json!({

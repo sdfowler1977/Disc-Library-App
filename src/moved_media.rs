@@ -133,24 +133,31 @@ impl ContentIdentity {
         })
     }
 
-    /// Observe the identity of the folder at `root` from its file listing.
-    pub fn observe_folder(root: &Path) -> R<Self> {
+    /// Observe the complete identity of the folder at `root` from every
+    /// directory and file inside it, with no entry or depth cap.
+    ///
+    /// The structural `fingerprint` hashes every relative directory and file
+    /// path together with each file's byte size and structural fingerprint.
+    /// When `verify_digest` is true, `digest` hashes the full streaming
+    /// SHA-256 content digest of every byte in every file.
+    pub fn observe_folder(root: &Path, verify_digest: bool) -> R<Self> {
         let meta = fs::metadata(root).msg()?;
-        let mut entries: Vec<String> = Vec::new();
-        let mut total: u64 = 0;
-        collect_listing(root, root, 6, 512, &mut entries, &mut total)?;
-        entries.sort();
-        entries.truncate(512);
-        let mut hasher = Sha256::new();
-        for line in &entries {
-            hasher.update(line.as_bytes());
-            hasher.update([0]);
+        if !meta.is_dir() {
+            return Err(format!("{} is not a folder", root.display()));
         }
+        let tree = collect_folder_tree(root, None)?
+            .ok_or_else(|| format!("Cannot inspect folder {}", root.display()))?;
+        let fingerprint = folder_fingerprint(&tree)?;
+        let digest = if verify_digest {
+            Some(folder_digest(&tree)?)
+        } else {
+            None
+        };
         Ok(Self {
-            size: total,
+            size: tree.total_size,
             modified_ms: mtime_ms(&meta),
-            fingerprint: format!("{:x}", hasher.finalize()),
-            digest: None,
+            fingerprint,
+            digest,
             is_folder: true,
         })
     }
@@ -176,55 +183,126 @@ impl ContentIdentity {
     }
 }
 
-/// Walk `dir` collecting `relpath:size` listing lines up to a depth and an
-/// entry cap, accumulating the total byte size.
-fn collect_listing(
+/// The complete, deterministically ordered directory and file inventory of a
+/// folder tree.
+struct FolderTree {
+    dirs: Vec<String>,
+    files: Vec<(String, u64, PathBuf)>,
+    total_size: u64,
+}
+
+/// Normalize a path relative to `root` using forward slashes so folder
+/// identities match identically across platforms.
+fn relative_key(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Walk every directory and file under `root` without entry-count or depth
+/// caps. When `size_limit` is `Some(limit)`, returns `Ok(None)` early as soon
+/// as the accumulated byte size exceeds `limit`.
+fn collect_folder_tree(root: &Path, size_limit: Option<u64>) -> R<Option<FolderTree>> {
+    let canonical_root = fs::canonicalize(root).msg()?;
+    let mut visited_dirs = BTreeSet::new();
+    visited_dirs.insert(canonical_root);
+    let mut tree = FolderTree {
+        dirs: Vec::new(),
+        files: Vec::new(),
+        total_size: 0,
+    };
+    if !walk_folder_tree(root, root, size_limit, &mut visited_dirs, &mut tree)? {
+        return Ok(None);
+    }
+    tree.dirs.sort();
+    tree.files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(tree))
+}
+
+fn walk_folder_tree(
     root: &Path,
     dir: &Path,
-    depth: usize,
-    cap: usize,
-    entries: &mut Vec<String>,
-    total: &mut u64,
-) -> R<()> {
-    if entries.len() >= cap {
-        return Ok(());
-    }
-    let read = match fs::read_dir(dir) {
-        Ok(read) => read,
-        Err(_) => return Ok(()),
-    };
-    for entry in read.flatten() {
-        if entries.len() >= cap {
-            break;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+    size_limit: Option<u64>,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    tree: &mut FolderTree,
+) -> R<bool> {
+    let read = fs::read_dir(dir).map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("Cannot read entry in {}: {e}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
         if file_type.is_dir() {
-            if depth > 0 {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(path.as_path())
-                    .to_string_lossy()
-                    .into_owned();
-                entries.push(format!("{rel}/"));
-                collect_listing(root, &path, depth - 1, cap, entries, total)?;
+            let canonical = fs::canonicalize(&path)
+                .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+            if !visited_dirs.insert(canonical) {
+                continue;
+            }
+            tree.dirs.push(relative_key(root, &path));
+            if !walk_folder_tree(root, &path, size_limit, visited_dirs, tree)? {
+                return Ok(false);
             }
         } else if file_type.is_file() {
-            let Ok(len) = entry.metadata().map(|m| m.len()) else {
-                continue;
-            };
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(path.as_path())
-                .to_string_lossy()
-                .into_owned();
-            entries.push(format!("{rel}:{len}"));
-            *total = total.saturating_add(len);
+            let len = entry
+                .metadata()
+                .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?
+                .len();
+            tree.total_size = tree.total_size.saturating_add(len);
+            if let Some(limit) = size_limit {
+                if tree.total_size > limit {
+                    return Ok(false);
+                }
+            }
+            tree.files.push((relative_key(root, &path), len, path));
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Compute the structural fingerprint of every directory and file in `tree`.
+fn folder_fingerprint(tree: &FolderTree) -> R<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"disc-library-folder-fingerprint\0");
+    for rel in &tree.dirs {
+        hasher.update(b"D\0");
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+    }
+    for (rel, len, path) in &tree.files {
+        let fp = content_fingerprint::fingerprint(path, *len)?;
+        hasher.update(b"F\0");
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_be_bytes());
+        hasher.update(fp.as_bytes());
+        hasher.update([0]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Compute the full byte-for-byte content digest of every directory and file
+/// in `tree`.
+fn folder_digest(tree: &FolderTree) -> R<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"disc-library-folder-digest\0");
+    for rel in &tree.dirs {
+        hasher.update(b"D\0");
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+    }
+    for (rel, len, path) in &tree.files {
+        let digest = content_fingerprint::content_digest(path)?;
+        hasher.update(b"F\0");
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_be_bytes());
+        hasher.update(digest.as_bytes());
+        hasher.update([0]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Which queue a tracked item belongs to.
@@ -344,6 +422,16 @@ pub struct RecoveryRecord {
     pub updated_ms: u64,
 }
 
+impl RecoveryRecord {
+    /// True when this record tracks a folder source (such as a repair donor
+    /// folder) rather than a single file, so a relink expects a directory.
+    pub fn expects_folder(&self) -> bool {
+        self.identity.is_folder
+            || self.id.ends_with(DONOR_SUFFIX)
+            || self.source.is_dir()
+    }
+}
+
 /// The search policy in force for one recovery scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveryPolicy {
@@ -418,21 +506,35 @@ impl RecoveryPolicy {
     }
 }
 
+/// Compute the scan worker count for an explicit count, active resource mode,
+/// and measured host CPU core count.
+///
+/// An explicit non-zero count is honoured verbatim without clamping (R16).
+/// When `explicit_workers` is zero, Standard mode uses the multicore CPU
+/// baseline (half of usable cores, at least 2 whenever more than one core is
+/// available, or 1 on a single-core host), and Performance / YOLO modes use
+/// every usable CPU core (R4, R16).
+pub fn resolve_workers_for(
+    explicit_workers: u32,
+    mode: memory_budget::ResourceMode,
+    cpu_cores: usize,
+) -> usize {
+    if explicit_workers > 0 {
+        return explicit_workers as usize;
+    }
+    memory_budget::auto_parallel_encodes(mode, cpu_cores)
+}
+
 /// The number of worker threads a scan runs with. An explicit count is
 /// honoured exactly (R16: no ceiling clamps it); zero defers to the active
-/// resource mode, which uses every available processor under YOLO and one
-/// otherwise.
+/// resource mode and measured host CPU topology (multicore by default in
+/// Standard mode, all usable cores in Performance and YOLO modes).
 pub fn resolve_workers(policy: &RecoveryPolicy) -> usize {
-    if policy.workers > 0 {
-        return policy.workers as usize;
-    }
-    if memory_budget::shared_config().mode.is_yolo() {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    } else {
-        1
-    }
+    resolve_workers_for(
+        policy.workers,
+        memory_budget::shared_config().mode,
+        memory_budget::host_cpu_cores(),
+    )
 }
 
 /// One item to track during a scan.
@@ -605,7 +707,7 @@ fn process_target(
 
     if let Ok(meta) = fs::metadata(&target.source) {
         let observed = if meta.is_dir() {
-            ContentIdentity::observe_folder(&target.source)
+            ContentIdentity::observe_folder(&target.source, policy.verify_digest)
         } else {
             ContentIdentity::observe_file(&target.source, policy.verify_digest)
         };
@@ -632,9 +734,9 @@ fn process_target(
         record.duplicates = Vec::new();
     } else {
         if record.identity.is_empty() && target.folder {
-            // A missing folder with no prior identity cannot be graded;
-            // there is nothing to observe. The state still goes Missing so
-            // the user is told.
+            // Preserve folder expectations even when a donor folder was
+            // already missing before the first scan observed it.
+            record.identity.is_folder = true;
         }
         record.state = match record.state {
             RecoveryState::Skipped | RecoveryState::Removed => record.state,
@@ -772,6 +874,10 @@ fn grade_file_candidate(
 }
 
 /// Grade one folder candidate against the recorded folder identity.
+///
+/// Every directory and file inside the candidate folder is verified (with no
+/// entry-count or depth sampling cap). When the recorded identity carries a
+/// full content digest, the candidate must match byte-for-byte to be accepted.
 fn grade_folder_candidate(
     path: &Path,
     identity: &ContentIdentity,
@@ -787,17 +893,34 @@ fn grade_folder_candidate(
     if !identity.is_folder || identity.is_empty() {
         return;
     }
-    let Ok(observed) = ContentIdentity::observe_folder(path) else {
+    let Ok(Some(tree)) = collect_folder_tree(path, Some(identity.size)) else {
         return;
     };
-    if observed.fingerprint != identity.fingerprint || observed.size != identity.size {
+    if tree.total_size != identity.size {
         return;
     }
+    let Ok(fingerprint) = folder_fingerprint(&tree) else {
+        return;
+    };
+    if fingerprint != identity.fingerprint {
+        return;
+    }
+    let (grade, digest) = if let Some(want_digest) = identity.digest.as_deref() {
+        let Ok(got_digest) = folder_digest(&tree) else {
+            return;
+        };
+        if got_digest != want_digest {
+            return;
+        }
+        (MatchGrade::Identical, Some(got_digest))
+    } else {
+        (MatchGrade::Structural, None)
+    };
     out.push(CandidateMatch {
         path: canonical,
-        size: observed.size,
-        grade: MatchGrade::Structural,
-        digest: Some(observed.fingerprint.clone()),
+        size: tree.total_size,
+        grade,
+        digest,
     });
 }
 
@@ -956,10 +1079,8 @@ pub fn scan(store: &mut RecoveryStore, policy: &RecoveryPolicy) -> R<ScanReport>
                 record.matches = Vec::new();
                 record.duplicates = Vec::new();
                 record.updated_ms = now_ms();
-                if record.state.visible() {
-                    report.removed += 1;
-                }
             }
+            report.removed += 1;
         }
     }
 
@@ -996,8 +1117,22 @@ pub fn relink(
             replacement.display()
         ));
     }
+    if record.expects_folder() && !replacement.is_dir() {
+        return Err(format!(
+            "Replacement {} must be a folder for {}",
+            replacement.display(),
+            record.title
+        ));
+    }
+    if !record.expects_folder() && replacement.is_dir() {
+        return Err(format!(
+            "Replacement {} must be a file for {}",
+            replacement.display(),
+            record.title
+        ));
+    }
     let observed = if replacement.is_dir() {
-        ContentIdentity::observe_folder(&replacement)?
+        ContentIdentity::observe_folder(&replacement, true)?
     } else {
         ContentIdentity::observe_file(&replacement, true)?
     };
@@ -1089,7 +1224,7 @@ pub fn retry(store: &mut RecoveryStore, policy: &RecoveryPolicy, id: &str) -> R<
         .ok_or_else(|| format!("No moved-media record {id:?}"))?;
     if record.source.is_file() || record.source.is_dir() {
         let observed = if record.source.is_dir() {
-            ContentIdentity::observe_folder(&record.source)
+            ContentIdentity::observe_folder(&record.source, policy.verify_digest)
         } else {
             ContentIdentity::observe_file(&record.source, policy.verify_digest)
         };
@@ -1102,8 +1237,12 @@ pub fn retry(store: &mut RecoveryStore, policy: &RecoveryPolicy, id: &str) -> R<
         record.duplicates = Vec::new();
         rearm_queue_item(&record)?;
     } else {
-        record.matches =
-            search_candidates(&record.source, &record.identity, record.identity.is_folder, policy);
+        record.matches = search_candidates(
+            &record.source,
+            &record.identity,
+            record.expects_folder(),
+            policy,
+        );
         record.duplicates = duplicate_groups(&record.matches);
     }
     record.updated_ms = now_ms();
@@ -1309,12 +1448,17 @@ fn arg_str(args: &Value, name: &str) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        duplicate_groups, grade_digest, has_media_ext, resolve_workers, CandidateMatch,
-        ContentIdentity, JobKind, MatchGrade, RecoveryPolicy, RecoveryRecord, RecoveryState,
-        RecoveryStore,
+        duplicate_groups, grade_digest, grade_folder_candidate, has_media_ext, relink,
+        resolve_workers, resolve_workers_for, scan, CandidateMatch, ContentIdentity, JobKind,
+        MatchGrade, RecoveryPolicy, RecoveryRecord, RecoveryState, RecoveryStore,
     };
+    use crate::memory_budget::{self, ResourceMode};
     use serde_json::json;
-    use std::{fs, path::{Path, PathBuf}};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::{Path, PathBuf},
+    };
 
     /// A scratch folder inside the lane's own bloat tree, unique per test.
     fn scratch(tag: &str) -> PathBuf {
@@ -1454,6 +1598,260 @@ mod tests {
         assert_eq!(resolve_workers(&p), 7);
         p.workers = 128;
         assert_eq!(resolve_workers(&p), 128);
+    }
+
+    #[test]
+    fn default_standard_scan_is_multicore_and_modes_scale_per_r4_r16() {
+        // R4: single-core fallback only when the host exposes 1 usable core.
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 1), 1);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Performance, 1), 1);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Yolo, 1), 1);
+        // R4 + R16: Standard default is multicore (50% of cores, min 2 when >1 core).
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 2), 2);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 3), 2);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 4), 2);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 8), 4);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Standard, 16), 8);
+        // Performance and YOLO use all measured usable CPU cores when unset.
+        assert_eq!(resolve_workers_for(0, ResourceMode::Performance, 8), 8);
+        assert_eq!(resolve_workers_for(0, ResourceMode::Yolo, 8), 8);
+        // Explicit worker count is honoured verbatim in every mode (no clamp).
+        assert_eq!(resolve_workers_for(64, ResourceMode::Standard, 4), 64);
+        assert_eq!(resolve_workers_for(1, ResourceMode::Yolo, 8), 1);
+        // Live default Standard scan on a multicore host must be multicore.
+        let p = policy(4, 16);
+        let cores = memory_budget::host_cpu_cores();
+        if cores > 1 {
+            assert!(
+                resolve_workers(&p) >= 2,
+                "default scan must be multicore on a {cores}-core host"
+            );
+        }
+    }
+
+    #[test]
+    fn vanished_items_increment_scan_removed_count() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-vanished-removed");
+        let ledger_path = data.path.join("moved-media.json");
+        let mut store = RecoveryStore::open(&ledger_path).unwrap();
+        store.upsert(RecoveryRecord {
+            id: "batch:vanished-present".into(),
+            kind: JobKind::Batch,
+            title: "Gone Present".into(),
+            source: data.path.join("gone-present.mp4"),
+            identity: ContentIdentity::default(),
+            state: RecoveryState::Present,
+            matches: Vec::new(),
+            duplicates: Vec::new(),
+            resolution: None,
+            updated_ms: 1_700_000_000_000,
+        });
+        store.upsert(RecoveryRecord {
+            id: "batch:vanished-missing".into(),
+            kind: JobKind::Batch,
+            title: "Gone Missing".into(),
+            source: data.path.join("gone-missing.mp4"),
+            identity: ContentIdentity::default(),
+            state: RecoveryState::Missing,
+            matches: Vec::new(),
+            duplicates: Vec::new(),
+            resolution: None,
+            updated_ms: 1_700_000_000_000,
+        });
+        store.save().unwrap();
+
+        let p = policy(4, 16);
+        let first = scan(&mut store, &p).unwrap();
+        assert_eq!(first.scanned, 0);
+        assert_eq!(first.removed, 2);
+        assert_eq!(first.items.len(), 2);
+        assert!(first.items.iter().all(|r| r.state == RecoveryState::Removed));
+
+        // A subsequent scan keeps the removed count consistent with the ledger
+        // and the returned items without overwriting the recorded resolution.
+        let second = scan(&mut store, &p).unwrap();
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.removed, 2);
+        assert_eq!(second.items.len(), 2);
+    }
+
+    #[test]
+    fn folder_identity_verifies_contents_for_same_names_and_sizes() {
+        let dir = scratch("folder-contents");
+        let original = dir.join("donor_original");
+        let same_size_diff_head = dir.join("donor_diff_head");
+        let same_windows_diff_interior = dir.join("donor_diff_interior");
+        let exact_copy = dir.join("donor_exact_copy");
+        for root in [
+            &original,
+            &same_size_diff_head,
+            &same_windows_diff_interior,
+            &exact_copy,
+        ] {
+            fs::create_dir_all(root.join("VIDEO_TS")).unwrap();
+        }
+
+        // 300 KiB payload so offset 80 KiB lies strictly between the 64 KiB
+        // head window [0, 64 KiB) and the 64 KiB middle window [118 KiB, 182 KiB).
+        let base = vec![0x42u8; 300 * 1024];
+        let mut diff_head = base.clone();
+        diff_head[0] ^= 0xFF;
+        let mut diff_interior = base.clone();
+        diff_interior[80 * 1024] ^= 0x5A;
+
+        fs::write(original.join("VIDEO_TS/VTS_01_1.VOB"), &base).unwrap();
+        fs::write(same_size_diff_head.join("VIDEO_TS/VTS_01_1.VOB"), &diff_head).unwrap();
+        fs::write(
+            same_windows_diff_interior.join("VIDEO_TS/VTS_01_1.VOB"),
+            &diff_interior,
+        )
+        .unwrap();
+        fs::write(exact_copy.join("VIDEO_TS/VTS_01_1.VOB"), &base).unwrap();
+
+        let id_orig = ContentIdentity::observe_folder(&original, true).unwrap();
+        let id_diff_head = ContentIdentity::observe_folder(&same_size_diff_head, true).unwrap();
+        let id_diff_interior =
+            ContentIdentity::observe_folder(&same_windows_diff_interior, true).unwrap();
+        let id_exact = ContentIdentity::observe_folder(&exact_copy, true).unwrap();
+
+        assert!(id_orig.is_folder);
+        assert!(id_orig.digest.is_some());
+        assert_eq!(id_orig.size, id_diff_head.size);
+        assert_ne!(id_orig.fingerprint, id_diff_head.fingerprint);
+        assert_ne!(id_orig.digest, id_diff_head.digest);
+
+        // Interior-only byte change keeps structural windows equal, but full
+        // folder digest MUST detect the difference.
+        assert_eq!(id_orig.fingerprint, id_diff_interior.fingerprint);
+        assert_ne!(id_orig.digest, id_diff_interior.digest);
+
+        // Exact copy matches on size, fingerprint, and full digest.
+        assert_eq!(id_orig.fingerprint, id_exact.fingerprint);
+        assert_eq!(id_orig.digest, id_exact.digest);
+
+        // Candidate grading rejects both wrong donor folders and accepts the
+        // exact copy as Identical.
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        grade_folder_candidate(&same_size_diff_head, &id_orig, &mut seen, &mut out);
+        grade_folder_candidate(&same_windows_diff_interior, &id_orig, &mut seen, &mut out);
+        assert!(
+            out.is_empty(),
+            "mismatched donor folders must never be accepted as candidates: {out:?}"
+        );
+        grade_folder_candidate(&exact_copy, &id_orig, &mut seen, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].grade, MatchGrade::Identical);
+        assert_eq!(out[0].digest, id_orig.digest);
+    }
+
+    #[test]
+    fn folder_identity_has_no_512_entry_or_six_level_cap() {
+        let dir = scratch("folder-uncapped");
+
+        // 1. More than 512 entries (600 files): modifying only the 600th file
+        // with the same byte size must produce a different fingerprint & digest.
+        let large_a = dir.join("large_a");
+        let large_b = dir.join("large_b");
+        let large_copy = dir.join("large_copy");
+        for root in [&large_a, &large_b, &large_copy] {
+            fs::create_dir_all(root).unwrap();
+            for idx in 0..600usize {
+                let name = format!("entry_{idx:04}.bin");
+                let mut payload = format!("payload-{idx:04}").into_bytes();
+                if root == &large_b && idx == 599 {
+                    payload[0] ^= 0xFF;
+                }
+                fs::write(root.join(name), payload).unwrap();
+            }
+        }
+        let id_large_a = ContentIdentity::observe_folder(&large_a, true).unwrap();
+        let id_large_b = ContentIdentity::observe_folder(&large_b, true).unwrap();
+        let id_large_copy = ContentIdentity::observe_folder(&large_copy, true).unwrap();
+        assert_eq!(id_large_a.size, id_large_b.size);
+        assert_ne!(id_large_a.fingerprint, id_large_b.fingerprint);
+        assert_ne!(id_large_a.digest, id_large_b.digest);
+        assert_eq!(id_large_a.fingerprint, id_large_copy.fingerprint);
+        assert_eq!(id_large_a.digest, id_large_copy.digest);
+
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        grade_folder_candidate(&large_b, &id_large_a, &mut seen, &mut out);
+        assert!(out.is_empty(), "600th file mismatch must be rejected");
+        grade_folder_candidate(&large_copy, &id_large_a, &mut seen, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].grade, MatchGrade::Identical);
+
+        // 2. Deeper than six directory levels (9 levels): modifying only the
+        // deepest file with the same size must produce a different identity.
+        let deep_rel = Path::new("one/two/three/four/five/six/seven/eight/nine");
+        let deep_a = dir.join("deep_a");
+        let deep_b = dir.join("deep_b");
+        let deep_copy = dir.join("deep_copy");
+        for (root, bytes) in [
+            (&deep_a, b"deep-clip-bytes-alpha".as_slice()),
+            (&deep_b, b"deep-clip-bytes-bravo".as_slice()),
+            (&deep_copy, b"deep-clip-bytes-alpha".as_slice()),
+        ] {
+            let leaf_dir = root.join(deep_rel);
+            fs::create_dir_all(&leaf_dir).unwrap();
+            fs::write(leaf_dir.join("clip.bin"), bytes).unwrap();
+        }
+        let id_deep_a = ContentIdentity::observe_folder(&deep_a, true).unwrap();
+        let id_deep_b = ContentIdentity::observe_folder(&deep_b, true).unwrap();
+        let id_deep_copy = ContentIdentity::observe_folder(&deep_copy, true).unwrap();
+        assert_eq!(id_deep_a.size, id_deep_b.size);
+        assert_ne!(id_deep_a.fingerprint, id_deep_b.fingerprint);
+        assert_ne!(id_deep_a.digest, id_deep_b.digest);
+        assert_eq!(id_deep_a.fingerprint, id_deep_copy.fingerprint);
+        assert_eq!(id_deep_a.digest, id_deep_copy.digest);
+
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        grade_folder_candidate(&deep_b, &id_deep_a, &mut seen, &mut out);
+        assert!(out.is_empty(), "depth-9 mismatch must be rejected");
+        grade_folder_candidate(&deep_copy, &id_deep_a, &mut seen, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].grade, MatchGrade::Identical);
+    }
+
+    #[test]
+    fn relink_rejects_wrong_donor_folder_without_force_and_enforces_kind() {
+        let dir = scratch("relink-donor");
+        let original = dir.join("donor_orig");
+        let decoy = dir.join("donor_decoy");
+        let stray_file = dir.join("not_a_folder.vob");
+        fs::create_dir_all(original.join("VIDEO_TS")).unwrap();
+        fs::create_dir_all(decoy.join("VIDEO_TS")).unwrap();
+        fs::write(original.join("VIDEO_TS/VTS_01_1.VOB"), b"donor-bytes-one").unwrap();
+        fs::write(decoy.join("VIDEO_TS/VTS_01_1.VOB"), b"donor-bytes-two").unwrap();
+        fs::write(&stray_file, b"donor-bytes-one").unwrap();
+
+        let id = "movie:donor-unit@donor";
+        let identity = ContentIdentity::observe_folder(&original, true).unwrap();
+        let mut store = RecoveryStore::open(&dir.join("moved-media.json")).unwrap();
+        store.upsert(RecoveryRecord {
+            id: id.into(),
+            kind: JobKind::MovieQueue,
+            title: "Donor Movie (repair source)".into(),
+            source: original.clone(),
+            identity,
+            state: RecoveryState::Missing,
+            matches: Vec::new(),
+            duplicates: Vec::new(),
+            resolution: None,
+            updated_ms: 1_700_000_000_000,
+        });
+        let p = policy(4, 16);
+
+        // Wrong donor folder with same name and byte size is refused without force.
+        let err = relink(&mut store, &p, id, &decoy, false).unwrap_err();
+        assert!(err.contains("--force"), "unexpected error: {err}");
+
+        // Passing a file when the record expects a folder is refused even with force.
+        let err = relink(&mut store, &p, id, &stray_file, true).unwrap_err();
+        assert!(err.contains("must be a folder"), "unexpected error: {err}");
     }
 
     #[test]

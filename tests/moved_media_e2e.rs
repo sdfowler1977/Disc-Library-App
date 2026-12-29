@@ -12,9 +12,11 @@ use disc_library::media_pipeline::mpeg2::{
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn binary() -> &'static str {
@@ -35,9 +37,9 @@ fn work_dir(tag: &str) -> PathBuf {
     work
 }
 
-/// A real MPEG-2 clip written to `path`. `frames` changes the byte size, so
-/// two clips with different frame counts have different content identities.
-fn clip(path: &Path, frames: u32) {
+/// A real MPEG-2 clip written to `path`. `frames` changes the byte size, and
+/// `luma` changes the encoded frame bytes at the same frame count.
+fn clip_with_luma(path: &Path, frames: u32, luma: u8) {
     let bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
         width: 320,
         height: 240,
@@ -45,9 +47,15 @@ fn clip(path: &Path, frames: u32) {
         frame_count: frames,
         telecined: false,
         letterboxed: false,
-        luma_level: 100,
+        luma_level: luma,
     });
     fs::write(path, bytes).unwrap();
+}
+
+/// A real MPEG-2 clip written to `path`. `frames` changes the byte size, so
+/// two clips with different frame counts have different content identities.
+fn clip(path: &Path, frames: u32) {
+    clip_with_luma(path, frames, 100);
 }
 
 /// The isolated data home for a run, plus the configured library folder that
@@ -195,27 +203,40 @@ fn write_batch_queue(env: &Env, items: &[(&str, &str, &Path, i32)]) {
     fs::write(env.data.join("batch-queue.json"), queue.to_string()).unwrap();
 }
 
-/// Write one movie-queue job cache folder. The job file is the product's own
-/// line-based checkpoint; the source is the third row.
-fn write_movie_job(env: &Env, id: &str, name: &str, source: &Path) {
+/// Write one movie-queue job cache folder with an optional repair donor folder.
+/// The job file is the product's own line-based checkpoint; the source is row 2
+/// and the donor folder is row 12.
+fn write_movie_job_with_donor(
+    env: &Env,
+    id: &str,
+    name: &str,
+    source: &Path,
+    donor: Option<&Path>,
+) {
     let dir = env.data.join("cache").join(id);
     fs::create_dir_all(&dir).unwrap();
     let lines = [
-        name.to_owned(),               // name
-        String::new(),                 // label
-        source.display().to_string(),  // source
-        String::new(),                 // ready
-        String::new(),                 // saved
-        "Queued".to_owned(),           // phase
-        String::new(),                 // note
-        "0".to_owned(),                // expected
-        String::new(),                 // remote_id
-        "0".to_owned(),                // pick
-        String::new(),                 // disc key
-        String::new(),                 // disc kind
-        String::new(),                 // donor
+        name.to_owned(),                                                      // name
+        String::new(),                                                        // label
+        source.display().to_string(),                                         // source
+        String::new(),                                                        // ready
+        String::new(),                                                        // saved
+        "Queued".to_owned(),                                                  // phase
+        String::new(),                                                        // note
+        "0".to_owned(),                                                       // expected
+        String::new(),                                                        // remote_id
+        "0".to_owned(),                                                       // pick
+        String::new(),                                                        // disc key
+        String::new(),                                                        // disc kind
+        donor.map(|p| p.display().to_string()).unwrap_or_default(),           // donor
     ];
     fs::write(dir.join("job"), lines.join("\n")).unwrap();
+}
+
+/// Write one movie-queue job cache folder. The job file is the product's own
+/// line-based checkpoint; the source is the third row.
+fn write_movie_job(env: &Env, id: &str, name: &str, source: &Path) {
+    write_movie_job_with_donor(env, id, name, source, None);
 }
 
 /// A batch item whose saved source is moved into the library folder keeps its
@@ -530,4 +551,348 @@ fn retry_rearms_and_researches() {
         .find(|i| i["id"] == "1700000000005-1")
         .expect("the item survives");
     assert_eq!(item["phase"], "queued", "retry must rearm the held item");
+}
+
+/// An item that leaves the queue between scans transitions to Removed and
+/// increments the scan report's `removed` counter so the report, returned
+/// items, and status ledger agree.
+#[test]
+fn vanished_queue_item_reports_removed_count_and_matches_status() {
+    let env = Env::new("vanished");
+    let incoming = env.work.join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    let original = incoming.join("vanish.mpg");
+    clip(&original, 8);
+
+    write_batch_queue(&env, &[("1700000000006-1", "Vanish", &original, 1)]);
+    let initial = env.scan();
+    assert_eq!(initial["scanned"], 1, "initial scan: {initial}");
+    assert_eq!(initial["present"], 1, "initial scan: {initial}");
+    assert_eq!(initial["removed"], 0, "initial scan: {initial}");
+
+    // Empty the batch queue outside moved-media so the item vanishes.
+    write_batch_queue(&env, &[]);
+
+    let after_vanish = env.scan();
+    assert_eq!(after_vanish["scanned"], 0, "vanish scan: {after_vanish}");
+    assert_eq!(after_vanish["removed"], 1, "vanish scan must count removed: {after_vanish}");
+    let items = after_vanish["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1, "vanish scan items: {after_vanish}");
+    assert_eq!(items[0]["id"], "batch:1700000000006-1");
+    assert_eq!(items[0]["state"], "removed");
+
+    let status = env.status();
+    assert_eq!(status["counts"]["removed"], 1, "status counts: {status}");
+
+    // A subsequent scan keeps `removed` consistent with returned items & ledger.
+    let repeat = env.scan();
+    assert_eq!(repeat["scanned"], 0, "repeat scan: {repeat}");
+    assert_eq!(repeat["removed"], 1, "repeat scan must keep removed=1: {repeat}");
+}
+
+/// Repair donor folders verify full file contents across the entire tree (no
+/// 512-entry or six-level sampling cap): a same-name, same-size decoy folder
+/// with different bytes is rejected without `--force`, while the real moved
+/// donor folder is matched as Identical and relinked cleanly.
+#[test]
+fn donor_folder_verifies_contents_and_recovers_end_to_end() {
+    let env = Env::new("donor-folder");
+    let incoming = env.work.join("incoming");
+    let donor_orig = incoming.join("donor_disc");
+    let deep_sub = Path::new("VIDEO_TS/one/two/three/four/five/six/seven");
+    fs::create_dir_all(donor_orig.join(deep_sub)).unwrap();
+
+    let primary = incoming.join("main.mpg");
+    clip(&primary, 8);
+
+    // Real MPEG-2 media inside the donor folder plus a deeply nested (>6 levels)
+    // file so full-tree content verification is exercised end to end.
+    let vob_bytes_a = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 320,
+        height: 240,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 8,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 90,
+    });
+    let mut vob_bytes_b = vob_bytes_a.clone();
+    // Flip a byte in the middle of the same-size MPEG-2 payload for the decoy.
+    let mid = vob_bytes_b.len() / 2;
+    vob_bytes_b[mid] ^= 0x3C;
+
+    fs::write(donor_orig.join("VIDEO_TS/VTS_01_1.VOB"), &vob_bytes_a).unwrap();
+    fs::write(donor_orig.join(deep_sub).join("deep.bin"), b"deep-donor-alpha").unwrap();
+
+    write_movie_job_with_donor(
+        &env,
+        "1700000000007-1",
+        "Donor Feature",
+        &primary,
+        Some(&donor_orig),
+    );
+
+    let initial = env.scan();
+    assert_eq!(initial["scanned"], 2, "initial scan: {initial}");
+    assert_eq!(initial["present"], 2, "initial scan: {initial}");
+    let donor_id = "movie:1700000000007-1@donor";
+    let initial_rec = env.record(donor_id);
+    assert_eq!(initial_rec["identity"]["is_folder"], true, "record: {initial_rec}");
+    assert!(
+        initial_rec["identity"]["digest"]
+            .as_str()
+            .is_some_and(|d| d.len() == 64),
+        "donor folder must record a full SHA-256 content digest: {initial_rec}"
+    );
+
+    // Move the real donor folder into the library folder.
+    let donor_moved = env.library.join("moved_donor_disc");
+    fs::rename(&donor_orig, &donor_moved).unwrap();
+
+    // Place two decoy donor folders in the library with the exact same relative
+    // paths and exact same byte sizes: one differs in the VOB bytes, the other
+    // differs only at depth 8 (beyond the old 6-level cap).
+    let decoy_vob = env.library.join("decoy_same_size_vob");
+    fs::create_dir_all(decoy_vob.join(deep_sub)).unwrap();
+    fs::write(decoy_vob.join("VIDEO_TS/VTS_01_1.VOB"), &vob_bytes_b).unwrap();
+    fs::write(decoy_vob.join(deep_sub).join("deep.bin"), b"deep-donor-alpha").unwrap();
+
+    let decoy_deep = env.library.join("decoy_same_size_deep");
+    fs::create_dir_all(decoy_deep.join(deep_sub)).unwrap();
+    fs::write(decoy_deep.join("VIDEO_TS/VTS_01_1.VOB"), &vob_bytes_a).unwrap();
+    fs::write(decoy_deep.join(deep_sub).join("deep.bin"), b"deep-donor-bravo").unwrap();
+
+    // Scan: only the true moved donor folder is matched as Identical.
+    let after_move = env.scan();
+    assert_eq!(after_move["missing"], 1, "after move: {after_move}");
+    let rec = env.record(donor_id);
+    let matches = rec["matches"].as_array().expect("matches array");
+    let moved_canon = donor_moved.canonicalize().unwrap();
+    let decoy_vob_canon = decoy_vob.canonicalize().unwrap();
+    let decoy_deep_canon = decoy_deep.canonicalize().unwrap();
+    assert!(
+        matches.iter().any(|m| {
+            m["path"]
+                .as_str()
+                .is_some_and(|p| Path::new(p).canonicalize().ok().as_ref() == Some(&moved_canon))
+                && m["grade"] == "identical"
+        }),
+        "moved donor folder must match as identical: {rec}"
+    );
+    assert!(
+        !matches.iter().any(|m| {
+            let p = m["path"].as_str().and_then(|s| Path::new(s).canonicalize().ok());
+            p.as_ref() == Some(&decoy_vob_canon) || p.as_ref() == Some(&decoy_deep_canon)
+        }),
+        "same-name same-size decoy folders must NOT be accepted: {rec}"
+    );
+
+    // Normal relink without --force refuses both decoys and a plain file.
+    let err_vob = env.fail(&["--moved-media-relink", donor_id, decoy_vob.to_str().unwrap()]);
+    assert!(err_vob.contains("--force"), "vob decoy error: {err_vob}");
+    let err_deep = env.fail(&["--moved-media-relink", donor_id, decoy_deep.to_str().unwrap()]);
+    assert!(err_deep.contains("--force"), "deep decoy error: {err_deep}");
+    let err_file = env.fail(&["--moved-media-relink", donor_id, primary.to_str().unwrap()]);
+    assert!(err_file.contains("must be a folder"), "file kind error: {err_file}");
+
+    // Normal relink without --force succeeds for the true moved donor folder.
+    let linked = env.ok(&[
+        "--moved-media-relink",
+        donor_id,
+        donor_moved.to_str().unwrap(),
+    ]);
+    assert_eq!(linked["state"], "linked", "donor relink: {linked}");
+    let job = env.job_file("1700000000007-1");
+    let donor_row = job.lines().nth(12).unwrap();
+    assert_eq!(
+        Path::new(donor_row).canonicalize().ok(),
+        Some(moved_canon),
+        "movie job donor row must point at the moved donor folder: {job}"
+    );
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+struct ServedMcp {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl ServedMcp {
+    fn start(env: &Env) -> Self {
+        let port = free_port();
+        // Line 0 is destination (recovery root); line index 9 opens the MCP door.
+        let settings = format!(
+            "{}\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            env.library.display()
+        );
+        fs::write(env.data.join("settings"), settings).unwrap();
+        let mut child = Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &env.data)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disc-library --serve");
+        let mut stdout = BufReader::new(child.stdout.take().expect("server stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read server address");
+        let addr = line.trim();
+        assert!(
+            addr.starts_with("http://127.0.0.1:"),
+            "server did not print loopback URL: {addr:?}"
+        );
+        let key = fs::read_to_string(env.data.join("server.key"))
+            .expect("server.key written")
+            .trim()
+            .to_owned();
+        Self { port, key, child }
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("connect loopback MCP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(payload.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header boundary");
+        let status: u16 = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(status, 200, "HTTP status for {method}");
+        let body: Value = serde_json::from_slice(&raw[split + 4..]).expect("JSON-RPC body");
+        body.get("result")
+            .unwrap_or_else(|| panic!("missing result for {method}: {body}"))
+            .clone()
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> (String, bool) {
+        let res = self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        let is_error = res["isError"].as_bool().unwrap_or(false);
+        let text = res["content"]
+            .as_array()
+            .expect("tool content array")
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<String>();
+        (text, is_error)
+    }
+}
+
+impl Drop for ServedMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Real served MCP JSON-RPC end-to-end test: initialize, ordinary moved-media
+/// scan, scoped failing relink, successful status, and unrelated `movie_queue`
+/// remain healthy with zero non-safety artifacts present.
+#[test]
+fn served_mcp_rpc_scans_relinks_and_isolates_scoped_failure() {
+    let env = Env::new("served-rpc");
+    let incoming = env.work.join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    let media_a = incoming.join("rpc_one.mpg");
+    let media_b = incoming.join("rpc_two.mpg");
+    clip(&media_a, 8);
+    clip(&media_b, 10);
+    write_batch_queue(
+        &env,
+        &[
+            ("1700000000008-1", "RPC One", &media_a, 2),
+            ("1700000000008-2", "RPC Two", &media_b, 3),
+        ],
+    );
+
+    let server = ServedMcp::start(&env);
+    let init = server.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "moved-media-e2e", "version": "1.0" }
+        }),
+    );
+    assert!(init.get("serverInfo").is_some(), "initialize: {init}");
+
+    // 1. Ordinary scan succeeds.
+    let (scan_text, scan_err) = server.call_tool("moved_media_scan", json!({}));
+    assert!(!scan_err, "scan failed: {scan_text}");
+    let scan_val: Value = serde_json::from_str(&scan_text).unwrap();
+    assert_eq!(scan_val["scanned"], 2);
+    assert_eq!(scan_val["present"], 2);
+
+    // Move first clip into the library and rescan.
+    let moved_a = env.library.join("rpc_one.mpg");
+    fs::rename(&media_a, &moved_a).unwrap();
+    let (rescan_text, rescan_err) = server.call_tool("moved_media_scan", json!({}));
+    assert!(!rescan_err, "rescan failed: {rescan_text}");
+    let rescan_val: Value = serde_json::from_str(&rescan_text).unwrap();
+    assert_eq!(rescan_val["missing"], 1);
+    assert_eq!(rescan_val["present"], 1);
+
+    // 2. Scoped failure: relink to a nonexistent path returns a scoped tool error.
+    let (bad_text, bad_err) = server.call_tool(
+        "moved_media_relink",
+        json!({
+            "id": "batch:1700000000008-1",
+            "path": env.work.join("missing.mpg").display().to_string(),
+        }),
+    );
+    assert!(bad_err, "nonexistent relink must return tool error: {bad_text}");
+    assert!(bad_text.contains("does not exist"), "error text: {bad_text}");
+
+    // 3. Relink to the moved real MPEG-2 clip succeeds; other item untouched.
+    let (ok_text, ok_err) = server.call_tool(
+        "moved_media_relink",
+        json!({
+            "id": "batch:1700000000008-1",
+            "path": moved_a.display().to_string(),
+        }),
+    );
+    assert!(!ok_err, "valid relink failed: {ok_text}");
+    let linked_val: Value = serde_json::from_str(&ok_text).unwrap();
+    assert_eq!(linked_val["state"], "linked");
+
+    // 4. Status and unrelated `movie_queue` both succeed after the scoped error.
+    let (status_text, status_err) = server.call_tool("moved_media_status", json!({}));
+    assert!(!status_err, "status failed: {status_text}");
+    let status_val: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_val["counts"]["linked"], 1);
+    assert_eq!(status_val["counts"]["present"], 1);
+
+    let (queue_text, queue_err) = server.call_tool("movie_queue", json!({}));
+    assert!(!queue_err, "unrelated movie_queue failed: {queue_text}");
 }

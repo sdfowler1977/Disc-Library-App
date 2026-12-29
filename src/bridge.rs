@@ -8092,7 +8092,7 @@ impl Desktop {
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("moved_media_status","Read the moved-media recovery ledger: the search policy in force, the state counts, and every tracked item with its content identity, candidate matches, duplicate groups, and resolution.",""),
  tool("moved_media_scan","Scan every repair job and queued job, refresh the recovery ledger, and report which saved sources are present, missing, or relinked. A missing source is searched for in the configured recovery folders.",""),
- tool("moved_media_relink","Point one tracked item at a replacement file, preserving its queue position, priority, and every setting. Force relinks even when the replacement does not match the recorded identity.","id path force?:b"),
+ tool("moved_media_relink","Point one tracked item at a replacement file or repair donor folder, preserving its queue position, priority, and every setting. Force relinks even when the replacement does not match the recorded identity.","id path force?:b"),
  tool("moved_media_retry","Retry one tracked item: refresh its identity when the source is back and return it to the queue, or search again for a moved copy while it is still missing.","id"),
  tool("moved_media_skip","Park one tracked item out of the way without touching its media.","id"),
  tool("moved_media_remove","Remove one tracked item from its queue. The ledger keeps the record as an audit trail and no user media is deleted unless delete_file is set.","id delete_file?:b"),
