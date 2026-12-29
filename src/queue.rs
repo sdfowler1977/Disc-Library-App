@@ -675,6 +675,53 @@ impl Job {
             }
         });
     }
+    fn export_bonus_disc_extras(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        d: &Drive,
+        scan: &crate::bonus_extras::Scan,
+    ) -> R<()> {
+        self.event(tx, "Bonus extras", 0.05, "Saving the bonus extras from this disc");
+        let scratch = self.local().join("extras");
+        let options = crate::bonus_extras::ExportOptions {
+            movie: crate::bonus_extras::movie_name_from_label(&d.label),
+            folder: crate::bonus_extras::configured_folder(),
+            name_template: crate::bonus_extras::configured_name_template(),
+            container: "auto".into(),
+            height: 0,
+            replace: false,
+            titles: vec![],
+        };
+        let result = crate::bonus_extras::export_disc(
+            &d.root,
+            Path::new(&cfg.dest),
+            &scratch,
+            scan,
+            &options,
+            |f, stage| {
+                self.event(tx, "Bonus extras", f, stage);
+                Ok(())
+            },
+        );
+        let _ = fs::remove_dir_all(&scratch);
+        let report = result?;
+        let mut note = format!("{} bonus extras saved", report.saved.len());
+        if report.duplicates_skipped > 0 {
+            note.push_str(&format!(" · {} duplicate skipped", report.duplicates_skipped));
+        }
+        if !report.failed.is_empty() {
+            note.push_str(&format!(" · {} failed", report.failed.len()));
+        }
+        for s in &report.saved {
+            if let Ok(Some(p)) = crate::library::on_save(Path::new(&cfg.dest), &s.path) {
+                let _ = p;
+            }
+        }
+        self.saved = report.saved.first().map(|s| s.path.clone()).unwrap_or_default();
+        self.event(tx, "Saved", 1., &note);
+        Ok(())
+    }
     fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
         self.check()?;
         if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
@@ -694,29 +741,7 @@ impl Job {
                     };
                     match scan {
                         Some(scan) if policy=="auto" => {
-                            self.event(tx,"Bonus extras",0.05,"Saving the bonus extras from this disc");
-                            let scratch=self.local().join("extras");
-                            let options=crate::bonus_extras::ExportOptions{
-                                movie:crate::bonus_extras::movie_name_from_label(&d.label),
-                                folder:crate::bonus_extras::configured_folder(),
-                                name_template:crate::bonus_extras::configured_name_template(),
-                                container:"auto".into(),
-                                height:0,
-                                replace:false,
-                                titles:vec![],
-                            };
-                            let report=crate::bonus_extras::export_disc(&d.root,Path::new(&cfg.dest),&scratch,&scan,&options,|f,stage|{self.event(tx,"Bonus extras",f,stage);Ok(())})?;
-                            let _=fs::remove_dir_all(&scratch);
-                            let mut note=format!("{} bonus extras saved",report.saved.len());
-                            if report.duplicates_skipped>0 {note.push_str(&format!(" · {} duplicate skipped",report.duplicates_skipped));}
-                            if !report.failed.is_empty() {note.push_str(&format!(" · {} failed",report.failed.len()));}
-                            for s in &report.saved {
-                                if let Ok(Some(p))=crate::library::on_save(Path::new(&cfg.dest),&s.path) {
-                                    let _=p;
-                                }
-                            }
-                            self.saved=report.saved.first().map(|s|s.path.clone()).unwrap_or_default();
-                            self.event(tx,"Saved",1.,&note);
+                            self.export_bonus_disc_extras(tx, cfg, &d, &scan)?;
                         }
                         Some(scan) => {
                             self.extras=scan.extras;
@@ -2496,5 +2521,65 @@ mod settings_default_tests {
         assert_eq!(effective_target_height(&mk(2560, 1440, (1, 1)), 2160), 2160);
         // Anamorphic 1440x1080 (PAR 4:3 -> display 1920x1080) expands cleanly to 1920x1080.
         assert_eq!(effective_target_height(&mk(1440, 1080, (4, 3)), 1080), 1080);
+    }
+
+    #[test]
+    fn bonus_disc_auto_export_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bonus-queue-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+        // No VTS_01_1.VOB: scan succeeds, export creates scratch and fails.
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let scan = crate::bonus_extras::scan_disc(&disc, Some(&drive.label)).unwrap();
+        assert_eq!(scan.extras.len(), 1);
+        let mut job = Job::new(disc.clone(), Some(drive.clone()));
+        let mut cfg = Config::load();
+        cfg.dest = data.path.join("out").display().to_string();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let err = job
+            .export_bonus_disc_extras(&tx, &cfg, &drive, &scan)
+            .unwrap_err();
+        assert!(
+            err.contains("No bonus extra could be exported"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !job.local().join("extras").exists(),
+            "queue bonus export left scratch behind on error"
+        );
     }
 }

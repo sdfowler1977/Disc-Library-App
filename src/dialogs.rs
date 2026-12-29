@@ -3839,7 +3839,7 @@ impl App {
                             replace: false,
                             titles: vec![],
                         };
-                        let report = crate::bonus_extras::export_disc(
+                        let export = crate::bonus_extras::export_disc(
                             &root,
                             &output,
                             &scratch,
@@ -3853,8 +3853,9 @@ impl App {
                                 let _ = tx.send(p);
                                 Ok(())
                             },
-                        )?;
+                        );
                         let _ = std::fs::remove_dir_all(&scratch);
+                        let report = export?;
                         for s in &report.saved {
                             if let Ok(Some(p)) = crate::library::on_save(&output, &s.path) {
                                 let _ = p;

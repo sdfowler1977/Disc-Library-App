@@ -3911,6 +3911,97 @@ mod ui_tests {
     }
 
     #[test]
+    fn extras_save_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-dialog-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![crate::bonus_extras::Extra {
+            title: 1,
+            set: 1,
+            pgc: 1,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 1,
+            source: "bonus_disc".into(),
+        }];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase == "Extras review" {
+                    finished = Some(update);
+                    break;
+                }
+            }
+        }
+        let failed = finished.expect("extras_save worker should report failure back to Extras review");
+        assert!(
+            failed.note.contains("No bonus extra could be exported"),
+            "unexpected failure note: {}",
+            failed.note
+        );
+        let scratch = crate::queue::home()
+            .join("cache")
+            .join(&job_id)
+            .join("extras");
+        assert!(
+            !scratch.exists(),
+            "native extras_save left scratch directory behind on failure: {}",
+            scratch.display()
+        );
+    }
+
+    #[test]
     fn settings_tab_hosts_the_live_config_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("settings-tab");

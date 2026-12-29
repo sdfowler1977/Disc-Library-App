@@ -16,10 +16,12 @@ use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, Vi
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn binary() -> &'static str {
@@ -653,6 +655,176 @@ fn an_unusable_request_is_refused_by_name() {
 
     // A request without its source is refused.
     scratch.operation_refusal(&json!({"action": "scan"}), "source");
+
+    // A height outside u32 range is refused rather than silently narrowed.
+    scratch.operation_refusal(
+        &json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "height": 4_294_968_016u64,
+            "titles": [2],
+        }),
+        "height",
+    );
+}
+
+#[test]
+fn a_colliding_name_continues_past_ninety_nine_existing_copies() {
+    let scratch = Scratch::new("collision-past-99");
+    write_movie_disc(&scratch.disc);
+
+    fs::write(scratch.out.join("Sample - Trailer.mp4"), b"existing").unwrap();
+    for n in 2..=100u32 {
+        fs::write(
+            scratch.out.join(format!("Sample - Trailer ({n}).mp4")),
+            b"existing",
+        )
+        .unwrap();
+    }
+
+    let receipt = scratch.operation(&json!({
+        "action": "export",
+        "source": scratch.disc,
+        "output": scratch.out,
+        "movie": "Sample",
+        "titles": [2],
+    }));
+    let saved = receipt["saved"].as_array().expect("saved array");
+    assert_eq!(saved.len(), 1, "export succeeded past 99 copies: {receipt}");
+    let path = PathBuf::from(saved[0]["path"].as_str().unwrap());
+    assert_eq!(path, scratch.out.join("Sample - Trailer (101).mp4"));
+    scratch.probe(&path);
+}
+
+#[test]
+fn bonus_extras_works_over_served_rpc_including_refusal_and_recovery() {
+    let scratch = Scratch::new("rpc");
+    write_movie_disc(&scratch.disc);
+    fs::write(
+        scratch.data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut server = Server(
+        scratch
+            .command()
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --serve"),
+    );
+
+    let mut address = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    assert!(
+        address.starts_with("http://127.0.0.1:"),
+        "unexpected server address: {address}"
+    );
+    let key = fs::read_to_string(scratch.data.join("server.key")).unwrap();
+
+    let rpc = |id: u32, args: Value| -> Value {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "bonus_extras",
+                "arguments": args,
+            }
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            key.trim(),
+            payload.len()
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let offset = bytes
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        serde_json::from_slice::<Value>(&bytes[offset..]).unwrap()
+    };
+
+    // Ordinary scan over served RPC.
+    let scan_resp = rpc(1, json!({"action": "scan", "source": scratch.disc}));
+    assert!(
+        scan_resp.get("error").is_none() && scan_resp["result"]["isError"] != json!(true),
+        "RPC scan failed: {scan_resp}"
+    );
+    let scan_text = scan_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("scan payload text");
+    let scan_json: Value = serde_json::from_str(scan_text).unwrap();
+    assert_eq!(scan_json["extras"].as_array().unwrap().len(), 3);
+
+    // Out-of-range height is refused over served RPC instead of wrapping to 720.
+    let bad_height = rpc(
+        2,
+        json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "height": 4_294_968_016u64,
+            "titles": [2],
+        }),
+    );
+    assert!(
+        bad_height["result"]["isError"] == json!(true) || bad_height.get("error").is_some(),
+        "RPC should refuse overflowing height: {bad_height}"
+    );
+
+    // Ordinary export still succeeds immediately after the refusal.
+    let export_resp = rpc(
+        3,
+        json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "titles": [2],
+        }),
+    );
+    assert!(
+        export_resp.get("error").is_none() && export_resp["result"]["isError"] != json!(true),
+        "RPC export after refusal failed: {export_resp}"
+    );
+    let export_text = export_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("export payload text");
+    let export_json: Value = serde_json::from_str(export_text).unwrap();
+    let saved_path = PathBuf::from(export_json["saved"][0]["path"].as_str().unwrap());
+    assert!(saved_path.is_file(), "RPC exported file missing: {}", saved_path.display());
+    scratch.probe(&saved_path);
+
+    drop(server);
 }
 
 #[test]

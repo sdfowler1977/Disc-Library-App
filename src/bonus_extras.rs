@@ -18,7 +18,7 @@
 //! - `skip` — extras are ignored, exactly as before this feature existed.
 //!
 //! Naming is `disc.bonus_extras_name_template` (default `{movie} - {kind}`,
-//! the suffix convention Plex, Jellyfin, and Emby recognise) and
+//! the standard media-library extra-suffix convention) and
 //! `disc.bonus_extras_folder` (default empty — beside the movie; set it to
 //! `Extras` for the folder convention). Duplicate extras inside one export
 //! are recognised and skipped; a name that already exists on disk is never
@@ -408,13 +408,19 @@ pub fn unique_target(dir: &Path, base: &str, ext: &str, replace: bool) -> R<Path
     if replace || !first.exists() {
         return Ok(first);
     }
-    for n in 2..=99u32 {
+    let mut n: u64 = 2;
+    loop {
         let candidate = dir.join(format!("{base} ({n}).{ext}"));
         if !candidate.exists() {
             return Ok(candidate);
         }
+        n = n.checked_add(1).ok_or_else(|| {
+            format!(
+                "No unused copy number remains for `{base}.{ext}` in {}",
+                dir.display()
+            )
+        })?;
     }
-    Err(format!("More than 99 copies of `{base}.{ext}` already exist in {}", dir.display()))
 }
 
 /// The studio's configured extras handling policy, or `review` when unset or
@@ -652,76 +658,80 @@ fn export_one(
 
     let title_dir = scratch_root.join(format!("title-{}", extra.title));
     fs::create_dir_all(&title_dir).msg()?;
-    let base_fraction = index as f32 / total as f32;
-    let span = 1.0 / total as f32;
-    crate::playback::dvd_extract_segment(
-        root,
-        &title_dir,
-        &idx,
-        1,
-        chapters as u64,
-        None,
-        None,
-        |done, total_bytes| {
-            let fraction = if total_bytes == 0 {
+    let result = (|| -> R<SavedExtra> {
+        let base_fraction = index as f32 / total as f32;
+        let span = 1.0 / total as f32;
+        crate::playback::dvd_extract_segment(
+            root,
+            &title_dir,
+            &idx,
+            1,
+            chapters as u64,
+            None,
+            None,
+            |done, total_bytes| {
+                let fraction = if total_bytes == 0 {
+                    0.0
+                } else {
+                    done as f32 / total_bytes as f32
+                };
+                on_progress(
+                    base_fraction + span * fraction * 0.5,
+                    &format!("Reading extra title {} (title {})", extra.title, extra.title),
+                )
+            },
+        )?;
+        let mpg = title_dir.join("feature.mpg");
+        if !mpg.is_file() {
+            return Err(format!("Title {} produced no video", extra.title));
+        }
+
+        let base = render_name(&options.name_template, &options.movie, &extra.kind, extra.title);
+        let mp4 = title_dir.join(format!("{base}.mp4"));
+        let profile = profile_for_height(options.height);
+        let request = Request::new(&mpg, &mp4, profile);
+        crate::unified_pipeline::run(&request, &mut |progress: &crate::unified_pipeline::Progress| {
+            let fraction = if progress.total == 0 {
                 0.0
             } else {
-                done as f32 / total_bytes as f32
+                progress.done as f32 / progress.total as f32
             };
-            on_progress(
-                base_fraction + span * fraction * 0.5,
-                &format!("Reading extra title {} (title {})", extra.title, extra.title),
-            )
-        },
-    )?;
-    let mpg = title_dir.join("feature.mpg");
-    if !mpg.is_file() {
-        return Err(format!("Title {} produced no video", extra.title));
-    }
+            let _ = on_progress(
+                base_fraction + span * (0.5 + fraction * 0.5),
+                &format!("Encoding extra title {}", extra.title),
+            );
+        })?;
 
-    let base = render_name(&options.name_template, &options.movie, &extra.kind, extra.title);
-    let mp4 = title_dir.join(format!("{base}.mp4"));
-    let profile = profile_for_height(options.height);
-    let request = Request::new(&mpg, &mp4, profile);
-    crate::unified_pipeline::run(&request, &mut |progress: &crate::unified_pipeline::Progress| {
-        let fraction = if progress.total == 0 {
-            0.0
+        let (delivered, ext) = if container == "mkv" {
+            let mkv = title_dir.join(format!("{base}.mkv"));
+            remux_to_mkv(&mp4, &mkv, &options.movie)?;
+            (mkv, "mkv")
         } else {
-            progress.done as f32 / progress.total as f32
+            (mp4, "mp4")
         };
+
+        let dest = unique_target(target_dir, &base, ext, options.replace)?;
+        let staged = target_dir.join(format!(".extras-{}.part", extra.title));
+        fs::copy(&delivered, &staged).msg()?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).msg()?;
+        }
+        fs::rename(&staged, &dest).msg()?;
+        let bytes = fs::metadata(&dest).msg()?.len();
         let _ = on_progress(
-            base_fraction + span * (0.5 + fraction * 0.5),
-            &format!("Encoding extra title {}", extra.title),
+            base_fraction + span,
+            &format!("Saved {}", dest.display()),
         );
-    })?;
-
-    let (delivered, ext) = if container == "mkv" {
-        let mkv = title_dir.join(format!("{base}.mkv"));
-        remux_to_mkv(&mp4, &mkv, &options.movie)?;
-        (mkv, "mkv")
-    } else {
-        (mp4, "mp4")
-    };
-
-    let dest = unique_target(target_dir, &base, ext, options.replace)?;
-    let staged = target_dir.join(format!(".extras-{}.part", extra.title));
-    fs::copy(&delivered, &staged).msg()?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).msg()?;
-    }
-    fs::rename(&staged, &dest).msg()?;
-    let bytes = fs::metadata(&dest).msg()?.len();
-    let _ = on_progress(
-        base_fraction + span,
-        &format!("Saved {}", dest.display()),
-    );
-    let _ = output_dir;
-    Ok(SavedExtra {
-        title: extra.title,
-        kind: extra.kind.clone(),
-        path: dest,
-        bytes,
-    })
+        let _ = output_dir;
+        Ok(SavedExtra {
+            title: extra.title,
+            kind: extra.kind.clone(),
+            path: dest,
+            bytes,
+        })
+    })();
+    let _ = fs::remove_dir_all(&title_dir);
+    result
 }
 
 /// Package a delivered MP4 as Matroska without re-encoding it.
@@ -882,7 +892,15 @@ pub fn operation(x: &Value) -> R<Value> {
                     "Unknown container `{container}`; expected auto, mp4 or mkv"
                 ));
             }
-            let height = uint_field(x, "height")?.unwrap_or(0) as u32;
+            let height = match uint_field(x, "height")? {
+                None => 0,
+                Some(raw) => u32::try_from(raw).map_err(|_| {
+                    format!(
+                        "The `height` field must be between 0 and {}, got {raw}",
+                        u32::MAX
+                    )
+                })?,
+            };
             let replace = bool_field(x, "replace")?.unwrap_or(false);
             let titles = titles_field(x)?;
             let options = ExportOptions {
@@ -1147,6 +1165,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("not bonus extras"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn unique_target_continues_past_ninety_nine_existing_copies() {
+        let dir = scratch("collision-past-99");
+        fs::write(dir.join("Sample - Trailer.mp4"), b"1").unwrap();
+        for n in 2..=105u32 {
+            fs::write(dir.join(format!("Sample - Trailer ({n}).mp4")), b"x").unwrap();
+        }
+        let next = unique_target(&dir, "Sample - Trailer", "mp4", false).unwrap();
+        assert_eq!(next, dir.join("Sample - Trailer (106).mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_refuses_height_that_overflows_u32() {
+        let dir = scratch("height-overflow");
+        write_disc(&dir, 3, 1, ("SAMPLE", &["MAIN FEATURE", "TRAILER"]));
+        let out = dir.join("out");
+        for bad_height in [4_294_968_016u64, u64::from(u32::MAX) + 1] {
+            let err = operation(&json!({
+                "action": "export",
+                "source": dir,
+                "output": out,
+                "movie": "Sample",
+                "height": bad_height,
+                "titles": [2],
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("height") && err.contains(&bad_height.to_string()),
+                "overflow height {bad_height} should be refused clearly, got: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_disc_cleans_per_title_scratch_on_failure() {
+        let dir = scratch("title-scratch-cleanup");
+        write_disc(&dir, 3, 1, ("SAMPLE", &["MAIN FEATURE", "TRAILER"]));
+        let scan = scan_disc(&dir, None).unwrap();
+        let options = ExportOptions {
+            movie: "Sample".into(),
+            folder: String::new(),
+            name_template: DEFAULT_NAME_TEMPLATE.into(),
+            container: "mp4".into(),
+            height: 0,
+            replace: false,
+            titles: vec![2],
+        };
+        let scratch_dir = scratch("title-scratch-root");
+        let err = export_disc(
+            &dir,
+            &scratch_dir.join("out"),
+            &scratch_dir,
+            &scan,
+            &options,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("No bonus extra could be exported"), "{err}");
+        assert!(
+            !scratch_dir.join("title-2").exists(),
+            "per-title scratch directory was left behind on failure"
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&scratch_dir);
     }
