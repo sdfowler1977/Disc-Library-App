@@ -235,6 +235,9 @@ pub struct Soundtrack {
     /// Significant bits of integer PCM at decode, retained through retiming.
     pub source_pcm_bits: Option<u16>,
     pub channels: usize,
+    /// Optional explicit WAVEFORMATEXTENSIBLE speaker channel mask (`dwChannelMask`).
+    /// When set, WAV writers serialize this mask instead of inferring one from channel count.
+    pub channel_mask: Option<u32>,
     pub samples: Vec<f32>,
     pub language: [u8; 3],
     pub name: String,
@@ -246,6 +249,7 @@ impl Soundtrack {
             sample_rate: sample_rate.max(1),
             source_pcm_bits: None,
             channels: channels.max(1),
+            channel_mask: None,
             samples,
             language: *b"und",
             name: "Sound".into(),
@@ -1901,7 +1905,7 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
     if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
-    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
     let mut sound: Option<Vec<u8>> = None;
     let mut ds64_data_size: Option<u64> = None;
     loop {
@@ -1937,9 +1941,11 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
             let _ = reader.read_exact(&mut pad);
         }
     }
-    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
-    decode_samples(&body, channels, rate, bits, code)
+    let mut track = decode_samples(&body, channels, rate, bits, code)?;
+    track.channel_mask = mask;
+    Ok(track)
 }
 
 /// Stream at most `max_frames` frames from a WAV file without reading the full
@@ -1960,7 +1966,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
-    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
     let mut data_span: Option<(u64, u64)> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -2003,7 +2009,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
             break;
         }
     }
-    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let (data_offset, data_size) = data_span.ok_or("The wave file carries no sound")?;
     if channels == 0 {
         return Err("The wave file carries no channels".into());
@@ -2035,7 +2041,9 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
         decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
         remaining -= take_frames;
     }
-    Ok((Soundtrack::new(rate, channels, samples), bytes_read))
+    let mut track = Soundtrack::new(rate, channels, samples);
+    track.channel_mask = mask;
+    Ok((track, bytes_read))
 }
 
 fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
@@ -2110,7 +2118,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
+fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }
@@ -2118,12 +2126,23 @@ fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
     let channels = u16::from_le_bytes([body[2], body[3]]) as usize;
     let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
     let bits = u16::from_le_bytes([body[14], body[15]]);
+    let mask = if body.len() >= 24 {
+        let cb_size = u16::from_le_bytes([body[16], body[17]]);
+        if cb_size >= 22 {
+            let raw = u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
+            (raw != 0).then_some(raw)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // An extended header names the real encoding inside the extension.
     if code == 0xfffe && body.len() >= 26 {
         let inner = u16::from_le_bytes([body[24], body[25]]);
-        return Ok((inner, channels, rate, bits));
+        return Ok((inner, channels, rate, bits, mask));
     }
-    Ok((code, channels, rate, bits))
+    Ok((code, channels, rate, bits, mask))
 }
 
 /// Turn the bytes of a wave file into samples.
@@ -2217,7 +2236,10 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     if extended {
         out.extend_from_slice(&22u16.to_le_bytes());
         out.extend_from_slice(&format.bits().to_le_bytes());
-        out.extend_from_slice(&channel_mask(track.channels).to_le_bytes());
+        let mask = track
+            .channel_mask
+            .unwrap_or_else(|| channel_mask(track.channels));
+        out.extend_from_slice(&mask.to_le_bytes());
         let mut subformat = [0u8; 16];
         subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
         subformat[6] = 0x10;
