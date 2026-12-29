@@ -1702,6 +1702,11 @@ pub fn start_outputs(
     let settings = settings.clone();
     let name = name.to_string();
     let (ready, startup) = std::sync::mpsc::sync_channel::<()>(1);
+    // Startup can return while the worker is still opening sources. Publish
+    // its monitor first so status and threshold changes address this capture
+    // immediately. The worker owns cleanup even if initialization fails.
+    let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
+    let perf = crate::capture_performance::PerformanceSession::from_registry(&registry, budget_ms);
     let worker = thread::spawn(move || {
         run(
             &settings,
@@ -1716,6 +1721,7 @@ pub fn start_outputs(
             ready,
             registry,
             inputs,
+            perf,
         )
     });
     // Guided live launches start asynchronously ("state": "starting") so
@@ -1820,6 +1826,7 @@ fn run(
     ready: std::sync::mpsc::SyncSender<()>,
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
+    mut perf: Option<crate::capture_performance::PerformanceSession>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -2668,11 +2675,6 @@ fn run(
         auto_chapter_markers,
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
-    let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
-    let mut perf = match runtime_reg.as_ref() {
-        Some(reg) => crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms),
-        None => crate::capture_performance::PerformanceSession::start(budget_ms),
-    };
     let mut step_iters = 0u64;
     let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {

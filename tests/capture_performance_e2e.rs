@@ -858,6 +858,11 @@ fn the_served_capture_records_frames_and_a_summary_over_rpc() {
     );
 
     start_media_scene(&server, &data, "perf-proof");
+    // A slow source can still be initializing when capture_start returns.
+    // The first request must already address this recording, without a retry.
+    let initial = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
+    assert_eq!(initial["source"], "live");
+    assert_eq!(initial["active"], true);
     // A scoped refusal during recording must leave the same capture running.
     let refusal = rpc_err(
         &server,
@@ -867,13 +872,14 @@ fn the_served_capture_records_frames_and_a_summary_over_rpc() {
         }),
     );
     assert!(refusal.contains("window_frames"), "{refusal}");
-    rpc_ok(
+    let updated = rpc_ok(
         &server,
         "capture_performance",
         json!({
             "action": "thresholds", "window_frames": 1, "encoder_ms_warn": 0.0
         }),
     );
+    assert_eq!(updated["active"], true);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let live = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
