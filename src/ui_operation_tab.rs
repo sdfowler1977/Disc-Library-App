@@ -1004,11 +1004,6 @@ fn format_parallel_disc_intake_lines(response: &OperationValue) -> Vec<String> {
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("");
             let drive = item["drive_id"].as_str().unwrap_or("?");
-            let label = if title.is_empty() {
-                drive.to_owned()
-            } else {
-                format!("{title} ({drive})")
-            };
             let phase = item["phase"].as_str().unwrap_or("?");
             let output = item["output"]
                 .as_str()
@@ -1017,10 +1012,15 @@ fn format_parallel_disc_intake_lines(response: &OperationValue) -> Vec<String> {
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("");
-            match output {
-                Some(path) => push_wrapped(&mut lines, format!("{label}  ·  {phase}  ·  {path}")),
-                None => push_wrapped(&mut lines, format!("{label}  ·  {phase}  ·  {message}")),
-            }
+            let outcome = output.unwrap_or(message);
+            // The status stays beside the title so a long source path wraps
+            // onto its own line instead of separating a disc from its result.
+            let receipt = if title.is_empty() {
+                format!("{drive}  ·  {phase}  ·  {outcome}")
+            } else {
+                format!("{title}  ·  {phase}  ·  {drive}  ·  {outcome}")
+            };
+            push_wrapped(&mut lines, receipt);
         }
         return lines;
     }
