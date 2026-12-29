@@ -866,6 +866,7 @@ fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
         "speech_boost" => return speech_boost_operation(x),
         "audio_ducking" => return audio_ducking_operation(x),
         "live_voice_chain" => return live_voice_chain_operation(x),
+        "frame_interpolation" => return frame_interpolation_operation(x),
         _ => {}
     }
     if matches!(
@@ -2679,6 +2680,52 @@ fn restore_track(input: &Soundtrack, options: &Value) -> Result<(Soundtrack, Val
         "noise_floor_db":report.noise_floor_db,"sibilance_frames":report.sibilance_frames,"sibilance_reduction_db":report.sibilance_reduction_db,
         "level_in_db":report.level_in_db,"level_out_db":report.level_out_db,"gain_db":report.gain_db,"settings":settings_detail}),
     ))
+}
+
+/// Frame interpolation writes the target rate with the shared motion engine.
+/// The engine keeps the source timing, so the pictures carry the audio with
+/// them. The receipt keeps the media-operation shape; the frames the
+/// operator gained travel with the execution telemetry.
+fn frame_interpolation_operation(x: &Value) -> Result<Value, String> {
+    let fields = x.as_object().ok_or("Expected a JSON object")?;
+    let planned = crate::frame_interpolation::plan_request(fields)?;
+    let source = planned
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or("Missing source")?
+        .to_owned();
+    let threshold = crate::frame_interpolation::scene_cut_threshold(fields);
+    let workers = crate::frame_interpolation::requested_workers(fields);
+    let mut result = remap::execute_video(&Value::Object(planned))?;
+    let header = crate::footage::probe_precision_header(Path::new(&source))?;
+    if let Some(map) = result.as_object_mut() {
+        let output_frames = map.get("video_frames").and_then(Value::as_u64).unwrap_or(0);
+        let source_frames = header.frame_count as u64;
+        let timing = map
+            .get("execution")
+            .and_then(|execution| execution.get("timing"));
+        let target_fps_num = timing
+            .and_then(|timing| timing.get("nominal_fps_num"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let target_fps_den = timing
+            .and_then(|timing| timing.get("nominal_fps_den"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let detail = json!({
+            "method": "bidirectional_motion",
+            "source_frames": source_frames,
+            "generated_frames": output_frames.saturating_sub(source_frames),
+            "scene_cut_threshold": threshold,
+            "requested_workers": workers,
+            "target_fps_num": target_fps_num,
+            "target_fps_den": target_fps_den,
+        });
+        if let Some(execution) = map.get_mut("execution").and_then(Value::as_object_mut) {
+            execution.insert("frame_interpolation".into(), detail);
+        }
+    }
+    Ok(result)
 }
 
 fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
