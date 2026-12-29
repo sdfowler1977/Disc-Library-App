@@ -32552,9 +32552,9 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
 
-        // Saved defaults accept tuning fields (including uncapped audio_bitrate_kbps)
-        // and refuse request-owned fields or invalid zero audio_bitrate_kbps.
-        app.action(r#"cfg:set:rolling_shutter:{"correction_strength":1.25,"workers":1,"analysis_height":32,"audio_bitrate_kbps":640}"#)
+        // Saved defaults accept tuning fields (including uncapped audio_bitrate_kbps
+        // and shear_sample_rows) and refuse request-owned fields or invalid counts.
+        app.action(r#"cfg:set:rolling_shutter:{"correction_strength":1.25,"workers":1,"shear_sample_rows":12,"analysis_height":32,"audio_bitrate_kbps":640}"#)
             .unwrap();
         assert!(
             app.action(r#"cfg:set:rolling_shutter:{"output":"nope.mp4"}"#)
@@ -32562,6 +32562,10 @@ mod operation_tests {
         );
         assert!(
             app.action(r#"cfg:set:rolling_shutter:{"audio_bitrate_kbps":0}"#)
+                .is_err()
+        );
+        assert!(
+            app.action(r#"cfg:set:rolling_shutter:{"shear_sample_rows":1}"#)
                 .is_err()
         );
 
@@ -32581,9 +32585,10 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:action:analyze"));
         assert!(app.hits.iter().any(|h| h.action == "op:action:preview"));
 
-        // Second field page exposes audio_bitrate_kbps on the Operations UI.
+        // Second field page exposes shear_sample_rows and audio_bitrate_kbps on the Operations UI.
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:shear_sample_rows"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:audio_bitrate_kbps"));
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
@@ -32602,13 +32607,16 @@ mod operation_tests {
         assert_eq!(response["action"], "analyze");
         assert_eq!(response["frames"], 4);
         assert_eq!(response["correction_strength"], 1.25);
+        assert_eq!(response["shear_sample_rows"], 12);
         assert_eq!(response["audio_bitrate_kbps"], 640);
 
-        // Explicit UI audio_bitrate_kbps below the old 96 kbps clamp overrides the default.
+        // Explicit UI audio_bitrate_kbps and shear_sample_rows override saved defaults.
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:audio_bitrate_kbps").unwrap();
         app.input("64");
+        app.action("op:field:shear_sample_rows").unwrap();
+        app.input("48");
         execute(&mut app, &mut canvas);
         let custom_audio = app
             .operation
@@ -32616,6 +32624,8 @@ mod operation_tests {
             .as_ref()
             .expect(&app.operation.result);
         assert_eq!(custom_audio["audio_bitrate_kbps"], 64);
+        assert_eq!(custom_audio["shear_sample_rows"], 48);
+        assert_eq!(custom_audio["effective_shear_sample_rows"], 48);
 
         // Scoped failure (out-of-range preview frame) fails locally without
         // disabling subsequent operations.
@@ -32641,6 +32651,7 @@ mod operation_tests {
         assert_eq!(recovered["operation"], "rolling_shutter");
         assert_eq!(recovered["frames"], 4);
         assert_eq!(recovered["audio_bitrate_kbps"], 64);
+        assert_eq!(recovered["shear_sample_rows"], 48);
     }
 
     #[test]

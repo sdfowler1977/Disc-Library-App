@@ -220,6 +220,7 @@ fn properties(name: &str, props: &mut Value) {
         }
         "rolling_shutter" => {
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
         }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line

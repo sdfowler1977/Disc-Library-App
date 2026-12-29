@@ -1670,3 +1670,223 @@ fn audio_bitrate_kbps_is_exposed_across_cli_settings_and_mcp_without_clamp() {
     assert_eq!(mcp_ok["isError"], json!(false), "{mcp_ok}");
     assert_eq!(mcp_ok["structuredContent"]["audio_bitrate_kbps"], json!(640));
 }
+
+/// Builds a real 64x64 10-bit HEVC MP4 whose top/bottom 4 border rows are
+/// uniform flat gray while interior rows carry a crisp sheared bar, so
+/// changing `shear_sample_rows` produces a real measurable change on disk.
+fn bordered_sheared_hevc10_clip(path: &Path, width: usize, height: usize, frames: usize, shear: i32) {
+    let color = ColorMetadata::bt709();
+    let mut encoder = HevcPrecisionIntraEncoder::with_rate_control(
+        width,
+        height,
+        (FPS as u32, 1),
+        10,
+        ChromaSubsampling::Yuv420,
+        color,
+        8_000,
+        None,
+        RateControlMode::Lossless,
+    )
+    .expect("initialize 10-bit HEVC encoder");
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        FPS as u32,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create bordered 10-bit HEVC MP4 writer");
+    writer.set_picture_rate(FPS as u32, 1).unwrap();
+    writer.set_color_info(
+        color.primaries,
+        color.transfer_characteristics,
+        color.matrix_coefficients,
+        color.full_range,
+    );
+    writer.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+
+    let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+    let cb = vec![512u16; (cw * ch) as usize];
+    let cr = vec![512u16; (cw * ch) as usize];
+    let denom = (height - 1) as f64;
+    for frame in 0..frames {
+        let mut y = vec![128u16; width * height];
+        for row in 4..(height - 4) {
+            let shift = (shear as f64) * (row as f64 / denom) + frame as f64;
+            let bar_center = width as f64 * 0.42 + shift;
+            for col in 0..width {
+                y[row * width + col] = if (col as f64 - bar_center).abs() <= 6.0 {
+                    901
+                } else {
+                    121
+                };
+            }
+        }
+        let pic = YuvPicture::new(
+            width as u32,
+            height as u32,
+            10,
+            ChromaSubsampling::Yuv420,
+            color,
+            y,
+            cb.clone(),
+            cr.clone(),
+            None,
+        )
+        .expect("build bordered 10-bit YuvPicture");
+        let (sample, _) = encoder
+            .encode_idr_hvcc_rc(&pic)
+            .expect("encode bordered 10-bit HEVC picture");
+        writer
+            .write_video_sample(&sample, true)
+            .expect("write bordered 10-bit HEVC video sample");
+    }
+    writer.finish().expect("finish bordered 10-bit HEVC MP4");
+    assert!(path.is_file());
+}
+
+/// Regression E2E test: `shear_sample_rows` defaults to 24, is runtime-configurable
+/// through CLI, saved settings, and MCP without an artificial upper cap, drives
+/// real scanline sampling, and rejects invalid values (< 2) as scoped errors.
+#[test]
+fn shear_sample_rows_is_exposed_across_cli_settings_and_mcp_without_clamp() {
+    let home = scratch_dir("shear-sample-rows-e2e");
+    let source = home.join("bordered-shear.mp4");
+    bordered_sheared_hevc10_clip(&source, 64, 64, 2, 10);
+
+    // 1. Default 24 via CLI.
+    let rep_default = operation(
+        &home,
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_default["shear_sample_rows"], json!(24));
+    assert_eq!(rep_default["effective_shear_sample_rows"], json!(24));
+    let default_shear = rep_default["measurement"]["input_shear_pixels"].as_f64().unwrap();
+    assert!(
+        default_shear > 6.0,
+        "default 24 sample rows must detect interior shear: {default_shear}"
+    );
+
+    // 2. Explicit 2 via CLI hits only the flat border rows (0 and 63).
+    let rep_coarse = operation(
+        &home,
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 2,
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_coarse["shear_sample_rows"], json!(2));
+    assert_eq!(rep_coarse["effective_shear_sample_rows"], json!(2));
+    let coarse_shear = rep_coarse["measurement"]["input_shear_pixels"].as_f64().unwrap();
+    assert!(
+        coarse_shear < 1.0,
+        "shear_sample_rows=2 should sample only flat border rows: {coarse_shear}"
+    );
+
+    // 3. Saved operation default persists shear_sample_rows without artificial upper cap.
+    settings_set(&home, r#"rolling_shutter={"shear_sample_rows":512}"#);
+    let rep_saved = operation(
+        &home,
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_saved["shear_sample_rows"], json!(512));
+    assert_eq!(rep_saved["effective_shear_sample_rows"], json!(64));
+    let saved_shear = rep_saved["measurement"]["input_shear_pixels"].as_f64().unwrap();
+    assert!(
+        saved_shear > 6.0,
+        "saved shear_sample_rows=512 must detect interior shear: {saved_shear}"
+    );
+
+    // 4. Invalid shear_sample_rows (< 2) fails cleanly via CLI.
+    for invalid in [0, 1] {
+        let cli_err = operation_raw(
+            &home,
+            &[],
+            &json!({
+                "action": "analyze",
+                "source": source.to_string_lossy(),
+                "shear_sample_rows": invalid,
+            }),
+        );
+        assert!(
+            !cli_err.status.success(),
+            "shear_sample_rows={invalid} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&cli_err.stderr);
+        assert!(
+            stderr.contains("shear_sample_rows")
+                && (stderr.contains("out of range") || stderr.contains("at least 2")),
+            "expected scoped range error for shear_sample_rows={invalid}, got: {stderr}"
+        );
+    }
+
+    // 5. MCP tools/list exposes shear_sample_rows with minimum 2 and no artificial cap;
+    //    MCP tools/call rejects 1 and succeeds with an explicit runtime value.
+    let server = ServeHarness::start(&home);
+    let listed = server.raw_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let rs_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == json!("rolling_shutter"))
+        .expect("rolling_shutter listed in MCP tools/list");
+    let rows_schema = &rs_tool["inputSchema"]["properties"]["shear_sample_rows"];
+    assert_eq!(rows_schema["type"], json!("integer"), "{rows_schema}");
+    assert_eq!(rows_schema["minimum"], json!(2), "{rows_schema}");
+    assert!(
+        rows_schema["maximum"].as_u64().map_or(true, |m| m > 1024),
+        "shear_sample_rows schema must not carry an artificial cap: {rows_schema}"
+    );
+
+    let mcp_invalid = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 1,
+        }),
+    );
+    assert_eq!(mcp_invalid["isError"], json!(true), "{mcp_invalid}");
+
+    let mcp_ok = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 48,
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(mcp_ok["isError"], json!(false), "{mcp_ok}");
+    assert_eq!(mcp_ok["structuredContent"]["shear_sample_rows"], json!(48));
+    assert_eq!(
+        mcp_ok["structuredContent"]["effective_shear_sample_rows"],
+        json!(48)
+    );
+    assert!(
+        mcp_ok["structuredContent"]["measurement"]["input_shear_pixels"]
+            .as_f64()
+            .unwrap()
+            > 6.0
+    );
+}

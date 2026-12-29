@@ -64,8 +64,9 @@ pub const DEFAULT_CORRECTION_STRENGTH: f64 = 1.0;
 pub const DEFAULT_WOBBLE_STRENGTH: f64 = 0.5;
 /// The default optical-flow refinement pass count.
 pub const DEFAULT_REFINEMENTS: u32 = 4;
-/// The number of scanlines sampled for the within-picture shear measurement.
-const SHEAR_SAMPLE_ROWS: usize = 24;
+/// The default number of scanlines sampled for the within-picture shear
+/// measurement.
+pub const DEFAULT_SHEAR_SAMPLE_ROWS: usize = 24;
 /// The default height the motion estimator works at in Standard/Performance
 /// mode unless the operator fixes one or YOLO mode lifts it.
 const AUTO_ANALYSIS_HEIGHT: usize = 160;
@@ -104,6 +105,8 @@ pub struct Settings {
     /// The search radius the motion and shear estimates measure over; zero
     /// derives it from the picture.
     pub search_radius: u32,
+    /// How many scanlines to sample for the within-picture shear measurement.
+    pub shear_sample_rows: usize,
     /// The height the motion estimator works at; zero derives it from the
     /// picture (or uses full height in YOLO mode).
     pub analysis_height: usize,
@@ -138,6 +141,7 @@ impl Default for Settings {
             exposure_ms: 0.0,
             smoothing_window: 0,
             search_radius: 0,
+            shear_sample_rows: DEFAULT_SHEAR_SAMPLE_ROWS,
             analysis_height: 0,
             refinements: DEFAULT_REFINEMENTS,
             border: "reflect".into(),
@@ -269,6 +273,11 @@ fn read_settings(input: &Value) -> R<Settings> {
     settings.exposure_ms = number_of(input, "exposure_ms")?.unwrap_or(0.0).max(0.0);
     settings.smoothing_window = count_of_usize(input, "smoothing_window")?.unwrap_or(0);
     settings.search_radius = count_of_u32(input, "search_radius")?.unwrap_or(0);
+    settings.shear_sample_rows = match count_of_usize(input, "shear_sample_rows")? {
+        None => DEFAULT_SHEAR_SAMPLE_ROWS,
+        Some(value) if value < 2 => return Err("shear_sample_rows must be at least 2".into()),
+        Some(value) => value,
+    };
     settings.analysis_height = count_of_usize(input, "analysis_height")?.unwrap_or(0);
     settings.refinements = match count_of_u32(input, "refinements")? {
         None => DEFAULT_REFINEMENTS,
@@ -483,15 +492,13 @@ fn validate_output_paths(settings: &Settings) -> R<()> {
 // Mode-aware resolution & pre-decode memory accounting (R4, R16)
 // ---------------------------------------------------------------------------
 
-fn resolve_workers(workers: usize, pictures: usize, mode: ResourceMode) -> usize {
+fn resolve_workers(workers: usize, pictures: usize, _mode: ResourceMode) -> usize {
     let machine = host_cpu_cores();
     let work_items = pictures.max(1);
     if workers == 0 {
         machine.min(work_items).max(1)
-    } else if mode.is_yolo() {
-        workers.min(work_items).max(1)
     } else {
-        workers.min(machine).min(work_items).max(1)
+        workers.min(work_items).max(1)
     }
 }
 
@@ -1092,6 +1099,7 @@ fn measure_shear(
     search: i32,
     reference_row: usize,
     explicit_search: bool,
+    shear_sample_rows: usize,
 ) -> ShearMeasurement {
     let height = height.max(1);
     let mid = height / 2;
@@ -1102,7 +1110,7 @@ fn measure_shear(
         (width / 2).max(4).min(width)
     };
 
-    let samples = height.min(SHEAR_SAMPLE_ROWS).max(2);
+    let samples = height.min(shear_sample_rows.max(2)).max(2);
     let step = if height > samples {
         (height - 1) as f64 / (samples - 1) as f64
     } else {
@@ -1221,6 +1229,9 @@ fn measure_pair(
     }
     let global_horizontal = median(&mut horizontal) * scale as f64;
     let global_vertical = median(&mut vertical) * scale as f64;
+    if !global_horizontal.is_finite() || !global_vertical.is_finite() {
+        return Err("Optical-flow motion estimation produced a non-finite shift".into());
+    }
     Ok(PairMotion {
         horizontal: global_horizontal,
         vertical: global_vertical,
@@ -1504,13 +1515,15 @@ fn plan_clip(
             search,
             reference_row,
             settings.search_radius > 0,
+            settings.shear_sample_rows,
         )
     });
 
     // Pass one, part B: the motion of every picture pair, through the shipped
-    // optical-flow estimator.
+    // optical-flow estimator. Propagate estimator errors as scoped failures
+    // rather than substituting fabricated zero motion.
     let pair_count = frame_count.saturating_sub(1);
-    let motions: Vec<PairMotion> = parallel_map(pair_count, workers, |index| {
+    let motion_results: Vec<R<PairMotion>> = parallel_map(pair_count, workers, |index| {
         measure_pair(
             &frames[index],
             &frames[index + 1],
@@ -1519,11 +1532,17 @@ fn plan_clip(
             settings.search_radius,
             settings.refinements,
         )
-        .unwrap_or(PairMotion {
-            horizontal: 0.0,
-            vertical: 0.0,
+        .map_err(|err| {
+            format!(
+                "Motion estimation failed for picture pair {index}->{}: {err}",
+                index + 1
+            )
         })
     });
+    let mut motions = Vec::with_capacity(motion_results.len());
+    for item in motion_results {
+        motions.push(item?);
+    }
 
     // The temporal smoothing window for the wobble measurement.
     let smoothing = effective_smoothing_window(settings, frame_count, mode);
@@ -2135,6 +2154,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 search,
                 shears[index].reference_row,
                 explicit_search,
+                settings.shear_sample_rows,
             );
             let report = measurement_report(
                 &settings,
@@ -2218,6 +2238,7 @@ pub fn operation(input: &Value) -> R<Value> {
                     search,
                     height / 2,
                     explicit_search,
+                    settings.shear_sample_rows,
                 )
                 .total
                 .abs();
@@ -2450,6 +2471,8 @@ fn measurement_report(
         "readout_ms": readout_ms,
         "search_radius": settings.search_radius,
         "effective_search_radius": effective_search_radius,
+        "shear_sample_rows": settings.shear_sample_rows,
+        "effective_shear_sample_rows": height.min(settings.shear_sample_rows.max(2)).max(1),
         "refinements": settings.refinements,
         "analysis_height": settings.analysis_height,
         "effective_analysis_height": effective_analysis_height,
@@ -2483,7 +2506,7 @@ fn measurement_report(
 }
 
 /// The fields a saved rolling-shutter default may carry.
-pub const SAVED_DEFAULT_FIELDS: [&str; 13] = [
+pub const SAVED_DEFAULT_FIELDS: [&str; 14] = [
     "correction_strength",
     "wobble_strength",
     "scan_direction",
@@ -2491,6 +2514,7 @@ pub const SAVED_DEFAULT_FIELDS: [&str; 13] = [
     "exposure_ms",
     "smoothing_window",
     "search_radius",
+    "shear_sample_rows",
     "analysis_height",
     "refinements",
     "border",
@@ -3876,5 +3900,230 @@ mod tests {
             "got: {err_overflow}"
         );
         assert!(!out_overflow.exists());
+    }
+
+    #[test]
+    fn plan_clip_returns_scoped_error_when_motion_estimation_fails() {
+        let color = ColorMetadata::bt709();
+        let make_yuv = |w: u32, h: u32, bar_offset: isize| -> PrecisionFrame {
+            let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(w, h);
+            let mut y = vec![128u16; (w * h) as usize];
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    let center = (w as isize / 2) + bar_offset;
+                    if (col as isize - center).abs() <= 4 {
+                        y[row * w as usize + col] = 900;
+                    }
+                }
+            }
+            let cb = vec![512u16; (cw * ch) as usize];
+            let cr = vec![512u16; (cw * ch) as usize];
+            PrecisionFrame::Yuv(
+                YuvPicture::new(
+                    w,
+                    h,
+                    10,
+                    ChromaSubsampling::Yuv420,
+                    color,
+                    y,
+                    cb,
+                    cr,
+                    None,
+                )
+                .expect("build test YuvPicture"),
+            )
+        };
+
+        let settings = Settings {
+            action: "analyze".into(),
+            analysis_height: 64,
+            workers: 1,
+            ..Settings::default()
+        };
+
+        // Mismatched frame dimensions (32x32 followed by 64x64) make `measure_pair`
+        // fail in `time_remap::estimate_motion`. `plan_clip` must propagate that
+        // failure as a scoped error rather than substituting zero motion.
+        let mismatched = vec![make_yuv(32, 32, 0), make_yuv(64, 64, 0)];
+        let err = plan_clip(&mismatched, 32, 32, (25, 1), &settings, ResourceMode::Standard)
+            .expect_err("motion estimation failure must return a scoped error, not zero motion");
+        assert!(
+            err.contains("Motion estimation failed") && err.contains("0->1"),
+            "expected scoped pair motion error, got: {err}"
+        );
+        assert!(
+            err.contains("not the same size"),
+            "expected underlying estimator error cause, got: {err}"
+        );
+
+        // Matching frames with a real horizontal pan succeed and report nonzero motion.
+        let matching = vec![make_yuv(32, 32, 0), make_yuv(32, 32, 4)];
+        let (shears, motions, corrections) =
+            plan_clip(&matching, 32, 32, (25, 1), &settings, ResourceMode::Standard)
+                .expect("matching frames plan cleanly");
+        assert_eq!(shears.len(), 2);
+        assert_eq!(motions.len(), 1);
+        assert_eq!(corrections.len(), 2);
+        assert!(
+            motions[0].horizontal.abs() > 1.0,
+            "expected measured horizontal pan motion, got {:?}",
+            motions[0]
+        );
+    }
+
+    #[test]
+    fn shear_sample_rows_is_runtime_configurable_uncapped_and_affects_measurement() {
+        let _guard = BudgetTestGuard::lock();
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Uncapped,
+            reserve: None,
+        });
+
+        assert_eq!(Settings::default().shear_sample_rows, DEFAULT_SHEAR_SAMPLE_ROWS);
+        assert_eq!(DEFAULT_SHEAR_SAMPLE_ROWS, 24);
+        assert!(SAVED_DEFAULT_FIELDS.contains(&"shear_sample_rows"));
+
+        // Explicit user-requested worker counts are honored without clamping to CPU count.
+        let requested_workers = host_cpu_cores() + 4;
+        assert_eq!(
+            resolve_workers(requested_workers, requested_workers + 10, ResourceMode::Standard),
+            requested_workers
+        );
+
+        // Saved defaults accept arbitrary sample counts >= 2 without an upper cap
+        // and refuse invalid values (< 2, negative, fractional, non-numeric).
+        for valid in [2usize, 4, 24, 128, 1024] {
+            validate_defaults(&json!({"shear_sample_rows": valid}))
+                .unwrap_or_else(|e| panic!("expected shear_sample_rows={valid} to validate: {e}"));
+        }
+        for invalid in [json!(0), json!(1), json!(-4), json!(12.5), json!("many")] {
+            assert!(
+                validate_defaults(&json!({"shear_sample_rows": invalid})).is_err(),
+                "expected invalid shear_sample_rows={invalid} to fail"
+            );
+        }
+
+        let err_one = validate_request(&json!({
+            "action": "analyze",
+            "source": "clip.mp4",
+            "shear_sample_rows": 1,
+        }))
+        .expect_err("shear_sample_rows=1 must fail");
+        assert!(err_one.contains("at least 2"), "got: {err_one}");
+
+        let uncapped_req = validate_request(&json!({
+            "action": "analyze",
+            "source": "clip.mp4",
+            "shear_sample_rows": 1024,
+        }))
+        .expect("large shear_sample_rows must be accepted without cap");
+        assert_eq!(uncapped_req.settings.shear_sample_rows, 1024);
+
+        // Build a real 64x64 10-bit HEVC MP4 whose top/bottom 4 border rows are
+        // uniform flat gray while interior rows carry a crisp sheared bar.
+        // Sampling only 2 rows hits only the flat border rows (0 and 63) against
+        // mid (32), yielding ~0 shear; sampling 48 or 1024 rows hits interior
+        // rows and recovers the full shear.
+        let dir = test_dir("shear-sample-rows");
+        let source = dir.join("bordered_shear.mp4");
+        let width = 64usize;
+        let height = 64usize;
+        let color = ColorMetadata::bt709();
+        let mut enc = HevcPrecisionIntraEncoder::with_rate_control(
+            width,
+            height,
+            (25, 1),
+            10,
+            ChromaSubsampling::Yuv420,
+            color,
+            8_000,
+            None,
+            RateControlMode::Lossless,
+        )
+        .expect("init 10-bit HEVC encoder");
+        let mut writer =
+            Mp4Writer::create(&source, width as u32, height as u32, 25, &MediaTags::default(), &[])
+                .expect("create mp4 writer");
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_color_info(
+            color.primaries,
+            color.transfer_characteristics,
+            color.matrix_coefficients,
+            color.full_range,
+        );
+        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+        let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+        let denom = (height - 1) as f64;
+        for f in 0..2usize {
+            let mut y_plane = vec![128u16; width * height];
+            for y in 4..(height - 4) {
+                let shift = 10.0 * (y as f64 / denom) + f as f64;
+                let bar_center = width as f64 * 0.42 + shift;
+                for x in 0..width {
+                    y_plane[y * width + x] = if (x as f64 - bar_center).abs() <= 6.0 {
+                        883u16
+                    } else {
+                        101u16
+                    };
+                }
+            }
+            let yuv = YuvPicture::new(
+                width as u32,
+                height as u32,
+                10,
+                ChromaSubsampling::Yuv420,
+                color,
+                y_plane,
+                vec![512u16; (cw * ch) as usize],
+                vec![512u16; (cw * ch) as usize],
+                None,
+            )
+            .expect("build bordered YuvPicture");
+            let (sample, _) = enc.encode_idr_hvcc_rc(&yuv).expect("encode HEVC");
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().expect("finish bordered MP4");
+
+        let coarse = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 2,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("analyze with shear_sample_rows=2 succeeds");
+        assert_eq!(coarse["shear_sample_rows"], json!(2));
+        assert_eq!(coarse["effective_shear_sample_rows"], json!(2));
+        let coarse_shear = coarse["measurement"]["input_shear_pixels"].as_f64().unwrap();
+
+        let dense = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 48,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("analyze with shear_sample_rows=48 succeeds");
+        assert_eq!(dense["shear_sample_rows"], json!(48));
+        assert_eq!(dense["effective_shear_sample_rows"], json!(48));
+        let dense_shear = dense["measurement"]["input_shear_pixels"].as_f64().unwrap();
+
+        let uncapped = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "shear_sample_rows": 1024,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("analyze with uncapped shear_sample_rows=1024 succeeds");
+        assert_eq!(uncapped["shear_sample_rows"], json!(1024));
+        assert_eq!(uncapped["effective_shear_sample_rows"], json!(height));
+        let uncapped_shear = uncapped["measurement"]["input_shear_pixels"].as_f64().unwrap();
+
+        assert!(
+            coarse_shear < 1.0 && dense_shear > 6.0 && uncapped_shear > 6.0,
+            "expected shear_sample_rows to change real scanline sampling: coarse={coarse_shear}, dense={dense_shear}, uncapped={uncapped_shear}"
+        );
     }
 }
