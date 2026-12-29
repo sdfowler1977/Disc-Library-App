@@ -32,6 +32,24 @@ timestamp and dimensions under `playback`. A headless player reports further
 progress with `update`. For discs the reply contains the live remote report.
 The desktop player continues presenting frames and saving progress itself.
 
+## Capture loudness
+
+Use `settings_get` and `settings_set` with key `audio.source_filters_json`.
+The value is a JSON string containing the complete source map. For example,
+these tool arguments enable microphone normalization.
+
+```json
+{"key":"audio.source_filters_json","value":"{\"mic\":{\"loudness_enabled\":true,\"loudness_target_lufs\":-23,\"loudness_ceiling_dbtp\":-1,\"loudness_response_ms\":400,\"loudness_bypass\":false}}"}
+```
+
+Changes reach a running capture on the next mixer update. Invalid values
+return a tool error and leave the previous map in effect. During capture,
+`studio_status.loudness_meters` maps mixer track numbers to `input_lufs`,
+`output_lufs`, `input_peak_dbtp`, `output_peak_dbtp`, `target_lufs` and
+`bypass`. The corresponding `audio_tracks` entries also expose a `loudness`
+object for listed sources. Absent readings are null. Bypassed sources
+remain metered and report `active` as false.
+
 ## Autopilot
 
 Use **Operations → Autopilot** or `--autopilot status` to inspect filed plans, pending proposals, export records, and measured compute topology. The CLI and served operation take the same JSON arguments. Choose `propose` to review a recipe before filing it. Use the returned `proposal_id` with `accept` to apply edits. Set `execute` to true to export immediately, or use the `execute` action later with the filed subject.

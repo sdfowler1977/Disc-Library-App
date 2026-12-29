@@ -56,7 +56,7 @@ impl Scratch {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/tmp"));
         let path = base
             .join("capture-live-loudness-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
@@ -175,7 +175,10 @@ impl Serve {
     /// The error text of a refused call.
     fn error_text(&self, name: &str, arguments: Value) -> String {
         let result = self.call(name, arguments);
-        assert_eq!(result["isError"], true, "RPC {name} must be refused: {result}");
+        assert_eq!(
+            result["isError"], true,
+            "RPC {name} must be refused: {result}"
+        );
         result["content"]
             .as_array()
             .and_then(|parts| parts.first())
@@ -210,7 +213,7 @@ fn write_tone_mp4(path: &Path, amplitude: f64, seconds: u64) -> PathBuf {
     let width = 64usize;
     let height = 64usize;
     let fps = 25u32;
-    let frames = (SAMPLE_RATE as f64 * seconds as f64 / 25.0) as usize;
+    let frames = (u64::from(fps) * seconds) as usize;
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut video = RealH264Encoder::new(width, height, fps, 256);
     let mut writer = Mp4Writer::create(
@@ -271,6 +274,20 @@ fn write_tone_mp4(path: &Path, amplitude: f64, seconds: u64) -> PathBuf {
 /// soundtrack is decoded and the integrated loudness, true peak and channel
 /// count are read back through the library's own measurement.
 fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path).unwrap();
+    let duration = |video| {
+        let t = tracks
+            .iter()
+            .find(|t| if video { t.is_video() } else { t.is_audio() })
+            .unwrap();
+        t.duration_ticks as f64 / t.timescale as f64
+    };
+    let (picture, sound) = (duration(true), duration(false));
+    // Allow a final video frame and one padded AAC packet at stop.
+    assert!(
+        (picture - sound).abs() <= 0.070,
+        "picture {picture}s, sound {sound}s"
+    );
     let media = aac_dec::decode_mp4_media(path)
         .unwrap_or_else(|e| panic!("decode {}: {e}", path.display()));
     let audio = media.audio.expect("the recording carries a soundtrack");
@@ -281,6 +298,10 @@ fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
         .expect("the decoded samples form a buffer");
     let report = audio_waveform_editor::measure(&buffer).expect("the soundtrack measures");
     assert!(report.frames > 0, "the soundtrack holds frames to measure");
+    eprintln!(
+        "{:?} picture={picture:.3}s audio={sound:.3}s channels={} integrated={:?} LUFS peak={:.2} dBTP",
+        path.file_name().unwrap(), pcm.channels, report.integrated_lufs, report.true_peak_dbfs
+    );
     (report.integrated_lufs, report.true_peak_dbfs, pcm.channels)
 }
 
@@ -288,10 +309,14 @@ fn measure_recording(path: &Path) -> (Option<f64>, f64, usize) {
 /// source, keyed by the source id - the bound file path - exactly as the
 /// command line and the Settings tab would write it.
 fn source_filter_json(media_path: &Path, target_lufs: f64, bypass: bool) -> String {
-    format!(
-        r#"{{"{}":{{"loudness_enabled":true,"loudness_target_lufs":{target_lufs},"loudness_ceiling_dbtp":{CEILING_DBTP},"loudness_response_ms":{RESPONSE_MS},"loudness_bypass":{bypass}}}}}"#,
-        media_path.display()
-    )
+    json!({(media_path.to_string_lossy()): {
+        "loudness_enabled": true,
+        "loudness_target_lufs": target_lufs,
+        "loudness_ceiling_dbtp": CEILING_DBTP,
+        "loudness_response_ms": RESPONSE_MS,
+        "loudness_bypass": bypass
+    }})
+    .to_string()
 }
 
 /// Detach the operating system's audio buses - the microphone and the desktop
@@ -307,7 +332,10 @@ fn isolate_os_audio_buses(server: &Serve) {
         ("audio.desktop_device_2", "Disabled"),
     ] {
         let set = server.call("settings_set", json!({"key": key, "value": value}));
-        assert_eq!(set["isError"], false, "detaching the OS audio bus {key}: {set}");
+        assert_eq!(
+            set["isError"], false,
+            "detaching the OS audio bus {key}: {set}"
+        );
     }
 }
 
@@ -318,7 +346,10 @@ fn poll_loudness_meter(server: &Serve, target: f64, tolerance: f64, timeout: Dur
     let deadline = Instant::now() + timeout;
     loop {
         let status = server.structured("studio_status", json!({}));
-        let tracks = status["audio_tracks"].as_array().cloned().unwrap_or_default();
+        let tracks = status["audio_tracks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for track in &tracks {
             let loudness = &track["loudness"];
             if loudness.is_null() {
@@ -353,7 +384,10 @@ fn poll_loudness_reading(server: &Serve, timeout: Duration) -> Value {
     let mut last = String::from("no status yet");
     loop {
         let status = server.structured("studio_status", json!({}));
-        let tracks = status["audio_tracks"].as_array().cloned().unwrap_or_default();
+        let tracks = status["audio_tracks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for track in &tracks {
             let loudness = &track["loudness"];
             if loudness.is_null() {
@@ -383,7 +417,9 @@ fn bind_media_scene(server: &Serve, scene: &str, media_path: &Path) -> String {
         "source_switch",
         json!({"kind": "media", "id": media_path.to_string_lossy(), "layer": "loudness-source", "scene": scene}),
     );
-    let layers = switched["layers"].as_array().expect("the scene lists its layers");
+    let layers = switched["layers"]
+        .as_array()
+        .expect("the scene lists its layers");
     let bound = layers.iter().any(|layer| {
         layer["kind"] == json!("media")
             && layer["source"] == json!(media_path.to_string_lossy().to_string())
@@ -404,18 +440,25 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     let dir = scratch("normal-success");
     let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
     let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let filters = source_filter_json(&media, TARGET_LUFS, false);
+    let write = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &data)
+        .args([
+            "--settings-set",
+            &format!("audio.source_filters_json={filters}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        write.status.success(),
+        "{}",
+        String::from_utf8_lossy(&write.stderr)
+    );
     let server = Serve::start_in(&data);
     isolate_os_audio_buses(&server);
-
-    // The filter is a runtime setting: the target, the ceiling and the
-    // response are carried through `audio.source_filters_json`, keyed by the
-    // source id, before the capture starts.
-    let filters = source_filter_json(&media, TARGET_LUFS, false);
-    let set = server.call(
-        "settings_set",
-        json!({"key": "audio.source_filters_json", "value": filters}),
-    );
-    assert_eq!(set["isError"], false, "the loudness filter must be accepted: {set}");
+    let read = server.structured("settings_get", json!({"key": "audio.source_filters_json"}));
+    assert_eq!(read["value"], filters);
 
     let scene = bind_media_scene(&server, "loudness-normal", &media);
     let started = server.structured(
@@ -428,18 +471,33 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     // quiet source is measured, and the output holds the target.
     let meter = poll_loudness_meter(&server, TARGET_LUFS, 1.0, Duration::from_secs(15));
     let loudness = &meter["loudness"];
-    let input = loudness["input_lufs"].as_f64().expect("the input loudness is reported");
-    let output = loudness["output_lufs"].as_f64().expect("the output loudness is reported");
-    let input_peak = loudness["input_peak_dbtp"].as_f64().expect("the input peak is reported");
+    assert_eq!(loudness["target_lufs"], TARGET_LUFS);
+    assert_eq!(loudness["active"], true);
+    eprintln!("Live source {loudness}");
+    let input = loudness["input_lufs"]
+        .as_f64()
+        .expect("the input loudness is reported");
+    let output = loudness["output_lufs"]
+        .as_f64()
+        .expect("the output loudness is reported");
+    let input_peak = loudness["input_peak_dbtp"]
+        .as_f64()
+        .expect("the input peak is reported");
     let output_peak = loudness["output_peak_dbtp"]
         .as_f64()
         .expect("the output peak is reported");
-    assert!(input < -27.0, "the source should be quiet, got {input} LUFS");
+    assert!(
+        input < -27.0,
+        "the source should be quiet, got {input} LUFS"
+    );
     assert!(
         (output - TARGET_LUFS).abs() <= 1.0,
         "the output should hold the {TARGET_LUFS} LUFS target, got {output}"
     );
-    assert!(input_peak < -20.0, "the quiet source peak should be low, got {input_peak}");
+    assert!(
+        input_peak < -20.0,
+        "the quiet source peak should be low, got {input_peak}"
+    );
     assert!(
         output_peak < CEILING_DBTP + 1.0,
         "the output peak should stay under the ceiling, got {output_peak}"
@@ -452,13 +510,20 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     let stopped = server.structured("capture_stop", json!({}));
     assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
     let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
-    assert!(recorded.is_file(), "the recording must exist at {}", recorded.display());
+    assert!(
+        recorded.is_file(),
+        "the recording must exist at {}",
+        recorded.display()
+    );
 
     // The recording is real material and it carries the normalized sound:
     // the channel layout survives, the loudness holds the target, and the
     // recording is clearly louder than the quiet source it came from.
     let (recorded_lufs, recorded_peak, recorded_channels) = measure_recording(&recorded);
-    assert_eq!(recorded_channels, CHANNELS, "the stereo layout survives the capture");
+    assert_eq!(
+        recorded_channels, CHANNELS,
+        "the stereo layout survives the capture"
+    );
     let (source_lufs, _, _) = measure_recording(&media);
     let recorded_lufs = recorded_lufs.expect("the recording measures a level");
     let source_lufs = source_lufs.expect("the source measures a level");
@@ -489,18 +554,17 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
     let server = Serve::start_in(&data);
     isolate_os_audio_buses(&server);
 
-    // A target outside the documented range is refused, and the refusal
-    // names the setting that was wrong.
-    let bad = format!(
-        r#"{{"{}":{{"loudness_enabled":true,"loudness_target_lufs":99.0}}}}"#,
-        media.display()
-    );
+    // Positive dBTP exceeds the digital output range.
+    let bad = json!({(media.to_string_lossy()): {
+        "loudness_enabled": true, "loudness_ceiling_dbtp": 1.0
+    }})
+    .to_string();
     let refused = server.error_text(
         "settings_set",
         json!({"key": "audio.source_filters_json", "value": bad}),
     );
     assert!(
-        refused.contains("loudness_target_lufs"),
+        refused.contains("loudness_ceiling_dbtp"),
         "the refusal must name the bad setting, got: {refused}"
     );
 
@@ -520,7 +584,10 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
         "settings_set",
         json!({"key": "audio.source_filters_json", "value": filters}),
     );
-    assert_eq!(set["isError"], false, "the bypass filter must be accepted: {set}");
+    assert_eq!(
+        set["isError"], false,
+        "the bypass filter must be accepted: {set}"
+    );
 
     let scene = bind_media_scene(&server, "loudness-bypass", &media);
     let started = server.structured(
@@ -530,28 +597,68 @@ fn live_loudness_bad_setting_is_refused_without_disturbing_the_capture() {
     assert_eq!(started["running"], json!(true), "capture_start: {started}");
 
     let meter = poll_loudness_reading(&server, Duration::from_secs(15));
+    assert_eq!(meter["loudness"]["bypass"], true);
+    assert_eq!(meter["loudness"]["active"], false);
     let loudness = &meter["loudness"];
-    let input = loudness["input_lufs"].as_f64().expect("the input loudness is reported");
-    let output = loudness["output_lufs"].as_f64().expect("the output loudness is reported");
+    let input = loudness["input_lufs"]
+        .as_f64()
+        .expect("the input loudness is reported");
+    let output = loudness["output_lufs"]
+        .as_f64()
+        .expect("the output loudness is reported");
     assert_eq!(
         input, output,
         "a bypassed filter passes the level through: {input} vs {output}"
     );
-    assert!(input < -27.0, "the source should still be quiet, got {input}");
+    assert!(
+        input < -27.0,
+        "the source should still be quiet, got {input}"
+    );
 
-    std::thread::sleep(Duration::from_millis(
-        (CAPTURE_SECONDS.saturating_sub(2)) * 1000,
-    ));
+    // Update the target during capture. A rejected edit must leave this
+    // live source bypassed at the new target, with the server still usable.
+    let updated = source_filter_json(&media, -18.0, true);
+    server.structured(
+        "settings_set",
+        json!({"key":"audio.source_filters_json","value":updated}),
+    );
+    let rejected = server.error_text(
+        "settings_set",
+        json!({
+            "key":"audio.source_filters_json","value":r#"{"mic":{"loudness_response_ms":-1}}"#
+        }),
+    );
+    assert!(rejected.contains("loudness_response_ms"), "{rejected}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        let source = &status["loudness_meters"]["4"];
+        if source["target_lufs"] == -18.0 {
+            assert_eq!(source["bypass"], true);
+            assert_eq!(source["input_lufs"], source["output_lufs"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "live update missing: {source}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
     let stopped = server.structured("capture_stop", json!({}));
     assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
     let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
-    assert!(recorded.is_file(), "the recording must exist at {}", recorded.display());
+    assert!(
+        recorded.is_file(),
+        "the recording must exist at {}",
+        recorded.display()
+    );
 
     // The recording carries the source at its original level: the failed
     // setting never reached the audio, and the bypass kept it untouched.
     let (recorded_lufs, _, recorded_channels) = measure_recording(&recorded);
     let (source_lufs, _, _) = measure_recording(&media);
-    assert_eq!(recorded_channels, CHANNELS, "the stereo layout survives the capture");
+    assert_eq!(
+        recorded_channels, CHANNELS,
+        "the stereo layout survives the capture"
+    );
     let recorded_lufs = recorded_lufs.expect("the recording measures a level");
     let source_lufs = source_lufs.expect("the source measures a level");
     assert!(

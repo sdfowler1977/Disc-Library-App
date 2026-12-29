@@ -1951,6 +1951,7 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
     // knobs are runtime-configurable with no artificial caps inside them.
     for good_filters in [
         r#"{"desktop":{"loudness_enabled":true}}"#,
+        r#"{"mic":{"loudness_response_ms":30000,"loudness_ceiling_dbtp":-71,"loudness_target_lufs":-100}}"#,
         r#"{"desktop":{"loudness_enabled":true,"loudness_target_lufs":-23.0,"loudness_ceiling_dbtp":-1.0,"loudness_response_ms":400.0,"loudness_bypass":false}}"#,
         r#"{"mic":{"loudness_enabled":true,"loudness_target_lufs":-99.0,"loudness_ceiling_dbtp":-70.0,"loudness_response_ms":0.0}}"#,
         r#"{"track:3":{"loudness_target_lufs":12.0,"loudness_ceiling_dbtp":0.0,"loudness_response_ms":5000.0,"loudness_bypass":true}}"#,
@@ -1969,12 +1970,9 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
         r#"{"desktop":{"loudness_enabled":"yes"}}"#,
         r#"{"desktop":{"loudness_bypass":1}}"#,
         r#"{"desktop":{"loudness_target_lufs":"loud"}}"#,
-        r#"{"desktop":{"loudness_target_lufs":12.5}}"#,
-        r#"{"desktop":{"loudness_target_lufs":-100.0}}"#,
+        r#"{"desktop":{"loudness_target_lufs":1e300}}"#,
         r#"{"desktop":{"loudness_ceiling_dbtp":0.5}}"#,
-        r#"{"desktop":{"loudness_ceiling_dbtp":-71.0}}"#,
         r#"{"desktop":{"loudness_response_ms":-1.0}}"#,
-        r#"{"desktop":{"loudness_response_ms":5001.0}}"#,
         r#"{"desktop":{"loudness_targett_lufs":-23.0}}"#,
         r#"{"desktop":{"loudness":{"target":-23.0}}}"#,
     ] {

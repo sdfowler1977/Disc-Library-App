@@ -5475,7 +5475,16 @@ impl FlacFile {
     }
 }
 
+#[derive(Default)]
+struct CaptureClock {
+    previous_ms: Option<u64>,
+    elapsed_us: u64,
+    submitted: u64,
+    pending: Vec<u8>,
+}
+
 pub struct ContainerMediaSink {
+    capture_clock: CaptureClock,
     segment_observer: Option<SegmentObserver>,
     segment_submitted_frames: u64,
     base_path: PathBuf,
@@ -6517,6 +6526,7 @@ impl ContainerMediaSink {
             segment_index: 1,
             segment_frames: 0,
             segment_bytes: 0,
+            capture_clock: CaptureClock::default(),
             options,
             video_coder,
             audio_coder,
@@ -7425,6 +7435,59 @@ impl ContainerMediaSink {
             } else {
                 u64::from(duration_ticks) / 90
             });
+        Ok(())
+    }
+
+    // The studio emits a picture when the compositor finishes one. Its
+    // timestamp, rather than the number of callbacks, shares the audio clock.
+    pub(crate) fn push_capture_picture(&mut self, bgra: &[u8], pts_ms: u64) -> R<()> {
+        let (num, den) = self.options.fps;
+        let nominal = 1_000_000 * u64::from(den) / u64::from(num);
+        let clock = &mut self.capture_clock;
+        let step = match clock.previous_ms.replace(pts_ms) {
+            Some(prev) => pts_ms.saturating_sub(prev).saturating_mul(1000),
+            None if clock.submitted > 0 => nominal, // resume without filling the paused interval
+            None => 0,
+        };
+        let start = clock.elapsed_us;
+        clock.elapsed_us = start.saturating_add(step);
+        if self.options.cfr {
+            let slot = (u128::from(clock.elapsed_us) * u128::from(num))
+                / (1_000_000 * u128::from(den));
+            if slot < u128::from(clock.submitted) {
+                return Ok(());
+            }
+            // Hold the preceding encoded frame through missed CFR slots.
+            while u128::from(self.capture_clock.submitted) < slot {
+                self.push_duplicate_frame()?;
+                self.capture_clock.submitted += 1;
+            }
+            self.push_bgra(bgra)?;
+        } else {
+            // A variable-rate sample's duration becomes known at the next PTS.
+            let mut previous = std::mem::take(&mut clock.pending);
+            if !previous.is_empty() {
+                self.push_bgra_vfr(&previous, start, step)?;
+            }
+            previous.clear();
+            previous.extend_from_slice(bgra);
+            self.capture_clock.pending = previous;
+        }
+        self.capture_clock.submitted += 1;
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_capture_picture(&mut self) {
+        self.capture_clock.previous_ms = None;
+    }
+
+    pub(crate) fn flush_capture_picture(&mut self) -> R<()> {
+        let last = std::mem::take(&mut self.capture_clock.pending);
+        if !last.is_empty() {
+            let (num, den) = self.options.fps;
+            let duration = 1_000_000 * u64::from(den) / u64::from(num);
+            self.push_bgra_vfr(&last, self.capture_clock.elapsed_us, duration)?;
+        }
         Ok(())
     }
 

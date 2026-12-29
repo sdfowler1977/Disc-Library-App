@@ -79,6 +79,7 @@ impl ApplicationSources {
         mic: Option<AudioChunk>,
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
+        mut filter: impl FnMut(u64, &str, &mut Block) -> R<()>,
     ) -> R<Option<ApplicationFrame>> {
         let previous = self.last_ms.replace(pts_ms);
         let elapsed = pts_ms.saturating_sub(previous.unwrap_or(pts_ms));
@@ -119,6 +120,9 @@ impl ApplicationSources {
         }
         if len == 0 {
             return Ok(None);
+        }
+        for (channel, block) in self.desk.channels.iter().zip(&mut blocks) {
+            filter(channel.id, &channel.label, block)?;
         }
         self.desk.mix(&blocks, faders, solo).map(Some)
     }

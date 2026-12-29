@@ -1471,15 +1471,8 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
 fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
     let page = st.limits.get_int("studio.track_page").unwrap() as u64;
     let end = st.track_count.min(offset.saturating_add(page));
-    let levels = st
-        .control
-        .lock()
-        .map(|c| c.track_levels.clone())
-        .unwrap_or_default();
-    let loudness = st
-        .control
-        .lock()
-        .map(|c| c.loudness_meters.clone())
+    let (levels, loudness) = st.control.lock()
+        .map(|c| (c.track_levels.clone(), c.loudness_meters.clone()))
         .unwrap_or_default();
     let any_solo = st.audio.values().any(|s| s.solo);
     let sources = st.mixer_sources();
@@ -1513,7 +1506,9 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
                 "level": lvl,
                 "peak": pk,
                 "loudness": loudness_reading.map(|reading| json!({
-                    "active": true,
+                    "active": !reading.bypass,
+                    "bypass": reading.bypass,
+                    "target_lufs": reading.target_lufs,
                     "input_lufs": reading.input_lufs,
                     "output_lufs": reading.output_lufs,
                     "input_peak_dbtp": reading.input_peak_dbtp,
@@ -2689,8 +2684,18 @@ impl Studio {
             .get_text("output.virtual_camera_scene")
             .unwrap_or_default();
         let feed_source = crate::program_camera::FeedSource::from_settings(&source, &scene);
+        let filter_key = "audio.source_filters_json";
+        let filters = if limits.get_with_origin(filter_key).ok() != st.limits.get_with_origin(filter_key).ok() {
+            let raw = limits.get_text(filter_key).map_err(|e| e.to_string())?;
+            Some(Arc::new(crate::screen_capture::studio::recorder::parse_source_filters(&raw)?))
+        } else {
+            None
+        };
         {
             let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(filters) = filters {
+                ctrl.source_filters = Some(filters);
+            }
             if ["streaming_outputs", "stream.max_buffer_frames", "memory_budget.mode"].iter()
                 .any(|key| limits.get_with_origin(key).ok() != st.limits.get_with_origin(key).ok())
             {
@@ -3248,8 +3253,11 @@ impl Studio {
                 .unwrap_or_default();
         let (effective_window_method, window_method_fallback_reason) =
             cap_window_method.resolve_for_target(cap_source_is_window);
+        let loudness_meters = st.control.lock()
+            .map(|c| c.loudness_meters.clone()).unwrap_or_default();
         Ok(json!({
             "capture": capture,
+            "loudness_meters": loudness_meters,
             "stream": st.stream.as_ref().map(|running| {
                 let finished = running.handle.finished();
                 json!({
@@ -7454,7 +7462,8 @@ impl State {
             return Default::default();
         }
         let st = self.shared.studio.lock();
-        let count = st.track_count.max(4);
+        let reserved = if st.application_inputs.is_empty() { 3 } else { 1 };
+        let count = st.track_count.max(4).max(reserved + st.mixer_sources().len() as u64);
         let visible = count;
         let mut tracks = Vec::with_capacity(visible as usize);
         for t in 1..=visible {
@@ -7469,12 +7478,24 @@ impl State {
     }
     pub(crate) fn studio_audio_labels(&self) -> Vec<String> {
         let st = self.shared.studio.lock();
-        if st.application_inputs.is_empty() {
-            return Vec::new();
-        }
         let mut labels = vec!["Program Mix".to_owned()];
+        if st.application_inputs.is_empty() {
+            labels.extend(["Microphone".to_owned(), "Desktop".to_owned()]);
+        }
         labels.extend(st.mixer_sources());
         labels
+    }
+    pub(crate) fn studio_filter_key(&self, track: u64) -> String {
+        let st = self.shared.studio.lock();
+        match track {
+            2 => "mic".into(),
+            3 if st.application_inputs.is_empty() => "desktop".into(),
+            _ => {
+                let first = if st.application_inputs.is_empty() { 4 } else { 2 };
+                st.mixer_sources().get(track.saturating_sub(first) as usize)
+                    .cloned().unwrap_or_else(|| format!("track:{track}"))
+            }
+        }
     }
     pub(crate) fn studio_audio_solo(&self, track: u64, solo: Option<bool>) -> R<V> {
         self.shared.studio.refresh_settings()?;

@@ -1168,13 +1168,6 @@ fn interleave(channels: Vec<Vec<f64>>, count: usize) -> Vec<f64> {
 /// One momentary loudness block, in milliseconds (ITU-R BS.1770-4).
 const LIVE_MOMENTARY_BLOCK_MS: f64 = 400.0;
 
-/// The true-peak ceiling follower's attack and release, in milliseconds.
-/// They match the per-source brickwall limiter's shipped defaults: the
-/// ceiling is a safety under the programme gain, not a programme control, so
-/// it reacts on the same timescale the chain's limiter does.
-const LIVE_CEILING_ATTACK_MS: f64 = 5.0;
-const LIVE_CEILING_RELEASE_MS: f64 = 60.0;
-
 /// The knobs one live loudness filter carries. Every field is a runtime
 /// setting reached through the CLI, the RPC surface, and the Settings tab;
 /// nothing here is fixed at build time.
@@ -1205,8 +1198,10 @@ impl Default for LiveLoudnessSettings {
 /// The input and output loudness readings one processed block produced. The
 /// meters read these. `None` means the block carried no gated programme -
 /// digital silence - so no level is reported rather than a fabricated one.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct LiveLoudnessReading {
+    pub target_lufs: f64,
+    pub bypass: bool,
     /// The momentary loudness of the input block, in LUFS.
     pub input_lufs: Option<f64>,
     /// The momentary loudness of the output block, in LUFS.
@@ -1220,7 +1215,7 @@ pub struct LiveLoudnessReading {
 /// A block-wise loudness normalizer for live captured audio.
 ///
 /// The live sibling of [`NormalizationSettings`]: it carries the same
-/// K-weighted measurement, the same two-stage gate, and the same true-peak
+/// K-weighted measurement, the same absolute gate, and the same true-peak
 /// ceiling idea, but it runs block by block over a live soundtrack instead of
 /// over a finished one. It never adds, drops, or resamples a sample, so the
 /// picture and the sound stay in step; it keeps the channel layout it is
@@ -1251,16 +1246,13 @@ pub struct LiveLoudnessNormalizer {
     /// The largest oversampled peak seen in the current block, per pass.
     in_peak: f64,
     out_peak: f64,
-    /// The previous sample per channel, for the oversampled peak estimate.
-    prev_in: Vec<f64>,
-    prev_out: Vec<f64>,
-    /// The loudness of every gated block so far, for the relative gate.
-    gated: Vec<f64>,
+    // Each pass retains the FIR footprint across capture callbacks.
+    prev_in: Vec<Vec<f64>>,
+    prev_out: Vec<Vec<f64>>,
+    phases: [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES],
     /// The smoothed gain the filter applies, and the target it moves toward.
     gain: f64,
     target_gain: f64,
-    /// The true-peak ceiling reduction in force, as a linear gain at most 1.
-    ceiling_gain: f64,
     last_reading: LiveLoudnessReading,
 }
 
@@ -1283,10 +1275,9 @@ impl LiveLoudnessNormalizer {
             out_peak: 0.0,
             prev_in: Vec::new(),
             prev_out: Vec::new(),
-            gated: Vec::new(),
+            phases: interpolation_phases(),
             gain: 1.0,
             target_gain: 1.0,
-            ceiling_gain: 1.0,
             last_reading: LiveLoudnessReading::default(),
         };
         normalizer.repin(channels, sample_rate);
@@ -1330,12 +1321,10 @@ impl LiveLoudnessNormalizer {
         self.out_sq = 0.0;
         self.in_peak = 0.0;
         self.out_peak = 0.0;
-        self.prev_in = vec![0.0; channels];
-        self.prev_out = vec![0.0; channels];
-        self.gated.clear();
+        self.prev_in = vec![vec![0.0; OVERSAMPLE_WIDTH - 1]; channels];
+        self.prev_out = self.prev_in.clone();
         self.gain = 1.0;
         self.target_gain = 1.0;
-        self.ceiling_gain = 1.0;
         self.last_reading = LiveLoudnessReading::default();
     }
 
@@ -1355,157 +1344,128 @@ impl LiveLoudnessNormalizer {
             return self.last_reading;
         }
         self.repin(channels, sample_rate);
-        let settings = self.settings.clone();
-        let ceiling_linear =
-            if settings.ceiling_dbtp.is_finite() && settings.ceiling_dbtp < 0.0 {
-                10f64.powf(settings.ceiling_dbtp / 20.0)
-            } else {
-                1.0
-            };
-        // The gain envelope moves toward its target with the response time as
-        // its time constant; a non-positive response moves instantly.
-        let tau_samples = sample_rate as f64 * settings.response_ms.max(0.0) / 1000.0;
-        let gain_alpha = if tau_samples > 0.0 {
-            1.0 - (-1.0 / tau_samples).exp()
-        } else {
-            1.0
-        };
-        let ceiling_attack = 1.0 - (-1.0 / (sample_rate as f64 * LIVE_CEILING_ATTACK_MS / 1000.0)).exp();
-        let ceiling_release =
-            1.0 - (-1.0 / (sample_rate as f64 * LIVE_CEILING_RELEASE_MS / 1000.0)).exp();
-        let bypass = settings.bypass;
-
-        for (position, value) in samples.iter_mut().enumerate() {
-            let channel = position % channels;
-            let input = *value / 32768.0;
-            let weighted_in = self.kw_in[channel].process(input);
-            let weight = self.weights.get(channel).copied().unwrap_or(1.0);
-            self.in_sq += weight * weighted_in * weighted_in;
-            self.in_peak = self.in_peak.max(segment_peak(
-                self.prev_in[channel],
-                input,
-            ));
-            self.prev_in[channel] = input;
-
-            // The programme gain moves toward its target with the response
-            // time as its time constant; bypass leaves the gain alone.
-            let mut output = if bypass {
-                input
-            } else {
-                self.gain += (self.target_gain - self.gain) * gain_alpha;
-                input * self.gain
-            };
-
-            // Hold the output under the true-peak ceiling. The follower tracks
-            // the reduction and the hard clamp guarantees no sample passes the
-            // ceiling even while the follower is still catching down to a new
-            // peak. A bypassed block is measured but never reduced. The meter
-            // reads the peak after the clamp, so it shows what leaves the
-            // filter.
-            if !bypass {
-                let peak = segment_peak(self.prev_out[channel], output);
-                let needed = if peak > ceiling_linear && peak > 0.0 {
-                    ceiling_linear / peak
-                } else {
-                    1.0
-                };
-                if needed < self.ceiling_gain {
-                    self.ceiling_gain += (needed - self.ceiling_gain) * ceiling_attack;
-                } else {
-                    self.ceiling_gain += (1.0 - self.ceiling_gain) * ceiling_release;
+        self.last_reading.target_lufs = self.settings.target_lufs;
+        self.last_reading.bypass = self.settings.bypass;
+        let tau = sample_rate as f64 / 1000.0 * self.settings.response_ms;
+        let alpha = if tau > 0.0 { -(-1.0 / tau).exp_m1() } else { 1.0 };
+        let ceiling = 10f64.powf(self.settings.ceiling_dbtp / 20.0) * LIMITER_GUARD;
+        let mut remaining = samples;
+        while remaining.len() >= channels {
+            // A 400 ms window counts frames, regardless of channel count.
+            let frames = (remaining.len() / channels).min(self.block_frames - self.block_count);
+            let (block, rest) = remaining.split_at_mut(frames * channels);
+            remaining = rest;
+            for frame in block.chunks_exact(channels) {
+                self.gain += (self.target_gain - self.gain) * alpha;
+                for (ch, &sample) in frame.iter().enumerate() {
+                    let x = sample / 32768.0;
+                    let weighted = self.kw_in[ch].process(x);
+                    self.in_sq += self.weights[ch] * weighted * weighted;
+                    self.prev_in[ch].push(x);
+                    self.prev_out[ch].push(if self.settings.bypass { x } else { x * self.gain });
                 }
-                output *= self.ceiling_gain.min(needed);
             }
-            self.out_peak = self.out_peak.max(segment_peak(self.prev_out[channel], output));
 
-            let weighted_out = self.kw_out[channel].process(output);
-            self.out_sq += weight * weighted_out * weighted_out;
-            self.prev_out[channel] = output;
-            *value = output * 32768.0;
+            // Limit all channels together. Split each interpolated sample into
+            // already emitted audio and the part still under our control.
+            // Solve |past + scale * new| <= ceiling for a common scale. The
+            // zero-padded tail also protects a stream that stops at this call.
+            let mut scale = 1.0f64;
+            let history = OVERSAMPLE_WIDTH - 1;
+            for ch in 0..channels {
+                let input = &mut self.prev_in[ch];
+                let output = &mut self.prev_out[ch];
+                output.resize(output.len() + history, 0.0);
+                for i in 0..frames + history {
+                    if i < frames {
+                        self.in_peak = self.in_peak.max(input[i + history].abs());
+                        if !self.settings.bypass && output[i + history].abs() > ceiling {
+                            scale = scale.min(ceiling / output[i + history].abs());
+                        }
+                    }
+                    let split = history.saturating_sub(i);
+                    for phase in &self.phases {
+                        if i < frames {
+                            let x = live_dot(&input[i..i + OVERSAMPLE_WIDTH], phase);
+                            self.in_peak = self.in_peak.max(x.abs());
+                        }
+                        if !self.settings.bypass {
+                            let window = &output[i..i + OVERSAMPLE_WIDTH];
+                            let past = live_dot(&window[..split], &phase[..split]);
+                            let new = live_dot(&window[split..], &phase[split..]);
+                            if (past + new * scale).abs() > ceiling && new != 0.0 {
+                                scale = scale.min(((ceiling.copysign(new) - past) / new).max(0.0));
+                            }
+                        }
+                    }
+                }
+                output.truncate(history + frames);
+                input.drain(..frames);
+            }
 
-            self.block_count += 1;
-            if self.block_count >= self.block_frames {
+            // Sum both K-weighted passes in the same frame/channel order so
+            // identical bypassed samples give bit-identical meter readings.
+            for i in 0..frames {
+                for ch in 0..channels {
+                    let output = &mut self.prev_out[ch];
+                    let x = output[i + history] * scale;
+                    output[i + history] = x;
+                    self.out_peak = self.out_peak.max(x.abs());
+                    for phase in &self.phases {
+                        let peak = live_dot(&output[i..i + OVERSAMPLE_WIDTH], phase).abs();
+                        self.out_peak = self.out_peak.max(peak);
+                    }
+                    let weighted = self.kw_out[ch].process(x);
+                    self.out_sq += self.weights[ch] * weighted * weighted;
+                    block[i * channels + ch] = x * 32768.0;
+                }
+            }
+            for output in &mut self.prev_out {
+                output.drain(..frames);
+            }
+            self.block_count += frames;
+            if self.block_count == self.block_frames {
                 self.close_block();
             }
         }
         self.last_reading
     }
 
-    /// Close the accumulated block: gate it, move the gain target, and turn
-    /// the accumulators into the readings the meters show.
     fn close_block(&mut self) {
-        let frames = self.block_count.max(1) as f64;
-        // The accumulators hold the weighted power of every interleaved
-        // sample, so dividing by the sample count averages the channels.
-        // BS.1770-4 - and the library's own soundtrack measurement - sums the
-        // channel powers, which is what the published loudness target means.
-        // Scale by the channel count so a stereo source reads at its true
-        // integrated loudness instead of 3 dB under it, and the live meters
-        // agree with the recording measured back.
-        let channel_power = self.channels.max(1) as f64;
-        let in_mean = self.in_sq * channel_power / frames;
-        let out_mean = self.out_sq * channel_power / frames;
+        let level = |power: f64| {
+            let lufs = loudness_of(power / self.block_count as f64);
+            (lufs >= ABSOLUTE_GATE).then_some(lufs)
+        };
+        let input_lufs = level(self.in_sq);
+        let output_lufs = level(self.out_sq);
+        // Follow the current programme. Keeping every past block would grow
+        // without bound and prevent adaptation after a loud-to-quiet cut.
+        if let Some(input) = input_lufs {
+            self.target_gain = 10f64.powf((self.settings.target_lufs - input) / 20.0);
+        }
+        self.last_reading = LiveLoudnessReading {
+            target_lufs: self.settings.target_lufs,
+            bypass: self.settings.bypass,
+            input_lufs,
+            output_lufs,
+            input_peak_dbtp: (self.in_peak > 0.0).then(|| decibels(self.in_peak)),
+            output_peak_dbtp: (self.out_peak > 0.0).then(|| decibels(self.out_peak)),
+        };
         self.block_count = 0;
         self.in_sq = 0.0;
         self.out_sq = 0.0;
-
-        let input_lufs = if in_mean > 0.0 {
-            Some(loudness_of(in_mean))
-        } else {
-            None
-        };
-        let output_lufs = if out_mean > 0.0 {
-            Some(loudness_of(out_mean))
-        } else {
-            None
-        };
-
-        // The two-stage gate, block by block: the absolute gate drops every
-        // block below the published floor, and the relative gate drops every
-        // block ten units below the average of the survivors. A silent block
-        // enters neither, so it can never drag the target away.
-        if let Some(loudness) = input_lufs {
-            if loudness >= ABSOLUTE_GATE {
-                self.gated.push(in_mean);
-                let mean = self.gated.iter().sum::<f64>() / self.gated.len() as f64;
-                let gate = loudness_of(mean) - RELATIVE_GATE_STEP;
-                self.gated.retain(|&value| loudness_of(value) >= gate);
-                let average = self.gated.iter().sum::<f64>() / self.gated.len().max(1) as f64;
-                if average > 0.0 {
-                    let target_db = self.settings.target_lufs - loudness_of(average);
-                    self.target_gain = 10f64.powf(target_db / 20.0);
-                }
-            }
-        }
-
-        self.last_reading = LiveLoudnessReading {
-            input_lufs,
-            output_lufs,
-            input_peak_dbtp: if self.in_peak > 0.0 {
-                Some(decibels(self.in_peak))
-            } else {
-                None
-            },
-            output_peak_dbtp: if self.out_peak > 0.0 {
-                Some(decibels(self.out_peak))
-            } else {
-                None
-            },
-        };
         self.in_peak = 0.0;
         self.out_peak = 0.0;
     }
 }
 
-/// The largest oversampled peak of the segment between two consecutive
-/// samples, by the four-point linear interpolation ITU-R BS.1770 suggests.
-fn segment_peak(previous: f64, current: f64) -> f64 {
-    previous
-        .abs()
-        .max(current.abs())
-        .max((0.25 * previous + 0.75 * current).abs())
-        .max((0.5 * previous + 0.5 * current).abs())
-        .max((0.75 * previous + 0.25 * current).abs())
+#[inline]
+fn live_dot(samples: &[f64], taps: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..samples.len() {
+        sum += samples[i] * taps[i];
+    }
+    sum
 }
 
 #[cfg(test)]
@@ -2412,6 +2372,38 @@ mod audio_loudness_tests {
         );
         assert!(reading.input_peak_dbtp.is_some(), "input peak reported");
         assert!(reading.output_peak_dbtp.is_some(), "output peak reported");
+    }
+
+    #[test]
+    fn live_loudness_counts_frames_and_links_stereo_across_callbacks() {
+        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -6.0, 400.0, false), 2, 48000);
+        let mut signal = Vec::new();
+        for n in 0..38400 {
+            let x = if n < 19200 { 500.0 } else { 30000.0 }
+                * (PI * (n as f64 + 0.5) / 2.0).sin();
+            signal.extend([x, -x / 2.0]);
+        }
+        let (first, second) = signal.split_at_mut(38400);
+        assert!(filter.process(&mut first[..38398], 2, 48000).input_lufs.is_none());
+        assert!(filter.process(&mut first[38398..], 2, 48000).input_lufs.is_some());
+        for chunk in second.chunks_mut(2 * 127) {
+            filter.process(chunk, 2, 48000);
+        }
+        let reading = filter.readings();
+        assert!(reading.input_peak_dbtp.unwrap() > -1.0);
+        assert!(reading.output_peak_dbtp.unwrap() <= -6.0);
+        assert!(second.chunks_exact(2).all(|pair| pair[0] == -2.0 * pair[1]));
+        let left: Vec<_> = signal.iter().step_by(2).map(|s| s / 32768.0).collect();
+        let peak = true_peaks(&left, &interpolation_phases()).into_iter().fold(0.0, f64::max);
+        assert!((-7.0..=-6.0).contains(&decibels(peak)), "peak {}", decibels(peak));
+    }
+
+    #[test]
+    fn live_loudness_recovers_after_a_quieter_source_section() {
+        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000);
+        run_live_blocks(&mut filter, 0.5, 1, 48000, 3);
+        let quiet = run_live_blocks(&mut filter, 0.015, 1, 48000, 3);
+        assert!((quiet.output_lufs.unwrap() + 23.0).abs() < 0.2);
     }
 
     #[test]

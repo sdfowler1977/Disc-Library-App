@@ -889,9 +889,13 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 | "expander_release_ms"
                 | "compressor_release_ms"
                 | "limiter_release_ms" => check_num(source_key, field, val, 0.0, 5000.0, true)?,
-                "loudness_target_lufs" => check_num(source_key, field, val, -99.0, 12.0, false)?,
-                "loudness_ceiling_dbtp" => check_num(source_key, field, val, -70.0, 0.0, false)?,
-                "loudness_response_ms" => check_num(source_key, field, val, 0.0, 5000.0, false)?,
+                "loudness_target_lufs" => {
+                    // Allow any target with a representable linear gain at the absolute gate.
+                    let max = 20.0 * f64::MAX.log10() - 70.0;
+                    check_num(source_key, field, val, f64::MIN, max, false)?;
+                },
+                "loudness_ceiling_dbtp" => check_num(source_key, field, val, f64::MIN, 0.0, false)?,
+                "loudness_response_ms" => check_num(source_key, field, val, 0.0, f64::MAX, false)?,
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
