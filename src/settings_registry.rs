@@ -6223,6 +6223,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
     ),
     (
+        "library_playlists",
+        "Local anonymous playlists for the built-in library player (name, new_name, path, items, index, from, to, file, output, mode, seed)",
+        r#"{"mode":"sequential"}"#,
+    ),
+    (
         "farbfeld_sequence",
         "Farbfeld image sequence export and import (source, timeline, sources, output, encoding, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, queue_depth, memory_budget_mb, yolo)",
         "{}",
@@ -7913,6 +7918,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "library_playlists.mode", "Order the built-in library player walks a playlist in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("sequential".into()),
+        Rule::Choice(&["sequential", "shuffle", "repeat_one", "repeat_all"]),
+        BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,

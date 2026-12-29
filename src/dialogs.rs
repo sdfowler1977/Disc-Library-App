@@ -30,7 +30,11 @@ impl App {
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
-            548
+            if self.playlist_active {
+                612
+            } else {
+                548
+            }
         } else if self.page == Page::Capture {
             540
         } else {
@@ -376,6 +380,35 @@ impl App {
             );
             self.btn(c, x + 390, t + 516, 108, 38, "preview", "Replay", 0);
             self.btn(c, x + 510, t + 516, 130, 38, "close", "Back", 1);
+            if self.playlist_active {
+                c.txt(
+                    x,
+                    t + 580,
+                    s - 268,
+                    &self.playlist_status,
+                    12,
+                    false,
+                    if self.playlist_missing.is_empty() {
+                        SOFT
+                    } else {
+                        AMBER
+                    },
+                );
+                if !self.playlist_missing.is_empty() {
+                    c.txt(
+                        x,
+                        t + 596,
+                        s - 268,
+                        &format!("{} item(s) reported missing", self.playlist_missing.len()),
+                        11,
+                        false,
+                        AMBER,
+                    );
+                }
+                self.btn(c, x + s - 262, t + 574, 82, 34, "pl:previous", "Prev", 0);
+                self.btn(c, x + s - 172, t + 574, 82, 34, "pl:next", "Next", 0);
+                self.btn(c, x + s - 82, t + 574, 82, 34, "pl:stop", "Stop list", 0);
+            }
             return;
         }
         let Some(i) = self.index() else { return };
@@ -1951,6 +1984,9 @@ impl App {
         }
         if let Some(action) = key.strip_prefix("midi:") {
             return self.midi_action(action);
+        }
+        if let Some(action) = key.strip_prefix("pl:") {
+            return self.playlist_action(action);
         }
         let ii = self.index().unwrap_or(0);
         match key {

@@ -40,6 +40,11 @@ type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the shared playlist store is checked for a session started
+/// outside this process. The check reads one small file, so the player picks
+/// up a playlist begun from the CLI, RPC, or the operations panel within a
+/// second.
+const PLAYLIST_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cooperative handle for an active GUI MIDI learn listener thread.
 struct MidiListenSession {
     stop: Arc<AtomicBool>,
@@ -95,6 +100,18 @@ struct App {
     paused: bool,
     ms: i64,
     prev_error: String,
+    /// Whether a local anonymous playlist is walking the built-in player.
+    playlist_active: bool,
+    /// Name of the playlist the built-in player is walking.
+    playlist_name: String,
+    /// Order the running playlist is walked in.
+    playlist_mode: crate::library_playlists::Mode,
+    /// Scoped errors reported while walking the playlist, oldest first.
+    playlist_missing: Vec<String>,
+    /// One-line playlist status drawn with the player transport.
+    playlist_status: String,
+    /// When the shared playlist store was last checked for an outside session.
+    playlist_checked: Option<Instant>,
     /// Levels of the audio decoded for the current preview.
     preview_audio: std::sync::Arc<media::PreviewAudio>,
     watch_live: Arc<AtomicBool>,
@@ -476,6 +493,12 @@ impl App {
             paused: false,
             ms: 0,
             prev_error: String::new(),
+            playlist_active: false,
+            playlist_name: String::new(),
+            playlist_mode: crate::library_playlists::Mode::Sequential,
+            playlist_missing: Vec::new(),
+            playlist_status: String::new(),
+            playlist_checked: None,
             preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
@@ -1544,6 +1567,19 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // A playlist started from the CLI, RPC, or the operations panel lives
+        // in the shared store, so the player adopts that session and walks the
+        // same items. The check stays gated to the player because adopting a
+        // session opens its current item in the built-in player.
+        if self
+            .playlist_checked
+            .is_none_or(|checked| checked.elapsed() >= PLAYLIST_CHECK_INTERVAL)
+        {
+            self.playlist_checked = Some(Instant::now());
+            if self.page == Page::Preview || self.playlist_active {
+                change |= self.refresh_playlist_from_store();
+            }
+        }
         // Reconcile a capture worker that exited mid-flight so the GUI never
         // stays stuck showing a recording in progress after a worker stops.
         if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
@@ -1747,15 +1783,34 @@ impl App {
                         change = true
                     }
                     Ok(Err(e)) => {
+                        if self.playlist_active {
+                            let source = self
+                                .preview_source
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            let note = format!("{source}: {e}");
+                            if !self.playlist_missing.contains(&note) {
+                                self.playlist_missing.push(note);
+                            }
+                        }
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
-                        change = true
+                        change = true;
+                        if self.playlist_active {
+                            self.playlist_step(true);
+                            change = true;
+                        }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
                         self.preview_view.transport.pause();
-                        change = true
+                        change = true;
+                        if self.playlist_active {
+                            self.playlist_step(true);
+                            change = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1798,6 +1853,11 @@ impl App {
             let Some(i) = self.index() else {return};
             self.jobs[i].playable()
         };
+        self.preview_path(path);
+    }
+
+    /// Opens one path in the built-in player and starts it from the top.
+    fn preview_path(&mut self, path: PathBuf) {
         self.prev_error.clear();
         self.viewport.clear();
         self.preview_frames.clear();
@@ -1884,6 +1944,158 @@ impl App {
                 let _ = tx.send(Err(e));
             }
         });
+    }
+
+    /// Handles one playlist transport key drawn under the player.
+    fn playlist_action(&mut self, action: &str) -> R<()> {
+        match action {
+            "next" => self.playlist_step(true),
+            "previous" => self.playlist_step(false),
+            "stop" => {
+                let _ = crate::library_playlists::operation(&serde_json::json!({"action": "stop"}));
+                self.playlist_active = false;
+                self.playlist_name.clear();
+                self.playlist_missing.clear();
+                self.playlist_status.clear();
+            }
+            other => return Err(format!("Unknown playlist control {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// Starts a stored playlist in the built-in player and opens its first item.
+    fn playlist_start(&mut self, name: &str) {
+        let request = serde_json::json!({"action": "play", "name": name});
+        match crate::library_playlists::operation(&request) {
+            Ok(value) => {
+                self.playlist_active = true;
+                self.playlist_missing.clear();
+                self.playlist_follow(&value);
+            }
+            Err(e) => {
+                self.playlist_active = false;
+                self.playlist_status = e.clone();
+                self.prev_error = e;
+            }
+        }
+    }
+
+    /// Walks the running playlist one item in the given direction.
+    fn playlist_step(&mut self, forward: bool) {
+        let action = if forward { "next" } else { "previous" };
+        match crate::library_playlists::operation(&serde_json::json!({"action": action})) {
+            Ok(value) => self.playlist_follow(&value),
+            Err(e) => {
+                self.playlist_status = e.clone();
+                self.prev_error = e;
+            }
+        }
+    }
+
+    /// Opens the item a playlist operation reported and keeps the player
+    /// status, including the scoped errors of missing items, current.
+    fn playlist_follow(&mut self, value: &serde_json::Value) {
+        for entry in value
+            .get("skipped")
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or(&Vec::new())
+        {
+            let path = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let reason = entry
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            let note = format!("{path}: {reason}");
+            if !self.playlist_missing.contains(&note) {
+                self.playlist_missing.push(note);
+            }
+        }
+        if self.playlist_missing.len() > 20 {
+            let excess = self.playlist_missing.len() - 20;
+            self.playlist_missing.drain(..excess);
+        }
+        self.playlist_name = value
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(mode) = value.get("mode").and_then(serde_json::Value::as_str) {
+            if let Ok(mode) = crate::library_playlists::Mode::parse(mode) {
+                self.playlist_mode = mode;
+            }
+        }
+        let item = value.get("item").filter(|item| !item.is_null());
+        let path = item
+            .and_then(|item| item.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+        match path {
+            Some(path) => {
+                let position = item
+                    .and_then(|item| item.get("position"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let total = item
+                    .and_then(|item| item.get("total"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                self.playlist_status = format!(
+                    "{}  ·  item {position} of {total}  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                self.preview_path(path);
+            }
+            None => {
+                self.playlist_status = format!(
+                    "{}  ·  no further item  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                self.preview_view.message = "Playlist finished".into();
+                self.preview_view.transport.pause();
+            }
+        }
+    }
+
+    /// Adopts the session the shared playlist store holds current so a
+    /// playlist started from another surface plays in the built-in player.
+    /// Returns whether the player state changed.
+    fn refresh_playlist_from_store(&mut self) -> bool {
+        let Ok(value) =
+            crate::library_playlists::operation(&serde_json::json!({"action": "status"}))
+        else {
+            return false;
+        };
+        let Some(active) = value.get("active").filter(|active| !active.is_null()) else {
+            if self.playlist_active {
+                self.playlist_active = false;
+                self.playlist_name.clear();
+                self.playlist_missing.clear();
+                self.playlist_status.clear();
+                return true;
+            }
+            return false;
+        };
+        let stored = active
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if self.playlist_active && self.playlist_name == stored {
+            return false;
+        }
+        self.playlist_active = true;
+        self.playlist_missing.clear();
+        let mut adopted = active.clone();
+        adopted["skipped"] = adopted
+            .get("missing")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        self.playlist_follow(&adopted);
+        true
     }
 
     fn preview_checkerboard_alpha(&self) -> bool {
@@ -9609,6 +9821,154 @@ audio_mute track=3 mute=true
                 app.status
             );
         }
+    }
+
+    /// A real movie the built-in player can open: two frames of one flat
+    /// colour, written by the product's own encoder.
+    fn write_test_movie(path: &std::path::Path) {
+        use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use crate::media_pipeline::types::MediaTags;
+        let mut writer =
+            Mp4Writer::create(path, 32, 24, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..2u16 {
+            let level = ((40 + frame * 40) * 257).to_be_bytes();
+            let sample: Vec<u8> = (0..32 * 24)
+                .flat_map(|_| {
+                    let mut pixel = vec![0xffu8, 0xff];
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel
+                })
+                .collect();
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn the_player_follows_a_playlist_and_offers_its_transport() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("playlist-transport");
+        let mut app = App::try_new(start(true)).unwrap();
+
+        let one = home().join("playlist-one.mp4");
+        let two = home().join("playlist-two.mp4");
+        write_test_movie(&one);
+        write_test_movie(&two);
+
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "GUI reel"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": two.display().to_string()
+        }))
+        .unwrap();
+
+        app.playlist_start("GUI reel");
+        assert!(app.playlist_active, "the started list is live");
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the player opens the first item: {}",
+            app.playlist_status
+        );
+
+        // The transport row is drawn under the player and its hits stay clean
+        // at every supported window size.
+        for (label, cw, ch) in [
+            ("1280x720", 1280, 720),
+            ("1200x750", 1200, 750),
+            ("920x610", 920, 610),
+        ] {
+            let mut canvas = Canvas::new(cw, ch);
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, &format!("playlist-{label}"));
+            for key in ["pl:previous", "pl:next", "pl:stop"] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == key),
+                    "{label}: the {key} control is offered"
+                );
+            }
+        }
+
+        // The transport walks the list and ends the session.
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("item 2 of 2"),
+            "Next opens the second item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+        assert!(!app.playlist_active, "Stop ends the session");
+        assert!(app.playlist_status.is_empty());
+
+        // A list started from another surface is adopted by the player.
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "Outside"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "Outside", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "play", "name": "Outside"
+        }))
+        .unwrap();
+        app.playlist_active = false;
+        app.playlist_name.clear();
+        assert!(
+            app.refresh_playlist_from_store(),
+            "the outside session changes the player state"
+        );
+        assert!(app.playlist_active);
+        assert_eq!(app.playlist_name, "Outside");
+        assert!(
+            app.playlist_status.contains("item 1 of 1"),
+            "the adopted list opens its item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+
+        // A vanished item is a scoped error the player survives: the session
+        // reports the missing item and finishes instead of failing.
+        fs::remove_file(&two).unwrap();
+        app.playlist_start("GUI reel");
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the surviving item opens: {}",
+            app.playlist_status
+        );
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("no further item"),
+            "the session ends after the missing item: {}",
+            app.playlist_status
+        );
+        assert_eq!(
+            app.preview_view.message, "Playlist finished",
+            "the player says the list finished"
+        );
+        assert!(
+            !app.playlist_missing.is_empty(),
+            "the vanished item is reported as a scoped error"
+        );
+        assert!(
+            app.playlist_missing
+                .iter()
+                .any(|note| note.contains("the file is missing")),
+            "the scoped error names its reason: {:?}",
+            app.playlist_missing
+        );
     }
 }
 

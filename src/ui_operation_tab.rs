@@ -12252,6 +12252,26 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "library_playlists" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "status" => matches!(key, "name"),
+                    "create" => key == "name",
+                    "rename" | "duplicate" => matches!(key, "name" | "new_name"),
+                    "delete" => key == "name",
+                    "add_item" => matches!(key, "name" | "path" | "items"),
+                    "remove_item" => matches!(key, "name" | "path" | "index"),
+                    "move_item" => matches!(key, "name" | "path" | "index" | "from" | "to"),
+                    "import" => matches!(key, "name" | "file"),
+                    "export" => matches!(key, "name" | "output"),
+                    "play" => matches!(key, "name" | "mode" | "index" | "seed"),
+                    "next" | "previous" => false,
+                    "stop" => false,
+                    "set_mode" => matches!(key, "mode" | "seed"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -17780,6 +17800,8 @@ impl App {
                 ("output_projector", "close") => "Close",
                 ("output_projector", "close_all") => "Close all",
                 ("output_projector", "status") => "Status",
+                ("library_playlists", "status") => "List",
+                ("library_playlists", "play") => "Play",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -17822,6 +17844,19 @@ impl App {
                 ("psd_sequence", "export") => "Export frames",
                 ("psd_sequence", "export_timeline") => "Export timeline",
                 ("psd_sequence", "import") => "Read frames",
+                ("library_playlists", "create") => "New list",
+                ("library_playlists", "rename") => "Rename",
+                ("library_playlists", "delete") => "Delete",
+                ("library_playlists", "duplicate") => "Duplicate",
+                ("library_playlists", "add_item") => "Add item",
+                ("library_playlists", "remove_item") => "Remove item",
+                ("library_playlists", "move_item") => "Reorder",
+                ("library_playlists", "import") => "Import M3U8",
+                ("library_playlists", "export") => "Export M3U8",
+                ("library_playlists", "next") => "Next",
+                ("library_playlists", "previous") => "Previous",
+                ("library_playlists", "stop") => "Stop",
+                ("library_playlists", "set_mode") => "Set mode",
                 ("farbfeld_sequence", "export") => "Export frames",
                 ("farbfeld_sequence", "export_timeline") => "Export timeline",
                 ("farbfeld_sequence", "import") => "Import pictures",
