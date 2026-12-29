@@ -11,6 +11,9 @@ use super::super::metadata::{looks_like_provenance, FORBIDDEN_MP4_BOXES};
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
 
+#[path = "soundtracks.rs"]
+pub mod soundtracks;
+
 /// One output sample for an MP4 track copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SampleEntry {

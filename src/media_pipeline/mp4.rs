@@ -1854,22 +1854,7 @@ impl Mp4Writer {
             }
         };
 
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
-
-        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
-        stsd_body.extend_from_slice(&1u32.to_be_bytes());
-        stsd_body.extend_from_slice(&sample_entry);
-        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+        let stsd = audio_description(fourcc, spec.channels, sample_bits, sr, &codec_cfg);
 
         let stsc = write_stsc_single_chunk(sample_count);
         let stco = write_stco_or_co64(chunk_offset, use_co64);
@@ -2490,6 +2475,23 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     body.extend_from_slice(name.as_bytes());
     body.push(0);
     full_box(b"hdlr", 0, 0, &body)
+}
+
+fn audio_description(
+    fourcc: &[u8; 4], channels: u16, bits: u16, rate: u32, config: &[u8],
+) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(28 + config.len());
+    entry.extend_from_slice(&[0u8; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 8]);
+    entry.extend_from_slice(&channels.to_be_bytes());
+    entry.extend_from_slice(&bits.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 4]);
+    entry.extend_from_slice(&(rate.min(0xFFFF) << 16).to_be_bytes());
+    entry.extend_from_slice(config);
+    let mut body = 1u32.to_be_bytes().to_vec();
+    body.extend(box_wrap(fourcc, &entry));
+    full_box(b"stsd", 0, 0, &body)
 }
 
 fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
