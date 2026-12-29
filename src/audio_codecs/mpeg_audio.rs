@@ -1842,15 +1842,17 @@ fn decode_huffman_granule(
     part2_3_end: usize,
     si: &GranuleSideInfo,
     sfb_long: &[usize; 23],
-) -> Result<[i32; 576], String> {
+    sfb_short: &[usize; 14],
+    is_mpeg1: bool,
+) -> Result<([i32; 576], usize), String> {
     let dec = huff_decoders();
     let mut is = [0i32; 576];
     let big_end = (si.big_values * 2).min(576);
     let r1_start = if si.window_switching && si.block_type == 2 {
         if si.mixed_block {
-            sfb_long[8].min(big_end)
+            sfb_long[if is_mpeg1 { 8 } else { 6 }].min(big_end)
         } else {
-            36.min(big_end)
+            (sfb_short[3] * 3).min(big_end)
         }
     } else {
         sfb_long[(si.region0_count + 1).min(22)].min(big_end)
@@ -1914,8 +1916,9 @@ fn decode_huffman_granule(
         i += 4;
     }
 
+    let rzero = i.min(576);
     br.bit_pos = part2_3_end;
-    Ok(is)
+    Ok((is, rzero))
 }
 
 fn requantize_and_reorder(
@@ -1924,15 +1927,17 @@ fn requantize_and_reorder(
     sf: &ScaleFactors,
     sfb_long: &[usize; 23],
     sfb_short: &[usize; 14],
+    is_mpeg1: bool,
 ) -> [f64; 576] {
     let mut xr = [0.0f64; 576];
     let global = 0.25 * (f64::from(si.global_gain) - 210.0);
     let sf_mult = if si.scalefac_scale { 1.0 } else { 0.5 };
 
     if si.window_switching && si.block_type == 2 {
+        let mixed_long_end = if is_mpeg1 { 8 } else { 6 };
         let mut sfb_start = 0usize;
         if si.mixed_block {
-            for sfb in 0..8 {
+            for sfb in 0..mixed_long_end {
                 let pre = if si.preflag { f64::from(PRETAB[sfb]) } else { 0.0 };
                 let gain = 2.0f64.powf(global - sf_mult * (f64::from(sf.long[sfb]) + pre));
                 for i in sfb_long[sfb]..sfb_long[sfb + 1] {
@@ -1945,7 +1950,11 @@ fn requantize_and_reorder(
             }
             sfb_start = 3;
         }
-        let mut src = if si.mixed_block { sfb_long[8] } else { 0 };
+        let mut src = if si.mixed_block {
+            sfb_long[mixed_long_end]
+        } else {
+            0
+        };
         let mut reordered = [0.0f64; 576];
         if si.mixed_block {
             reordered[..src].copy_from_slice(&xr[..src]);
@@ -1989,6 +1998,212 @@ fn requantize_and_reorder(
         }
     }
     xr
+}
+
+fn apply_joint_stereo(
+    xr_ch: &mut [[f64; 576]; 2],
+    h: &FrameHeader,
+    si_r: &GranuleSideInfo,
+    sf_r: &ScaleFactors,
+    rzero_r: usize,
+    sfb_long: &[usize; 23],
+    sfb_short: &[usize; 14],
+) {
+    let ms = (h.mode_ext & 2) != 0;
+    let intensity = (h.mode_ext & 1) != 0;
+    let is_mpeg1 = h.mpeg_version == 1;
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    if intensity {
+        let is_ratio_mpeg1 = |pos: u8| -> (f64, f64) {
+            if pos >= 7 {
+                return (1.0, 1.0);
+            }
+            let k = (f64::from(pos) * PI / 12.0).tan();
+            (k / (1.0 + k), 1.0 / (1.0 + k))
+        };
+        let is_ratio_mpeg2 = |pos: u8| -> (f64, f64) {
+            let k = if (si_r.scalefac_compress & 1) != 0 {
+                2.0f64.powf(-0.5)
+            } else {
+                2.0f64.powf(-0.25)
+            };
+            if pos == 0 {
+                (1.0, 1.0)
+            } else if (pos & 1) == 1 {
+                (k.powi(i32::from(pos + 1) / 2), 1.0)
+            } else {
+                (1.0, k.powi(i32::from(pos) / 2))
+            }
+        };
+
+        if si_r.window_switching && si_r.block_type == 2 {
+            // Short blocks: apply MS below rzero_r, intensity above rzero_r per short band/win.
+            for i in 0..rzero_r.min(576) {
+                if ms {
+                    let m = xr_ch[0][i];
+                    let s = xr_ch[1][i];
+                    xr_ch[0][i] = (m + s) * inv_sqrt2;
+                    xr_ch[1][i] = (m - s) * inv_sqrt2;
+                }
+            }
+            let start_sfb = if si_r.mixed_block { 3 } else { 0 };
+            for sfb in start_sfb..12 {
+                let width = sfb_short[sfb + 1] - sfb_short[sfb];
+                for win in 0..3 {
+                    let pos = sf_r.short[sfb][win];
+                    let (rl, rr) = if is_mpeg1 {
+                        is_ratio_mpeg1(pos)
+                    } else {
+                        is_ratio_mpeg2(pos)
+                    };
+                    for j in 0..width {
+                        let dst = (sfb_short[sfb] + j) * 3 + win;
+                        if dst >= rzero_r && dst < 576 {
+                            let mono = xr_ch[0][dst];
+                            xr_ch[0][dst] = mono * rl;
+                            xr_ch[1][dst] = mono * rr;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Long blocks: MS up to the first band starting at/above rzero_r, intensity above.
+        for sfb in 0..22 {
+            let start = sfb_long[sfb];
+            let end = sfb_long[sfb + 1];
+            if end <= rzero_r {
+                if ms {
+                    for i in start..end {
+                        let m = xr_ch[0][i];
+                        let s = xr_ch[1][i];
+                        xr_ch[0][i] = (m + s) * inv_sqrt2;
+                        xr_ch[1][i] = (m - s) * inv_sqrt2;
+                    }
+                }
+            } else {
+                let pos = if sfb < 21 { sf_r.long[sfb] } else { 7 };
+                let illegal = is_mpeg1 && pos >= 7;
+                if illegal {
+                    if ms {
+                        for i in start..end {
+                            let m = xr_ch[0][i];
+                            let s = xr_ch[1][i];
+                            xr_ch[0][i] = (m + s) * inv_sqrt2;
+                            xr_ch[1][i] = (m - s) * inv_sqrt2;
+                        }
+                    }
+                } else {
+                    let (rl, rr) = if is_mpeg1 {
+                        is_ratio_mpeg1(pos)
+                    } else {
+                        is_ratio_mpeg2(pos)
+                    };
+                    for i in start..end {
+                        if i < rzero_r {
+                            if ms {
+                                let m = xr_ch[0][i];
+                                let s = xr_ch[1][i];
+                                xr_ch[0][i] = (m + s) * inv_sqrt2;
+                                xr_ch[1][i] = (m - s) * inv_sqrt2;
+                            }
+                        } else {
+                            let mono = xr_ch[0][i];
+                            xr_ch[0][i] = mono * rl;
+                            xr_ch[1][i] = mono * rr;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if ms {
+        for i in 0..576 {
+            let m = xr_ch[0][i];
+            let s = xr_ch[1][i];
+            xr_ch[0][i] = (m + s) * inv_sqrt2;
+            xr_ch[1][i] = (m - s) * inv_sqrt2;
+        }
+    }
+}
+
+/// CRC-16/ARC (reflected polynomial 0xA001, initial 0) used to validate the
+/// 36-byte Xing/Info gapless extension header without inspecting vendor text.
+fn crc16_arc(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Detect a non-audio Xing, Info, or VBRI metadata frame and, when a valid
+/// CRC-verified gapless extension block is present, return `(encoder_delay, encoder_padding)`.
+fn parse_xing_info_or_vbri_frame(
+    frame: &[u8],
+    side_offset: usize,
+    side_len: usize,
+) -> Option<Option<(usize, usize)>> {
+    let tag_off = side_offset + side_len;
+    if frame.len() >= tag_off + 8
+        && matches!(&frame[tag_off..tag_off + 4], b"Xing" | b"Info")
+    {
+        let flags = u32::from_be_bytes([
+            frame[tag_off + 4],
+            frame[tag_off + 5],
+            frame[tag_off + 6],
+            frame[tag_off + 7],
+        ]);
+        let mut ext_off = tag_off + 8;
+        if (flags & 0x01) != 0 {
+            ext_off += 4;
+        }
+        if (flags & 0x02) != 0 {
+            ext_off += 4;
+        }
+        if (flags & 0x04) != 0 {
+            ext_off += 100;
+        }
+        if (flags & 0x08) != 0 {
+            ext_off += 4;
+        }
+        let gapless = if frame.len() >= ext_off + 36 {
+            let stored_crc = u16::from_be_bytes([frame[ext_off + 34], frame[ext_off + 35]]);
+            let computed_crc = crc16_arc(&frame[..ext_off + 34]);
+            if stored_crc != 0 && stored_crc == computed_crc {
+                let b0 = usize::from(frame[ext_off + 21]);
+                let b1 = usize::from(frame[ext_off + 22]);
+                let b2 = usize::from(frame[ext_off + 23]);
+                let delay = (b0 << 4) | (b1 >> 4);
+                let padding = ((b1 & 0x0F) << 8) | b2;
+                if delay <= 2304 && padding <= 2304 {
+                    Some((delay, padding))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Some(gapless);
+    }
+    if frame.len() >= 40 && &frame[36..40] == b"VBRI" {
+        return Some(None);
+    }
+    None
 }
 
 fn imdct_and_synth(
@@ -2086,6 +2301,7 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     let mut samples: Vec<f32> = Vec::new();
     let mut sf_state = vec![ScaleFactors::default(); channels];
     let mut frames_decoded = 0usize;
+    let mut gapless_trim: Option<(usize, usize)> = None;
 
     while pos + 4 <= bytes.len() {
         if bytes.len() - pos >= 128 && &bytes[pos..pos + 3] == b"TAG" {
@@ -2121,6 +2337,14 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
         if side_offset + side_len > frame.len() {
             continue;
         }
+        // Skip leading non-audio Xing/Info/VBRI header frames cleanly without
+        // injecting silence or polluting the bit reservoir.
+        if frames_decoded == 0 {
+            if let Some(gapless) = parse_xing_info_or_vbri_frame(frame, side_offset, side_len) {
+                gapless_trim = gapless;
+                continue;
+            }
+        }
         let mut sbr = BitReader::new(frame, side_offset * 8);
         let (main_data_begin, scfsi, mut grs) = if h.mpeg_version == 1 {
             read_side_info_mpeg1(&mut sbr, channels)?
@@ -2143,12 +2367,13 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
         let data_start_byte = reservoir_len - main_data_begin;
         let mut mbr = BitReader::new(&reservoir, data_start_byte * 8);
 
-        let sfb_long = if h.mpeg_version == 1 {
+        let is_mpeg1 = h.mpeg_version == 1;
+        let sfb_long = if is_mpeg1 {
             &SFB_LONG_MPEG1[h.rate_idx]
         } else {
             &SFB_LONG_MPEG2[h.rate_idx]
         };
-        let sfb_short = if h.mpeg_version == 1 {
+        let sfb_short = if is_mpeg1 {
             &SFB_SHORT_MPEG1[h.rate_idx]
         } else {
             &SFB_SHORT_MPEG2[h.rate_idx]
@@ -2156,10 +2381,11 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
 
         for (gr_idx, gr_chs) in grs.iter_mut().enumerate() {
             let mut xr_ch = [[0.0f64; 576]; 2];
+            let mut rzero = [0usize; 2];
             for ch in 0..channels {
                 let part2_start = mbr.bit_pos;
                 let part2_3_end = (part2_start + gr_chs[ch].part2_3_length).min(reservoir.len() * 8);
-                if h.mpeg_version == 1 {
+                if is_mpeg1 {
                     read_scalefactors_mpeg1(
                         &mut mbr,
                         gr_idx,
@@ -2171,18 +2397,35 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
                     let is_int = channels == 2 && ch == 1 && h.mode == 1 && (h.mode_ext & 1) != 0;
                     read_scalefactors_mpeg2(&mut mbr, &mut gr_chs[ch], &mut sf_state[ch], is_int)?;
                 }
-                let is = decode_huffman_granule(&mut mbr, part2_3_end, &gr_chs[ch], sfb_long)?;
-                xr_ch[ch] = requantize_and_reorder(&is, &gr_chs[ch], &sf_state[ch], sfb_long, sfb_short);
+                let (is, rz) = decode_huffman_granule(
+                    &mut mbr,
+                    part2_3_end,
+                    &gr_chs[ch],
+                    sfb_long,
+                    sfb_short,
+                    is_mpeg1,
+                )?;
+                rzero[ch] = rz;
+                xr_ch[ch] = requantize_and_reorder(
+                    &is,
+                    &gr_chs[ch],
+                    &sf_state[ch],
+                    sfb_long,
+                    sfb_short,
+                    is_mpeg1,
+                );
             }
-            // MS stereo decoding when joint stereo with MS bit set
-            if channels == 2 && h.mode == 1 && (h.mode_ext & 2) != 0 {
-                let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-                for i in 0..576 {
-                    let m = xr_ch[0][i];
-                    let s = xr_ch[1][i];
-                    xr_ch[0][i] = (m + s) * inv_sqrt2;
-                    xr_ch[1][i] = (m - s) * inv_sqrt2;
-                }
+            // Joint stereo decoding (Mid-Side and/or Intensity Stereo)
+            if channels == 2 && h.mode == 1 && h.mode_ext != 0 {
+                apply_joint_stereo(
+                    &mut xr_ch,
+                    &h,
+                    &gr_chs[1],
+                    &sf_state[1],
+                    rzero[1],
+                    sfb_long,
+                    sfb_short,
+                );
             }
             let mut pcm_ch = [[0.0f64; 576]; 2];
             for ch in 0..channels {
@@ -2193,6 +2436,9 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
                     &mut pqmf[ch],
                 );
             }
+            samples
+                .try_reserve(576 * channels)
+                .map_err(|_| "MPEG audio decode allocation failed".to_string())?;
             for i in 0..576 {
                 for ch in 0..channels {
                     samples.push(pcm_ch[ch][i] as f32);
@@ -2210,6 +2456,18 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
 
     if frames_decoded == 0 || samples.is_empty() {
         return Err("MPEG audio file decoded zero frames".into());
+    }
+    if let Some((enc_delay, enc_padding)) = gapless_trim {
+        // Normative Layer III decoder filterbank delay is 529 samples.
+        const DECODER_DELAY: usize = 529;
+        let total_frames = samples.len() / channels;
+        let trim_start = enc_delay.saturating_add(DECODER_DELAY);
+        let trim_end = enc_padding.saturating_sub(DECODER_DELAY);
+        if trim_start + trim_end < total_frames {
+            let start_idx = trim_start * channels;
+            let end_idx = (total_frames - trim_end) * channels;
+            samples = samples[start_idx..end_idx].to_vec();
+        }
     }
     Ok(PcmTrack::new(sample_rate, channels, samples))
 }

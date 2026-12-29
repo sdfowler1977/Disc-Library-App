@@ -33,18 +33,109 @@
 //! method. A peak that sits between two samples is a peak the sample peak
 //! never sees, and the reconstruction between the samples is what finds it.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[path = "audio_waveform_editor/flac.rs"]
 mod flac;
-pub use flac::{decode_flac, looks_like_flac, read_flac};
+pub use flac::{decode_flac, looks_like_flac, probe_flac_header, read_flac, FlacStreamSummary};
 #[path = "audio_waveform_editor/mp3.rs"]
 mod mp3;
-pub use mp3::{build_mp3, write_mp3};
+pub use mp3::{build_mp3, write_mp3, write_mp3_to_writer, Mp3StreamStats};
 
 /// The result of an operation the module can refuse.
 pub type R<T> = Result<T, String>;
+
+// ---------------------------------------------------------------------------
+// R16 resource-budget admission & streaming helpers
+// ---------------------------------------------------------------------------
+
+static WAVEFORM_BUDGET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII residency guard that admits an audio waveform working-set allocation
+/// against the active R16 `memory_budget` ledger (Standard 50%, Performance,
+/// or YOLO uncapped) and unconditionally releases it on drop.
+pub struct WaveformBudgetGuard {
+    slot_name: String,
+    admitted_bytes: u64,
+}
+
+impl WaveformBudgetGuard {
+    /// Admit `system_bytes` into the shared R16 residency ledger.
+    ///
+    /// In Standard and Performance modes a request that exceeds the active
+    /// ceiling fails cleanly before allocation without disturbing resident
+    /// modules. In YOLO mode software caps are lifted (`UNBOUNDED_CEILING`),
+    /// while residency is still tracked and cleaned up on drop.
+    pub fn admit(label: &str, system_bytes: u64) -> R<Self> {
+        let seq = WAVEFORM_BUDGET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let slot_name = format!("audio_waveform:{label}:{seq}");
+        match disc_library::memory_budget::load_shared(&slot_name, system_bytes, 0) {
+            Ok(_) => Ok(Self {
+                slot_name,
+                admitted_bytes: system_bytes,
+            }),
+            Err(fail) => {
+                let mode = disc_library::memory_budget::shared_config().mode.label();
+                Err(format!(
+                    "Audio waveform memory budget exceeded in {mode} mode: \
+                     requested {} bytes for {label}, active ceiling is {} bytes \
+                     ({} bytes resident). Raise memory_budget.ceiling_bytes, switch \
+                     to Performance or YOLO mode, or process a smaller span.",
+                    fail.system_bytes, fail.ceiling, fail.resident
+                ))
+            }
+        }
+    }
+
+    /// The bytes admitted under this guard.
+    pub fn admitted_bytes(&self) -> u64 {
+        self.admitted_bytes
+    }
+
+    /// Resize the admitted residency for this guard cleanly (releasing and
+    /// re-admitting atomically; if the new size does not fit, the previous
+    /// admission is restored and an error is returned).
+    pub fn resize(&mut self, new_bytes: u64) -> R<()> {
+        if new_bytes == self.admitted_bytes {
+            return Ok(());
+        }
+        let prev = self.admitted_bytes;
+        let _ = disc_library::memory_budget::unload_shared(&self.slot_name);
+        match disc_library::memory_budget::load_shared(&self.slot_name, new_bytes, 0) {
+            Ok(_) => {
+                self.admitted_bytes = new_bytes;
+                Ok(())
+            }
+            Err(fail) => {
+                let _ = disc_library::memory_budget::load_shared(&self.slot_name, prev, 0);
+                let mode = disc_library::memory_budget::shared_config().mode.label();
+                Err(format!(
+                    "Audio waveform memory budget exceeded in {mode} mode: \
+                     requested {} bytes, active ceiling is {} bytes ({} bytes resident).",
+                    fail.system_bytes, fail.ceiling, fail.resident
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for WaveformBudgetGuard {
+    fn drop(&mut self) {
+        let _ = disc_library::memory_budget::unload_shared(&self.slot_name);
+    }
+}
+
+/// Estimate the resident RAM bytes required to hold a decoded `AudioBuffer`
+/// of `frames` frames across `channels` channels (`f64` internal storage).
+pub fn estimate_decoded_buffer_bytes(frames: u64, channels: usize) -> R<u64> {
+    frames
+        .checked_mul(channels as u64)
+        .and_then(|samples| samples.checked_mul(std::mem::size_of::<f64>() as u64))
+        .ok_or_else(|| "audio buffer byte size overflow".to_string())
+}
 
 // ---------------------------------------------------------------------------
 // The formats and the buffer
@@ -59,6 +150,8 @@ pub enum SampleFormat {
     Int16,
     /// Signed integer samples in the range -8388608 to 8388607.
     Int24,
+    /// Signed integer samples in the range -2147483648 to 2147483647.
+    Int32,
 }
 
 impl SampleFormat {
@@ -68,6 +161,7 @@ impl SampleFormat {
             Self::Float32 => 32,
             Self::Int16 => 16,
             Self::Int24 => 24,
+            Self::Int32 => 32,
         }
     }
 
@@ -81,6 +175,7 @@ impl SampleFormat {
             Self::Float32 => 1.0,
             Self::Int16 => 32768.0,
             Self::Int24 => 8388608.0,
+            Self::Int32 => 2147483648.0,
         }
     }
 
@@ -95,6 +190,7 @@ impl SampleFormat {
             Self::Float32 => "float32",
             Self::Int16 => "int16",
             Self::Int24 => "int24",
+            Self::Int32 => "int32",
         }
     }
 }
@@ -139,8 +235,13 @@ impl AudioBuffer {
                 samples.len()
             ));
         }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(samples.len())
+            .map_err(|_| "unable to allocate memory for Float32 audio buffer".to_string())?;
+        storage.extend(samples.iter().map(|&value| value as f64));
         Ok(AudioBuffer {
-            samples: samples.iter().map(|&value| value as f64).collect(),
+            samples: storage,
             ..buffer
         })
     }
@@ -154,8 +255,13 @@ impl AudioBuffer {
                 samples.len()
             ));
         }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(samples.len())
+            .map_err(|_| "unable to allocate memory for Int16 audio buffer".to_string())?;
+        storage.extend(samples.iter().map(|&value| value as f64));
         Ok(AudioBuffer {
-            samples: samples.iter().map(|&value| value as f64).collect(),
+            samples: storage,
             ..buffer
         })
     }
@@ -179,8 +285,37 @@ impl AudioBuffer {
                 ));
             }
         }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(samples.len())
+            .map_err(|_| "unable to allocate memory for Int24 audio buffer".to_string())?;
+        storage.extend(samples.iter().map(|&value| value as f64));
         Ok(AudioBuffer {
-            samples: samples.iter().map(|&value| value as f64).collect(),
+            samples: storage,
+            ..buffer
+        })
+    }
+
+    /// A block of sound from thirty-two-bit signed integer samples.
+    ///
+    /// Every 32-bit signed integer (`i32::MIN..=i32::MAX`) is represented
+    /// exactly inside IEEE 754 `f64` (53-bit significand), so lossless 32-bit
+    /// FLAC and PCM sources keep every bit through unedited exports.
+    pub fn from_i32(samples: &[i32], channels: usize, sample_rate: u32) -> R<AudioBuffer> {
+        let buffer = AudioBuffer::new(sample_rate, channels, SampleFormat::Int32)?;
+        if !samples.len().is_multiple_of(channels) {
+            return Err(format!(
+                "{} samples do not form whole frames of {channels} channels",
+                samples.len()
+            ));
+        }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(samples.len())
+            .map_err(|_| "unable to allocate memory for Int32 audio buffer".to_string())?;
+        storage.extend(samples.iter().map(|&value| value as f64));
+        Ok(AudioBuffer {
+            samples: storage,
             ..buffer
         })
     }
@@ -284,10 +419,45 @@ impl AudioBuffer {
 
     /// The samples of the block as twenty-four-bit integers.
     pub fn to_i24(&self) -> Vec<i32> {
+        if self.format == SampleFormat::Int24 {
+            return self
+                .samples
+                .iter()
+                .map(|&value| value.round().clamp(-8388608.0, 8388607.0) as i32)
+                .collect();
+        }
         let scale = self.format.full_scale_units();
         self.samples
             .iter()
             .map(|&value| quantize(value / scale, 8388608.0, 8388607.0) as i32)
+            .collect()
+    }
+
+    /// The samples of the block as thirty-two-bit signed integers.
+    ///
+    /// When the buffer already stores `SampleFormat::Int32`, every integer
+    /// sample is returned bit-for-bit without scaling through `f32`.
+    pub fn to_i32(&self) -> Vec<i32> {
+        if self.format == SampleFormat::Int32 {
+            return self
+                .samples
+                .iter()
+                .map(|&value| {
+                    let rounded = value.round();
+                    if rounded <= -2147483648.0 {
+                        i32::MIN
+                    } else if rounded >= 2147483647.0 {
+                        i32::MAX
+                    } else {
+                        rounded as i32
+                    }
+                })
+                .collect();
+        }
+        let scale = self.format.full_scale_units();
+        self.samples
+            .iter()
+            .map(|&value| quantize(value / scale, 2147483648.0, 2147483647.0) as i32)
             .collect()
     }
 
@@ -308,6 +478,11 @@ impl AudioBuffer {
             SampleFormat::Int24 => {
                 for value in self.to_i24() {
                     out.extend_from_slice(&value.to_le_bytes()[0..3]);
+                }
+            }
+            SampleFormat::Int32 => {
+                for value in self.to_i32() {
+                    out.extend_from_slice(&value.to_le_bytes());
                 }
             }
         }
@@ -1786,12 +1961,16 @@ where
     parts.into_iter().flatten().collect()
 }
 
-/// How many threads a piece of work is split across.
-fn worker_count(count: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1);
-    cores.min(count).max(1)
+/// How many threads a piece of work is split across under R4 and R16.
+pub(crate) fn worker_count(count: usize) -> usize {
+    let policy = disc_library::memory_budget::shared_policy();
+    let cores = disc_library::memory_budget::host_cpu_cores();
+    let limit = if policy.mode.is_yolo() {
+        cores
+    } else {
+        cores
+    };
+    limit.min(count).max(1)
 }
 
 // ---------------------------------------------------------------------------
@@ -3144,8 +3323,13 @@ fn encode_alac_packets(
     let (bit_depth, samples_i32): (u8, Vec<i32>) = match buffer.format() {
         SampleFormat::Int16 => (16, buffer.to_i16().into_iter().map(i32::from).collect()),
         SampleFormat::Int24 | SampleFormat::Float32 => (24, buffer.to_i24()),
+        SampleFormat::Int32 => (32, buffer.to_i32()),
     };
-    let mask = if bit_depth == 24 { 0xFF_FFFF } else { 0xFFFF };
+    let mask = match bit_depth {
+        32 => 0xFFFF_FFFF,
+        24 => 0x00FF_FFFF,
+        _ => 0x0000_FFFF,
+    };
     let total_frames = buffer.frames() as usize;
     let block = block_frames as usize;
     let packet_count = total_frames.div_ceil(block);
@@ -3240,18 +3424,27 @@ fn encode_flac_stream(buffer: &AudioBuffer) -> R<EncodedFlacStream> {
     let (bits_per_sample, pcm): (u16, Vec<i32>) = match buffer.format() {
         SampleFormat::Int16 => (16, buffer.to_i16().into_iter().map(i32::from).collect()),
         SampleFormat::Int24 | SampleFormat::Float32 => (24, buffer.to_i24()),
+        SampleFormat::Int32 => (32, buffer.to_i32()),
     };
 
     // RFC 9639 Section 8.2: MD5 over interleaved little-endian signed PCM bytes.
     let mut md5 = Md5Hasher::new();
-    if bits_per_sample == 24 {
-        for &s in &pcm {
-            let b = s.to_le_bytes();
-            md5.update(&b[0..3]);
+    match bits_per_sample {
+        32 => {
+            for &s in &pcm {
+                md5.update(&s.to_le_bytes());
+            }
         }
-    } else {
-        for &s in &pcm {
-            md5.update(&(s as i16).to_le_bytes());
+        24 => {
+            for &s in &pcm {
+                let b = s.to_le_bytes();
+                md5.update(&b[0..3]);
+            }
+        }
+        _ => {
+            for &s in &pcm {
+                md5.update(&(s as i16).to_le_bytes());
+            }
         }
     }
     let pcm_md5 = md5.finalize();
@@ -3344,7 +3537,12 @@ fn encode_flac_frame(
     out.push((bs_code << 4) | sr_code);
 
     let ch_code = ((channels - 1) as u8) & 0x07;
-    let bps_code = if bits_per_sample == 24 { 0b110 } else { 0b100 };
+    let bps_code = match bits_per_sample {
+        32 => 0b111,
+        24 => 0b110,
+        16 => 0b100,
+        _ => 0b000,
+    };
     out.push((ch_code << 4) | (bps_code << 1));
 
     write_flac_utf8_u64(&mut out, frame_number);
@@ -3360,23 +3558,33 @@ fn encode_flac_frame(
         if is_constant {
             // CONSTANT subframe: header byte 0x00 (0 | 000000 | 0)
             out.push(0x00);
-            if bits_per_sample == 24 {
-                let b = first.to_be_bytes();
-                out.extend_from_slice(&[b[1], b[2], b[3]]);
-            } else {
-                out.extend_from_slice(&(first as i16).to_be_bytes());
+            match bits_per_sample {
+                32 => out.extend_from_slice(&first.to_be_bytes()),
+                24 => {
+                    let b = first.to_be_bytes();
+                    out.extend_from_slice(&[b[1], b[2], b[3]]);
+                }
+                _ => out.extend_from_slice(&(first as i16).to_be_bytes()),
             }
         } else {
             // VERBATIM subframe: header byte 0x02 (0 | 000001 | 0)
             out.push(0x02);
-            if bits_per_sample == 24 {
-                for i in 0..samples_per_ch {
-                    let b = interleaved[i * channels + ch].to_be_bytes();
-                    out.extend_from_slice(&[b[1], b[2], b[3]]);
+            match bits_per_sample {
+                32 => {
+                    for i in 0..samples_per_ch {
+                        out.extend_from_slice(&interleaved[i * channels + ch].to_be_bytes());
+                    }
                 }
-            } else {
-                for i in 0..samples_per_ch {
-                    out.extend_from_slice(&(interleaved[i * channels + ch] as i16).to_be_bytes());
+                24 => {
+                    for i in 0..samples_per_ch {
+                        let b = interleaved[i * channels + ch].to_be_bytes();
+                        out.extend_from_slice(&[b[1], b[2], b[3]]);
+                    }
+                }
+                _ => {
+                    for i in 0..samples_per_ch {
+                        out.extend_from_slice(&(interleaved[i * channels + ch] as i16).to_be_bytes());
+                    }
                 }
             }
         }
@@ -3448,24 +3656,336 @@ fn flac_crc16(data: &[u8]) -> u16 {
     crc
 }
 
+/// Stream an `AudioBuffer` directly into a RIFF WAVE writer in bounded R16
+/// I/O chunks without materializing a full encoded output buffer in memory.
+///
+/// - `SampleFormat::Int32` is written losslessly as 32-bit signed integer PCM
+///   (`pcm_s32le`, preserving all 32 integer bits with zero `f32` conversion).
+/// - All other formats are written as 32-bit IEEE float PCM (`pcm_f32le`).
+///
+/// Returns `(codec_label, bytes_written)`.
+pub fn write_wav_to_writer<W: Write>(
+    writer: &mut W,
+    buffer: &AudioBuffer,
+) -> R<(&'static str, u64)> {
+    if buffer.frames() == 0 {
+        return Err("the sound holds no frames to encode as WAVE".to_string());
+    }
+    let channels = buffer.channels();
+    let sample_rate = buffer.sample_rate();
+    let stride = 4usize;
+    let block_align = channels
+        .checked_mul(stride)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .filter(|bytes| *bytes != 0)
+        .ok_or_else(|| "Invalid Wave block alignment".to_string())?;
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .filter(|rate| *rate != 0)
+        .ok_or_else(|| "Invalid Wave byte rate".to_string())?;
+    let is_int32 = buffer.format() == SampleFormat::Int32;
+    let extended = channels > 2;
+    let inner_code: u16 = if is_int32 { 1 } else { 3 };
+    let code: u16 = if extended && is_int32 { 0xFFFE } else { inner_code };
+    let format_len: usize = if extended { 40 } else { 18 };
+    let total_samples = buffer.samples().len();
+    let body_len = total_samples
+        .checked_mul(stride)
+        .filter(|len| *len <= u32::MAX as usize - (20 + format_len))
+        .ok_or_else(|| "Wave data exceeds the RIFF size limit".to_string())?;
+
+    let mut header = Vec::with_capacity(28 + format_len);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&((4 + 8 + format_len + 8 + body_len) as u32).to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&(format_len as u32).to_le_bytes());
+    header.extend_from_slice(&code.to_le_bytes());
+    header.extend_from_slice(&(channels as u16).to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes());
+    if extended {
+        let mask: u32 = match channels {
+            1 => 0x4,
+            2 => 0x3,
+            3 => 0x7,
+            4 => 0x33,
+            5 => 0x37,
+            6 => 0x3F,
+            7 => 0x70F,
+            8 => 0x63F,
+            _ => 0,
+        };
+        header.extend_from_slice(&22u16.to_le_bytes());
+        header.extend_from_slice(&32u16.to_le_bytes());
+        header.extend_from_slice(&mask.to_le_bytes());
+        let mut subformat = [0u8; 16];
+        subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
+        subformat[6] = 0x10;
+        subformat[8] = 0x80;
+        subformat[10] = 0xAA;
+        subformat[12] = 0x38;
+        subformat[13] = 0x9B;
+        subformat[14] = 0x71;
+        header.extend_from_slice(&subformat);
+    } else {
+        header.extend_from_slice(&0u16.to_le_bytes());
+    }
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&(body_len as u32).to_le_bytes());
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("failed to write WAVE header: {e}"))?;
+
+    let policy = disc_library::memory_budget::shared_policy();
+    let chunk_bytes = disc_library::memory_budget::delivery_chunk_bytes(&policy, 256 * 1024);
+    let samples_per_chunk = (chunk_bytes / 4).max(4096);
+    let mut chunk_buf = Vec::new();
+    chunk_buf
+        .try_reserve_exact(samples_per_chunk * 4)
+        .map_err(|_| "WAVE streaming chunk allocation failed".to_string())?;
+
+    let samples = buffer.samples();
+    let scale = buffer.format().full_scale_units();
+    let mut pos = 0usize;
+    while pos < samples.len() {
+        let end = (pos + samples_per_chunk).min(samples.len());
+        chunk_buf.clear();
+        if is_int32 {
+            for &value in &samples[pos..end] {
+                let rounded = value.round();
+                let s = if rounded <= -2147483648.0 {
+                    i32::MIN
+                } else if rounded >= 2147483647.0 {
+                    i32::MAX
+                } else {
+                    rounded as i32
+                };
+                chunk_buf.extend_from_slice(&s.to_le_bytes());
+            }
+        } else {
+            for &value in &samples[pos..end] {
+                let clamped = ((value / scale) as f32).clamp(-1.0, 1.0);
+                chunk_buf.extend_from_slice(&clamped.to_le_bytes());
+            }
+        }
+        writer
+            .write_all(&chunk_buf)
+            .map_err(|e| format!("failed to write WAVE audio chunk: {e}"))?;
+        pos = end;
+    }
+
+    let codec = if is_int32 { "pcm-int32" } else { "pcm-float32" };
+    Ok((codec, (header.len() + body_len) as u64))
+}
+
+fn convert_chunk_to_flac_pcm(
+    buffer: &AudioBuffer,
+    bits_per_sample: u16,
+    start_frame: usize,
+    count_frames: usize,
+    out: &mut Vec<i32>,
+) {
+    let channels = buffer.channels();
+    let samples = buffer.samples();
+    let start_idx = start_frame * channels;
+    let end_idx = (start_frame + count_frames) * channels;
+    let slice = &samples[start_idx..end_idx];
+    out.clear();
+    let scale = buffer.format().full_scale_units();
+    match (buffer.format(), bits_per_sample) {
+        (SampleFormat::Int16, 16) => {
+            for &v in slice {
+                out.push(v.round().clamp(-32768.0, 32767.0) as i32);
+            }
+        }
+        (SampleFormat::Int24, 24) => {
+            for &v in slice {
+                out.push(v.round().clamp(-8388608.0, 8388607.0) as i32);
+            }
+        }
+        (SampleFormat::Int32, 32) => {
+            for &v in slice {
+                let r = v.round();
+                let s = if r <= -2147483648.0 {
+                    i32::MIN
+                } else if r >= 2147483647.0 {
+                    i32::MAX
+                } else {
+                    r as i32
+                };
+                out.push(s);
+            }
+        }
+        (_, 32) => {
+            for &v in slice {
+                out.push(quantize(v / scale, 2147483648.0, 2147483647.0) as i32);
+            }
+        }
+        (_, 24) => {
+            for &v in slice {
+                out.push(quantize(v / scale, 8388608.0, 8388607.0) as i32);
+            }
+        }
+        _ => {
+            for &v in slice {
+                out.push(quantize(v / scale, 32768.0, 32767.0) as i32);
+            }
+        }
+    }
+}
+
+fn build_flac_streaminfo_bytes(
+    block_size: u16,
+    min_frame_size: u32,
+    max_frame_size: u32,
+    sample_rate: u32,
+    channels: usize,
+    bits_per_sample: u16,
+    total_samples: u64,
+    pcm_md5: &[u8; 16],
+) -> [u8; 34] {
+    let mut streaminfo = [0u8; 34];
+    streaminfo[0..2].copy_from_slice(&block_size.to_be_bytes());
+    streaminfo[2..4].copy_from_slice(&block_size.to_be_bytes());
+    let min_fs = min_frame_size.min(0xFF_FFFF);
+    let max_fs = max_frame_size.min(0xFF_FFFF);
+    streaminfo[4..7].copy_from_slice(&min_fs.to_be_bytes()[1..4]);
+    streaminfo[7..10].copy_from_slice(&max_fs.to_be_bytes()[1..4]);
+    let sr = sample_rate & 0xF_FFFF;
+    let ch_m1 = ((channels - 1) & 0x07) as u32;
+    let bps_m1 = ((bits_per_sample - 1) & 0x1F) as u32;
+    let hi_total = ((total_samples >> 32) & 0x0F) as u32;
+    let packed = (sr << 12) | (ch_m1 << 9) | (bps_m1 << 4) | hi_total;
+    streaminfo[10..14].copy_from_slice(&packed.to_be_bytes());
+    streaminfo[14..18].copy_from_slice(&(total_samples as u32).to_be_bytes());
+    streaminfo[18..34].copy_from_slice(pcm_md5);
+    streaminfo
+}
+
+fn update_flac_md5(md5: &mut Md5Hasher, pcm: &[i32], bits_per_sample: u16) {
+    match bits_per_sample {
+        32 => {
+            for &s in pcm {
+                md5.update(&s.to_le_bytes());
+            }
+        }
+        24 => {
+            for &s in pcm {
+                let b = s.to_le_bytes();
+                md5.update(&b[0..3]);
+            }
+        }
+        _ => {
+            for &s in pcm {
+                md5.update(&(s as i16).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Stream a standalone RFC 9639 `.flac` file directly into `writer` one
+/// 1024-frame block at a time, patching `STREAMINFO` (min/max frame size and
+/// PCM MD5) in place at completion so no full-file output buffer is materialized.
+pub fn write_flac_to_writer<W: Write + Seek>(writer: &mut W, buffer: &AudioBuffer) -> R<u64> {
+    if buffer.frames() == 0 {
+        return Err("the sound holds no frames to encode as FLAC".to_string());
+    }
+    let channels = buffer.channels();
+    if channels == 0 || channels > 8 {
+        return Err(format!("FLAC supports 1 to 8 channels, not {channels}"));
+    }
+    let sample_rate = buffer.sample_rate();
+    if sample_rate == 0 || sample_rate > 655_350 {
+        return Err(format!(
+            "the sample rate {sample_rate} is outside the FLAC range (1..=655350 Hz)"
+        ));
+    }
+    let bits_per_sample: u16 = match buffer.format() {
+        SampleFormat::Int16 => 16,
+        SampleFormat::Int24 | SampleFormat::Float32 => 24,
+        SampleFormat::Int32 => 32,
+    };
+
+    let base_pos = writer
+        .stream_position()
+        .map_err(|e| format!("failed to query FLAC writer offset: {e}"))?;
+    writer
+        .write_all(b"fLaC")
+        .and_then(|()| writer.write_all(&[0x80, 0x00, 0x00, 34]))
+        .and_then(|()| writer.write_all(&[0u8; 34]))
+        .map_err(|e| format!("failed to write FLAC header: {e}"))?;
+
+    let block_size: usize = 1024;
+    let total_frames = buffer.frames() as usize;
+    let mut md5 = Md5Hasher::new();
+    let mut pcm_chunk = Vec::with_capacity(block_size * channels);
+    let mut min_frame_size = u32::MAX;
+    let mut max_frame_size = 0u32;
+    let mut bytes_written = 42u64;
+
+    let mut frame_index = 0u64;
+    let mut start = 0usize;
+    while start < total_frames {
+        let count = block_size.min(total_frames - start);
+        convert_chunk_to_flac_pcm(buffer, bits_per_sample, start, count, &mut pcm_chunk);
+        update_flac_md5(&mut md5, &pcm_chunk, bits_per_sample);
+        let encoded = encode_flac_frame(
+            &pcm_chunk,
+            count,
+            channels,
+            sample_rate,
+            bits_per_sample,
+            frame_index,
+        );
+        let len = encoded.len() as u32;
+        min_frame_size = min_frame_size.min(len);
+        max_frame_size = max_frame_size.max(len);
+        writer
+            .write_all(&encoded)
+            .map_err(|e| format!("failed to write FLAC frame: {e}"))?;
+        bytes_written += encoded.len() as u64;
+        frame_index += 1;
+        start += count;
+    }
+
+    let pcm_md5 = md5.finalize();
+    let streaminfo = build_flac_streaminfo_bytes(
+        block_size as u16,
+        min_frame_size,
+        max_frame_size,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        buffer.frames(),
+        &pcm_md5,
+    );
+    writer
+        .seek(SeekFrom::Start(base_pos + 8))
+        .and_then(|_| writer.write_all(&streaminfo))
+        .and_then(|_| writer.seek(SeekFrom::Start(base_pos + bytes_written)))
+        .map_err(|e| format!("failed to finalize FLAC STREAMINFO: {e}"))?;
+    Ok(bytes_written)
+}
+
 /// Build a standalone RFC 9639 `.flac` file from a sound buffer.
 pub fn build_flac(buffer: &AudioBuffer) -> R<Vec<u8>> {
-    let encoded = encode_flac_stream(buffer)?;
-    let body_len: usize = encoded.frames.iter().map(|(bytes, _)| bytes.len()).sum();
-    let mut out = Vec::with_capacity(42 + body_len);
-    out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
-    out.extend_from_slice(&encoded.streaminfo);
-    for (frame, _) in encoded.frames {
-        out.extend_from_slice(&frame);
-    }
-    Ok(out)
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    write_flac_to_writer(&mut cursor, buffer)?;
+    Ok(cursor.into_inner())
 }
 
 /// Write a standalone RFC 9639 `.flac` file from a sound buffer.
 pub fn write_flac(path: &Path, buffer: &AudioBuffer) -> R<()> {
-    let bytes = build_flac(buffer)?;
-    std::fs::write(path, bytes)
+    let file = std::fs::File::create(path)
+        .map_err(|error| format!("the file {} could not be written: {error}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_flac_to_writer(&mut writer, buffer)
+        .map_err(|error| format!("the file {} could not be written: {error}", path.display()))?;
+    writer
+        .flush()
         .map_err(|error| format!("the file {} could not be written: {error}", path.display()))
 }
 
@@ -3546,18 +4066,7 @@ fn append_ogg_packet_pages(
     }
 }
 
-/// Build an RFC 3533 Ogg container carrying an RFC 9639 Ogg FLAC audio stream.
-pub fn build_ogg_flac(buffer: &AudioBuffer) -> R<Vec<u8>> {
-    let encoded = encode_flac_stream(buffer)?;
-    let serial: u32 = 0x464C_4143
-        ^ buffer.sample_rate().wrapping_mul(0x9E37_79B1)
-        ^ (buffer.channels() as u32).wrapping_mul(0x85EB_CA6B);
-    let serial = if serial == 0 { 1 } else { serial };
-
-    let mut out = Vec::new();
-    let mut seq = 0u32;
-
-    // BOS Page 0: 51-byte Ogg FLAC 1.0 identification header + STREAMINFO.
+fn build_ogg_flac_bos_page(serial: u32, streaminfo: &[u8; 34]) -> Vec<u8> {
     let mut id_header = Vec::with_capacity(51);
     id_header.push(0x7F);
     id_header.extend_from_slice(b"FLAC");
@@ -3566,29 +4075,139 @@ pub fn build_ogg_flac(buffer: &AudioBuffer) -> R<Vec<u8>> {
     id_header.extend_from_slice(&1u16.to_be_bytes()); // 1 metadata header packet follows
     id_header.extend_from_slice(b"fLaC");
     id_header.extend_from_slice(&[0x00, 0x00, 0x00, 34]); // STREAMINFO (not last)
-    id_header.extend_from_slice(&encoded.streaminfo);
-    append_ogg_packet_pages(&mut out, &id_header, serial, &mut seq, 0, true, false);
+    id_header.extend_from_slice(streaminfo);
+    let mut page = Vec::with_capacity(79);
+    let mut seq = 0u32;
+    append_ogg_packet_pages(&mut page, &id_header, serial, &mut seq, 0, true, false);
+    page
+}
+
+/// Stream an RFC 3533 Ogg container carrying an RFC 9639 Ogg FLAC audio stream
+/// directly into `writer` one 1024-frame FLAC block at a time, patching the
+/// BOS Page 0 `STREAMINFO` and Ogg CRC-32 in place at completion.
+pub fn write_ogg_flac_to_writer<W: Write + Seek>(
+    writer: &mut W,
+    buffer: &AudioBuffer,
+) -> R<u64> {
+    if buffer.frames() == 0 {
+        return Err("the sound holds no frames to encode as FLAC".to_string());
+    }
+    let channels = buffer.channels();
+    if channels == 0 || channels > 8 {
+        return Err(format!("FLAC supports 1 to 8 channels, not {channels}"));
+    }
+    let sample_rate = buffer.sample_rate();
+    if sample_rate == 0 || sample_rate > 655_350 {
+        return Err(format!(
+            "the sample rate {sample_rate} is outside the FLAC range (1..=655350 Hz)"
+        ));
+    }
+    let bits_per_sample: u16 = match buffer.format() {
+        SampleFormat::Int16 => 16,
+        SampleFormat::Int24 | SampleFormat::Float32 => 24,
+        SampleFormat::Int32 => 32,
+    };
+
+    let serial: u32 = 0x464C_4143
+        ^ sample_rate.wrapping_mul(0x9E37_79B1)
+        ^ (channels as u32).wrapping_mul(0x85EB_CA6B);
+    let serial = if serial == 0 { 1 } else { serial };
+
+    let base_pos = writer
+        .stream_position()
+        .map_err(|e| format!("failed to query Ogg FLAC writer offset: {e}"))?;
+
+    // Placeholder BOS Page 0 (always exactly 79 bytes).
+    let placeholder_bos = build_ogg_flac_bos_page(serial, &[0u8; 34]);
+    writer
+        .write_all(&placeholder_bos)
+        .map_err(|e| format!("failed to write Ogg FLAC BOS page: {e}"))?;
+    let mut bytes_written = placeholder_bos.len() as u64;
 
     // Page 1: minimal empty VORBIS_COMMENT metadata block (is_last = 1, zero vendor string).
+    let mut seq = 1u32;
+    let mut page_buf = Vec::new();
     let comment: [u8; 12] = [0x84, 0x00, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
-    append_ogg_packet_pages(&mut out, &comment, serial, &mut seq, 0, false, false);
+    append_ogg_packet_pages(&mut page_buf, &comment, serial, &mut seq, 0, false, false);
+    writer
+        .write_all(&page_buf)
+        .map_err(|e| format!("failed to write Ogg FLAC comment page: {e}"))?;
+    bytes_written += page_buf.len() as u64;
 
-    // Subsequent pages: FLAC audio frames with cumulative sample granule position.
-    let total_packets = encoded.frames.len();
+    let block_size: usize = 1024;
+    let total_frames = buffer.frames() as usize;
+    let mut md5 = Md5Hasher::new();
+    let mut pcm_chunk = Vec::with_capacity(block_size * channels);
+    let mut min_frame_size = u32::MAX;
+    let mut max_frame_size = 0u32;
     let mut granule = 0u64;
-    for (idx, (frame, samples)) in encoded.frames.iter().enumerate() {
-        granule += u64::from(*samples);
-        let is_last = idx + 1 == total_packets;
-        append_ogg_packet_pages(&mut out, frame, serial, &mut seq, granule, false, is_last);
+    let mut frame_index = 0u64;
+    let mut start = 0usize;
+
+    while start < total_frames {
+        let count = block_size.min(total_frames - start);
+        convert_chunk_to_flac_pcm(buffer, bits_per_sample, start, count, &mut pcm_chunk);
+        update_flac_md5(&mut md5, &pcm_chunk, bits_per_sample);
+        let encoded = encode_flac_frame(
+            &pcm_chunk,
+            count,
+            channels,
+            sample_rate,
+            bits_per_sample,
+            frame_index,
+        );
+        let len = encoded.len() as u32;
+        min_frame_size = min_frame_size.min(len);
+        max_frame_size = max_frame_size.max(len);
+        granule += count as u64;
+        let is_last = start + count >= total_frames;
+        page_buf.clear();
+        append_ogg_packet_pages(&mut page_buf, &encoded, serial, &mut seq, granule, false, is_last);
+        writer
+            .write_all(&page_buf)
+            .map_err(|e| format!("failed to write Ogg FLAC audio page: {e}"))?;
+        bytes_written += page_buf.len() as u64;
+        frame_index += 1;
+        start += count;
     }
 
-    Ok(out)
+    let pcm_md5 = md5.finalize();
+    let streaminfo = build_flac_streaminfo_bytes(
+        block_size as u16,
+        min_frame_size,
+        max_frame_size,
+        sample_rate,
+        channels,
+        bits_per_sample,
+        buffer.frames(),
+        &pcm_md5,
+    );
+    let final_bos = build_ogg_flac_bos_page(serial, &streaminfo);
+    debug_assert_eq!(final_bos.len(), placeholder_bos.len());
+    writer
+        .seek(SeekFrom::Start(base_pos))
+        .and_then(|_| writer.write_all(&final_bos))
+        .and_then(|_| writer.seek(SeekFrom::Start(base_pos + bytes_written)))
+        .map_err(|e| format!("failed to finalize Ogg FLAC BOS STREAMINFO: {e}"))?;
+    Ok(bytes_written)
+}
+
+/// Build an RFC 3533 Ogg container carrying an RFC 9639 Ogg FLAC audio stream.
+pub fn build_ogg_flac(buffer: &AudioBuffer) -> R<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    write_ogg_flac_to_writer(&mut cursor, buffer)?;
+    Ok(cursor.into_inner())
 }
 
 /// Write an RFC 3533 Ogg FLAC `.ogg` file from a sound buffer.
 pub fn write_ogg_flac(path: &Path, buffer: &AudioBuffer) -> R<()> {
-    let bytes = build_ogg_flac(buffer)?;
-    std::fs::write(path, bytes)
+    let file = std::fs::File::create(path)
+        .map_err(|error| format!("the file {} could not be written: {error}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_ogg_flac_to_writer(&mut writer, buffer)
+        .map_err(|error| format!("the file {} could not be written: {error}", path.display()))?;
+    writer
+        .flush()
         .map_err(|error| format!("the file {} could not be written: {error}", path.display()))
 }
 

@@ -208,9 +208,108 @@ pub fn decode_flac(bytes: &[u8]) -> R<AudioBuffer> {
     Err("source is neither a standalone FLAC stream nor an Ogg FLAC container".to_string())
 }
 
-/// Read and decode a standalone `.flac` or Ogg FLAC (`.ogg`) file from disk.
+/// Header-only summary probed from the start of a standalone FLAC or Ogg FLAC
+/// file so R16 budget admission can run before buffering the entire file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlacStreamSummary {
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub bits_per_sample: u32,
+    pub total_samples: u64,
+}
+
+/// Probe `STREAMINFO` from the leading header bytes of a standalone FLAC or
+/// Ogg FLAC stream without decoding audio frames.
+pub fn probe_flac_header(bytes: &[u8]) -> R<FlacStreamSummary> {
+    let off = skip_id3v2_tags(bytes);
+    if bytes.len() >= off + 42 && &bytes[off..off + 4] == b"fLaC" {
+        let bh = bytes[off + 4];
+        if (bh & 0x7F) != 0 {
+            return Err("first FLAC metadata block must be STREAMINFO".to_string());
+        }
+        let len = (usize::from(bytes[off + 5]) << 16)
+            | (usize::from(bytes[off + 6]) << 8)
+            | usize::from(bytes[off + 7]);
+        if len != 34 || bytes.len() < off + 8 + 34 {
+            return Err("truncated FLAC STREAMINFO block".to_string());
+        }
+        let info = StreamInfo::parse(&bytes[off + 8..off + 42])?;
+        return Ok(FlacStreamSummary {
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            bits_per_sample: info.bits_per_sample,
+            total_samples: info.total_samples,
+        });
+    }
+    if bytes.len() >= 28 && &bytes[..4] == b"OggS" {
+        let mut pos = 0usize;
+        while pos + 27 <= bytes.len() {
+            if &bytes[pos..pos + 4] != b"OggS" || bytes[pos + 4] != 0 {
+                break;
+            }
+            let header_type = bytes[pos + 5];
+            let nsegs = usize::from(bytes[pos + 26]);
+            if pos + 27 + nsegs > bytes.len() {
+                break;
+            }
+            let payload_len: usize = bytes[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&s| usize::from(s))
+                .sum();
+            let payload_start = pos + 27 + nsegs;
+            if payload_start + payload_len > bytes.len() {
+                break;
+            }
+            if (header_type & 0x02) != 0 {
+                let payload = &bytes[payload_start..payload_start + payload_len];
+                if payload.len() >= 51
+                    && &payload[0..5] == b"\x7FFLAC"
+                    && &payload[9..13] == b"fLaC"
+                {
+                    let info = StreamInfo::parse(&payload[17..51])?;
+                    return Ok(FlacStreamSummary {
+                        sample_rate: info.sample_rate,
+                        channels: info.channels,
+                        bits_per_sample: info.bits_per_sample,
+                        total_samples: info.total_samples,
+                    });
+                }
+            } else {
+                break;
+            }
+            pos = payload_start + payload_len;
+        }
+    }
+    Err("header does not carry a complete FLAC STREAMINFO block".to_string())
+}
+
+/// Read and decode a standalone `.flac` or Ogg FLAC (`.ogg`) file from disk
+/// under the active R16 memory budget.
 pub fn read_flac(path: &Path) -> R<AudioBuffer> {
-    let bytes = std::fs::read(path)
+    use std::io::Read;
+    let file_len = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+        .len();
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut head = [0u8; 4096];
+    let n = file
+        .read(&mut head)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let decoded_est = probe_flac_header(&head[..n])
+        .ok()
+        .and_then(|s| super::estimate_decoded_buffer_bytes(s.total_samples, s.channels).ok())
+        .unwrap_or_else(|| file_len.saturating_mul(4));
+    let _guard = super::WaveformBudgetGuard::admit("flac_read", file_len.saturating_add(decoded_est))?;
+
+    let mut bytes = Vec::new();
+    let total_usize = usize::try_from(file_len)
+        .map_err(|_| format!("{} exceeds addressable memory", path.display()))?;
+    bytes
+        .try_reserve_exact(total_usize)
+        .map_err(|_| format!("unable to allocate memory to read {}", path.display()))?;
+    bytes.extend_from_slice(&head[..n]);
+    file.read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     decode_flac(&bytes)
 }
@@ -365,9 +464,7 @@ fn try_decode_seektable_parallel(
     info: &StreamInfo,
     seek_offsets: &[usize],
 ) -> Option<Vec<i32>> {
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let workers = super::worker_count(seek_offsets.len().max(1));
     if workers <= 1 || seek_offsets.len() < 4 {
         return None;
     }
@@ -436,7 +533,11 @@ fn decode_contiguous_frames(
     } else {
         0
     };
-    let mut pcm = Vec::with_capacity(cap_frames.saturating_mul(info.channels));
+    let mut pcm = Vec::new();
+    if let Some(cap) = cap_frames.checked_mul(info.channels) {
+        pcm.try_reserve_exact(cap)
+            .map_err(|_| "unable to allocate memory for FLAC decoded PCM".to_string())?;
+    }
     let mut pos = 0usize;
     while pos < slice.len() {
         if allow_trailing_id3v1
@@ -550,9 +651,7 @@ fn decode_ogg_flac(data: &[u8]) -> R<AudioBuffer> {
         return Err("Ogg FLAC stream holds no audio packets".to_string());
     }
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let workers = super::worker_count(audio_packets.len().max(1));
 
     let pcm = if workers <= 1 || audio_packets.len() < 16 {
         decode_ogg_packet_slice(audio_packets, &info)?
@@ -745,12 +844,13 @@ fn finalize_flac_pcm(info: &StreamInfo, pcm: Vec<i32>) -> R<AudioBuffer> {
         };
         AudioBuffer::from_i24(&samples_i24, info.channels, info.sample_rate)
     } else {
-        let scale = (1u64 << (bps - 1)) as f64;
-        let samples_f32: Vec<f32> = pcm
-            .into_iter()
-            .map(|s| ((s as f64) / scale) as f32)
-            .collect();
-        AudioBuffer::from_f32(&samples_f32, info.channels, info.sample_rate)
+        let shift = 32 - bps;
+        let samples_i32: Vec<i32> = if shift == 0 {
+            pcm
+        } else {
+            pcm.into_iter().map(|s| s.wrapping_shl(shift)).collect()
+        };
+        AudioBuffer::from_i32(&samples_i32, info.channels, info.sample_rate)
     }
 }
 
