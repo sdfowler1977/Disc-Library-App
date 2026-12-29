@@ -269,22 +269,6 @@ fn status_report() -> Value {
             "accelerators_supported": ["auto", "cpu", "gpu", "npu"],
             "devices_discovered": devices.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
         },
-        "connected_modules": {
-            "live_compositor": "studio_compositor",
-            "transitions": "scene_transitions",
-            "audio_mixer": "studio_audio_mixer",
-            "track_splitter": "audio_track_splitter",
-            "hotkeys_and_macros": "hotkey_macros",
-            "projectors_and_multiview": "output_projector",
-            "simulcast_streaming": "streaming_outputs",
-            "scheduled_playbooks": "capture_playbooks",
-            "media_organization": "media_organizer",
-            "recording_pause": "recording_pause",
-            "chapter_markers": "live_chapter_markers",
-            "replay_buffer": "replay_save",
-            "scene_collections": "scene_collections",
-            "webrtc_whep": "whep_studio",
-        },
     })
 }
 
@@ -2308,5 +2292,21 @@ mod tests {
             parse_video_options(zero_req.as_object().unwrap(), 2).is_err(),
             "audio_bitrate_kbps=0 must be rejected as non-positive"
         );
+    }
+
+    #[test]
+    fn status_report_omits_static_connected_modules_catalog() {
+        for req in [json!({"action": "status"}), json!({})] {
+            let report = operation(&req).expect("status operation succeeds");
+            assert_eq!(report["action"], "status");
+            assert!(
+                report.get("connected_modules").is_none(),
+                "status_report must not emit a hard-coded connected_modules catalog: {report}"
+            );
+            assert!(report["outputs"].as_array().is_some_and(|v| !v.is_empty()));
+            assert!(report["compute"]["devices_discovered"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()));
+        }
     }
 }

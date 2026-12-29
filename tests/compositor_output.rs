@@ -560,6 +560,10 @@ fn multi_format_image_media_sources_layouts_and_truthful_status() {
         .unwrap()
         .iter()
         .any(|d| d["id"] == "cpu"));
+    assert!(
+        status.get("connected_modules").is_none(),
+        "standalone studio_compositor status must not emit a static connected_modules catalog: {status}"
+    );
 
     // Render 16-bit PNG, 24-bit BMP, JPEG, and a real MP4 media clip, then ingest ALL of them.
     let mut make_png = request("plate16.png");
@@ -854,6 +858,10 @@ fn served_rpc_exposes_schema_renders_media_and_isolates_scoped_failures() {
     let status_doc: Value =
         serde_json::from_str(status_reply["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status_doc["action"], "status");
+    assert!(
+        status_doc.get("connected_modules").is_none(),
+        "RPC studio_compositor status must not emit a static connected_modules catalog: {status_doc}"
+    );
 
     // 3. tools/call render produces a real PNG on disk.
     let mut render_args = request("rpc_out.png");
@@ -885,6 +893,12 @@ fn served_rpc_exposes_schema_renders_media_and_isolates_scoped_failures() {
         json!({"name": "studio_compositor", "arguments": {"action": "status"}}),
     );
     assert_ne!(after_status["isError"], json!(true));
+    let after_status_doc: Value =
+        serde_json::from_str(after_status["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        after_status_doc.get("connected_modules").is_none(),
+        "post-failure RPC studio_compositor status must not emit a static connected_modules catalog: {after_status_doc}"
+    );
     let budget = server.rpc(
         "tools/call",
         json!({"name": "memory_budget", "arguments": {"action": "status"}}),
