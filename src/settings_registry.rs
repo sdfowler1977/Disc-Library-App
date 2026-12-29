@@ -2061,52 +2061,6 @@ impl Default for SettingsRegistry {
     }
 }
 
-/// Canonical scene collection / profile export formats advertised across
-/// settings, CLI, UI, and RPC.
-pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
-
-/// Bounded legacy input aliases for `scene_collections.export_format` and
-/// export requests so existing `studio.json` files and scripts continue to
-/// load without ever advertising or writing the obsolete identifiers.
-const LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES: [(&str, &str); 2] = [
-    ("native", "studio_json"),
-    ("obs_json", "interchange_json"),
-];
-
-/// Map a canonical scene-collection export format or bounded legacy alias onto
-/// its canonical neutral identifier (`"studio_json"` or `"interchange_json"`).
-pub fn normalize_scene_collection_export_format(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if let Some(&canonical) = SCENE_COLLECTION_EXPORT_FORMATS
-        .iter()
-        .find(|&&item| item == trimmed)
-    {
-        return Some(canonical);
-    }
-    LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES
-        .iter()
-        .find_map(|&(legacy, canonical)| (legacy == trimmed).then_some(canonical))
-}
-
-fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
-    if key == MODE_KEY {
-        return match value.as_text().and_then(Mode::parse) {
-            Some(mode) => SettingValue::Text(mode.key().to_owned()),
-            None => value,
-        };
-    }
-    if key == "scene_collections.export_format" {
-        return match value
-            .as_text()
-            .and_then(normalize_scene_collection_export_format)
-        {
-            Some(canonical) => SettingValue::Text(canonical.to_owned()),
-            None => value,
-        };
-    }
-    value
-}
-
 impl SettingsRegistry {
     /// A registry holding the built-in inventory, the built-in presets and
     /// nothing else: every setting sits at its built-in default.
@@ -2461,10 +2415,17 @@ impl SettingsRegistry {
             }
             _ => {}
         }
-        // Canonicalize renamed choices before validation so legacy saved or
-        // scripted names stay readable while never surviving a round trip.
-        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
+        // The mode is stored in the name the registry uses now, so the name
+        // the earlier builds saved never survives a round trip.
+        let value = if descriptor.key == MODE_KEY {
+            match value.as_text().and_then(Mode::parse) {
+                Some(mode) => SettingValue::Text(mode.key().to_owned()),
+                None => value,
+            }
+        } else {
+            value
+        };
         if !descriptor.visible_modes.contains(&self.mode()) {
             let owner = descriptor
                 .visible_modes
@@ -2594,9 +2555,8 @@ impl SettingsRegistry {
                 .ok_or_else(|| RegistryError::UnknownKey {
                     key: key.clone(),
                 })?;
-            let value = canonicalize_setting_value(descriptor.key, value.clone());
-            self.check_value(descriptor, &value)?;
-            profile.insert(key.clone(), value);
+            self.check_value(descriptor, value)?;
+            profile.insert(key.clone(), value.clone());
         }
         self.profile = profile;
         Ok(())
@@ -2629,7 +2589,6 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
             });
         }
-        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
         self.proposals.insert(key.to_owned(), value);
         Ok(())
@@ -2855,10 +2814,7 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = canonicalize_setting_value(
-                    descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
-                );
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
                 registry.check_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
@@ -2900,10 +2856,7 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = canonicalize_setting_value(
-                    descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
-                );
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
                 registry.check_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
@@ -3248,11 +3201,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"shape":"equal_power"}"#,
     ),
     (
-        "scene_collections",
-        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
-        r#"{}"#,
-    ),
-    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,
@@ -3279,7 +3227,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "whep_studio",
-        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        "WHEP studio viewer endpoint for remote camera ingest (action, name, http_port, bind, token, yolo)",
         r#"{}"#,
     ),
     (
@@ -3592,61 +3540,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
-    for (key, label, value_type, unit, default, rule) in [
-        (
-            "scene_collections.directory",
-            "Scene collections folder (blank uses the data folder's scene-collections)",
-            ValueType::Text,
-            Unit::Folder,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.active_collection",
-            "Active scene collection name",
-            ValueType::Text,
-            Unit::None,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.active_profile",
-            "Active profile name",
-            ValueType::Text,
-            Unit::None,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.relink_search_folder",
-            "Folder searched recursively when relinking missing media",
-            ValueType::Text,
-            Unit::Folder,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-    ] {
-        entries.push(descriptor(
-            key,
-            label,
-            value_type,
-            unit,
-            default,
-            rule,
-            BOTH_MODES,
-            1,
-        ));
-    }
-    entries.push(descriptor(
-        "scene_collections.export_format",
-        "Scene collection and profile export format",
-        ValueType::Text,
-        Unit::Choice,
-        SettingValue::Text(SCENE_COLLECTION_EXPORT_FORMATS[0].into()),
-        Rule::Choice(&SCENE_COLLECTION_EXPORT_FORMATS),
-        BOTH_MODES,
-        1,
-    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -4083,12 +3976,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "mp4", "mkv"],
         ),
         (
-            "disc.duplicate_policy",
-            "Existing movie duplicate handling (Ask, Auto side-by-side on upgrade/mismatch, Auto-replace inferior, Always side-by-side)",
-            "ask",
-            &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
-        ),
-        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -4257,7 +4144,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
-        ("output.directory", "Recording output folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),

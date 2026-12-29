@@ -1967,18 +1967,10 @@ fn register_scene_sources(
                 if session.registry_mut().contains(&id) {
                     continue;
                 }
-                match super::whep::parse_source_target(&id)? {
-                    super::whep::WhepSourceTarget::Local { endpoint, resource } => {
-                        session
-                            .registry_mut()
-                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
-                    }
-                    super::whep::WhepSourceTarget::RemoteUrl(url) => {
-                        session
-                            .registry_mut()
-                            .register_whep_url(&id, &url, None, stop.clone())?;
-                    }
-                }
+                let (endpoint_name, resource) = super::whep::parse_source_id(&id)?;
+                session
+                    .registry_mut()
+                    .register_whep(&id, &endpoint_name, &resource, stop.clone())?;
             }
             _ => {}
         }

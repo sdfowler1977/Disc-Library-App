@@ -46,7 +46,7 @@ pub enum SourceKind {
     Srt,
     /// A live network stream URL (HLS, MPEG-DASH, RTSP, or MPEG-TS).
     NetworkStream,
-    /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
+    /// A live WebRTC feed published into a WHEP ingest endpoint.
     WhepStream,
 }
 
@@ -403,7 +403,7 @@ impl SourceRegistry {
         Ok(())
     }
 
-    /// Register a scene source fed by a local WHIP ingest session or named WHEP viewer.
+    /// Register a scene source fed by a publisher on a WHEP ingest endpoint.
     pub fn register_whep(
         &mut self,
         id: &str,
@@ -412,19 +412,6 @@ impl SourceRegistry {
         stop: Arc<AtomicBool>,
     ) -> R<()> {
         let source = super::whep::WhepFrameSource::connect(endpoint_name, resource, stop)?;
-        self.register(id, Box::new(source));
-        Ok(())
-    }
-
-    /// Register a scene source subscribed directly to a remote WHEP (`draft-ietf-wish-whep`) URL.
-    pub fn register_whep_url(
-        &mut self,
-        id: &str,
-        url: &str,
-        token: Option<&str>,
-        stop: Arc<AtomicBool>,
-    ) -> R<()> {
-        let source = super::whep::WhepFrameSource::connect_url(url, token, stop)?;
         self.register(id, Box::new(source));
         Ok(())
     }
