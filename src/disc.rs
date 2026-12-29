@@ -31,6 +31,40 @@ pub fn kind(root: &Path) -> String {
     .into()
 }
 #[cfg(windows)]
+fn mounted_volume(root: &Path) -> Drive {
+    use std::hash::{Hash, Hasher};
+    let k = kind(root);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let label = root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    label.hash(&mut hasher);
+    for index in ["VIDEO_TS/VIDEO_TS.IFO", "BDMV/index.bdmv"] {
+        if let Ok(file) = File::open(root.join(index)) {
+            let mut data = Vec::new();
+            let _ = file.take(65536).read_to_end(&mut data);
+            data.hash(&mut hasher);
+        }
+    }
+    let key = if k.is_empty() {
+        String::new()
+    } else {
+        format!("{:016x}-{label}", hasher.finish())
+    };
+    Drive {
+        root: root.into(),
+        label,
+        key,
+        kind: if k.is_empty() {
+            "Unrecognized".into()
+        } else {
+            k
+        },
+    }
+}
+#[cfg(windows)]
 pub fn drives() -> Vec<Drive> {
     let mut out = vec![];
     for info in disc_os_ffi::drives::enumerate_optical_drives() {
@@ -47,6 +81,18 @@ pub fn drives() -> Vec<Drive> {
             kind: if info.mounted && k.is_empty() { "Unrecognized".into() } else { k },
             label,
         });
+    }
+    // Explicit mounts also support mounted disc folders or VM/container optical
+    // drives enumerated by drive_id across platforms.
+    let roots_str =
+        crate::overrides::resolve_mount_roots(&crate::overrides::load_extra_settings()).value;
+    if !roots_str.is_empty() {
+        let roots = std::ffi::OsString::from(roots_str);
+        for root in std::env::split_paths(&roots).filter(|p| p.is_absolute() && p.is_dir()) {
+            if !out.iter().any(|d| d.root == root) {
+                out.push(mounted_volume(&root));
+            }
+        }
     }
     out
 }

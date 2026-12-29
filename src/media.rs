@@ -1,8 +1,39 @@
 //! Media Foundation orchestration over thin safe COM wrappers in disc-os-ffi.
 use disc_os_ffi::media_mf::*;
-pub use disc_os_ffi::media_mf::{probe, Info};
+pub use disc_os_ffi::media_mf::Info;
 use std::path::Path;
 type R<T> = Result<T, String>;
+
+fn uses_in_house_mpeg_ps(src: &Path) -> bool {
+    matches!(
+        crate::media_pipeline::source::detect(src),
+        Ok(
+            crate::media_pipeline::source::SourceKind::ProgramStream
+                | crate::media_pipeline::source::SourceKind::Mpeg2Elementary
+        )
+    )
+}
+
+fn info_from_pipeline(info: crate::media_pipeline::source::Info) -> Info {
+    Info {
+        size: info.size,
+        par: info.par,
+        fps: info.fps,
+        ticks: info.ticks,
+        video: info.video,
+        audio: info.audio,
+    }
+}
+
+/// Probe a media source. DVD VOB / MPEG-2 program streams and bare MPEG-2
+/// elementary streams are probed through the in-house Rust demuxer rather
+/// than Windows Media Foundation (which rejects VOB containers with C00D36E5).
+pub fn probe(src: &Path) -> R<Info> {
+    if uses_in_house_mpeg_ps(src) {
+        return crate::media_pipeline::probe(src).map(info_from_pipeline);
+    }
+    disc_os_ffi::media_mf::probe(src)
+}
 
 use crate::hw_encoder_tuning::{
     self, CodecAdjustment, CodecProfile, CodecSupport, EncodeReceipt, NegotiatedCodec,
@@ -152,6 +183,32 @@ pub fn encode(
     quality: crate::quality::Quality,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    if uses_in_house_mpeg_ps(src) {
+        let info = probe(src)?;
+        let (_, h) = target(&info, height)?;
+        let bitrate = quality.kbps(h, false);
+        let summary = crate::quality::encode(
+            src,
+            out,
+            &info,
+            height,
+            quality,
+            detail,
+            &mut progress,
+        )?;
+        let receipt = EncodeReceipt {
+            platform: hw_encoder_tuning::EncoderPlatform::host(),
+            codec: hw_encoder_tuning::VideoCodec::H264,
+            pixel_format: hw_encoder_tuning::PixelFormat::Nv12,
+            bit_depth: 8,
+            hardware: false,
+            bitrate_kbps: bitrate,
+            rate_control: RateControlMode::VariableBitrate,
+            lookahead_frames: 0,
+            adjustments: vec![CodecAdjustment::SoftwarePath],
+        };
+        return Ok(format!("{summary}  ·  {}", receipt.summary()));
+    }
     let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
@@ -334,7 +391,10 @@ pub fn encode(
     ))
 }
 
-pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
+pub fn preview(src: &Path, start_ms: u64, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
+    if uses_in_house_mpeg_ps(src) {
+        return crate::media_pipeline::preview_stream_from(src, start_ms, &mut frame);
+    }
     let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
@@ -356,8 +416,8 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> b
         }
         let start = *first.get_or_insert(ts);
         let ms = (ts - start) / 10000;
-        if ms > 30000 {
-            break;
+        if ms < start_ms as i64 {
+            continue;
         }
         let mut buf = vec![0u32; 640 * 360];
         sample.pixels(|p| {
@@ -404,6 +464,15 @@ impl PreviewAudio {
 /// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
 pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
     use std::sync::atomic::Ordering::Relaxed;
+    if uses_in_house_mpeg_ps(src) {
+        let info = crate::media_pipeline::probe(src)?;
+        if info.audio == 0 {
+            return Err("The source has no audio track".into());
+        }
+        stats.samples.store(info.ticks / 100, Relaxed);
+        stats.done.store(true, Relaxed);
+        return Ok(());
+    }
     let _s = Session::new()?;
     let r = C::reader(src)?;
     r.select(ALL, false)?;

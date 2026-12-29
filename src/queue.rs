@@ -1,6 +1,6 @@
 use crate::{disc::*, media};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -13,13 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub fn home() -> PathBuf {
-    let mut ex = crate::overrides::ExtraSettings::default();
-    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
-        if let Ok(s) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
-            ex.load_from_lines(s.lines().skip(16));
-        }
-    }
-    crate::overrides::resolve_data_dir(&ex).value
+    crate::overrides::data_home()
 }
 pub fn id() -> String {
     format!(
@@ -75,11 +69,143 @@ pub(crate) fn lock_reader<'a>(lock: &'a Mutex<()>, stop: &AtomicBool) -> R<Mutex
     }
 }
 
-/// A fixed limit for independent disc jobs. A zero limit is never constructed.
+struct BatchState {
+    active: usize,
+    limit: usize,
+    released: bool,
+}
+
+struct QueuedTask {
+    batch_id: Option<u64>,
+    stop: Arc<AtomicBool>,
+    run: Box<dyn FnOnce(JobPermit) + Send + 'static>,
+    on_stopped: Box<dyn FnOnce() + Send + 'static>,
+    on_error: Box<dyn FnOnce(String) + Send + 'static>,
+}
+
+struct SchedulerState {
+    active: usize,
+    live_threads: usize,
+    spawned_threads: usize,
+    peak_live_threads: usize,
+    peak_active: usize,
+    queue: VecDeque<QueuedTask>,
+    next_batch_id: u64,
+    batches: HashMap<u64, BatchState>,
+}
+
+impl SchedulerState {
+    fn batch_allows(&self, batch_id: Option<u64>) -> bool {
+        match batch_id {
+            None => true,
+            Some(id) => self
+                .batches
+                .get(&id)
+                .map_or(true, |batch| batch.active < batch.limit),
+        }
+    }
+
+    fn increment_batch(&mut self, batch_id: Option<u64>) {
+        if let Some(id) = batch_id {
+            if let Some(batch) = self.batches.get_mut(&id) {
+                batch.active += 1;
+            }
+        }
+    }
+
+    fn decrement_batch(&mut self, batch_id: Option<u64>) {
+        if let Some(id) = batch_id {
+            let remove = if let Some(batch) = self.batches.get_mut(&id) {
+                batch.active = batch.active.saturating_sub(1);
+                batch.released && batch.active == 0
+            } else {
+                false
+            };
+            if remove {
+                self.batches.remove(&id);
+            }
+        }
+    }
+
+    fn drain_stopped(&mut self) -> Vec<Box<dyn FnOnce() + Send + 'static>> {
+        let mut stopped = Vec::new();
+        let mut idx = 0;
+        while idx < self.queue.len() {
+            if self.queue[idx].stop.load(Ordering::Acquire) {
+                let task = self.queue.remove(idx).expect("queued task at valid index");
+                stopped.push(task.on_stopped);
+            } else {
+                idx += 1;
+            }
+        }
+        stopped
+    }
+}
+
+/// A bounded worker pool for independent disc jobs. A zero limit is never
+/// constructed, and no worker thread is ever spawned before acquiring a permit.
 pub(crate) struct JobScheduler {
     limit: usize,
-    active: Mutex<usize>,
+    state: Mutex<SchedulerState>,
     available: Condvar,
+}
+
+pub(crate) struct BatchHandle {
+    scheduler: Arc<JobScheduler>,
+    id: u64,
+    limit: usize,
+}
+
+impl BatchHandle {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+impl Drop for BatchHandle {
+    fn drop(&mut self) {
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remove = if let Some(batch) = state.batches.get_mut(&self.id) {
+            batch.released = true;
+            batch.active == 0
+        } else {
+            false
+        };
+        if remove {
+            state.batches.remove(&self.id);
+        }
+    }
+}
+
+struct WorkerThreadGuard {
+    scheduler: Arc<JobScheduler>,
+    dispatch_on_drop: bool,
+}
+
+impl Drop for WorkerThreadGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.live_threads = state.live_threads.saturating_sub(1);
+            self.scheduler.available.notify_all();
+        }
+        if self.dispatch_on_drop {
+            self.scheduler.dispatch_available();
+        }
+    }
 }
 
 impl JobScheduler {
@@ -89,50 +215,321 @@ impl JobScheduler {
         }
         Ok(Arc::new(Self {
             limit,
-            active: Mutex::new(0),
+            state: Mutex::new(SchedulerState {
+                active: 0,
+                live_threads: 0,
+                spawned_threads: 0,
+                peak_live_threads: 0,
+                peak_active: 0,
+                queue: VecDeque::new(),
+                next_batch_id: 1,
+                batches: HashMap::new(),
+            }),
             available: Condvar::new(),
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn limit(&self) -> usize {
         self.limit
     }
 
+    pub(crate) fn register_batch(self: &Arc<Self>, requested: usize) -> BatchHandle {
+        let effective = requested.max(1).min(self.limit);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = state.next_batch_id;
+        state.next_batch_id = state.next_batch_id.wrapping_add(1).max(1);
+        state.batches.insert(
+            id,
+            BatchState {
+                active: 0,
+                limit: effective,
+                released: false,
+            },
+        );
+        BatchHandle {
+            scheduler: Arc::clone(self),
+            id,
+            limit: effective,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn acquire(self: &Arc<Self>, stop: &AtomicBool) -> Option<JobPermit> {
-        let mut active = self
-            .active
+        self.acquire_inner(stop, None, false)
+    }
+
+    pub(crate) fn acquire_worker(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        batch_id: Option<u64>,
+    ) -> Option<JobPermit> {
+        self.acquire_inner(stop, batch_id, true)
+    }
+
+    fn acquire_inner(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        batch_id: Option<u64>,
+        from_worker: bool,
+    ) -> Option<JobPermit> {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if stop.load(Ordering::Acquire) {
                 return None;
             }
-            if *active < self.limit {
-                *active += 1;
-                return Some(JobPermit(Arc::clone(self)));
+            if state.active < self.limit && state.batch_allows(batch_id) {
+                state.active += 1;
+                state.peak_active = state.peak_active.max(state.active);
+                state.increment_batch(batch_id);
+                return Some(JobPermit {
+                    scheduler: Arc::clone(self),
+                    batch_id,
+                    from_worker,
+                });
             }
             let waited = self
                 .available
-                .wait_timeout(active, Duration::from_millis(100));
-            active = match waited {
+                .wait_timeout(state, Duration::from_millis(100));
+            state = match waited {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
     }
+
+    pub(crate) fn drain_stopped(&self) {
+        let stopped = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.drain_stopped()
+        };
+        for callback in stopped {
+            callback();
+        }
+    }
+
+    fn try_take_next_task(self: &Arc<Self>) -> Option<(QueuedTask, JobPermit)> {
+        let (stopped, next) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stopped = state.drain_stopped();
+            let found = if state.active < self.limit {
+                state
+                    .queue
+                    .iter()
+                    .position(|task| state.batch_allows(task.batch_id))
+            } else {
+                None
+            };
+            let next = found.map(|idx| {
+                let task = state.queue.remove(idx).expect("runnable queued task");
+                state.active += 1;
+                state.peak_active = state.peak_active.max(state.active);
+                state.increment_batch(task.batch_id);
+                let permit = JobPermit {
+                    scheduler: Arc::clone(self),
+                    batch_id: task.batch_id,
+                    from_worker: true,
+                };
+                (task, permit)
+            });
+            (stopped, next)
+        };
+        for callback in stopped {
+            callback();
+        }
+        next
+    }
+
+    fn spawn_worker_with_permit(
+        self: &Arc<Self>,
+        first_task: QueuedTask,
+        first_permit: JobPermit,
+        mut thread_guard: WorkerThreadGuard,
+    ) -> R<()> {
+        let scheduler = Arc::clone(self);
+        let QueuedTask {
+            run: first_run,
+            on_error,
+            ..
+        } = first_task;
+        match thread::Builder::new()
+            .name("disc-worker".into())
+            .spawn(move || {
+                thread_guard.dispatch_on_drop = true;
+                let _guard = thread_guard;
+                first_run(first_permit);
+                while let Some((task, permit)) = scheduler.try_take_next_task() {
+                    (task.run)(permit);
+                }
+            }) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let msg = error.to_string();
+                on_error(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn dispatch_available(self: &Arc<Self>) {
+        loop {
+            let (stopped, candidate) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let stopped = state.drain_stopped();
+                let found = if state.active < self.limit && state.live_threads < self.limit {
+                    state
+                        .queue
+                        .iter()
+                        .position(|task| state.batch_allows(task.batch_id))
+                } else {
+                    None
+                };
+                let candidate = found.map(|idx| {
+                    let task = state.queue.remove(idx).expect("runnable queued task");
+                    state.active += 1;
+                    state.peak_active = state.peak_active.max(state.active);
+                    state.increment_batch(task.batch_id);
+                    state.live_threads += 1;
+                    state.spawned_threads += 1;
+                    state.peak_live_threads = state.peak_live_threads.max(state.live_threads);
+                    let permit = JobPermit {
+                        scheduler: Arc::clone(self),
+                        batch_id: task.batch_id,
+                        from_worker: true,
+                    };
+                    let guard = WorkerThreadGuard {
+                        scheduler: Arc::clone(self),
+                        dispatch_on_drop: false,
+                    };
+                    (task, permit, guard)
+                });
+                (stopped, candidate)
+            };
+            for callback in stopped {
+                callback();
+            }
+            let Some((task, permit, guard)) = candidate else {
+                break;
+            };
+            if self.spawn_worker_with_permit(task, permit, guard).is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn submit_task(
+        self: &Arc<Self>,
+        batch_id: Option<u64>,
+        stop: Arc<AtomicBool>,
+        run: impl FnOnce(JobPermit) + Send + 'static,
+        on_stopped: impl FnOnce() + Send + 'static,
+        on_error: impl FnOnce(String) + Send + 'static,
+    ) -> R<()> {
+        if stop.load(Ordering::Acquire) {
+            on_stopped();
+            return Ok(());
+        }
+        let task = QueuedTask {
+            batch_id,
+            stop,
+            run: Box::new(run),
+            on_stopped: Box::new(on_stopped),
+            on_error: Box::new(on_error),
+        };
+        let immediate = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.active < self.limit
+                && state.live_threads < self.limit
+                && state.batch_allows(batch_id)
+            {
+                state.active += 1;
+                state.peak_active = state.peak_active.max(state.active);
+                state.increment_batch(batch_id);
+                state.live_threads += 1;
+                state.spawned_threads += 1;
+                state.peak_live_threads = state.peak_live_threads.max(state.live_threads);
+                let permit = JobPermit {
+                    scheduler: Arc::clone(self),
+                    batch_id,
+                    from_worker: true,
+                };
+                let guard = WorkerThreadGuard {
+                    scheduler: Arc::clone(self),
+                    dispatch_on_drop: false,
+                };
+                Some((task, permit, guard))
+            } else {
+                state.queue.push_back(task);
+                None
+            }
+        };
+        if let Some((task, permit, guard)) = immediate {
+            self.spawn_worker_with_permit(task, permit, guard)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, usize, usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.live_threads,
+            state.spawned_threads,
+            state.peak_live_threads,
+            state.peak_active,
+            state.queue.len(),
+        )
+    }
 }
 
-pub(crate) struct JobPermit(Arc<JobScheduler>);
+pub(crate) struct JobPermit {
+    scheduler: Arc<JobScheduler>,
+    batch_id: Option<u64>,
+    from_worker: bool,
+}
+
+impl JobPermit {
+    pub(crate) fn batch_id(&self) -> Option<u64> {
+        self.batch_id
+    }
+}
 
 impl Drop for JobPermit {
     fn drop(&mut self) {
-        let mut active = self
-            .0
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
-        self.0.available.notify_one();
+        {
+            let mut state = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active = state.active.saturating_sub(1);
+            state.decrement_batch(self.batch_id);
+            self.scheduler.available.notify_all();
+        }
+        if !self.from_worker {
+            self.scheduler.dispatch_available();
+        }
     }
 }
 
@@ -625,7 +1022,11 @@ impl Job {
             && j.drive.as_ref().is_some_and(|d| d.key == disc.key && d.kind == disc.kind))
     }
     pub fn needs_review(&self, jobs: &[Job]) -> bool {
-        !self.active() && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
+        !self.active()
+            && !matches!(
+                self.phase.as_str(),
+                "Saved" | "Archived" | "Bonus disc" | "Skipped"
+            )
             && self.resolved_menu(jobs).is_none()
     }
     pub fn active(&self) -> bool {
@@ -701,7 +1102,7 @@ impl Job {
         save(
             &dir.join("job"),
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.label,
                 self.source.display(),
@@ -713,7 +1114,11 @@ impl Job {
                 self.remote_id,
                 self.pick,
                 self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
-                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or("")
+                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or(""),
+                self.donor
+                    .as_ref()
+                    .map(|x| x.display().to_string())
+                    .unwrap_or_default()
             ),
         )
     }
@@ -761,53 +1166,74 @@ impl Job {
     }
 
     pub(crate) fn spawn_with_scheduler(
-        mut self,
+        self,
         tx: Sender<Job>,
         cfg: Config,
         approve: bool,
         scheduler: Arc<JobScheduler>,
     ) -> R<()> {
-        thread::Builder::new()
-            .name("disc-worker".into())
-            .spawn(move || {
-                let permit = match scheduler.acquire(&self.stop) {
-                    Some(permit) => permit,
-                    None => {
-                        self.event(
-                            &tx,
-                            "Stopped",
-                            0.,
-                            "Stopped before a worker became available",
-                        );
-                        let _ = self.persist();
-                        return;
-                    }
-                };
-                let _owner = match self.own_job() {
-                    Ok(v)=>v,
-                    Err(e)=>{
-                        self.phase="Attention".into();
-                        self.note=e;
-                        let _=tx.send(background_job(&self.local()).unwrap_or(self));
+        self.spawn_in_batch(tx, cfg, approve, scheduler, None)
+    }
+
+    pub(crate) fn spawn_in_batch(
+        self,
+        tx: Sender<Job>,
+        cfg: Config,
+        approve: bool,
+        scheduler: Arc<JobScheduler>,
+        batch_id: Option<u64>,
+    ) -> R<()> {
+        let stop = Arc::clone(&self.stop);
+        let mut stopped_job = self.clone();
+        let stopped_tx = tx.clone();
+        let mut error_job = self.clone();
+        let error_tx = tx.clone();
+        let run_scheduler = Arc::clone(&scheduler);
+        let mut job = self;
+        scheduler.submit_task(
+            batch_id,
+            stop,
+            move |permit| {
+                if job.stop.load(Ordering::Acquire) {
+                    job.event(
+                        &tx,
+                        "Stopped",
+                        0.,
+                        "Stopped before a worker became available",
+                    );
+                    let _ = job.persist();
+                    return;
+                }
+                let _owner = match job.own_job() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        job.phase = "Attention".into();
+                        job.note = e;
+                        let _ = tx.send(background_job(&job.local()).unwrap_or(job));
                         return;
                     }
                 };
                 // A completed recovery may have been published between opening
                 // the job dialog and clicking Retry. Never overwrite that receipt.
-                if let Some(done) = saved_job(&self.local()) {
+                if let Some(done) = saved_job(&job.local()) {
                     let _ = tx.send(done);
                     return;
                 }
-                crate::reliability::begin(&mut self,&cfg,approve);
+                crate::reliability::begin(&mut job, &cfg, approve);
                 // Record the attempt before any drive, network, or engine access.
-                if let Err(e) = self.persist() {
-                    self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
-                    crate::reliability::finish(&self);
+                if let Err(e) = job.persist() {
+                    job.event(
+                        &tx,
+                        "Attention",
+                        0.,
+                        &format!("Cannot write local job history. {e}"),
+                    );
+                    crate::reliability::finish(&job);
                     return;
                 }
-                let outcome = self.run(&tx, &cfg, approve, &scheduler, permit);
+                let outcome = job.run(&tx, &cfg, approve, &run_scheduler, permit);
                 if let Err(e) = outcome {
-                    let phase = if self.check().is_err() || e=="DVD menu cancelled" {
+                    let phase = if job.check().is_err() || e == "DVD menu cancelled" {
                         "Stopped"
                     } else if e.contains("-2147286263") || e.contains("Protected") {
                         "Needs file"
@@ -824,19 +1250,37 @@ impl Job {
                         &e
                     };
                     let idle;
-                    let msg=if phase=="Attention" && msg.starts_with("Incomplete DVD") && self.recovery_preview_path().is_some(){
-                        idle=format!("{msg} Safe to eject.");
+                    let msg = if phase == "Attention"
+                        && msg.starts_with("Incomplete DVD")
+                        && job.recovery_preview_path().is_some()
+                    {
+                        idle = format!("{msg} Safe to eject.");
                         &idle
-                    }else{msg};
-                    self.event(&tx, phase, 0.0, msg)
+                    } else {
+                        msg
+                    };
+                    job.event(&tx, phase, 0.0, msg)
                 }
-                let _ = self.persist();
-                if self.drive.is_some() {
-                    crate::reliability::finish(&self);
+                let _ = job.persist();
+                if job.drive.is_some() {
+                    crate::reliability::finish(&job);
                 }
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            },
+            move || {
+                stopped_job.event(
+                    &stopped_tx,
+                    "Stopped",
+                    0.,
+                    "Stopped before a worker became available",
+                );
+                let _ = stopped_job.persist();
+            },
+            move |error| {
+                error_job.phase = "Attention".into();
+                error_job.note = format!("Cannot start disc worker: {error}");
+                let _ = error_tx.send(error_job);
+            },
+        )
     }
     fn run(
         &mut self,
@@ -854,13 +1298,14 @@ impl Job {
         if self.trigger=="auto" && !self.manual.load(Ordering::Relaxed) && self.donor.is_none()
             && self.ready.as_os_str().is_empty() {
             if let Some(d) = self.drive.clone() {
+                let batch_id = permit.batch_id();
                 drop(permit);
                 let reader = reader_lock(&d);
                 let _reader = lock_reader(&reader, &self.stop)?;
                 let bonus = crate::playback::bonus_disc(&d);
                 drop(_reader);
                 permit = scheduler
-                    .acquire(&self.stop)
+                    .acquire_worker(&self.stop, batch_id)
                     .ok_or("Stopped before a disc worker became available")?;
                 if bonus {
                     self.check()?;
@@ -933,10 +1378,11 @@ impl Job {
                 // disc worker slot, then take the slot back for the job.
                 let _scan_guard = match reader.as_ref() {
                     Some(lock) => {
+                        let batch_id = permit.batch_id();
                         drop(permit);
                         let guard = lock_reader(lock, &self.stop)?;
                         permit = scheduler
-                            .acquire(&self.stop)
+                            .acquire_worker(&self.stop, batch_id)
                             .ok_or("Stopped before a disc worker became available")?;
                         Some(guard)
                     }
@@ -984,10 +1430,11 @@ impl Job {
                 let drive_lock = self.drive.as_ref().map(reader_lock);
                 let _permit = match drive_lock.as_ref() {
                     Some(lock) => {
+                        let batch_id = permit.batch_id();
                         drop(permit);
                         let guard = lock_reader(lock, &self.stop)?;
                         permit = scheduler
-                            .acquire(&self.stop)
+                            .acquire_worker(&self.stop, batch_id)
                             .ok_or("Stopped before a disc worker became available")?;
                         Some(guard)
                     }
@@ -1148,7 +1595,15 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
-            let in_process = guided || cfg!(not(windows)) || cfg.quality.cleanup();
+            let in_process_source = matches!(
+                crate::media_pipeline::source::detect(&input),
+                Ok(
+                    crate::media_pipeline::source::SourceKind::ProgramStream
+                        | crate::media_pipeline::source::SourceKind::Mpeg2Elementary
+                )
+            );
+            let in_process =
+                guided || cfg!(not(windows)) || cfg.quality.cleanup() || in_process_source;
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -1206,7 +1661,7 @@ impl Job {
                     Err(e) => {
                         let _ = fs::remove_file(&local);
                         self.check()?;
-                        if !hw {
+                        if in_process || !hw {
                             return Err(e);
                         }
                     }
@@ -1511,13 +1966,18 @@ fn read_job(dir: &Path) -> Option<Job> {
         ..Default::default()
     };
     let disc_key = next();
+    let disc_kind = next();
     if !disc_key.is_empty() {
         j.drive = Some(Drive {
             root: j.source.clone(),
             label: j.label.clone(),
             key: disc_key,
-            kind: next(),
+            kind: disc_kind,
         });
+    }
+    let donor = next();
+    if !donor.is_empty() {
+        j.donor = Some(donor.into());
     }
     if j.phase.is_empty() { return None; }
     if j.phase == "Saved" {
@@ -1539,6 +1999,16 @@ pub(crate) fn moved(from:&Path,to:&Path){
 }
 fn saved_job(dir: &Path) -> Option<Job> {
     read_job(dir).filter(|j| j.phase == "Saved")
+}
+
+/// The cache folder of one movie job.
+pub fn job_folder(id: &str) -> PathBuf {
+    home().join("cache").join(id)
+}
+
+/// Load one movie job from its cache folder.
+pub fn load_job(id: &str) -> R<Job> {
+    read_job(&job_folder(id)).ok_or_else(|| format!("No movie job {id:?}"))
 }
 // Reconcile successful saves from another worker without resetting live jobs,
 // in-memory review choices or the pause/cancel flags of a running conversion.

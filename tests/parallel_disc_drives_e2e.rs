@@ -439,3 +439,110 @@ fn the_operation_is_served_over_rpc_and_the_child_server_is_cleaned_up() {
     // Leaving scope drops the server, which kills and reaps the child process.
     drop(server);
 }
+
+/// Concurrent served RPC requests share the server's bounded disc worker pool,
+/// isolate invalid items locally, and leave unrelated workflows unaffected.
+#[test]
+fn concurrent_served_rpc_requests_share_the_worker_pool_and_preserve_unrelated_tools() {
+    let dir = scratch("serve-concurrent");
+    let out_a = dir.join("library-a");
+    let out_b = dir.join("library-b");
+    fs::create_dir_all(&out_a).unwrap();
+    fs::create_dir_all(&out_b).unwrap();
+
+    let src_a = dir.join("src-a");
+    let src_b = dir.join("src-b");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::create_dir_all(&src_b).unwrap();
+    let dvd_a = dvd_tree(&src_a);
+    let dvd_b = dvd_tree(&src_b);
+    let bad_a = dir.join("bad-a.txt");
+    let bad_b = dir.join("bad-b.txt");
+    fs::write(&bad_a, b"not a disc").unwrap();
+    fs::write(&bad_b, b"still not a disc").unwrap();
+
+    let (server, rpc) = Rpc::start(&dir);
+    let addr = rpc.addr.clone();
+    let key = rpc.key.clone();
+
+    let req_a = json!({
+        "action": "start",
+        "workers": 1,
+        "drives": [
+            {
+                "source": path_text(&dvd_a),
+                "title": "Concurrent Movie A",
+                "feature": 1,
+                "height": 1080,
+                "output_dir": path_text(&out_a)
+            },
+            {
+                "source": path_text(&bad_a),
+                "title": "Invalid A",
+                "output_dir": path_text(&out_a)
+            }
+        ]
+    });
+    let req_b = json!({
+        "action": "start",
+        "workers": 1,
+        "drives": [
+            {
+                "source": path_text(&dvd_b),
+                "title": "Concurrent Movie B",
+                "feature": 1,
+                "height": 1080,
+                "output_dir": path_text(&out_b)
+            },
+            {
+                "source": path_text(&bad_b),
+                "title": "Invalid B",
+                "output_dir": path_text(&out_b)
+            }
+        ]
+    });
+
+    let rpc_a = Rpc {
+        addr: addr.clone(),
+        key: key.clone(),
+    };
+    let rpc_b = Rpc { addr, key };
+    let handle_a = std::thread::spawn(move || rpc_a.call("parallel_disc_intake", req_a));
+    let handle_b = std::thread::spawn(move || rpc_b.call("parallel_disc_intake", req_b));
+
+    for (label, res) in [("A", handle_a.join().unwrap()), ("B", handle_b.join().unwrap())] {
+        assert_eq!(res["isError"], json!(false), "batch {label}: {res}");
+        let receipt = &res["structuredContent"];
+        assert_eq!(receipt["completed"], json!(1), "batch {label}: {receipt}");
+        assert_eq!(receipt["failed"], json!(1), "batch {label}: {receipt}");
+        assert_eq!(receipt["workers"], json!(1), "batch {label}: {receipt}");
+        let results = receipt["results"].as_array().expect("results array");
+        let saved = results
+            .iter()
+            .find(|item| item["phase"] == "Saved")
+            .unwrap_or_else(|| panic!("batch {label} missing Saved result: {receipt}"));
+        assert!(PathBuf::from(saved["output"].as_str().unwrap()).is_file());
+        assert!(results.iter().any(|item| item["phase"] == "Unavailable"));
+    }
+
+    // Scoped failures must not degrade backend readiness or unrelated tools.
+    let listed = rpc.rpc("tools/list", json!({}));
+    let tools = listed["tools"].as_array().expect("tools array");
+    assert!(tools.iter().any(|tool| tool["name"] == "timecode_slate"));
+    let slate_out = dir.join("post-failure-slate.png");
+    let slate = rpc.call(
+        "timecode_slate",
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "start_timecode": "01:00:00:00",
+            "width": 64,
+            "height": 48,
+            "output": path_text(&slate_out)
+        }),
+    );
+    assert_eq!(slate["isError"], json!(false), "{slate}");
+    assert!(slate_out.is_file(), "unrelated RPC workflow must succeed");
+
+    drop(server);
+}

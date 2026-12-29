@@ -415,6 +415,14 @@ fn failure_json(failure: &IntakeFailure) -> Value {
 }
 
 pub(crate) fn run_sync(input: &Value, cancelled: Option<&AtomicBool>) -> Result<Value, String> {
+    run_sync_with_scheduler(input, cancelled, queue::default_job_scheduler())
+}
+
+pub(crate) fn run_sync_with_scheduler(
+    input: &Value,
+    cancelled: Option<&AtomicBool>,
+    scheduler: Arc<JobScheduler>,
+) -> Result<Value, String> {
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err("Cancelled".into());
     }
@@ -425,18 +433,19 @@ pub(crate) fn run_sync(input: &Value, cancelled: Option<&AtomicBool>) -> Result<
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err("Cancelled".into());
     }
-    let scheduler = JobScheduler::new(plan.workers)?;
+    let batch = scheduler.register_batch(plan.workers);
     let (tx, rx) = mpsc::channel();
     let mut jobs = Vec::new();
     let mut responses = plan.failures.iter().map(failure_json).collect::<Vec<_>>();
     for planned in plan.jobs {
         let mut fallback = planned.job.clone();
         let _ = tx.send(fallback.clone());
-        match planned.job.spawn_with_scheduler(
+        match planned.job.spawn_in_batch(
             tx.clone(),
             planned.config,
             planned.approved,
             Arc::clone(&scheduler),
+            Some(batch.id()),
         ) {
             Ok(()) => jobs.push((planned.drive_id, fallback.id.clone(), fallback.stop.clone())),
             Err(error) => {
@@ -453,6 +462,7 @@ pub(crate) fn run_sync(input: &Value, cancelled: Option<&AtomicBool>) -> Result<
             for (_, _, stop) in &jobs {
                 stop.store(true, Ordering::Release);
             }
+            scheduler.drain_stopped();
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(job) => {
@@ -481,7 +491,7 @@ pub(crate) fn run_sync(input: &Value, cancelled: Option<&AtomicBool>) -> Result<
         .count();
     let failed = responses.len().saturating_sub(completed);
     Ok(json!({
-        "workers": scheduler.limit(),
+        "workers": batch.limit(),
         "yolo": plan.yolo,
         "completed": completed,
         "failed": failed,
@@ -540,18 +550,21 @@ mod tests {
     fn source_path_rejects_ambiguous_and_missing_discs() {
         let _lock = test_env_lock();
         let data = TestDataDir::new("parallel-disc-source");
+        let missing = data.path.join("definitely-not-a-disc");
+        let sample_iso = data.path.join("x.iso");
         assert!(source_path(&json!({}))
             .unwrap_err()
             .contains("Each disc requires a drive_id or source"));
-        assert!(
-            source_path(&json!({"drive_id": "/dev/sr0", "source": "/tmp/x.iso"}))
-                .unwrap_err()
-                .contains("not both")
-        );
+        assert!(source_path(&json!({
+            "drive_id": "/dev/sr0",
+            "source": sample_iso.display().to_string()
+        }))
+        .unwrap_err()
+        .contains("not both"));
         assert!(source_path(&json!({"source": "relative.iso"}))
             .unwrap_err()
             .contains("absolute"));
-        assert!(source_path(&json!({"source": "/definitely/not/a/disc"}))
+        assert!(source_path(&json!({"source": missing.display().to_string()}))
             .unwrap_err()
             .contains("not a readable disc image"));
         assert!(source_path(&json!({"drive_id": "/not/enumerated"}))
@@ -627,6 +640,7 @@ mod tests {
         let data = TestDataDir::new("parallel-disc-isolate");
         let good = disc_tree(&data.path, "good");
         let bad_height = disc_tree(&data.path, "bad-height");
+        let missing = data.path.join("definitely-not-a-disc");
         let out = data.path.join("out");
         fs::create_dir_all(&out).unwrap();
         let base = base_config(&out);
@@ -638,7 +652,7 @@ mod tests {
                     {"source": good.display().to_string(), "title": "Good Movie", "feature": 1,
                      "height": 1080, "engine": "standard", "hardware": false,
                      "output_dir": out.display().to_string()},
-                    {"source": "/definitely/not/a/disc"},
+                    {"source": missing.display().to_string()},
                     {"source": good.display().to_string(), "title": "Duplicate"},
                     {"source": bad_height.display().to_string(), "title": "Bad Height", "height": 720}
                 ]
@@ -729,5 +743,261 @@ mod tests {
         assert!(messages.contains(&"output_dir must be an absolute path"));
         assert!(messages.contains(&"eject must be boolean"));
         assert!(messages.contains(&"hardware must be boolean"));
+    }
+
+    #[test]
+    fn bounded_worker_pool_never_spawns_threads_before_acquiring_a_permit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let scheduler = JobScheduler::new(2).unwrap();
+        let hold_stop = AtomicBool::new(false);
+        let permit1 = scheduler.acquire(&hold_stop).unwrap();
+        let permit2 = scheduler.acquire(&hold_stop).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak_running = Arc::new(AtomicUsize::new(0));
+
+        for idx in 0..8usize {
+            let stop = Arc::new(AtomicBool::new(false));
+            let running = Arc::clone(&running);
+            let peak_running = Arc::clone(&peak_running);
+            let done_tx = done_tx.clone();
+            scheduler
+                .submit_task(
+                    None,
+                    stop,
+                    move |_permit| {
+                        let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_running.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        let _ = done_tx.send(idx);
+                    },
+                    || {},
+                    |err| panic!("unexpected worker spawn failure: {err}"),
+                )
+                .unwrap();
+        }
+        drop(done_tx);
+
+        // Both permits are still held: all 8 tasks must sit queued with zero worker threads spawned.
+        let (live, spawned, peak_live, _peak_active, queued) = scheduler.stats();
+        assert_eq!(live, 0, "no worker thread may exist while all permits are held");
+        assert_eq!(spawned, 0, "no worker thread may be spawned before acquiring a permit");
+        assert_eq!(peak_live, 0);
+        assert_eq!(queued, 8);
+
+        drop(permit1);
+        drop(permit2);
+
+        let mut finished = Vec::new();
+        while let Ok(idx) = done_rx.recv_timeout(Duration::from_secs(5)) {
+            finished.push(idx);
+        }
+        assert_eq!(finished.len(), 8);
+
+        // Wait briefly for worker threads to finish exiting after the final task.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.stats().0 != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (live, spawned, peak_live, peak_active, queued) = scheduler.stats();
+        assert_eq!(live, 0);
+        assert_eq!(queued, 0);
+        assert!(peak_live <= 2, "live threads exceeded pool bound: {peak_live}");
+        assert!(spawned <= 2, "worker pool spawned more threads than its bound: {spawned}");
+        assert!(peak_active <= 2, "active permits exceeded pool bound: {peak_active}");
+        assert!(
+            peak_running.load(Ordering::SeqCst) <= 2,
+            "concurrent executions exceeded pool bound"
+        );
+    }
+
+    #[test]
+    fn shared_worker_pool_bounds_concurrent_batches_without_oversubscription() {
+        use std::sync::atomic::AtomicUsize;
+
+        let shared_pool = JobScheduler::new(2).unwrap();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak_running = Arc::new(AtomicUsize::new(0));
+
+        // Simulate two concurrent RPC requests sharing one bounded pool, each requesting 2 workers.
+        let mut handles = Vec::new();
+        for req in 0..2usize {
+            let pool = Arc::clone(&shared_pool);
+            let running = Arc::clone(&running);
+            let peak_running = Arc::clone(&peak_running);
+            handles.push(std::thread::spawn(move || {
+                let batch = pool.register_batch(2);
+                assert_eq!(batch.limit(), 2);
+                let (tx, rx) = mpsc::channel();
+                for job_idx in 0..4usize {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let running = Arc::clone(&running);
+                    let peak_running = Arc::clone(&peak_running);
+                    let tx = tx.clone();
+                    pool.submit_task(
+                        Some(batch.id()),
+                        stop,
+                        move |_permit| {
+                            let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_running.fetch_max(cur, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(25));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            let _ = tx.send((req, job_idx));
+                        },
+                        || {},
+                        |err| panic!("unexpected worker spawn failure: {err}"),
+                    )
+                    .unwrap();
+                }
+                drop(tx);
+                let mut count = 0usize;
+                while rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    count += 1;
+                }
+                assert_eq!(count, 4);
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared_pool.stats().0 != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (live, _spawned, peak_live, peak_active, queued) = shared_pool.stats();
+        assert_eq!(live, 0);
+        assert_eq!(queued, 0);
+        assert!(
+            peak_live <= 2,
+            "concurrent batches oversubscribed live worker threads: {peak_live}"
+        );
+        assert!(
+            peak_active <= 2,
+            "concurrent batches oversubscribed active permits: {peak_active}"
+        );
+        assert!(
+            peak_running.load(Ordering::SeqCst) <= 2,
+            "concurrent batches ran more than 2 jobs simultaneously"
+        );
+    }
+
+    #[test]
+    fn cancelled_queued_tasks_stop_without_spawning_threads() {
+        let scheduler = JobScheduler::new(1).unwrap();
+        let hold_stop = AtomicBool::new(false);
+        let permit = scheduler.acquire(&hold_stop).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut stops = Vec::new();
+        for idx in 0..4usize {
+            let stop = Arc::new(AtomicBool::new(false));
+            stops.push(Arc::clone(&stop));
+            let tx_run = tx.clone();
+            let tx_stop = tx.clone();
+            scheduler
+                .submit_task(
+                    None,
+                    stop,
+                    move |_permit| {
+                        let _ = tx_run.send(("ran", idx));
+                    },
+                    move || {
+                        let _ = tx_stop.send(("stopped", idx));
+                    },
+                    |err| panic!("unexpected worker spawn failure: {err}"),
+                )
+                .unwrap();
+        }
+        drop(tx);
+
+        for stop in &stops {
+            stop.store(true, Ordering::Release);
+        }
+        scheduler.drain_stopped();
+        drop(permit);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(2)) {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|(kind, _)| *kind == "stopped"));
+        let (live, spawned, peak_live, _peak_active, queued) = scheduler.stats();
+        assert_eq!(live, 0);
+        assert_eq!(spawned, 0, "cancelled queued tasks must not spawn any worker threads");
+        assert_eq!(peak_live, 0);
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn product_authored_dvd_vob_intakes_through_in_house_rust_path() {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-vob-rust");
+        let clip = data.path.join("tiny.m2v");
+        fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        let dvd = data.path.join("authored-dvd");
+        let authored = crate::disc_mastering::operation(&json!({
+            "action": "author_dvd",
+            "source": clip.to_str().unwrap(),
+            "output": dvd.to_str().unwrap(),
+            "include_menu": false,
+        }))
+        .expect("author_dvd must succeed");
+        assert_eq!(authored["verified"], json!(true));
+        let vob = dvd.join("VIDEO_TS/VTS_01_1.VOB");
+        assert!(vob.is_file());
+
+        // Probing the product-authored VOB must succeed via in-house Rust demuxer
+        // rather than failing with Windows Media Foundation C00D36E5.
+        let info = crate::media::probe(&vob).expect("in-house probe of authored VOB must succeed");
+        assert!(info.size.0 >= 16 && info.size.1 >= 16);
+
+        let out = data.path.join("library");
+        fs::create_dir_all(&out).unwrap();
+        let scheduler = JobScheduler::new(1).unwrap();
+        let receipt = run_sync_with_scheduler(
+            &json!({
+                "action": "start",
+                "workers": 1,
+                "drives": [{
+                    "source": dvd.display().to_string(),
+                    "title": "Authored VOB",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": out.display().to_string()
+                }]
+            }),
+            None,
+            Arc::clone(&scheduler),
+        )
+        .expect("run_sync must complete");
+        assert_eq!(receipt["completed"], json!(1), "{receipt}");
+        assert_eq!(receipt["failed"], json!(0), "{receipt}");
+        let saved_path = PathBuf::from(receipt["results"][0]["output"].as_str().unwrap());
+        assert!(saved_path.is_file());
+        let (_live, spawned, peak_live, peak_active, queued) = scheduler.stats();
+        assert_eq!(queued, 0);
+        assert!(spawned <= 1 && peak_live <= 1 && peak_active <= 1);
     }
 }

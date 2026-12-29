@@ -41,6 +41,9 @@ static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
 /// Runtime-configured `compute.parallel_encodes` override (`0` = automatic
 /// mode-proportional concurrency; `> 0` = explicitly requested worker count).
 static SHARED_PARALLEL_ENCODES: AtomicUsize = AtomicUsize::new(0);
+/// Runtime-configured `compute.io_chunk_bytes` override (`0` = automatic
+/// mode-derived chunk size; `> 0` = explicitly requested chunk size in bytes).
+static SHARED_IO_CHUNK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Optional per-request `BudgetConfig` override scoped strictly to the
@@ -615,13 +618,18 @@ impl BudgetPolicy {
             Some(configured) => configured.max(1),
             None => auto_parallel_encodes(self.mode, cpu_cores),
         };
+        let io_chunk_bytes = if yolo {
+            delivery_chunk_bytes(self, shared_io_chunk_bytes().unwrap_or(1 << 20))
+        } else {
+            shared_io_chunk_bytes().unwrap_or_else(|| delivery_chunk_bytes(self, 1 << 20))
+        };
         RuntimeLimits {
             mode: self.mode,
             cpu_cores,
             parallel_encodes,
             queue_memory_capped: self.bounded(),
             replay_ring_bytes: capture_ring_budget(self, 256 << 20),
-            io_chunk_bytes: delivery_chunk_bytes(self, 1 << 20),
+            io_chunk_bytes,
             io_sync_each_chunk: !yolo,
             accelerators_uncapped: yolo,
             software_caps_lifted: yolo,
@@ -663,6 +671,26 @@ pub fn shared_parallel_encodes() -> Option<usize> {
 pub fn set_shared_parallel_encodes(count: Option<usize>) -> Option<usize> {
     let raw = count.unwrap_or(0);
     match SHARED_PARALLEL_ENCODES.swap(raw, Ordering::AcqRel) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Active runtime `compute.io_chunk_bytes` override, or `None` when
+/// automatic mode-derived I/O chunk sizing applies.
+pub fn shared_io_chunk_bytes() -> Option<usize> {
+    match SHARED_IO_CHUNK_BYTES.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Replace the active runtime `compute.io_chunk_bytes` override (`None` or
+/// `Some(0)` restores automatic mode-derived I/O chunk sizing) and return the
+/// previous override.
+pub fn set_shared_io_chunk_bytes(bytes: Option<usize>) -> Option<usize> {
+    let raw = bytes.unwrap_or(0);
+    match SHARED_IO_CHUNK_BYTES.swap(raw, Ordering::AcqRel) {
         0 => None,
         n => Some(n),
     }
