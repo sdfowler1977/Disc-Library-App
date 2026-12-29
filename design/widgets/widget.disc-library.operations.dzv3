@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:84453fee298ac8a8fc02486107a059da02f23608edb2e13c569a39aa61d39438",
+  "content_digest": "sha256:e5838ddc5325d4579feb7617090995ce69e9069b9f8a1f9c3dc3bcee8a73cbeb",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -33,6 +33,27 @@
         "audio_bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
+
+      ]
+    },
+    "watch_state": {
+      "label": "Continue Watching",
+      "actions": [
+        "continue",
+        "library",
+        "history",
+        "resume",
+        "status",
+        "update",
+        "watched",
+        "unwatched",
+        "clear"
+      ],
+      "fields": [
+        "source:path",
+        "title:uint",
+        "position_ms:uint",
+        "threshold_percent:float"
       ]
     },
     "web_page": {
