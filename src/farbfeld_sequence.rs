@@ -2,31 +2,38 @@
 //!
 //! The module writes farbfeld pictures, one file per frame, from a decoded
 //! source or from an edit list, and reads a folder or a single farbfeld
-//! picture back into a source movie. The payload encoding, compression level,
+//! picture back into a source movie. The file encoding, compression level,
 //! alpha handling, sample depth, frame range, frame rate and file naming are
 //! all chosen by the caller, and every choice is checked before a file is
 //! published.
 //!
-//! By default the writer emits standard raw farbfeld files per the published
-//! specification: an eight-byte `"farbfeld"` magic, the width and height as
-//! big-endian 32-bit unsigned integers, and immediately thereafter the raw
-//! row-major red, green, blue and alpha samples of every pixel as big-endian
-//! 16-bit unsigned integers (`width * height * 8` bytes). The samples are
-//! straight and never premultiplied, so a picture whose alpha is multiplied
-//! into its colour is divided back before it is written.
+//! By default the writer emits standard raw farbfeld files (`.ff`) per the
+//! published specification: an eight-byte `"farbfeld"` magic, the width and
+//! height as big-endian 32-bit unsigned integers, and immediately thereafter
+//! the raw row-major red, green, blue and alpha samples of every pixel as
+//! big-endian 16-bit unsigned integers (`width * height * 8` bytes). The
+//! samples are straight and never premultiplied, so a picture whose alpha is
+//! multiplied into its colour is divided back before it is written. When
+//! `bit_depth = "8"` is selected, each 16-bit sample is quantized to 8-bit
+//! precision using the chosen `conversion` rule (`scale` or `shift`) and
+//! expanded back into the standard full-range 16-bit farbfeld sample range
+//! (`0..=65535` via bit replication `v * 257`) so standard consumers read full
+//! intensity accurately.
 //!
-//! When the caller explicitly selects `encoding = "zlib"`, the writer emits
-//! the optional zlib-compressed variant using this crate's own DEFLATE
-//! encoder. Level zero stores the bytes in RFC 1951 stored blocks; every
-//! higher level walks a longer hash chain and takes a lazy match, so the
-//! level decides how much work the compressor does and how small the file
-//! becomes. The reader accepts standard raw farbfeld files by default and
-//! also expands the optional zlib variant via the crate's inflater, checking
-//! the header, block types, length and Adler-32 checksum.
+//! When the caller explicitly selects `encoding = "gzip"` or `encoding = "zlib"`,
+//! the writer wraps the complete standard farbfeld file (16-byte header plus
+//! raw RGBA16 samples) in a standard external RFC 1952 gzip stream (`.ff.gz`)
+//! or RFC 1950 zlib stream (`.ff.zz`) using this crate's own DEFLATE encoder.
+//! Level zero stores the bytes in RFC 1951 stored blocks; every higher level
+//! walks a longer hash chain and takes a lazy match, so the level decides how
+//! much work the compressor does and how small the file becomes. The reader
+//! streams and bounds all reads before allocating and accepts standard `.ff`,
+//! `.ff.gz`, and `.ff.zz` files.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -35,7 +42,7 @@ use std::thread;
 
 use serde_json::{json, Map, Value};
 
-use crate::color_scopes::media::{adler32, zlib_decompress};
+use crate::color_scopes::media::{adler32, crc32};
 use crate::footage::{PrecisionFrame, PrecisionVideoReader};
 use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use crate::media_pipeline::MediaTags;
@@ -48,7 +55,17 @@ use crate::timeline_edl::{Rational, Timeline, TrackKind};
 /// Bytes per mebibyte for `memory_budget_mb`.
 const BYTES_PER_MIB: u64 = 1 << 20;
 
-/// The extension every frame of the sequence is written under.
+/// Maximum byte length of a single filesystem filename component.
+const MAX_FILENAME_BYTES: usize = 255;
+
+/// Fixed streaming buffer size for bounded reads (8 KiB).
+const STREAM_BUF_BYTES: usize = 8 * 1024;
+
+/// Maximum compressed bytes scanned while probing only the 16-byte farbfeld
+/// header of a `.ff.gz` or `.ff.zz` file.
+const MAX_HEADER_PROBE_BYTES: u64 = 1024 * 1024;
+
+/// The default uncompressed extension every raw frame is written under.
 pub const EXTENSION: &str = "ff";
 
 /// The actions the operation accepts.
@@ -131,14 +148,17 @@ const DIST_EXTRA: [u8; 30] = [
     13, 13,
 ];
 
-/// The payload encoding a written farbfeld file uses.
+/// The file container encoding a written farbfeld frame uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
-    /// Standard farbfeld: raw row-major big-endian RGBA16 samples immediately
-    /// after the 16-byte header.
+    /// Standard uncompressed farbfeld (`.ff`): 16-byte header followed
+    /// immediately by raw row-major big-endian RGBA16 samples.
     Raw,
-    /// Optional compressed variant: an RFC 1950 zlib stream carrying the
-    /// big-endian RGBA16 samples after the 16-byte header.
+    /// Standard gzip-compressed farbfeld (`.ff.gz`): an RFC 1952 gzip stream
+    /// wrapping the complete standard raw farbfeld file.
+    Gzip,
+    /// Standard zlib-compressed farbfeld (`.ff.zz`): an RFC 1950 zlib stream
+    /// wrapping the complete standard raw farbfeld file.
     Zlib,
 }
 
@@ -147,6 +167,7 @@ impl Encoding {
     pub fn from_name(name: &str) -> Option<Encoding> {
         match name {
             "raw" => Some(Encoding::Raw),
+            "gzip" => Some(Encoding::Gzip),
             "zlib" => Some(Encoding::Zlib),
             _ => None,
         }
@@ -156,8 +177,23 @@ impl Encoding {
     pub fn name(self) -> &'static str {
         match self {
             Encoding::Raw => "raw",
+            Encoding::Gzip => "gzip",
             Encoding::Zlib => "zlib",
         }
+    }
+
+    /// The standard file extension (without leading dot) written for this encoding.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Encoding::Raw => EXTENSION,
+            Encoding::Gzip => "ff.gz",
+            Encoding::Zlib => "ff.zz",
+        }
+    }
+
+    /// Whether this encoding wraps the farbfeld file in a DEFLATE container.
+    pub fn is_compressed(self) -> bool {
+        matches!(self, Encoding::Gzip | Encoding::Zlib)
     }
 }
 
@@ -369,9 +405,9 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
     if let Some(value) = fields.get("encoding") {
         let name = value
             .as_str()
-            .ok_or("encoding must name the farbfeld payload encoding (raw or zlib)")?;
+            .ok_or("encoding must name the farbfeld file encoding (raw, gzip or zlib)")?;
         config.encoding = Encoding::from_name(name).ok_or_else(|| {
-            format!("encoding {name} is not a farbfeld encoding; use raw or zlib")
+            format!("encoding {name} is not a farbfeld encoding; use raw, gzip or zlib")
         })?;
     }
     if let Some(value) = fields.get("compression") {
@@ -521,12 +557,65 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
             .ok_or("yolo must say whether the run is uncapped")?;
     }
     check_prefix(&config.prefix)?;
+    let first_name_len = frame_file_name_len(
+        &config.prefix,
+        config.start_number,
+        config.digits,
+        config.encoding,
+    );
+    if first_name_len > MAX_FILENAME_BYTES as u64 {
+        return Err(format!(
+            "the frame file name length ({first_name_len} bytes for digits {} and prefix {:?}) is longer than the {MAX_FILENAME_BYTES}-byte file system limit",
+            config.digits, config.prefix
+        ));
+    }
     Ok(config)
 }
 
-/// The file name one frame of the sequence is written under.
-pub fn frame_file_name(prefix: &str, number: u64, digits: u32) -> String {
-    format!("{prefix}{number:0width$}.{EXTENSION}", width = digits as usize)
+/// Number of base-10 digits required to format `number`.
+fn decimal_digits(number: u64) -> usize {
+    if number == 0 {
+        1
+    } else {
+        (number.ilog10() as usize) + 1
+    }
+}
+
+/// Computes the exact byte length of one frame file name without allocating.
+pub fn frame_file_name_len(prefix: &str, number: u64, digits: u32, encoding: Encoding) -> u64 {
+    let number_width = u64::from(digits).max(decimal_digits(number) as u64);
+    (prefix.len() as u64)
+        .saturating_add(number_width)
+        .saturating_add(1)
+        .saturating_add(encoding.extension().len() as u64)
+}
+
+/// Formats one frame file name for `encoding`, rejecting names longer than
+/// `MAX_FILENAME_BYTES` before allocating the formatted `String`.
+pub fn frame_file_name_for_encoding(
+    prefix: &str,
+    number: u64,
+    digits: u32,
+    encoding: Encoding,
+) -> Result<String, String> {
+    let length = frame_file_name_len(prefix, number, digits, encoding);
+    if length > MAX_FILENAME_BYTES as u64 {
+        return Err(format!(
+            "the frame file name length ({length} bytes) is longer than the {MAX_FILENAME_BYTES}-byte file system limit"
+        ));
+    }
+    let ext = encoding.extension();
+    Ok(format!(
+        "{prefix}{number:0width$}.{ext}",
+        width = digits as usize
+    ))
+}
+
+/// The file name one raw frame of the sequence is written under, checked
+/// against the 255-byte filesystem limit before allocating.
+#[allow(dead_code)]
+pub fn frame_file_name(prefix: &str, number: u64, digits: u32) -> Result<String, String> {
+    frame_file_name_for_encoding(prefix, number, digits, Encoding::Raw)
 }
 
 /// Checks that a file name prefix can be used on a file system.
@@ -825,25 +914,14 @@ fn fixed_deflate(raw: &[u8], level: u32) -> Vec<u8> {
 
 /// Compresses `raw` into a complete RFC 1950 zlib stream at `level`.
 fn zlib_stream(raw: &[u8], level: u32) -> Vec<u8> {
-    let mut deflate = if level == 0 {
+    let deflate = if level == 0 {
         stored_deflate(raw)
     } else {
         fixed_deflate(raw, level)
     };
-    // A zlib-encoded payload must never have the exact byte length of the
-    // standard raw farbfeld payload (`raw.len()`), so `read` always
-    // distinguishes raw files unambiguously without misinterpreting pixel
-    // bytes. `stored_deflate` plus 6 bytes of zlib framing is always strictly
-    // larger than `raw.len()`.
-    let mut use_stored = level == 0;
-    if deflate.len() + 6 == raw.len() {
-        deflate = stored_deflate(raw);
-        use_stored = true;
-    }
     let mut stream = Vec::with_capacity(deflate.len() + 6);
-    // The fidelity field of the header tells a reader how hard the writer
-    // worked; a stored stream asks for none of it.
-    stream.extend_from_slice(if use_stored {
+    // CMF = 0x78 (DEFLATE, 32 KiB window); FLG encodes check bits and FLEVEL.
+    stream.extend_from_slice(if level == 0 {
         &[0x78u8, 0x01]
     } else {
         &[0x78u8, 0x9C]
@@ -851,6 +929,636 @@ fn zlib_stream(raw: &[u8], level: u32) -> Vec<u8> {
     stream.extend_from_slice(&deflate);
     stream.extend_from_slice(&adler32(raw).to_be_bytes());
     stream
+}
+
+/// Compresses `raw` into a complete RFC 1952 gzip stream at `level`.
+///
+/// The header carries deterministic metadata (`MTIME = 0`, `OS = 0xFF`) so
+/// identical pictures always produce identical bytes with no timestamps.
+fn gzip_stream(raw: &[u8], level: u32) -> Vec<u8> {
+    let deflate = if level == 0 {
+        stored_deflate(raw)
+    } else {
+        fixed_deflate(raw, level)
+    };
+    let xfl = match level {
+        9 => 2u8,
+        1 => 4u8,
+        _ => 0u8,
+    };
+    let mut stream = Vec::with_capacity(10 + deflate.len() + 8);
+    stream.extend_from_slice(&[0x1Fu8, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, xfl, 0xFF]);
+    stream.extend_from_slice(&deflate);
+    stream.extend_from_slice(&crc32(raw).to_le_bytes());
+    stream.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    stream
+}
+
+// ---------------------------------------------------------------------------
+// Streaming bounded RFC 1951 / 1952 / 1950 reader
+// ---------------------------------------------------------------------------
+
+/// Maximum bytes allowed in optional RFC 1952 gzip header metadata fields
+/// (`FNAME` or `FCOMMENT`).
+const MAX_GZIP_META_BYTES: usize = 65_536;
+
+/// Order of code-length alphabet symbols in RFC 1951 dynamic Huffman blocks.
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// Streaming LSB-first bit reader backed by a fixed-size `BufReader`.
+struct StreamBitReader<R: Read> {
+    inner: BufReader<R>,
+    buf: u64,
+    bits: u32,
+}
+
+impl<R: Read> StreamBitReader<R> {
+    fn from_buf_reader(inner: BufReader<R>) -> Self {
+        Self {
+            inner,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn fill_byte(&mut self) -> Result<(), String> {
+        let mut byte = [0u8; 1];
+        self.inner
+            .read_exact(&mut byte)
+            .map_err(|_| "unexpected end of compressed farbfeld stream".to_owned())?;
+        self.buf |= u64::from(byte[0]) << self.bits;
+        self.bits += 8;
+        Ok(())
+    }
+
+    fn read_bit(&mut self) -> Result<u32, String> {
+        if self.bits == 0 {
+            self.fill_byte()?;
+        }
+        let bit = (self.buf & 1) as u32;
+        self.buf >>= 1;
+        self.bits -= 1;
+        Ok(bit)
+    }
+
+    fn read_bits(&mut self, count: u32) -> Result<u32, String> {
+        while self.bits < count {
+            self.fill_byte()?;
+        }
+        let mask = if count == 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
+        let value = (self.buf as u32) & mask;
+        self.buf >>= count;
+        self.bits -= count;
+        Ok(value)
+    }
+
+    fn align_to_byte(&mut self) {
+        let discard = self.bits % 8;
+        if discard > 0 {
+            self.buf >>= discard;
+            self.bits -= discard;
+        }
+    }
+
+    fn read_exact_aligned(&mut self, dst: &mut [u8]) -> Result<(), String> {
+        debug_assert_eq!(self.bits % 8, 0);
+        let mut index = 0usize;
+        while index < dst.len() && self.bits >= 8 {
+            dst[index] = (self.buf & 0xFF) as u8;
+            self.buf >>= 8;
+            self.bits -= 8;
+            index += 1;
+        }
+        if index < dst.len() {
+            self.inner
+                .read_exact(&mut dst[index..])
+                .map_err(|_| "unexpected end of compressed farbfeld stream".to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn has_trailing_bytes(&mut self) -> Result<bool, String> {
+        self.align_to_byte();
+        if self.bits >= 8 {
+            return Ok(true);
+        }
+        let mut probe = [0u8; 1];
+        match self.inner.read(&mut probe) {
+            Ok(0) => Ok(false),
+            Ok(_) => Ok(true),
+            Err(e) => Err(format!("checking end of compressed farbfeld stream: {e}")),
+        }
+    }
+}
+
+/// Canonical RFC 1951 Huffman table.
+struct HuffmanTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffmanTable {
+    fn build(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err("DEFLATE Huffman code length exceeds 15 bits".to_owned());
+            }
+            if len > 0 {
+                counts[usize::from(len)] = counts[usize::from(len)]
+                    .checked_add(1)
+                    .ok_or("DEFLATE Huffman table overflow")?;
+            }
+        }
+        let mut left: i32 = 1;
+        for &count in &counts[1..=15] {
+            left <<= 1;
+            left -= i32::from(count);
+            if left < 0 {
+                return Err("oversubscribed DEFLATE Huffman tree".to_owned());
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut total = 0u16;
+        for len in 1..=15 {
+            offsets[len] = total;
+            total = total
+                .checked_add(counts[len])
+                .ok_or("DEFLATE Huffman table overflow")?;
+        }
+        let mut symbols = vec![0u16; usize::from(total)];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = usize::from(offsets[usize::from(len)]);
+                symbols[idx] = symbol as u16;
+                offsets[usize::from(len)] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn fixed_lit_len() -> Result<Self, String> {
+        let mut lengths = [0u8; 288];
+        lengths[0..=143].fill(8);
+        lengths[144..=255].fill(9);
+        lengths[256..=279].fill(7);
+        lengths[280..=287].fill(8);
+        Self::build(&lengths)
+    }
+
+    fn fixed_dist() -> Result<Self, String> {
+        Self::build(&[5u8; 32])
+    }
+
+    fn decode<R: Read>(&self, bits: &mut StreamBitReader<R>) -> Result<u16, String> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for &count in &self.counts[1..=15] {
+            code |= bits.read_bit()? as i32;
+            let count = i32::from(count);
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err("invalid DEFLATE Huffman code".to_owned())
+    }
+}
+
+/// Decodes dynamic Huffman tables for an RFC 1951 block (BTYPE = 2).
+fn dynamic_huffman_tables<R: Read>(
+    bits: &mut StreamBitReader<R>,
+) -> Result<(HuffmanTable, HuffmanTable), String> {
+    let hlit = bits.read_bits(5)? as usize + 257;
+    let hdist = bits.read_bits(5)? as usize + 1;
+    let hclen = bits.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 32 {
+        return Err("invalid DEFLATE dynamic Huffman header counts".to_owned());
+    }
+    let mut cl_lengths = [0u8; 19];
+    for idx in 0..hclen {
+        cl_lengths[CODE_LENGTH_ORDER[idx]] = bits.read_bits(3)? as u8;
+    }
+    let cl_table = HuffmanTable::build(&cl_lengths)?;
+    let total = hlit + hdist;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let sym = cl_table.decode(bits)?;
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let prev = *lengths
+                    .last()
+                    .ok_or("DEFLATE repeat code with no previous length")?;
+                let repeat = bits.read_bits(2)? as usize + 3;
+                if lengths.len() + repeat > total {
+                    return Err("DEFLATE code length repeat overflows table".to_owned());
+                }
+                for _ in 0..repeat {
+                    lengths.push(prev);
+                }
+            }
+            17 => {
+                let repeat = bits.read_bits(3)? as usize + 3;
+                if lengths.len() + repeat > total {
+                    return Err("DEFLATE zero repeat overflows table".to_owned());
+                }
+                lengths.resize(lengths.len() + repeat, 0);
+            }
+            18 => {
+                let repeat = bits.read_bits(7)? as usize + 11;
+                if lengths.len() + repeat > total {
+                    return Err("DEFLATE long zero repeat overflows table".to_owned());
+                }
+                lengths.resize(lengths.len() + repeat, 0);
+            }
+            _ => return Err("invalid DEFLATE code length symbol".to_owned()),
+        }
+    }
+    Ok((
+        HuffmanTable::build(&lengths[..hlit])?,
+        HuffmanTable::build(&lengths[hlit..])?,
+    ))
+}
+
+/// Inflates an RFC 1951 DEFLATE stream from `bits`.
+///
+/// When `stop_at_max` is `true`, returns immediately once `max_output` bytes
+/// have been decoded (used for bounded 16-byte header probes). When
+/// `stop_at_max` is `false`, requires the entire stream to expand to exactly
+/// `max_output` bytes and refuses any output beyond `max_output`.
+fn inflate_deflate<R: Read>(
+    bits: &mut StreamBitReader<R>,
+    max_output: usize,
+    stop_at_max: bool,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(max_output)
+        .map_err(|e| format!("could not reserve {max_output} bytes for farbfeld inflate: {e}"))?;
+    loop {
+        let bfinal = bits.read_bit()?;
+        let btype = bits.read_bits(2)?;
+        match btype {
+            0 => {
+                bits.align_to_byte();
+                let mut hdr = [0u8; 4];
+                bits.read_exact_aligned(&mut hdr)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                if (len ^ nlen) != 0xFFFF {
+                    return Err("corrupt stored DEFLATE block length complement".to_owned());
+                }
+                if stop_at_max {
+                    let take = len.min(max_output - out.len());
+                    let start = out.len();
+                    out.resize(start + take, 0);
+                    bits.read_exact_aligned(&mut out[start..start + take])?;
+                    if out.len() >= max_output {
+                        return Ok(out);
+                    }
+                } else {
+                    if out.len().saturating_add(len) > max_output {
+                        return Err(
+                            "compressed farbfeld stream exceeds declared picture size".to_owned()
+                        );
+                    }
+                    let start = out.len();
+                    out.resize(start + len, 0);
+                    bits.read_exact_aligned(&mut out[start..start + len])?;
+                }
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    (HuffmanTable::fixed_lit_len()?, HuffmanTable::fixed_dist()?)
+                } else {
+                    dynamic_huffman_tables(bits)?
+                };
+                loop {
+                    let sym = lit_table.decode(bits)? as usize;
+                    if sym < 256 {
+                        if out.len() >= max_output {
+                            if stop_at_max {
+                                return Ok(out);
+                            }
+                            return Err(
+                                "compressed farbfeld stream exceeds declared picture size"
+                                    .to_owned(),
+                            );
+                        }
+                        out.push(sym as u8);
+                        if stop_at_max && out.len() == max_output {
+                            return Ok(out);
+                        }
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let l_idx = sym - 257;
+                        let length = LENGTH_BASE[l_idx]
+                            + bits.read_bits(u32::from(LENGTH_EXTRA[l_idx]))? as usize;
+                        let d_sym = dist_table.decode(bits)? as usize;
+                        if d_sym >= 30 {
+                            return Err("invalid DEFLATE distance symbol".to_owned());
+                        }
+                        let dist = DIST_BASE[d_sym]
+                            + bits.read_bits(u32::from(DIST_EXTRA[d_sym]))? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("DEFLATE back-reference exceeds decoded window".to_owned());
+                        }
+                        if stop_at_max {
+                            let take = length.min(max_output - out.len());
+                            for _ in 0..take {
+                                let byte = out[out.len() - dist];
+                                out.push(byte);
+                            }
+                            if out.len() >= max_output {
+                                return Ok(out);
+                            }
+                        } else {
+                            if out.len().saturating_add(length) > max_output {
+                                return Err(
+                                    "compressed farbfeld stream exceeds declared picture size"
+                                        .to_owned(),
+                                );
+                            }
+                            for _ in 0..length {
+                                let byte = out[out.len() - dist];
+                                out.push(byte);
+                            }
+                        }
+                    } else {
+                        return Err("reserved DEFLATE literal/length code".to_owned());
+                    }
+                }
+            }
+            _ => return Err("reserved DEFLATE block type 3".to_owned()),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    if out.len() != max_output {
+        return Err(format!(
+            "compressed farbfeld stream expanded to {} bytes, expected {max_output}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Validates and skips the remainder of an RFC 1952 gzip header after its
+/// `[0x1F, 0x8B]` magic bytes have been read.
+fn skip_gzip_header<R: Read>(reader: &mut BufReader<R>) -> Result<(), String> {
+    let mut rest = [0u8; 8];
+    reader
+        .read_exact(&mut rest)
+        .map_err(|_| "truncated gzip header".to_owned())?;
+    let cm = rest[0];
+    let flg = rest[1];
+    if cm != 8 {
+        return Err(format!("unsupported gzip compression method {cm}"));
+    }
+    if (flg & 0xE0) != 0 {
+        return Err("gzip header sets reserved flag bits".to_owned());
+    }
+    // FEXTRA
+    if (flg & 0x04) != 0 {
+        let mut xlen_bytes = [0u8; 2];
+        reader
+            .read_exact(&mut xlen_bytes)
+            .map_err(|_| "truncated gzip FEXTRA length".to_owned())?;
+        let xlen = u64::from(u16::from_le_bytes(xlen_bytes));
+        let skipped = io::copy(&mut reader.by_ref().take(xlen), &mut io::sink())
+            .map_err(|e| format!("reading gzip FEXTRA: {e}"))?;
+        if skipped != xlen {
+            return Err("truncated gzip FEXTRA field".to_owned());
+        }
+    }
+    // FNAME and FCOMMENT are NUL-terminated strings.
+    for (flag, label) in [(0x08u8, "FNAME"), (0x10u8, "FCOMMENT")] {
+        if (flg & flag) != 0 {
+            let mut count = 0usize;
+            let mut byte = [0u8; 1];
+            loop {
+                reader
+                    .read_exact(&mut byte)
+                    .map_err(|_| format!("truncated gzip {label} field"))?;
+                if byte[0] == 0 {
+                    break;
+                }
+                count += 1;
+                if count > MAX_GZIP_META_BYTES {
+                    return Err(format!(
+                        "gzip {label} field exceeds {MAX_GZIP_META_BYTES} bytes"
+                    ));
+                }
+            }
+        }
+    }
+    // FHCRC
+    if (flg & 0x02) != 0 {
+        let mut crc16 = [0u8; 2];
+        reader
+            .read_exact(&mut crc16)
+            .map_err(|_| "truncated gzip header CRC16".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Whether two bytes form a valid RFC 1950 DEFLATE zlib header without a preset
+/// dictionary.
+fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+    (cmf & 0x0F) == 8
+        && (cmf >> 4) <= 7
+        && (((u16::from(cmf) << 8) | u16::from(flg)) % 31 == 0)
+        && (flg & 0x20) == 0
+}
+
+/// Conservative upper bound on the byte length of a valid compressed `.ff.gz`
+/// or `.ff.zz` file for a raw farbfeld file of `raw_file_bytes` bytes (stored
+/// DEFLATE worst-case framing plus generous gzip metadata allowance).
+fn max_compressed_file_bytes(raw_file_bytes: u64) -> u64 {
+    let stored_blocks = raw_file_bytes / STORED_BLOCK as u64 + 1;
+    raw_file_bytes
+        .saturating_add(stored_blocks.saturating_mul(5))
+        .saturating_add(65_536)
+}
+
+/// Container framing detected on a farbfeld input file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerKind {
+    Raw,
+    Gzip,
+    Zlib,
+}
+
+/// Validated metadata obtained before allocating frame pixel memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileHeader {
+    kind: ContainerKind,
+    width: u32,
+    height: u32,
+    file_bytes: u64,
+}
+
+/// Validates a 16-byte raw farbfeld header and returns `(width, height)`.
+fn parse_farbfeld_header(header: &[u8; 16], path: &Path) -> Result<(u32, u32), String> {
+    if &header[0..8] != b"farbfeld" {
+        return Err(format!(
+            "{} does not open with the farbfeld magic",
+            path.display()
+        ));
+    }
+    let width = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    let height = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "{} carries a {}x{} picture",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Computes the exact byte size of a standard raw farbfeld file (`16 + w*h*8`).
+fn expected_raw_file_bytes(width: u32, height: u32, path: &Path) -> Result<u64, String> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(8))
+        .and_then(|payload| payload.checked_add(16))
+        .ok_or_else(|| format!("{} carries a picture too large to expand", path.display()))
+}
+
+/// Inspects a farbfeld file (`.ff`, `.ff.gz`, or `.ff.zz`) without reading or
+/// allocating its pixel payload, verifying header magic, non-zero dimensions,
+/// and exact/bounded on-disk file length.
+fn inspect_file(path: &Path) -> Result<FileHeader, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_bytes = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let mut prefix = [0u8; 2];
+    if file.read_exact(&mut prefix).is_err() {
+        return Err(format!(
+            "{} is shorter than a farbfeld header",
+            path.display()
+        ));
+    }
+    if &prefix == b"fa" {
+        let mut header = [0u8; 16];
+        header[0..2].copy_from_slice(&prefix);
+        if file.read_exact(&mut header[2..16]).is_err() {
+            return Err(format!(
+                "{} is shorter than a farbfeld header",
+                path.display()
+            ));
+        }
+        let (width, height) = parse_farbfeld_header(&header, path)?;
+        let expected_total = expected_raw_file_bytes(width, height, path)?;
+        if file_bytes < expected_total {
+            return Err(format!(
+                "{} is truncated: expected {expected_total} bytes for {width}x{height} standard raw farbfeld, got {file_bytes}",
+                path.display()
+            ));
+        }
+        if file_bytes > expected_total {
+            return Err(format!(
+                "{} has {} unexpected trailing bytes beyond the {expected_total}-byte {width}x{height} standard raw farbfeld picture",
+                path.display(),
+                file_bytes - expected_total
+            ));
+        }
+        return Ok(FileHeader {
+            kind: ContainerKind::Raw,
+            width,
+            height,
+            file_bytes,
+        });
+    }
+    if prefix == [0x1F, 0x8B] {
+        let mut reader = BufReader::with_capacity(
+            STREAM_BUF_BYTES,
+            file.take(MAX_HEADER_PROBE_BYTES),
+        );
+        skip_gzip_header(&mut reader).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bits = StreamBitReader::from_buf_reader(reader);
+        let probed = inflate_deflate(&mut bits, 16, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let header: [u8; 16] = probed.try_into().map_err(|_| {
+            format!(
+                "{} expands to fewer than 16 farbfeld header bytes",
+                path.display()
+            )
+        })?;
+        let (width, height) = parse_farbfeld_header(&header, path)?;
+        let expected_total = expected_raw_file_bytes(width, height, path)?;
+        let max_bytes = max_compressed_file_bytes(expected_total);
+        if file_bytes > max_bytes {
+            return Err(format!(
+                "{} is {file_bytes} bytes on disk, exceeding the {max_bytes}-byte limit for a gzip-compressed {width}x{height} farbfeld picture",
+                path.display()
+            ));
+        }
+        return Ok(FileHeader {
+            kind: ContainerKind::Gzip,
+            width,
+            height,
+            file_bytes,
+        });
+    }
+    if is_valid_zlib_header(prefix[0], prefix[1]) {
+        let reader = BufReader::with_capacity(
+            STREAM_BUF_BYTES,
+            file.take(MAX_HEADER_PROBE_BYTES),
+        );
+        let mut bits = StreamBitReader::from_buf_reader(reader);
+        let probed = inflate_deflate(&mut bits, 16, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let header: [u8; 16] = probed.try_into().map_err(|_| {
+            format!(
+                "{} expands to fewer than 16 farbfeld header bytes",
+                path.display()
+            )
+        })?;
+        let (width, height) = parse_farbfeld_header(&header, path)?;
+        let expected_total = expected_raw_file_bytes(width, height, path)?;
+        let max_bytes = max_compressed_file_bytes(expected_total);
+        if file_bytes > max_bytes {
+            return Err(format!(
+                "{} is {file_bytes} bytes on disk, exceeding the {max_bytes}-byte limit for a zlib-compressed {width}x{height} farbfeld picture",
+                path.display()
+            ));
+        }
+        return Ok(FileHeader {
+            kind: ContainerKind::Zlib,
+            width,
+            height,
+            file_bytes,
+        });
+    }
+    if file_bytes < 16 {
+        Err(format!(
+            "{} is shorter than a farbfeld header",
+            path.display()
+        ))
+    } else {
+        Err(format!(
+            "{} does not open with the farbfeld magic",
+            path.display()
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -875,8 +1583,14 @@ impl FarbfeldFile {
         let pixels = (self.width as usize)
             .checked_mul(self.height as usize)
             .ok_or("the farbfeld picture is too large to hold")?;
-        let mut colours = Vec::with_capacity(pixels);
-        let mut alpha = Vec::with_capacity(pixels);
+        let mut colours = Vec::new();
+        colours
+            .try_reserve_exact(pixels)
+            .map_err(|e| format!("could not reserve farbfeld colour buffer: {e}"))?;
+        let mut alpha = Vec::new();
+        alpha
+            .try_reserve_exact(pixels)
+            .map_err(|e| format!("could not reserve farbfeld alpha buffer: {e}"))?;
         for group in self.samples.chunks_exact(4) {
             colours.push(crate::time_remap::Colour::new(group[0], group[1], group[2]));
             alpha.push(group[3]);
@@ -921,11 +1635,15 @@ pub fn encode_farbfeld(width: u32, height: u32, samples: &[u16]) -> Result<Vec<u
     Ok(out)
 }
 
-/// Writes one picture as a farbfeld file using the selected payload encoding.
+/// Writes one picture as a standard farbfeld file using the selected container
+/// encoding.
 ///
-/// `Encoding::Raw` produces standard raw farbfeld (`16 + width * height * 8`
-/// bytes). `Encoding::Zlib` writes the optional RFC 1950 zlib-compressed
-/// variant at `compression` (0 stores blocks, 1..=9 compresses).
+/// - `Encoding::Raw` produces a standard `.ff` file (`16 + width * height * 8`
+///   bytes).
+/// - `Encoding::Gzip` wraps the complete standard `.ff` file in an RFC 1952
+///   gzip stream (`.ff.gz`) at `compression` (`0` stored, `1..=9` compressed).
+/// - `Encoding::Zlib` wraps the complete standard `.ff` file in an RFC 1950
+///   zlib stream (`.ff.zz`) at `compression` (`0` stored, `1..=9` compressed).
 pub fn encode_farbfeld_with_encoding(
     width: u32,
     height: u32,
@@ -933,78 +1651,255 @@ pub fn encode_farbfeld_with_encoding(
     encoding: Encoding,
     compression: u32,
 ) -> Result<Vec<u8>, String> {
+    let raw_file = encode_farbfeld(width, height, samples)?;
     match encoding {
-        Encoding::Raw => encode_farbfeld(width, height, samples),
-        Encoding::Zlib => {
-            let raw_file = encode_farbfeld(width, height, samples)?;
-            let stream = zlib_stream(&raw_file[16..], compression);
-            let mut out = Vec::with_capacity(16 + stream.len());
-            out.extend_from_slice(&raw_file[..16]);
-            out.extend_from_slice(&stream);
-            Ok(out)
+        Encoding::Raw => Ok(raw_file),
+        Encoding::Gzip => Ok(gzip_stream(&raw_file, compression)),
+        Encoding::Zlib => Ok(zlib_stream(&raw_file, compression)),
+    }
+}
+
+/// Reads one farbfeld file (`.ff`, `.ff.gz`, or `.ff.zz`) while bounding all
+/// reads and allocations against the header and optional `memory_ceiling`
+/// before allocating sample memory.
+fn read_bounded(path: &Path, memory_ceiling: Option<u64>) -> Result<FarbfeldFile, String> {
+    let info = inspect_file(path)?;
+    let expected_total_u64 = expected_raw_file_bytes(info.width, info.height, path)?;
+    let expected_payload_u64 = expected_total_u64 - 16;
+    let expected_total = usize::try_from(expected_total_u64)
+        .map_err(|_| format!("{} carries a picture too large to expand", path.display()))?;
+    let expected_samples = usize::try_from(expected_payload_u64 / 2)
+        .map_err(|_| format!("{} carries a picture too large to expand", path.display()))?;
+
+    if let Some(ceiling) = memory_ceiling {
+        let required_bytes = match info.kind {
+            ContainerKind::Raw => expected_payload_u64,
+            ContainerKind::Gzip | ContainerKind::Zlib => {
+                expected_payload_u64.saturating_mul(2).saturating_add(16)
+            }
+        };
+        if required_bytes > ceiling {
+            return Err(format!(
+                "{}: decoding {}x{} farbfeld requires {required_bytes} bytes of resident memory, which exceeds the active memory budget of {ceiling} bytes",
+                path.display(),
+                info.width,
+                info.height
+            ));
+        }
+    }
+
+    match info.kind {
+        ContainerKind::Raw => {
+            let mut file =
+                fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut header = [0u8; 16];
+            file.read_exact(&mut header)
+                .map_err(|_| format!("{} is shorter than a farbfeld header", path.display()))?;
+            let (width, height) = parse_farbfeld_header(&header, path)?;
+            if (width, height) != (info.width, info.height) {
+                return Err(format!(
+                    "{} changed dimensions while being read",
+                    path.display()
+                ));
+            }
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(expected_samples).map_err(|e| {
+                format!(
+                    "{}: could not reserve memory for {width}x{height} farbfeld samples: {e}",
+                    path.display()
+                )
+            })?;
+            let mut limited = file.take(expected_payload_u64);
+            let mut chunk = [0u8; 16 * 1024];
+            let mut pending: Option<u8> = None;
+            let mut read_bytes = 0u64;
+            loop {
+                let got = limited
+                    .read(&mut chunk)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if got == 0 {
+                    break;
+                }
+                read_bytes += got as u64;
+                let mut slice = &chunk[..got];
+                if let Some(hi) = pending.take() {
+                    samples.push(u16::from_be_bytes([hi, slice[0]]));
+                    slice = &slice[1..];
+                }
+                let pairs = slice.chunks_exact(2);
+                let rem = pairs.remainder();
+                for pair in pairs {
+                    samples.push(u16::from_be_bytes([pair[0], pair[1]]));
+                }
+                if let Some(&byte) = rem.first() {
+                    pending = Some(byte);
+                }
+            }
+            if read_bytes != expected_payload_u64 || pending.is_some() || samples.len() != expected_samples {
+                return Err(format!(
+                    "{} is truncated: expected {expected_payload_u64} raw farbfeld payload bytes, got {read_bytes}",
+                    path.display()
+                ));
+            }
+            let mut extra = [0u8; 1];
+            let inner = limited.into_inner();
+            if inner
+                .take(1)
+                .read(&mut extra)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                > 0
+            {
+                return Err(format!(
+                    "{} has unexpected trailing bytes beyond its {width}x{height} raw farbfeld payload",
+                    path.display()
+                ));
+            }
+            Ok(FarbfeldFile {
+                width,
+                height,
+                samples,
+            })
+        }
+        ContainerKind::Gzip => {
+            let max_bytes = max_compressed_file_bytes(expected_total_u64);
+            let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut reader = BufReader::with_capacity(
+                STREAM_BUF_BYTES,
+                file.take(max_bytes.saturating_add(1)),
+            );
+            let mut magic = [0u8; 2];
+            reader
+                .read_exact(&mut magic)
+                .map_err(|_| format!("{}: truncated gzip header", path.display()))?;
+            if magic != [0x1F, 0x8B] {
+                return Err(format!("{}: invalid gzip magic", path.display()));
+            }
+            skip_gzip_header(&mut reader).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut bits = StreamBitReader::from_buf_reader(reader);
+            let raw = inflate_deflate(&mut bits, expected_total, false)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            bits.align_to_byte();
+            let mut trailer = [0u8; 8];
+            bits.read_exact_aligned(&mut trailer)
+                .map_err(|e| format!("{}: truncated gzip trailer ({e})", path.display()))?;
+            let expected_crc =
+                u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+            let expected_isize =
+                u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+            if crc32(&raw) != expected_crc {
+                return Err(format!("{}: gzip CRC-32 checksum mismatch", path.display()));
+            }
+            if (raw.len() as u32) != expected_isize {
+                return Err(format!(
+                    "{}: gzip ISIZE mismatch (expected {}, got {})",
+                    path.display(),
+                    expected_isize,
+                    raw.len() as u32
+                ));
+            }
+            if bits
+                .has_trailing_bytes()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+            {
+                return Err(format!(
+                    "{}: unexpected trailing bytes after gzip stream",
+                    path.display()
+                ));
+            }
+            let header: [u8; 16] = raw[0..16].try_into().expect("raw has at least 16 bytes");
+            let (width, height) = parse_farbfeld_header(&header, path)?;
+            if (width, height) != (info.width, info.height) {
+                return Err(format!(
+                    "{} changed dimensions while being read",
+                    path.display()
+                ));
+            }
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(expected_samples).map_err(|e| {
+                format!(
+                    "{}: could not reserve memory for {width}x{height} farbfeld samples: {e}",
+                    path.display()
+                )
+            })?;
+            for pair in raw[16..].chunks_exact(2) {
+                samples.push(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            Ok(FarbfeldFile {
+                width,
+                height,
+                samples,
+            })
+        }
+        ContainerKind::Zlib => {
+            let max_bytes = max_compressed_file_bytes(expected_total_u64);
+            let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut reader = BufReader::with_capacity(
+                STREAM_BUF_BYTES,
+                file.take(max_bytes.saturating_add(1)),
+            );
+            let mut hdr = [0u8; 2];
+            reader
+                .read_exact(&mut hdr)
+                .map_err(|_| format!("{}: truncated zlib header", path.display()))?;
+            if !is_valid_zlib_header(hdr[0], hdr[1]) {
+                return Err(format!("{}: invalid zlib header", path.display()));
+            }
+            let mut bits = StreamBitReader::from_buf_reader(reader);
+            let raw = inflate_deflate(&mut bits, expected_total, false)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            bits.align_to_byte();
+            let mut trailer = [0u8; 4];
+            bits.read_exact_aligned(&mut trailer)
+                .map_err(|e| format!("{}: truncated zlib trailer ({e})", path.display()))?;
+            let expected_adler =
+                u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+            if adler32(&raw) != expected_adler {
+                return Err(format!(
+                    "{}: zlib Adler-32 checksum mismatch",
+                    path.display()
+                ));
+            }
+            if bits
+                .has_trailing_bytes()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+            {
+                return Err(format!(
+                    "{}: unexpected trailing bytes after zlib stream",
+                    path.display()
+                ));
+            }
+            let header: [u8; 16] = raw[0..16].try_into().expect("raw has at least 16 bytes");
+            let (width, height) = parse_farbfeld_header(&header, path)?;
+            if (width, height) != (info.width, info.height) {
+                return Err(format!(
+                    "{} changed dimensions while being read",
+                    path.display()
+                ));
+            }
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(expected_samples).map_err(|e| {
+                format!(
+                    "{}: could not reserve memory for {width}x{height} farbfeld samples: {e}",
+                    path.display()
+                )
+            })?;
+            for pair in raw[16..].chunks_exact(2) {
+                samples.push(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            Ok(FarbfeldFile {
+                width,
+                height,
+                samples,
+            })
         }
     }
 }
 
-/// Reads one farbfeld file and decodes its pixels.
-///
-/// Accepts standard raw farbfeld files directly (exact `width * height * 8`
-/// payload bytes immediately following the 16-byte header) and also accepts
-/// the optional zlib-compressed variant.
+/// Reads one farbfeld file (`.ff`, `.ff.gz`, or `.ff.zz`) and decodes its
+/// pixels using bounded streaming reads.
+#[allow(dead_code)]
 pub fn read(path: &Path) -> Result<FarbfeldFile, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < 16 {
-        return Err(format!(
-            "{} is shorter than a farbfeld header",
-            path.display()
-        ));
-    }
-    if &bytes[0..8] != b"farbfeld" {
-        return Err(format!(
-            "{} does not open with the farbfeld magic",
-            path.display()
-        ));
-    }
-    let width = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let height = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    if width == 0 || height == 0 {
-        return Err(format!(
-            "{} carries a {}x{} picture",
-            path.display(),
-            width,
-            height
-        ));
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(8))
-        .ok_or_else(|| format!("{} carries a picture too large to expand", path.display()))?;
-    let payload = &bytes[16..];
-    let samples = if payload.len() == expected {
-        // Standard raw farbfeld: big-endian RGBA16 samples directly after header.
-        payload
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect()
-    } else {
-        // Optional zlib-compressed variant.
-        let stream = zlib_decompress(payload, expected).map_err(|e| {
-            format!(
-                "{}: expected {expected} raw farbfeld payload bytes (got {}) or a valid zlib stream ({e})",
-                path.display(),
-                payload.len()
-            )
-        })?;
-        stream
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect()
-    };
-    Ok(FarbfeldFile {
-        width,
-        height,
-        samples,
-    })
+    read_bounded(path, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,14 +1941,23 @@ fn farbfeld_samples(picture: &crate::time_remap::Picture, config: &SequenceConfi
     samples
 }
 
-/// Moves one sample to the depth the file carries.
+/// Moves one sample to the configured depth while keeping standard full-range
+/// 16-bit farbfeld values (`0..=65535`).
+///
+/// When `BitDepth::Eight` is selected, the sample is quantized to 8 bits via
+/// the chosen `Conversion` rule (`Scale` or `Shift`) and expanded back to full
+/// 16-bit range by bit replication (`(v << 8) | v = v * 257`), so 0 maps to 0
+/// and 255 maps to 65535 (100% intensity).
 fn depth_sample(sample: u16, config: &SequenceConfig) -> u16 {
     match config.bit_depth {
         BitDepth::Sixteen => sample,
-        BitDepth::Eight => match config.conversion {
-            Conversion::Scale => ((u32::from(sample) * 255 + 32_767) / 65_535) as u16,
-            Conversion::Shift => sample >> 8,
-        },
+        BitDepth::Eight => {
+            let eight = match config.conversion {
+                Conversion::Scale => ((u32::from(sample) * 255 + 32_767) / 65_535) as u8,
+                Conversion::Shift => (sample >> 8) as u8,
+            };
+            (u16::from(eight) << 8) | u16::from(eight)
+        }
     }
 }
 
@@ -1168,9 +2072,9 @@ const MIN_READER_CACHE_FRAMES: usize = 2;
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Approximate MatchFinder hash-table working memory per active worker when
-/// zlib DEFLATE compression is enabled (`head` + `prev`).
+/// DEFLATE compression is enabled (`head` + `prev`).
 fn worker_deflate_scratch_bytes(config: &SequenceConfig) -> u64 {
-    if config.encoding == Encoding::Raw || config.compression == 0 {
+    if !config.encoding.is_compressed() || config.compression == 0 {
         0
     } else {
         (((1usize << HASH_BITS) + WINDOW) * std::mem::size_of::<usize>()) as u64
@@ -1601,15 +2505,20 @@ fn write_sequence(
                 u64::MAX
             ));
         };
-        let last_name = frame_file_name(&config.prefix, last_number, config.digits);
-        if last_name.len() > 255 {
-            return Err(format!(
-                "the file name {last_name} is longer than a file system accepts"
-            ));
-        }
+        let _last_name = frame_file_name_for_encoding(
+            &config.prefix,
+            last_number,
+            config.digits,
+            config.encoding,
+        )?;
         if output.exists() && !config.overwrite {
             for index in 0..count {
-                let name = frame_file_name(&config.prefix, config.start_number + index, config.digits);
+                let name = frame_file_name_for_encoding(
+                    &config.prefix,
+                    config.start_number + index,
+                    config.digits,
+                    config.encoding,
+                )?;
                 if output.join(&name).exists() {
                     return Err(format!(
                         "{name} is already there; the export refuses to write over it"
@@ -1639,7 +2548,7 @@ fn write_sequence(
     };
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
-    let written = Mutex::new(Vec::with_capacity(count as usize));
+    let written = Mutex::new(Vec::with_capacity((count as usize).min(1024)));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
     let staging_path = staging.path.as_path();
@@ -1727,10 +2636,17 @@ fn write_sequence(
         staging.cleanup();
         return Err("no frame was written".to_owned());
     }
-    let file_names: Vec<String> = list
-        .iter()
-        .map(|(_, number, _)| frame_file_name(&config.prefix, *number, config.digits))
-        .collect();
+    let mut file_names = Vec::with_capacity(list.len());
+    for (_, number, _) in &list {
+        match frame_file_name_for_encoding(&config.prefix, *number, config.digits, config.encoding)
+        {
+            Ok(name) => file_names.push(name),
+            Err(error) => {
+                staging.cleanup();
+                return Err(error);
+            }
+        }
+    }
     staging.publish(output, &file_names)?;
     let bytes = list.iter().map(|(_, _, bytes)| *bytes).sum();
     let first_file = file_names.first().cloned().unwrap_or_default();
@@ -1755,12 +2671,8 @@ fn write_frame(
     height: usize,
     frame: &Frame,
 ) -> Result<u64, String> {
-    let name = frame_file_name(&config.prefix, frame.number, config.digits);
-    if name.len() > 255 {
-        return Err(format!(
-            "the file name {name} is longer than a file system accepts"
-        ));
-    }
+    let name =
+        frame_file_name_for_encoding(&config.prefix, frame.number, config.digits, config.encoding)?;
     if !config.overwrite && output.join(&name).exists() {
         return Err(format!(
             "{name} is already there; the export refuses to write over it"
@@ -1854,7 +2766,7 @@ fn export_source(
         QueueMode::Bounded(capacity) => (json!(capacity), false),
         QueueMode::Unbounded => (json!(null), true),
     };
-    let applied_compression = if config.encoding == Encoding::Zlib {
+    let applied_compression = if config.encoding.is_compressed() {
         config.compression
     } else {
         0
@@ -1870,7 +2782,7 @@ fn export_source(
         "width": width,
         "height": height,
         "bit_depth": config.bit_depth.bits(),
-        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "pixel_format": "rgba16",
         "conversion": config.conversion.name(),
         "alpha": config.alpha.name(),
         "source_has_alpha": has_alpha,
@@ -1987,7 +2899,7 @@ fn export_timeline(
         QueueMode::Bounded(capacity) => (json!(capacity), false),
         QueueMode::Unbounded => (json!(null), true),
     };
-    let applied_compression = if config.encoding == Encoding::Zlib {
+    let applied_compression = if config.encoding.is_compressed() {
         config.compression
     } else {
         0
@@ -2003,7 +2915,7 @@ fn export_timeline(
         "width": width,
         "height": height,
         "bit_depth": config.bit_depth.bits(),
-        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "pixel_format": "rgba16",
         "conversion": config.conversion.name(),
         "alpha": config.alpha.name(),
         "encoding": config.encoding.name(),
@@ -2062,42 +2974,21 @@ fn clip_at(timeline: &Timeline, time: Rational) -> Option<(String, Rational)> {
     None
 }
 
-/// Reads the 16-byte farbfeld header of `path` and returns `(width, height)`.
+/// Reads the farbfeld header of `path` (`.ff`, `.ff.gz`, or `.ff.zz`) using
+/// bounded streaming reads and returns `(width, height)`.
 fn read_header(path: &Path) -> Result<(u32, u32), String> {
-    use std::io::Read;
+    let info = inspect_file(path)?;
+    Ok((info.width, info.height))
+}
 
-    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut header = [0u8; 16];
-    let mut filled = 0usize;
-    while filled < header.len() {
-        let got = file
-            .read(&mut header[filled..])
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if got == 0 {
-            return Err(format!(
-                "{} is shorter than a farbfeld header",
-                path.display()
-            ));
-        }
-        filled += got;
-    }
-    if &header[0..8] != b"farbfeld" {
-        return Err(format!(
-            "{} does not open with the farbfeld magic",
-            path.display()
-        ));
-    }
-    let width = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    let height = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
-    if width == 0 || height == 0 {
-        return Err(format!(
-            "{} carries a {}x{} picture",
-            path.display(),
-            width,
-            height
-        ));
-    }
-    Ok((width, height))
+/// Whether `path` carries a standard farbfeld sequence extension (`.ff`,
+/// `.ff.gz`, or `.ff.zz`, case-insensitively).
+fn is_farbfeld_sequence_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ff") || lower.ends_with(".ff.gz") || lower.ends_with(".ff.zz")
 }
 
 /// Compares two strings in natural numeric order so embedded unsigned integer
@@ -2174,13 +3065,7 @@ fn collect_sequence_files(source: &Path) -> Result<(Vec<PathBuf>, u32, u32), Str
         let mut entries: Vec<PathBuf> = fs::read_dir(source)
             .map_err(|e| format!("{}: {e}", source.display()))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
-            })
+            .filter(|path| path.is_file() && is_farbfeld_sequence_path(path))
             .collect();
         entries.sort_by(|a, b| natural_cmp_paths(a, b));
         if entries.is_empty() {
@@ -2210,11 +3095,92 @@ fn collect_sequence_files(source: &Path) -> Result<(Vec<PathBuf>, u32, u32), Str
     Ok((files, width, height))
 }
 
+/// Manages a sibling temporary output file for `import_sequence` so any read,
+/// decode, or write failure leaves an existing destination file completely
+/// untouched (even when `overwrite` is true).
+struct StagedImportFile {
+    path: PathBuf,
+    created_parent: Option<PathBuf>,
+    parent: PathBuf,
+}
+
+impl StagedImportFile {
+    fn prepare(output: &Path, overwrite: bool) -> Result<Self, String> {
+        if output.exists() {
+            if output.is_dir() {
+                return Err(format!(
+                    "{} is a folder; the import writes a movie file",
+                    output.display()
+                ));
+            }
+            if !overwrite {
+                return Err(format!(
+                    "{} is already there; the import refuses to write over it",
+                    output.display()
+                ));
+            }
+        }
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let mut created_parent = None;
+        if !parent.exists() {
+            let mut cursor = parent.clone();
+            while let Some(up) = cursor.parent() {
+                if up.as_os_str().is_empty() || up.exists() {
+                    break;
+                }
+                cursor = up.to_path_buf();
+            }
+            fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            created_parent = Some(cursor);
+        }
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base = output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("farbfeld-import");
+        let path = parent.join(format!(".{base}.importing-{pid}-{seq}.tmp"));
+        Ok(Self {
+            path,
+            created_parent,
+            parent,
+        })
+    }
+
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.path);
+        if let Some(ref top) = self.created_parent {
+            remove_empty_ancestors(&self.parent, top);
+        }
+    }
+
+    fn publish(self, output: &Path, overwrite: bool) -> Result<(), String> {
+        if !overwrite && output.exists() {
+            self.cleanup();
+            return Err(format!(
+                "{} is already there; the import refuses to write over it",
+                output.display()
+            ));
+        }
+        if let Err(e) = fs::rename(&self.path, output) {
+            self.cleanup();
+            return Err(format!("{}: {e}", output.display()));
+        }
+        Ok(())
+    }
+}
+
 /// Reads the farbfeld pictures back into a source movie one frame at a time
 /// under the active R16 resident memory budget.
 ///
 /// The movie is written uncompressed as sixteen bit red, green, blue and alpha
-/// samples, so every sample of every picture survives the round trip exactly.
+/// samples into a sibling staging file and published only after every picture
+/// has decoded and finalized cleanly, so an existing destination is preserved
+/// on any failure even when `overwrite` is true.
 fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Result<Value, String> {
     let (files, width, height) = collect_sequence_files(source)?;
     let resources = ResolvedResources::resolve(config);
@@ -2222,7 +3188,7 @@ fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Res
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(8))
         .ok_or("the farbfeld picture is too large for resident memory accounting")?;
-    let import_working_bytes = raw_frame_bytes.saturating_mul(3);
+    let import_working_bytes = raw_frame_bytes.saturating_mul(3).saturating_add(16);
     let ceiling = resources.system_ceiling();
     if !resources.is_yolo() && ceiling != UNBOUNDED_CEILING && import_working_bytes > ceiling {
         return Err(format!(
@@ -2243,43 +3209,47 @@ fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Res
         reserved_bytes,
         resources.is_yolo(),
     )?;
-    if output.exists() {
-        if !config.overwrite {
-            return Err(format!(
-                "{} is already there; the import refuses to write over it",
-                output.display()
-            ));
-        }
-        fs::remove_file(output).map_err(|e| format!("{}: {e}", output.display()))?;
-    }
+    let staged = StagedImportFile::prepare(output, config.overwrite)?;
     let rate = if config.fps_num == 0 {
         (25, 1)
     } else {
         config.rate()
     };
-    let mut writer =
-        Mp4Writer::create_exclusive(output, width, height, rate.0, &MediaTags::default(), &[])
-            .map_err(|e| format!("{}: {e}", output.display()))?;
+    let mut writer = match Mp4Writer::create_exclusive(
+        &staged.path,
+        width,
+        height,
+        rate.0,
+        &MediaTags::default(),
+        &[],
+    ) {
+        Ok(writer) => writer,
+        Err(e) => {
+            staged.cleanup();
+            return Err(format!("{}: {e}", output.display()));
+        }
+    };
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     if let Err(e) = writer.set_picture_rate(rate.0, rate.1) {
         drop(writer);
-        let _ = fs::remove_file(output);
+        staged.cleanup();
         return Err(format!("{}: {e}", output.display()));
     }
+    let read_ceiling = resources.memory_budget_bytes();
     let mut bytes = 0u64;
     for path in &files {
-        let file = match read(path) {
+        let file = match read_bounded(path, read_ceiling) {
             Ok(file) => file,
             Err(error) => {
                 drop(writer);
-                let _ = fs::remove_file(output);
+                staged.cleanup();
                 return Err(error);
             }
         };
         if (file.width, file.height) != (width, height) {
             drop(writer);
-            let _ = fs::remove_file(output);
+            staged.cleanup();
             return Err(format!(
                 "{} carries a {}x{} picture while the first carries {width}x{height}",
                 path.display(),
@@ -2294,22 +3264,25 @@ fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Res
             Ok(picture) => picture,
             Err(error) => {
                 drop(writer);
-                let _ = fs::remove_file(output);
+                staged.cleanup();
                 return Err(error);
             }
         };
+        drop(file);
         let sample = crate::footage::pack_b64a(&picture);
+        drop(picture);
         if let Err(e) = writer.write_video_sample(&sample, true) {
             drop(writer);
-            let _ = fs::remove_file(output);
+            staged.cleanup();
             return Err(format!("{}: {e}", output.display()));
         }
         bytes += sample.len() as u64;
     }
     if let Err(e) = writer.finish() {
-        let _ = fs::remove_file(output);
+        staged.cleanup();
         return Err(format!("{}: {e}", output.display()));
     }
+    staged.publish(output, config.overwrite)?;
     Ok(json!({
         "operation": "farbfeld_sequence",
         "action": "import",
@@ -2344,7 +3317,7 @@ fn status(config: &SequenceConfig) -> Value {
         "compression": config.compression,
         "alpha": config.alpha.name(),
         "bit_depth": config.bit_depth.bits(),
-        "pixel_format": format!("rgba{}", config.bit_depth.bits()),
+        "pixel_format": "rgba16",
         "conversion": config.conversion.name(),
         "frame_start": config.frame_start,
         "frame_end": config.frame_end,
@@ -2488,22 +3461,23 @@ mod tests {
     }
 
     #[test]
-    fn a_zlib_stored_stream_carries_the_bytes_unchanged() {
+    fn a_zlib_stored_stream_carries_the_complete_farbfeld_file_unchanged() {
         let samples: Vec<u16> = (0..400u16).collect();
+        let expected_raw = encode_farbfeld(10, 10, &samples).expect("raw file encodes");
         let bytes = encode_farbfeld_with_encoding(10, 10, &samples, Encoding::Zlib, 0)
             .expect("the picture is written");
-        assert_eq!(bytes[16], 0x78);
-        assert_eq!((u16::from(bytes[16]) << 8 | u16::from(bytes[17])) % 31, 0);
-        let expanded = zlib_decompress(&bytes[16..], 10 * 10 * 8).expect("the stream expands");
-        assert_eq!(expanded.len(), 800);
-        for (index, byte) in expanded.iter().enumerate() {
-            let expected = (samples[index / 2] >> (8 - 8 * (index % 2))) as u8;
-            assert_eq!(*byte, expected, "the stored stream carries the big-endian sample");
-        }
+        assert_eq!(bytes[0], 0x78);
+        assert_eq!((u16::from(bytes[0]) << 8 | u16::from(bytes[1])) % 31, 0);
+        let expanded = crate::color_scopes::media::zlib_decompress(&bytes, expected_raw.len())
+            .expect("the stream expands");
+        assert_eq!(
+            expanded, expected_raw,
+            "the stored zlib stream wraps the complete standard farbfeld file"
+        );
     }
 
     #[test]
-    fn every_compression_level_round_trips_every_sample() {
+    fn every_compression_level_round_trips_every_sample_for_gzip_and_zlib() {
         // 16 by 8 is 128 pixels, and every pixel carries four samples.
         let mut samples = Vec::new();
         for index in 0..128u32 {
@@ -2512,17 +3486,36 @@ mod tests {
             samples.push((index * 4_096) as u16);
             samples.push(if index % 3 == 0 { 0 } else { 65_535 });
         }
-        for level in 0..=9 {
-            let bytes = encode_farbfeld_with_encoding(16, 8, &samples, Encoding::Zlib, level)
-                .unwrap_or_else(|e| panic!("level {level} is written: {e}"));
-            let expanded = zlib_decompress(&bytes[16..], samples.len() * 2)
-                .unwrap_or_else(|e| panic!("level {level} expands: {e}"));
-            let held: Vec<u16> = expanded
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                .collect();
-            assert_eq!(held, samples, "level {level} carries every sample");
+        let dir = std::env::temp_dir().join(format!(
+            "farbfeld-sequence-unit-levels-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder is made");
+        for encoding in [Encoding::Gzip, Encoding::Zlib] {
+            for level in 0..=9 {
+                let bytes = encode_farbfeld_with_encoding(16, 8, &samples, encoding, level)
+                    .unwrap_or_else(|e| panic!("{} level {level} is written: {e}", encoding.name()));
+                match encoding {
+                    Encoding::Gzip => assert_eq!(&bytes[0..2], &[0x1F, 0x8B]),
+                    Encoding::Zlib => assert_eq!(bytes[0], 0x78),
+                    Encoding::Raw => unreachable!(),
+                }
+                let path = dir.join(format!("l{level}.{}", encoding.extension()));
+                fs::write(&path, &bytes).expect("compressed frame is written");
+                let parsed = read(&path).unwrap_or_else(|e| {
+                    panic!("{} level {level} expands cleanly: {e}", encoding.name())
+                });
+                assert_eq!((parsed.width, parsed.height), (16, 8));
+                assert_eq!(
+                    parsed.samples,
+                    samples,
+                    "{} level {level} carries every sample",
+                    encoding.name()
+                );
+            }
         }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2539,21 +3532,28 @@ mod tests {
                 samples[index + 3] = 65_535;
             }
         }
-        let size = |level| {
-            encode_farbfeld_with_encoding(64, 64, &samples, Encoding::Zlib, level)
-                .expect("the picture is written")
-                .len()
-        };
-        let mut previous = size(9);
-        for level in (1..=8).rev() {
-            let current = size(level);
+        for encoding in [Encoding::Gzip, Encoding::Zlib] {
+            let size = |level| {
+                encode_farbfeld_with_encoding(64, 64, &samples, encoding, level)
+                    .expect("the picture is written")
+                    .len()
+            };
+            let mut previous = size(9);
+            for level in (1..=8).rev() {
+                let current = size(level);
+                assert!(
+                    current >= previous,
+                    "{} level {level} writes {current} bytes against the {previous} of the level above",
+                    encoding.name()
+                );
+                previous = current;
+            }
             assert!(
-                current >= previous,
-                "level {level} writes {current} bytes against the {previous} of the level above"
+                size(0) > previous,
+                "{} storing the bytes writes the largest stream",
+                encoding.name()
             );
-            previous = current;
         }
-        assert!(size(0) > previous, "storing the bytes writes the largest stream");
     }
 
     #[test]
@@ -2589,15 +3589,27 @@ mod tests {
             "the refusal names the raw file: {raw_error}"
         );
 
+        let mut gzip_bytes =
+            encode_farbfeld_with_encoding(4, 4, &samples, Encoding::Gzip, 6)
+                .expect("gzip picture is written");
+        gzip_bytes.truncate(gzip_bytes.len() - 3);
+        let gzip_path = dir.join("short.ff.gz");
+        fs::write(&gzip_path, &gzip_bytes).expect("the gzip file is written");
+        let gzip_error = read(&gzip_path).expect_err("truncated gzip file is refused");
+        assert!(
+            gzip_error.contains("short.ff.gz"),
+            "the refusal names the gzip file: {gzip_error}"
+        );
+
         let mut zlib_bytes =
             encode_farbfeld_with_encoding(4, 4, &samples, Encoding::Zlib, 6)
                 .expect("zlib picture is written");
         zlib_bytes.truncate(zlib_bytes.len() - 3);
-        let path = dir.join("short.ff");
+        let path = dir.join("short.ff.zz");
         fs::write(&path, &zlib_bytes).expect("the file is written");
         let error = read(&path).expect_err("the file is refused");
         assert!(
-            error.contains("short.ff"),
+            error.contains("short.ff.zz"),
             "the refusal names the file: {error}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -2605,9 +3617,17 @@ mod tests {
 
     #[test]
     fn the_frame_number_is_padded_to_the_chosen_width() {
-        assert_eq!(frame_file_name("frame", 1, 4), "frame0001.ff");
-        assert_eq!(frame_file_name("shot-", 42, 3), "shot-042.ff");
-        assert_eq!(frame_file_name("", 7, 1), "7.ff");
+        assert_eq!(frame_file_name("frame", 1, 4).unwrap(), "frame0001.ff");
+        assert_eq!(frame_file_name("shot-", 42, 3).unwrap(), "shot-042.ff");
+        assert_eq!(frame_file_name("", 7, 1).unwrap(), "7.ff");
+        assert_eq!(
+            frame_file_name_for_encoding("frame", 1, 4, Encoding::Gzip).unwrap(),
+            "frame0001.ff.gz"
+        );
+        assert_eq!(
+            frame_file_name_for_encoding("frame", 1, 4, Encoding::Zlib).unwrap(),
+            "frame0001.ff.zz"
+        );
     }
 
     #[test]
@@ -2662,11 +3682,23 @@ mod tests {
         let mut config = SequenceConfig::default();
         config.bit_depth = BitDepth::Eight;
         config.conversion = Conversion::Scale;
-        assert_eq!(depth_sample(65_535, &config), 255);
-        assert_eq!(depth_sample(255, &config), 1);
+        assert_eq!(
+            depth_sample(65_535, &config),
+            65_535,
+            "full scale stays 65535 (100% intensity) in standard 16-bit farbfeld"
+        );
+        assert_eq!(depth_sample(0, &config), 0);
+        assert_eq!(depth_sample(255, &config), 0x0101);
+        assert_eq!(depth_sample(0xE000, &config), 0xDFDF);
         config.conversion = Conversion::Shift;
-        assert_eq!(depth_sample(65_535, &config), 255);
+        assert_eq!(
+            depth_sample(65_535, &config),
+            65_535,
+            "full scale stays 65535 under shift conversion"
+        );
+        assert_eq!(depth_sample(0, &config), 0);
         assert_eq!(depth_sample(255, &config), 0);
+        assert_eq!(depth_sample(0xE000, &config), 0xE0E0);
         config.bit_depth = BitDepth::Sixteen;
         assert_eq!(depth_sample(255, &config), 255, "a sixteen bit sample is kept");
     }
@@ -2981,5 +4013,178 @@ mod tests {
             "failed export into existing directory must leave no partial frames or staging dir"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nonstandard_embedded_zlib_ff_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "farbfeld-sequence-unit-nonstandard-ff-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("folder created");
+        let samples = vec![1000u16; 8 * 8 * 4];
+        let raw = encode_farbfeld(8, 8, &samples).expect("raw encodes");
+        let mut legacy_nonstandard = Vec::new();
+        legacy_nonstandard.extend_from_slice(&raw[..16]);
+        legacy_nonstandard.extend_from_slice(&zlib_stream(&raw[16..], 6));
+        let path = dir.join("nonstandard.ff");
+        fs::write(&path, &legacy_nonstandard).expect("nonstandard file written");
+        let err = read(&path).expect_err("nonstandard embedded-zlib .ff must be refused");
+        assert!(
+            err.contains("standard raw farbfeld"),
+            "refusal explains standard raw farbfeld size mismatch: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_trailing_bytes_are_rejected_before_allocating() {
+        let dir = std::env::temp_dir().join(format!(
+            "farbfeld-sequence-unit-oversized-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("folder created");
+
+        // 1x1 raw .ff header + valid 8-byte pixel + 256 KiB of trailing junk.
+        let mut bloated_raw = encode_farbfeld(1, 1, &[1, 2, 3, 65_535]).expect("1x1 raw");
+        bloated_raw.resize(bloated_raw.len() + 256 * 1024, 0xAA);
+        let raw_path = dir.join("bloated.ff");
+        fs::write(&raw_path, &bloated_raw).expect("bloated raw written");
+        let err = read_bounded(&raw_path, Some(1024))
+            .expect_err("raw .ff with excessive trailing bytes must be rejected");
+        assert!(
+            err.contains("trailing bytes"),
+            "refusal reports trailing bytes: {err}"
+        );
+
+        // 1x1 .ff.gz file with excessive trailing bytes beyond compressed bound.
+        let mut bloated_gz =
+            encode_farbfeld_with_encoding(1, 1, &[1, 2, 3, 65_535], Encoding::Gzip, 6)
+                .expect("1x1 gzip");
+        bloated_gz.resize(bloated_gz.len() + 128 * 1024, 0xBB);
+        let gz_path = dir.join("bloated.ff.gz");
+        fs::write(&gz_path, &bloated_gz).expect("bloated gzip written");
+        let gz_err = read_bounded(&gz_path, Some(1024))
+            .expect_err("oversized .ff.gz must be rejected before allocating");
+        assert!(
+            gz_err.contains("exceeding") || gz_err.contains("trailing"),
+            "refusal reports oversized compressed file: {gz_err}"
+        );
+
+        // Small trailing byte right after valid gzip trailer is also rejected.
+        let mut trailer_junk =
+            encode_farbfeld_with_encoding(1, 1, &[1, 2, 3, 65_535], Encoding::Gzip, 6)
+                .expect("1x1 gzip");
+        trailer_junk.push(0x00);
+        let junk_path = dir.join("junk.ff.gz");
+        fs::write(&junk_path, &trailer_junk).expect("junk gzip written");
+        let junk_err = read(&junk_path).expect_err("trailing byte after gzip trailer must fail");
+        assert!(
+            junk_err.contains("trailing bytes"),
+            "refusal reports trailing bytes after gzip stream: {junk_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_digits_request_is_rejected_without_allocating_filename() {
+        let mut fields = Map::new();
+        fields.insert("digits".into(), json!(u32::MAX));
+        let err = config_from_request(&fields)
+            .expect_err("u32::MAX digits must be rejected without allocating");
+        assert!(
+            err.contains("255-byte"),
+            "refusal explains 255-byte filename limit: {err}"
+        );
+
+        let direct_err = frame_file_name("frame", 1, u32::MAX)
+            .expect_err("frame_file_name must check limit before allocating");
+        assert!(direct_err.contains("255-byte"), "{direct_err}");
+
+        let status_err = operation(&json!({
+            "action": "status",
+            "digits": u32::MAX,
+        }))
+        .expect_err("status with u32::MAX digits must fail cleanly");
+        assert!(status_err.contains("255-byte"), "{status_err}");
+
+        // Boundary check: exactly 255 bytes succeeds; 256 bytes is rejected.
+        // prefix "f" (1) + digits (251) + ".ff" (3) = 255 for Raw.
+        let ok_raw = frame_file_name_for_encoding("f", 1, 251, Encoding::Raw)
+            .expect("255-byte raw filename fits");
+        assert_eq!(ok_raw.len(), 255);
+        // Same prefix + digits with ".ff.gz" (6) = 258 bytes -> rejected before allocating.
+        let bad_gz = frame_file_name_for_encoding("f", 1, 251, Encoding::Gzip)
+            .expect_err("258-byte gzip filename must be rejected");
+        assert!(bad_gz.contains("255-byte"), "{bad_gz}");
+    }
+
+    #[test]
+    fn import_overwrite_failure_preserves_existing_destination() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "farbfeld-sequence-unit-overwrite-preserve-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("folder created");
+
+        let sentinel_bytes = b"EXISTING-MOVIE-SENTINEL-CONTENT-DO-NOT-DELETE";
+        let dest = dir.join("existing.mov");
+        fs::write(&dest, sentinel_bytes).expect("sentinel destination written");
+
+        // Case 1: truncated 1x1 raw .ff file with overwrite=true.
+        let truncated_path = dir.join("truncated.ff");
+        let mut trunc = encode_farbfeld(1, 1, &[1, 2, 3, 65_535]).expect("1x1 raw");
+        trunc.truncate(trunc.len() - 4);
+        fs::write(&truncated_path, &trunc).expect("truncated .ff written");
+
+        let mut config = SequenceConfig::default();
+        config.overwrite = true;
+        let err = import_sequence(&config, &truncated_path, &dest)
+            .expect_err("truncated input must fail import");
+        assert!(err.contains("truncated"), "{err}");
+        assert_eq!(
+            fs::read(&dest).expect("sentinel destination must still exist"),
+            sentinel_bytes,
+            "failed overwrite import must preserve existing destination untouched"
+        );
+
+        // Case 2: 2-frame .ff.gz folder where frame 2 has a valid header and
+        // file length but a corrupted CRC-32 checksum (fails mid-import).
+        let seq_dir = dir.join("corrupt-seq");
+        fs::create_dir_all(&seq_dir).expect("seq dir created");
+        let good = encode_farbfeld_with_encoding(2, 2, &[1000u16; 16], Encoding::Gzip, 6)
+            .expect("good gzip frame");
+        let mut bad = good.clone();
+        let crc_pos = bad.len() - 8;
+        bad[crc_pos] ^= 0xFF; // corrupt gzip CRC-32
+        fs::write(seq_dir.join("frame0001.ff.gz"), &good).expect("frame 1 written");
+        fs::write(seq_dir.join("frame0002.ff.gz"), &bad).expect("frame 2 written");
+
+        let err2 = import_sequence(&config, &seq_dir, &dest)
+            .expect_err("corrupt frame 2 CRC-32 must fail mid-import");
+        assert!(err2.contains("CRC-32"), "{err2}");
+        assert_eq!(
+            fs::read(&dest).expect("sentinel destination must still exist after mid-import error"),
+            sentinel_bytes,
+            "mid-import failure with overwrite=true must preserve existing destination"
+        );
+
+        // Verify no leftover temp staging files remain in `dir`.
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed staged import must clean up temp file: {leftover_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

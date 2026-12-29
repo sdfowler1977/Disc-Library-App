@@ -7706,13 +7706,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
-        "farbfeld_sequence.encoding", "Payload encoding of written farbfeld files (raw writes standard farbfeld; zlib writes the optional compressed variant)", ValueType::Text, Unit::Choice,
+        "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,
         SettingValue::Text("raw".into()),
-        Rule::Choice(&["raw", "zlib"]),
+        Rule::Choice(&["raw", "gzip", "zlib"]),
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
-        "farbfeld_sequence.compression", "DEFLATE compression level when farbfeld_sequence.encoding is zlib (zero stores the bytes, 1 to 9 compresses)", ValueType::Int, Unit::None,
+        "farbfeld_sequence.compression", "DEFLATE compression level when farbfeld_sequence.encoding is gzip or zlib (zero stores the bytes, 1 to 9 compresses)", ValueType::Int, Unit::None,
         SettingValue::Int(6), Rule::BoundedInt { min: 0, max: 9 }, BOTH_MODES, 2,
     ));
     entries.push(descriptor(

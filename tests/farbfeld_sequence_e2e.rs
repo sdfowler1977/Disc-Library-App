@@ -296,36 +296,41 @@ fn adler32(data: &[u8]) -> u32 {
     (zero << 16) | one
 }
 
-/// Expand a zlib stream that carries stored blocks and fixed-Huffman blocks,
-/// the only two block types the farbfeld writer produces. A dynamic block is
-/// a loud failure, never a silent wrong answer.
-fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
-    assert!(stream.len() >= 6, "the zlib stream is whole");
-    let cmf = stream[0];
-    let flg = stream[1];
-    assert_eq!(cmf & 0x0F, 8, "the zlib stream carries deflate");
-    assert_eq!(
-        (u16::from(cmf) * 256 + u16::from(flg)) % 31,
-        0,
-        "the zlib header is intact"
-    );
-    assert_eq!(flg & 0x20, 0, "the zlib stream carries no preset dictionary");
+/// IEEE 802.3 CRC-32 for independent verification of RFC 1952 gzip frames.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Expand raw RFC 1951 DEFLATE bytes (stored and fixed-Huffman blocks).
+fn inflate_deflate_raw(data: &[u8]) -> Vec<u8> {
     let table = fixed_huffman_table();
     let mut bits = Bits {
-        data: &stream[2..stream.len() - 4],
+        data,
         pos: 0,
         bit: 0,
     };
-    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut out: Vec<u8> = Vec::new();
     loop {
         let final_block = bits.bit() == 1;
         let block_type = bits.bits(2);
         match block_type {
             0 => {
-                // A stored block: skip to the byte boundary, then the length
-                // and its complement, then the bytes themselves.
-                bits.pos += 1;
-                bits.bit = 0;
+                // Stored block: advance to next byte boundary if mid-byte.
+                if bits.bit > 0 {
+                    bits.pos += 1;
+                    bits.bit = 0;
+                }
                 let length =
                     u16::from(bits.data[bits.pos]) | u16::from(bits.data[bits.pos + 1]) << 8;
                 let complement =
@@ -336,7 +341,6 @@ fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
                 bits.pos += usize::from(length);
             }
             1 => {
-                // A fixed-Huffman block: literals and length/distance pairs.
                 loop {
                     let symbol = bits.code(&table);
                     match symbol {
@@ -344,20 +348,14 @@ fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
                         256 => break,
                         257..=285 => {
                             let slot = symbol - 257;
-                            let length =
-                                LENGTH_BASE[slot] + bits.bits(LENGTH_EXTRA[slot]);
-                            // The distance codes of a fixed block are plain
-                            // five bit numbers: the code is the symbol.
+                            let length = LENGTH_BASE[slot] + bits.bits(LENGTH_EXTRA[slot]);
                             let distance = {
                                 let mut code = 0u32;
                                 for _ in 0..5 {
                                     code = (code << 1) | bits.bit();
                                 }
                                 let slot = code as usize;
-                                assert!(
-                                    slot < DIST_BASE.len(),
-                                    "the distance symbol is known"
-                                );
+                                assert!(slot < DIST_BASE.len(), "the distance symbol is known");
                                 DIST_BASE[slot] as usize
                                     + bits.bits(DIST_EXTRA[slot]) as usize
                             };
@@ -375,12 +373,30 @@ fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
                     }
                 }
             }
-            other => panic!("the DEFLATE block type {other} is dynamic; the farbfeld writer does not produce one"),
+            other => panic!(
+                "the DEFLATE block type {other} is dynamic; the farbfeld writer does not produce one"
+            ),
         }
         if final_block {
             break;
         }
     }
+    out
+}
+
+/// Expand a complete RFC 1950 zlib stream and verify its header and Adler-32.
+fn inflate_zlib(stream: &[u8]) -> Vec<u8> {
+    assert!(stream.len() >= 6, "the zlib stream is whole");
+    let cmf = stream[0];
+    let flg = stream[1];
+    assert_eq!(cmf & 0x0F, 8, "the zlib stream carries deflate");
+    assert_eq!(
+        (u16::from(cmf) * 256 + u16::from(flg)) % 31,
+        0,
+        "the zlib header is intact"
+    );
+    assert_eq!(flg & 0x20, 0, "the zlib stream carries no preset dictionary");
+    let out = inflate_deflate_raw(&stream[2..stream.len() - 4]);
     let checksum = u32::from_be_bytes([
         stream[stream.len() - 4],
         stream[stream.len() - 3],
@@ -388,16 +404,37 @@ fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
         stream[stream.len() - 1],
     ]);
     assert_eq!(adler32(&out), checksum, "the stream carries its Adler-32 checksum");
-    assert_eq!(out.len(), expected, "the stream expands to the size of the picture");
     out
 }
 
-/// Read a standard raw farbfeld file and verify its header and raw RGBA16
-/// payload directly against the published farbfeld specification.
-fn read_farbfeld(path: &Path) -> Farbfeld {
-    let bytes = fs::read(path).expect("the file is read");
-    assert!(bytes.len() > 16, "{} holds a header", path.display());
-    assert_eq!(&bytes[0..8], b"farbfeld", "{} opens with the magic", path.display());
+/// Expand a complete RFC 1952 gzip stream and verify its header, CRC-32, and ISIZE.
+fn inflate_gzip(stream: &[u8]) -> Vec<u8> {
+    assert!(stream.len() >= 18, "the gzip stream is whole");
+    assert_eq!(&stream[0..2], &[0x1F, 0x8B], "the gzip stream carries magic");
+    assert_eq!(stream[2], 8, "the gzip stream carries deflate");
+    assert_eq!(stream[3], 0, "the gzip header carries no unexpected flags");
+    let out = inflate_deflate_raw(&stream[10..stream.len() - 8]);
+    let expected_crc = u32::from_le_bytes([
+        stream[stream.len() - 8],
+        stream[stream.len() - 7],
+        stream[stream.len() - 6],
+        stream[stream.len() - 5],
+    ]);
+    let expected_isize = u32::from_le_bytes([
+        stream[stream.len() - 4],
+        stream[stream.len() - 3],
+        stream[stream.len() - 2],
+        stream[stream.len() - 1],
+    ]);
+    assert_eq!(crc32(&out), expected_crc, "the gzip stream carries its CRC-32");
+    assert_eq!(out.len() as u32, expected_isize, "the gzip stream carries its ISIZE");
+    out
+}
+
+/// Parse a complete standard raw farbfeld byte slice into `Farbfeld`.
+fn parse_raw_farbfeld(bytes: &[u8], label: &str) -> Farbfeld {
+    assert!(bytes.len() > 16, "{label} holds a header");
+    assert_eq!(&bytes[0..8], b"farbfeld", "{label} opens with the magic");
     let width = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let height = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     let expected = width as usize * height as usize * 8;
@@ -405,8 +442,7 @@ fn read_farbfeld(path: &Path) -> Farbfeld {
     assert_eq!(
         payload.len(),
         expected,
-        "{} must carry standard raw farbfeld RGBA16 payload ({expected} bytes, got {})",
-        path.display(),
+        "{label} must carry standard raw farbfeld RGBA16 payload ({expected} bytes, got {})",
         payload.len()
     );
     let samples = payload
@@ -421,25 +457,30 @@ fn read_farbfeld(path: &Path) -> Farbfeld {
     }
 }
 
-/// Read an explicitly zlib-compressed farbfeld file and inflate its stream.
-fn read_farbfeld_zlib(path: &Path) -> Farbfeld {
+/// Read a standard raw `.ff` file and verify its header and raw RGBA16 payload.
+fn read_farbfeld(path: &Path) -> Farbfeld {
     let bytes = fs::read(path).expect("the file is read");
-    assert!(bytes.len() > 16, "{} holds a header", path.display());
-    assert_eq!(&bytes[0..8], b"farbfeld", "{} opens with the magic", path.display());
-    let width = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let height = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    let expected = width as usize * height as usize * 8;
-    let stream = inflate_zlib(&bytes[16..], expected);
-    let samples = stream
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-        .collect();
-    Farbfeld {
-        width,
-        height,
-        samples,
-        stream: bytes[16..].to_vec(),
-    }
+    parse_raw_farbfeld(&bytes, &path.display().to_string())
+}
+
+/// Read a standard `.ff.gz` file by inflating its RFC 1952 gzip container and
+/// verifying the decompressed bytes are a complete standard raw farbfeld file.
+fn read_farbfeld_gzip(path: &Path) -> Farbfeld {
+    let bytes = fs::read(path).expect("the gzip file is read");
+    let raw = inflate_gzip(&bytes);
+    let mut ff = parse_raw_farbfeld(&raw, &path.display().to_string());
+    ff.stream = bytes;
+    ff
+}
+
+/// Read a standard `.ff.zz` file by inflating its RFC 1950 zlib container and
+/// verifying the decompressed bytes are a complete standard raw farbfeld file.
+fn read_farbfeld_zlib(path: &Path) -> Farbfeld {
+    let bytes = fs::read(path).expect("the zlib file is read");
+    let raw = inflate_zlib(&bytes);
+    let mut ff = parse_raw_farbfeld(&raw, &path.display().to_string());
+    ff.stream = bytes;
+    ff
 }
 
 /// The interleaved RGBA samples a fixture picture writes at sixteen bit depth.
@@ -461,13 +502,15 @@ fn fixture_samples(frame: usize) -> Vec<u16> {
     samples
 }
 
-/// The sample an eight bit picture carries for a sixteen bit sample.
+/// The standard full-range 16-bit farbfeld sample produced by quantizing a
+/// 16-bit sample to 8 bits and expanding via bit replication (`(v << 8) | v`).
 fn narrow(sample: u16, shift: bool) -> u16 {
-    if shift {
-        sample >> 8
+    let eight = if shift {
+        (sample >> 8) as u8
     } else {
-        ((u32::from(sample) * 255 + 32_767) / 65_535) as u16
-    }
+        ((u32::from(sample) * 255 + 32_767) / 65_535) as u8
+    };
+    (u16::from(eight) << 8) | u16::from(eight)
 }
 
 // ---------------------------------------------------------------------------
@@ -621,43 +664,58 @@ fn every_compression_level_carries_every_sample() {
     let source = root.join("source.mov");
     write_uncompressed_rgba(&source, &fixture_pictures());
 
-    for level in 0..=9u32 {
-        let output = root.join(format!("level-{level}"));
-        let answer = farbfeld(
-            &data,
-            json!({
-                "source": source.to_string_lossy(),
-                "output": output.to_string_lossy(),
-                "encoding": "zlib",
-                "compression": level,
-            }),
-        );
-        assert_eq!(answer["encoding"], json!("zlib"));
-        assert_eq!(answer["compression"], json!(level));
-        let names = files_in(&output);
-        assert_eq!(names.len(), FRAMES, "level {level} writes one file a frame");
-        for (index, name) in names.iter().enumerate() {
-            let file = read_farbfeld_zlib(&output.join(name));
-            assert_eq!(
-                file.samples,
-                fixture_samples(index),
-                "level {level} frame {index} keeps every sample"
+    for (encoding, ext) in [("gzip", "ff.gz"), ("zlib", "ff.zz")] {
+        for level in 0..=9u32 {
+            let output = root.join(format!("{encoding}-level-{level}"));
+            let answer = farbfeld(
+                &data,
+                json!({
+                    "source": source.to_string_lossy(),
+                    "output": output.to_string_lossy(),
+                    "encoding": encoding,
+                    "compression": level,
+                }),
             );
+            assert_eq!(answer["encoding"], json!(encoding));
+            assert_eq!(answer["compression"], json!(level));
+            assert_eq!(answer["first_file"], json!(format!("frame0001.{ext}")));
+            let names = files_in(&output);
+            assert_eq!(
+                names.len(),
+                FRAMES,
+                "{encoding} level {level} writes one file a frame"
+            );
+            for (index, name) in names.iter().enumerate() {
+                assert!(
+                    name.ends_with(&format!(".{ext}")),
+                    "compressed output {name} must carry standard .{ext} suffix"
+                );
+                let file = if encoding == "gzip" {
+                    read_farbfeld_gzip(&output.join(name))
+                } else {
+                    read_farbfeld_zlib(&output.join(name))
+                };
+                assert_eq!(
+                    file.samples,
+                    fixture_samples(index),
+                    "{encoding} level {level} frame {index} keeps every sample"
+                );
+            }
         }
-    }
 
-    // Storing the bytes writes the largest stream; compressing writes a
-    // smaller one for a picture with runs like this fixture.
-    let stored = fs::metadata(root.join("level-0/frame0001.ff"))
-        .expect("the stored file is measured")
-        .len();
-    let compressed = fs::metadata(root.join("level-9/frame0001.ff"))
-        .expect("the compressed file is measured")
-        .len();
-    assert!(
-        compressed < stored,
-        "the compressed stream ({compressed}) is smaller than the stored one ({stored})"
-    );
+        // Storing the bytes writes the largest stream; compressing writes a
+        // smaller one for a picture with runs like this fixture.
+        let stored = fs::metadata(root.join(format!("{encoding}-level-0/frame0001.{ext}")))
+            .expect("the stored file is measured")
+            .len();
+        let compressed = fs::metadata(root.join(format!("{encoding}-level-9/frame0001.{ext}")))
+            .expect("the compressed file is measured")
+            .len();
+        assert!(
+            compressed < stored,
+            "{encoding} compressed stream ({compressed}) is smaller than stored ({stored})"
+        );
+    }
 }
 
 #[test]
@@ -680,6 +738,7 @@ fn the_eight_bit_depth_carries_the_chosen_conversion() {
             }),
         );
         assert_eq!(answer["bit_depth"], json!(8));
+        assert_eq!(answer["pixel_format"], json!("rgba16"));
         assert_eq!(answer["conversion"], json!(conversion));
         for (index, name) in files_in(&output).iter().enumerate() {
             let file = read_farbfeld(&output.join(name));
@@ -688,11 +747,26 @@ fn the_eight_bit_depth_carries_the_chosen_conversion() {
                 let expected = narrow(fixture_samples(index)[position], shift);
                 assert_eq!(
                     *sample, expected,
-                    "{name} sample {position} carries the {conversion} conversion"
+                    "{name} sample {position} carries the {conversion} conversion in standard 16-bit range"
                 );
+                // Every 8-bit-quantized standard farbfeld sample replicates
+                // its high and low byte (v * 257).
+                assert_eq!(sample >> 8, sample & 0xFF);
             }
         }
+        // Frame 0 has full-scale alpha (65535); it must remain 65535, never 255.
+        let frame0 = read_farbfeld(&output.join("frame0001.ff"));
+        assert_eq!(
+            frame0.samples[3], 65_535,
+            "{conversion} 8-bit mode must preserve full-scale 65535 alpha"
+        );
     }
+
+    // Confirm scale and shift produce distinct quantized levels on RED (0xE000).
+    let scale_f0 = read_farbfeld(&root.join("eight-scale/frame0001.ff"));
+    let shift_f0 = read_farbfeld(&root.join("eight-shift/frame0001.ff"));
+    assert_eq!(scale_f0.samples[0], 0xDFDF);
+    assert_eq!(shift_f0.samples[0], 0xE0E0);
 }
 
 #[test]
@@ -1023,7 +1097,10 @@ fn the_settings_carry_the_shape_of_the_sequence() {
     let file = read_farbfeld(&output.join("still-0001.ff"));
     assert_eq!(file.samples.len(), (WIDTH * HEIGHT * 4) as usize);
     for sample in file.samples.iter().skip(3).step_by(4) {
-        assert_eq!(*sample, 255, "the saved opaque mode writes every alpha full");
+        assert_eq!(
+            *sample, 65_535,
+            "the saved opaque mode writes every alpha full in standard 16-bit farbfeld"
+        );
     }
 }
 
@@ -1457,7 +1534,10 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
-    assert_eq!(properties["encoding"]["enum"], json!(["raw", "zlib"]));
+    assert_eq!(
+        properties["encoding"]["enum"],
+        json!(["raw", "gzip", "zlib"])
+    );
     assert_eq!(properties["bit_depth"]["enum"], json!(["8", "16"]));
     assert_eq!(
         properties["alpha"]["enum"],
@@ -1505,6 +1585,34 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
     let file = read_farbfeld(&output.join("frame0001.ff"));
     assert_eq!(file.samples, fixture_samples(0), "the served export keeps every sample");
 
+    let gzip_output = root.join("out-gzip");
+    let gzip_answer = server.call(
+        "farbfeld_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": gzip_output.to_string_lossy(),
+            "encoding": "gzip",
+            "compression": 6,
+        }),
+    );
+    let gzip_text = gzip_answer["content"]
+        .as_array()
+        .expect("the gzip answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let gzip_result: Value = serde_json::from_str(&gzip_text).unwrap_or_else(|e| {
+        panic!("the gzip answer is JSON: {e}: {gzip_text}");
+    });
+    assert_eq!(gzip_result["encoding"], json!("gzip"));
+    assert_eq!(gzip_result["compression"], json!(6));
+    assert_eq!(gzip_result["first_file"], json!("frame0001.ff.gz"));
+    assert_eq!(
+        read_farbfeld_gzip(&gzip_output.join("frame0001.ff.gz")).samples,
+        fixture_samples(0),
+        "the served gzip export writes standard .ff.gz and keeps every sample"
+    );
+
     let zlib_output = root.join("out-zlib");
     let zlib_answer = server.call(
         "farbfeld_sequence",
@@ -1526,10 +1634,11 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
     });
     assert_eq!(zlib_result["encoding"], json!("zlib"));
     assert_eq!(zlib_result["compression"], json!(6));
+    assert_eq!(zlib_result["first_file"], json!("frame0001.ff.zz"));
     assert_eq!(
-        read_farbfeld_zlib(&zlib_output.join("frame0001.ff")).samples,
+        read_farbfeld_zlib(&zlib_output.join("frame0001.ff.zz")).samples,
         fixture_samples(0),
-        "the served zlib export keeps every sample"
+        "the served zlib export writes standard .ff.zz and keeps every sample"
     );
 
     let yolo_output = root.join("out-yolo");
@@ -1883,8 +1992,35 @@ fn standard_raw_farbfeld_import_and_default_raw_export_interoperate() {
         "default export must write standard raw farbfeld identical to the specification"
     );
 
-    // 4. Explicitly selecting zlib encoding via CLI works and imports back
+    // 4. Explicitly selecting standard gzip (.ff.gz) and zlib (.ff.zz) encoding
+    // via CLI wraps the complete standard raw farbfeld file and imports back
     // losslessly into an identical raw re-export.
+    let gzip_out = root.join("gzip-out");
+    let gzip_ans = farbfeld(
+        &data,
+        json!({
+            "source": imported.to_string_lossy(),
+            "output": gzip_out.to_string_lossy(),
+            "encoding": "gzip",
+            "compression": 6,
+        }),
+    );
+    assert_eq!(gzip_ans["encoding"], json!("gzip"));
+    assert_eq!(gzip_ans["compression"], json!(6));
+    assert_eq!(gzip_ans["first_file"], json!("frame0001.ff.gz"));
+    let gzip_parsed = read_farbfeld_gzip(&gzip_out.join("frame0001.ff.gz"));
+    assert_eq!(gzip_parsed.samples, expected_samples);
+    let gzip_movie = root.join("gzip-imported.mov");
+    let gzip_imp = farbfeld(
+        &data,
+        json!({
+            "action": "import",
+            "source": gzip_out.to_string_lossy(),
+            "output": gzip_movie.to_string_lossy(),
+        }),
+    );
+    assert_eq!(gzip_imp["frames"], json!(1));
+
     let zlib_out = root.join("zlib-out");
     let zlib_ans = farbfeld(
         &data,
@@ -1897,7 +2033,8 @@ fn standard_raw_farbfeld_import_and_default_raw_export_interoperate() {
     );
     assert_eq!(zlib_ans["encoding"], json!("zlib"));
     assert_eq!(zlib_ans["compression"], json!(6));
-    let zlib_parsed = read_farbfeld_zlib(&zlib_out.join("frame0001.ff"));
+    assert_eq!(zlib_ans["first_file"], json!("frame0001.ff.zz"));
+    let zlib_parsed = read_farbfeld_zlib(&zlib_out.join("frame0001.ff.zz"));
     assert_eq!(zlib_parsed.samples, expected_samples);
     let zlib_movie = root.join("zlib-imported.mov");
     let zlib_imp = farbfeld(
@@ -2092,4 +2229,222 @@ fn standard_memory_budget_accounts_for_decoder_cache_on_large_frames() {
     let first = read_farbfeld(&output.join("frame0001.ff"));
     assert_eq!((first.width, first.height), (w, h));
     assert_eq!(first.samples[0], 1000);
+}
+
+#[test]
+fn failed_overwrite_import_preserves_existing_destination_intact() {
+    let scratch = Scratch::new("overwrite-preserve");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let sentinel = b"PRIOR-DESTINATION-MOVIE-SENTINEL-BYTES";
+    let dest = root.join("existing.mov");
+    fs::write(&dest, sentinel).expect("sentinel destination written");
+
+    // 1. Exact audit repro: 1x1 truncated farbfeld input with overwrite=true.
+    let trunc_path = root.join("truncated.ff");
+    let mut trunc = Vec::new();
+    trunc.extend_from_slice(b"farbfeld");
+    trunc.extend_from_slice(&1u32.to_be_bytes());
+    trunc.extend_from_slice(&1u32.to_be_bytes());
+    trunc.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]); // 4 of 8 payload bytes
+    fs::write(&trunc_path, &trunc).expect("truncated 1x1 farbfeld written");
+
+    let err = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "import",
+                "source": trunc_path.to_string_lossy(),
+                "output": dest.to_string_lossy(),
+                "overwrite": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("truncated"), "refusal reports truncation: {err}");
+    assert_eq!(
+        fs::read(&dest).expect("existing destination must remain on disk"),
+        sentinel,
+        "failed overwrite import on truncated .ff must preserve existing destination"
+    );
+
+    // 2. Mid-import failure: export a valid 2-frame .ff.gz sequence, corrupt
+    // frame 2's gzip CRC-32 so header inspection passes but decoding frame 2
+    // fails, then import with overwrite=true.
+    let src = root.join("two.mov");
+    write_uncompressed_rgba(&src, &fixture_pictures()[..2]);
+    let seq = root.join("gz-seq");
+    farbfeld(
+        &data,
+        json!({
+            "source": src.to_string_lossy(),
+            "output": seq.to_string_lossy(),
+            "encoding": "gzip",
+            "compression": 6,
+        }),
+    );
+    let f2 = seq.join("frame0002.ff.gz");
+    let mut f2_bytes = fs::read(&f2).expect("frame 2 read");
+    let crc_offset = f2_bytes.len() - 8;
+    f2_bytes[crc_offset] ^= 0xFF;
+    fs::write(&f2, &f2_bytes).expect("corrupted frame 2 written");
+
+    let err2 = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "import",
+                "source": seq.to_string_lossy(),
+                "output": dest.to_string_lossy(),
+                "overwrite": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err2.contains("CRC-32"), "refusal reports CRC-32 error: {err2}");
+    assert_eq!(
+        fs::read(&dest).expect("existing destination must remain after mid-import error"),
+        sentinel,
+        "mid-import overwrite failure must preserve existing destination"
+    );
+}
+
+#[test]
+fn oversized_input_with_trailing_bytes_is_refused_within_ram_budget() {
+    let scratch = Scratch::new("oversized-import");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1x1 raw .ff with 512 KiB of unexpected trailing bytes.
+    let bloated_raw = root.join("bloated.ff");
+    let mut raw = Vec::with_capacity(24 + 512 * 1024);
+    raw.extend_from_slice(b"farbfeld");
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&[0xFF; 8]);
+    raw.resize(raw.len() + 512 * 1024, 0xCC);
+    fs::write(&bloated_raw, &raw).expect("bloated raw file written");
+
+    let out_raw = root.join("out-raw.mov");
+    let err = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "import",
+                "source": bloated_raw.to_string_lossy(),
+                "output": out_raw.to_string_lossy(),
+                "memory_budget_mb": 1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("trailing bytes"),
+        "refusal reports excessive trailing bytes: {err}"
+    );
+    assert!(!out_raw.exists(), "refused import must write no movie");
+
+    // 1x1 .ff.gz with 256 KiB of trailing bytes appended after the gzip trailer.
+    let tiny_src = root.join("tiny.mov");
+    let tiny_pic = Picture::with_alpha(
+        1,
+        1,
+        vec![Colour::new(0xFFFF, 0x8000, 0x0000)],
+        Some(vec![0xFFFF]),
+    )
+    .expect("1x1 picture");
+    write_uncompressed_rgba(&tiny_src, &[tiny_pic]);
+    let gz_dir = root.join("gz-tiny");
+    farbfeld(
+        &data,
+        json!({
+            "source": tiny_src.to_string_lossy(),
+            "output": gz_dir.to_string_lossy(),
+            "encoding": "gzip",
+            "compression": 6,
+        }),
+    );
+    let gz_file = gz_dir.join("frame0001.ff.gz");
+    let mut gz_bytes = fs::read(&gz_file).expect("1x1 gzip read");
+    gz_bytes.resize(gz_bytes.len() + 256 * 1024, 0xDD);
+    fs::write(&gz_file, &gz_bytes).expect("bloated gzip written");
+
+    let out_gz = root.join("out-gz.mov");
+    let gz_err = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "import",
+                "source": gz_file.to_string_lossy(),
+                "output": out_gz.to_string_lossy(),
+                "memory_budget_mb": 1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        gz_err.contains("exceeding") || gz_err.contains("trailing"),
+        "refusal reports oversized compressed input: {gz_err}"
+    );
+    assert!(!out_gz.exists(), "refused gzip import must write no movie");
+}
+
+#[test]
+fn unbounded_digits_request_is_refused_before_allocating_filename() {
+    let scratch = Scratch::new("huge-digits");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let out_bad = root.join("bad-out");
+
+    let err_export = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_bad.to_string_lossy(),
+                "digits": u32::MAX,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err_export.contains("255-byte"),
+        "huge digits export refusal explains 255-byte limit: {err_export}"
+    );
+    assert!(!out_bad.exists(), "refused huge-digits export writes nothing");
+
+    let err_status = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "status",
+                "digits": u32::MAX,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err_status.contains("255-byte"),
+        "huge digits status refusal explains 255-byte limit: {err_status}"
+    );
+
+    // Ordinary export still succeeds afterward.
+    let out_ok = root.join("ok-out");
+    let ok = farbfeld(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_ok.to_string_lossy(),
+        }),
+    );
+    assert_eq!(ok["frames"], json!(FRAMES as u64));
 }

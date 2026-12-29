@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e9ece88f251ff2eb87e1bfb6544d0f60d0b4c7093375299161348f2532adea0d",
+  "content_digest": "sha256:7a15e05b58386542aa23082e0e1b9380fa47003e89bcf8aac4fbef8d2b3418a6",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -606,7 +606,7 @@
         "timeline:path",
         "sources:list:reel.text|path.path",
         "output:path",
-        "encoding:choice:raw|zlib",
+        "encoding:choice:raw|gzip|zlib",
         "compression:uint",
         "alpha:choice:source|opaque|unpremultiply",
         "bit_depth:choice:8|16",

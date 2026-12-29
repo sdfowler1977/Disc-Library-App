@@ -2294,10 +2294,10 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
     let alpha = response["alpha"].as_str().unwrap_or("source");
     let encoding = response["encoding"].as_str().unwrap_or("raw");
     let compression = response["compression"].as_u64().unwrap_or(0);
-    let encoding_label = if encoding == "zlib" {
-        format!("encoding zlib  ·  compression {compression}")
-    } else {
-        "encoding raw".to_owned()
+    let encoding_label = match encoding {
+        "gzip" => format!("encoding gzip  ·  compression {compression}"),
+        "zlib" => format!("encoding zlib  ·  compression {compression}"),
+        _ => "encoding raw".to_owned(),
     };
     if response["action"].as_str() == Some("status") {
         push_wrapped(
@@ -2308,13 +2308,20 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
         );
         if let Some(prefix) = response["prefix"].as_str() {
             let digits = response["digits"].as_u64().unwrap_or(0);
+            let start_number = response["start_number"].as_u64().unwrap_or(0);
+            let ext = match encoding {
+                "gzip" => "ff.gz",
+                "zlib" => "ff.zz",
+                _ => "ff",
+            };
+            let sample_name = if digits <= 255 {
+                format!("{prefix}{start_number:0width$}.{ext}", width = digits as usize)
+            } else {
+                format!("{prefix}<{digits} digits>.{ext}")
+            };
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Names {prefix}{:01$}.ff  ·  first number {}  ·  {digits} digits",
-                    response["start_number"].as_u64().unwrap_or(0),
-                    digits as usize
-                ),
+                format!("Names {sample_name}  ·  first number {start_number}  ·  {digits} digits"),
             );
         }
         return lines;
@@ -32769,8 +32776,9 @@ mod operation_tests {
         );
         assert!(
             app.hits.iter().any(|h| h.action == "op:choice:encoding:raw")
+                && app.hits.iter().any(|h| h.action == "op:choice:encoding:gzip")
                 && app.hits.iter().any(|h| h.action == "op:choice:encoding:zlib"),
-            "the export action offers standard raw and optional zlib encoding"
+            "the export action offers standard raw, gzip (.ff.gz), and zlib (.ff.zz) encoding"
         );
         assert!(
             app.hits.iter().any(|h| h.action == "op:field:compression"),

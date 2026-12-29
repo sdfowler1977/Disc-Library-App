@@ -209,7 +209,8 @@ pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
 // PNG decoder & encoder (RFC 1950 + RFC 1951 + ISO/IEC 15948, zero metadata)
 // ---------------------------------------------------------------------------
 
-fn crc32(data: &[u8]) -> u32 {
+/// IEEE 802.3 CRC-32 checksum shared by PNG chunks and RFC 1952 gzip streams.
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);
