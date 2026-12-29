@@ -503,6 +503,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_ducking"
                 | "auto_reframe"
                 | "speech_boost"
+                | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
@@ -557,6 +558,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
         }
         match name.as_str() {
+            "bonus_extras" => {
+                props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
+            }
             "preview_viewport" => {
                 for key in ["width", "height"] {
                     props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
@@ -715,7 +719,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
-            "multicam_sync" | "scene_transitions" | "time_remap" => {
+            "multicam_sync" | "scene_transitions" | "time_remap" | "frame_interpolation" => {
                 if name == "time_remap" {
                     enrich_time_remap_properties(props);
                 }

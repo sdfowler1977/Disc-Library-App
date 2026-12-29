@@ -61,6 +61,12 @@ struct App {
     di: usize,
     seen: HashSet<String>,
     jobs: Vec<Job>,
+    moved_media: Vec<crate::moved_media::RecoveryRecord>,
+    moved_media_open: bool,
+    moved_media_message: String,
+    moved_media_busy: Arc<AtomicBool>,
+    moved_media_result: Arc<std::sync::Mutex<Option<R<serde_json::Value>>>>,
+    moved_media_scroll: usize,
     last_sync: Instant,
     menu_next: bool,
     rx: Receiver<Job>,
@@ -86,6 +92,8 @@ struct App {
     preview_current: Option<crate::preview_viewport::CachedPreviewFrame>,
     /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
     preview_source: Option<PathBuf>,
+    viewing: Option<Viewing>,
+    preview_seek: bool,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
     /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
@@ -338,6 +346,8 @@ struct App {
     test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_moved_media_picker: Option<Box<dyn FnMut(bool, &str) -> Option<PathBuf>>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -447,6 +457,12 @@ impl App {
             di: 0,
             seen: Default::default(),
             jobs,
+            moved_media: Vec::new(),
+            moved_media_open: false,
+            moved_media_message: String::new(),
+            moved_media_busy: Arc::new(AtomicBool::new(false)),
+            moved_media_result: Arc::new(std::sync::Mutex::new(None)),
+            moved_media_scroll: 0,
             last_sync: Instant::now(),
             menu_next: false,
             rx,
@@ -470,6 +486,8 @@ impl App {
             preview_frames: crate::preview_viewport::PreviewFrameCache::new(),
             preview_current: None,
             preview_source: None,
+            viewing: None,
+            preview_seek: false,
             preview_dragging: None,
             spectral_dragging: false,
             crop: None,
@@ -672,6 +690,8 @@ impl App {
             test_before_poll_reconcile_stop: None,
             #[cfg(test)]
             test_before_guided_reconcile_stop: None,
+            #[cfg(test)]
+            test_moved_media_picker: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into();
@@ -688,6 +708,7 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
+        a.reload_moved_media();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -1631,6 +1652,7 @@ impl App {
                 }
                 change=true;
             }
+            self.moved_media_poll();
         }
         if self.lib.waiting.is_none() && self.cfg.auto && self.edit == self.cfg && self.cfg.validate().is_ok() {
             for d in self.drives.clone() {
@@ -1744,10 +1766,12 @@ impl App {
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
+                            self.watch_frame(false);
                         }
                         change = true
                     }
                     Ok(Err(e)) => {
+                        self.flush_watch();
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
@@ -1756,6 +1780,14 @@ impl App {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
                         self.preview_view.transport.pause();
+                        if let Some(viewing) = &mut self.viewing {
+                            let duration = viewing.playback.item.duration_ms;
+                            let frame = self.preview_view.transport.cadence.time_at(1).max(1);
+                            if viewing.presented && (self.ms as u64).saturating_add(frame + 1) >= duration {
+                                viewing.pending = Some(duration);
+                            }
+                        }
+                        self.flush_watch();
                         change = true
                     }
                     _ => {}
@@ -1792,6 +1824,11 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
+        let replay = self.page == Page::Preview;
+        self.preview_for(replay.then_some(0));
+    }
+
+    fn preview_for(&mut self, start: Option<u64>) {
         let path = if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
@@ -1799,6 +1836,9 @@ impl App {
             let Some(i) = self.index() else {return};
             self.jobs[i].playable()
         };
+        self.flush_watch();
+        self.viewing = None;
+        self.preview_seek = false;
         self.prev_error.clear();
         self.viewport.clear();
         self.preview_frames.clear();
@@ -1810,7 +1850,7 @@ impl App {
         // Probe native picture geometry, exact rational cadence and duration so
         // the interactive PreviewView transport and scrub bar reflect the real clip.
         let probed = crate::media_pipeline::profile::profile(&path).ok();
-        let picture = match probed {
+        let mut picture = match probed {
             Some(ref prof) => {
                 let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
                 let par = prof.pixel_aspect.unwrap_or((1, 1));
@@ -1828,13 +1868,35 @@ impl App {
             }
             None => crate::preview_viewport::Picture::empty(),
         };
+        let dir = crate::queue::home();
+        let mut start_ms = start.unwrap_or_default();
+        if picture.duration_ms == 0 {
+            picture.duration_ms = crate::watch_state::file_duration(&path).unwrap_or(0);
+        }
+        if picture.duration_ms > 0 {
+            match Viewing::open(&dir, &path, picture.duration_ms) {
+                Ok(viewing) => {
+                    if start.is_none() && viewing.preferences.auto_resume {
+                        start_ms = viewing.playback.item.resume_ms();
+                    }
+                    self.viewing = Some(viewing);
+                }
+                Err(e) => self.status = format!("Resume state unavailable · {e}"),
+            }
+        }
         self.preview_view.set_picture(picture);
         self.preview_view.message = "Opening video…".into();
         self.preview_view.transport.play();
+        self.preview_view.transport.seek_ms(start_ms);
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
         self.viewport.configure_preview(&path, Self::display_targets());
+        self.preview_stream(path, start_ms);
+    }
+
+    fn preview_stream(&mut self, path: PathBuf, start_ms: u64) {
+        self.preview_seek = false;
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -1853,10 +1915,10 @@ impl App {
             }
         });
         thread::spawn(move || {
-            let mut prev = 0;
+            let mut prev = start_ms as i64;
             let mut last = Instant::now();
             let mut asked = false;
-            let result = media::preview(&path, |p, size, ms| {
+            let result = playback_frames(&path, start_ms, |p, size, ms| {
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
@@ -2041,6 +2103,7 @@ impl App {
     /// preview cache and transient conversion buffers against the active R16
     /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
+        self.preview_seek = true;
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
         let target_frame = self.preview_view.transport.position.frame;
@@ -2052,6 +2115,7 @@ impl App {
             if !cached.size.is_empty() {
                 self.preview_view.viewport.size = cached.size;
             }
+            self.watch_frame(true);
             return;
         }
         if let Some(path) = self.preview_source.clone() {
@@ -2134,6 +2198,7 @@ impl App {
                                     None,
                                 ),
                             );
+                            self.watch_frame(true);
                         }
                         Err(err) => {
                             self.prev_error = err.clone();
@@ -2626,6 +2691,7 @@ impl App {
     }
     fn locked(&self, key: &str) -> bool {
         let allow_library_catalog = key == "lib:library"
+            || key == "lib:watch"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
@@ -3277,6 +3343,26 @@ impl App {
         c.fill_rect(left + 1, yy + 47, wide - 2, 1, LINE);
         c.icon(ax + 8, yy + 24, "queue", CYAN);
         c.txt(ax + 28, yy + 11, 180, "Import queue", 16, true, WHITE);
+        let mm_missing = self
+            .moved_media
+            .iter()
+            .filter(|r| r.state == crate::moved_media::RecoveryState::Missing)
+            .count();
+        let mm_label = if mm_missing > 0 {
+            format!("Recover  {mm_missing}")
+        } else {
+            "Recover".to_string()
+        };
+        self.btn(
+            c,
+            left + wide - 580,
+            yy + 9,
+            130,
+            30,
+            "mm:open",
+            &mm_label,
+            if mm_missing > 0 { 2 } else { 0 },
+        );
         let review = self
             .jobs
             .iter()
@@ -3502,7 +3588,9 @@ impl App {
         if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
-        if self.pb_open {
+        if self.moved_media_open {
+            self.draw_moved_media_panel(c, w, h)
+        } else if self.pb_open {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
@@ -3522,6 +3610,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_guided.rs");
@@ -3832,6 +3921,563 @@ mod ui_tests {
         app.action("duplicate_resync").unwrap();
         assert!(app.page == Page::Library && app.lib.resync_view);
         assert_eq!(app.lib.resync_src, existing.display().to_string());
+    }
+
+    #[test]
+    fn extras_details_dialog_offers_save_and_skip_during_review() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog");
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let extra = |title: u16, pgc: usize, label: &str, kind: &str| {
+            crate::bonus_extras::Extra {
+                title,
+                set: 1,
+                pgc,
+                label: label.into(),
+                kind: kind.into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            }
+        };
+
+        // A bonus disc under review offers both saving and skipping its extras.
+        let mut review = Job::new(data.path.join("disc"), None);
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "2 bonus extras found. Save them or skip them.".into();
+        review.extras = vec![
+            extra(1, 1, "MAIN FEATURE", "bonus"),
+            extra(2, 2, "TRAILER", "trailer"),
+        ];
+        app.selected = review.id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in ["extras_save", "extras_skip"] {
+            assert!(
+                keys.contains(&required),
+                "the Extras review dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Once saved, the extras can still be saved; skipping is no longer offered.
+        let mut saved = Job::new(data.path.join("disc"), None);
+        saved.name = "SAMPLE MOVIE".into();
+        saved.phase = "Saved".into();
+        saved.note = "1 bonus extra is ready to save beside the movie.".into();
+        saved.extras = vec![extra(3, 3, "TRAILER", "trailer")];
+        app.selected = saved.id.clone();
+        app.title = saved.name.clone();
+        app.jobs.push(saved);
+        app.page = Page::Details;
+
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save"),
+            "a saved job with extras still offers saving them, got {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"extras_skip"),
+            "a saved job no longer offers skipping, got {keys:?}"
+        );
+    }
+
+    #[test]
+    fn extras_save_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-dialog-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![crate::bonus_extras::Extra {
+            title: 1,
+            set: 1,
+            pgc: 1,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 1,
+            source: "bonus_disc".into(),
+        }];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase == "Extras review" {
+                    finished = Some(update);
+                    break;
+                }
+            }
+        }
+        let failed = finished.expect("extras_save worker should report failure back to Extras review");
+        assert!(
+            failed.note.contains("No bonus extra could be exported"),
+            "unexpected failure note: {}",
+            failed.note
+        );
+        let scratch = crate::queue::home()
+            .join("cache")
+            .join(&job_id)
+            .join("extras");
+        assert!(
+            !scratch.exists(),
+            "native extras_save left scratch directory behind on failure: {}",
+            scratch.display()
+        );
+    }
+
+    #[test]
+    fn extras_review_persisted_round_trip_and_empty_selection_refusal() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-persist-empty");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "extras-roundtrip-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let extra = crate::bonus_extras::Extra {
+            title: 2,
+            set: 1,
+            pgc: 2,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 90,
+            source: "bonus_disc".into(),
+        };
+
+        // 1. Persist an Extras review job and verify reload preserves its extras.
+        let mut review = Job::new(disc.clone(), Some(drive.clone()));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "1 bonus extras found. Review them before saving.".into();
+        review.extras = vec![extra.clone()];
+        review.persist().unwrap();
+
+        let restored = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("persisted Extras review job must appear in history");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, vec![extra]);
+
+        // 2. Skip persists the cleared state so reload does not resurrect Extras review.
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+        app.selected = restored.id.clone();
+        app.title = restored.name.clone();
+        app.jobs.push(restored);
+        app.page = Page::Details;
+        app.action("extras_skip").unwrap();
+
+        let after_skip = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("skipped job remains in history");
+        assert_eq!(after_skip.phase, "Bonus disc");
+        assert!(after_skip.extras.is_empty());
+
+        // 3. An Extras review job with empty extras must NOT offer Save or report Saved/0 saved.
+        let mut empty_review = Job::new(disc, Some(drive));
+        empty_review.name = "EMPTY BONUS".into();
+        empty_review.phase = "Extras review".into();
+        empty_review.note = "Legacy review without extras".into();
+        empty_review.extras.clear();
+        let empty_id = empty_review.id.clone();
+        app.selected = empty_id.clone();
+        app.title = empty_review.name.clone();
+        app.jobs.push(empty_review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            !keys.contains(&"extras_save"),
+            "empty Extras review must not offer Save extras, got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"extras_skip"),
+            "empty Extras review should still allow Skip extras, got {keys:?}"
+        );
+        let err = app.action("extras_save").unwrap_err();
+        assert!(
+            err.contains("No bonus extras"),
+            "extras_save on empty selection must be refused, got: {err}"
+        );
+        let unchanged = app.jobs.iter().find(|j| j.id == empty_id).unwrap();
+        assert_eq!(unchanged.phase, "Extras review");
+        assert!(!unchanged.note.contains("0 bonus extras saved"));
+    }
+
+    #[test]
+    fn extras_save_partial_failure_keeps_failed_titles_and_errors_for_retry() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-partial-retry");
+
+        let clip = crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+            &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                frame_count: 4,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            },
+        );
+        let make_sector = |id: u8, payload: &[u8]| -> [u8; 2048] {
+            let mut out = [0xff; 2048];
+            out[..14].copy_from_slice(&[0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0x89, 0xc3, 0xf8, 0]);
+            out[14..18].copy_from_slice(&[0, 0, 1, id]);
+            let size = payload.len() + 8;
+            out[18..20].copy_from_slice(&(size as u16).to_be_bytes());
+            out[20..28].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+            out[28..28 + payload.len()].copy_from_slice(payload);
+            let at = 20 + size;
+            out[at..at + 4].copy_from_slice(&[0, 0, 1, 0xbe]);
+            out[at + 4..at + 6].copy_from_slice(&((2048 - at - 6) as u16).to_be_bytes());
+            out
+        };
+        let mut valid_vob = Vec::new();
+        for chunk in clip.chunks(1900) {
+            valid_vob.extend_from_slice(&make_sector(0xe0, chunk));
+        }
+        let mut spu = vec![
+            0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0, 28,
+            0, 31, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
+        ];
+        let spu_size = spu.len() as u16;
+        spu[..2].copy_from_slice(&spu_size.to_be_bytes());
+        let mut private = vec![0x20];
+        private.extend(spu);
+        valid_vob.extend_from_slice(&make_sector(0xbd, &private));
+        let last_sector = (valid_vob.len() / 2048) as u32 - 1;
+
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let vts1 = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 2,
+                    cells: vec![
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 1,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 2,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                    ],
+                    vm_commands: vec![],
+                },
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 1,
+                    cells: vec![crate::disc_optical::ifo::CellSpec {
+                        vob_id: 1,
+                        cell_id: 1,
+                        first_sector: 0,
+                        last_sector,
+                        duration_secs: 1,
+                    }],
+                    vm_commands: vec![],
+                },
+            ],
+        };
+        let vts2_bad = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 400,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_bad = vec![vts1.clone(), vts2_bad];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_bad, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts1),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_bad[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_01_1.VOB"), &valid_vob).unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob[..2 * 2048]).unwrap();
+
+        let out_dir = data.path.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = out_dir.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-partial-retry-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "Sample".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![
+            crate::bonus_extras::Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+            crate::bonus_extras::Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "BEHIND THE SCENES".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+        ];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        // First attempt: title 2 saves, title 3 fails due to truncated VOB.
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut partial = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    partial = Some(update);
+                    break;
+                }
+            }
+        }
+        let partial = partial.expect("extras_save worker should report partial save back to UI");
+        assert_eq!(partial.phase, "Extras review");
+        assert_eq!(
+            partial.extras.len(),
+            1,
+            "only the failed title should remain queued for retry: {:?}",
+            partial.extras
+        );
+        assert_eq!(partial.extras[0].title, 3);
+        assert_eq!(partial.extras_failed.len(), 1);
+        assert_eq!(partial.extras_failed[0].title, 3);
+        assert_eq!(partial.extras_failed[0].kind, "behind_the_scenes");
+        assert!(!partial.extras_failed[0].error.is_empty());
+        assert!(
+            partial.note.contains("1 bonus extras saved")
+                && partial.note.contains("1 failed")
+                && partial.note.contains("Title 3 (Behind the Scenes)"),
+            "partial-save note must keep per-title failure detail: {}",
+            partial.note
+        );
+        assert!(
+            out_dir.join("Sample - Trailer.mp4").is_file(),
+            "healthy title 2 must have been saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Behind the Scenes.mp4").exists(),
+            "failed title 3 must not exist yet"
+        );
+
+        // Persisted history also keeps the failed title and per-title error.
+        let persisted = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == job_id)
+            .expect("partial-save job must persist in history");
+        assert_eq!(persisted.phase, "Extras review");
+        assert_eq!(persisted.extras.len(), 1);
+        assert_eq!(persisted.extras[0].title, 3);
+        assert_eq!(persisted.extras_failed, partial.extras_failed);
+
+        // Update UI state with the worker result and verify retry/skip controls render cleanly.
+        app.jobs[0] = partial;
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save") && keys.contains(&"extras_skip"),
+            "partial-failure review dialog must offer retry and skip, got {keys:?}"
+        );
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping partial-failure Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Repair VTS 2 so title 3 is readable, then retry ONLY the failed title via extras_save.
+        let vts2_good = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_good = vec![vts1, vts2_good];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_good, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_good[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob).unwrap();
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut retried = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    retried = Some(update);
+                    break;
+                }
+            }
+        }
+        let retried = retried.expect("retry extras_save worker should finish");
+        assert_eq!(retried.phase, "Saved", "unexpected retry phase/note: {}", retried.note);
+        assert!(retried.extras.is_empty(), "extras should clear after retry succeeds");
+        assert!(
+            retried.extras_failed.is_empty(),
+            "extras_failed should clear after retry succeeds"
+        );
+        assert!(
+            out_dir.join("Sample - Behind the Scenes.mp4").is_file(),
+            "retried title 3 must now be saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Trailer (2).mp4").exists(),
+            "retry must only re-export failed title 3, not already-saved title 2"
+        );
     }
 
     #[test]
@@ -9755,6 +10401,324 @@ audio_mute track=3 mute=true
     }
 
     #[test]
+    fn moved_media_gui_relinks_donor_folder_with_folder_picker() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-donor-relink");
+        let library = data.path.join("library");
+        let incoming = data.path.join("incoming");
+        let donor_orig = incoming.join("donor_disc");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(donor_orig.join("VIDEO_TS")).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 110,
+        });
+        let primary_clip = incoming.join("primary.mpg");
+        fs::write(&primary_clip, &media_bytes).unwrap();
+        fs::write(donor_orig.join("VIDEO_TS/VTS_01_1.VOB"), &media_bytes).unwrap();
+        let batch_clip = incoming.join("queued.mpg");
+        fs::write(&batch_clip, &media_bytes).unwrap();
+
+        // Persist a movie job with a repair donor folder, and a batch file item.
+        let job_id = "1700000000099-1";
+        let job_dir = data.path.join("cache").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let job_lines = [
+            "Repair Movie".to_owned(),
+            String::new(),
+            primary_clip.display().to_string(),
+            String::new(),
+            String::new(),
+            "Queued".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            String::new(),
+            donor_orig.display().to_string(),
+        ];
+        fs::write(job_dir.join("job"), job_lines.join("\n")).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let batch_item = bq.enqueue_file("Queued Clip", &batch_clip).unwrap();
+        let batch_record_id = format!("batch:{}", batch_item.id);
+        let donor_record_id = format!("movie:{job_id}{}", crate::moved_media::DONOR_SUFFIX);
+
+        let mut cfg = Config::load();
+        cfg.dest = library.display().to_string();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let initial = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(initial.present, 3);
+
+        // Move both the repair donor folder and the batch clip into the library.
+        let donor_moved = library.join("relocated_donor_disc");
+        let batch_moved = library.join("relocated_queued.mpg");
+        fs::rename(&donor_orig, &donor_moved).unwrap();
+        fs::rename(&batch_clip, &batch_moved).unwrap();
+
+        let after_move = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(after_move.missing, 2);
+
+        // Open the moved-media recovery panel in the real GUI App and draw it.
+        let mut app = App::new(start(true));
+        app.cfg.dest = library.display().to_string();
+        app.action("mm:open").unwrap();
+        assert!(app.moved_media_open);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        let donor_action = format!("mm:relink:{donor_record_id}");
+        let batch_action = format!("mm:relink:{batch_record_id}");
+        assert!(
+            app.hits.iter().any(|h| h.action == donor_action),
+            "recovery panel must render a Relink button for the repair donor folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == batch_action),
+            "recovery panel must render a Relink button for the batch file item"
+        );
+
+        // Capture the folder flag and dialog title requested by the GUI picker.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+        let recorded_cb = recorded.clone();
+        let donor_target = donor_moved.clone();
+        let batch_target = batch_moved.clone();
+        app.test_moved_media_picker = Some(Box::new(move |folder, title| {
+            recorded_cb
+                .lock()
+                .unwrap()
+                .push((folder, title.to_owned()));
+            if folder {
+                Some(donor_target.clone())
+            } else {
+                Some(batch_target.clone())
+            }
+        }));
+
+        // Relink the repair donor folder via the GUI action path.
+        app.action(&donor_action).unwrap();
+        // Relink the file item via the GUI action path.
+        app.action(&batch_action).unwrap();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].0,
+            "relinking a donor folder must open the folder picker (folder=true), got {:?}",
+            calls[0]
+        );
+        assert!(
+            !calls[1].0,
+            "relinking a file item must open the file picker (folder=false), got {:?}",
+            calls[1]
+        );
+
+        // Verify persisted movie job donor path and recovery ledger state.
+        let reloaded_job = crate::queue::load_job(job_id).unwrap();
+        assert_eq!(
+            reloaded_job.donor.as_deref().and_then(|p| p.canonicalize().ok()),
+            Some(donor_moved.canonicalize().unwrap()),
+            "movie job donor path must be updated to the moved donor folder"
+        );
+        let reloaded_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let donor_rec = reloaded_store.record(&donor_record_id).unwrap();
+        assert_eq!(donor_rec.state, crate::moved_media::RecoveryState::Linked);
+        assert!(donor_rec.identity.is_folder);
+        assert!(donor_rec.identity.digest.is_some());
+        let panel_donor = app
+            .moved_media
+            .iter()
+            .find(|r| r.id == donor_record_id)
+            .expect("relinked donor remains visible in the recovery panel");
+        assert_eq!(panel_donor.state, crate::moved_media::RecoveryState::Linked);
+    }
+
+    #[test]
+    fn moved_media_gui_recovery_settings_wire_to_effective_scanner_store() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-settings");
+        let incoming = data.path.join("incoming");
+        let extra_archive = data.path.join("extra_archive");
+        let deep_dir = extra_archive.join("d1/d2/d3/d4/d5/d6");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 105,
+        });
+        let original = incoming.join("deep_clip.mpg");
+        fs::write(&original, &media_bytes).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Deep Clip", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        // Initial scan observes the present clip before it is moved.
+        let mut init_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let init_policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(
+            crate::moved_media::scan(&mut init_store, &init_policy)
+                .unwrap()
+                .present,
+            1
+        );
+
+        // Move clip 6 levels deep inside an extra recovery folder (outside dest/watch/ai).
+        let moved = deep_dir.join("deep_clip.mpg");
+        fs::rename(&original, &moved).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(&format!(
+            "cfg:set:media_recovery.folders:{}",
+            extra_archive.display()
+        ))
+        .unwrap();
+        app.action("cfg:set:media_recovery.search_depth:7").unwrap();
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            false
+        );
+        assert!(!Config::load().extra.recovery_verify_digest);
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        app.action("cfg:set:media_recovery.max_matches:24").unwrap();
+        app.action("cfg:set:media_recovery.workers:3").unwrap();
+
+        // Scoped failure: invalid depth 0 is refused and leaves valid settings intact.
+        assert!(app.action("cfg:set:media_recovery.search_depth:0").is_err());
+
+        // Effective persisted config read by the scanner must match all 5 GUI settings.
+        let persisted = Config::load();
+        assert_eq!(
+            persisted.extra.recovery_folders,
+            extra_archive.display().to_string()
+        );
+        assert_eq!(persisted.extra.recovery_search_depth, 7);
+        assert!(persisted.extra.recovery_verify_digest);
+        assert_eq!(persisted.extra.recovery_max_matches, 24);
+        assert_eq!(persisted.extra.recovery_workers, 3);
+        assert_eq!(app.cfg.extra.recovery_folders, persisted.extra.recovery_folders);
+        assert_eq!(app.cfg.extra.recovery_search_depth, 7);
+
+        // Trigger the GUI background scan and wait for completion.
+        app.action("mm:open").unwrap();
+        app.action("mm:scan").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.moved_media_busy.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GUI recovery scan did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.moved_media_poll();
+
+        // The scan must have used the GUI-configured folder and depth 7 to find the clip.
+        let store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let rec = store.record(&record_id).unwrap();
+        assert_eq!(rec.state, crate::moved_media::RecoveryState::Missing);
+        assert!(
+            rec.matches.iter().any(|m| {
+                m.path.canonicalize().ok() == moved.canonicalize().ok()
+                    && m.grade == crate::moved_media::MatchGrade::Identical
+            }),
+            "GUI recovery scan must find deeply nested moved clip using GUI settings: {rec:?}"
+        );
+
+        // A freshly created App (simulating restart) must load all 5 effective values.
+        let mut restarted = App::new(start(true));
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_text("media_recovery.folders")
+                .unwrap(),
+            extra_archive.display().to_string()
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.max_matches")
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.workers")
+                .unwrap(),
+            3
+        );
+
+        // Clearing one recovery setting restores its default in both GUI and effective store.
+        restarted.action("cfg:clear:media_recovery.search_depth").unwrap();
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            crate::moved_media::DEFAULT_SEARCH_DEPTH as i64
+        );
+        assert_eq!(
+            Config::load().extra.recovery_search_depth,
+            crate::moved_media::DEFAULT_SEARCH_DEPTH
+        );
+    }
+
+    #[test]
     fn gui_modifier_first_push_to_talk_release_restores_original_mute_state() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("gui-ptt-modifier-first-release");
@@ -10120,6 +11084,103 @@ audio_mute track=3 mute=true
         .unwrap();
         assert!(app.dispatch_platform_hotkey_with_focus(&bare_release, true));
         assert!(track1_muted(&app));
+    }
+
+    #[test]
+    fn moved_media_gui_blocks_item_actions_while_scan_is_busy() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-busy-guard");
+        let incoming = data.path.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        let clip_path = incoming.join("busy.mpg");
+        fs::write(
+            &clip_path,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 320,
+                height: 240,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 6,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 95,
+            }),
+        )
+        .unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Busy Clip", &clip_path).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().present, 1);
+        fs::remove_file(&clip_path).unwrap();
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().missing, 1);
+
+        let mut app = App::new(start(true));
+        app.action("mm:open").unwrap();
+        app.moved_media_busy.store(true, Ordering::Release);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        for blocked in [
+            "mm:scan".to_owned(),
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == blocked),
+                "button {blocked} must be disabled while recovery scan is running"
+            );
+        }
+
+        for cmd in [
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            let err = app.action(&cmd).unwrap_err();
+            assert!(
+                err.contains("Wait for the recovery scan to finish"),
+                "busy guard error for {cmd}: {err}"
+            );
+        }
+
+        // Record stays Missing while blocked.
+        let still_missing = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_missing.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Missing
+        );
+
+        // Once the scan finishes, item controls re-enable and execute normally.
+        app.moved_media_busy.store(false, Ordering::Release);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        assert!(app.hits.iter().any(|h| h.action == format!("mm:skip:{record_id}")));
+        app.action(&format!("mm:skip:{record_id}")).unwrap();
+        let skipped = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Skipped
+        );
     }
 }
 
