@@ -94,10 +94,7 @@ fn intake_error(dir: &Path, request: Value) -> String {
         .args(["--parallel-disc-intake", &request.to_string()])
         .output()
         .unwrap();
-    assert!(
-        !output.status.success(),
-        "{request} unexpectedly succeeded"
-    );
+    assert!(!output.status.success(), "{request} unexpectedly succeeded");
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
 

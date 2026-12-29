@@ -548,21 +548,15 @@ mod tests {
                 .unwrap_err()
                 .contains("not both")
         );
-        assert!(
-            source_path(&json!({"source": "relative.iso"}))
-                .unwrap_err()
-                .contains("absolute")
-        );
-        assert!(
-            source_path(&json!({"source": "/definitely/not/a/disc"}))
-                .unwrap_err()
-                .contains("not a readable disc image")
-        );
-        assert!(
-            source_path(&json!({"drive_id": "/not/enumerated"}))
-                .unwrap_err()
-                .contains("not currently enumerated")
-        );
+        assert!(source_path(&json!({"source": "relative.iso"}))
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(source_path(&json!({"source": "/definitely/not/a/disc"}))
+            .unwrap_err()
+            .contains("not a readable disc image"));
+        assert!(source_path(&json!({"drive_id": "/not/enumerated"}))
+            .unwrap_err()
+            .contains("not currently enumerated"));
     }
 
     #[test]
@@ -611,24 +605,20 @@ mod tests {
             prepare(&json!({"action": "detect"}), base.clone()).unwrap_err(),
             "parallel_disc_intake start requests are required here"
         );
-        assert!(
-            prepare(&json!({"action": "start"}), base.clone())
-                .unwrap_err()
-                .contains("drives must be an array")
-        );
+        assert!(prepare(&json!({"action": "start"}), base.clone())
+            .unwrap_err()
+            .contains("drives must be an array"));
         assert!(
             prepare(&json!({"action": "start", "drives": []}), base.clone())
                 .unwrap_err()
                 .contains("at least one drive")
         );
-        assert!(
-            prepare(
-                &json!({"action": "start", "all_drives": true, "drives": [{"source": "/x.iso"}]}),
-                base,
-            )
-            .unwrap_err()
-            .contains("not both")
-        );
+        assert!(prepare(
+            &json!({"action": "start", "all_drives": true, "drives": [{"source": "/x.iso"}]}),
+            base,
+        )
+        .unwrap_err()
+        .contains("not both"));
     }
 
     #[test]
