@@ -81,16 +81,6 @@ impl EsScanner {
         self.tail = buffer[keep..].to_vec();
     }
 
-    /// Pictures counted so far.
-    pub fn pictures(&self) -> u64 {
-        self.timeline.pictures
-    }
-
-    /// Fields counted so far.
-    pub fn fields(&self) -> u64 {
-        self.timeline.fields
-    }
-
     /// Finish the measurement and report the timeline.
     pub fn finish(mut self) -> PictureTimeline {
         let tail = std::mem::take(&mut self.tail);

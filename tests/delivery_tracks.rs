@@ -14,7 +14,6 @@
 #[path = "../src/media_pipeline/source.rs"] mod source;
 #[path = "../src/media_pipeline/profile.rs"] mod profile;
 #[path = "../src/media_pipeline/containers.rs"] mod containers;
-#[path = "../src/media_pipeline/picture_clock.rs"] mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"] mod ps;
 #[path = "../src/media_pipeline/analysis.rs"] mod analysis;
 mod media_pipeline {

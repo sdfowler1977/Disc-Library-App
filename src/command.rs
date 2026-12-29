@@ -250,75 +250,6 @@ pub fn cli(a: &[String]) -> R<String> {
      })
      .to_string())
  }
- "--check-sync" => {
-     let p = std::path::absolute(arg(2)?).msg()?;
-     let diag = crate::media_pipeline::audio_sync::analyze_mp4_sync(&p)?;
-     if let Some(ri) = a.iter().position(|s| s == "--reference") {
-         let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
-         let est = crate::media_pipeline::audio_sync::estimate_sync_against_reference(&p, &rpath)?;
-         Ok(serde_json::json!({
-             "diagnostic": diag.to_json(),
-             "reference_estimate": est.to_json(),
-         })
-         .to_string())
-     } else {
-         Ok(diag.to_json().to_string())
-     }
- }
- "--resync-audio" => {
-     let src = std::path::absolute(arg(2)?).msg()?;
-     let offset_ms = arg(3)?
-         .parse::<i64>()
-         .map_err(|_| "Invalid offset_ms (use signed milliseconds, e.g. +250 or -180)")?;
-     let mut opts = crate::media_pipeline::audio_sync::ResyncOptions {
-         offset_ms,
-         ..Default::default()
-     };
-     if let Some(si) = a.iter().position(|s| s == "--speed") {
-         opts.video_speed_ratio = arg(si + 1)?
-             .parse::<f64>()
-             .map_err(|_| "Invalid --speed ratio (e.g. 1.001)")?;
-     }
-     if let Some(ti) = a.iter().position(|s| s == "--track") {
-         let track_1 = arg(ti + 1)?
-             .parse::<usize>()
-             .map_err(|_| "Invalid --track index (starts at 1)")?;
-         opts.audio_track = Some(track_1.checked_sub(1).ok_or("--track starts at 1")?);
-     }
-     let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
-         std::path::absolute(arg(oi + 1)?).msg()?
-     } else {
-         src.clone()
-     };
-     let rep = crate::media_pipeline::audio_sync::resync_mp4_audio(&src, &out, &opts, |_| Ok(()))?;
-     Ok(rep.to_json().to_string())
- }
- "--auto-resync-audio" => {
-     let src = std::path::absolute(arg(2)?).msg()?;
-     let ri = a
-         .iter()
-         .position(|s| s == "--reference")
-         .ok_or("Missing --reference <ref.mp4|ref.mpg|ref.ac3|ref.wav>")?;
-     let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
-     let dry_run = a.iter().any(|s| s == "--dry-run");
-     let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
-         std::path::absolute(arg(oi + 1)?).msg()?
-     } else {
-         src.clone()
-     };
-     let (est, rep) = crate::media_pipeline::audio_sync::auto_resync_mp4_from_reference(
-         &src,
-         &rpath,
-         &out,
-         !dry_run,
-         |_| Ok(()),
-     )?;
-     Ok(serde_json::json!({
-         "estimate": est.to_json(),
-         "applied": rep.as_ref().map(|r| r.to_json()),
-     })
-     .to_string())
- }
  "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
@@ -350,11 +281,7 @@ pub fn cli(a: &[String]) -> R<String> {
  cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
  cfg.quality.cli(a)?;
  let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
- let mut j=Job::new(src,Some(drive));
- if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}
- if a.iter().any(|s|s=="--overwrite"){j.duplicate_resolution=crate::queue::DuplicateResolution::ReplaceExisting;}
- else if a.iter().any(|s|s=="--side-by-side"){j.duplicate_resolution=crate::queue::DuplicateResolution::SaveSideBySide;}
- if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
+ let mut j=Job::new(src,Some(drive));if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
  let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,false);
  let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
  let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}

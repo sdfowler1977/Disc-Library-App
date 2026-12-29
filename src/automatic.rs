@@ -84,49 +84,15 @@ impl Job {
         self.check()
     }
     fn check_destination(&mut self, tx: &Sender<Job>, cfg: &Config) -> R<PathBuf> {
-        let root = Path::new(&cfg.dest);
-        // If no explicit per-job resolution was chosen yet, honor the user's
-        // configured `disc.duplicate_policy` when a matching copy exists.
-        if self.duplicate_resolution == DuplicateResolution::Prompt && root.is_dir() {
-            if let Ok(Some(existing)) = find_existing_copy(root, &self.name) {
-                let policy = configured_duplicate_policy();
-                match policy.as_str() {
-                    "always_side_by_side" => {
-                        self.duplicate_resolution = DuplicateResolution::SaveSideBySide;
-                    }
-                    "auto_side_by_side" => {
-                        let audit = audit_existing_copy(&existing, cfg);
-                        if audit.upgrade_or_defect_reason.is_some() {
-                            self.duplicate_resolution = DuplicateResolution::SaveSideBySide;
-                        }
-                    }
-                    "auto_replace" => {
-                        let audit = audit_existing_copy(&existing, cfg);
-                        if !existing.is_dir() && audit.upgrade_or_defect_reason.is_some() {
-                            self.duplicate_resolution = DuplicateResolution::ReplaceExisting;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // When saving side-by-side, lock in the non-colliding sibling title up
-        // front so both the final filename and MP4/verified.json metadata match.
-        if self.duplicate_resolution == DuplicateResolution::SaveSideBySide && root.is_dir() {
-            if find_existing_copy(root, &self.name)?.is_some() {
-                self.name = unique_side_by_side_title(root, &self.name, cfg)?;
-                let _ = self.persist();
-            }
-        }
         for n in 0..3 {
-            match preflight_for_job(cfg, &self.name, "mp4", self.duplicate_resolution) {
+            match preflight(cfg, &self.name) {
                 Err(e) if self.drive.is_some() && temporary_destination(&e) => {
                     self.wait_destination(tx, n, &e)?
                 }
-                result => return result.map(|(p, _)| p),
+                result => return result,
             }
         }
-        preflight_for_job(cfg, &self.name, "mp4", self.duplicate_resolution).map(|(p, _)| p)
+        preflight(cfg, &self.name)
     }
 }
 #[test]

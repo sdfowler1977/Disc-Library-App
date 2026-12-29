@@ -33,8 +33,6 @@ pub mod mpeg2;
 pub mod source;
 #[path = "../src/media_pipeline/containers.rs"]
 pub mod containers;
-#[path = "../src/media_pipeline/picture_clock.rs"]
-pub mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
 #[path = "../src/media_pipeline/legacy.rs"]

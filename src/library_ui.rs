@@ -150,14 +150,6 @@ struct Librarian {
     stream_bytes: u64,
     stream_episodes: usize,
     stream_outputs: Vec<PathBuf>,
-    resync_view: bool,
-    resync_src: String,
-    resync_ref: String,
-    resync_offset_ms: i64,
-    resync_speed_preset: usize,
-    resync_in_place: bool,
-    resync_pct: f32,
-    resync_job: Option<Receiver<ConvertEvent>>,
     extensions_draft: String,
     probe_content: bool,
     catalog_json: DiscPlan,
@@ -200,7 +192,6 @@ impl App {
         }
         self.lib.convert_view = true;
         self.lib.stream_view = false;
-        self.lib.resync_view = false;
         self.lib.library_view = false;
         self.lib.catalog_view = false;
         self.lib.formats_view = false;
@@ -229,7 +220,6 @@ impl App {
         }
         self.lib.stream_view = true;
         self.lib.convert_view = false;
-        self.lib.resync_view = false;
         self.lib.library_view = false;
         self.lib.catalog_view = false;
         self.lib.formats_view = false;
@@ -247,27 +237,6 @@ impl App {
         if self.lib.note.is_empty() {
             self.lib.note =
                 "Paste an HLS (.m3u8), MPEG-DASH (.mpd), RTSP, or MPEG-TS URL to capture directly in pure Rust.".into();
-        }
-    }
-
-    fn open_audio_resync(&mut self, source: Option<PathBuf>) {
-        self.page = Page::Library;
-        if self.lib.settings.is_none() && !self.cfg.dest.trim().is_empty() {
-            self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
-        }
-        self.lib.resync_view = true;
-        self.lib.convert_view = false;
-        self.lib.stream_view = false;
-        self.lib.library_view = false;
-        self.lib.catalog_view = false;
-        self.lib.formats_view = false;
-        self.lib.seasons = None;
-        self.lib.field.clear();
-        if let Some(p) = source {
-            self.lib.resync_src = p.display().to_string();
-        }
-        if self.lib.note.is_empty() {
-            self.lib.note = "Pick an MP4 to inspect or resync losslessly (zero video re-encoding).".into();
         }
     }
 
@@ -342,43 +311,6 @@ impl App {
         }
         if convert_done {
             self.lib.convert_job = None;
-        }
-        let mut resync_done = false;
-        if let Some(rx) = &self.lib.resync_job {
-            loop {
-                match rx.try_recv() {
-                    Ok(ConvertEvent::Progress(pct, msg)) => {
-                        self.lib.resync_pct = pct.clamp(0.0, 1.0);
-                        self.lib.note = msg;
-                        change = true;
-                    }
-                    Ok(ConvertEvent::Done(Ok(summary))) => {
-                        self.lib.resync_pct = 1.0;
-                        self.lib.note = format!("Done · {summary}");
-                        self.status = format!("Audio resync complete: {summary}");
-                        resync_done = true;
-                        change = true;
-                        break;
-                    }
-                    Ok(ConvertEvent::Done(Err(err))) => {
-                        self.lib.resync_pct = 0.0;
-                        self.lib.note = format!("Error: {err}");
-                        self.status = format!("Audio resync failed: {err}");
-                        resync_done = true;
-                        change = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        resync_done = true;
-                        change = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if resync_done {
-            self.lib.resync_job = None;
         }
         let mut stream_done = false;
         if let Some(rx) = &self.lib.stream_job {
@@ -481,30 +413,6 @@ impl App {
     }
     fn batch_text(&mut self, text: &str) {
         if self.lib.field.is_empty() || self.lib.queen.is_some() {
-            return;
-        }
-        let direct_field: Option<&mut String> = match self.lib.field.as_str() {
-            "convert-src" => Some(&mut self.lib.convert_src),
-            "convert-out" => Some(&mut self.lib.convert_out),
-            "stream-url" => Some(&mut self.lib.stream_url),
-            "stream-title" => Some(&mut self.lib.stream_title),
-            "stream-out" => Some(&mut self.lib.stream_out),
-            "resync-src" => Some(&mut self.lib.resync_src),
-            "resync-ref" => Some(&mut self.lib.resync_ref),
-            _ => None,
-        };
-        if let Some(target) = direct_field {
-            if self.all {
-                target.clear();
-                self.all = false;
-            }
-            for ch in text.chars() {
-                if ch == '\u{8}' {
-                    target.pop();
-                } else if !ch.is_control() && target.len() < 640 {
-                    target.push(ch);
-                }
-            }
             return;
         }
         let key = &self.lib.field;
@@ -919,177 +827,6 @@ impl App {
         if self.lib.stream_view
             && matches!(k, "edit:stream-url" | "edit:stream-title" | "edit:stream-out")
         {
-            self.lib.field = k[5..].into();
-            self.all = true;
-            return Ok(());
-        }
-        if k == "resync" || k.starts_with("resync-") {
-            match k {
-                "resync" => {
-                    self.open_audio_resync(None);
-                }
-                "resync-back" => {
-                    self.lib.resync_view = false;
-                    self.lib.field.clear();
-                    self.lib.note.clear();
-                }
-                "resync-pick-src" => {
-                    if let Some(p) = pick(self.win, false, "Select an MP4 movie to resync") {
-                        self.lib.resync_src = p.display().to_string();
-                        if let Ok(diag) = crate::media_pipeline::audio_sync::analyze_mp4_sync(&p) {
-                            self.lib.note = diag.note;
-                        } else {
-                            self.lib.note = "MP4 selected. Choose offset or Auto-Sync against a reference.".into();
-                        }
-                    }
-                }
-                "resync-pick-ref" => {
-                    if let Some(p) = pick(
-                        self.win,
-                        false,
-                        "Select reference audio/video (.mp4, .mpg, .vob, .ac3, .wav)",
-                    ) {
-                        self.lib.resync_ref = p.display().to_string();
-                        self.lib.note =
-                            "Reference selected. Click Auto-Sync to measure exact offset via GCC-PHAT.".into();
-                    }
-                }
-                "resync-inplace" => {
-                    self.lib.resync_in_place = !self.lib.resync_in_place;
-                }
-                "resync-check" => {
-                    let src_str = self.lib.resync_src.trim();
-                    if src_str.is_empty() {
-                        return Err("Select an MP4 file first.".into());
-                    }
-                    let diag = crate::media_pipeline::audio_sync::analyze_mp4_sync(
-                        std::path::Path::new(src_str),
-                    )?;
-                    self.lib.note = format!(
-                        "{} frames ({:.1} fps{}) · {}",
-                        diag.video_frames,
-                        diag.video_fps,
-                        if diag.video_vfr { " VFR" } else { "" },
-                        diag.note
-                    );
-                }
-                "resync-auto" => {
-                    if self.lib.resync_job.is_some() {
-                        return Err("An audio resync job is already running.".into());
-                    }
-                    let src_str = self.lib.resync_src.trim().to_owned();
-                    let ref_str = self.lib.resync_ref.trim().to_owned();
-                    if src_str.is_empty() || ref_str.is_empty() {
-                        return Err("Pick both a target MP4 and a reference file for Auto-Sync.".into());
-                    }
-                    let src = PathBuf::from(&src_str);
-                    let rpath = PathBuf::from(&ref_str);
-                    let out = if self.lib.resync_in_place {
-                        src.clone()
-                    } else {
-                        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("movie");
-                        src.with_file_name(format!("{stem}-synced.mp4"))
-                    };
-                    let (tx, rx) = mpsc::channel();
-                    self.lib.resync_job = Some(rx);
-                    self.lib.resync_pct = 0.0;
-                    self.lib.note = "Running GCC-PHAT waveform auto-sync…".into();
-                    thread::spawn(move || {
-                        let tx_p = tx.clone();
-                        let res = crate::media_pipeline::audio_sync::auto_resync_mp4_from_reference(
-                            &src,
-                            &rpath,
-                            &out,
-                            true,
-                            move |p| {
-                                let _ = tx_p.send(ConvertEvent::Progress(
-                                    p,
-                                    format!("Auto-syncing losslessly… {:.0}%", p * 100.0),
-                                ));
-                                Ok(())
-                            },
-                        )
-                        .map(|(est, _)| format!("{} -> {}", est.summary, out.display()));
-                        let _ = tx.send(ConvertEvent::Done(res));
-                    });
-                }
-                "resync-run" => {
-                    if self.lib.resync_job.is_some() {
-                        return Err("An audio resync job is already running.".into());
-                    }
-                    let src_str = self.lib.resync_src.trim().to_owned();
-                    if src_str.is_empty() {
-                        return Err("Select an MP4 file first.".into());
-                    }
-                    let src = PathBuf::from(&src_str);
-                    let out = if self.lib.resync_in_place {
-                        src.clone()
-                    } else {
-                        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("movie");
-                        src.with_file_name(format!("{stem}-synced.mp4"))
-                    };
-                    let speed_ratio = match self.lib.resync_speed_preset {
-                        1 => 1001.0 / 1000.0,
-                        2 => 1000.0 / 1001.0,
-                        3 => 25.0 / (24_000.0 / 1001.0),
-                        _ => 1.0,
-                    };
-                    let opts = crate::media_pipeline::audio_sync::ResyncOptions {
-                        offset_ms: self.lib.resync_offset_ms,
-                        video_speed_ratio: speed_ratio,
-                        audio_track: None,
-                    };
-                    let (tx, rx) = mpsc::channel();
-                    self.lib.resync_job = Some(rx);
-                    self.lib.resync_pct = 0.0;
-                    self.lib.note = "Resyncing MP4 losslessly…".into();
-                    thread::spawn(move || {
-                        let tx_p = tx.clone();
-                        let res = crate::media_pipeline::audio_sync::resync_mp4_audio(
-                            &src,
-                            &out,
-                            &opts,
-                            move |p| {
-                                let _ = tx_p.send(ConvertEvent::Progress(
-                                    p,
-                                    format!("Copying video & syncing audio… {:.0}%", p * 100.0),
-                                ));
-                                Ok(())
-                            },
-                        )
-                        .map(|rep| {
-                            format!(
-                                "Shifted {:+} ms (speed {:.4}×, {} silent AC-3 frames added, {} trimmed) -> {}",
-                                rep.offset_ms,
-                                rep.video_speed_ratio,
-                                rep.silent_ac3_frames_added,
-                                rep.leading_frames_trimmed,
-                                rep.output
-                            )
-                        });
-                        let _ = tx.send(ConvertEvent::Done(res));
-                    });
-                }
-                "resync-reset" => {
-                    self.lib.resync_offset_ms = 0;
-                    self.lib.resync_speed_preset = 0;
-                }
-                _ if k.starts_with("resync-nudge:") => {
-                    if let Ok(delta) = k["resync-nudge:".len()..].parse::<i64>() {
-                        self.lib.resync_offset_ms =
-                            (self.lib.resync_offset_ms + delta).clamp(-60_000, 60_000);
-                    }
-                }
-                _ if k.starts_with("resync-speed:") => {
-                    if let Ok(idx) = k["resync-speed:".len()..].parse::<usize>() {
-                        self.lib.resync_speed_preset = idx.min(3);
-                    }
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        if self.lib.resync_view && matches!(k, "edit:resync-src" | "edit:resync-ref") {
             self.lib.field = k[5..].into();
             self.all = true;
             return Ok(());
@@ -1533,7 +1270,6 @@ impl App {
                 true,
                 WHITE,
             );
-            self.btn(c, right - 236, t + 17, 130, 34, "lib:resync", "Audio Resync", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:convert-back", "Back", 0);
             c.txt(
                 x,
@@ -2039,207 +1775,6 @@ impl App {
                 38,
                 if busy { "" } else { "lib:stream-run" },
                 if busy { "Capturing…" } else { "Start capture" },
-                1,
-            );
-            return;
-        }
-        if self.lib.resync_view {
-            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
-            c.txt(
-                x,
-                t + 19,
-                span - 120,
-                "Lossless Audio Resync (Premiere-Style)",
-                24,
-                true,
-                WHITE,
-            );
-            self.btn(c, right - 96, t + 17, 96, 34, "lib:resync-back", "Back", 0);
-            c.txt(
-                x,
-                t + 58,
-                span,
-                "Shift audio to 1 ms precision, fix 24/23.976/25 fps drift, or GCC-PHAT auto-sync — zero video re-encoding.",
-                14,
-                false,
-                SOFT,
-            );
-
-            c.txt(x, t + 90, span, "Target MP4 movie to resync", 13, true, CYAN);
-            let src_text = self.lib.resync_src.clone();
-            self.disc_field(
-                c,
-                x,
-                t + 112,
-                span - 140,
-                "resync-src",
-                &src_text,
-                "Pick any saved .mp4 movie with out-of-sync audio…",
-            );
-            self.btn(
-                c,
-                right - 130,
-                t + 112,
-                130,
-                34,
-                "lib:resync-pick-src",
-                "Pick MP4…",
-                0,
-            );
-
-            c.txt(
-                x,
-                t + 160,
-                span,
-                "Optional reference soundtrack for 1-click GCC-PHAT Auto-Sync (.mp4, .mpg, .vob, .ac3, .wav)",
-                13,
-                true,
-                CYAN,
-            );
-            let ref_text = self.lib.resync_ref.clone();
-            self.disc_field(
-                c,
-                x,
-                t + 182,
-                span - 270,
-                "resync-ref",
-                &ref_text,
-                "Optional: pick DVD feature.mpg, .ac3, or clean copy to auto-detect exact ms offset…",
-            );
-            self.btn(
-                c,
-                right - 260,
-                t + 182,
-                122,
-                34,
-                "lib:resync-pick-ref",
-                "Pick ref…",
-                0,
-            );
-            let busy = self.lib.resync_job.is_some();
-            self.btn(
-                c,
-                right - 130,
-                t + 182,
-                130,
-                34,
-                if busy { "" } else { "lib:resync-auto" },
-                "Auto-Sync",
-                2,
-            );
-
-            c.panel(x, t + 234, span, 194, 10, FIELD, LINE);
-            c.txt(
-                x + 16,
-                t + 248,
-                span - 32,
-                &format!(
-                    "Manual audio offset: {:+} ms   (+ms delays early audio · −ms advances late audio)",
-                    self.lib.resync_offset_ms
-                ),
-                13,
-                true,
-                CYAN,
-            );
-            let nudges: &[(i64, &str)] = &[
-                (-500, "-500 ms"),
-                (-100, "-100 ms"),
-                (-25, "-25 ms"),
-                (0, "Reset 0"),
-                (25, "+25 ms"),
-                (100, "+100 ms"),
-                (500, "+500 ms"),
-            ];
-            for (i, &(delta, lbl)) in nudges.iter().enumerate() {
-                let key = if delta == 0 {
-                    "lib:resync-reset".to_string()
-                } else {
-                    format!("lib:resync-nudge:{delta}")
-                };
-                self.btn(
-                    c,
-                    x + 16 + i as i32 * 86,
-                    t + 274,
-                    78,
-                    34,
-                    &key,
-                    lbl,
-                    if delta == 0 && self.lib.resync_offset_ms == 0 { 2 } else { 0 },
-                );
-            }
-
-            c.txt(
-                x + 16,
-                t + 324,
-                span - 32,
-                "Lossless video clock drift correction (retimes video stts without re-encoding)",
-                13,
-                true,
-                CYAN,
-            );
-            for (i, lbl) in ["1.000× None", "24 → 23.976", "23.976 → 24", "25 → 23.976"]
-                .iter()
-                .enumerate()
-            {
-                self.btn(
-                    c,
-                    x + 16 + i as i32 * 156,
-                    t + 350,
-                    148,
-                    34,
-                    &format!("lib:resync-speed:{i}"),
-                    lbl,
-                    if self.lib.resync_speed_preset == i { 2 } else { 0 },
-                );
-            }
-
-            c.panel(x, t + 444, span, 72, 10, FIELD, LINE);
-            c.txt(
-                x + 16,
-                t + 462,
-                span - 32,
-                if self.lib.note.is_empty() {
-                    "Ready. Pick an MP4 and click Inspect sync, Auto-Sync, or Apply Resync."
-                } else {
-                    &self.lib.note
-                },
-                14,
-                false,
-                WHITE,
-            );
-
-            self.btn(
-                c,
-                x,
-                bottom - 58,
-                140,
-                38,
-                if busy { "" } else { "lib:resync-check" },
-                "Inspect sync",
-                0,
-            );
-            self.btn(
-                c,
-                right - 364,
-                bottom - 58,
-                168,
-                38,
-                if busy { "" } else { "lib:resync-inplace" },
-                if self.lib.resync_in_place {
-                    "Overwrite original"
-                } else {
-                    "Save -synced copy"
-                },
-                if self.lib.resync_in_place { 2 } else { 0 },
-            );
-            self.btn(
-                c,
-                right - 186,
-                bottom - 58,
-                186,
-                38,
-                if busy { "" } else { "lib:resync-run" },
-                if busy { "Resyncing…" } else { "Apply Resync" },
                 1,
             );
             return;
@@ -3111,13 +2646,12 @@ impl App {
             c.txt(
                 x,
                 t + 85,
-                span - 310,
+                span - 165,
                 &format!("TV shows     {}", s.tv.display()),
                 15,
                 true,
                 WHITE,
             );
-            self.btn(c, right - 294, t + 78, 134, 34, "lib:resync", "Audio Resync", 2);
             self.btn(c, right - 152, t + 78, 152, 34, "lib:tv", "TV folder…", 0);
             self.btn(
                 c,
@@ -3886,73 +3420,5 @@ fn direct_stream_capture_gui_opens_and_captures_live_hls_into_organized_library(
         "TV stream must organize into Season 01 folder: {:?}",
         app.lib.stream_outputs[0]
     );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn audio_resync_gui_view_has_zero_overlap_and_runs_lossless_resync() {
-    let tmp = std::env::temp_dir().join(format!(
-        "disc-resync-gui-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&tmp).unwrap();
-    let src_mp4 = tmp.join("movie.mp4");
-    {
-        use crate::media_pipeline::{ac3, compute, h264, mp4, types};
-        let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, false);
-        let mut enc = h264::RealH264Encoder::with_config(h264::H264EncoderConfig::new(64, 48, 25, 500));
-        let mut w = mp4::Mp4Writer::create(&src_mp4, 64, 48, 25, &types::MediaTags::default(), &[]).unwrap();
-        w.set_video_config(enc.avcc_record());
-        let y = vec![80u8; 64 * 48];
-        let uv = vec![128u8; 32 * 24];
-        for i in 0..10u64 {
-            let (s, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, i * 40_000, i == 0);
-            w.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-        }
-        let a = w.add_audio(mp4::AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
-        let stream = ac3::generate_ac3_stream(12, ac3::Ac3Role::Main);
-        for f in ac3::split_syncframes(&stream).frames {
-            w.set_audio_frame_samples(a, 1536);
-            w.write_audio_sample(a, &f).unwrap();
-        }
-        w.finish().unwrap();
-    }
-
-    let mut app = App::new(0);
-    app.action("lib:resync").unwrap();
-    assert!(app.page == Page::Library && app.lib.resync_view);
-    let mut canvas = Canvas::new(1200, 760);
-    app.draw(&mut canvas);
-    for i in 0..app.hits.len() {
-        for j in (i + 1)..app.hits.len() {
-            let a = &app.hits[i];
-            let b = &app.hits[j];
-            let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-            assert!(
-                !overlap,
-                "Overlapping Audio Resync UI hitboxes: '{}' and '{}'",
-                a.action, b.action
-            );
-        }
-    }
-
-    app.lib.resync_src = src_mp4.display().to_string();
-    app.action("lib:resync-nudge:100").unwrap();
-    app.action("lib:resync-nudge:25").unwrap();
-    assert_eq!(app.lib.resync_offset_ms, 125);
-    app.action("lib:resync-run").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while app.lib.resync_job.is_some() && Instant::now() < deadline {
-        app.poll();
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(app.lib.resync_job.is_none(), "Audio Resync GUI job timed out");
-    assert!(app.lib.note.starts_with("Done"), "Audio Resync failed: {}", app.lib.note);
-    let synced_copy = tmp.join("movie-synced.mp4");
-    assert!(synced_copy.is_file());
     let _ = fs::remove_dir_all(&tmp);
 }

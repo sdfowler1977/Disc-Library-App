@@ -229,26 +229,11 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
             || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
     }
-    // Preserve exact per-frame durations from mixed-cadence encodes (e.g.
-    // 120,000 Hz 29.97i + 23.976p NTSC discs) when no timing override is
-    // supplied, or when the encoded file already carries exact 120 kHz
-    // per-GOP durations agreeing with the requested timing clock.
-    let source_has_vfr = video.sample_durations.len() == video.sizes.len()
-        && video.sample_durations.iter().any(|&d| d != video.sample_delta);
-    let preserve_exact_120k = source_has_vfr
-        && video.timescale == 120_000
-        && request.timing.last().is_some_and(|&(_, end_us)| {
-            let total_ticks: u128 = video.sample_durations.iter().map(|&d| u128::from(d)).sum();
-            let total_us = ((total_ticks * 1_000_000 + 60_000) / 120_000) as u64;
-            total_us.abs_diff(end_us) <= 50_000
-        });
-    if preserve_exact_120k || (request.timing.is_empty() && source_has_vfr) {
-        writer.set_video_durations(&video.sample_durations)?;
-    } else {
-        let durations = picture_durations(&request.timing, video.sizes.len(), video.timescale)?;
-        if !durations.is_empty() {
-            writer.set_video_durations(&durations)?;
-        }
+    // A title whose clock changes while it runs is written with the times
+    // the disc was recorded at, so it plays at the right speed.
+    let durations = picture_durations(&request.timing, video.sizes.len(), video.timescale)?;
+    if !durations.is_empty() {
+        writer.set_video_durations(&durations)?;
     }
     for (track_index, track) in &sound_tracks {
         let samples_per_frame = if track.is_ac3 {
@@ -805,63 +790,6 @@ mod tests {
         assert_eq!(vid.sizes.len(), 36);
         let expected_ticks: u64 = 12 * 5005 + 12 * 4004 + 12 * 5005;
         assert_eq!(vid.duration_ticks, expected_ticks);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mux_delivery_preserves_mixed_cadence_video_durations_without_timing_override() {
-        let dir = scratch("mux-preserve-vfr");
-        let source = dir.join("encoded.mp4");
-        let output = dir.join("delivered.mp4");
-        let sound = dir.join("track.ac3");
-        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
-            crate::media_pipeline::types::MemoryPolicy::Standard,
-            false,
-        );
-        let luma = vec![72u8; 64 * 32];
-        let chroma = vec![128u8; 64 * 32 / 4];
-
-        // 12 frames of 29.97i (4004 ticks) + 12 frames of 23.976p (5005 ticks) @ 120 kHz.
-        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 30, 400));
-        let mut w = Mp4Writer::create(&source, 64, 32, 30, &MediaTags::default(), &[]).unwrap();
-        w.set_picture_rate(120_000, 4004).unwrap();
-        w.set_video_config(enc.avcc_record());
-        let mut durs = Vec::new();
-        for i in 0..24u64 {
-            let (s, _) = enc.encode_yuv420p(&topo, &luma, &chroma, &chroma, i * 33_367, i == 0);
-            w.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
-            durs.push(if i < 12 { 4004 } else { 5005 });
-        }
-        w.set_video_durations(&durs).unwrap();
-        w.finish().unwrap();
-
-        let ac3_stream = ac3::generate_ac3_stream(28, ac3::Ac3Role::Main);
-        std::fs::write(&sound, &ac3_stream).unwrap();
-
-        let request = MuxRequest {
-            video: &source,
-            audio: vec![AudioTrack {
-                name: "Original Dolby Digital",
-                language: *b"eng",
-                path: &sound,
-            }],
-            subtitles: Vec::new(),
-            chapters: Vec::new(),
-            tags: MediaTags::default(),
-            output: &output,
-            audio_lead_ms: 0,
-            audio_name: "Original Dolby Digital",
-            audio_language: *b"eng",
-            timing: Vec::new(),
-            replace_sound: false,
-        };
-        mux_delivery(&request).expect("mux");
-
-        let tracks = mp4::read_tracks(&output).unwrap();
-        let vid = tracks.iter().find(|t| t.is_video()).unwrap();
-        assert_eq!(vid.timescale, 120_000);
-        assert_eq!(vid.sample_durations, durs);
-        assert_eq!(vid.duration_ticks, 12 * 4004 + 12 * 5005);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

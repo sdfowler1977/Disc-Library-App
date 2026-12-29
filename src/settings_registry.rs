@@ -1714,7 +1714,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Recurrent occlusion anti-smear margin",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.08),
+            SettingValue::Float(0.22),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -1764,7 +1764,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal AI motion anchor threshold",
             ValueType::Float,
             Unit::Level,
-            SettingValue::Float(5.5),
+            SettingValue::Float(7.5),
             Rule::Positive,
             PROFESSIONAL_ONLY,
             2,
@@ -1794,7 +1794,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal anti-flicker strength",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.25),
+            SettingValue::Float(0.45),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -2107,52 +2107,6 @@ impl Default for SettingsRegistry {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Canonical scene collection / profile export formats advertised across
-/// settings, CLI, UI, and RPC.
-pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
-
-/// Bounded legacy input aliases for `scene_collections.export_format` and
-/// export requests so existing `studio.json` files and scripts continue to
-/// load without ever advertising or writing the obsolete identifiers.
-const LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES: [(&str, &str); 2] = [
-    ("native", "studio_json"),
-    ("obs_json", "interchange_json"),
-];
-
-/// Map a canonical scene-collection export format or bounded legacy alias onto
-/// its canonical neutral identifier (`"studio_json"` or `"interchange_json"`).
-pub fn normalize_scene_collection_export_format(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if let Some(&canonical) = SCENE_COLLECTION_EXPORT_FORMATS
-        .iter()
-        .find(|&&item| item == trimmed)
-    {
-        return Some(canonical);
-    }
-    LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES
-        .iter()
-        .find_map(|&(legacy, canonical)| (legacy == trimmed).then_some(canonical))
-}
-
-fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
-    if key == MODE_KEY {
-        return match value.as_text().and_then(Mode::parse) {
-            Some(mode) => SettingValue::Text(mode.key().to_owned()),
-            None => value,
-        };
-    }
-    if key == "scene_collections.export_format" {
-        return match value
-            .as_text()
-            .and_then(normalize_scene_collection_export_format)
-        {
-            Some(canonical) => SettingValue::Text(canonical.to_owned()),
-            None => value,
-        };
-    }
-    value
 }
 
 impl SettingsRegistry {
@@ -2509,10 +2463,17 @@ impl SettingsRegistry {
             }
             _ => {}
         }
-        // Canonicalize renamed choices before validation so legacy saved or
-        // scripted names stay readable while never surviving a round trip.
-        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
+        // The mode is stored in the name the registry uses now, so the name
+        // the earlier builds saved never survives a round trip.
+        let value = if descriptor.key == MODE_KEY {
+            match value.as_text().and_then(Mode::parse) {
+                Some(mode) => SettingValue::Text(mode.key().to_owned()),
+                None => value,
+            }
+        } else {
+            value
+        };
         if !descriptor.visible_modes.contains(&self.mode()) {
             let owner = descriptor
                 .visible_modes
@@ -2642,9 +2603,8 @@ impl SettingsRegistry {
                 .ok_or_else(|| RegistryError::UnknownKey {
                     key: key.clone(),
                 })?;
-            let value = canonicalize_setting_value(descriptor.key, value.clone());
-            self.check_value(descriptor, &value)?;
-            profile.insert(key.clone(), value);
+            self.check_value(descriptor, value)?;
+            profile.insert(key.clone(), value.clone());
         }
         self.profile = profile;
         Ok(())
@@ -2677,7 +2637,6 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
             });
         }
-        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
         self.proposals.insert(key.to_owned(), value);
         Ok(())
@@ -2903,10 +2862,7 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = canonicalize_setting_value(
-                    descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
-                );
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
                 registry.check_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
@@ -2948,10 +2904,7 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = canonicalize_setting_value(
-                    descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
-                );
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
                 registry.check_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
@@ -3296,11 +3249,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"shape":"equal_power"}"#,
     ),
     (
-        "scene_collections",
-        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
-        r#"{}"#,
-    ),
-    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,
@@ -3323,11 +3271,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "recording_pause",
         "Pause, resume, toggle or inspect a live recording (action, connection)",
-        r#"{}"#,
-    ),
-    (
-        "whep_studio",
-        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
         r#"{}"#,
     ),
     (
@@ -3414,11 +3357,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "disc_mastering",
         "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, author_mp3_cd, verify, burn_disc, burn_audio_cd)",
         r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
-    ),
-    (
-        "live_chapter_markers",
-        "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
-        "{}",
     ),
 ];
 
@@ -3710,61 +3648,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
-    for (key, label, value_type, unit, default, rule) in [
-        (
-            "scene_collections.directory",
-            "Scene collections folder (blank uses the data folder's scene-collections)",
-            ValueType::Text,
-            Unit::Folder,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.active_collection",
-            "Active scene collection name",
-            ValueType::Text,
-            Unit::None,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.active_profile",
-            "Active profile name",
-            ValueType::Text,
-            Unit::None,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-        (
-            "scene_collections.relink_search_folder",
-            "Folder searched recursively when relinking missing media",
-            ValueType::Text,
-            Unit::Folder,
-            SettingValue::Text(String::new()),
-            Rule::Text,
-        ),
-    ] {
-        entries.push(descriptor(
-            key,
-            label,
-            value_type,
-            unit,
-            default,
-            rule,
-            BOTH_MODES,
-            1,
-        ));
-    }
-    entries.push(descriptor(
-        "scene_collections.export_format",
-        "Scene collection and profile export format",
-        ValueType::Text,
-        Unit::Choice,
-        SettingValue::Text(SCENE_COLLECTION_EXPORT_FORMATS[0].into()),
-        Rule::Choice(&SCENE_COLLECTION_EXPORT_FORMATS),
-        BOTH_MODES,
-        1,
-    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -4201,12 +4084,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "mp4", "mkv"],
         ),
         (
-            "disc.duplicate_policy",
-            "Existing movie duplicate handling (Ask, Auto side-by-side on upgrade/mismatch, Auto-replace inferior, Always side-by-side)",
-            "ask",
-            &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
-        ),
-        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -4276,16 +4153,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
         ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
         ("nle.chapter_markers", "Embed chapter markers and text track", true),
-        (
-            "recording.chapter_markers_enabled",
-            "Drop chapter markers while recording",
-            true,
-        ),
-        (
-            "recording.embed_chapters_on_stop",
-            "Write the dropped markers into the recording as chapters",
-            true,
-        ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
@@ -4385,7 +4252,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
-        ("output.directory", "Recording output folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
@@ -4404,21 +4270,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
-        (
-            "recording.chapter_marker_hotkey",
-            "Hotkey: Add chapter marker",
-            "Ctrl+Shift+C",
-        ),
-        (
-            "recording.split_hotkey",
-            "Hotkey: Split recording",
-            "Ctrl+Shift+X",
-        ),
-        (
-            "recording.chapter_default_label",
-            "Default label for a chapter marker",
-            "",
-        ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
@@ -4477,7 +4328,6 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
-        || key.starts_with("recording.")
         || key == MODE_KEY
     {
         "broadcast_output"

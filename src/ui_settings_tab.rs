@@ -1309,7 +1309,8 @@ impl App {
             }
             "cfg:reload" => {
                 self.settings_editing = None;
-                return Some(self.reload_studio_settings_from_disk().map(|()| {
+                return Some(crate::engine_cli::runtime_settings().map(|reg| {
+                    self.studio_settings = reg;
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.sync_window_scale();

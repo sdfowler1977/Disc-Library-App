@@ -179,7 +179,7 @@ impl Default for VsrConfig {
             architecture: VsrArchitecture::Auto,
             quality_intent: QualityIntent::Auto,
             recurrent_weight: 0.35,
-            occlusion_margin: 0.08,
+            occlusion_margin: 0.22,
             diffusion_kv_window: 6,
             frequency_lock: 0.65,
             cas_strength: 0.22,

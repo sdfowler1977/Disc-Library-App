@@ -60,8 +60,6 @@ pub mod media_pipeline {
     pub mod mp4;
     #[path = "../../src/media_pipeline/mpeg2.rs"]
     pub mod mpeg2;
-    #[path = "../../src/media_pipeline/picture_clock.rs"]
-    pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
     #[path = "../../src/media_pipeline/ps.rs"]
@@ -90,15 +88,14 @@ pub mod media_pipeline {
     }
 }
 
-pub use disc_library::live_chapter_markers;
-pub use disc_library::recording_pause;
-
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
 pub mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 pub mod container_recording;
+#[path = "../src/recording_pause.rs"]
+pub mod recording_pause;
 
 use container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
 use recording_pause::{
@@ -1431,11 +1428,7 @@ fn operations_ui_formatter_and_widget_control() {
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
-    assert!(
-        controls.len() >= 48,
-        "44 existing controls plus recording_pause, scene_collections, disc_mastering, live_chapter_markers, and whep_studio, got {}",
-        controls.len()
-    );
+    assert_eq!(controls.len(), 46, "45 existing controls plus disc_mastering");
     assert!(controls.contains_key("library_catalog"));
     for kept in [
         "layout_scaling",
@@ -1443,10 +1436,7 @@ fn operations_ui_formatter_and_widget_control() {
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
-        "scene_collections",
         "disc_mastering",
-        "live_chapter_markers",
-        "whep_studio",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }

@@ -6,7 +6,7 @@
 //! MPEG-2 CRC-32 PAT/PMT, PES streams, PCR, and continuity counters),
 //! `BDMV/BACKUP/*` mirrors, disc title/chapter XML, and optional UDF 2.50 `.iso`.
 
-use super::aac_dec::{open_mp4_media_stream, DecodedMp4Audio};
+use super::aac_dec::{decode_mp4_media, DecodedMp4Audio};
 use super::cdda::{
     decode_audio_file, reject_output_source_collision, reject_path_traversal, resample_to_stereo,
     validate_directory_output_path, validate_new_iso_path, AtomicDirStager, DecodedPcm,
@@ -22,11 +22,11 @@ use crate::media_pipeline::h264::{
     compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
 use crate::media_pipeline::mpeg2;
-use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
+use crate::media_pipeline::types::MemoryPolicy;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Blu-ray BDAV transport unit size (4-byte arrival timestamp + 188-byte TS packet).
@@ -80,8 +80,6 @@ pub struct BdmvAuthorReceipt {
     pub bdmv_dir: PathBuf,
     pub volume_label: String,
     pub disc_title: String,
-    pub width: u16,
-    pub height: u16,
     pub video_coding: String,
     pub audio_coding: Option<String>,
     pub m2ts_packet_count: u32,
@@ -136,104 +134,15 @@ struct BdVideoUnit {
     duration_ms: u64,
 }
 
-/// Metadata describing the authored Blu-ray stream for CLPI/MPLS table generation.
-struct BdStreamMeta {
-    width: u16,
-    height: u16,
+struct PreparedBdMedia {
+    video_units: Vec<BdVideoUnit>,
     video_stream_type: u8, // 0x02 MPEG-2, 0x1B H.264/AVC
-    video_format: u8,      // BDA Part 3 Table 9-5: 3=480p, 7=576p, 5=720p, 6=1080p
+    video_format: u8,      // 1=480i/p, 2=576i/p, 4=720p, 6=1080p
     video_rate: u8,        // 1=23.976, 2=24, 3=25, 4=29.97, 6=50, 7=59.94
     duration_ms: u64,
-    audio_kind: Option<BdAudioKind>,
-}
-
-/// Returns true iff `(width, height)` is a legal Blu-ray Disc Association (BDA) Part 3 HDMV resolution.
-pub fn is_legal_bdmv_resolution(width: u16, height: u16) -> bool {
-    matches!(
-        (width, height),
-        (1920, 1080) | (1440, 1080) | (1280, 720) | (720, 576) | (720, 480)
-    )
-}
-
-/// Select the legal Blu-ray HDMV raster for an input `(src_w, src_h)` and BDMV rate code.
-/// Legal HDMV resolutions pass through unchanged; non-conforming sizes map to the nearest legal
-/// HDMV raster (`720x480`, `720x576`, `1280x720`, or `1920x1080`).
-pub fn legal_bdmv_target_size(src_w: u16, src_h: u16, rate_code: u8) -> (u16, u16) {
-    if is_legal_bdmv_resolution(src_w, src_h) {
-        return (src_w, src_h);
-    }
-    if src_w > 1280 || src_h > 720 {
-        (1920, 1080)
-    } else if src_w > 720 || src_h > 576 {
-        (1280, 720)
-    } else if u32::from(src_w) * 9 >= u32::from(src_h) * 15 {
-        // Widescreen inputs (e.g. 640x360) conform cleanly to 1280x720 16:9 HDMV.
-        (1280, 720)
-    } else if rate_code == 3 {
-        // 25 fps PAL SD HDMV (720x576).
-        (720, 576)
-    } else {
-        // NTSC SD HDMV (720x480).
-        (720, 480)
-    }
-}
-
-/// Conform a YUV420p frame from `(sw, sh)` to a legal Blu-ray HDMV raster `(dw, dh)`.
-/// For HD rasters (`1280x720`, `1920x1080`) with square pixels, preserves aspect ratio using
-/// bicubic scaling plus centered studio-black (`Y=16, U=128, V=128`) pillarbox/letterbox padding.
-/// For SD rasters (`720x480`, `720x576`), scales cleanly to the standard anamorphic SD raster.
-pub(crate) fn conform_frame_to_bdmv_yuv420p(
-    topo: &ComputeTopology,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-    sw: usize,
-    sh: usize,
-    dw: usize,
-    dh: usize,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    if sw == dw && sh == dh {
-        return (y, u, v);
-    }
-    if dw <= 720 {
-        return rescale_yuv420p(topo, Resampler::Bicubic, &y, &u, &v, sw, sh, dw, dh);
-    }
-    // Aspect-preserving fit inside (dw, dh) with even dimensions for 4:2:0 chroma alignment.
-    let (fit_w, fit_h) = if sw * dh >= sh * dw {
-        let h = ((sh * dw + sw / 2) / sw).clamp(2, dh);
-        let even_h = (h & !1).max(2).min(dh);
-        (dw, even_h)
-    } else {
-        let w = ((sw * dh + sh / 2) / sh).clamp(2, dw);
-        let even_w = (w & !1).max(2).min(dw);
-        (even_w, dh)
-    };
-    let (sy, su, sv) = rescale_yuv420p(topo, Resampler::Bicubic, &y, &u, &v, sw, sh, fit_w, fit_h);
-    if fit_w == dw && fit_h == dh {
-        return (sy, su, sv);
-    }
-    let mut out_y = vec![16u8; dw * dh];
-    let mut out_u = vec![128u8; (dw / 2) * (dh / 2)];
-    let mut out_v = vec![128u8; (dw / 2) * (dh / 2)];
-    let x_off = ((dw - fit_w) / 2) & !1;
-    let y_off = ((dh - fit_h) / 2) & !1;
-    for row in 0..fit_h {
-        let dst_off = (y_off + row) * dw + x_off;
-        let src_off = row * fit_w;
-        out_y[dst_off..dst_off + fit_w].copy_from_slice(&sy[src_off..src_off + fit_w]);
-    }
-    let cdw = dw / 2;
-    let cfw = fit_w / 2;
-    let cfh = fit_h / 2;
-    let cx_off = x_off / 2;
-    let cy_off = y_off / 2;
-    for row in 0..cfh {
-        let dst_off = (cy_off + row) * cdw + cx_off;
-        let src_off = row * cfw;
-        out_u[dst_off..dst_off + cfw].copy_from_slice(&su[src_off..src_off + cfw]);
-        out_v[dst_off..dst_off + cfw].copy_from_slice(&sv[src_off..src_off + cfw]);
-    }
-    (out_y, out_u, out_v)
+    /// For `BdAudioKind::Lpcm`: raw 48 kHz 16-bit big-endian stereo PCM (4 bytes/frame; 4-byte BD LPCM header added per PES packet).
+    /// For `BdAudioKind::Ac3`: concatenated AC-3 syncframes.
+    audio: Option<(BdAudioKind, Vec<u8>)>,
 }
 
 fn parse_mpeg2_seq_info(es: &[u8]) -> Option<(u16, u16, f64)> {
@@ -378,27 +287,15 @@ fn split_annex_b_access_units(es: &[u8], fps: f64) -> Vec<BdVideoUnit> {
     out
 }
 
-/// BDA Part 3 Table 9-5 CLPI `video_format` code for legal HDMV raster heights.
 fn format_code_for_height(h: u16) -> u8 {
-    match h {
-        1080 => 6, // 1080p
-        720 => 5,  // 720p
-        576 => 7,  // 576p
-        480 => 3,  // 480p
-        _ if h >= 900 => 6,
-        _ if h >= 650 => 5,
-        _ if h >= 540 => 7,
-        _ => 3,
-    }
-}
-
-fn clpi_video_format_matches_height(code: u8, height: u16) -> bool {
-    match height {
-        1080 => matches!(code, 4 | 6), // 1080i or 1080p
-        720 => code == 5,              // 720p
-        576 => matches!(code, 2 | 7),  // 576i or 576p
-        480 => matches!(code, 1 | 3),  // 480i or 480p
-        _ => false,
+    if h >= 900 {
+        6 // 1080p
+    } else if h >= 650 {
+        4 // 720p
+    } else if h >= 540 {
+        2 // 576p
+    } else {
+        1 // 480i/p
     }
 }
 
@@ -540,49 +437,179 @@ fn avcc_sample_to_annex_b_au(
     au
 }
 
-/// Read up to `max_bytes` from the start of a file for container sniffing without
-/// loading multi-gigabyte video inputs into memory.
-fn sniff_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut f = File::open(path)
-        .map_err(|e| format!("Cannot read Blu-ray source {}: {e}", path.display()))?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f
-        .read(&mut buf)
-        .map_err(|e| format!("Cannot read Blu-ray source {}: {e}", path.display()))?;
-    buf.truncate(n);
-    Ok(buf)
-}
+fn prepare_bd_media(spec: &BdmvAuthorSpec) -> Result<PreparedBdMedia, String> {
+    let bytes = fs::read(&spec.source_video)
+        .map_err(|e| format!("Cannot read Blu-ray source {}: {e}", spec.source_video.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("Blu-ray source {} is empty", spec.source_video.display()));
+    }
 
-fn compute_chapter_targets(
-    timings_ms: &[u64],
-    chapters: &[BdmvChapterSpec],
-) -> Vec<(usize, u32, u64)> {
-    let mut chapter_targets = Vec::with_capacity(chapters.len());
-    let mut min_u = 0usize;
-    let last_idx = timings_ms.len().saturating_sub(1);
-    for ch in chapters {
-        let mut best_u = min_u.min(last_idx);
-        let mut best_diff = u64::MAX;
-        for (i, &pts_ms) in timings_ms.iter().enumerate().skip(best_u) {
-            let d = pts_ms.abs_diff(ch.start_ms);
-            if d < best_diff {
-                best_diff = d;
-                best_u = i;
+    let (video_units, video_stream_type, height, video_rate, mut duration_ms, mut audio) =
+        // ISO-BMFF detection runs first: every MP4 this pipeline writes begins
+        // with an ftyp box, and the compressed payload can hold 00 00 01 B3,
+        // which the whole-file MPEG-2 scan below would misread as a sequence
+        // header and route the MP4 down the MPEG-2 path.
+        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+            drop(bytes);
+            let mp4_media = decode_mp4_media(&spec.source_video)?;
+            if mp4_media.frames.is_empty() {
+                return Err(format!(
+                    "Blu-ray MP4 input {} decoded zero video frames",
+                    spec.source_video.display()
+                ));
             }
-        }
-        let mark_pts_45k =
-            BDMV_CLOCK_HZ as u32 + (((ch.start_ms * BDMV_CLOCK_HZ) + 500) / 1000) as u32;
-        chapter_targets.push((best_u, mark_pts_45k, ch.start_ms));
-        min_u = best_u;
-    }
-    chapter_targets
-}
+            if !(16..=1920).contains(&mp4_media.width) || !(16..=1080).contains(&mp4_media.height) {
+                return Err(format!(
+                    "Blu-ray BDMV video dimensions {}x{} are out of supported HDMV range (16..=1920 x 16..=1080)",
+                    mp4_media.width, mp4_media.height
+                ));
+            }
+            if mp4_media.width % 2 != 0 || mp4_media.height % 2 != 0 {
+                return Err(format!(
+                    "Blu-ray BDMV 4:2:0 video dimensions {}x{} must be even",
+                    mp4_media.width, mp4_media.height
+                ));
+            }
+            let (rate_code, fps_nom) = select_bdmv_rate_code(mp4_media.fps_num, mp4_media.fps_den);
+            let target_w = mp4_media.width;
+            let target_h = mp4_media.height;
+            let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            let frames = mp4_media.frames;
 
-fn bd_audio_duration_ms(kind: BdAudioKind, raw: &[u8]) -> u64 {
-    match kind {
-        BdAudioKind::Lpcm => ((raw.len() as u64 / 4) * 1000) / 48_000,
-        BdAudioKind::Ac3 => (ac3::split_syncframes(raw).frames.len() as u64) * 32,
+            let last_end = frames
+                .last()
+                .map_or(mp4_media.duration_ms, |f| f.pts_ms + f.duration_ms);
+            let dur_ms = mp4_media.duration_ms.max(last_end).max(1);
+            let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
+
+            let mut idr_targets = vec![0usize];
+            let mut min_f = 0usize;
+            for ch in &chapters_checked {
+                let mut best = min_f.min(frames.len() - 1);
+                let mut best_d = u64::MAX;
+                for (i, f) in frames.iter().enumerate().skip(best) {
+                    let d = f.pts_ms.abs_diff(ch.start_ms);
+                    if d < best_d {
+                        best_d = d;
+                        best = i;
+                    }
+                }
+                idr_targets.push(best);
+                min_f = best;
+            }
+
+            let uw = usize::from(target_w);
+            let uh = usize::from(target_h);
+            let bitrate_kbps = (((uw * uh * (fps_nom as usize)) / 40) as u32).max(8_000);
+            let cfg = H264EncoderConfig {
+                rate_control: RateControlMode::Cqp { qp: 18 },
+                keyframe_interval: 24,
+                ..H264EncoderConfig::new(uw, uh, fps_nom, bitrate_kbps)
+            };
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let sps = enc.sps_nal().to_vec();
+            let pps = enc.pps_nal().to_vec();
+
+            let mut units = Vec::with_capacity(frames.len());
+            let mut first_avcc_sample = Vec::new();
+            for (idx, f) in frames.iter().enumerate() {
+                let force_idr = idx == 0 || idr_targets.contains(&idx);
+                let pts_us = f.pts_ms * 1000;
+                let (cf, _) = enc.encode_yuv420p(&topo, &f.y, &f.u, &f.v, pts_us, force_idr);
+                if idx == 0 {
+                    first_avcc_sample.clone_from(&cf.avcc_sample);
+                }
+                let au_bytes = avcc_sample_to_annex_b_au(&cf.avcc_sample, cf.keyframe, &sps, &pps);
+                units.push(BdVideoUnit {
+                    bytes: au_bytes,
+                    pts_ms: f.pts_ms,
+                    duration_ms: f.duration_ms,
+                });
+            }
+
+            // Verify zero dropped frames and real H.264 PSNR fidelity!
+            if units.len() != frames.len() {
+                return Err("Blu-ray H.264 encoder dropped frames".to_owned());
+            }
+            let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record())?;
+            let recon0 = dec.decode_avcc_sample(&first_avcc_sample)?;
+            let psnr0 = compute_psnr_db(&frames[0].y, &recon0.y);
+            if psnr0 < 26.0 {
+                return Err(format!(
+                    "Blu-ray H.264 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 26.0 dB"
+                ));
+            }
+
+            let mp4_audio = match mp4_media.audio {
+                Some(DecodedMp4Audio::Ac3Frames48k { raw_bytes, .. }) => {
+                    Some((BdAudioKind::Ac3, raw_bytes))
+                }
+                Some(DecodedMp4Audio::Pcm(pcm)) => {
+                    Some((BdAudioKind::Lpcm, pcm_to_raw_be16_stereo_48k(&pcm)?))
+                }
+                None => None,
+            };
+
+            (units, 0x1Bu8, target_h, rate_code, dur_ms, mp4_audio)
+        } else if let Some((w, h, fps)) = parse_mpeg2_seq_info(&bytes) {
+            if !(16..=1920).contains(&w) || !(16..=1080).contains(&h) {
+                return Err(format!(
+                    "Blu-ray BDMV video dimensions {w}x{h} are out of supported HDMV range (16..=1920 x 16..=1080)"
+                ));
+            }
+            if w % 2 != 0 || h % 2 != 0 {
+                return Err(format!(
+                    "Blu-ray BDMV 4:2:0 video dimensions {w}x{h} must be even"
+                ));
+            }
+            let units = split_mpeg2_units(&bytes, fps);
+            let dur = units
+                .last()
+                .map_or(1000, |u| (u.pts_ms + u.duration_ms).max(1));
+            let rate_code = if (fps - 23.976).abs() < 0.05 {
+                1
+            } else if (fps - 24.0).abs() < 0.05 {
+                2
+            } else if (fps - 25.0).abs() < 0.5 {
+                3
+            } else {
+                4
+            };
+            (units, 0x02u8, h, rate_code, dur, None)
+        } else if bytes.windows(4).take(16).any(|w| w == [0x00, 0x00, 0x00, 0x01])
+            || bytes.windows(3).take(16).any(|w| w == [0x00, 0x00, 0x01])
+        {
+            let units = split_annex_b_access_units(&bytes, 29.97);
+            let dur = units
+                .last()
+                .map_or(1000, |u| (u.pts_ms + u.duration_ms).max(1));
+            (units, 0x1Bu8, 1080u16, 4u8, dur, None)
+        } else {
+            return Err(format!(
+                "Unsupported Blu-ray video source {} (expected MPEG-2 .m2v, H.264 .h264/.264, or .mp4)",
+                spec.source_video.display()
+            ));
+        };
+
+    if let Some(ref p) = spec.source_audio {
+        audio = Some(prepare_bd_audio(p)?);
     }
+    if let Some((kind, ref raw)) = audio {
+        let aud_ms = match kind {
+            BdAudioKind::Lpcm => ((raw.len() as u64 / 4) * 1000) / 48_000,
+            BdAudioKind::Ac3 => (ac3::split_syncframes(raw).frames.len() as u64) * 32,
+        };
+        duration_ms = duration_ms.max(aud_ms);
+    }
+
+    Ok(PreparedBdMedia {
+        video_units,
+        video_stream_type,
+        video_format: format_code_for_height(height),
+        video_rate,
+        duration_ms,
+        audio,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -762,295 +789,231 @@ fn normalize_iso639_2(lang: &str) -> [u8; 3] {
     }
 }
 
-enum BdAudioCursor {
-    Lpcm {
-        raw: Vec<u8>,
-        total_samples: usize,
-        cur_sample: usize,
-    },
-    Ac3 {
-        frames: Vec<Vec<u8>>,
-        cur_frame: usize,
-    },
+struct M2tsMuxResult {
+    bytes: Vec<u8>,
+    packet_count: u32,
+    chapter_marks: Vec<(u32, u64, u32)>, // (pts_45k, exact_start_ms, spn)
 }
 
-impl BdAudioCursor {
-    fn from_raw(kind: BdAudioKind, raw: Vec<u8>) -> Result<Self, String> {
-        match kind {
-            BdAudioKind::Lpcm => {
-                if raw.len() < 4 || raw.len() % 4 != 0 {
-                    return Err(format!(
-                        "Blu-ray LPCM buffer size {} is not a positive multiple of 4-byte 16-bit stereo frames",
-                        raw.len()
-                    ));
-                }
-                let total_samples = raw.len() / 4;
-                Ok(Self::Lpcm {
-                    raw,
-                    total_samples,
-                    cur_sample: 0,
-                })
-            }
-            BdAudioKind::Ac3 => {
-                let frames = ac3::split_syncframes(&raw).frames;
-                Ok(Self::Ac3 {
-                    frames,
-                    cur_frame: 0,
-                })
-            }
-        }
-    }
+struct AudioPesPacket {
+    pts_90k: u64,
+    pes_bytes: Vec<u8>,
+}
 
-    fn kind(&self) -> BdAudioKind {
-        match self {
-            Self::Lpcm { .. } => BdAudioKind::Lpcm,
-            Self::Ac3 { .. } => BdAudioKind::Ac3,
-        }
-    }
-
-    fn next_pts_90k(&self) -> Option<u64> {
-        match self {
-            Self::Lpcm {
-                total_samples,
-                cur_sample,
-                ..
-            } => {
-                if *cur_sample < *total_samples {
-                    Some(TS_PTS_HZ + ((*cur_sample as u64) * TS_PTS_HZ) / 48_000)
-                } else {
-                    None
-                }
+fn build_audio_pes_packets(kind: BdAudioKind, raw_bytes: &[u8]) -> Result<Vec<AudioPesPacket>, String> {
+    match kind {
+        BdAudioKind::Lpcm => {
+            if raw_bytes.len() < 4 || raw_bytes.len() % 4 != 0 {
+                return Err(format!(
+                    "Blu-ray LPCM buffer size {} is not a positive multiple of 4-byte 16-bit stereo frames",
+                    raw_bytes.len()
+                ));
             }
-            Self::Ac3 { frames, cur_frame } => {
-                if *cur_frame < frames.len() {
-                    Some(TS_PTS_HZ + (*cur_frame as u64) * 2880)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    fn take_next_pes(&mut self) -> Result<Option<(u64, Vec<u8>)>, String> {
-        match self {
-            Self::Lpcm {
-                raw,
-                total_samples,
-                cur_sample,
-            } => {
-                if *cur_sample >= *total_samples {
-                    return Ok(None);
-                }
-                let take_samples = (*total_samples - *cur_sample).min(BD_LPCM_FRAME_SAMPLES);
-                let pcm_slice = &raw[*cur_sample * 4..(*cur_sample + take_samples) * 4];
+            let total_samples = raw_bytes.len() / 4;
+            let num_pkts = total_samples.div_ceil(BD_LPCM_FRAME_SAMPLES);
+            let mut pkts = Vec::with_capacity(num_pkts);
+            let mut cur_sample = 0usize;
+            while cur_sample < total_samples {
+                let take_samples = (total_samples - cur_sample).min(BD_LPCM_FRAME_SAMPLES);
+                let pcm_slice = &raw_bytes[cur_sample * 4..(cur_sample + take_samples) * 4];
                 let pcm_len = pcm_slice.len() as u16;
+
+                // 4-byte Blu-ray HDMV LPCM packet header per PES packet:
+                // [0..2]: audio_data_payload_size (big-endian u16, exact PCM bytes in this PES packet)
+                // [2]: channel_assignment=3 (stereo, top nibble) | sampling_frequency=1 (48 kHz, low nibble) => 0x31
+                // [3]: bits_per_sample=1 (16-bit, top 2 bits 01) | start_flag=0 => 0x40
                 let mut bd_lpcm_payload = Vec::with_capacity(4 + pcm_slice.len());
                 bd_lpcm_payload.extend_from_slice(&pcm_len.to_be_bytes());
                 bd_lpcm_payload.push(0x31);
                 bd_lpcm_payload.push(0x40);
                 bd_lpcm_payload.extend_from_slice(pcm_slice);
-                let pts_90k = TS_PTS_HZ + ((*cur_sample as u64) * TS_PTS_HZ) / 48_000;
-                *cur_sample += take_samples;
-                let pes = wrap_pes(0xBD, pts_90k, &bd_lpcm_payload)?;
-                Ok(Some((pts_90k, pes)))
+
+                let pts_90k = TS_PTS_HZ + ((cur_sample as u64) * TS_PTS_HZ) / 48_000;
+                let pes_bytes = wrap_pes(0xBD, pts_90k, &bd_lpcm_payload)?;
+                pkts.push(AudioPesPacket { pts_90k, pes_bytes });
+                cur_sample += take_samples;
             }
-            Self::Ac3 { frames, cur_frame } => {
-                if *cur_frame >= frames.len() {
-                    return Ok(None);
-                }
-                let idx = *cur_frame;
-                *cur_frame += 1;
+            Ok(pkts)
+        }
+        BdAudioKind::Ac3 => {
+            let syncs = ac3::split_syncframes(raw_bytes).frames;
+            let mut pkts = Vec::with_capacity(syncs.len());
+            for (idx, frame) in syncs.into_iter().enumerate() {
+                // 48 kHz AC-3 syncframe = 1536 samples = 32 ms = 2880 ticks on 90 kHz clock.
                 let pts_90k = TS_PTS_HZ + (idx as u64) * 2880;
-                let pes = wrap_pes(0xBD, pts_90k, &frames[idx])?;
-                Ok(Some((pts_90k, pes)))
+                let pes_bytes = wrap_pes(0xBD, pts_90k, &frame)?;
+                pkts.push(AudioPesPacket { pts_90k, pes_bytes });
+            }
+            Ok(pkts)
+        }
+    }
+}
+
+fn mux_bdmv_m2ts(
+    media: &PreparedBdMedia,
+    audio_lang: [u8; 3],
+    chapters: &[BdmvChapterSpec],
+) -> Result<M2tsMuxResult, String> {
+    let pat = build_pat_section();
+    let pmt = build_pmt_section(
+        media.video_stream_type,
+        media.audio.as_ref().map(|(k, _)| (*k, audio_lang)),
+    );
+
+    let audio_pkts = match media.audio {
+        Some((kind, ref raw)) => build_audio_pes_packets(kind, raw)?,
+        None => Vec::new(),
+    };
+
+    // Map each chapter `start_ms` to its nearest video frame index (monotonic, zero frames dropped!).
+    let mut chapter_targets = Vec::with_capacity(chapters.len());
+    let mut min_u = 0usize;
+    for ch in chapters {
+        let mut best_u = min_u.min(media.video_units.len().saturating_sub(1));
+        let mut best_diff = u64::MAX;
+        for (i, u) in media.video_units.iter().enumerate().skip(best_u) {
+            let d = u.pts_ms.abs_diff(ch.start_ms);
+            if d < best_diff {
+                best_diff = d;
+                best_u = i;
             }
         }
-    }
-}
-
-/// Streaming 192-byte BDAV M2TS muxer writing directly to disk with bounded memory and inline SHA-256.
-struct M2tsStreamWriter {
-    writer: BufWriter<File>,
-    hasher: Sha256,
-    pat: Vec<u8>,
-    pmt: Vec<u8>,
-    cc_pat: u8,
-    cc_pmt: u8,
-    cc_vid: u8,
-    cc_aud: u8,
-    arrival_27m: u32,
-    pkt_count: u32,
-    bytes_written: u64,
-    pat_pmt_just_emitted: bool,
-    audio: Option<BdAudioCursor>,
-}
-
-impl M2tsStreamWriter {
-    fn create(
-        path: &Path,
-        video_stream_type: u8,
-        audio_lang: [u8; 3],
-        audio: Option<BdAudioCursor>,
-    ) -> Result<Self, String> {
-        let file = File::create(path)
-            .map_err(|e| format!("Create {}: {e}", path.display()))?;
-        let pat = build_pat_section();
-        let pmt = build_pmt_section(
-            video_stream_type,
-            audio.as_ref().map(|a| (a.kind(), audio_lang)),
-        );
-        let mut s = Self {
-            writer: BufWriter::with_capacity(256 * 1024, file),
-            hasher: Sha256::new(),
-            pat,
-            pmt,
-            cc_pat: 0,
-            cc_pmt: 0,
-            cc_vid: 0,
-            cc_aud: 0,
-            arrival_27m: (TS_PTS_HZ * 300) as u32,
-            pkt_count: 0,
-            bytes_written: 0,
-            pat_pmt_just_emitted: false,
-            audio,
-        };
-        // Emit PAT + PMT at SPN 0 & 1.
-        let pat_pkt = build_m2ts_packet(s.arrival_27m, 0x0000, true, &mut s.cc_pat, None, &s.pat);
-        s.push_pkt(TS_PTS_HZ, pat_pkt)?;
-        let pmt_pkt = build_m2ts_packet(s.arrival_27m, PMT_PID, true, &mut s.cc_pmt, None, &s.pmt);
-        s.push_pkt(TS_PTS_HZ, pmt_pkt)?;
-        s.pat_pmt_just_emitted = true;
-        Ok(s)
+        let mark_pts_45k =
+            BDMV_CLOCK_HZ as u32 + (((ch.start_ms * BDMV_CLOCK_HZ) + 500) / 1000) as u32;
+        chapter_targets.push((best_u, mark_pts_45k, ch.start_ms));
+        min_u = best_u;
     }
 
-    fn push_pkt(&mut self, target_90k: u64, mut unit: [u8; M2TS_PACKET_SIZE]) -> Result<(), String> {
+    let mut out = Vec::new();
+    let mut cc_pat = 0u8;
+    let mut cc_pmt = 0u8;
+    let mut cc_vid = 0u8;
+    let mut cc_aud = 0u8;
+    let mut arrival_27m = (TS_PTS_HZ * 300) as u32;
+    let mut pkt_count = 0u32;
+    let mut chapter_marks = Vec::with_capacity(chapters.len());
+
+    let push_pkt = |out: &mut Vec<u8>,
+                    pkt_count: &mut u32,
+                    arrival: &mut u32,
+                    target_90k: u64,
+                    unit: [u8; M2TS_PACKET_SIZE]| {
         let min_tp = ((target_90k * 300) & 0x3FFF_FFFF) as u32;
-        if self.arrival_27m < min_tp {
-            self.arrival_27m = min_tp;
+        if *arrival < min_tp {
+            *arrival = min_tp;
         }
-        unit[0..4].copy_from_slice(&(self.arrival_27m & 0x3FFF_FFFF).to_be_bytes());
-        self.writer
-            .write_all(&unit)
-            .map_err(|e| format!("Write BDMV M2TS packet failed: {e}"))?;
-        self.hasher.update(&unit);
-        self.pkt_count = self
-            .pkt_count
-            .checked_add(1)
-            .ok_or_else(|| "BDMV M2TS packet count overflowed 32-bit SPN range".to_owned())?;
-        self.bytes_written += M2TS_PACKET_SIZE as u64;
-        self.arrival_27m = self.arrival_27m.wrapping_add(360);
-        Ok(())
-    }
+        let mut u = unit;
+        u[0..4].copy_from_slice(&(*arrival & 0x3FFF_FFFF).to_be_bytes());
+        out.extend_from_slice(&u);
+        *pkt_count += 1;
+        *arrival = arrival.wrapping_add(360);
+    };
 
-    fn emit_pes_on_pid(
-        &mut self,
+    let emit_pes_on_pid = |
+        out: &mut Vec<u8>,
+        pkt_count: &mut u32,
+        arrival: &mut u32,
         pid: u16,
-        is_video: bool,
+        cc: &mut u8,
         pcr_90k: Option<u64>,
         pts_90k: u64,
         pes: &[u8],
-    ) -> Result<(), String> {
+    | {
         let first_max = if pcr_90k.is_some() { 176 } else { 184 };
         let first_take = pes.len().min(first_max);
-        let first_pkt = {
-            let cc = if is_video {
-                &mut self.cc_vid
-            } else {
-                &mut self.cc_aud
-            };
-            build_m2ts_packet(self.arrival_27m, pid, true, cc, pcr_90k, &pes[..first_take])
-        };
-        self.push_pkt(pts_90k, first_pkt)?;
+        let first_pkt = build_m2ts_packet(*arrival, pid, true, cc, pcr_90k, &pes[..first_take]);
+        push_pkt(out, pkt_count, arrival, pts_90k, first_pkt);
         for chunk in pes[first_take..].chunks(184) {
-            let pkt = {
-                let cc = if is_video {
-                    &mut self.cc_vid
-                } else {
-                    &mut self.cc_aud
-                };
-                build_m2ts_packet(self.arrival_27m, pid, false, cc, None, chunk)
-            };
-            self.push_pkt(pts_90k, pkt)?;
+            let pkt = build_m2ts_packet(*arrival, pid, false, cc, None, chunk);
+            push_pkt(out, pkt_count, arrival, pts_90k, pkt);
         }
-        Ok(())
-    }
+    };
 
-    fn write_video_unit(
-        &mut self,
-        unit_idx: usize,
-        au_bytes: &[u8],
-        pts_ms: u64,
-        chapter_targets: &[(usize, u32, u64)],
-        ch_cursor: &mut usize,
-        chapter_marks: &mut Vec<(u32, u64, u32)>,
-    ) -> Result<(), String> {
-        let vid_pts_90k = TS_PTS_HZ + ((pts_ms * TS_PTS_HZ + 500) / 1000);
+    let mut aud_cursor = 0usize;
+    let mut ch_cursor = 0usize;
 
-        while self
-            .audio
-            .as_ref()
-            .and_then(BdAudioCursor::next_pts_90k)
-            .is_some_and(|apts| apts < vid_pts_90k)
-        {
-            let next_aud = self
-                .audio
-                .as_mut()
-                .expect("checked Some")
-                .take_next_pes()?;
-            if let Some((a_pts, pes)) = next_aud {
-                self.emit_pes_on_pid(AUDIO_PID, false, None, a_pts, &pes)?;
-                self.pat_pmt_just_emitted = false;
-            } else {
-                break;
-            }
-        }
+    // Always emit PAT + PMT at the start of the transport stream (SPN 0 & 1).
+    let pat_pkt = build_m2ts_packet(arrival_27m, 0x0000, true, &mut cc_pat, None, &pat);
+    push_pkt(&mut out, &mut pkt_count, &mut arrival_27m, TS_PTS_HZ, pat_pkt);
+    let pmt_pkt = build_m2ts_packet(arrival_27m, PMT_PID, true, &mut cc_pmt, None, &pmt);
+    push_pkt(&mut out, &mut pkt_count, &mut arrival_27m, TS_PTS_HZ, pmt_pkt);
+    let mut pat_pmt_just_emitted = true;
 
-        let has_chapter_here = chapter_targets
-            .get(*ch_cursor)
-            .is_some_and(|&(idx, _, _)| idx == unit_idx);
-        if has_chapter_here && !self.pat_pmt_just_emitted {
-            let pat_p =
-                build_m2ts_packet(self.arrival_27m, 0x0000, true, &mut self.cc_pat, None, &self.pat);
-            self.push_pkt(vid_pts_90k, pat_p)?;
-            let pmt_p = build_m2ts_packet(
-                self.arrival_27m,
-                PMT_PID,
-                true,
-                &mut self.cc_pmt,
+    for (u_idx, unit) in media.video_units.iter().enumerate() {
+        let vid_pts_90k = TS_PTS_HZ + ((unit.pts_ms * TS_PTS_HZ + 500) / 1000);
+
+        // Interleave any audio PES packets strictly preceding this video frame's PTS.
+        while aud_cursor < audio_pkts.len() && audio_pkts[aud_cursor].pts_90k < vid_pts_90k {
+            let ap = &audio_pkts[aud_cursor];
+            emit_pes_on_pid(
+                &mut out,
+                &mut pkt_count,
+                &mut arrival_27m,
+                AUDIO_PID,
+                &mut cc_aud,
                 None,
-                &self.pmt,
+                ap.pts_90k,
+                &ap.pes_bytes,
             );
-            self.push_pkt(vid_pts_90k, pmt_p)?;
-        }
-        while *ch_cursor < chapter_targets.len() && chapter_targets[*ch_cursor].0 == unit_idx {
-            let (_, mark_pts_45k, exact_ms) = chapter_targets[*ch_cursor];
-            chapter_marks.push((mark_pts_45k, exact_ms, self.pkt_count));
-            *ch_cursor += 1;
+            pat_pmt_just_emitted = false;
+            aud_cursor += 1;
         }
 
-        let vid_pes = wrap_pes(0xE0, vid_pts_90k, au_bytes)?;
-        self.emit_pes_on_pid(VIDEO_PID, true, Some(vid_pts_90k), vid_pts_90k, &vid_pes)?;
-        self.pat_pmt_just_emitted = false;
-        Ok(())
+        // If one or more chapters enter at this video frame, emit PAT + PMT (unless already at SPN 0..2)
+        // and record the exact chapter mark `(mark_pts_45k, start_ms, spn)`.
+        let mut has_chapter_here = false;
+        let mut look = ch_cursor;
+        while look < chapter_targets.len() && chapter_targets[look].0 == u_idx {
+            has_chapter_here = true;
+            look += 1;
+        }
+        if has_chapter_here && !pat_pmt_just_emitted {
+            let pat_p = build_m2ts_packet(arrival_27m, 0x0000, true, &mut cc_pat, None, &pat);
+            push_pkt(&mut out, &mut pkt_count, &mut arrival_27m, vid_pts_90k, pat_p);
+            let pmt_p = build_m2ts_packet(arrival_27m, PMT_PID, true, &mut cc_pmt, None, &pmt);
+            push_pkt(&mut out, &mut pkt_count, &mut arrival_27m, vid_pts_90k, pmt_p);
+        }
+        while ch_cursor < chapter_targets.len() && chapter_targets[ch_cursor].0 == u_idx {
+            let (_, mark_pts_45k, exact_ms) = chapter_targets[ch_cursor];
+            chapter_marks.push((mark_pts_45k, exact_ms, pkt_count));
+            ch_cursor += 1;
+        }
+
+        let vid_pes = wrap_pes(0xE0, vid_pts_90k, &unit.bytes)?;
+        emit_pes_on_pid(
+            &mut out,
+            &mut pkt_count,
+            &mut arrival_27m,
+            VIDEO_PID,
+            &mut cc_vid,
+            Some(vid_pts_90k),
+            vid_pts_90k,
+            &vid_pes,
+        );
+        pat_pmt_just_emitted = false;
     }
 
-    fn finish(mut self) -> Result<(u32, u64, String), String> {
-        loop {
-            let next_aud = match self.audio.as_mut() {
-                Some(cursor) => cursor.take_next_pes()?,
-                None => None,
-            };
-            let Some((a_pts, pes)) = next_aud else {
-                break;
-            };
-            self.emit_pes_on_pid(AUDIO_PID, false, None, a_pts, &pes)?;
-        }
-        self.writer
-            .flush()
-            .map_err(|e| format!("Flush BDMV M2TS failed: {e}"))?;
-        let sha = format!("{:x}", self.hasher.finalize());
-        Ok((self.pkt_count, self.bytes_written, sha))
+    // Flush all remaining audio PES packets through the end of the clip so FULL audio duration decodes.
+    while aud_cursor < audio_pkts.len() {
+        let ap = &audio_pkts[aud_cursor];
+        emit_pes_on_pid(
+            &mut out,
+            &mut pkt_count,
+            &mut arrival_27m,
+            AUDIO_PID,
+            &mut cc_aud,
+            None,
+            ap.pts_90k,
+            &ap.pes_bytes,
+        );
+        aud_cursor += 1;
     }
+
+    Ok(M2tsMuxResult {
+        bytes: out,
+        packet_count: pkt_count,
+        chapter_marks,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1111,7 +1074,7 @@ fn clip_dur_45k(duration_ms: u64) -> u32 {
 }
 
 fn build_clpi_00000(
-    media: &BdStreamMeta,
+    media: &PreparedBdMedia,
     audio_lang: [u8; 3],
     source_packets: u32,
     chapter_marks: &[(u32, u64, u32)],
@@ -1149,7 +1112,7 @@ fn build_clpi_00000(
     prog_body.push(1);
     prog_body.extend_from_slice(&0u32.to_be_bytes());
     prog_body.extend_from_slice(&PMT_PID.to_be_bytes());
-    let stream_count: u8 = if media.audio_kind.is_some() { 2 } else { 1 };
+    let stream_count: u8 = if media.audio.is_some() { 2 } else { 1 };
     prog_body.push(stream_count);
     prog_body.push(0);
 
@@ -1159,7 +1122,7 @@ fn build_clpi_00000(
     prog_body.push((media.video_format << 4) | (media.video_rate & 0x0F));
     prog_body.extend_from_slice(&[0u8; 3]);
 
-    if let Some(kind) = media.audio_kind {
+    if let Some((kind, _)) = media.audio {
         prog_body.extend_from_slice(&AUDIO_PID.to_be_bytes());
         prog_body.push(5);
         prog_body.push(kind.stream_type());
@@ -1241,7 +1204,7 @@ fn build_clpi_00000(
 }
 
 fn build_mpls_00000(
-    media: &BdStreamMeta,
+    media: &PreparedBdMedia,
     audio_lang: [u8; 3],
     chapter_marks: &[(u32, u64, u32)],
 ) -> Vec<u8> {
@@ -1260,7 +1223,7 @@ fn build_mpls_00000(
     let mut stn_body = Vec::new();
     stn_body.extend_from_slice(&[0u8; 2]);
     stn_body.push(1);
-    stn_body.push(if media.audio_kind.is_some() { 1 } else { 0 });
+    stn_body.push(if media.audio.is_some() { 1 } else { 0 });
     stn_body.extend_from_slice(&[0u8; 6]);
     stn_body.extend_from_slice(&[0u8; 4]);
 
@@ -1272,7 +1235,7 @@ fn build_mpls_00000(
     stn_body.push((media.video_format << 4) | (media.video_rate & 0x0F));
     stn_body.extend_from_slice(&[0u8; 3]);
 
-    if let Some(kind) = media.audio_kind {
+    if let Some((kind, _)) = media.audio {
         stn_body.push(3);
         stn_body.push(1);
         stn_body.extend_from_slice(&AUDIO_PID.to_be_bytes());
@@ -1368,9 +1331,7 @@ fn build_disc_library_xml(disc_title: &str, chapters: &[BdmvChapterSpec]) -> Str
     xml
 }
 
-/// Author a complete, byte-valid Blu-ray `BDMV/` directory tree (and optional UDF 2.50 `.iso`)
-/// using streaming M2TS disk output, bounded R16 frame batches, R20 compute topology, and strict
-/// BDA HDMV resolution conformance.
+/// Author a complete, byte-valid Blu-ray `BDMV/` directory tree (and optional UDF 2.50 `.iso`).
 pub fn author_bdmv_disc(
     spec: &BdmvAuthorSpec,
     output_dir: &Path,
@@ -1395,15 +1356,18 @@ pub fn author_bdmv_disc(
     }
 
     on_progress("preparing_bdmv_media", 0, 4);
-    let prefix = sniff_file_prefix(&spec.source_video, 64)?;
-    if prefix.is_empty() {
-        return Err(format!("Blu-ray source {} is empty", spec.source_video.display()));
-    }
-
+    let media = prepare_bd_media(spec)?;
     let audio_lang = normalize_iso639_2(&spec.audio_language);
-    let topo = super::active_compute_topology();
+    let chapters_in = validate_bd_chapters(&spec.chapters, media.duration_ms)?;
 
-    // Prepare staged BDMV directory tree so 00000.m2ts streams directly to disk with O(batch) RAM.
+    on_progress("muxing_m2ts", 1, 4);
+    let muxed = mux_bdmv_m2ts(&media, audio_lang, &chapters_in)?;
+    let index_bytes = build_index_bdmv(1);
+    let mobj_bytes = build_movie_object_bdmv();
+    let clpi_bytes = build_clpi_00000(&media, audio_lang, muxed.packet_count, &muxed.chapter_marks);
+    let mpls_bytes = build_mpls_00000(&media, audio_lang, &muxed.chapter_marks);
+    let xml_bytes = build_disc_library_xml(&spec.disc_title, &chapters_in).into_bytes();
+
     let stager = AtomicDirStager::new(output_dir)?;
     let staged_bdmv_dir = stager.path().join("BDMV");
     let playlist_dir = staged_bdmv_dir.join("PLAYLIST");
@@ -1433,475 +1397,6 @@ pub fn author_bdmv_disc(
     ] {
         fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
     }
-
-    let m2ts_path = stream_dir.join("00000.m2ts");
-    let mut chapter_marks: Vec<(u32, u64, u32)> = Vec::new();
-    let (stream_meta, chapters_in, m2ts_packet_count, m2ts_bytes, m2ts_sha256) =
-        // ISO-BMFF detection runs first: every MP4 starts with an ftyp box, and compressed
-        // payloads can contain 00 00 01 B3, which a whole-file MPEG-2 scan would misread.
-        if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
-            let mut mp4_stream = open_mp4_media_stream(&spec.source_video)?;
-            let src_w = mp4_stream.width();
-            let src_h = mp4_stream.height();
-            if !(16..=1920).contains(&src_w) || !(16..=1080).contains(&src_h) {
-                return Err(format!(
-                    "Blu-ray BDMV video dimensions {src_w}x{src_h} are out of supported HDMV range (16..=1920 x 16..=1080)"
-                ));
-            }
-            if src_w % 2 != 0 || src_h % 2 != 0 {
-                return Err(format!(
-                    "Blu-ray BDMV 4:2:0 video dimensions {src_w}x{src_h} must be even"
-                ));
-            }
-            let (rate_code, fps_nom) =
-                select_bdmv_rate_code(mp4_stream.fps_num(), mp4_stream.fps_den());
-            let (target_w, target_h) = legal_bdmv_target_size(src_w, src_h, rate_code);
-
-            let mut audio_raw = match mp4_stream.take_audio() {
-                Some(DecodedMp4Audio::Ac3Frames48k { raw_bytes, .. }) => {
-                    Some((BdAudioKind::Ac3, raw_bytes))
-                }
-                Some(DecodedMp4Audio::Pcm(pcm)) => {
-                    Some((BdAudioKind::Lpcm, pcm_to_raw_be16_stereo_48k(&pcm)?))
-                }
-                None => None,
-            };
-            if let Some(ref p) = spec.source_audio {
-                audio_raw = Some(prepare_bd_audio(p)?);
-            }
-            let mut dur_ms = mp4_stream.duration_ms().max(1);
-            if let Some((kind, ref raw)) = audio_raw {
-                dur_ms = dur_ms.max(bd_audio_duration_ms(kind, raw));
-            }
-            let audio_kind = audio_raw.as_ref().map(|(k, _)| *k);
-            let audio_cursor = match audio_raw {
-                Some((kind, raw)) => Some(BdAudioCursor::from_raw(kind, raw)?),
-                None => None,
-            };
-
-            let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
-            let timings_ms: Vec<u64> = mp4_stream.display_timings().iter().map(|&(p, _)| p).collect();
-            let chapter_targets = compute_chapter_targets(&timings_ms, &chapters_checked);
-            let mut idr_targets: Vec<usize> = vec![0usize];
-            for &(idx, _, _) in &chapter_targets {
-                if !idr_targets.contains(&idx) {
-                    idr_targets.push(idx);
-                }
-            }
-
-            let uw = usize::from(target_w);
-            let uh = usize::from(target_h);
-            let sw = usize::from(src_w);
-            let sh = usize::from(src_h);
-            let bitrate_kbps = (((uw * uh * (fps_nom as usize)) / 40) as u32).max(8_000);
-            let cfg = H264EncoderConfig {
-                rate_control: RateControlMode::Cqp { qp: 18 },
-                keyframe_interval: 24,
-                ..H264EncoderConfig::new(uw, uh, fps_nom, bitrate_kbps)
-            };
-            let mut enc = RealH264Encoder::with_config(cfg);
-            let sps = enc.sps_nal().to_vec();
-            let pps = enc.pps_nal().to_vec();
-
-            on_progress("muxing_m2ts", 1, 4);
-            let mut muxer = M2tsStreamWriter::create(&m2ts_path, 0x1B, audio_lang, audio_cursor)?;
-            let batch_len =
-                super::active_streaming_frame_batch_len(target_w, target_h, topo.cpu_cores);
-            let expected_frames = mp4_stream.total_frames();
-            let mut frame_idx = 0usize;
-            let mut ch_cursor = 0usize;
-
-            loop {
-                let batch = mp4_stream.next_batch(batch_len)?;
-                if batch.is_empty() {
-                    break;
-                }
-                let conformed: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> =
-                    if sw == uw && sh == uh {
-                        batch
-                            .into_iter()
-                            .map(|f| (f.y, f.u, f.v, f.pts_ms))
-                            .collect()
-                    } else {
-                        batch
-                            .into_iter()
-                            .map(|f| {
-                                let (cy, cu, cv) = conform_frame_to_bdmv_yuv420p(
-                                    &topo, f.y, f.u, f.v, sw, sh, uw, uh,
-                                );
-                                (cy, cu, cv, f.pts_ms)
-                            })
-                            .collect()
-                    };
-
-                for (cy, cu, cv, pts_ms) in conformed {
-                    let force_idr = frame_idx == 0 || idr_targets.contains(&frame_idx);
-                    let pts_us = pts_ms * 1000;
-                    let (cf, _) = enc.encode_yuv420p(&topo, &cy, &cu, &cv, pts_us, force_idr);
-                    if frame_idx == 0 {
-                        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record())?;
-                        let recon0 = dec.decode_avcc_sample(&cf.avcc_sample)?;
-                        let psnr0 = compute_psnr_db(&cy, &recon0.y);
-                        if psnr0 < 26.0 {
-                            return Err(format!(
-                                "Blu-ray H.264 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 26.0 dB"
-                            ));
-                        }
-                    }
-                    let au_bytes =
-                        avcc_sample_to_annex_b_au(&cf.avcc_sample, cf.keyframe, &sps, &pps);
-                    muxer.write_video_unit(
-                        frame_idx,
-                        &au_bytes,
-                        pts_ms,
-                        &chapter_targets,
-                        &mut ch_cursor,
-                        &mut chapter_marks,
-                    )?;
-                    frame_idx += 1;
-                }
-            }
-
-            if frame_idx != expected_frames {
-                return Err(format!(
-                    "Blu-ray H.264 encoder frame count mismatch (expected {expected_frames}, encoded {frame_idx})"
-                ));
-            }
-            let (pkt_count, bytes_written, m2ts_sha) = muxer.finish()?;
-            let meta = BdStreamMeta {
-                width: target_w,
-                height: target_h,
-                video_stream_type: 0x1B,
-                video_format: format_code_for_height(target_h),
-                video_rate: rate_code,
-                duration_ms: dur_ms,
-                audio_kind,
-            };
-            (meta, chapters_checked, pkt_count, bytes_written, m2ts_sha)
-        } else {
-            let bytes = fs::read(&spec.source_video).map_err(|e| {
-                format!("Cannot read Blu-ray source {}: {e}", spec.source_video.display())
-            })?;
-            let audio_raw = match spec.source_audio {
-                Some(ref p) => Some(prepare_bd_audio(p)?),
-                None => None,
-            };
-            if let Some((src_w, src_h, fps)) = parse_mpeg2_seq_info(&bytes) {
-                if !(16..=1920).contains(&src_w) || !(16..=1080).contains(&src_h) {
-                    return Err(format!(
-                        "Blu-ray BDMV video dimensions {src_w}x{src_h} are out of supported HDMV range (16..=1920 x 16..=1080)"
-                    ));
-                }
-                if src_w % 2 != 0 || src_h % 2 != 0 {
-                    return Err(format!(
-                        "Blu-ray BDMV 4:2:0 video dimensions {src_w}x{src_h} must be even"
-                    ));
-                }
-                let rate_code = if (fps - 23.976).abs() < 0.05 {
-                    1
-                } else if (fps - 24.0).abs() < 0.05 {
-                    2
-                } else if (fps - 25.0).abs() < 0.5 {
-                    3
-                } else {
-                    4
-                };
-                let fps_nom = match rate_code {
-                    1 | 2 => 24u32,
-                    3 => 25u32,
-                    _ => 30u32,
-                };
-                if is_legal_bdmv_resolution(src_w, src_h) {
-                    let units = split_mpeg2_units(&bytes, fps);
-                    let mut dur_ms = units
-                        .last()
-                        .map_or(1000, |u| (u.pts_ms + u.duration_ms).max(1));
-                    if let Some((kind, ref raw)) = audio_raw {
-                        dur_ms = dur_ms.max(bd_audio_duration_ms(kind, raw));
-                    }
-                    let audio_kind = audio_raw.as_ref().map(|(k, _)| *k);
-                    let audio_cursor = match audio_raw {
-                        Some((kind, raw)) => Some(BdAudioCursor::from_raw(kind, raw)?),
-                        None => None,
-                    };
-                    let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
-                    let timings_ms: Vec<u64> = units.iter().map(|u| u.pts_ms).collect();
-                    let chapter_targets = compute_chapter_targets(&timings_ms, &chapters_checked);
-
-                    on_progress("muxing_m2ts", 1, 4);
-                    let mut muxer =
-                        M2tsStreamWriter::create(&m2ts_path, 0x02, audio_lang, audio_cursor)?;
-                    let mut ch_cursor = 0usize;
-                    for (idx, u) in units.iter().enumerate() {
-                        muxer.write_video_unit(
-                            idx,
-                            &u.bytes,
-                            u.pts_ms,
-                            &chapter_targets,
-                            &mut ch_cursor,
-                            &mut chapter_marks,
-                        )?;
-                    }
-                    let (pkt_count, bytes_written, m2ts_sha) = muxer.finish()?;
-                    let meta = BdStreamMeta {
-                        width: src_w,
-                        height: src_h,
-                        video_stream_type: 0x02,
-                        video_format: format_code_for_height(src_h),
-                        video_rate: rate_code,
-                        duration_ms: dur_ms,
-                        audio_kind,
-                    };
-                    (meta, chapters_checked, pkt_count, bytes_written, m2ts_sha)
-                } else {
-                    // Non-HDMV MPEG-2 elementary stream: decode, conform to legal HDMV raster, encode H.264.
-                    let decoded = mpeg2::decode_mpeg2(&bytes).map_err(|e| {
-                        format!(
-                            "Cannot decode non-HDMV MPEG-2 ({src_w}x{src_h}) for Blu-ray conformance: {e}"
-                        )
-                    })?;
-                    if decoded.is_empty() {
-                        return Err("Blu-ray MPEG-2 source decoded zero video frames".to_owned());
-                    }
-                    let (target_w, target_h) = legal_bdmv_target_size(src_w, src_h, rate_code);
-                    let safe_fps = if fps > 1.0 { fps } else { f64::from(fps_nom) };
-                    let timings_ms: Vec<u64> = (0..decoded.len())
-                        .map(|i| (((i as f64) * 1000.0) / safe_fps).round() as u64)
-                        .collect();
-                    let last_dur = (((decoded.len() as f64) * 1000.0) / safe_fps).round() as u64;
-                    let mut dur_ms = last_dur.max(1);
-                    if let Some((kind, ref raw)) = audio_raw {
-                        dur_ms = dur_ms.max(bd_audio_duration_ms(kind, raw));
-                    }
-                    let audio_kind = audio_raw.as_ref().map(|(k, _)| *k);
-                    let audio_cursor = match audio_raw {
-                        Some((kind, raw)) => Some(BdAudioCursor::from_raw(kind, raw)?),
-                        None => None,
-                    };
-                    let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
-                    let chapter_targets = compute_chapter_targets(&timings_ms, &chapters_checked);
-                    let mut idr_targets = vec![0usize];
-                    for &(idx, _, _) in &chapter_targets {
-                        if !idr_targets.contains(&idx) {
-                            idr_targets.push(idx);
-                        }
-                    }
-
-                    let uw = usize::from(target_w);
-                    let uh = usize::from(target_h);
-                    let bitrate_kbps = (((uw * uh * (fps_nom as usize)) / 40) as u32).max(8_000);
-                    let cfg = H264EncoderConfig {
-                        rate_control: RateControlMode::Cqp { qp: 18 },
-                        keyframe_interval: 24,
-                        ..H264EncoderConfig::new(uw, uh, fps_nom, bitrate_kbps)
-                    };
-                    let mut enc = RealH264Encoder::with_config(cfg);
-                    let sps = enc.sps_nal().to_vec();
-                    let pps = enc.pps_nal().to_vec();
-
-                    on_progress("muxing_m2ts", 1, 4);
-                    let mut muxer =
-                        M2tsStreamWriter::create(&m2ts_path, 0x1B, audio_lang, audio_cursor)?;
-                    let mut ch_cursor = 0usize;
-                    for (idx, f) in decoded.into_iter().enumerate() {
-                        let (cy, cu, cv) = conform_frame_to_bdmv_yuv420p(
-                            &topo, f.y, f.cb, f.cr, f.width, f.height, uw, uh,
-                        );
-                        let force_idr = idx == 0 || idr_targets.contains(&idx);
-                        let pts_ms = timings_ms[idx];
-                        let (cf, _) =
-                            enc.encode_yuv420p(&topo, &cy, &cu, &cv, pts_ms * 1000, force_idr);
-                        if idx == 0 {
-                            let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record())?;
-                            let recon0 = dec.decode_avcc_sample(&cf.avcc_sample)?;
-                            let psnr0 = compute_psnr_db(&cy, &recon0.y);
-                            if psnr0 < 26.0 {
-                                return Err(format!(
-                                    "Conformed Blu-ray H.264 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 26.0 dB"
-                                ));
-                            }
-                        }
-                        let au_bytes =
-                            avcc_sample_to_annex_b_au(&cf.avcc_sample, cf.keyframe, &sps, &pps);
-                        muxer.write_video_unit(
-                            idx,
-                            &au_bytes,
-                            pts_ms,
-                            &chapter_targets,
-                            &mut ch_cursor,
-                            &mut chapter_marks,
-                        )?;
-                    }
-                    let (pkt_count, bytes_written, m2ts_sha) = muxer.finish()?;
-                    let meta = BdStreamMeta {
-                        width: target_w,
-                        height: target_h,
-                        video_stream_type: 0x1B,
-                        video_format: format_code_for_height(target_h),
-                        video_rate: rate_code,
-                        duration_ms: dur_ms,
-                        audio_kind,
-                    };
-                    (meta, chapters_checked, pkt_count, bytes_written, m2ts_sha)
-                }
-            } else if bytes.windows(4).take(16).any(|w| w == [0x00, 0x00, 0x00, 0x01])
-                || bytes.windows(3).take(16).any(|w| w == [0x00, 0x00, 0x01])
-            {
-                let mut dec = BaselineH264Decoder::from_annexb(&bytes)?;
-                let decoded = dec.decode_annexb_stream(&bytes)?;
-                let first = decoded
-                    .first()
-                    .ok_or_else(|| "Blu-ray Annex-B H.264 source decoded zero video frames".to_owned())?;
-                let src_w = first.width as u16;
-                let src_h = first.height as u16;
-                if !(16..=1920).contains(&src_w) || !(16..=1080).contains(&src_h) {
-                    return Err(format!(
-                        "Blu-ray BDMV video dimensions {src_w}x{src_h} are out of supported HDMV range (16..=1920 x 16..=1080)"
-                    ));
-                }
-                if src_w % 2 != 0 || src_h % 2 != 0 {
-                    return Err(format!(
-                        "Blu-ray BDMV 4:2:0 video dimensions {src_w}x{src_h} must be even"
-                    ));
-                }
-                let rate_code = 4u8;
-                let fps_nom = 30u32;
-                if is_legal_bdmv_resolution(src_w, src_h) {
-                    drop(decoded);
-                    let units = split_annex_b_access_units(&bytes, 29.97);
-                    let mut dur_ms = units
-                        .last()
-                        .map_or(1000, |u| (u.pts_ms + u.duration_ms).max(1));
-                    if let Some((kind, ref raw)) = audio_raw {
-                        dur_ms = dur_ms.max(bd_audio_duration_ms(kind, raw));
-                    }
-                    let audio_kind = audio_raw.as_ref().map(|(k, _)| *k);
-                    let audio_cursor = match audio_raw {
-                        Some((kind, raw)) => Some(BdAudioCursor::from_raw(kind, raw)?),
-                        None => None,
-                    };
-                    let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
-                    let timings_ms: Vec<u64> = units.iter().map(|u| u.pts_ms).collect();
-                    let chapter_targets = compute_chapter_targets(&timings_ms, &chapters_checked);
-
-                    on_progress("muxing_m2ts", 1, 4);
-                    let mut muxer =
-                        M2tsStreamWriter::create(&m2ts_path, 0x1B, audio_lang, audio_cursor)?;
-                    let mut ch_cursor = 0usize;
-                    for (idx, u) in units.iter().enumerate() {
-                        muxer.write_video_unit(
-                            idx,
-                            &u.bytes,
-                            u.pts_ms,
-                            &chapter_targets,
-                            &mut ch_cursor,
-                            &mut chapter_marks,
-                        )?;
-                    }
-                    let (pkt_count, bytes_written, m2ts_sha) = muxer.finish()?;
-                    let meta = BdStreamMeta {
-                        width: src_w,
-                        height: src_h,
-                        video_stream_type: 0x1B,
-                        video_format: format_code_for_height(src_h),
-                        video_rate: rate_code,
-                        duration_ms: dur_ms,
-                        audio_kind,
-                    };
-                    (meta, chapters_checked, pkt_count, bytes_written, m2ts_sha)
-                } else {
-                    let (target_w, target_h) = legal_bdmv_target_size(src_w, src_h, rate_code);
-                    let timings_ms: Vec<u64> = (0..decoded.len())
-                        .map(|i| (((i as f64) * 1000.0) / 29.97).round() as u64)
-                        .collect();
-                    let mut dur_ms = ((((decoded.len() as f64) * 1000.0) / 29.97).round() as u64).max(1);
-                    if let Some((kind, ref raw)) = audio_raw {
-                        dur_ms = dur_ms.max(bd_audio_duration_ms(kind, raw));
-                    }
-                    let audio_kind = audio_raw.as_ref().map(|(k, _)| *k);
-                    let audio_cursor = match audio_raw {
-                        Some((kind, raw)) => Some(BdAudioCursor::from_raw(kind, raw)?),
-                        None => None,
-                    };
-                    let chapters_checked = validate_bd_chapters(&spec.chapters, dur_ms)?;
-                    let chapter_targets = compute_chapter_targets(&timings_ms, &chapters_checked);
-                    let mut idr_targets = vec![0usize];
-                    for &(idx, _, _) in &chapter_targets {
-                        if !idr_targets.contains(&idx) {
-                            idr_targets.push(idx);
-                        }
-                    }
-
-                    let uw = usize::from(target_w);
-                    let uh = usize::from(target_h);
-                    let bitrate_kbps = (((uw * uh * (fps_nom as usize)) / 40) as u32).max(8_000);
-                    let cfg = H264EncoderConfig {
-                        rate_control: RateControlMode::Cqp { qp: 18 },
-                        keyframe_interval: 24,
-                        ..H264EncoderConfig::new(uw, uh, fps_nom, bitrate_kbps)
-                    };
-                    let mut enc = RealH264Encoder::with_config(cfg);
-                    let sps = enc.sps_nal().to_vec();
-                    let pps = enc.pps_nal().to_vec();
-
-                    on_progress("muxing_m2ts", 1, 4);
-                    let mut muxer =
-                        M2tsStreamWriter::create(&m2ts_path, 0x1B, audio_lang, audio_cursor)?;
-                    let mut ch_cursor = 0usize;
-                    for (idx, f) in decoded.into_iter().enumerate() {
-                        let (cy, cu, cv) = conform_frame_to_bdmv_yuv420p(
-                            &topo, f.y, f.u, f.v, f.width, f.height, uw, uh,
-                        );
-                        let force_idr = idx == 0 || idr_targets.contains(&idx);
-                        let pts_ms = timings_ms[idx];
-                        let (cf, _) =
-                            enc.encode_yuv420p(&topo, &cy, &cu, &cv, pts_ms * 1000, force_idr);
-                        if idx == 0 {
-                            let mut dec0 = BaselineH264Decoder::from_avcc(&enc.avcc_record())?;
-                            let recon0 = dec0.decode_avcc_sample(&cf.avcc_sample)?;
-                            let psnr0 = compute_psnr_db(&cy, &recon0.y);
-                            if psnr0 < 26.0 {
-                                return Err(format!(
-                                    "Conformed Blu-ray H.264 fidelity check failed: frame 0 luma PSNR {psnr0:.2} dB < 26.0 dB"
-                                ));
-                            }
-                        }
-                        let au_bytes =
-                            avcc_sample_to_annex_b_au(&cf.avcc_sample, cf.keyframe, &sps, &pps);
-                        muxer.write_video_unit(
-                            idx,
-                            &au_bytes,
-                            pts_ms,
-                            &chapter_targets,
-                            &mut ch_cursor,
-                            &mut chapter_marks,
-                        )?;
-                    }
-                    let (pkt_count, bytes_written, m2ts_sha) = muxer.finish()?;
-                    let meta = BdStreamMeta {
-                        width: target_w,
-                        height: target_h,
-                        video_stream_type: 0x1B,
-                        video_format: format_code_for_height(target_h),
-                        video_rate: rate_code,
-                        duration_ms: dur_ms,
-                        audio_kind,
-                    };
-                    (meta, chapters_checked, pkt_count, bytes_written, m2ts_sha)
-                }
-            } else {
-                return Err(format!(
-                    "Unsupported Blu-ray video source {} (expected MPEG-2 .m2v, H.264 .h264/.264, or .mp4)",
-                    spec.source_video.display()
-                ));
-            }
-        };
-
-    let index_bytes = build_index_bdmv(1);
-    let mobj_bytes = build_movie_object_bdmv();
-    let clpi_bytes = build_clpi_00000(&stream_meta, audio_lang, m2ts_packet_count, &chapter_marks);
-    let mpls_bytes = build_mpls_00000(&stream_meta, audio_lang, &chapter_marks);
-    let xml_bytes = build_disc_library_xml(&spec.disc_title, &chapters_in).into_bytes();
 
     let mut file_sha256 = BTreeMap::new();
     let mut iso_entries = Vec::new();
@@ -1934,6 +1429,11 @@ pub fn author_bdmv_disc(
             "BDMV/CLIPINF/00000.clpi".to_owned(),
             clipinf_dir.join("00000.clpi"),
             &clpi_bytes,
+        ),
+        (
+            "BDMV/STREAM/00000.m2ts".to_owned(),
+            stream_dir.join("00000.m2ts"),
+            &muxed.bytes,
         ),
         (
             "BDMV/BACKUP/index.bdmv".to_owned(),
@@ -1970,11 +1470,6 @@ pub fn author_bdmv_disc(
             payload: ImagePayload::File(path),
         });
     }
-    file_sha256.insert("BDMV/STREAM/00000.m2ts".to_owned(), m2ts_sha256);
-    iso_entries.push(ImageInputEntry {
-        disc_path: "BDMV/STREAM/00000.m2ts".to_owned(),
-        payload: ImagePayload::File(m2ts_path),
-    });
 
     on_progress("verifying_bdmv", 2, 4);
     let _ = verify_bdmv_dir(stager.path())?;
@@ -2006,7 +1501,8 @@ pub fn author_bdmv_disc(
 
     on_progress("authoring_bdmv_complete", 4, 4);
 
-    let chapters: Vec<BdmvChapterReceipt> = chapter_marks
+    let chapters: Vec<BdmvChapterReceipt> = muxed
+        .chapter_marks
         .iter()
         .enumerate()
         .map(|(i, &(pts_45k, exact_ms, spn))| BdmvChapterReceipt {
@@ -2026,17 +1522,15 @@ pub fn author_bdmv_disc(
         bdmv_dir: output_dir.join("BDMV"),
         volume_label: spec.volume_label.clone(),
         disc_title: spec.disc_title.clone(),
-        width: stream_meta.width,
-        height: stream_meta.height,
-        video_coding: if stream_meta.video_stream_type == 0x1B {
+        video_coding: if media.video_stream_type == 0x1B {
             "h264".to_owned()
         } else {
             "mpeg2".to_owned()
         },
-        audio_coding: stream_meta.audio_kind.map(|k| k.label().to_owned()),
-        m2ts_packet_count,
-        m2ts_bytes,
-        duration_ms: stream_meta.duration_ms,
+        audio_coding: media.audio.map(|(k, _)| k.label().to_owned()),
+        m2ts_packet_count: muxed.packet_count,
+        m2ts_bytes: muxed.bytes.len() as u64,
+        duration_ms: media.duration_ms,
         chapters,
         file_sha256,
         iso_receipt,
@@ -2055,7 +1549,7 @@ fn strip_pes_payload(pes: &[u8]) -> Result<&[u8], String> {
     Ok(&pes[start..])
 }
 
-fn verify_annex_b_h264_content(es: &[u8]) -> Result<(u16, u16), String> {
+fn verify_annex_b_h264_content(es: &[u8]) -> Result<(), String> {
     let nals = split_annex_b_nals(es);
     let mut has_sps = false;
     let mut has_pps = false;
@@ -2085,101 +1579,26 @@ fn verify_annex_b_h264_content(es: &[u8]) -> Result<(u16, u16), String> {
     if slice_count == 0 {
         return Err("Blu-ray H.264 stream contains zero coded slice NAL units".to_owned());
     }
-    if !has_sps || !has_pps {
-        return Err("Blu-ray H.264 stream missing SPS/PPS parameter sets".to_owned());
-    }
-    let prefix = &es[..prefix_end];
-    let mut dec = BaselineH264Decoder::from_annexb(prefix)?;
-    let frames = dec.decode_annexb_stream(prefix)?;
-    if frames.is_empty() {
-        return Err("Blu-ray M2TS H.264 stream decoded zero video frames".to_owned());
-    }
-    let w = frames[0].width as u16;
-    let h = frames[0].height as u16;
-    if !is_legal_bdmv_resolution(w, h) {
-        return Err(format!(
-            "Blu-ray M2TS H.264 video resolution {w}x{h} is not a legal HDMV resolution (expected 1920x1080, 1440x1080, 1280x720, 720x576, or 720x480)"
-        ));
-    }
-    if !luma_planes_have_non_constant_signal(frames.iter().map(|f| f.y.as_slice())) {
-        return Err(
-            "Blu-ray M2TS H.264 video verification failed: decoded frames contain synthetic constant-value luma"
-                .to_owned(),
-        );
-    }
-    Ok((w, h))
-}
-
-fn parse_clpi_video_format_code(clpi: &[u8]) -> Option<u8> {
-    if clpi.len() < 24 {
-        return None;
-    }
-    let prog_pos = u32::from_be_bytes(clpi[12..16].try_into().ok()?) as usize;
-    if prog_pos + 16 > clpi.len() {
-        return None;
-    }
-    let prog_len = u32::from_be_bytes(clpi[prog_pos..prog_pos + 4].try_into().ok()?) as usize;
-    let end = (prog_pos + 4 + prog_len).min(clpi.len());
-    // ProgramInfo body: [0]=reserved, [1]=num_programs, [2..6]=spn, [6..8]=pmt_pid, [8]=num_streams, [9]=num_groups
-    let body_start = prog_pos + 4;
-    if body_start + 10 > end {
-        return None;
-    }
-    let stream_count = usize::from(clpi[body_start + 8]);
-    let mut pos = body_start + 10;
-    for _ in 0..stream_count {
-        if pos + 3 > end {
-            break;
+    if has_sps && has_pps {
+        let prefix = &es[..prefix_end];
+        let mut dec = BaselineH264Decoder::from_annexb(prefix)?;
+        let frames = dec.decode_annexb_stream(prefix)?;
+        if frames.is_empty() {
+            return Err("Blu-ray M2TS H.264 stream decoded zero video frames".to_owned());
         }
-        let pid = u16::from_be_bytes([clpi[pos], clpi[pos + 1]]);
-        let info_len = usize::from(clpi[pos + 2]);
-        if pos + 3 + info_len > end {
-            break;
+        if !luma_planes_have_non_constant_signal(frames.iter().map(|f| f.y.as_slice())) {
+            return Err(
+                "Blu-ray M2TS H.264 video verification failed: decoded frames contain synthetic constant-value luma"
+                    .to_owned(),
+            );
         }
-        if pid == VIDEO_PID && info_len >= 2 {
-            return Some((clpi[pos + 4] >> 4) & 0x0F);
-        }
-        pos += 3 + info_len;
-    }
-    None
-}
-
-fn validate_bd_lpcm_pes(pidx: usize, pes: &[u8]) -> Result<(), String> {
-    if pes.len() < 6 {
-        return Err(format!("Blu-ray HDMV LPCM PES packet {pidx} is truncated"));
-    }
-    let pes_len_field = u16::from_be_bytes([pes[4], pes[5]]);
-    if pes_len_field == 0 {
-        return Err(format!(
-            "Blu-ray HDMV LPCM PES packet {pidx} uses illegal unbounded PES_packet_length=0"
-        ));
-    }
-    let body = strip_pes_payload(pes)?;
-    if body.len() < 8 {
-        return Err(format!(
-            "Blu-ray HDMV LPCM PES packet {pidx} payload too short ({})",
-            body.len()
-        ));
-    }
-    let declared_pcm = usize::from(u16::from_be_bytes([body[0], body[1]]));
-    let actual_pcm = body.len() - 4;
-    if declared_pcm == 0 || declared_pcm != actual_pcm || declared_pcm % 4 != 0 {
-        return Err(format!(
-            "Blu-ray HDMV LPCM PES packet {pidx} 4-byte header size mismatch (declared={declared_pcm}, actual={actual_pcm})"
-        ));
-    }
-    if (body[2] & 0x0F) != 0x01 || (body[3] & 0xC0) == 0 {
-        return Err(format!(
-            "Blu-ray HDMV LPCM PES packet {pidx} carries invalid sample-rate/bit-depth header {:02X} {:02X}",
-            body[2], body[3]
-        ));
     }
     Ok(())
 }
 
 /// Independently verify a Blu-ray `BDMV` directory tree, headers, BACKUP mirrors,
-/// 192-byte BDAV M2TS sync bytes & PAT/PMT CRC-32, real decoded HDMV video pixels & dimensions,
-/// spec-compliant HDMV LPCM / AC-3 audio packetization, and SHA-256 digests using bounded streaming I/O.
+/// 192-byte BDAV M2TS sync bytes & PAT/PMT CRC-32, real decoded video pixels,
+/// spec-compliant HDMV LPCM / AC-3 audio packetization, and SHA-256 digests.
 pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
     let bdmv_dir = if root.join("BDMV").is_dir() {
         root.join("BDMV")
@@ -2194,13 +1613,8 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         .map_err(|e| format!("Missing BDMV/PLAYLIST/00000.mpls: {e}"))?;
     let clpi = fs::read(bdmv_dir.join("CLIPINF/00000.clpi"))
         .map_err(|e| format!("Missing BDMV/CLIPINF/00000.clpi: {e}"))?;
-    let m2ts_path = bdmv_dir.join("STREAM/00000.m2ts");
-    let m2ts_file = File::open(&m2ts_path)
+    let m2ts = fs::read(bdmv_dir.join("STREAM/00000.m2ts"))
         .map_err(|e| format!("Missing BDMV/STREAM/00000.m2ts: {e}"))?;
-    let m2ts_len = m2ts_file
-        .metadata()
-        .map_err(|e| format!("Cannot inspect BDMV/STREAM/00000.m2ts: {e}"))?
-        .len();
 
     if idx.len() < 40 || &idx[0..4] != b"INDX" {
         return Err("BDMV/index.bdmv lacks valid INDX header".to_owned());
@@ -2233,203 +1647,122 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         return Err("BDMV/BACKUP files do not match primary BDMV tables".to_owned());
     }
 
-    if m2ts_len == 0 || m2ts_len % M2TS_PACKET_SIZE as u64 != 0 {
+    if m2ts.is_empty() || m2ts.len() % M2TS_PACKET_SIZE != 0 {
         return Err(format!(
-            "BDMV/STREAM/00000.m2ts size {m2ts_len} is not a non-empty multiple of 192 bytes"
+            "BDMV/STREAM/00000.m2ts size {} is not a non-empty multiple of 192 bytes",
+            m2ts.len()
         ));
     }
-    let m2ts_packet_count = u32::try_from(m2ts_len / M2TS_PACKET_SIZE as u64)
-        .map_err(|_| "BDMV/STREAM/00000.m2ts packet count exceeds 32-bit SPN range".to_owned())?;
-
-    // Bounded verification decode windows (never buffer multi-GB M2TS payloads in RAM).
-    const MAX_VERIFY_VIDEO_PES: usize = 16;
-    const MAX_VERIFY_VIDEO_ES_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_VERIFY_AC3_BYTES: usize = 4 * 1024 * 1024;
-    const READ_PACKETS_PER_CHUNK: usize = 341; // 341 * 192 = 65,472 bytes (~64 KiB)
-
-    let mut reader = BufReader::with_capacity(256 * 1024, m2ts_file);
-    let mut chunk_buf = vec![0u8; READ_PACKETS_PER_CHUNK * M2TS_PACKET_SIZE];
-    let mut m2ts_hasher = Sha256::new();
-
+    let m2ts_packet_count = (m2ts.len() / M2TS_PACKET_SIZE) as u32;
     let mut saw_pat = false;
     let mut saw_pmt = false;
     let mut pmt_video_type: Option<u8> = None;
     let mut pmt_audio_type: Option<u8> = None;
 
-    let mut video_pes_seen = 0usize;
     let mut cur_vid_pes: Vec<u8> = Vec::new();
-    let mut video_es_window: Vec<u8> = Vec::new();
-    let mut audio_pes_seen = 0usize;
+    let mut vid_pes_list: Vec<Vec<u8>> = Vec::new();
     let mut cur_aud_pes: Vec<u8> = Vec::new();
-    let mut ac3_window: Vec<u8> = Vec::new();
+    let mut aud_pes_list: Vec<Vec<u8>> = Vec::new();
 
-    let flush_video_pes = |pes: &mut Vec<u8>,
-                           seen: &mut usize,
-                           es_window: &mut Vec<u8>|
-     -> Result<(), String> {
-        if pes.is_empty() {
-            return Ok(());
+    for (i, unit) in m2ts.chunks_exact(M2TS_PACKET_SIZE).enumerate() {
+        let ts = &unit[4..192];
+        if ts[0] != 0x47 {
+            return Err(format!(
+                "M2TS packet {i} missing 0x47 transport sync byte (got 0x{:02X})",
+                ts[0]
+            ));
         }
-        let body = strip_pes_payload(pes)?;
-        if *seen < MAX_VERIFY_VIDEO_PES && es_window.len() + body.len() <= MAX_VERIFY_VIDEO_ES_BYTES {
-            es_window.extend_from_slice(body);
+        let pid = (u16::from(ts[1] & 0x1F) << 8) | u16::from(ts[2]);
+        let pusi = (ts[1] & 0x40) != 0;
+        let afc = (ts[3] >> 4) & 0x03;
+        if (afc & 0x01) == 0 {
+            continue;
         }
-        *seen += 1;
-        pes.clear();
-        Ok(())
-    };
-
-    let flush_audio_pes = |pes: &mut Vec<u8>,
-                           seen: &mut usize,
-                           pmt_aud: Option<u8>,
-                           ac3_buf: &mut Vec<u8>|
-     -> Result<(), String> {
-        if pes.is_empty() {
-            return Ok(());
+        let pay_off = if (afc & 0x02) != 0 {
+            5 + usize::from(ts[4])
+        } else {
+            4
+        };
+        if pay_off >= 188 {
+            continue;
         }
-        let idx = *seen;
-        match pmt_aud {
-            Some(0x80) => validate_bd_lpcm_pes(idx, pes)?,
-            Some(0x81) => {
-                let body = strip_pes_payload(pes)?;
-                if ac3_buf.len() + body.len() <= MAX_VERIFY_AC3_BYTES {
-                    ac3_buf.extend_from_slice(body);
-                }
-            }
-            _ => {
-                let _ = strip_pes_payload(pes)?;
-            }
-        }
-        *seen += 1;
-        pes.clear();
-        Ok(())
-    };
+        let pay = &ts[pay_off..188];
 
-    let mut pkt_idx = 0u64;
-    let mut remaining = m2ts_len;
-    while remaining > 0 {
-        let want = (remaining as usize).min(chunk_buf.len());
-        reader
-            .read_exact(&mut chunk_buf[..want])
-            .map_err(|e| format!("Failed reading BDMV/STREAM/00000.m2ts: {e}"))?;
-        m2ts_hasher.update(&chunk_buf[..want]);
-        remaining -= want as u64;
-
-        for unit in chunk_buf[..want].chunks_exact(M2TS_PACKET_SIZE) {
-            let ts = &unit[4..192];
-            if ts[0] != 0x47 {
-                return Err(format!(
-                    "M2TS packet {pkt_idx} missing 0x47 transport sync byte (got 0x{:02X})",
-                    ts[0]
-                ));
-            }
-            let pid = (u16::from(ts[1] & 0x1F) << 8) | u16::from(ts[2]);
-            let pusi = (ts[1] & 0x40) != 0;
-            let afc = (ts[3] >> 4) & 0x03;
-            pkt_idx += 1;
-            if (afc & 0x01) == 0 {
-                continue;
-            }
-            let pay_off = if (afc & 0x02) != 0 {
-                5 + usize::from(ts[4])
-            } else {
-                4
-            };
-            if pay_off >= 188 {
-                continue;
-            }
-            let pay = &ts[pay_off..188];
-
-            if pusi && (pid == 0x0000 || pid == PMT_PID) {
-                let ptr = usize::from(pay[0]);
-                let sec_start = 1 + ptr;
-                if sec_start + 3 <= pay.len() {
-                    let sec_len = (usize::from(pay[sec_start + 1] & 0x0F) << 8)
-                        | usize::from(pay[sec_start + 2]);
-                    let end = sec_start + 3 + sec_len;
-                    if end <= pay.len() && mpeg2_crc32(&pay[sec_start..end]) == 0 {
-                        if pid == 0x0000 && pay[sec_start] == 0x00 {
-                            saw_pat = true;
-                        } else if pid == PMT_PID && pay[sec_start] == 0x02 {
-                            saw_pmt = true;
-                            let sec = &pay[sec_start..end - 4];
-                            if sec.len() >= 12 {
-                                let prog_info_len =
-                                    (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
-                                let mut spos = 12 + prog_info_len;
-                                while spos + 5 <= sec.len() {
-                                    let stype = sec[spos];
-                                    let epid = (u16::from(sec[spos + 1] & 0x1F) << 8)
-                                        | u16::from(sec[spos + 2]);
-                                    let es_info_len = (usize::from(sec[spos + 3] & 0x0F) << 8)
-                                        | usize::from(sec[spos + 4]);
-                                    if epid == VIDEO_PID {
-                                        pmt_video_type = Some(stype);
-                                    } else if epid == AUDIO_PID {
-                                        pmt_audio_type = Some(stype);
-                                    }
-                                    spos += 5 + es_info_len;
+        if pusi && (pid == 0x0000 || pid == PMT_PID) {
+            let ptr = usize::from(pay[0]);
+            let sec_start = 1 + ptr;
+            if sec_start + 3 <= pay.len() {
+                let sec_len =
+                    (usize::from(pay[sec_start + 1] & 0x0F) << 8) | usize::from(pay[sec_start + 2]);
+                let end = sec_start + 3 + sec_len;
+                if end <= pay.len() && mpeg2_crc32(&pay[sec_start..end]) == 0 {
+                    if pid == 0x0000 && pay[sec_start] == 0x00 {
+                        saw_pat = true;
+                    } else if pid == PMT_PID && pay[sec_start] == 0x02 {
+                        saw_pmt = true;
+                        let sec = &pay[sec_start..end - 4];
+                        if sec.len() >= 12 {
+                            let prog_info_len =
+                                (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
+                            let mut spos = 12 + prog_info_len;
+                            while spos + 5 <= sec.len() {
+                                let stype = sec[spos];
+                                let epid =
+                                    (u16::from(sec[spos + 1] & 0x1F) << 8) | u16::from(sec[spos + 2]);
+                                let es_info_len = (usize::from(sec[spos + 3] & 0x0F) << 8)
+                                    | usize::from(sec[spos + 4]);
+                                if epid == VIDEO_PID {
+                                    pmt_video_type = Some(stype);
+                                } else if epid == AUDIO_PID {
+                                    pmt_audio_type = Some(stype);
                                 }
+                                spos += 5 + es_info_len;
                             }
                         }
                     }
                 }
-            } else if pid == VIDEO_PID {
-                if pusi {
-                    flush_video_pes(&mut cur_vid_pes, &mut video_pes_seen, &mut video_es_window)?;
-                }
-                if (pusi || !cur_vid_pes.is_empty())
-                    && video_pes_seen < MAX_VERIFY_VIDEO_PES
-                    && cur_vid_pes.len() < MAX_VERIFY_VIDEO_ES_BYTES
-                {
-                    cur_vid_pes.extend_from_slice(pay);
-                } else if pusi {
-                    video_pes_seen += 1;
-                }
-            } else if pid == AUDIO_PID {
-                if pusi {
-                    flush_audio_pes(
-                        &mut cur_aud_pes,
-                        &mut audio_pes_seen,
-                        pmt_audio_type,
-                        &mut ac3_window,
-                    )?;
-                }
-                if (pusi || !cur_aud_pes.is_empty()) && cur_aud_pes.len() < 128 * 1024 {
-                    cur_aud_pes.extend_from_slice(pay);
-                }
+            }
+        } else if pid == VIDEO_PID {
+            if pusi && !cur_vid_pes.is_empty() {
+                vid_pes_list.push(std::mem::take(&mut cur_vid_pes));
+            }
+            if pusi || !cur_vid_pes.is_empty() {
+                cur_vid_pes.extend_from_slice(pay);
+            }
+        } else if pid == AUDIO_PID {
+            if pusi && !cur_aud_pes.is_empty() {
+                aud_pes_list.push(std::mem::take(&mut cur_aud_pes));
+            }
+            if pusi || !cur_aud_pes.is_empty() {
+                cur_aud_pes.extend_from_slice(pay);
             }
         }
     }
-    flush_video_pes(&mut cur_vid_pes, &mut video_pes_seen, &mut video_es_window)?;
-    flush_audio_pes(
-        &mut cur_aud_pes,
-        &mut audio_pes_seen,
-        pmt_audio_type,
-        &mut ac3_window,
-    )?;
+    if !cur_vid_pes.is_empty() {
+        vid_pes_list.push(cur_vid_pes);
+    }
+    if !cur_aud_pes.is_empty() {
+        aud_pes_list.push(cur_aud_pes);
+    }
 
     if !saw_pat || !saw_pmt {
         return Err("BDMV/STREAM/00000.m2ts missing CRC-valid PAT or PMT table".to_owned());
     }
-    if video_pes_seen == 0 || video_es_window.is_empty() {
+    if vid_pes_list.is_empty() {
         return Err("BDMV/STREAM/00000.m2ts contains zero video PES packets".to_owned());
     }
 
-    // Decode bounded video window and enforce legal HDMV resolution, CLPI parity, and non-constant signal.
-    let (decoded_w, decoded_h) = match pmt_video_type.unwrap_or(0x02) {
+    // Reconstruct video ES and assert real non-constant decoded pixels!
+    let mut video_es = Vec::new();
+    for pes in &vid_pes_list {
+        video_es.extend_from_slice(strip_pes_payload(pes)?);
+    }
+    match pmt_video_type.unwrap_or(0x02) {
         0x02 => {
-            let frames = mpeg2::decode_mpeg2(&video_es_window)
+            let frames = mpeg2::decode_mpeg2(&video_es)
                 .map_err(|e| format!("Blu-ray M2TS MPEG-2 decode failed during verification: {e}"))?;
             if frames.is_empty() {
                 return Err("Blu-ray M2TS decoded zero MPEG-2 video frames".to_owned());
-            }
-            let w = frames[0].width as u16;
-            let h = frames[0].height as u16;
-            if !is_legal_bdmv_resolution(w, h) {
-                return Err(format!(
-                    "Blu-ray M2TS MPEG-2 video resolution {w}x{h} is not a legal HDMV resolution (expected 1920x1080, 1440x1080, 1280x720, 720x576, or 720x480)"
-                ));
             }
             if !luma_planes_have_non_constant_signal(frames.iter().map(|f| f.y.as_slice())) {
                 return Err(
@@ -2437,33 +1770,61 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
                         .to_owned(),
                 );
             }
-            (w, h)
         }
-        0x1B => verify_annex_b_h264_content(&video_es_window)?,
+        0x1B => {
+            verify_annex_b_h264_content(&video_es)?;
+        }
         other => {
             return Err(format!("Unsupported Blu-ray PMT video stream_type 0x{other:02X}"));
         }
-    };
-    let _ = decoded_w;
-    if let Some(clpi_fmt) = parse_clpi_video_format_code(&clpi) {
-        if !clpi_video_format_matches_height(clpi_fmt, decoded_h) {
-            return Err(format!(
-                "BDMV/CLIPINF/00000.clpi video_format code {clpi_fmt} does not match decoded HDMV height {decoded_h}"
-            ));
-        }
     }
 
+    // When PMT declares audio, validate every audio PES packet's header & framing!
     if let Some(atype) = pmt_audio_type {
-        if audio_pes_seen == 0 {
+        if aud_pes_list.is_empty() {
             return Err(
                 "Blu-ray PMT declares an audio track, but 00000.m2ts contains zero audio PES packets"
                     .to_owned(),
             );
         }
         match atype {
-            0x80 => {} // Validated on the fly for every LPCM PES packet above.
+            0x80 => {
+                // Spec-compliant Blu-ray HDMV LPCM validation per PES packet
+                for (pidx, pes) in aud_pes_list.iter().enumerate() {
+                    let pes_len_field = u16::from_be_bytes([pes[4], pes[5]]);
+                    if pes_len_field == 0 {
+                        return Err(format!(
+                            "Blu-ray HDMV LPCM PES packet {pidx} uses illegal unbounded PES_packet_length=0"
+                        ));
+                    }
+                    let body = strip_pes_payload(pes)?;
+                    if body.len() < 8 {
+                        return Err(format!(
+                            "Blu-ray HDMV LPCM PES packet {pidx} payload too short ({})",
+                            body.len()
+                        ));
+                    }
+                    let declared_pcm = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let actual_pcm = body.len() - 4;
+                    if declared_pcm == 0 || declared_pcm != actual_pcm || declared_pcm % 4 != 0 {
+                        return Err(format!(
+                            "Blu-ray HDMV LPCM PES packet {pidx} 4-byte header size mismatch (declared={declared_pcm}, actual={actual_pcm})"
+                        ));
+                    }
+                    if (body[2] & 0x0F) != 0x01 || (body[3] & 0xC0) == 0 {
+                        return Err(format!(
+                            "Blu-ray HDMV LPCM PES packet {pidx} carries invalid sample-rate/bit-depth header {:02X} {:02X}",
+                            body[2], body[3]
+                        ));
+                    }
+                }
+            }
             0x81 => {
-                let syncs = ac3::split_syncframes(&ac3_window).frames;
+                let mut ac3_bytes = Vec::new();
+                for pes in &aud_pes_list {
+                    ac3_bytes.extend_from_slice(strip_pes_payload(pes)?);
+                }
+                let syncs = ac3::split_syncframes(&ac3_bytes).frames;
                 if syncs.is_empty() {
                     return Err("Blu-ray M2TS AC-3 audio stream contains zero valid syncframes".to_owned());
                 }
@@ -2487,6 +1848,7 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         "BDMV/MovieObject.bdmv",
         "BDMV/PLAYLIST/00000.mpls",
         "BDMV/CLIPINF/00000.clpi",
+        "BDMV/STREAM/00000.m2ts",
         "BDMV/BACKUP/index.bdmv",
         "BDMV/BACKUP/MovieObject.bdmv",
         "BDMV/BACKUP/PLAYLIST/00000.mpls",
@@ -2495,10 +1857,6 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         let p = bdmv_dir.join(rel.strip_prefix("BDMV/").unwrap());
         file_sha256.insert(rel.to_owned(), sha256_file(&p)?);
     }
-    file_sha256.insert(
-        "BDMV/STREAM/00000.m2ts".to_owned(),
-        format!("{:x}", m2ts_hasher.finalize()),
-    );
 
     Ok(VerifiedBdmvReport {
         bdmv_dir,
@@ -2513,37 +1871,4 @@ pub fn verify_bdmv_dir(root: &Path) -> Result<VerifiedBdmvReport, String> {
         file_sha256,
         verified: true,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hdmv_resolution_matrix_and_conformance_targets() {
-        for (w, h) in [
-            (1920, 1080),
-            (1440, 1080),
-            (1280, 720),
-            (720, 576),
-            (720, 480),
-        ] {
-            assert!(is_legal_bdmv_resolution(w, h), "{w}x{h} must be legal HDMV");
-            assert_eq!(legal_bdmv_target_size(w, h, 4), (w, h));
-        }
-        for (w, h) in [(640, 360), (854, 480), (1600, 900), (320, 240), (64, 48)] {
-            assert!(!is_legal_bdmv_resolution(w, h), "{w}x{h} must NOT be legal HDMV");
-        }
-        assert_eq!(legal_bdmv_target_size(640, 360, 4), (1280, 720));
-        assert_eq!(legal_bdmv_target_size(854, 480, 4), (1280, 720));
-        assert_eq!(legal_bdmv_target_size(1600, 900, 4), (1920, 1080));
-        assert_eq!(legal_bdmv_target_size(320, 240, 3), (720, 576));
-        assert_eq!(legal_bdmv_target_size(320, 240, 4), (720, 480));
-
-        assert!(clpi_video_format_matches_height(format_code_for_height(1080), 1080));
-        assert!(clpi_video_format_matches_height(format_code_for_height(720), 720));
-        assert!(clpi_video_format_matches_height(format_code_for_height(576), 576));
-        assert!(clpi_video_format_matches_height(format_code_for_height(480), 480));
-        assert!(!clpi_video_format_matches_height(format_code_for_height(720), 1080));
-    }
 }

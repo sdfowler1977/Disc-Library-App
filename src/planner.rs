@@ -1062,22 +1062,17 @@ fn quiet_tail(job: &Path, seconds: f64) -> bool {
     };
     crate::media_pipeline::ac3::tail_silent(&bytes, seconds)
 }
-/// Limited-range ITU-R BT.601/BT.709 black sits at Y = 16; allow 8 levels of
-/// H.264 quantization headroom on black fade-out frames (matching `exit_matches`).
-const STUDIO_BLACK_LUMA_MAX: u8 = 24;
-
 fn silent_fade(quiet: bool, luma: &[u8]) -> bool {
     const SIZE: usize = 64 * 36;
     // At least half a second at 48 kHz and one channel. Inspect every
-    // channel, including center dialogue. Allow limited-range black (Y = 16)
-    // plus low-level decoder/quantization noise.
+    // channel, including center dialogue. Allow only low-level decoder noise.
     quiet
         && luma.len() >= SIZE * 2
         && luma.len() % SIZE == 0
         && luma
             .chunks_exact(SIZE)
-            .all(|f| f.iter().map(|&v| v as usize).sum::<usize>() <= SIZE * usize::from(STUDIO_BLACK_LUMA_MAX))
-        && luma[luma.len() - SIZE..].iter().all(|&v| v <= STUDIO_BLACK_LUMA_MAX)
+            .all(|f| f.iter().map(|&v| v as usize).sum::<usize>() <= SIZE * 12)
+        && luma[luma.len() - SIZE..].iter().all(|&v| v <= 12)
 }
 // For a longer lead-out, require the entire excess to be black. Include a
 // frame before the boundary and reject short reads even at the lowest DVD fps.
@@ -1086,7 +1081,7 @@ fn verified_tail(quiet: bool, luma: &[u8], gap_ms: u64) -> bool {
         return false;
     }
     gap_ms <= 250 || (luma.len() / (64 * 36) >= (gap_ms * 24).div_ceil(1001) as usize
-        && luma.iter().all(|&v| v <= STUDIO_BLACK_LUMA_MAX))
+        && luma.iter().all(|&v| v <= 12))
 }
 
 // -sseof measures from the longest stream. If audio runs longer,
@@ -1121,13 +1116,7 @@ fn ending(job: &Path, video: u64, audio: u64, cadence:Cadence, fixed_clock:bool)
         // lead-out is judged on the bytes the delivery file is made of.
         let quiet=quiet_tail(job,0.7);
         let luma=crate::media_pipeline::analysis::gray_tail(&job.join("encoded.mp4"),32,64,36)?;
-        const FRAME_BYTES: usize = 64 * 36;
-        // Slice to the trailing frames that actually cover the gap (+ 1 boundary
-        // frame, min 2) instead of demanding 32 frames (1.33 s) of black for a
-        // 114 ms fade-out or 2-frame silent black exit cell.
-        let needed_frames = ((gap * 24).div_ceil(1001) as usize + 1).clamp(2, 32);
-        let tail_luma = &luma[luma.len().saturating_sub(needed_frames * FRAME_BYTES)..];
-        if quiet && (verified_tail(quiet, tail_luma, gap) || (short_silent_audio && silent_fade(quiet, tail_luma))) {
+        if quiet && (verified_tail(quiet,&luma,gap) || (short_silent_audio && silent_fade(quiet,&luma))) {
             return Ok(true);
         }
         if video>audio && fixed_clock {
@@ -1152,30 +1141,16 @@ fn verified_leader(job:&Path,leader:Option<(u64,u64)>,duration:u64,audio_ms:u64)
     if pictures==0 || pictures>62 || ms==0 || ms>2035 || duration.saturating_sub(audio_ms)+75<ms {
         return Ok(0);
     }
-    let log=fs::read_to_string(job.join("reader.log")).unwrap_or_default();
-    let vlc_confirmed = log
-        .split_once("adding a new sout input for `a52")
-        .is_some_and(|(before, _)| before.matches("DVDNAV_CELL_CHANGE").count() >= 2);
-    let pts_confirmed = if vlc_confirmed {
-        true
-    } else if let Ok(idx) = read(&job.join("selection.json")) {
-        crate::playback::reader_audio(&idx)
-            .and_then(|id| u8::try_from(id & 255).ok())
-            .and_then(|pid| crate::media_pipeline::ps::measure_av_sync(&job.join("feature.mpg"), pid).ok())
-            .is_some_and(|rep| rep.initial_offset_ms > 0 && (rep.initial_offset_ms as u64).abs_diff(ms) <= 96)
-    } else {
-        false
-    };
-    if !pts_confirmed {
-        return Ok(0);
-    }
+    let log=fs::read_to_string(job.join("reader.log")).msg()?;
+    let before_audio=log.split_once("adding a new sout input for `a52").map(|x|x.0).unwrap_or("");
+    if before_audio.matches("DVDNAV_CELL_CHANGE").count()<2{return Ok(0)}
     // The leader is read in process, so the opening pictures are judged on
     // the bytes that sit on the disc.
     let black=match crate::media_pipeline::analysis::program_gray(&job.join("feature.mpg"),0,pictures as usize,64,36) {
         Ok(bytes)=>bytes,
         Err(_)=>return Ok(0),
     };
-    Ok(if black.len()==pictures as usize*64*36 && black.iter().all(|&v|v<=STUDIO_BLACK_LUMA_MAX){ms}else{0})
+    Ok(if black.len()==pictures as usize*64*36 && black.iter().all(|&v|v<=12){ms}else{0})
 }
 pub fn verify(job: &Path, name: &str) -> R<String> {
     let job = std::path::absolute(job).msg()?;
@@ -1213,87 +1188,9 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     if report["frame_rate"] != cadence.timing().1 {
         return Err("Frame cadence changed".into());
     }
-    let feature_mpg = job.join("feature.mpg");
-    let episode_mode = episode_cut(&idx) && !job.join("sectors.json").exists();
-    let primary_audio_pid = crate::playback::reader_audio(&idx)
-        .and_then(|x| u8::try_from(x & 255).ok());
-    // Inspect true 90 kHz MPEG-2 A/V PTS alignment across every cell/VOBID of
-    // the verified complete disc read. When initial lead/pre-roll, mid-movie
-    // cell/VOBID audio gaps, or cell-splice overlaps exist, repair them
-    // automatically with bit-exact matching silent AC-3 frames so audio can
-    // never drift out of sync or waste a finished encode.
-    let mut synced_primary = if !episode_mode && feature_mpg.is_file() {
-        primary_audio_pid.and_then(|pid| {
-            crate::media_pipeline::ps::extract_synced_ac3_stream(
-                &feature_mpg,
-                pid,
-                Some(duration),
-                false,
-            )
-            .ok()
-        })
-    } else {
-        None
-    };
-
-    let mut av_sync_report = synced_primary
-        .as_ref()
-        .map(|s| s.report.clone())
-        .unwrap_or_default();
-    let mut use_synced_primary = synced_primary
-        .as_ref()
-        .is_some_and(|s| s.report.modified);
-    let mut effective_audio_ms = if use_synced_primary {
-        av_sync_report.synced_audio_ms
-    } else {
-        audio_ms
-    };
-    let delay = if use_synced_primary {
-        // Initial A/V lead is already framed with silent AC-3 samples for
-        // universal hardware/TV/Plex/VLC sync without relying on MP4 elst.
-        0
-    } else {
-        verified_leader(&job, leader, duration, audio_ms)?
-    };
-
-    let postroll = match ending(
-        &job,
-        duration,
-        effective_audio_ms + delay,
-        cadence,
-        timing.is_empty() && delay == 0,
-    ) {
-        Ok(flag) => flag,
-        Err(original_err) => {
-            // The disc read is already proven complete (0 skipped sectors,
-            // exact frame count, verified chapters, CRC-checked AC-3). If a
-            // clean trailing end-of-credits or exit-cell shortfall (≤ 3 s) or
-            // quiet overhang (≤ 1.5 s) remains, align the trailing tail with
-            // silent AC-3 frames instead of aborting a completed render.
-            if let Some(synced) = synced_primary.as_mut() {
-                crate::media_pipeline::ps::align_synced_ac3_tail(synced, duration);
-                av_sync_report = synced.report.clone();
-                if synced.report.modified && duration.abs_diff(synced.report.synced_audio_ms) <= 100
-                {
-                    use_synced_primary = true;
-                    effective_audio_ms = synced.report.synced_audio_ms;
-                    true
-                } else {
-                    return Err(format!(
-                        "{original_err} (PTS sync measured: video {} ms, raw audio {} ms, synced {} ms, initial offset {} ms, mid-gaps bridged {} ms)",
-                        duration,
-                        av_sync_report.raw_audio_ms,
-                        av_sync_report.synced_audio_ms,
-                        av_sync_report.initial_offset_ms,
-                        av_sync_report.mid_gaps_bridged_ms
-                    ));
-                }
-            } else {
-                return Err(original_err);
-            }
-        }
-    };
-    if postroll || !timing.is_empty() || use_synced_primary {
+    let delay=verified_leader(&job,leader,duration,audio_ms)?;
+    let postroll = ending(&job, duration, audio_ms+delay, cadence,timing.is_empty() && delay==0)?;
+    if postroll || !timing.is_empty() {
         crate::playback::check_reader(&job)?;
         if damaged_source(&job) {
             return Err("Damaged DVD picture or sound".into());
@@ -1303,30 +1200,17 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     if name.is_empty() {
         return Err("Missing title".into());
     }
-    let synced_path = job.join("synced.ac3");
-    if use_synced_primary {
-        if let Some(synced) = synced_primary.as_ref() {
-            fs::write(&synced_path, &synced.bytes).msg()?;
-        }
-    }
     // Extract any alternate DVD audio tracks preserved in feature.mpg so the
     // final MP4 keeps all selectable tracks with verified English first & default.
-    // Apply the same 90 kHz PTS sync to alternate tracks so every language stays
-    // locked to the picture across VOBID transitions and opening leaders.
-    let align_alt_tail = av_sync_report.trailing_padded_ms > 0 || av_sync_report.trailing_trimmed_ms > 0;
     let mut alt_files: Vec<(PathBuf, &'static str, String)> = Vec::new();
-    if idx["multi_audio"] == true && feature_mpg.is_file() {
+    if idx["multi_audio"] == true && job.join("feature.mpg").is_file() {
         for (stream_id, lang, label) in crate::playback::alternate_tracks(&idx) {
-            let bytes = crate::media_pipeline::ps::extract_synced_ac3_stream(
-                &feature_mpg,
+            // The other tracks are taken out of the program stream in
+            // process, so the frames keep the bytes they have on the disc.
+            let bytes = crate::media_pipeline::ps::extract_audio_stream(
+                &job.join("feature.mpg"),
                 stream_id as u8,
-                Some(duration),
-                align_alt_tail,
             )
-            .map(|s| s.bytes)
-            .or_else(|_| {
-                crate::media_pipeline::ps::extract_audio_stream(&feature_mpg, stream_id as u8)
-            })
             .unwrap_or_default();
             if bytes.is_empty() {
                 continue;
@@ -1337,15 +1221,9 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
         }
     }
     // The sound each track must hold once it is in the delivery file.
-    let primary_audio_file = if use_synced_primary {
-        synced_path.as_path()
-    } else {
-        // Keep reading original.ac3 when bit-exact disc stream is untouched.
-        &job.join("original.ac3")
-    };
-    let primary_delivered_digest =
-        crate::media_pipeline::analysis::ac3_digest(&fs::read(primary_audio_file).msg()?);
-    let mut expected = vec![primary_delivered_digest.clone()];
+    let mut expected = vec![crate::media_pipeline::analysis::ac3_digest(
+        &fs::read(job.join("original.ac3")).msg()?,
+    )];
     for (path, _, _) in &alt_files {
         expected.push(crate::media_pipeline::analysis::ac3_digest(
             &fs::read(path).msg()?,
@@ -1366,19 +1244,10 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     let encoded = job.join("encoded.mp4");
     let original = job.join("original.ac3");
     let delivery = job.join("verified.mp4");
-    // The sound of the disc is placed beside the picture. When PTS sync
-    // repaired initial lead, mid-movie VOBID gaps, or trailing silence, replace
-    // the unsynced track inside encoded.mp4 with the synced AC-3 stream without
-    // re-encoding a single video frame.
+    // The sound of the disc is placed beside the picture. A cut title keeps
+    // its sound in its own file, so it is placed here.
     let mut tracks: Vec<crate::media_pipeline::mux::AudioTrack> = Vec::new();
-    let replace_sound = use_synced_primary;
-    if replace_sound {
-        tracks.push(crate::media_pipeline::mux::AudioTrack {
-            name: "Original Dolby Digital",
-            language,
-            path: &synced_path,
-        });
-    } else if !crate::media_pipeline::mux::carries_sound(&encoded) {
+    if !crate::media_pipeline::mux::carries_sound(&encoded) {
         tracks.push(crate::media_pipeline::mux::AudioTrack {
             name: "Original Dolby Digital",
             language,
@@ -1455,12 +1324,9 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
         audio_name: "Original Dolby Digital",
         audio_language: language,
         timing: timing.clone(),
-        replace_sound,
+        replace_sound: false,
     };
     let muxed = crate::media_pipeline::mux::mux_delivery(&request);
-    if use_synced_primary {
-        let _ = fs::remove_file(&synced_path);
-    }
     for (path, _, _) in &alt_files {
         let _ = fs::remove_file(path);
     }
@@ -1492,31 +1358,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     if delivered != expected {
         return Err("The original Dolby track did not match".into());
     }
-    let proof = json!({
-        "encoder": report["encoder"],
-        "codec": report["codec"],
-        "name": name,
-        "field_timing": !timing.is_empty(),
-        "video_ms": duration,
-        "audio_ms": effective_audio_ms,
-        "raw_audio_ms": audio_ms,
-        "audio_delay_ms": delay,
-        "av_sync_repaired": use_synced_primary,
-        "av_initial_offset_ms": av_sync_report.initial_offset_ms,
-        "av_mid_gaps_bridged_ms": av_sync_report.mid_gaps_bridged_ms,
-        "av_overlaps_dropped_ms": av_sync_report.overlaps_dropped_ms,
-        "av_tail_padded_ms": av_sync_report.trailing_padded_ms,
-        "av_tail_trimmed_ms": av_sync_report.trailing_trimmed_ms,
-        "silent_postroll_ms": if postroll { duration.saturating_sub(effective_audio_ms + delay) } else { 0 },
-        "silent_audio_tail_ms": if postroll { (effective_audio_ms + delay).saturating_sub(duration) } else { 0 },
-        "frames": frames,
-        "chapters": count,
-        "subtitles": subtitle_count,
-        "audio_hash": hash.trim(),
-        "delivered_audio_hash": primary_delivered_digest,
-        "bytes": job.join("verified.mp4").metadata().msg()?.len(),
-        "queen": q
-    });
+    let proof = json!({"encoder":report["encoder"],"codec":report["codec"],"name":name,"field_timing":!timing.is_empty(),"video_ms":duration,"audio_ms":audio_ms,"audio_delay_ms":delay,"silent_postroll_ms":if postroll{duration.saturating_sub(audio_ms+delay)}else{0},"silent_audio_tail_ms":if postroll{(audio_ms+delay).saturating_sub(duration)}else{0},"frames":frames,"chapters":count,"subtitles":subtitle_count,"audio_hash":hash.trim(),"bytes":job.join("verified.mp4").metadata().msg()?.len(),"queen":q});
     save(&job.join("verified.json"), &proof.to_string())?;
     Ok(proof.to_string())
 }
@@ -1549,10 +1391,7 @@ mod tests {
         assert_eq!(tail_window(750,false),800);
         assert!(!verified_tail(true, &[], 109));
         assert!(verified_tail(true, &vec![2;6*64*36], 109));
-        // Limited-range BT.601/BT.709 pure black sits at Y = 16; must pass.
-        assert!(verified_tail(true, &vec![16;6*64*36], 109));
-        // Non-black dark grey above limited-range headroom must be rejected.
-        assert!(!verified_tail(true, &vec![36;6*64*36], 109));
+        assert!(!verified_tail(true, &vec![16;6*64*36], 109));
     }
     #[test]
     fn mixed_clock_uses_local_gop_anchors(){

@@ -2332,10 +2332,7 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
         ("accel_kernels", json!({"input": {}, "width": 64})),
     ] {
         let bogus_err = server.fails(tool_name, json!({"bogus": 1}));
-        assert!(
-            bogus_err.contains(&format!("Unknown {tool_name} field 'bogus'")),
-            "{tool_name}: {bogus_err}"
-        );
+        assert!(bogus_err.contains("Invalid bogus"), "{tool_name}: {bogus_err}");
         let mixed_err = server.fails(tool_name, mixed);
         assert!(
             mixed_err.contains("Use either input or direct operation arguments"),

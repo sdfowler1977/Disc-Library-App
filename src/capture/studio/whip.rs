@@ -36,13 +36,1751 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use disc_os_ffi::h264_annexb::LiveVideoCodec;
+use sha2::{Digest, Sha256};
 
+use crate::aacs::{sha1, Aes128};
 use crate::media_pipeline::opus_celt::{OpusCeltEncoder, OPUS_FRAME_SAMPLES};
 
 use super::super::frame::R;
 use super::encoder::{Packet, PacketKind, PacketSink};
 use super::stream::{Endpoint, StreamTracks};
-use super::webrtc::*;
+
+// ============================================================================
+// 1. Primitives: Random, HMAC-SHA1, HMAC-SHA256, TLS 1.2 PRF, CRC-32
+// ============================================================================
+
+fn random_bytes<const N: usize>() -> R<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    Ok(buf)
+}
+
+fn random_alnum(len: usize) -> R<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut raw = vec![0u8; len];
+    getrandom::fill(&mut raw).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    Ok(raw
+        .into_iter()
+        .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect())
+}
+
+pub(crate) fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let h = sha1(key);
+        k[..20].copy_from_slice(&h);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha1(&inner);
+    let mut outer = [0u8; 84];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let h = Sha256::digest(key);
+        k[..32].copy_from_slice(&h);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut h1 = Sha256::new();
+    h1.update(ipad);
+    h1.update(data);
+    let inner = h1.finalize();
+    let mut h2 = Sha256::new();
+    h2.update(opad);
+    h2.update(inner);
+    h2.finalize().into()
+}
+
+/// RFC 5246 §5 TLS 1.2 PRF using HMAC-SHA256 (`P_SHA256(secret, label + seed)`).
+pub(crate) fn tls12_prf_sha256(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    label_seed.extend_from_slice(label);
+    label_seed.extend_from_slice(seed);
+
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = hmac_sha256(secret, &label_seed);
+    while out.len() < out_len {
+        let mut msg = Vec::with_capacity(32 + label_seed.len());
+        msg.extend_from_slice(&a);
+        msg.extend_from_slice(&label_seed);
+        let block = hmac_sha256(secret, &msg);
+        let take = (out_len - out.len()).min(32);
+        out.extend_from_slice(&block[..take]);
+        a = hmac_sha256(secret, &a);
+    }
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// ============================================================================
+// 2. Pure-Rust AES-128-GCM (NIST SP 800-38D)
+// ============================================================================
+
+fn gf128_mul(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
+    let mut z = 0u128;
+    let mut v = u128::from_be_bytes(y);
+    let x_val = u128::from_be_bytes(x);
+    for i in 0..128 {
+        if (x_val >> (127 - i)) & 1 != 0 {
+            z ^= v;
+        }
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb != 0 {
+            v ^= 0xE100_0000_0000_0000_0000_0000_0000_0000u128;
+        }
+    }
+    z.to_be_bytes()
+}
+
+fn ghash(h: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    let mut y = [0u8; 16];
+    let mut update = |bytes: &[u8]| {
+        for chunk in bytes.chunks(16) {
+            let mut blk = [0u8; 16];
+            blk[..chunk.len()].copy_from_slice(chunk);
+            for i in 0..16 {
+                y[i] ^= blk[i];
+            }
+            y = gf128_mul(y, h);
+        }
+    };
+    update(aad);
+    update(ct);
+    let mut len_blk = [0u8; 16];
+    len_blk[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    len_blk[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+    for i in 0..16 {
+        y[i] ^= len_blk[i];
+    }
+    gf128_mul(y, h)
+}
+
+fn inc32(counter: &mut [u8; 16]) {
+    let v = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]).wrapping_add(1);
+    counter[12..16].copy_from_slice(&v.to_be_bytes());
+}
+
+pub(crate) fn aes128_gcm_encrypt(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let aes = Aes128::new(key);
+    let h = aes.encrypt_block(&[0u8; 16]);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let mut ctr = j0;
+    let mut ct = Vec::with_capacity(plaintext.len());
+    for chunk in plaintext.chunks(16) {
+        inc32(&mut ctr);
+        let ks = aes.encrypt_block(&ctr);
+        for i in 0..chunk.len() {
+            ct.push(chunk[i] ^ ks[i]);
+        }
+    }
+    let s = ghash(h, aad, &ct);
+    let ej0 = aes.encrypt_block(&j0);
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s[i] ^ ej0[i];
+    }
+    (ct, tag)
+}
+
+pub(crate) fn aes128_gcm_decrypt(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> R<Vec<u8>> {
+    let aes = Aes128::new(key);
+    let h = aes.encrypt_block(&[0u8; 16]);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let s = ghash(h, aad, ciphertext);
+    let ej0 = aes.encrypt_block(&j0);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= (s[i] ^ ej0[i]) ^ tag[i];
+    }
+    if diff != 0 {
+        return Err("DTLS AES-128-GCM authentication tag mismatch".into());
+    }
+    let mut ctr = j0;
+    let mut pt = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks(16) {
+        inc32(&mut ctr);
+        let ks = aes.encrypt_block(&ctr);
+        for i in 0..chunk.len() {
+            pt.push(chunk[i] ^ ks[i]);
+        }
+    }
+    Ok(pt)
+}
+
+// ============================================================================
+// 3. Pure-Rust NIST P-256 (secp256r1) ECDHE + ECDSA-SHA256 + X.509v3 Cert
+// ============================================================================
+
+/// 256-bit unsigned integer stored in little-endian 64-bit limbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct U256([u64; 4]);
+
+// NIST P-256 prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+const P256_P: U256 = U256([
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+    0x0000_0000_0000_0000,
+    0xFFFF_FFFF_0000_0001,
+]);
+
+// NIST P-256 curve order n
+const P256_N: U256 = U256([
+    0xF3B9_CAC2_FC63_2551,
+    0xBCE6_FAAD_A717_9E84,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_0000_0000,
+]);
+
+// NIST P-256 b coefficient
+const P256_B: U256 = U256([
+    0x3BCE_3C3E_27D2_604B,
+    0x651D_06B0_CC53_B0F6,
+    0xB3EB_BD55_7698_86BC,
+    0x5AC6_35D8_AA3A_93E7,
+]);
+
+// NIST P-256 generator G = (Gx, Gy)
+const P256_GX: U256 = U256([
+    0xF4A1_3945_D898_C296,
+    0x7703_7D81_2DEB_33A0,
+    0xF8BC_E6E5_63A4_40F2,
+    0x6B17_D1F2_E12C_4247,
+]);
+const P256_GY: U256 = U256([
+    0xCBB6_4068_37BF_51F5,
+    0x2BCE_3357_6B31_5ECE,
+    0x8EE7_EB4A_7C0F_9E16,
+    0x4FE3_42E2_FE1A_7F9B,
+]);
+
+impl U256 {
+    const ZERO: Self = Self([0, 0, 0, 0]);
+    const ONE: Self = Self([1, 0, 0, 0]);
+
+    fn from_be_bytes(b: &[u8; 32]) -> Self {
+        Self([
+            u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        ])
+    }
+
+    fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[3].to_be_bytes());
+        out[8..16].copy_from_slice(&self.0[2].to_be_bytes());
+        out[16..24].copy_from_slice(&self.0[1].to_be_bytes());
+        out[24..32].copy_from_slice(&self.0[0].to_be_bytes());
+        out
+    }
+
+    fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    fn cmp_raw(self, rhs: Self) -> std::cmp::Ordering {
+        for i in (0..4).rev() {
+            match self.0[i].cmp(&rhs.0[i]) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn bit(self, idx: usize) -> bool {
+        ((self.0[idx / 64] >> (idx % 64)) & 1) != 0
+    }
+
+    fn add_raw(self, rhs: Self) -> (Self, bool) {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let sum = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        (Self(out), carry != 0)
+    }
+
+    fn sub_raw(self, rhs: Self) -> (Self, bool) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        for i in 0..4 {
+            let a = u128::from(self.0[i]);
+            let b = u128::from(rhs.0[i]) + borrow;
+            if a >= b {
+                out[i] = (a - b) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + a - b) as u64;
+                borrow = 1;
+            }
+        }
+        (Self(out), borrow != 0)
+    }
+
+    fn add_mod(self, rhs: Self, m: Self) -> Self {
+        let (sum, carry) = self.add_raw(rhs);
+        if carry || sum.cmp_raw(m) != std::cmp::Ordering::Less {
+            sum.sub_raw(m).0
+        } else {
+            sum
+        }
+    }
+
+    fn sub_mod(self, rhs: Self, m: Self) -> Self {
+        let (diff, borrow) = self.sub_raw(rhs);
+        if borrow {
+            diff.add_raw(m).0
+        } else {
+            diff
+        }
+    }
+
+    /// Modular multiplication `(a * b) mod m` via double-and-add on 256-bit modulus.
+    fn mul_mod(self, rhs: Self, m: Self) -> Self {
+        let mut acc = Self::ZERO;
+        let mut base = if self.cmp_raw(m) != std::cmp::Ordering::Less {
+            self.sub_raw(m).0
+        } else {
+            self
+        };
+        for i in 0..256 {
+            if rhs.bit(i) {
+                acc = acc.add_mod(base, m);
+            }
+            base = base.add_mod(base, m);
+        }
+        acc
+    }
+
+    fn pow_mod(self, exp: Self, m: Self) -> Self {
+        let mut res = Self::ONE;
+        let mut base = self;
+        for i in 0..256 {
+            if exp.bit(i) {
+                res = res.mul_mod(base, m);
+            }
+            base = base.mul_mod(base, m);
+        }
+        res
+    }
+
+    /// Fermat modular inverse `a^(m - 2) mod m` for prime `m`.
+    fn inv_mod(self, m: Self) -> Self {
+        let two = Self([2, 0, 0, 0]);
+        let exp = m.sub_raw(two).0;
+        self.pow_mod(exp, m)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct P256Point {
+    x: U256,
+    y: U256,
+    infinity: bool,
+}
+
+impl P256Point {
+    const INFINITY: Self = Self {
+        x: U256::ZERO,
+        y: U256::ZERO,
+        infinity: true,
+    };
+
+    const GENERATOR: Self = Self {
+        x: P256_GX,
+        y: P256_GY,
+        infinity: false,
+    };
+
+    fn from_uncompressed(bytes: &[u8]) -> R<Self> {
+        if bytes.len() != 65 || bytes[0] != 0x04 {
+            return Err("Expected 65-byte uncompressed P-256 public key".into());
+        }
+        let mut xb = [0u8; 32];
+        let mut yb = [0u8; 32];
+        xb.copy_from_slice(&bytes[1..33]);
+        yb.copy_from_slice(&bytes[33..65]);
+        let x = U256::from_be_bytes(&xb);
+        let y = U256::from_be_bytes(&yb);
+        if x.cmp_raw(P256_P) != std::cmp::Ordering::Less
+            || y.cmp_raw(P256_P) != std::cmp::Ordering::Less
+        {
+            return Err("P-256 point coordinates out of field".into());
+        }
+        // Verify y^2 == x^3 - 3x + b (mod p)
+        let lhs = y.mul_mod(y, P256_P);
+        let x2 = x.mul_mod(x, P256_P);
+        let x3 = x2.mul_mod(x, P256_P);
+        let three_x = x.add_mod(x, P256_P).add_mod(x, P256_P);
+        let rhs = x3.sub_mod(three_x, P256_P).add_mod(P256_B, P256_P);
+        if lhs != rhs {
+            return Err("P-256 public key is not on curve".into());
+        }
+        Ok(Self {
+            x,
+            y,
+            infinity: false,
+        })
+    }
+
+    fn to_uncompressed(self) -> [u8; 65] {
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&self.x.to_be_bytes());
+        out[33..65].copy_from_slice(&self.y.to_be_bytes());
+        out
+    }
+
+    fn double(self) -> Self {
+        if self.infinity || self.y.is_zero() {
+            return Self::INFINITY;
+        }
+        // lambda = (3 * x^2 - 3) / (2 * y) mod p
+        let x2 = self.x.mul_mod(self.x, P256_P);
+        let three = U256([3, 0, 0, 0]);
+        let num = x2.add_mod(x2, P256_P).add_mod(x2, P256_P).sub_mod(three, P256_P);
+        let den = self.y.add_mod(self.y, P256_P);
+        let lambda = num.mul_mod(den.inv_mod(P256_P), P256_P);
+        let x3 = lambda
+            .mul_mod(lambda, P256_P)
+            .sub_mod(self.x, P256_P)
+            .sub_mod(self.x, P256_P);
+        let y3 = lambda
+            .mul_mod(self.x.sub_mod(x3, P256_P), P256_P)
+            .sub_mod(self.y, P256_P);
+        Self {
+            x: x3,
+            y: y3,
+            infinity: false,
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        if self.infinity {
+            return rhs;
+        }
+        if rhs.infinity {
+            return self;
+        }
+        if self.x == rhs.x {
+            if self.y == rhs.y {
+                return self.double();
+            }
+            return Self::INFINITY;
+        }
+        let num = rhs.y.sub_mod(self.y, P256_P);
+        let den = rhs.x.sub_mod(self.x, P256_P);
+        let lambda = num.mul_mod(den.inv_mod(P256_P), P256_P);
+        let x3 = lambda
+            .mul_mod(lambda, P256_P)
+            .sub_mod(self.x, P256_P)
+            .sub_mod(rhs.x, P256_P);
+        let y3 = lambda
+            .mul_mod(self.x.sub_mod(x3, P256_P), P256_P)
+            .sub_mod(self.y, P256_P);
+        Self {
+            x: x3,
+            y: y3,
+            infinity: false,
+        }
+    }
+
+    fn scalar_mul(self, k: U256) -> Self {
+        if self.infinity || k.is_zero() {
+            return Self::INFINITY;
+        }
+        // Jacobian projective coordinates (X, Y, Z) representing (X/Z^2, Y/Z^3)
+        // eliminate modular inversions from the 256-bit double-and-add loop.
+        #[derive(Clone, Copy)]
+        struct Jac {
+            x: U256,
+            y: U256,
+            z: U256,
+            inf: bool,
+        }
+        let jac_double = |p: Jac| -> Jac {
+            if p.inf || p.y.is_zero() {
+                return Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true };
+            }
+            let delta = p.z.mul_mod(p.z, P256_P);
+            let gamma = p.y.mul_mod(p.y, P256_P);
+            let beta = p.x.mul_mod(gamma, P256_P);
+            let x_minus_d = p.x.sub_mod(delta, P256_P);
+            let x_plus_d = p.x.add_mod(delta, P256_P);
+            let prod = x_minus_d.mul_mod(x_plus_d, P256_P);
+            let alpha = prod.add_mod(prod, P256_P).add_mod(prod, P256_P);
+            let beta2 = beta.add_mod(beta, P256_P);
+            let beta4 = beta2.add_mod(beta2, P256_P);
+            let beta8 = beta4.add_mod(beta4, P256_P);
+            let x3 = alpha.mul_mod(alpha, P256_P).sub_mod(beta8, P256_P);
+            let y_plus_z = p.y.add_mod(p.z, P256_P);
+            let z3 = y_plus_z
+                .mul_mod(y_plus_z, P256_P)
+                .sub_mod(gamma, P256_P)
+                .sub_mod(delta, P256_P);
+            let gamma2 = gamma.mul_mod(gamma, P256_P);
+            let g2_2 = gamma2.add_mod(gamma2, P256_P);
+            let g2_4 = g2_2.add_mod(g2_2, P256_P);
+            let g2_8 = g2_4.add_mod(g2_4, P256_P);
+            let y3 = alpha
+                .mul_mod(beta4.sub_mod(x3, P256_P), P256_P)
+                .sub_mod(g2_8, P256_P);
+            Jac { x: x3, y: y3, z: z3, inf: false }
+        };
+        let jac_add_affine = |p: Jac, qx: U256, qy: U256| -> Jac {
+            if p.inf {
+                return Jac { x: qx, y: qy, z: U256::ONE, inf: false };
+            }
+            let z1z1 = p.z.mul_mod(p.z, P256_P);
+            let u2 = qx.mul_mod(z1z1, P256_P);
+            let s2 = qy.mul_mod(p.z, P256_P).mul_mod(z1z1, P256_P);
+            if p.x == u2 {
+                if p.y == s2 {
+                    return jac_double(p);
+                }
+                return Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true };
+            }
+            let h = u2.sub_mod(p.x, P256_P);
+            let hh = h.mul_mod(h, P256_P);
+            let i = hh.add_mod(hh, P256_P).add_mod(hh, P256_P).add_mod(hh, P256_P);
+            let j = h.mul_mod(i, P256_P);
+            let diff = s2.sub_mod(p.y, P256_P);
+            let r = diff.add_mod(diff, P256_P);
+            let v = p.x.mul_mod(i, P256_P);
+            let x3 = r
+                .mul_mod(r, P256_P)
+                .sub_mod(j, P256_P)
+                .sub_mod(v, P256_P)
+                .sub_mod(v, P256_P);
+            let y1j = p.y.mul_mod(j, P256_P);
+            let y3 = r
+                .mul_mod(v.sub_mod(x3, P256_P), P256_P)
+                .sub_mod(y1j, P256_P)
+                .sub_mod(y1j, P256_P);
+            let z_plus_h = p.z.add_mod(h, P256_P);
+            let z3 = z_plus_h
+                .mul_mod(z_plus_h, P256_P)
+                .sub_mod(z1z1, P256_P)
+                .sub_mod(hh, P256_P);
+            Jac { x: x3, y: y3, z: z3, inf: false }
+        };
+
+        // MSB-first double-and-add using mixed affine addition (11 mul_mod vs 16).
+        let mut acc = Jac { x: U256::ZERO, y: U256::ZERO, z: U256::ZERO, inf: true };
+        for i in (0..256).rev() {
+            if !acc.inf {
+                acc = jac_double(acc);
+            }
+            if k.bit(i) {
+                acc = jac_add_affine(acc, self.x, self.y);
+            }
+        }
+        if acc.inf || acc.z.is_zero() {
+            return Self::INFINITY;
+        }
+        let z_inv = acc.z.inv_mod(P256_P);
+        let z_inv2 = z_inv.mul_mod(z_inv, P256_P);
+        let z_inv3 = z_inv2.mul_mod(z_inv, P256_P);
+        Self {
+            x: acc.x.mul_mod(z_inv2, P256_P),
+            y: acc.y.mul_mod(z_inv3, P256_P),
+            infinity: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct P256KeyPair {
+    priv_key: U256,
+    pub_point: P256Point,
+}
+
+impl P256KeyPair {
+    fn generate() -> R<Self> {
+        for _ in 0..16 {
+            let raw = random_bytes::<32>()?;
+            let k = U256::from_be_bytes(&raw);
+            if !k.is_zero() && k.cmp_raw(P256_N) == std::cmp::Ordering::Less {
+                let pub_point = P256Point::GENERATOR.scalar_mul(k);
+                return Ok(Self {
+                    priv_key: k,
+                    pub_point,
+                });
+            }
+        }
+        Err("Failed to generate P-256 private scalar".into())
+    }
+
+    fn ecdhe_shared_secret(&self, peer_pub_uncompressed: &[u8]) -> R<[u8; 32]> {
+        let peer = P256Point::from_uncompressed(peer_pub_uncompressed)?;
+        let shared = peer.scalar_mul(self.priv_key);
+        if shared.infinity {
+            return Err("P-256 ECDHE yielded point at infinity".into());
+        }
+        Ok(shared.x.to_be_bytes())
+    }
+
+    /// Sign `msg` with ECDSA-SHA256, returning ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+    fn sign_ecdsa_sha256_der(&self, msg: &[u8]) -> R<Vec<u8>> {
+        let digest: [u8; 32] = Sha256::digest(msg).into();
+        let mut z = U256::from_be_bytes(&digest);
+        if z.cmp_raw(P256_N) != std::cmp::Ordering::Less {
+            z = z.sub_raw(P256_N).0;
+        }
+        for _ in 0..16 {
+            let k_bytes = random_bytes::<32>()?;
+            let k = U256::from_be_bytes(&k_bytes);
+            if k.is_zero() || k.cmp_raw(P256_N) != std::cmp::Ordering::Less {
+                continue;
+            }
+            let r_pt = P256Point::GENERATOR.scalar_mul(k);
+            let mut r = r_pt.x;
+            if r.cmp_raw(P256_N) != std::cmp::Ordering::Less {
+                r = r.sub_raw(P256_N).0;
+            }
+            if r.is_zero() {
+                continue;
+            }
+            let k_inv = k.inv_mod(P256_N);
+            let rd = r.mul_mod(self.priv_key, P256_N);
+            let s = k_inv.mul_mod(z.add_mod(rd, P256_N), P256_N);
+            if s.is_zero() {
+                continue;
+            }
+            let mut seq = der_integer(&r.to_be_bytes());
+            seq.extend_from_slice(&der_integer(&s.to_be_bytes()));
+            return Ok(der_wrap(0x30, &seq));
+        }
+        Err("Failed to generate ECDSA-SHA256 signature".into())
+    }
+
+    /// Build a minimal valid self-signed DER X.509v3 certificate for WebRTC DTLS.
+    fn build_self_signed_cert_der(&self) -> R<Vec<u8>> {
+        // Version [0] EXPLICIT INTEGER 2 (v3)
+        let version = der_wrap(0xA0, &der_integer(&[2]));
+        let serial_raw = random_bytes::<8>()?;
+        let mut serial = serial_raw;
+        serial[0] = (serial[0] & 0x7F) | 0x01;
+        let serial_der = der_integer(&serial);
+        // AlgorithmIdentifier: ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+        let sig_alg = der_wrap(
+            0x30,
+            &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+        );
+        // CN=DiscLibrary-WHIP
+        let cn_oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+        let mut atv = Vec::new();
+        atv.extend_from_slice(&cn_oid);
+        atv.extend_from_slice(&der_wrap(0x0C, b"DiscLibrary-WHIP"));
+        let rdn = der_wrap(0x31, &der_wrap(0x30, &atv));
+        let name = der_wrap(0x30, &rdn);
+        // Validity: 2024-01-01 to 2035-12-31 (UTCTime)
+        let mut validity_inner = der_wrap(0x17, b"240101000000Z");
+        validity_inner.extend_from_slice(&der_wrap(0x17, b"351231235959Z"));
+        let validity = der_wrap(0x30, &validity_inner);
+        // SubjectPublicKeyInfo: id-ecPublicKey (1.2.840.10045.2.1) + secp256r1 (1.2.840.10045.3.1.7)
+        let spki_alg = der_wrap(
+            0x30,
+            &[
+                0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+                0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
+            ],
+        );
+        let pub_bytes = self.pub_point.to_uncompressed();
+        let mut bit_str = Vec::with_capacity(66);
+        bit_str.push(0x00);
+        bit_str.extend_from_slice(&pub_bytes);
+        let mut spki_inner = spki_alg;
+        spki_inner.extend_from_slice(&der_wrap(0x03, &bit_str));
+        let spki = der_wrap(0x30, &spki_inner);
+
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&version);
+        tbs_inner.extend_from_slice(&serial_der);
+        tbs_inner.extend_from_slice(&sig_alg);
+        tbs_inner.extend_from_slice(&name);
+        tbs_inner.extend_from_slice(&validity);
+        tbs_inner.extend_from_slice(&name);
+        tbs_inner.extend_from_slice(&spki);
+        let tbs = der_wrap(0x30, &tbs_inner);
+
+        let sig = self.sign_ecdsa_sha256_der(&tbs)?;
+        let mut sig_bits = Vec::with_capacity(sig.len() + 1);
+        sig_bits.push(0x00);
+        sig_bits.extend_from_slice(&sig);
+
+        let mut cert_inner = tbs;
+        cert_inner.extend_from_slice(&sig_alg);
+        cert_inner.extend_from_slice(&der_wrap(0x03, &sig_bits));
+        Ok(der_wrap(0x30, &cert_inner))
+    }
+}
+
+fn der_wrap(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.push(tag);
+    if payload.len() < 128 {
+        out.push(payload.len() as u8);
+    } else if payload.len() < 256 {
+        out.push(0x81);
+        out.push(payload.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn der_integer(be: &[u8]) -> Vec<u8> {
+    let mut start = 0;
+    while start + 1 < be.len() && be[start] == 0 {
+        start += 1;
+    }
+    let trimmed = &be[start..];
+    let mut val = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed[0] & 0x80 != 0 {
+        val.push(0x00);
+    }
+    val.extend_from_slice(trimmed);
+    der_wrap(0x02, &val)
+}
+
+pub(crate) fn cert_sha256_fingerprint(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    digest
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+// ============================================================================
+// 4. Pure-Rust RFC 3711 SRTP (AES_128_CM_HMAC_SHA1_80)
+// ============================================================================
+
+/// RFC 3711 §4.3.1 SRTP & SRTCP session keys derived from a 16-byte master key
+/// and 14-byte master salt (`SRTP_AES128_CM_HMAC_SHA1_80`).
+#[derive(Clone)]
+pub(crate) struct SrtpContext {
+    enc_aes: Aes128,
+    pub(crate) enc_key: [u8; 16],
+    pub(crate) auth_key: [u8; 20],
+    pub(crate) salt: [u8; 14],
+    srtcp_enc_aes: Aes128,
+    pub(crate) srtcp_enc_key: [u8; 16],
+    pub(crate) srtcp_auth_key: [u8; 20],
+    pub(crate) srtcp_salt: [u8; 14],
+    roc: u32,
+    highest_seq: u16,
+    initialized: bool,
+    srtcp_index: u32,
+}
+
+impl SrtpContext {
+    pub(crate) fn derive(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Self {
+        let prf = |label: u8, out_len: usize| -> Vec<u8> {
+            let aes = Aes128::new(master_key);
+            let mut iv = [0u8; 16];
+            iv[..14].copy_from_slice(master_salt);
+            // key_id = (label << 48) XOR'd into bytes 7..14 of master_salt (index = 0 for kdr = 0).
+            iv[7] ^= label;
+            let mut out = Vec::with_capacity(out_len);
+            let mut ctr: u16 = 0;
+            while out.len() < out_len {
+                iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+                let block = aes.encrypt_block(&iv);
+                let take = (out_len - out.len()).min(16);
+                out.extend_from_slice(&block[..take]);
+                ctr = ctr.wrapping_add(1);
+            }
+            out
+        };
+        let mut enc_key = [0u8; 16];
+        let mut auth_key = [0u8; 20];
+        let mut salt = [0u8; 14];
+        enc_key.copy_from_slice(&prf(0x00, 16));
+        auth_key.copy_from_slice(&prf(0x01, 20));
+        salt.copy_from_slice(&prf(0x02, 14));
+        let mut srtcp_enc_key = [0u8; 16];
+        let mut srtcp_auth_key = [0u8; 20];
+        let mut srtcp_salt = [0u8; 14];
+        srtcp_enc_key.copy_from_slice(&prf(0x03, 16));
+        srtcp_auth_key.copy_from_slice(&prf(0x04, 20));
+        srtcp_salt.copy_from_slice(&prf(0x05, 14));
+        Self {
+            enc_aes: Aes128::new(&enc_key),
+            enc_key,
+            auth_key,
+            salt,
+            srtcp_enc_aes: Aes128::new(&srtcp_enc_key),
+            srtcp_enc_key,
+            srtcp_auth_key,
+            srtcp_salt,
+            roc: 0,
+            highest_seq: 0,
+            initialized: false,
+            srtcp_index: 0,
+        }
+    }
+
+    fn compute_iv(&self, ssrc: u32, packet_index: u64) -> [u8; 16] {
+        // RFC 3711 §4.1.1: IV = (k_s * 2^16) XOR (SSRC * 2^64) XOR (i * 2^16)
+        let mut iv = [0u8; 16];
+        iv[..14].copy_from_slice(&self.salt);
+        let ssrc_b = ssrc.to_be_bytes();
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc_b[i];
+        }
+        let idx_b = packet_index.to_be_bytes(); // low 6 bytes = 48-bit index
+        for i in 0..6 {
+            iv[8 + i] ^= idx_b[2 + i];
+        }
+        iv
+    }
+
+    fn compute_srtcp_iv(&self, ssrc: u32, srtcp_index: u32) -> [u8; 16] {
+        let mut iv = [0u8; 16];
+        iv[..14].copy_from_slice(&self.srtcp_salt);
+        let ssrc_b = ssrc.to_be_bytes();
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc_b[i];
+        }
+        let idx_b = (u64::from(srtcp_index & 0x7FFF_FFFF)).to_be_bytes();
+        for i in 0..6 {
+            iv[8 + i] ^= idx_b[2 + i];
+        }
+        iv
+    }
+
+    /// Protect an RTCP packet into an RFC 3711 §3.4 SRTCP packet (clear 8-byte
+    /// header + encrypted payload + E|index(32b) + 10-byte HMAC-SHA1-80 tag).
+    pub(crate) fn protect_rtcp(&mut self, rtcp: &[u8]) -> R<Vec<u8>> {
+        if rtcp.len() < 8 {
+            return Err("RTCP packet shorter than 8 bytes".into());
+        }
+        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
+        let idx = self.srtcp_index & 0x7FFF_FFFF;
+        self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
+        let mut iv = self.compute_srtcp_iv(ssrc, idx);
+
+        let mut out = Vec::with_capacity(rtcp.len() + 14);
+        out.extend_from_slice(&rtcp[..8]);
+        let mut ctr: u16 = 0;
+        for chunk in rtcp[8..].chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.srtcp_enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        let e_idx = 0x8000_0000u32 | idx;
+        out.extend_from_slice(&e_idx.to_be_bytes());
+        let tag = hmac_sha1(&self.srtcp_auth_key, &out);
+        out.extend_from_slice(&tag[..10]);
+        Ok(out)
+    }
+
+    /// Authenticate and decrypt an RFC 3711 §3.4 SRTCP packet back to plaintext RTCP.
+    pub(crate) fn unprotect_rtcp(&self, srtcp: &[u8]) -> R<Vec<u8>> {
+        if srtcp.len() < 22 {
+            return Err("SRTCP packet too short".into());
+        }
+        let auth_len = srtcp.len() - 10;
+        let auth_body = &srtcp[..auth_len];
+        let tag_in = &srtcp[auth_len..];
+        let expected = hmac_sha1(&self.srtcp_auth_key, auth_body);
+        if &expected[..10] != tag_in {
+            return Err("SRTCP HMAC-SHA1-80 tag mismatch".into());
+        }
+        let e_idx = u32::from_be_bytes([
+            auth_body[auth_len - 4],
+            auth_body[auth_len - 3],
+            auth_body[auth_len - 2],
+            auth_body[auth_len - 1],
+        ]);
+        let encrypted = (e_idx & 0x8000_0000) != 0;
+        let idx = e_idx & 0x7FFF_FFFF;
+        let raw = &auth_body[..auth_len - 4];
+        if !encrypted {
+            return Ok(raw.to_vec());
+        }
+        let ssrc = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let mut iv = self.compute_srtcp_iv(ssrc, idx);
+        let mut out = Vec::with_capacity(raw.len());
+        out.extend_from_slice(&raw[..8]);
+        let mut ctr: u16 = 0;
+        for chunk in raw[8..].chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.srtcp_enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        Ok(out)
+    }
+
+    fn rtp_header_len(pkt: &[u8]) -> R<usize> {
+        if pkt.len() < 12 {
+            return Err("RTP packet shorter than 12 bytes".into());
+        }
+        let csrc = (pkt[0] & 0x0F) as usize;
+        let mut off = 12 + csrc * 4;
+        if pkt[0] & 0x10 != 0 {
+            if off + 4 > pkt.len() {
+                return Err("Truncated RTP header extension".into());
+            }
+            let ext_words = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+            off += 4 + ext_words * 4;
+        }
+        if off > pkt.len() {
+            return Err("RTP header exceeds packet length".into());
+        }
+        Ok(off)
+    }
+
+    /// Protect an RTP packet in-place into an RFC 3711 SRTP packet (encrypted
+    /// payload + 10-byte HMAC-SHA1-80 tag).
+    pub(crate) fn protect_rtp(&mut self, rtp: &[u8]) -> R<Vec<u8>> {
+        let hdr_len = Self::rtp_header_len(rtp)?;
+        let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+        let ssrc = u32::from_be_bytes([rtp[8], rtp[9], rtp[10], rtp[11]]);
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+        } else {
+            if seq < self.highest_seq && self.highest_seq.wrapping_sub(seq) > 0x8000 {
+                self.roc = self.roc.wrapping_add(1);
+            }
+            self.highest_seq = seq;
+        }
+        let pkt_idx = (u64::from(self.roc) << 16) | u64::from(seq);
+        let mut iv = self.compute_iv(ssrc, pkt_idx);
+
+        let mut out = Vec::with_capacity(rtp.len() + 10);
+        out.extend_from_slice(&rtp[..hdr_len]);
+        let payload = &rtp[hdr_len..];
+        let mut ctr: u16 = 0;
+        for chunk in payload.chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+
+        // Auth covers entire encrypted SRTP packet || ROC (4 bytes BE), truncated to 80 bits.
+        let mut auth_in = Vec::with_capacity(out.len() + 4);
+        auth_in.extend_from_slice(&out);
+        auth_in.extend_from_slice(&self.roc.to_be_bytes());
+        let tag = hmac_sha1(&self.auth_key, &auth_in);
+        out.extend_from_slice(&tag[..10]);
+        Ok(out)
+    }
+
+    /// Authenticate and decrypt an RFC 3711 SRTP packet back to plaintext RTP.
+    #[cfg(test)]
+    pub(crate) fn unprotect_rtp(&mut self, srtp: &[u8]) -> R<Vec<u8>> {
+        if srtp.len() < 22 {
+            return Err("SRTP packet too short".into());
+        }
+        let body = &srtp[..srtp.len() - 10];
+        let tag_in = &srtp[srtp.len() - 10..];
+        let hdr_len = Self::rtp_header_len(body)?;
+        let seq = u16::from_be_bytes([body[2], body[3]]);
+        let ssrc = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+        let roc = self.roc;
+        let mut auth_in = Vec::with_capacity(body.len() + 4);
+        auth_in.extend_from_slice(body);
+        auth_in.extend_from_slice(&roc.to_be_bytes());
+        let expected = hmac_sha1(&self.auth_key, &auth_in);
+        if &expected[..10] != tag_in {
+            return Err("SRTP HMAC-SHA1-80 tag mismatch".into());
+        }
+        let pkt_idx = (u64::from(roc) << 16) | u64::from(seq);
+        let mut iv = self.compute_iv(ssrc, pkt_idx);
+        let mut out = Vec::with_capacity(body.len());
+        out.extend_from_slice(&body[..hdr_len]);
+        let payload = &body[hdr_len..];
+        let mut ctr: u16 = 0;
+        for chunk in payload.chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// 5. Pure-Rust RFC 5389 / RFC 8445 STUN / ICE Connectivity Checks
+// ============================================================================
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_RESPONSE: u16 = 0x0101;
+const STUN_ATTR_USERNAME: u16 = 0x0006;
+const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const STUN_ATTR_PRIORITY: u16 = 0x0024;
+const STUN_ATTR_USE_CANDIDATE: u16 = 0x0025;
+const STUN_ATTR_FINGERPRINT: u16 = 0x8028;
+const STUN_ATTR_ICE_CONTROLLING: u16 = 0x802A;
+
+fn stun_push_attr(buf: &mut Vec<u8>, kind: u16, val: &[u8]) {
+    buf.extend_from_slice(&kind.to_be_bytes());
+    buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+    buf.extend_from_slice(val);
+    let pad = (4 - (val.len() % 4)) % 4;
+    buf.resize(buf.len() + pad, 0);
+}
+
+fn stun_finalize_with_integrity_and_fingerprint(pkt: &mut Vec<u8>, key: &[u8]) {
+    // Length for MESSAGE-INTEGRITY includes the 24-byte MESSAGE-INTEGRITY attribute itself.
+    let len_for_mi = (pkt.len() - 20 + 24) as u16;
+    pkt[2..4].copy_from_slice(&len_for_mi.to_be_bytes());
+    let mi = hmac_sha1(key, pkt);
+    stun_push_attr(pkt, STUN_ATTR_MESSAGE_INTEGRITY, &mi);
+
+    // Length for FINGERPRINT includes the 8-byte FINGERPRINT attribute.
+    let len_for_fp = (pkt.len() - 20 + 8) as u16;
+    pkt[2..4].copy_from_slice(&len_for_fp.to_be_bytes());
+    let fp = crc32_ieee(pkt) ^ 0x5354_554E;
+    stun_push_attr(pkt, STUN_ATTR_FINGERPRINT, &fp.to_be_bytes());
+}
+
+pub(crate) fn build_stun_binding_request(
+    remote_ufrag: &str,
+    local_ufrag: &str,
+    remote_pwd: &str,
+    tx_id: &[u8; 12],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(96);
+    pkt.extend_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(tx_id);
+
+    let username = format!("{remote_ufrag}:{local_ufrag}");
+    stun_push_attr(&mut pkt, STUN_ATTR_USERNAME, username.as_bytes());
+    stun_push_attr(&mut pkt, STUN_ATTR_PRIORITY, &1_862_270_975u32.to_be_bytes());
+    let tie: u64 = 0x4449_5343_5748_4950;
+    stun_push_attr(&mut pkt, STUN_ATTR_ICE_CONTROLLING, &tie.to_be_bytes());
+    stun_push_attr(&mut pkt, STUN_ATTR_USE_CANDIDATE, &[]);
+    stun_finalize_with_integrity_and_fingerprint(&mut pkt, remote_pwd.as_bytes());
+    pkt
+}
+
+pub(crate) fn build_stun_binding_response(
+    tx_id: &[u8; 12],
+    peer: SocketAddr,
+    pwd: &str,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(tx_id);
+
+    let xport = peer.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+    match peer {
+        SocketAddr::V4(v4) => {
+            let mut val = [0u8; 8];
+            val[1] = 0x01; // IPv4
+            val[2..4].copy_from_slice(&xport.to_be_bytes());
+            let ip_u32 = u32::from(*v4.ip()) ^ STUN_MAGIC_COOKIE;
+            val[4..8].copy_from_slice(&ip_u32.to_be_bytes());
+            stun_push_attr(&mut pkt, STUN_ATTR_XOR_MAPPED_ADDRESS, &val);
+        }
+        SocketAddr::V6(v6) => {
+            let mut val = [0u8; 20];
+            val[1] = 0x02; // IPv6
+            val[2..4].copy_from_slice(&xport.to_be_bytes());
+            let ip_b = v6.ip().octets();
+            let cookie_b = STUN_MAGIC_COOKIE.to_be_bytes();
+            for i in 0..4 {
+                val[4 + i] = ip_b[i] ^ cookie_b[i];
+            }
+            for i in 0..12 {
+                val[8 + i] = ip_b[4 + i] ^ tx_id[i];
+            }
+            stun_push_attr(&mut pkt, STUN_ATTR_XOR_MAPPED_ADDRESS, &val);
+        }
+    }
+    stun_finalize_with_integrity_and_fingerprint(&mut pkt, pwd.as_bytes());
+    pkt
+}
+
+pub(crate) fn is_stun_packet(pkt: &[u8]) -> bool {
+    pkt.len() >= 20
+        && (pkt[0] & 0xC0) == 0
+        && u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) == STUN_MAGIC_COOKIE
+}
+
+// ============================================================================
+// 6. Pure-Rust DTLS 1.2 (RFC 6347) + use_srtp (RFC 5764) Client & Test Server
+// ============================================================================
+
+const DTLS12_VERSION: [u8; 2] = [0xFE, 0xFD]; // DTLS 1.2 wire version
+const CT_CHANGE_CIPHER_SPEC: u8 = 20;
+const CT_ALERT: u8 = 21;
+const CT_HANDSHAKE: u8 = 22;
+const HS_CLIENT_HELLO: u8 = 1;
+const HS_SERVER_HELLO: u8 = 2;
+const HS_HELLO_VERIFY_REQUEST: u8 = 3;
+const HS_CERTIFICATE: u8 = 11;
+const HS_SERVER_KEY_EXCHANGE: u8 = 12;
+const HS_CERTIFICATE_REQUEST: u8 = 13;
+const HS_SERVER_HELLO_DONE: u8 = 14;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
+const HS_CLIENT_KEY_EXCHANGE: u8 = 16;
+const HS_FINISHED: u8 = 20;
+const TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: [u8; 2] = [0xC0, 0x2B];
+
+#[derive(Clone, Debug)]
+struct DtlsSrtpKeys {
+    client_write_key: [u8; 16],
+    server_write_key: [u8; 16],
+    client_write_salt: [u8; 14],
+    server_write_salt: [u8; 14],
+}
+
+#[derive(Clone)]
+struct DtlsRecord {
+    content_type: u8,
+    epoch: u16,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+fn parse_dtls_records(datagram: &[u8]) -> Vec<DtlsRecord> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 13 <= datagram.len() {
+        let ct = datagram[off];
+        if !matches!(ct, 20..=23) {
+            break;
+        }
+        let epoch = u16::from_be_bytes([datagram[off + 3], datagram[off + 4]]);
+        let mut seq_b = [0u8; 8];
+        seq_b[2..8].copy_from_slice(&datagram[off + 5..off + 11]);
+        let seq = u64::from_be_bytes(seq_b);
+        let len = u16::from_be_bytes([datagram[off + 11], datagram[off + 12]]) as usize;
+        off += 13;
+        if off + len > datagram.len() {
+            break;
+        }
+        out.push(DtlsRecord {
+            content_type: ct,
+            epoch,
+            seq,
+            payload: datagram[off..off + len].to_vec(),
+        });
+        off += len;
+    }
+    out
+}
+
+fn encode_dtls_record(ct: u8, epoch: u16, seq: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + payload.len());
+    out.push(ct);
+    out.extend_from_slice(&DTLS12_VERSION);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes()[2..8]);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Build an unfragmented DTLS handshake message (12-byte DTLS header + body)
+/// and return `(wire_dtls_msg, tls_transcript_msg)` where transcript uses the
+/// DTLS 1.2 wire message format (RFC 6347 §4.2.6: transcript hashes the full
+/// DTLS handshake header with `fragment_offset = 0, fragment_length = length`).
+fn make_dtls_hs(hs_type: u8, msg_seq: u16, body: &[u8]) -> Vec<u8> {
+    let len = body.len() as u32;
+    let mut msg = Vec::with_capacity(12 + body.len());
+    msg.push(hs_type);
+    msg.push(((len >> 16) & 0xFF) as u8);
+    msg.push(((len >> 8) & 0xFF) as u8);
+    msg.push((len & 0xFF) as u8);
+    msg.extend_from_slice(&msg_seq.to_be_bytes());
+    msg.extend_from_slice(&[0, 0, 0]); // fragment_offset = 0
+    msg.push(((len >> 16) & 0xFF) as u8);
+    msg.push(((len >> 8) & 0xFF) as u8);
+    msg.push((len & 0xFF) as u8);
+    msg.extend_from_slice(body);
+    msg
+}
+
+fn build_client_hello_body(client_random: &[u8; 32], cookie: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(160);
+    body.extend_from_slice(&DTLS12_VERSION);
+    body.extend_from_slice(client_random);
+    body.push(0); // session_id len = 0
+    body.push(cookie.len() as u8);
+    body.extend_from_slice(cookie);
+    // Cipher suites: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B)
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.extend_from_slice(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+    // Compression methods: null (0)
+    body.push(1);
+    body.push(0);
+
+    let mut exts = Vec::new();
+    // supported_groups (0x000A): secp256r1 (0x0017)
+    exts.extend_from_slice(&0x000Au16.to_be_bytes());
+    exts.extend_from_slice(&4u16.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&0x0017u16.to_be_bytes());
+    // ec_point_formats (0x000B): uncompressed (0)
+    exts.extend_from_slice(&0x000Bu16.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.push(1);
+    exts.push(0);
+    // signature_algorithms (0x000D): ecdsa_secp256r1_sha256 (0x0403)
+    exts.extend_from_slice(&0x000Du16.to_be_bytes());
+    exts.extend_from_slice(&4u16.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&0x0403u16.to_be_bytes());
+    // use_srtp (0x000E): SRTP_AES128_CM_HMAC_SHA1_80 (0x0001), empty mki
+    exts.extend_from_slice(&0x000Eu16.to_be_bytes());
+    exts.extend_from_slice(&5u16.to_be_bytes());
+    exts.extend_from_slice(&2u16.to_be_bytes());
+    exts.extend_from_slice(&0x0001u16.to_be_bytes());
+    exts.push(0);
+    // extended_master_secret (0x0017): omitted so standard RFC 5246 master_secret works universally
+    // renegotiation_info (0xFF01): empty
+    exts.extend_from_slice(&0xFF01u16.to_be_bytes());
+    exts.extend_from_slice(&1u16.to_be_bytes());
+    exts.push(0);
+
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    body
+}
+
+struct DtlsHandshakeReassembler {
+    expected_len: usize,
+    hs_type: u8,
+    msg_seq: u16,
+    buf: Vec<u8>,
+    received: Vec<bool>,
+}
+
+impl DtlsHandshakeReassembler {
+    fn new(hs_type: u8, msg_seq: u16, expected_len: usize) -> Self {
+        Self {
+            expected_len,
+            hs_type,
+            msg_seq,
+            buf: vec![0u8; expected_len],
+            received: vec![false; expected_len],
+        }
+    }
+
+    fn insert(&mut self, offset: usize, data: &[u8]) {
+        let end = (offset + data.len()).min(self.expected_len);
+        if offset < end {
+            self.buf[offset..end].copy_from_slice(&data[..end - offset]);
+            for slot in &mut self.received[offset..end] {
+                *slot = true;
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received.iter().all(|&b| b)
+    }
+
+    fn take_full_dtls_msg(&self) -> Vec<u8> {
+        make_dtls_hs(self.hs_type, self.msg_seq, &self.buf)
+    }
+}
+
+fn dtls_gcm_encrypt_record(
+    ct: u8,
+    epoch: u16,
+    seq: u64,
+    key: &[u8; 16],
+    implicit_iv: &[u8; 4],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut explicit_nonce = [0u8; 8];
+    explicit_nonce[..2].copy_from_slice(&epoch.to_be_bytes());
+    explicit_nonce[2..8].copy_from_slice(&seq.to_be_bytes()[2..8]);
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(implicit_iv);
+    nonce[4..12].copy_from_slice(&explicit_nonce);
+
+    // RFC 6347 §4.1.2.1 + RFC 5246 §6.2.3.3 AAD: epoch(2) || seq(6) || type(1) || ver(2) || pt_len(2)
+    let mut aad = [0u8; 13];
+    aad[..8].copy_from_slice(&explicit_nonce);
+    aad[8] = ct;
+    aad[9..11].copy_from_slice(&DTLS12_VERSION);
+    aad[11..13].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
+
+    let (ct_bytes, tag) = aes128_gcm_encrypt(key, &nonce, &aad, plaintext);
+    let mut payload = Vec::with_capacity(8 + ct_bytes.len() + 16);
+    payload.extend_from_slice(&explicit_nonce);
+    payload.extend_from_slice(&ct_bytes);
+    payload.extend_from_slice(&tag);
+    encode_dtls_record(ct, epoch, seq, &payload)
+}
+
+fn dtls_gcm_decrypt_record(
+    rec: &DtlsRecord,
+    key: &[u8; 16],
+    implicit_iv: &[u8; 4],
+) -> R<Vec<u8>> {
+    if rec.payload.len() < 24 {
+        return Err("Encrypted DTLS record shorter than nonce + tag".into());
+    }
+    let explicit_nonce = &rec.payload[..8];
+    let ct_end = rec.payload.len() - 16;
+    let ciphertext = &rec.payload[8..ct_end];
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&rec.payload[ct_end..]);
+
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(implicit_iv);
+    nonce[4..12].copy_from_slice(explicit_nonce);
+
+    let mut aad = [0u8; 13];
+    aad[..2].copy_from_slice(&rec.epoch.to_be_bytes());
+    aad[2..8].copy_from_slice(&rec.seq.to_be_bytes()[2..8]);
+    aad[8] = rec.content_type;
+    aad[9..11].copy_from_slice(&DTLS12_VERSION);
+    aad[11..13].copy_from_slice(&(ciphertext.len() as u16).to_be_bytes());
+
+    aes128_gcm_decrypt(key, &nonce, &aad, ciphertext, &tag)
+}
+
+fn derive_dtls_and_srtp_keys(
+    premaster: &[u8; 32],
+    client_random: &[u8; 32],
+    server_random: &[u8; 32],
+) -> ([u8; 48], [u8; 16], [u8; 16], [u8; 4], [u8; 4], DtlsSrtpKeys) {
+    let mut seed_cs = [0u8; 64];
+    seed_cs[..32].copy_from_slice(client_random);
+    seed_cs[32..].copy_from_slice(server_random);
+    let ms_vec = tls12_prf_sha256(premaster, b"master secret", &seed_cs, 48);
+    let mut master_secret = [0u8; 48];
+    master_secret.copy_from_slice(&ms_vec);
+
+    let mut seed_sc = [0u8; 64];
+    seed_sc[..32].copy_from_slice(server_random);
+    seed_sc[32..].copy_from_slice(client_random);
+    // AES-128-GCM key block: client_write_key(16) || server_write_key(16) || client_iv(4) || server_iv(4)
+    let kb = tls12_prf_sha256(&master_secret, b"key expansion", &seed_sc, 40);
+    let (mut c_key, mut s_key, mut c_iv, mut s_iv) = ([0u8; 16], [0u8; 16], [0u8; 4], [0u8; 4]);
+    c_key.copy_from_slice(&kb[0..16]);
+    s_key.copy_from_slice(&kb[16..32]);
+    c_iv.copy_from_slice(&kb[32..36]);
+    s_iv.copy_from_slice(&kb[36..40]);
+
+    // RFC 5764 §4.2: EXTRACTOR-dtls_srtp -> 2*16 + 2*14 = 60 bytes
+    let exported = tls12_prf_sha256(&master_secret, b"EXTRACTOR-dtls_srtp", &seed_cs, 60);
+    let (mut ck, mut sk, mut cs, mut ss) = ([0u8; 16], [0u8; 16], [0u8; 14], [0u8; 14]);
+    ck.copy_from_slice(&exported[0..16]);
+    sk.copy_from_slice(&exported[16..32]);
+    cs.copy_from_slice(&exported[32..46]);
+    ss.copy_from_slice(&exported[46..60]);
+    (
+        master_secret,
+        c_key,
+        s_key,
+        c_iv,
+        s_iv,
+        DtlsSrtpKeys {
+            client_write_key: ck,
+            server_write_key: sk,
+            client_write_salt: cs,
+            server_write_salt: ss,
+        },
+    )
+}
+
+/// Complete a DTLS 1.2 (`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` + `use_srtp`)
+/// client handshake over `socket` to `remote`, handling STUN keepalives,
+/// `HelloVerifyRequest` cookies, and handshake retransmits cleanly.
+fn run_dtls12_srtp_client_handshake(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    local_cert_key: &P256KeyPair,
+    local_cert_der: &[u8],
+    local_pwd: &str,
+    expected_remote_fingerprint: Option<&str>,
+    timeout: Duration,
+) -> R<DtlsSrtpKeys> {
+    let deadline = Instant::now() + timeout;
+    let client_random = random_bytes::<32>()?;
+    let mut cookie: Vec<u8> = Vec::new();
+    let mut tx_seq_e0: u64 = 0;
+    let mut tx_msg_seq: u16 = 0;
+
+    let mut ch_msg = make_dtls_hs(
+        HS_CLIENT_HELLO,
+        tx_msg_seq,
+        &build_client_hello_body(&client_random, &cookie),
+    );
+    let mut ch_rec = encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ch_msg);
+    tx_seq_e0 += 1;
+    tx_msg_seq += 1;
+    socket
+        .send_to(&ch_rec, remote)
+        .map_err(|e| format!("DTLS ClientHello send failed: {e}"))?;
+
+    let mut transcript: Vec<u8> = ch_msg.clone();
+    let mut server_random: Option<[u8; 32]> = None;
+    let mut server_pub_ecdhe: Option<Vec<u8>> = None;
+    let mut server_cert_der: Option<Vec<u8>> = None;
+    let mut server_requested_cert = false;
+    let mut got_server_hello_done = false;
+    let mut reassemblers: std::collections::BTreeMap<u16, DtlsHandshakeReassembler> =
+        std::collections::BTreeMap::new();
+    let mut processed_seqs: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    let mut last_retransmit = Instant::now();
+    let mut rx_buf = [0u8; 4096];
+
+    while !got_server_hello_done {
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for DTLS 1.2 ServerHelloDone from WHIP server".into());
+        }
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        match socket.recv_from(&mut rx_buf) {
+            Ok((n, from)) => {
+                let pkt = &rx_buf[..n];
+                if is_stun_packet(pkt) {
+                    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+                    if msg_type == STUN_BINDING_REQUEST {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&pkt[8..20]);
+                        let resp = build_stun_binding_response(&tx_id, from, local_pwd);
+                        let _ = socket.send_to(&resp, from);
+                    }
+                    continue;
+                }
+                for rec in parse_dtls_records(pkt) {
+                    if rec.content_type == CT_ALERT && rec.payload.len() >= 2 {
+                        return Err(format!(
+                            "WHIP DTLS server sent alert level={} desc={}",
+                            rec.payload[0], rec.payload[1]
+                        ));
+                    }
+                    if rec.content_type != CT_HANDSHAKE || rec.epoch != 0 || rec.payload.len() < 12 {
+                        continue;
+                    }
+                    let hs_type = rec.payload[0];
+                    let total_len = ((rec.payload[1] as usize) << 16)
+                        | ((rec.payload[2] as usize) << 8)
+                        | (rec.payload[3] as usize);
+                    let mseq = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
+                    let frag_off = ((rec.payload[6] as usize) << 16)
+                        | ((rec.payload[7] as usize) << 8)
+                        | (rec.payload[8] as usize);
+                    let frag_len = ((rec.payload[9] as usize) << 16)
+                        | ((rec.payload[10] as usize) << 8)
+                        | (rec.payload[11] as usize);
+                    if 12 + frag_len > rec.payload.len() {
+                        continue;
+                    }
+                    if processed_seqs.contains(&mseq) {
+                        continue;
+                    }
+                    let entry = reassemblers
+                        .entry(mseq)
+                        .or_insert_with(|| DtlsHandshakeReassembler::new(hs_type, mseq, total_len));
+                    entry.insert(frag_off, &rec.payload[12..12 + frag_len]);
+                    if !entry.is_complete() {
+                        continue;
+                    }
+                    let full_msg = entry.take_full_dtls_msg();
+                    let body = entry.buf.clone();
+                    processed_seqs.insert(mseq);
+
+                    match hs_type {
+                        HS_HELLO_VERIFY_REQUEST => {
+                            if body.len() >= 3 {
+                                let clen = body[2] as usize;
+                                if 3 + clen <= body.len() {
+                                    cookie = body[3..3 + clen].to_vec();
+                                    ch_msg = make_dtls_hs(
+                                        HS_CLIENT_HELLO,
+                                        tx_msg_seq,
+                                        &build_client_hello_body(&client_random, &cookie),
+                                    );
+                                    ch_rec = encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ch_msg);
+                                    tx_seq_e0 += 1;
+                                    tx_msg_seq += 1;
+                                    // RFC 6347 §4.2.1: transcript restarts with cookie ClientHello.
+                                    transcript = ch_msg.clone();
+                                    socket
+                                        .send_to(&ch_rec, remote)
+                                        .map_err(|e| format!("DTLS cookie ClientHello send failed: {e}"))?;
+                                    last_retransmit = Instant::now();
+                                }
+                            }
+                        }
+                        HS_SERVER_HELLO => {
+                            if body.len() < 38 {
+                                return Err("Truncated DTLS ServerHello".into());
+                            }
+                            let mut sr = [0u8; 32];
+                            sr.copy_from_slice(&body[2..34]);
+                            server_random = Some(sr);
+                            transcript.extend_from_slice(&full_msg);
+                        }
+                        HS_CERTIFICATE => {
+                            if body.len() >= 6 {
+                                let first_len = ((body[3] as usize) << 16)
+                                    | ((body[4] as usize) << 8)
+                                    | (body[5] as usize);
+                                if 6 + first_len <= body.len() {
+                                    server_cert_der = Some(body[6..6 + first_len].to_vec());
+                                }
+                            }
+                            transcript.extend_from_slice(&full_msg);
+                        }
+                        HS_SERVER_KEY_EXCHANGE => {
+                            // ServerECDHParams: curve_type(1)=3, named_curve(2)=0x0017, pub_len(1)=65, pub(65)
+                            if body.len() < 4 {
+                                return Err("Truncated DTLS ServerKeyExchange".into());
+                            }
+                            if body[0] != 3 || u16::from_be_bytes([body[1], body[2]]) != 0x0017 {
+                                return Err("WHIP server selected unsupported ECDHE curve (expected secp256r1)".into());
+                            }
+                            let plen = body[3] as usize;
+                            if 4 + plen > body.len() {
+                                return Err("Truncated server ECDHE public key".into());
+                            }
+                            server_pub_ecdhe = Some(body[4..4 + plen].to_vec());
+                            transcript.extend_from_slice(&full_msg);
+                        }
+                        HS_CERTIFICATE_REQUEST => {
+                            server_requested_cert = true;
+                            transcript.extend_from_slice(&full_msg);
+                        }
+                        HS_SERVER_HELLO_DONE => {
+                            transcript.extend_from_slice(&full_msg);
+                            got_server_hello_done = true;
+                        }
+                        _ => {
+                            transcript.extend_from_slice(&full_msg);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if last_retransmit.elapsed() >= Duration::from_millis(500) {
+                    let _ = socket.send_to(&ch_rec, remote);
+                    last_retransmit = Instant::now();
+                }
+            }
+        }
+    }
+
+    if let (Some(expected_fp), Some(ref cert)) = (expected_remote_fingerprint, &server_cert_der) {
+        let actual_fp = cert_sha256_fingerprint(cert);
+        if !actual_fp.eq_ignore_ascii_case(expected_fp) {
+            return Err(format!(
+                "WHIP server DTLS certificate fingerprint mismatch: expected {expected_fp}, got {actual_fp}"
+            ));
+        }
+    }
+
+    let server_random = server_random.ok_or("Missing DTLS ServerHello random")?;
+    let server_pub = server_pub_ecdhe.ok_or("Missing DTLS ServerKeyExchange ECDHE key")?;
+
+    // Ephemeral P-256 ECDHE keypair for this handshake.
+    let ecdhe_key = P256KeyPair::generate()?;
+    let premaster = ecdhe_key.ecdhe_shared_secret(&server_pub)?;
+    let (master_secret, c_key, s_key, c_iv, s_iv, srtp_keys) =
+        derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+
+    let mut flight = Vec::new();
+    // 1. Optional Certificate (always send when requested by WebRTC server!)
+    if server_requested_cert {
+        let mut cert_body = Vec::with_capacity(local_cert_der.len() + 6);
+        let list_len = (local_cert_der.len() + 3) as u32;
+        cert_body.extend_from_slice(&[
+            ((list_len >> 16) & 0xFF) as u8,
+            ((list_len >> 8) & 0xFF) as u8,
+            (list_len & 0xFF) as u8,
+        ]);
+        let clen = local_cert_der.len() as u32;
+        cert_body.extend_from_slice(&[
+            ((clen >> 16) & 0xFF) as u8,
+            ((clen >> 8) & 0xFF) as u8,
+            (clen & 0xFF) as u8,
+        ]);
+        cert_body.extend_from_slice(local_cert_der);
+        let cert_msg = make_dtls_hs(HS_CERTIFICATE, tx_msg_seq, &cert_body);
+        tx_msg_seq += 1;
+        transcript.extend_from_slice(&cert_msg);
+        flight.push(encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cert_msg));
+        tx_seq_e0 += 1;
+    }
+
+    // 2. ClientKeyExchange (65-byte uncompressed P-256 point)
+    let pub_u = ecdhe_key.pub_point.to_uncompressed();
+    let mut cke_body = Vec::with_capacity(66);
+    cke_body.push(65);
+    cke_body.extend_from_slice(&pub_u);
+    let cke_msg = make_dtls_hs(HS_CLIENT_KEY_EXCHANGE, tx_msg_seq, &cke_body);
+    tx_msg_seq += 1;
+    transcript.extend_from_slice(&cke_msg);
+    flight.push(encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cke_msg));
+    tx_seq_e0 += 1;
+
+    // 3. CertificateVerify (ECDSA-SHA256 over transcript)
+    if server_requested_cert {
+        let sig = local_cert_key.sign_ecdsa_sha256_der(&transcript)?;
+        let mut cv_body = Vec::with_capacity(4 + sig.len());
+        cv_body.extend_from_slice(&[0x04, 0x03]); // sha256 + ecdsa
+        cv_body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+        cv_body.extend_from_slice(&sig);
+        let cv_msg = make_dtls_hs(HS_CERTIFICATE_VERIFY, tx_msg_seq, &cv_body);
+        tx_msg_seq += 1;
+        transcript.extend_from_slice(&cv_msg);
+        flight.push(encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &cv_msg));
+        tx_seq_e0 += 1;
+    }
+
+    // 4. ChangeCipherSpec (epoch 0)
+    flight.push(encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]));
+
+    // 5. Encrypted Finished (epoch 1, seq 0)
+    let thash: [u8; 32] = Sha256::digest(&transcript).into();
+    let verify_data = tls12_prf_sha256(&master_secret, b"client finished", &thash, 12);
+    let fin_msg = make_dtls_hs(HS_FINISHED, tx_msg_seq, &verify_data);
+    transcript.extend_from_slice(&fin_msg);
+    let enc_fin = dtls_gcm_encrypt_record(CT_HANDSHAKE, 1, 0, &c_key, &c_iv, &fin_msg);
+    flight.push(enc_fin);
+
+    for rec in &flight {
+        socket
+            .send_to(rec, remote)
+            .map_err(|e| format!("DTLS client flight send failed: {e}"))?;
+    }
+
+    // Wait for Server ChangeCipherSpec + Server Finished (epoch 1).
+    let expected_server_hash: [u8; 32] = Sha256::digest(&transcript).into();
+    let expected_server_verify =
+        tls12_prf_sha256(&master_secret, b"server finished", &expected_server_hash, 12);
+    let mut got_server_fin = false;
+    last_retransmit = Instant::now();
+
+    while !got_server_fin {
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for DTLS 1.2 Server Finished".into());
+        }
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        match socket.recv_from(&mut rx_buf) {
+            Ok((n, from)) => {
+                let pkt = &rx_buf[..n];
+                if is_stun_packet(pkt) {
+                    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+                    if msg_type == STUN_BINDING_REQUEST {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&pkt[8..20]);
+                        let resp = build_stun_binding_response(&tx_id, from, local_pwd);
+                        let _ = socket.send_to(&resp, from);
+                    }
+                    continue;
+                }
+                for rec in parse_dtls_records(pkt) {
+                    if rec.content_type == CT_ALERT && rec.epoch == 0 && rec.payload.len() >= 2 {
+                        return Err(format!(
+                            "WHIP DTLS server rejected client flight (alert {}:{})",
+                            rec.payload[0], rec.payload[1]
+                        ));
+                    }
+                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 1 {
+                        let pt = dtls_gcm_decrypt_record(&rec, &s_key, &s_iv)?;
+                        if pt.len() >= 24 && pt[0] == HS_FINISHED {
+                            let server_verify = &pt[12..24];
+                            if server_verify != expected_server_verify.as_slice() {
+                                return Err("DTLS 1.2 server Finished verify_data mismatch".into());
+                            }
+                            got_server_fin = true;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if last_retransmit.elapsed() >= Duration::from_millis(500) {
+                    for rec in &flight {
+                        let _ = socket.send_to(rec, remote);
+                    }
+                    last_retransmit = Instant::now();
+                }
+            }
+        }
+    }
+
+    Ok(srtp_keys)
+}
 
 // ============================================================================
 // 7. WebRTC SDP Offer Builder & Answer Parser (H.264 / HEVC / AV1 + Opus + RTCP-FB)
@@ -1904,7 +3642,6 @@ impl Drop for WhipStreamSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;

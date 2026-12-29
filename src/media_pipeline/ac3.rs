@@ -1701,40 +1701,13 @@ pub fn split_syncframes(buffer: &[u8]) -> SyncFrames {
     }
 }
 
-/// Return true when a decoded PCM buffer is effectively silent across every
-/// channel (including centre dialogue and LFE): peak ≤ −36.5 dBFS and RMS ≤ −46 dBFS.
-fn pcm_is_quiet(pcm: &Ac3Pcm) -> bool {
-    let mut peak = 0i32;
-    let mut sum_sq = 0.0f64;
-    let mut count = 0usize;
-    for plane in &pcm.planes {
-        for &sample in plane {
-            let v = i32::from(sample).abs();
-            if v > peak {
-                peak = v;
-            }
-            let norm = f64::from(sample) / 32768.0;
-            sum_sq += norm * norm;
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return false;
-    }
-    let peak_norm = f64::from(peak) / 32768.0;
-    let rms = (sum_sq / count as f64).sqrt();
-    peak_norm <= 0.015 && rms <= 0.005
-}
-
-/// Return true when a single Dolby Digital syncframe decodes to quiet/silence
-/// across all channels (used to safely trim trailing silent audio overhang).
-pub fn frame_is_quiet(frame: &[u8]) -> bool {
-    decode_pcm(frame).is_ok_and(|pcm| pcm_is_quiet(&pcm))
-}
-
-/// The tail of a Dolby Digital track is silent when its last frames either
-/// repeat identically (stopped encoder output) or decode to true low-level
-/// silence across every channel (real studio dithered silence/fade).
+/// The tail of a Dolby Digital track is silent when its last frames are
+/// the same frame.
+///
+/// A Dolby Digital frame carries no clock of its own, so a track that has
+/// gone quiet is written as the same frame over and over. A track that is
+/// still playing is written as frames that differ from one another, so the
+/// frames that end the track tell whether the sound has stopped there.
 ///
 /// The check looks at the frames that cover the given number of seconds at
 /// the end of the track.
@@ -1752,17 +1725,7 @@ pub fn tail_silent(stream: &[u8], seconds: f64) -> bool {
         return false;
     }
     let tail = &split.frames[split.frames.len() - wanted..];
-    if tail.iter().all(|frame| frame == &tail[0]) {
-        return true;
-    }
-    // Studio Dolby Digital fades and digital-black silence carry varying
-    // dithered bitstreams. Decode the trailing frames in-process and measure
-    // true PCM peak and RMS across every channel.
-    let mut joined = Vec::with_capacity(tail.iter().map(Vec::len).sum());
-    for frame in tail {
-        joined.extend_from_slice(frame);
-    }
-    decode_pcm(&joined).is_ok_and(|pcm| pcm_is_quiet(&pcm))
+    tail.iter().all(|frame| frame == &tail[0])
 }
 
 #[cfg(test)]
@@ -2056,30 +2019,5 @@ mod tests {
         assert_eq!(check.channels, 6);
         let pcm = decode_pcm(&like_tone).expect("decode silent TONE");
         assert!(pcm.planes.iter().all(|p| p.iter().all(|&s| s == 0)));
-    }
-
-    #[test]
-    fn tail_silent_recognizes_varying_quiet_frames_and_rejects_audible_tone() {
-        // Real studio Dolby silence often alternates frame headers/bitrates or
-        // dithered zero-energy frames so raw bytes differ across frames while
-        // decoded PCM is silent.
-        let s192 = build_silent_frame(48_000, 2, 192).expect("192 kbps silent");
-        let s224 = build_silent_frame(48_000, 2, 224).expect("224 kbps silent");
-        assert_ne!(s192, s224);
-        let mut dithered_silence = Vec::new();
-        for i in 0..25 {
-            dithered_silence.extend_from_slice(if i % 2 == 0 { &s192 } else { &s224 });
-        }
-        assert!(tail_silent(&dithered_silence, 0.7));
-        assert!(frame_is_quiet(&s192));
-        assert!(!frame_is_quiet(&TONE));
-
-        // An audible tone mixed into the tail must never pass as silent.
-        let mut audible_tail = Vec::new();
-        for _ in 0..24 {
-            audible_tail.extend_from_slice(&s192);
-        }
-        audible_tail.extend_from_slice(&TONE);
-        assert!(!tail_silent(&audible_tail, 0.7));
     }
 }

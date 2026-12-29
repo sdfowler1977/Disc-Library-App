@@ -303,70 +303,21 @@ pub(crate) fn reject_path_traversal(path: &Path, label: &str) -> Result<(), Stri
 }
 
 /// Reject a CUE `FILE`/`CDTEXTFILE` reference that escapes the sheet's own
-/// directory. Only a single plain file name (one `Component::Normal`, zero path
-/// separators `/` or `\`, no drive prefix `:`, no control chars or `.`/`..`) is allowed.
+/// directory. Only a plain file name is contained; separators, `..`, a
+/// leading root and the empty name all escape when joined onto the sheet's
+/// directory.
 pub(crate) fn reject_cue_reference_escape(name: &str, role: &str) -> Result<(), String> {
-    let invalid_chars = name.trim().is_empty()
-        || name == "."
-        || name == ".."
-        || name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control());
-    let mut comps = Path::new(name).components();
-    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
-        && comps.next().is_none();
-    if !invalid_chars && single_normal {
+    let contained = !name.is_empty()
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if contained {
         Ok(())
     } else {
         Err(format!(
-            "CUE {role} reference {name:?} must be a single plain file name in the sheet's directory"
+            "CUE {role} reference {name:?} must be a plain file name in the sheet's directory"
         ))
     }
-}
-
-/// Resolve a CUE `FILE`/`CDTEXTFILE` reference strictly inside `base_dir`, refusing
-/// path escapes, multi-segment paths, symbolic links, non-regular files, and canonical escapes.
-pub(crate) fn resolve_contained_cue_reference(
-    base_dir: &Path,
-    name: &str,
-    role: &str,
-) -> Result<PathBuf, String> {
-    reject_cue_reference_escape(name, role)?;
-    let candidate = base_dir.join(name);
-    let sym_meta = fs::symlink_metadata(&candidate).map_err(|e| {
-        format!(
-            "Referenced {role} file {} missing: {e}",
-            candidate.display()
-        )
-    })?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(format!(
-            "CUE {role} reference {name:?} must not be a symbolic link"
-        ));
-    }
-    if !sym_meta.is_file() {
-        return Err(format!(
-            "CUE {role} reference {name:?} must be a regular file in the sheet's directory"
-        ));
-    }
-    let canon_base = fs::canonicalize(base_dir).map_err(|e| {
-        format!(
-            "Cannot canonicalize CUE directory {}: {e}",
-            base_dir.display()
-        )
-    })?;
-    let canon_target = fs::canonicalize(&candidate).map_err(|e| {
-        format!(
-            "Cannot canonicalize CUE {role} reference {}: {e}",
-            candidate.display()
-        )
-    })?;
-    if canon_target.parent() != Some(canon_base.as_path()) {
-        return Err(format!(
-            "CUE {role} reference {name:?} resolves outside the sheet's directory"
-        ));
-    }
-    Ok(candidate)
 }
 
 /// Validate a directory-only authoring target (`author_dvd`, `author_bdmv`),
@@ -1393,10 +1344,11 @@ pub fn verify_cdda_cue(cue_path: &Path) -> Result<VerifiedCddaReport, String> {
     }
 
     let bin_file_name = bin_name.ok_or("CUE sheet missing FILE ... BINARY declaration")?;
-    let bin_path = resolve_contained_cue_reference(base_dir, &bin_file_name, "FILE")?;
+    reject_cue_reference_escape(&bin_file_name, "FILE")?;
     if track_indices.is_empty() {
         return Err("CUE sheet contains no AUDIO tracks with INDEX 01".to_owned());
     }
+    let bin_path = base_dir.join(&bin_file_name);
     let bin_meta = fs::metadata(&bin_path)
         .map_err(|e| format!("Referenced BIN file {} missing: {e}", bin_path.display()))?;
     let total_bytes = bin_meta.len();
@@ -1420,7 +1372,8 @@ pub fn verify_cdda_cue(cue_path: &Path) -> Result<VerifiedCddaReport, String> {
     let mut cdt_path = None;
     let mut cdt_packs_verified = 0usize;
     if let Some(cdt_rel) = cdt_name {
-        let p = resolve_contained_cue_reference(base_dir, &cdt_rel, "CDTEXTFILE")?;
+        reject_cue_reference_escape(&cdt_rel, "CDTEXTFILE")?;
+        let p = base_dir.join(&cdt_rel);
         let cdt_bytes = fs::read(&p)
             .map_err(|e| format!("Referenced CDTEXTFILE {} missing: {e}", p.display()))?;
         if cdt_bytes.is_empty() || cdt_bytes.len() % 18 != 0 {
@@ -1512,51 +1465,4 @@ pub fn parse_cdda_cue_burn_plan(
         return Err("CUE sheet contains no burnable AUDIO tracks".to_owned());
     }
     Ok((report, entries))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cue_reference_escape_rejects_subpaths_backslashes_and_symlinks() {
-        assert!(reject_cue_reference_escape("album.bin", "FILE").is_ok());
-        for bad in [
-            "",
-            "   ",
-            ".",
-            "..",
-            "sub/track.bin",
-            "a/b/c.bin",
-            "..\\..\\escape.bin",
-            "sub\\track.bin",
-            "/etc/passwd",
-            "C:track.bin",
-            "bad\0name.bin",
-        ] {
-            assert!(
-                reject_cue_reference_escape(bad, "FILE").is_err(),
-                "expected reject_cue_reference_escape to reject {bad:?}"
-            );
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let root = std::env::temp_dir().join(format!("cue-symlink-unit-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            let cue_dir = root.join("cue");
-            fs::create_dir_all(&cue_dir).unwrap();
-            let outside = root.join("outside.bin");
-            fs::write(&outside, vec![0u8; CDDA_FRAME_BYTES]).unwrap();
-            let link = cue_dir.join("escaped.bin");
-            symlink(&outside, &link).unwrap();
-            let err = resolve_contained_cue_reference(&cue_dir, "escaped.bin", "FILE").unwrap_err();
-            assert!(
-                err.contains("symbolic link"),
-                "expected symlink rejection, got: {err}"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
 }
