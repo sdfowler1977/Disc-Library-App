@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4f53ed703303c10c4fa820d1dc171e5c67086097be8acd333e954e1df8bdcab1",
+  "content_digest": "sha256:9e3caece0078b935fc4fc9b04f4e0c0fa0c7e6ca5b808094482c465f9897909c",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -612,6 +612,39 @@
         "overwrite:bool",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "psd_sequence": {
+      "label": "Layered document sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "compression:choice:raw|rle|zip|zip_prediction",
+        "color_mode:choice:bitmap|grayscale|indexed|rgb|cmyk|multichannel|duotone|lab",
+        "alpha:choice:source|opaque",
+        "bit_depth:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "queue_depth:uint",
+        "yolo:bool",
+        "codec:choice:lossless|h264",
+        "bitrate_kbps:uint"
       ]
     },
     "keyframe_motion": {
@@ -1442,7 +1475,9 @@
       "label": "Recording start",
       "fields": [
         "name:text",
-        "scene:text"
+        "scene:text",
+        "ad_skip_enter_frames:uint",
+        "ad_skip_resume_frames:uint"
       ]
     },
     "capture_stop": {
@@ -2059,6 +2094,39 @@
         "max_lines:uint",
         "cea_channel:choice:cc1|cc2|cc3|cc4|708",
         "overwrite:bool"
+      ]
+    },
+    "ad_breaks": {
+      "label": "Ad breaks & chapters",
+      "actions": [
+        "auto",
+        "analyze",
+        "export",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "cuts:list:start_ms.uint|end_ms.uint",
+        "markers:list:at_ms.uint|label.text",
+        "silence_db:int",
+        "silence_ms:uint",
+        "black_luma:uint",
+        "black_spread:uint",
+        "black_chroma:uint",
+        "black_ms:uint",
+        "chapter_ms:uint",
+        "scene_percent:uint",
+        "logo_percent:uint",
+        "level_db:uint",
+        "spectrum_percent:uint",
+        "repeat_ms:uint",
+        "min_ad_ms:uint",
+        "max_ad_ms:uint",
+        "score:uint",
+        "snap_ms:uint",
+        "stream_chunk_bytes:uint",
+        "audio_working_bytes:uint"
       ]
     },
     "render_delay": {

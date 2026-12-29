@@ -156,6 +156,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
             "n" => json!({"type":"integer","minimum":0}),
             "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
+            "o" => json!({"type":"object"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
             }
@@ -481,6 +482,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
+                | "ad_breaks"
                 | "scene_collections"
                 | disc_library::settings_registry::CAPTURE_SCHEDULER_OPERATION
                 | "scene_cut"
@@ -939,10 +941,16 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 Some(min) => v.as_i64().is_some_and(|n| n >= min) || v.as_u64().is_some(),
                 None => v.is_i64() || v.is_u64(),
             };
-            let max_ok = match d.get("maximum").and_then(V::as_u64) {
+            let max_ok = match d.get("maximum") {
                 Some(max) => {
-                    v.as_u64().is_some_and(|n| n <= max)
-                        || v.as_i64().is_some_and(|n| (n as i128) <= max as i128)
+                    if let Some(max) = max.as_u64() {
+                        v.as_u64().is_some_and(|n| n <= max)
+                            || v.as_i64().is_some_and(|n| (n as i128) <= i128::from(max))
+                    } else if let Some(max) = max.as_i64() {
+                        v.as_i64().is_some_and(|n| n <= max)
+                    } else {
+                        true
+                    }
                 }
                 None => true,
             };
@@ -1319,7 +1327,7 @@ fn command_checked_with_cancel(
     };
     exec.map_err(|message| (-32603, message))
 }
-fn rpc(a: &dyn App, b: &V) -> Option<V> {
+pub(crate) fn rpc(a: &dyn App, b: &V) -> Option<V> {
     rpc_with_state(a, None, b)
 }
 fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> {
