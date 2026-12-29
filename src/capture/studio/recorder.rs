@@ -12159,6 +12159,29 @@ mod tests {
     }
 
     #[test]
+    fn live_loudness_recording_clock_keeps_quantized_frames_across_cuts() {
+        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+        let path = std::env::temp_dir().join(format!("capture-cuts-{}.mp4", std::process::id()));
+        let options = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4, 64, 64, (30, 1), 512, None,
+        );
+        let mut sink = ContainerMediaSink::create(&path, options).unwrap();
+        let pixels = vec![64; 64 * 64 * 4];
+        for pts in [0, 33, 66, 330, 363, 396] {
+            if pts == 330 {
+                sink.interrupt_capture_picture();
+            }
+            sink.push_capture_picture(&pixels, pts).unwrap();
+        }
+        sink.flush_capture_picture().unwrap();
+        sink.finish().unwrap();
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&path).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(video.sizes.len(), 6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn live_loudness_recording_clock_holds_gaps_and_excludes_pauses() {
         use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
         for cfr in [true, false] {

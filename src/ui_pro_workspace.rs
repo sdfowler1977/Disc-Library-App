@@ -1097,11 +1097,8 @@ impl App {
                 };
                 format!("IN {} OUT {} LUFS", fmt(reading.input_lufs), fmt(reading.output_lufs))
             });
-            c.txt(ix, ry + 1, (iw - 126).max(0), &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
-            c.text(ix + iw - 124, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
-            if track_id > 1 {
-                self.btn(c, ix + iw - 62, ry - 2, 62, 15, &format!("pro:loudness:{track_id}"), "LUFS", if loudness.is_some() { 2 } else { 0 });
-            }
+            c.txt(ix, ry + 1, (iw - 62).max(0), &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            c.text(ix + iw - 56, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
             if let (Some(text), Some(reading)) = (&badge, loudness) {
                 let on_target = reading.output_lufs.is_some_and(|out| (out - reading.target_lufs).abs() <= 1.0);
                 let color = if reading.bypass { AMBER } else if on_target { GREEN } else { SOFT };
@@ -1121,11 +1118,16 @@ impl App {
             } else {
                 (0.0f32, 0.0f32)
             };
-            let meter_w = (iw - 116).max(60);
+            let bx = ix + iw - 112;
+            let meter_w = if track_id > 1 {
+                self.btn(c, bx - 58, ry + 14, 54, 24, &format!("pro:loudness:{track_id}"), "LUFS", if loudness.is_some() { 2 } else { 0 });
+                iw - 174
+            } else {
+                iw - 116
+            };
             c.meter_h(ix, ry + 17, meter_w, 18, lvl, pk, eff_muted);
 
             // Precision dB steppers + Mute / Solo controls (>= 24x24)
-            let bx = ix + meter_w + 4;
             self.btn(c, bx, ry + 14, 24, 24, &format!("pro:gain_dn:{track_id}"), "-", 0);
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
@@ -1176,10 +1178,10 @@ impl App {
         let enabled = cfg["loudness_enabled"].as_bool().unwrap_or(false);
         let bypass = cfg["loudness_bypass"].as_bool().unwrap_or(false);
         c.txt(x, y + 4, w - 60, &format!("LUFS · {source}"), 12, true, WHITE);
-        self.btn(c, x + w - 56, y, 56, 22, "pro:loudness:done", "Back", 0);
+        self.btn(c, x + w - 56, y, 56, 24, "pro:loudness:done", "Back", 0);
         let half = (w - 4) / 2;
-        self.btn(c, x, y + 25, half, 22, "pro:loudness:enabled", if enabled { "Enabled" } else { "Off" }, if enabled { 2 } else { 0 });
-        self.btn(c, x + half + 4, y + 25, half, 22, "pro:loudness:bypass", "Bypass", if bypass { 4 } else { 0 });
+        self.btn(c, x, y + 25, half, 24, "pro:loudness:enabled", if enabled { "Enabled" } else { "Off" }, if enabled { 2 } else { 0 });
+        self.btn(c, x + half + 4, y + 25, half, 24, "pro:loudness:bypass", "Bypass", if bypass { 4 } else { 0 });
         for (i, (field, label, unit, default)) in [
             ("target_lufs", "Target", "LUFS", -23.0),
             ("ceiling_dbtp", "Ceiling", "dBTP", -1.0),
@@ -1188,8 +1190,8 @@ impl App {
             let row = y + 51 + i as i32 * 25;
             let value = cfg[format!("loudness_{field}")].as_f64().unwrap_or(default);
             c.txt(x, row + 4, w - 64, &format!("{label}  {value:.1} {unit}"), 11, false, SOFT);
-            self.btn(c, x + w - 60, row, 28, 22, &format!("pro:loudness:{field}:-"), "-", 0);
-            self.btn(c, x + w - 28, row, 28, 22, &format!("pro:loudness:{field}:+"), "+", 0);
+            self.btn(c, x + w - 60, row, 28, 24, &format!("pro:loudness:{field}:-"), "-", 0);
+            self.btn(c, x + w - 28, row, 28, 24, &format!("pro:loudness:{field}:+"), "+", 0);
         }
     }
 
@@ -2049,6 +2051,7 @@ mod pro_workspace_tests {
         }
         assert!(app.hits.iter().any(|h| h.action == "pro:loudness:enabled"));
         assert!(app.hits.iter().any(|h| h.action == "pro:loudness:2"));
+        ui_tests::assert_clean_hit_geometry(&app, 720, 236, "loudness controls and meters");
         if let Some(path) = std::env::var_os("DISC_MIXER_SNAPSHOT") {
             fs::write(path, disc_library::snapshot_png::encode(720, 236, canvas.data(), &[])).unwrap();
         }

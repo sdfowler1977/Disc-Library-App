@@ -7452,8 +7452,10 @@ impl ContainerMediaSink {
         let start = clock.elapsed_us;
         clock.elapsed_us = start.saturating_add(step);
         if self.options.cfr {
-            let slot = (u128::from(clock.elapsed_us) * u128::from(num))
-                / (1_000_000 * u128::from(den));
+            // Millisecond timestamps quantize 30 Hz to 33 or 34 ms. Round to
+            // the nearest slot so a 33 ms picture survives after 0 ms.
+            let period = 1_000_000 * u128::from(den);
+            let slot = (u128::from(clock.elapsed_us) * u128::from(num) + period / 2) / period;
             if slot < u128::from(clock.submitted) {
                 return Ok(());
             }
