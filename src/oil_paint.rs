@@ -551,7 +551,7 @@ pub struct ExecutionReceipt {
     pub selected: String,
     /// Human-readable device identity that executed the kernel.
     pub device_name: String,
-    /// Device class (`gpu`, `npu`, or `cpu`).
+    /// Device class (`gpu`, `npu`, `cpu_matrix`, `cpu_vector`, or `cpu`).
     pub device_class: String,
     /// CPU vector/matrix ISA features detected on the host.
     pub cpu_isa: Vec<String>,
@@ -1002,6 +1002,9 @@ fn hardware_accelerators_disabled_reason() -> Option<&'static str> {
 
 fn simd_backend_rank(backend: &str) -> u8 {
     match backend {
+        "cpu_sme2" => 8,
+        "cpu_sme" => 7,
+        "cpu_sve2" => 6,
         "cpu_avx512f" => 5,
         "cpu_avx2" => 4,
         "cpu_sve" => 3,
@@ -1013,6 +1016,9 @@ fn simd_backend_rank(backend: &str) -> u8 {
 
 fn simd_rank_to_backend(rank: u8) -> &'static str {
     match rank {
+        8 => "cpu_sme2",
+        7 => "cpu_sme",
+        6 => "cpu_sve2",
         5 => "cpu_avx512f",
         4 => "cpu_avx2",
         3 => "cpu_sve",
@@ -1077,6 +1083,27 @@ fn blur_vertical(
 /// The luma of a colour, in the range zero to one.
 fn luma_of(colour: [u32; 3], scale: f32) -> f32 {
     (0.2126 * colour[0] as f32 + 0.7152 * colour[1] as f32 + 0.0722 * colour[2] as f32) / scale
+}
+
+fn validate_luma_readback<P: Picture + ?Sized>(picture: &P, output: &[f32], plane: usize) -> R<()> {
+    if output.len() != plane {
+        return Err(format!(
+            "the accelerator returned {} luma values for {plane} pixels",
+            output.len()
+        ));
+    }
+    let scale = picture.scale() as f32;
+    for (index, &value) in output.iter().enumerate() {
+        let reference = luma_of(picture.colour(index), scale);
+        // Device input is normalised before the convolution. Allow the existing
+        // rounding tolerance, but require a finite match at every pixel.
+        if !value.is_finite() || !reference.is_finite() || (value - reference).abs() > 1e-4 {
+            return Err(format!(
+                "the accelerator luma differs from the reference at pixel {index}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Split a plane of rows into the rows of every band, for a plane that is
@@ -1181,7 +1208,6 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
     width: usize,
     height: usize,
     policy: &BudgetPolicy,
-    reference: &dyn Fn(usize) -> f32,
 ) -> Result<DeviceLuma, String> {
     if matches!(
         settings.accelerator,
@@ -1269,15 +1295,7 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
         &weights,
     )?;
     drop(input);
-    if output.len() != output_len || output.iter().any(|value| !value.is_finite()) {
-        return Err("the accelerator returned a short or non-finite luma readback".into());
-    }
-    let step = (plane / 64).max(1);
-    for index in (0..plane).step_by(step) {
-        if (output[index] - reference(index)).abs() > 1e-4 {
-            return Err("the accelerator readback differs from the reference".into());
-        }
-    }
+    validate_luma_readback(picture, &output, output_len)?;
     let out_bytes = (output_len * std::mem::size_of::<f32>()) as u64;
     let lease = reserve_dispatch(policy, out_bytes, None)
         .map_err(|err| format!("accelerator luma readback ({out_bytes} bytes): {err}"))?;
@@ -1320,16 +1338,14 @@ fn contours<P: Picture + ?Sized>(
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
-    let scale = picture.scale() as f32;
     let allow_simd = !matches!(settings.accelerator, AcceleratorMode::Cpu);
     let executed_simd = AtomicU8::new(0);
     let mut peak_workers = 1usize;
     // The luma of the picture, measured on an accelerator when one is
     // available and checked against the reference, and on the host processor
     // (SIMD or scalar) otherwise.
-    let reference = |index: usize| -> f32 { luma_of(picture.colour(index), scale) };
     let mut fallback = None;
-    let source = match try_accelerator_luma(settings, picture, width, height, policy, &reference) {
+    let source = match try_accelerator_luma(settings, picture, width, height, policy) {
         Ok(device) => LumaSource::Device(device),
         Err(reason) => {
             if !matches!(
@@ -1680,6 +1696,25 @@ fn bilinear<P: Picture + ?Sized>(
     sum
 }
 
+/// Number of samples before the next interpolation boundary in this axis.
+/// Reflect backwards travel so that the next boundary is always to the right.
+fn edge_span(position: f64, delta: f64, last: f64) -> usize {
+    let position = if delta < 0.0 {
+        last - position
+    } else {
+        position
+    };
+    if delta == 0.0 || last == 0.0 || position >= last {
+        return usize::MAX;
+    }
+    let next = if position < 0.0 {
+        0.0
+    } else {
+        position.floor() + 1.0
+    };
+    ((next - position) / delta.abs()).ceil() as usize
+}
+
 /// The colour one brush mark carries.
 ///
 /// The mark reads the picture along the contour it sits on, so the paint it
@@ -1699,26 +1734,41 @@ fn dab_colour<P: Picture + ?Sized>(
     let count = if half_length < 0.5 {
         1usize
     } else {
-        ((2.0 * half_length).round() as usize + 1).clamp(1, 33)
+        (2.0 * half_length).round() as usize + 1
     };
     let (sine, cosine) = angle.sin_cos();
-    let mut sum = [0.0f64; 3];
-    for step in 0..count {
+    let position = |step: f64| {
         let along = if count == 1 {
             0.0
         } else {
-            -1.0 + 2.0 * step as f64 / (count - 1) as f64
+            -1.0 + 2.0 * step / (count - 1) as f64
         };
-        let colour = bilinear(
-            picture,
-            width,
-            height,
+        (
             x + along * half_length * cosine,
             y + along * half_length * sine,
-        );
-        for channel in 0..3 {
-            sum[channel] += colour[channel];
+        )
+    };
+    let spacing = 2.0 * half_length / (count - 1).max(1) as f64;
+    let (right, bottom) = ((width - 1) as f64, (height - 1) as f64);
+    let mut sum = [0.0f64; 3];
+    let mut step = 0;
+    while step < count {
+        let (mut sx, mut sy) = position(step as f64);
+        let mut span = 1;
+        if sx < 0.0 || sx > right || sy < 0.0 || sy > bottom {
+            // A very long stroke can extend billions of samples past an edge.
+            // With one axis clamped, interpolation is linear until the next
+            // grid line. Its midpoint gives the exact mean of this whole run.
+            span = edge_span(sx, spacing * cosine, right)
+                .min(edge_span(sy, spacing * sine, bottom))
+                .clamp(1, count - step);
+            (sx, sy) = position(step as f64 + (span - 1) as f64 * 0.5);
         }
+        let colour = bilinear(picture, width, height, sx, sy);
+        for channel in 0..3 {
+            sum[channel] += colour[channel] * span as f64;
+        }
+        step += span;
     }
     let scale = f64::from(picture.scale());
     let mut carried = [0u32; 3];
@@ -2189,10 +2239,10 @@ fn build_receipt(
             discovered_accelerators: discovered,
         },
         None => {
-            let device_class = if cpu_backend == "cpu_scalar" {
-                "cpu"
-            } else {
-                "cpu_vector"
+            let device_class = match cpu_backend {
+                "cpu_scalar" => "cpu",
+                "cpu_sme" | "cpu_sme2" => "cpu_matrix",
+                _ => "cpu_vector",
             };
             ExecutionReceipt {
                 requested: settings.accelerator.key().to_owned(),
@@ -2246,6 +2296,113 @@ mod tests {
             stroke_length: 16,
             workers,
             ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn long_stroke_colour_includes_every_intervening_pixel() {
+        let mut data: Vec<u8> = (0..65)
+            .flat_map(|x| {
+                if x % 2 == 0 {
+                    [0, 255, 49, 255]
+                } else {
+                    [255, 0, 49, 255]
+                }
+            })
+            .collect();
+        let picture = Bytes8 {
+            data: &mut data,
+            width: 65,
+            height: 1,
+        };
+        let mut settings = Settings {
+            stroke_length: 128,
+            detail: 0.0,
+            ..Settings::default()
+        };
+        let colour = |settings: &Settings| dab_colour(&picture, 65, 1, 32.0, 0.0, 0.0, settings);
+        // The 65 equally spaced positions include 32 red and 33 green pixels.
+        assert_eq!(colour(&settings), [126, 129, 49]);
+        settings.detail = 1.0;
+        assert_eq!(colour(&settings), [0, 255, 49]);
+    }
+
+    #[test]
+    fn long_strokes_preserve_edge_weights_and_fractional_interpolation() {
+        let (width, height) = (9, 7);
+        let mut data: Vec<u8> = (0..width * height)
+            .flat_map(|i| [(i * 71) as u8, (i * 19) as u8, (i * 37) as u8, 255])
+            .collect();
+        let picture = Bytes8 {
+            data: &mut data,
+            width,
+            height,
+        };
+        let mut settings = Settings {
+            stroke_length: 1024,
+            detail: 0.0,
+            ..Settings::default()
+        };
+        for angle in [0.0f64, 0.01, -0.027, 1.572, 2.5, -3.14] {
+            let (sin, cos) = angle.sin_cos();
+            let mut sum = [0.0; 3];
+            for step in -256..=256 {
+                let sample = bilinear(
+                    &picture,
+                    width,
+                    height,
+                    3.2 + step as f64 * cos,
+                    2.7 + step as f64 * sin,
+                );
+                for channel in 0..3 {
+                    sum[channel] += sample[channel];
+                }
+            }
+            assert_eq!(
+                dab_colour(&picture, width, height, 3.2, 2.7, angle, &settings),
+                sum.map(|v| (v / 513.0).round() as u32)
+            );
+        }
+        settings.stroke_length = u32::MAX;
+        let left = picture.colour(0);
+        let right = picture.colour(width - 1);
+        assert_eq!(
+            dab_colour(&picture, width, height, 4.0, 0.0, 0.0, &settings),
+            std::array::from_fn(|c| (left[c] + right[c]) / 2)
+        );
+    }
+
+    #[test]
+    fn accelerator_luma_rejects_corruption_at_every_position_and_wrong_lengths() {
+        let (width, height) = (32, 24);
+        let mut data = fixture(width, height);
+        let picture = Bytes8 {
+            data: &mut data,
+            width,
+            height,
+        };
+        let size = width * height;
+        let mut output: Vec<_> = (0..size)
+            .map(|index| luma_of(picture.colour(index), 255.0))
+            .collect();
+        let validate = |values: &[f32]| validate_luma_readback(&picture, values, size);
+        validate(&output).unwrap();
+        for index in 0..size {
+            let original = output[index];
+            output[index] = 1.0 - original;
+            assert!(
+                validate(&output).is_err(),
+                "undetected error at pixel {index}"
+            );
+            output[index] = original;
+        }
+        assert!(validate(&output[..size - 1]).is_err());
+        output.push(0.0);
+        assert!(validate(&output).is_err());
+        output.pop();
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            output[size - 1] = invalid;
+            assert!(validate(&output).is_err());
         }
     }
 
@@ -2464,7 +2621,11 @@ mod tests {
             assert_eq!(simd_report.execution.device_class, "cpu");
             assert!(simd_report.execution.fallback.is_some());
         } else {
-            assert_eq!(simd_report.execution.device_class, "cpu_vector");
+            let class = match expected_vector {
+                "cpu_sme" | "cpu_sme2" => "cpu_matrix",
+                _ => "cpu_vector",
+            };
+            assert_eq!(simd_report.execution.device_class, class);
             assert!(
                 simd_report.execution.fallback.is_none(),
                 "successful SIMD dispatch must not report fallback: {:?}",
@@ -2477,7 +2638,7 @@ mod tests {
                     auto_report.execution.selected, expected_vector,
                     "auto CPU fallback must dispatch real SIMD kernels"
                 );
-                assert_eq!(auto_report.execution.device_class, "cpu_vector");
+                assert_eq!(auto_report.execution.device_class, class);
             }
         }
     }
@@ -2747,7 +2908,14 @@ mod tests {
 
     #[test]
     fn simd_backend_rank_round_trips_only_implemented_arm_and_x86_tiers() {
-        let arm_tiers = ["cpu_scalar", "cpu_neon", "cpu_sve"];
+        let arm_tiers = [
+            "cpu_scalar",
+            "cpu_neon",
+            "cpu_sve",
+            "cpu_sve2",
+            "cpu_sme",
+            "cpu_sme2",
+        ];
         let mut prev_rank = None;
         for backend in arm_tiers {
             let rank = simd_backend_rank(backend);
@@ -2764,9 +2932,8 @@ mod tests {
             }
             prev_rank = Some(rank);
         }
-        // Unimplemented SVE2/SME names must never be promoted as executed tiers.
+        // A combined name must never imply additional instructions ran.
         for phantom in [
-            "cpu_sve2",
             "cpu_sme_neon",
             "cpu_sme_sve",
             "cpu_sme_sve2",

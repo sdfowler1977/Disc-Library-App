@@ -39,21 +39,74 @@ fn detect_arm_sme_os() -> (bool, bool) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-fn detect_arm_sme_os() -> (bool, bool) {
-    // Linux AT_HWCAP2 (26): HWCAP2_SME = 1 << 23, HWCAP2_SME2 = 1 << 37.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn arm_hwcap2() -> usize {
     unsafe extern "C" {
         fn getauxval(kind: usize) -> usize;
     }
     const AT_HWCAP2: usize = 26;
+    // SAFETY: `getauxval(AT_HWCAP2)` is a read-only auxiliary-vector query.
+    unsafe { getauxval(AT_HWCAP2) }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn detect_arm_sme_os() -> (bool, bool) {
     const HWCAP2_SME: usize = 1 << 23;
     const HWCAP2_SME2: usize = 1 << 37;
-    // SAFETY: `getauxval(AT_HWCAP2)` is a read-only libc auxiliary-vector query.
-    let hwcap2 = unsafe { getauxval(AT_HWCAP2) };
+    let hwcap2 = arm_hwcap2();
     ((hwcap2 & HWCAP2_SME) != 0, (hwcap2 & HWCAP2_SME2) != 0)
 }
 
-#[cfg(all(target_arch = "aarch64", not(any(windows, target_os = "linux"))))]
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+fn detect_arm_sme_os() -> (bool, bool) {
+    fn enabled(name: &std::ffi::CStr) -> bool {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                len: *mut usize,
+                new: *mut std::ffi::c_void,
+                new_len: usize,
+            ) -> i32;
+        }
+        let mut flag = 0u32;
+        let mut len = std::mem::size_of_val(&flag);
+        // SAFETY: Read a single integer feature flag into sized local storage.
+        let status = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                std::ptr::from_mut(&mut flag).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        status == 0 && flag != 0
+    }
+    static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *FEATURES.get_or_init(|| {
+        (
+            enabled(c"hw.optional.arm.FEAT_SME"),
+            enabled(c"hw.optional.arm.FEAT_SME2"),
+        )
+    })
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    ))
+))]
 fn detect_arm_sme_os() -> (bool, bool) {
     (false, false)
 }
@@ -5356,26 +5409,69 @@ pub fn halftone_screen_span_rgba16(
 // 6. Oil-Paint Contour Analysis Kernels (Luma, Structure Tensor, Vertical Blur)
 // ===========================================================================
 
-/// Select the highest Arm64 kernel backend that the oil-paint contour
-/// kernels actually implement and execute for the given hardware/OS ISA
-/// capabilities.
-///
-/// Detected SVE2/SME/SME2 capabilities remain reported separately in
-/// [`detected_cpu_isa`]; this selector only names the kernel ISA tier whose
-/// instructions actually run (`cpu_sve`, `cpu_neon`, or `cpu_scalar`).
+/// Highest eligible luma kernel. Streaming SME does not require non-streaming SVE.
 pub fn select_oil_paint_arm_backend(
-    _has_sme2: bool,
-    _has_sme: bool,
-    _has_sve2: bool,
+    has_sme2: bool,
+    has_sme: bool,
+    has_sve2: bool,
     has_sve: bool,
     has_neon: bool,
 ) -> &'static str {
-    if has_sve {
+    if has_sme && has_sme2 {
+        "cpu_sme2"
+    } else if has_sme {
+        "cpu_sme"
+    } else if has_sve && has_sve2 {
+        "cpu_sve2"
+    } else if has_sve {
         "cpu_sve"
     } else if has_neon {
         "cpu_neon"
     } else {
         "cpu_scalar"
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn oil_paint_matrix_features() -> (bool, bool) {
+    let (sme, sme2) = detect_arm_sme_os();
+    if !sme {
+        return (false, false);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const HWCAP2_SME_F32F32: usize = 1 << 29;
+        if arm_hwcap2() & HWCAP2_SME_F32F32 == 0 {
+            return (false, false);
+        }
+    }
+    // Processor flags alone do not establish an OS streaming/ZA contract.
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )) {
+        return (false, false);
+    }
+    let state: u64;
+    let lazy_save: u64;
+    // SAFETY: The OS enables SME. Refuse to overwrite live streaming state,
+    // live ZA, or a caller's pending lazy save. These are per-thread checks.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension sme",
+            "mrs {state}, SVCR",
+            "mrs {lazy_save}, TPIDR2_EL0",
+            ".arch_extension nosme",
+            state = out(reg) state,
+            lazy_save = out(reg) lazy_save,
+            options(nostack, nomem, preserves_flags),
+        );
+    }
+    if state & 3 == 0 && lazy_save == 0 {
+        (true, sme2)
+    } else {
+        (false, false)
     }
 }
 
@@ -5388,7 +5484,7 @@ pub fn oil_paint_vector_backend(allow_simd: bool) -> &'static str {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let (has_sme, has_sme2) = detect_arm_sme_os();
+        let (has_sme, has_sme2) = oil_paint_matrix_features();
         select_oil_paint_arm_backend(
             has_sme2,
             has_sme,
@@ -5617,6 +5713,111 @@ unsafe fn oil_paint_luma_row_sve(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) 
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve2")]
+unsafe fn oil_paint_luma_row_sve2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    // SAFETY: The caller checks SVE2 and equal, nonempty slices. WHILEGT
+    // predicates the remaining words as the count decreases. LD3W reads only
+    // those RGB triples, including the last partial vector.
+    core::arch::asm!(
+        "dup z3.s, {kr:w}",
+        "dup z4.s, {kg:w}",
+        "dup z5.s, {kb:w}",
+        "dup z6.s, {scale:w}",
+        "2:",
+        "whilegt p0.s, {remaining}, xzr",
+        "ld3w {{z0.s, z1.s, z2.s}}, p0/z, [{rgb}]",
+        "ucvtf z0.s, p0/m, z0.s",
+        "ucvtf z1.s, p0/m, z1.s",
+        "ucvtf z2.s, p0/m, z2.s",
+        "fmul z0.s, z0.s, z3.s",
+        "fmul z1.s, z1.s, z4.s",
+        "fmul z2.s, z2.s, z5.s",
+        "fadd z0.s, z0.s, z1.s",
+        "fadd z0.s, z0.s, z2.s",
+        "fdiv z0.s, p0/m, z0.s, z6.s",
+        "st1w {{z0.s}}, p0, [{out}]",
+        "addvl {rgb}, {rgb}, #3",
+        "addvl {out}, {out}, #1",
+        "decw {remaining}",
+        "cmp {remaining}, #0",
+        "b.gt 2b",
+        remaining = inout(reg) rgb.len() => _,
+        rgb = inout(reg) rgb.as_ptr() => _,
+        out = inout(reg) out.as_mut_ptr() => _,
+        kr = in(reg) 0.2126f32.to_bits(),
+        kg = in(reg) 0.7152f32.to_bits(),
+        kb = in(reg) 0.0722f32.to_bits(),
+        scale = in(reg) scale.to_bits(),
+        out("z0") _, out("z1") _, out("z2") _, out("z3") _,
+        out("z4") _, out("z5") _, out("z6") _, out("p0") _,
+        options(nostack),
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn oil_paint_luma_row_sme<const SME2: bool>(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    let weights = [0.2126f32, 0.7152, 0.0722];
+    // SAFETY: The caller verified streaming FP32 outer products and private
+    // ZA availability on this thread. No Rust calls or exits occur between
+    // SMSTART and SMSTOP. Mode changes clobber all vector/predicate state,
+    // including the normally preserved low halves of v8-v15.
+    //
+    // Compute diag(weights) x RGB in ZA. One predicate per channel leaves
+    // each product in a separate row so rounding and addition order match
+    // scalar luma. SME2 transfers all rows together. The streaming vector
+    // length can differ from normal VL, so advance only inside the region.
+    core::arch::asm!(
+        ".arch_extension sme2",
+        "smstart",
+        "mov w12, wzr",
+        "dup z5.s, w3",
+        "ptrue p1.s, vl1",
+        "ptrue p2.s, vl2",
+        "ptrue p3.s, vl3",
+        "ld1w {{z4.s}}, p3/z, [x4]",
+        "bic p3.b, p3/z, p3.b, p2.b",
+        "bic p2.b, p2/z, p2.b, p1.b",
+        "2:",
+        "whilelt p0.s, xzr, x2",
+        "ld3w {{z0.s, z1.s, z2.s}}, p0/z, [x0]",
+        "ucvtf z0.s, p0/m, z0.s",
+        "ucvtf z1.s, p0/m, z1.s",
+        "ucvtf z2.s, p0/m, z2.s",
+        "zero {{za0.s}}",
+        "fmopa za0.s, p1/m, p0/m, z4.s, z0.s",
+        "fmopa za0.s, p2/m, p0/m, z4.s, z1.s",
+        "fmopa za0.s, p3/m, p0/m, z4.s, z2.s",
+        ".if {grouped}",
+        "mova {{z0.s-z3.s}}, za0h.s[w12, 0:3]",
+        ".else",
+        "mova z0.s, p0/m, za0h.s[w12, 0]",
+        "mova z1.s, p0/m, za0h.s[w12, 1]",
+        "mova z2.s, p0/m, za0h.s[w12, 2]",
+        ".endif",
+        "fadd z0.s, z0.s, z1.s",
+        "fadd z0.s, z0.s, z2.s",
+        "fdiv z0.s, p0/m, z0.s, z5.s",
+        "st1w {{z0.s}}, p0, [x1]",
+        "addvl x0, x0, #3",
+        "addvl x1, x1, #1",
+        "decw x2",
+        "cmp x2, #0",
+        "b.gt 2b",
+        "smstop",
+        ".arch_extension nosme2",
+        ".arch_extension nosme",
+        grouped = const SME2 as u8,
+        inout("x0") rgb.as_ptr() => _,
+        inout("x1") out.as_mut_ptr() => _,
+        inout("x2") rgb.len() => _,
+        in("w3") scale.to_bits(),
+        in("x4") weights.as_ptr(),
+        clobber_abi("C"),
+        options(nostack),
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn oil_paint_luma_row_neon(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
     use std::arch::aarch64::*;
@@ -5671,20 +5872,21 @@ pub fn oil_paint_luma_row(
         #[cfg(target_arch = "aarch64")]
         {
             if n >= 4 {
-                if std::arch::is_aarch64_feature_detected!("sve") {
-                    // SAFETY: SVE availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
-                    unsafe {
-                        oil_paint_luma_row_sve(&rgb[..n], scale, &mut out[..n]);
+                let backend = oil_paint_vector_backend(true);
+                let (rgb, out) = (&rgb[..n], &mut out[..n]);
+                // SAFETY: Dispatch on the OS-enabled features of this worker.
+                // All kernels get exactly n input triples and n output slots.
+                unsafe {
+                    match backend {
+                        "cpu_sme2" => oil_paint_luma_row_sme::<true>(rgb, scale, out),
+                        "cpu_sme" => oil_paint_luma_row_sme::<false>(rgb, scale, out),
+                        "cpu_sve2" => oil_paint_luma_row_sve2(rgb, scale, out),
+                        "cpu_sve" => oil_paint_luma_row_sve(rgb, scale, out),
+                        "cpu_neon" => oil_paint_luma_row_neon(rgb, scale, out),
+                        _ => oil_paint_luma_scalar_slice(rgb, scale, out),
                     }
-                    return "cpu_sve";
                 }
-                if std::arch::is_aarch64_feature_detected!("neon") {
-                    // SAFETY: NEON availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
-                    unsafe {
-                        oil_paint_luma_row_neon(&rgb[..n], scale, &mut out[..n]);
-                    }
-                    return "cpu_neon";
-                }
+                return backend;
             }
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -6589,38 +6791,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oil_paint_arm_selector_reports_only_executed_sve_neon_and_scalar_kernels() {
-        // Hosts advertising SVE2/SME/SME2 execute the base SVE kernel when SVE
-        // is present and must report `cpu_sve`, never an unexecuted SVE2/SME
-        // kernel name.
-        for (sme2, sme, sve2) in [
-            (true, true, true),
-            (true, true, false),
-            (false, true, true),
-            (false, true, false),
-            (false, false, true),
-            (false, false, false),
-        ] {
-            assert_eq!(
-                select_oil_paint_arm_backend(sme2, sme, sve2, true, true),
-                "cpu_sve",
-                "SVE-capable host ({sme2}, {sme}, {sve2}) must report executed cpu_sve"
-            );
-            assert_eq!(
-                select_oil_paint_arm_backend(sme2, sme, sve2, true, false),
-                "cpu_sve",
-                "SVE-only host ({sme2}, {sme}, {sve2}) must report executed cpu_sve"
-            );
-            assert_eq!(
-                select_oil_paint_arm_backend(sme2, sme, sve2, false, true),
-                "cpu_neon",
-                "NEON host without base SVE ({sme2}, {sme}, {sve2}) must report executed cpu_neon"
-            );
-            assert_eq!(
-                select_oil_paint_arm_backend(sme2, sme, sve2, false, false),
-                "cpu_scalar",
-                "host without SVE or NEON ({sme2}, {sme}, {sve2}) must report cpu_scalar"
-            );
+    fn oil_paint_arm_selector_requires_the_base_of_each_extension() {
+        let select = select_oil_paint_arm_backend;
+        assert_eq!(select(true, true, true, true, true), "cpu_sme2");
+        assert_eq!(select(true, true, false, false, true), "cpu_sme2");
+        assert_eq!(select(false, true, true, true, true), "cpu_sme");
+        assert_eq!(select(false, true, false, false, false), "cpu_sme");
+        assert_eq!(select(true, false, true, true, true), "cpu_sve2");
+        assert_eq!(select(false, false, true, true, false), "cpu_sve2");
+        assert_eq!(select(false, false, false, true, true), "cpu_sve");
+        assert_eq!(select(false, false, true, false, true), "cpu_neon");
+        assert_eq!(select(true, false, true, false, false), "cpu_scalar");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn oil_paint_arm_luma_matches_scalar_on_every_available_tier_and_tail() {
+        type Kernel = unsafe fn(&[[u32; 3]], f32, &mut [f32]);
+        let mut kernels: Vec<Kernel> = Vec::new();
+        if std::arch::is_aarch64_feature_detected!("sve")
+            && std::arch::is_aarch64_feature_detected!("sve2")
+        {
+            kernels.push(oil_paint_luma_row_sve2);
+        }
+        let (sme, sme2) = oil_paint_matrix_features();
+        if sme {
+            kernels.push(oil_paint_luma_row_sme::<false>);
+        }
+        if sme2 {
+            kernels.push(oil_paint_luma_row_sme::<true>);
+        }
+        for scale in [255u32, 65535] {
+            let rgb: Vec<_> = (0..129)
+                .map(|i| [i * 197 & scale, i * 719 & scale, (scale - i) & scale])
+                .collect();
+            let mut reference = vec![0.0; rgb.len()];
+            oil_paint_luma_scalar_slice(&rgb, scale as f32, &mut reference);
+            for kernel in &kernels {
+                for width in 4..=rgb.len() {
+                    let mut output = vec![-1.0; width + 2];
+                    // SAFETY: Only enabled tiers were collected; both slices
+                    // have the same number of pixels including partial vectors.
+                    unsafe { kernel(&rgb[..width], scale as f32, &mut output[1..=width]) };
+                    assert_eq!(output[1..=width], reference[..width]);
+                    assert_eq!((output[0], output[width + 1]), (-1.0, -1.0));
+                    assert_eq!(oil_paint_matrix_features(), (sme, sme2));
+                }
+            }
         }
     }
 
@@ -6629,6 +6846,18 @@ mod tests {
         assert_eq!(oil_paint_vector_backend(false), "cpu_scalar");
         let active = oil_paint_vector_backend(true);
         assert!(!active.is_empty());
+        // Only RGB projection uses the matrix and SVE2 kernels. The other
+        // row operations report the vector instructions they actually use.
+        #[cfg(target_arch = "aarch64")]
+        let row_backend = select_oil_paint_arm_backend(
+            false,
+            false,
+            false,
+            std::arch::is_aarch64_feature_detected!("sve"),
+            std::arch::is_aarch64_feature_detected!("neon"),
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        let row_backend = active;
 
         for width in [0usize, 1, 2, 3, 4, 7, 8, 10, 15, 16, 18, 33, 65] {
             let rgb: Vec<[u32; 3]> = (0..width)
@@ -6679,7 +6908,7 @@ mod tests {
             );
             assert_eq!(st_scalar, "cpu_scalar");
             if width >= 18 {
-                assert_eq!(st_simd, active);
+                assert_eq!(st_simd, row_backend);
             }
             assert_eq!(jxx_simd, jxx_scalar, "jxx mismatch at width {width}");
             assert_eq!(jxy_simd, jxy_scalar, "jxy mismatch at width {width}");
@@ -6691,7 +6920,7 @@ mod tests {
             let ab_scalar = oil_paint_row_add_f32(&upper, &lower, &mut add_scalar, false);
             assert_eq!(ab_scalar, "cpu_scalar");
             if width >= 16 {
-                assert_eq!(ab_simd, active);
+                assert_eq!(ab_simd, row_backend);
             }
             assert_eq!(add_simd, add_scalar, "row_add mismatch at width {width}");
 
@@ -6704,7 +6933,7 @@ mod tests {
                     oil_paint_box_blur_row_f32(&lower, top_prev, 5.0, &mut blur_scalar, false);
                 assert_eq!(bb_scalar, "cpu_scalar");
                 if width >= 16 {
-                    assert_eq!(bb_simd, active);
+                    assert_eq!(bb_simd, row_backend);
                 }
                 assert_eq!(
                     blur_simd, blur_scalar,

@@ -795,6 +795,34 @@ fn a_real_still_is_painted_and_the_receipt_describes_the_strokes() {
 }
 
 #[test]
+fn a_long_stroke_preserves_both_edge_weights_on_cli_and_served_rpc() {
+    let home = ScratchDir::new("long-stroke");
+    let source = home.join("edge.ppm");
+    write_ppm(&source, 4, 4, &vertical_edge(4, 4));
+    let cli_output = home.join("cli.ppm");
+    let rpc_output = home.join("rpc.ppm");
+    // A single broad stroke crosses the vertical edge. Nearly half of its
+    // 500001 samples see each side, so all channels round to their means.
+    let mut request = json!({
+        "source": source,
+        "output": cli_output,
+        "brush_size": 16,
+        "spacing": 0.25,
+        "stroke_length": 1_000_000,
+        "detail": 0.0,
+        "anisotropy": 0.0,
+        "canvas_texture": 0.0,
+        "blend": 1.0,
+        "workers": 2,
+    });
+    cli_ok(&home, &request);
+    assert_eq!(read_ppm(&cli_output), (4, 4, vec![[128, 127, 125]; 16]));
+    request["output"] = json!(rpc_output);
+    ServeHarness::start(&home).call_ok(request);
+    assert_eq!(fs::read(rpc_output).unwrap(), fs::read(cli_output).unwrap());
+}
+
+#[test]
 fn a_painted_photo_is_written_as_a_photo_the_engine_reads_back() {
     let home = ScratchDir::new("photo");
     let source = home.join("edge.ppm");
@@ -1590,6 +1618,10 @@ fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc
     write_ppm(&source, width, height, &vertical_edge(width, height));
 
     let expected_vector = disc_os_ffi::simd_kernels::oil_paint_vector_backend(true);
+    let expected_class = match expected_vector {
+        "cpu_sme" | "cpu_sme2" => "cpu_matrix",
+        _ => "cpu_vector",
+    };
     let out_cpu = home.join("cpu.ppm");
     let out_simd = home.join("simd.ppm");
     let out_auto = home.join("auto.ppm");
@@ -1641,7 +1673,7 @@ fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc
     if expected_vector != "cpu_scalar" {
         assert_eq!(
             simd_res["oil_paint"]["execution"]["device_class"],
-            json!("cpu_vector")
+            json!(expected_class)
         );
         assert!(simd_res["oil_paint"]["execution"]["fallback"].is_null());
         if auto_res["oil_paint"]["execution"]["device_class"] != json!("gpu")
@@ -1654,7 +1686,7 @@ fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc
             );
             assert_eq!(
                 auto_res["oil_paint"]["execution"]["device_class"],
-                json!("cpu_vector")
+                json!(expected_class)
             );
         }
     }
@@ -1676,7 +1708,7 @@ fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc
     if expected_vector != "cpu_scalar" {
         assert_eq!(
             rpc_res["oil_paint"]["execution"]["device_class"],
-            json!("cpu_vector")
+            json!(expected_class)
         );
         assert!(rpc_res["oil_paint"]["execution"]["fallback"].is_null());
     }
@@ -1967,6 +1999,9 @@ fn small_picture_receipt_separates_requested_and_measured_workers_and_reports_ex
         "cpu_avx512f",
         "cpu_neon",
         "cpu_sve",
+        "cpu_sve2",
+        "cpu_sme",
+        "cpu_sme2",
     ];
 
     let cli_out = home.join("cli-4x4.ppm");
