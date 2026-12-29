@@ -3334,6 +3334,32 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "spoken_language" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "sources",
+                "track",
+                "report",
+                "minimum_confidence",
+                "analysis_seconds",
+                "window_seconds",
+                "window_hop_seconds",
+                "min_speech_seconds",
+                "min_speech_share",
+                "workers",
+                "resource_mode",
+                "preferred_languages",
+                "mismatch_policy",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown spoken_language action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown spoken_language field {key:?}"));
+                }
+            }
+        }
         "audio_ducking" => {
             const ALLOWED: &[&str] = &[
                 "action",
@@ -7972,7 +7998,12 @@ fn operation_defaults_inner(
     }
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+            | "speech_boost"
+            | "spoken_language"
+            | "live_voice_chain"
     ) {
         if values.is_empty() {
             return Err(format!(
@@ -8254,6 +8285,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("disc.spoken_language_") {
+        crate::sound::validate_spoken_language_field(field, &value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
         disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
@@ -8551,8 +8585,8 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
-            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "spoken_language"
+        | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
@@ -8757,6 +8791,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_route"
             | "universal_auto_capture"
             | "speech_boost"
+            | "spoken_language"
             | "audio_ducking"
             | "web_page"
             | "motion_tracking_masks"
@@ -9119,6 +9154,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // operation's own state document rather than request fields, so the
     // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
+    // The fields the operation's own saved document names. The document is
+    // the operation's own, so a setting that only the family carries does
+    // not ride over the field the document itself names.
+    let mut saved_document_fields: Vec<String> = Vec::new();
     if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
         let mut saved_map =
@@ -9212,7 +9251,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
         } else if matches!(
             name,
-            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+            "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
+                | "speech_boost"
+                | "spoken_language"
+                | "live_voice_chain"
         ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
@@ -9256,6 +9300,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 saved_map.retain(|key, _| allowed.contains(&key.as_str()));
             }
         }
+        saved_document_fields = saved_map.keys().cloned().collect();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -9367,6 +9412,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // The extra speech-boost track carries its own band, gate and front-end
         // settings, so its saved settings sit under the operation's own name.
         "speech_boost" => Some("speech_boost."),
+        // The spoken-language reading keeps its own confidence floor, read
+        // length and disagreement policy beside the operation that asks for it.
+        "spoken_language" => Some("disc.spoken_language_"),
         "disc_mastering" => Some("burn."),
         "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
@@ -9419,6 +9467,25 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if prefix == "disc.spoken_language_" {
+                // The spoken-language family carries a switch for the delivery
+                // pipeline beside the operational parameters the command reads;
+                // a switch that names no request field is left out.
+                const CONSUMED: &[&str] = &[
+                    "minimum_confidence",
+                    "analysis_seconds",
+                    "window_seconds",
+                    "window_hop_seconds",
+                    "min_speech_seconds",
+                    "min_speech_share",
+                    "workers",
+                    "resource_mode",
+                    "mismatch_policy",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
             if prefix == "radio." && name == "radio_recorder" {
                 const CONSUMED: &[&str] = &[
                     "output_dir",
@@ -9450,6 +9517,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            // The operation's own saved document is the operation's own
+            // choice, so the family setting does not ride over the field
+            // the document names. Without this the two settings would be
+            // honoured or ignored by turns, depending on whether the
+            // family setting happened to be left at its built-in value.
+            if name == "spoken_language"
+                && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
             }
@@ -10312,7 +10389,7 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "spoken_language" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
         "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
