@@ -995,6 +995,15 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "output_gain_db",
     "peak_ceiling_db",
     "smoothing_ms",
+    "name_template",
+    "format",
+    "bitrate_kbps",
+    "downmix",
+    "overwrite",
+    "strip_metadata",
+    "hardware",
+    "workers",
+    "resource_mode",
 ];
 
 /// The request the operation runs.
