@@ -516,7 +516,7 @@ fn read_colour(body: &[u8]) -> Colour {
 }
 
 /// The name of a transfer function.
-fn transfer_name(code: u16) -> Option<String> {
+pub fn transfer_name(code: u16) -> Option<String> {
     Some(
         match code {
             1 => "bt709",
@@ -535,7 +535,7 @@ fn transfer_name(code: u16) -> Option<String> {
 }
 
 /// The name of a set of primaries.
-fn primaries_name(code: u16) -> Option<String> {
+pub fn primaries_name(code: u16) -> Option<String> {
     Some(
         match code {
             1 => "bt709",
@@ -550,7 +550,7 @@ fn primaries_name(code: u16) -> Option<String> {
 }
 
 /// The name of a matrix.
-fn matrix_name(code: u16) -> Option<String> {
+pub fn matrix_name(code: u16) -> Option<String> {
     Some(
         match code {
             0 => "gbr",

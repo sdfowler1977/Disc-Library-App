@@ -6151,6 +6151,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "hdr_metadata",
+        "High dynamic range signalling of a movie (action inspect or preserve, source, output, mode off/preserve/strict, overwrite)",
+        "{}",
+    ),
+    (
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -7417,6 +7422,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "hdr_metadata.mode", "High dynamic range signalling kept when a movie is copied", ValueType::Text, Unit::Choice,
+        SettingValue::Text("preserve".into()),
+        Rule::Choice(&["off", "preserve", "strict"]),
+        BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
@@ -12259,6 +12270,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("tga_sequence_export.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
+        || key == "hdr_metadata"
+        || key.starts_with("hdr_metadata.")
     {
         "nle_color"
     } else if key == "autopilot"

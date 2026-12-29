@@ -12,13 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub fn home() -> PathBuf {
-    let mut ex = crate::overrides::ExtraSettings::default();
-    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
-        if let Ok(s) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
-            ex.load_from_lines(s.lines().skip(16));
-        }
-    }
-    crate::overrides::resolve_data_dir(&ex).value
+    crate::overrides::data_home()
 }
 pub fn id() -> String {
     format!(

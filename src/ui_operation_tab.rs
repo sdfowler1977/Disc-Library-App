@@ -5540,6 +5540,47 @@ fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_hdr_metadata_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let high = response["high_dynamic_range"].as_bool().unwrap_or(false);
+    let mode = response["mode"].as_str().unwrap_or("preserve");
+    lines.push(if high {
+        format!("High dynamic range signalling · {mode} mode")
+    } else {
+        format!("Standard dynamic range · {mode} mode")
+    });
+    let signalling = &response["signalling"];
+    let mut details = Vec::new();
+    if let Some(transfer) = signalling["colour"]["transfer_name"].as_str() {
+        details.push(format!("transfer {transfer}"));
+    }
+    if let Some(primaries) = signalling["colour"]["primaries_name"].as_str() {
+        details.push(format!("primaries {primaries}"));
+    }
+    if let Some(max) = signalling["content_light"]["max_content_light_level"].as_u64() {
+        details.push(format!("peak {max} cd/m²"));
+    }
+    if let Some(max) = signalling["mastering_display"]["max_luminance"].as_u64() {
+        details.push(format!("mastered to {max} cd/m²"));
+    }
+    if let Some(bytes) = response["dynamic_metadata"]["bytes"].as_u64() {
+        details.push(format!("dynamic metadata {bytes} bytes"));
+    }
+    if !details.is_empty() {
+        lines.push(details.join(" · "));
+    }
+    if let Some(boxes) = response["boxes"].as_array() {
+        let names: Vec<&str> = boxes.iter().filter_map(|box_| box_.as_str()).collect();
+        if !names.is_empty() {
+            lines.push(format!("Carried: {}", names.join(", ")));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("File: {output}"));
+    }
+    lines
+}
+
 fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -9495,6 +9536,12 @@ fn operation_result_lines(
                 return Some((lines, "Contact sheet"));
             }
         }
+        if kind == "hdr_metadata" {
+            let lines = format_hdr_metadata_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "HDR metadata"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -11987,6 +12034,7 @@ impl OperationPanel {
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
                 | "contact_sheet"
+                | "hdr_metadata"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -13815,6 +13863,8 @@ impl App {
                 "analyze"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
+            } else if value == "hdr_metadata" {
+                "preserve"
             } else if value == "midi_control" {
                 "devices"
             } else {
@@ -19686,6 +19736,7 @@ mod operation_tests {
         }
     }
     use super::*;
+    use serde_json::json;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {
         app.action("op:execute").unwrap();
@@ -32698,6 +32749,100 @@ mod operation_tests {
             lines.iter().any(|l| l.contains("count sampling")),
             "{lines:?}"
         );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn hdr_metadata_gui_wires_the_controls_and_copies_the_signalling() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("hdr-metadata-gui");
+        let source = data.path.join("hdr-source.mp4");
+        {
+            // A real movie whose sample entry carries the signalling of a
+            // high dynamic range picture, written with the bytes of the
+            // standard.
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                32,
+                16,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_codec(*b"avc1", *b"avcC", Vec::new());
+            writer.set_hdr_boxes(vec![
+                (
+                    *b"colr",
+                    vec![b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09, 0x00],
+                ),
+                (*b"mdcv", vec![0u8; 24]),
+                (*b"clli", vec![0x03, 0xe8, 0x01, 0x90]),
+            ]);
+            for _ in 0..2 {
+                let mut sample = Vec::new();
+                sample.extend_from_slice(&4u32.to_be_bytes());
+                sample.extend_from_slice(&[0x65, 0x88, 0x84, 0x00]);
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:hdr_metadata").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel exposes the operation's controls, and the action is
+        // fixed to the copy that keeps the signalling.
+        assert_eq!(app.operation.action, "preserve");
+        for action in ["op:field:source", "op:field:output", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:mode:")),
+            "the mode choice is exposed"
+        );
+
+        let output = data.path.join("hdr-copy.mp4");
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the high dynamic range response");
+        assert_eq!(response["operation"], "hdr_metadata");
+        assert_eq!(response["high_dynamic_range"], true);
+        assert_eq!(response["boxes"], json!(["colr", "mdcv", "clli"]));
+
+        // The copy carries the signalling into the file.
+        let tracks = crate::media_pipeline::mp4::read_tracks(&output).unwrap();
+        let video = tracks.iter().find(|track| track.is_video()).unwrap();
+        assert!(
+            video
+                .hdr_boxes
+                .iter()
+                .any(|(code, _)| code == b"colr"),
+            "the copy carries the colour description"
+        );
+
+        // The details render as a receipt, never as raw JSON.
+        let (lines, label) = operation_result_lines("hdr_metadata", Some(response), "")
+            .expect("the high dynamic range details format");
+        assert_eq!(label, "HDR metadata");
+        assert!(lines[0].contains("High dynamic range"), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"

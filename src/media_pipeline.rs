@@ -972,7 +972,7 @@ fn encode_with_pool_inner(
             if needs_transcode {
                 encode_movie(request, pool)
             } else {
-                remux_mp4(request)
+                remux_mp4(request, disc_library::hdr_metadata::configured_mode())
             }
         }
         SourceKind::Matroska => encode_matroska(request, pool),
@@ -1041,7 +1041,7 @@ pub fn remux(request: &mut EncodeRequest) -> R<String> {
         };
     }
     match kind {
-        SourceKind::Mp4 => remux_mp4(request),
+        SourceKind::Mp4 => remux_mp4(request, disc_library::hdr_metadata::configured_mode()),
         SourceKind::Matroska => {
             let tags = request.tags.clone();
             mkv::remux_mkv_to_mp4(request.source, request.output, &tags, |f| request.progress(f))
@@ -3293,7 +3293,15 @@ fn encode_transport_stream(
 ///
 /// The samples are carried across unchanged, so nothing is re-encoded and no
 /// generation loss is added.
-fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
+///
+/// The high dynamic range signalling of the source is carried into the
+/// output when the mode keeps it. A standard dynamic range picture is left
+/// exactly as it was: the colour description of a high dynamic range
+/// picture is the only signalling that is written.
+pub fn remux_mp4(
+    request: &mut EncodeRequest,
+    mode: disc_library::hdr_metadata::Mode,
+) -> R<String> {
     let tracks = mp4::read_tracks(request.source)?;
     let video = tracks
         .iter()
@@ -3333,6 +3341,15 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
         "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
         _ => writer.set_video_config(video.avcc_record.clone()),
+    }
+    // The signalling of a high dynamic range picture travels in the sample
+    // entry of the file, so it is carried across with the picture it
+    // describes. A standard dynamic range picture keeps no signalling.
+    if mode.keeps_signalling() {
+        let signalling = disc_library::hdr_metadata::Signalling::from_boxes(&video.hdr_boxes);
+        if signalling.is_high_dynamic_range() {
+            writer.set_hdr_boxes(signalling.boxes(&video.codec));
+        }
     }
     let audio_track = audio.map(|track| {
         let spec = if track.is_ac3 {
