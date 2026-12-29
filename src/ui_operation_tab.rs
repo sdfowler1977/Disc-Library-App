@@ -11897,6 +11897,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "watch_state" {
+            fields.retain(|field| match self.action {
+                "continue" | "history" | "library" => false,
+                "update" => true,
+                _ => matches!(*field, "source:path" | "title:uint"),
+            });
+            return fields;
+        }
         if self.kind == "ad_breaks" {
             fields.retain(|f| match f.split(':').next().unwrap_or_default() {
                 "source" => true,
@@ -13125,6 +13133,7 @@ impl OperationPanel {
                 | "render_queue"
                 | "dvd_nav"
                 | "dvd_remote"
+                | "watch_state"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -14443,6 +14452,9 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if let Some(command) = key.strip_prefix("op:watch:") {
+            return self.watch_row(command);
+        }
         if key == "op:ab:close" {
             self.operation.ab_open = false;
             self.operation.ab_pair = None;
@@ -14991,7 +15003,10 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "transport_srt" {
+            self.operation.action = if value == "watch_state" {
+                self.operation.source.clear();
+                "continue"
+            } else if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
             } else if value == "ad_breaks" {
@@ -16134,6 +16149,9 @@ impl App {
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
+            if value == "watch_state" {
+                self.refresh_watch_list()?;
+            }
             return Ok(());
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
@@ -16412,6 +16430,11 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            if self.operation.kind == "watch_state" {
+                self.operation.result.clear();
+                self.operation.last_response = None;
+                self.refresh_watch_list()?;
+            }
             return Ok(());
         }
         if let Some(cmd_rest) = key.strip_prefix("op:sdi_input:") {
@@ -17412,7 +17435,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "dvd_remote" {
+                        if self.operation.kind == "watch_state" {
+                            watch_summary(&v)
+                        } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
                                 self.operation.remote_repeat_ms = delay;
                             }
@@ -17465,6 +17490,14 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "watch_state" {
+                    if let Err(e) = self.watch_completed() {
+                        self.operation.result = format!("Error: {e}");
+                    }
+                    if self.page == Page::Preview {
+                        return;
+                    }
+                }
                 if self.operation.kind == "scene_collections" {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
@@ -18078,6 +18111,10 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
+            ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
+            ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
+            ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
@@ -18155,6 +18192,10 @@ impl App {
             "›",
             0,
         );
+        if self.operation.kind == "watch_state" {
+            self.draw_watch(c, x + 24, width - 48, h - 50);
+            return;
+        }
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =

@@ -16,6 +16,11 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -433,7 +438,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()
