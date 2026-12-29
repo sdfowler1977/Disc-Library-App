@@ -4262,6 +4262,8 @@ impl Studio {
                 (SourceKind::Browser, None) => return Err("Browser source needs a URL, HTML file, or markup".into()),
                 (SourceKind::GameCapture, Some(spec)) => spec.trim().to_string(),
                 (SourceKind::GameCapture, None) => "game_capture:any_fullscreen".to_string(),
+                (SourceKind::NetworkStream, Some(url)) if !url.trim().is_empty() => url.trim().to_string(),
+                (SourceKind::WhepStream, Some(target)) if !target.trim().is_empty() => target.trim().to_string(),
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());
@@ -7192,6 +7194,56 @@ impl State {
         crate::output_projector::notify_live_refresh();
         Ok(now)
     }
+    pub(crate) fn studio_add_layer(&self, name: &str, kind_str: &str, source_id: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        let kind = crate::screen_capture::studio::sources::SourceKind::parse(kind_str)
+            .ok_or_else(|| format!("Unknown studio source kind '{kind_str}'"))?;
+        let clean_name = if name.trim().is_empty() {
+            kind.name().to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        let clean_id = if source_id.trim().is_empty() {
+            kind.name().to_owned()
+        } else {
+            source_id.trim().to_owned()
+        };
+        let mut st = self.shared.studio.lock();
+        let scenes = st.scene_set_mut()?;
+        let scene = scenes.active_scene_mut().ok_or("No active scene")?;
+        let (cw, ch) = (scene.width, scene.height);
+        let layer = crate::screen_capture::studio::scene::Layer::full_canvas(
+            &clean_name,
+            crate::screen_capture::studio::scene::SourceSpec {
+                kind,
+                id: clean_id.clone(),
+            },
+            cw,
+            ch,
+        );
+        scene.layers.push(layer);
+        let total = scene.layers.len();
+        scenes.save()?;
+        Ok(json!({
+            "added": clean_name,
+            "kind": kind.name(),
+            "id": clean_id,
+            "layer_count": total,
+        }))
+    }
+    pub(crate) fn studio_remove_layer(&self, layer_index: usize) -> R<usize> {
+        self.shared.studio.refresh_settings()?;
+        let mut st = self.shared.studio.lock();
+        let scenes = st.scene_set_mut()?;
+        let scene = scenes.active_scene_mut().ok_or("No active scene")?;
+        if layer_index >= scene.layers.len() {
+            return Err("Layer index out of range".into());
+        }
+        scene.layers.remove(layer_index);
+        let remaining = scene.layers.len();
+        scenes.save()?;
+        Ok(remaining)
+    }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
         if self.shared.studio.refresh_settings().is_err() {
             return Default::default();
@@ -8104,6 +8156,7 @@ impl Desktop {
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
+ tool("accelerator.decode","Decode an encoded video media file (H.264, HEVC 8/10-bit, or AV1 8/10-bit MP4/MOV) through the hardware or CPU software video decoder and return decoded frame digests, optional PPM outputs, and measured decode telemetry.","input out? accelerator?:s backend?:s start_frame?:n max_frames?:n include_frame_stats?:b"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         for entry in &mut tools {
@@ -8131,6 +8184,9 @@ impl Desktop {
                 let props = &mut entry["inputSchema"]["properties"];
                 props["vars"] = json!({"type":["object","array"]});
                 props["variables"] = json!({"type":["object","array"]});
+            }
+            if entry["name"] == "accelerator.decode" {
+                entry["inputSchema"]["properties"]["max_frames"]["minimum"] = json!(1);
             }
             if entry["name"] == "accelerator.select" {
                 let mut routes = vec![
@@ -11107,7 +11163,7 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
-            "accelerator.probe" | "accelerator.select" | "accelerator.bench" => {
+            "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "accelerator.decode" => {
                 crate::engine_cli::sync_memory_budget_settings()?;
                 crate::frame_bench::rpc(k, x)
             }
@@ -11187,6 +11243,72 @@ impl App for Desktop {
                 Ok(result)
             }
             "denoise_grain.process" => denoise_frame(x),
+            "studio_layer_add" => {
+                let kind_str = field(x, "kind")?;
+                let kind = crate::screen_capture::studio::sources::SourceKind::parse(kind_str)
+                    .ok_or_else(|| format!("Unknown studio source kind '{kind_str}'"))?;
+                let name = x["name"].as_str().unwrap_or(kind.name()).trim().to_owned();
+                let source_id = x["id"].as_str().unwrap_or(kind.name()).trim().to_owned();
+                let mut st = self.studio.lock();
+                let scenes = st.scene_set_mut()?;
+                let scene = scenes.active_scene_mut().ok_or("No active scene")?;
+                let (cw, ch) = (scene.width, scene.height);
+                scene.layers.push(crate::screen_capture::studio::scene::Layer::full_canvas(
+                    if name.is_empty() { kind.name() } else { &name },
+                    crate::screen_capture::studio::scene::SourceSpec {
+                        kind,
+                        id: if source_id.is_empty() { kind.name().to_owned() } else { source_id.clone() },
+                    },
+                    cw,
+                    ch,
+                ));
+                let count = scene.layers.len();
+                scenes.save()?;
+                Ok(json!({ "added": name, "kind": kind.name(), "id": source_id, "layer_count": count }))
+            }
+            "studio_layer_remove" => {
+                let idx = x["index"].as_u64().ok_or("Missing layer index")? as usize;
+                let mut st = self.studio.lock();
+                let scenes = st.scene_set_mut()?;
+                let scene = scenes.active_scene_mut().ok_or("No active scene")?;
+                if idx >= scene.layers.len() {
+                    return Err("Layer index out of range".into());
+                }
+                scene.layers.remove(idx);
+                let count = scene.layers.len();
+                scenes.save()?;
+                Ok(json!({ "removed": idx, "layer_count": count }))
+            }
+            "radio_schedule" => {
+                let lib_root = x["library_root"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let action = x["action"].as_str().unwrap_or("list");
+                let mut sched = disc_library::radio_podcast::RecordingSchedule::load_from_library(&lib_root);
+                match action {
+                    "add" => {
+                        let url = field(x, "station_url")?;
+                        let name = x["station_name"].as_str().unwrap_or(url);
+                        let start = x["start_epoch_secs"].as_u64().unwrap_or(0);
+                        let duration = x["duration_secs"].as_u64().unwrap_or(60);
+                        let rec = disc_library::radio_podcast::ScheduleRecurrence::parse(
+                            x["recurrence"].as_str().unwrap_or("once"),
+                        );
+                        let entry = sched.add(name, url, start, duration, rec, true);
+                        sched.save_to_library(&lib_root)?;
+                        Ok(json!({ "added": entry, "total": sched.entries.len() }))
+                    }
+                    "remove" => {
+                        let id = field(x, "id")?;
+                        let removed = sched.remove(id);
+                        sched.save_to_library(&lib_root)?;
+                        Ok(json!({ "removed": removed, "total": sched.entries.len() }))
+                    }
+                    _ => Ok(json!({ "count": sched.entries.len(), "entries": sched.entries })),
+                }
+            }
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()
@@ -11266,6 +11388,15 @@ impl App for Desktop {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
                 } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
                     crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
+                } else if matches!(
+                    key,
+                    "accelerator"
+                        | "accelerator_tile"
+                        | "accelerator_halo"
+                        | "accelerator_budget_ms"
+                        | "denoise_grain.mode"
+                ) {
+                    crate::engine_cli::picture_settings(&mut reg, Some(key))?;
                 }
                 let desc = reg
                     .descriptor(key)
@@ -11437,6 +11568,62 @@ impl App for Desktop {
                     self.studio.validate_camera_settings(&reg, None)?;
                 }
                 let (applied, _) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
+                if matches!(
+                    key,
+                    "accelerator"
+                        | "accelerator_tile"
+                        | "accelerator_halo"
+                        | "accelerator_budget_ms"
+                ) {
+                    let text_val = match &applied {
+                        crate::settings_registry::SettingValue::Text(s) => s.trim().to_owned(),
+                        crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                        crate::settings_registry::SettingValue::Float(f) => f.to_string(),
+                        crate::settings_registry::SettingValue::Bool(b) => b.to_string(),
+                    };
+                    crate::overrides::save_accelerator_setting(&format!("adv.{key}"), &text_val)?;
+                    if key == "accelerator" {
+                        crate::overrides::remove_cli_override("accelerator");
+                    }
+                    let persisted = crate::overrides::load_extra_settings();
+                    crate::accelerator::configure_from_settings(
+                        &persisted.accelerator,
+                        persisted.accelerator_tile,
+                        persisted.accelerator_halo,
+                        persisted.accelerator_budget_ms,
+                    )?;
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.extra.accelerator = persisted.accelerator.clone();
+                        cfg.extra.accelerator_tile = persisted.accelerator_tile;
+                        cfg.extra.accelerator_halo = persisted.accelerator_halo;
+                        cfg.extra.accelerator_budget_ms = persisted.accelerator_budget_ms;
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                    return Ok(json!({
+                        "key": key,
+                        "value": applied.to_json(),
+                        "origin": "UserOverride",
+                        "mode": reg.mode().key(),
+                    }));
+                }
+                if key == "denoise_grain.mode" {
+                    let mode = applied
+                        .as_text()
+                        .ok_or_else(|| "Expected grain mode".to_owned())?;
+                    crate::overrides::save_grain_mode(mode)?;
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.extra.denoise_grain_mode = mode.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                    return Ok(json!({
+                        "key": key,
+                        "value": applied.to_json(),
+                        "origin": "UserOverride",
+                        "mode": reg.mode().key(),
+                    }));
+                }
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
@@ -15264,6 +15451,196 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_accelerator_decode_decodes_real_media_writes_clean_ppm_and_isolates_scoped_errors() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::{H264EncoderConfig, RealH264Encoder},
+            mp4::Mp4Writer,
+            types::{MediaTags, MemoryPolicy},
+        };
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mcp-accel-decode");
+
+        // Build a real 6-frame H.264 MP4 on disk.
+        let (w, h) = (64usize, 48usize);
+        let mp4_path = data.path.join("real_h264_sample.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(w, h, 30, 600);
+        cfg.keyframe_interval = 3;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer =
+            Mp4Writer::create(&mp4_path, w as u32, h as u32, 30, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for f in 0..6u64 {
+            let mut y = vec![0u8; w * h];
+            for r in 0..h {
+                for c in 0..w {
+                    y[r * w + c] = (((c * 3 + r * 5 + (f as usize) * 23) % 200) + 24) as u8;
+                }
+            }
+            let u = vec![((100 + f * 7) % 220) as u8; (w / 2) * (h / 2)];
+            let v = vec![((140 + f * 5) % 220) as u8; (w / 2) * (h / 2)];
+            let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f * 33_333, f % 3 == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let desktop = Arc::new(Desktop::default());
+        *desktop.cfg.lock().unwrap() = Some(Config {
+            mcp: true,
+            device: "auto".into(),
+            ..Config::load()
+        });
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer_file = data.path.join("mcp-decode.peer");
+        fs::write(&peer_file, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer_file).unwrap();
+
+        // 1. tools/list advertises accelerator.decode with strict schema.
+        let listed = client.rpc("tools/list", json!({})).unwrap();
+        let decode_tool = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "accelerator.decode")
+            .expect("accelerator.decode must be advertised in MCP tools/list");
+        assert_eq!(decode_tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(decode_tool["inputSchema"]["properties"]["max_frames"]["minimum"], 1);
+
+        // 2. tools/call accelerator.decode decodes real H.264 MP4 under CPU and auto policies.
+        let out_dir = data.path.join("decoded_ppm");
+        let cpu_reply = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "accelerator.decode",
+                    "arguments": {
+                        "input": mp4_path.display().to_string(),
+                        "out": out_dir.display().to_string(),
+                        "accelerator": "cpu"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(cpu_reply["isError"], false, "{cpu_reply}");
+        let cpu_res = &cpu_reply["structuredContent"];
+        assert_eq!(cpu_res["codec"], "h264");
+        assert_eq!(cpu_res["fourcc"], "avc1");
+        assert_eq!(cpu_res["width"], w as u64);
+        assert_eq!(cpu_res["height"], h as u64);
+        assert_eq!(cpu_res["bit_depth"], 8);
+        assert_eq!(cpu_res["frames_decoded"], 6);
+        assert_eq!(cpu_res["actual_decoder"], "software");
+        assert_eq!(cpu_res["frames"].as_array().unwrap().len(), 6);
+        assert_eq!(cpu_res["written_frames"].as_array().unwrap().len(), 6);
+        let first_ppm = fs::read(out_dir.join("frame_000000.ppm")).unwrap();
+        let expected_hdr = format!("P6\n{w} {h}\n255\n");
+        assert!(
+            first_ppm.starts_with(expected_hdr.as_bytes()),
+            "PPM output must start with clean P6 header with zero comments/watermarks"
+        );
+        assert_eq!(first_ppm.len(), expected_hdr.len() + w * h * 3);
+
+        // 3. Direct JSON-RPC accelerator.decode with auto policy + slicing (start_frame & max_frames).
+        let auto_res = client
+            .rpc(
+                "accelerator.decode",
+                json!({
+                    "input": mp4_path.display().to_string(),
+                    "accelerator": "auto",
+                    "start_frame": 3,
+                    "max_frames": 2
+                }),
+            )
+            .unwrap();
+        assert_eq!(auto_res["codec"], "h264");
+        assert_eq!(auto_res["width"], w as u64);
+        assert_eq!(auto_res["height"], h as u64);
+        assert_eq!(auto_res["frames_decoded"], 2);
+        assert_eq!(auto_res["start_frame"], 3);
+        assert!(
+            matches!(auto_res["actual_decoder"].as_str(), Some("hardware" | "software")),
+            "actual_decoder must truthfully report hardware or software: {auto_res}"
+        );
+
+        // 4. accelerator.probe reflects measured decode execution telemetry.
+        let probe = client.rpc("accelerator.probe", json!({})).unwrap();
+        let measured = &probe["video_decode"]["measured_execution"];
+        let total_sessions = measured["sessions_hardware"].as_u64().unwrap_or(0)
+            + measured["sessions_software"].as_u64().unwrap_or(0);
+        assert!(total_sessions >= 2, "probe must report measured decode sessions: {measured}");
+        assert_eq!(measured["last"]["codec"], "h264");
+
+        // 5. Scoped failures remain local and never break backend readiness or subsequent decodes.
+        let missing = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "accelerator.decode",
+                    "arguments": { "input": data.path.join("does_not_exist.mp4").display().to_string() }
+                }),
+            )
+            .unwrap();
+        assert_eq!(missing["isError"], true, "{missing}");
+
+        let bad_accel = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "accelerator.decode",
+                    "arguments": {
+                        "input": mp4_path.display().to_string(),
+                        "accelerator": "bogus_device"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_accel["isError"], true, "{bad_accel}");
+
+        let corrupt_path = data.path.join("corrupt.mp4");
+        fs::write(&corrupt_path, b"not a valid mp4 container").unwrap();
+        let corrupt = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "accelerator.decode",
+                    "arguments": { "input": corrupt_path.display().to_string() }
+                }),
+            )
+            .unwrap();
+        assert_eq!(corrupt["isError"], true, "{corrupt}");
+
+        // Follow-up probe and valid decode succeed cleanly after scoped failures.
+        let after_probe = client.rpc("accelerator.probe", json!({})).unwrap();
+        assert!(after_probe["requested"].is_string(), "{after_probe}");
+        let single_ppm = data.path.join("single.ppm");
+        let after_decode = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "accelerator.decode",
+                    "arguments": {
+                        "input": mp4_path.display().to_string(),
+                        "out": single_ppm.display().to_string(),
+                        "max_frames": 1,
+                        "accelerator": "cpu"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(after_decode["isError"], false, "{after_decode}");
+        assert_eq!(after_decode["structuredContent"]["frames_decoded"], 1);
+        assert!(single_ppm.is_file());
+
+        drop(server);
     }
 
     #[test]

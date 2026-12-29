@@ -31,6 +31,12 @@ pub fn accelerator_bench(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
     crate::frame_bench::cli(args)
 }
+
+/// Decode an encoded video media file through the hardware-first / CPU-fallback video decoder.
+pub fn accelerator_decode(args: &[String]) -> R<String> {
+    sync_memory_budget_settings()?;
+    crate::frame_bench::cli(args)
+}
 /// The number of bytes one logical sector of a drive health scan covers.
 const SECTOR_BYTES: usize = 2048;
 
@@ -1141,8 +1147,35 @@ pub fn configure_and_strip_hardware_decode_cli(args: &[String]) -> R<Vec<String>
             i += 1;
         }
     }
-    if changed {
-        let _ = sync_hardware_decode_settings();
+    if sync_hardware_decode_settings().is_err() && changed {
+        let mut cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode", &raw) {
+                cfg.enabled = b;
+            }
+        }
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_av1_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode-av1", &raw) {
+                cfg.av1_enabled = b;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_window_frames")
+        {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                cfg.av1_verify_window_frames = n;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_max_plane_mae")
+        {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    cfg.av1_verify_max_plane_mae = v;
+                }
+            }
+        }
+        crate::media_pipeline::hardware_decode::set_hardware_decode_config(cfg);
     }
     Ok(clean)
 }
@@ -5013,7 +5046,7 @@ const HDR_PEAK_NIT: f64 = 1000.0;
 fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Picture>> {
     match crate::scene_qc::pictures_of(path, limit) {
         Ok(pictures) if !pictures.is_empty() => Ok(pictures),
-        _ => crate::media_pipeline::analysis::decode_video(path)?
+        _ => crate::media_pipeline::video_track::decode_video(path)?
             .frames
             .into_iter()
             .take(limit)
@@ -6968,6 +7001,7 @@ pub fn help() -> String {
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7188,6 +7222,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -7562,7 +7597,7 @@ fn save_studio_settings_unlocked(
 
 // Consult the unified picture store only for requested values. An invalid
 // row must not prevent unrelated Studio work or reads of other settings.
-fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
+pub(crate) fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
     use crate::settings_registry::SettingValue;
     let policy = crate::overrides::load_extra_settings();
     let saved = std::fs::read_to_string(crate::queue::home().join("settings")).unwrap_or_default();
@@ -7860,6 +7895,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "target_quality_encoding" {
+        crate::scene_cut::target_quality::validate_defaults(&values)?;
+    }
     if name == "beat_analysis" {
         crate::beat_analysis::validate_defaults(&values)?;
     }
@@ -8134,6 +8172,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "target_quality_encoding" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::scene_cut::target_quality::operation(&x, Some(cancel))
+        }
         "watch_folder_auto_convert" => {
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
@@ -8282,6 +8325,19 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
 /// Resolve the same defaults as execution before the operator has selected media.
 pub(crate) fn voice_panel_defaults() -> R<Value> {
     merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
+}
+
+pub(crate) fn quality_panel_defaults() -> R<Value> {
+    merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn gui_target_quality(
+    input: &str,
+    progress: &crate::scene_cut::target_quality::Progress,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("target_quality_encoding", input, true)?;
+    crate::scene_cut::target_quality::encode(&fields, Some(&progress.cancel), Some(progress))
 }
 
 fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
@@ -8645,6 +8701,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
+                | "target_quality_encoding"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
@@ -8871,6 +8928,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -9757,6 +9815,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
@@ -12512,6 +12571,16 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if let Some((key, text)) = replacement {
                 crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
+                if key == "accelerator" {
+                    crate::overrides::remove_cli_override("accelerator");
+                }
+                let persisted = crate::overrides::load_extra_settings();
+                crate::accelerator::configure_from_settings(
+                    &persisted.accelerator,
+                    persisted.accelerator_tile,
+                    persisted.accelerator_halo,
+                    persisted.accelerator_budget_ms,
+                )?;
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

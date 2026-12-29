@@ -1381,6 +1381,36 @@ mod platform {
         list
     }
 
+    /// Query the executable filename (e.g. `"game.exe"`) for a running process ID.
+    pub fn process_name_for_pid(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: QueryFullProcessImageNameW writes into stack-owned UTF-16 storage
+        // and the limited-information process handle is always closed via CloseHandle.
+        unsafe {
+            let hproc = OpenProcess(0x1000, 0, pid);
+            if hproc.is_null() {
+                return None;
+            }
+            let mut img = [0u16; 520];
+            let mut cap = img.len() as u32;
+            let name = if QueryFullProcessImageNameW(hproc, 0, img.as_mut_ptr(), &mut cap) != 0
+                && cap > 0
+            {
+                let full = String::from_utf16_lossy(&img[..(cap as usize).min(img.len())]);
+                std::path::Path::new(&full)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            CloseHandle(hproc);
+            name
+        }
+    }
+
     /// Read the real foreground window title and owning process name.
     pub fn active_window_info() -> Option<(String, String)> {
         // SAFETY: Win32 window and process queries write into stack-owned UTF-16
@@ -2884,6 +2914,25 @@ mod platform {
         super::sdi_devices_under(std::path::Path::new("/dev"))
     }
 
+    /// Query the executable filename for a running Linux process via `/proc/<pid>/exe` or `/proc/<pid>/comm`.
+    pub fn process_name_for_pid(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+                let cleaned = name.strip_suffix(" (deleted)").unwrap_or(name).trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Enumerate V4L2 camera nodes under /dev.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         super::camera_devices_under(std::path::Path::new("/dev"))
@@ -3712,6 +3761,24 @@ pub fn list_cameras() -> Vec<CameraInfo> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+/// Query the owning executable filename (e.g. `"game.exe"` on Windows or
+/// process basename on Linux) for a given process ID, or `None` if unavailable.
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        platform::process_name_for_pid(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::process_name_for_pid(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -5438,6 +5505,21 @@ mod tests {
         assert!(sdi_probe_from_node("sdi0").is_some());
         assert!(sdi_probe_from_node("sdi7").is_some());
         assert!(sdi_probe_from_node("video0").is_none());
+    }
+
+    #[test]
+    fn process_name_for_current_pid_resolves_executable() {
+        let name = process_name_for_pid(std::process::id());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let exe = name.expect("current process ID must resolve to executable name");
+            assert!(!exe.trim().is_empty());
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = name;
+        }
+        assert!(process_name_for_pid(0).is_none());
     }
 
     #[test]
