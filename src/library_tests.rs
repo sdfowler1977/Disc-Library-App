@@ -718,7 +718,9 @@ fn uhd_with_queen_enabled() {
         let path = input.join(name);
         let mut job = Job::new(path.clone(), None);
         let (tx, rx) = std::sync::mpsc::channel();
-        job.run(&tx, &cfg, false).unwrap();
+        let scheduler = JobScheduler::new(1).unwrap();
+        let permit = scheduler.acquire(&job.stop).unwrap();
+        job.run(&tx, &cfg, false, &scheduler, permit).unwrap();
         assert_eq!(job.phase, "Saved");
         assert!(job.note.contains("AI skipped"));
         let prof = source_metadata(&job.saved).unwrap();
@@ -773,10 +775,13 @@ fn readable_bdmv_folder_keeps_uhd_in_queen_mode() {
     };
     let mut j = Job::new(drive.clone(), None);
     let (tx, rx) = std::sync::mpsc::channel();
+    let scheduler = JobScheduler::new(1).unwrap();
     // A two-second fixture deliberately needs approval at the runtime check.
-    j.run(&tx, &cfg, false).unwrap();
+    let permit = scheduler.acquire(&j.stop).unwrap();
+    j.run(&tx, &cfg, false, &scheduler, permit).unwrap();
     assert_eq!(j.phase, "Review");
-    j.run(&tx, &cfg, true).unwrap();
+    let permit = scheduler.acquire(&j.stop).unwrap();
+    j.run(&tx, &cfg, true, &scheduler, permit).unwrap();
     assert_eq!(j.phase, "Saved");
     assert!(rx.try_iter().any(|x| x.phase == "Reading"));
     assert!(preserved_tracks(

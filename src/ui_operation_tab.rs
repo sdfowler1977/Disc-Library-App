@@ -969,6 +969,73 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_parallel_disc_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if response["results"].is_array() {
+        let completed = response["completed"].as_u64().unwrap_or(0);
+        let failed = response["failed"].as_u64().unwrap_or(0);
+        let workers = response["workers"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Parallel disc intake: {completed} completed · {failed} failed · {workers} disc worker{} (one drive each)",
+            if workers == 1 { "" } else { "s" }
+        ));
+        for item in response["results"].as_array().into_iter().flatten() {
+            let title = item["title"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("");
+            let drive = item["drive_id"].as_str().unwrap_or("?");
+            let label = if title.is_empty() {
+                drive.to_owned()
+            } else {
+                format!("{title} ({drive})")
+            };
+            let phase = item["phase"].as_str().unwrap_or("?");
+            let output = item["output"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty());
+            let message = item["message"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("");
+            match output {
+                Some(path) => push_wrapped(&mut lines, format!("{label}  ·  {phase}  ·  {path}")),
+                None => push_wrapped(&mut lines, format!("{label}  ·  {phase}  ·  {message}")),
+            }
+        }
+        return lines;
+    }
+    if let Some(drives) = response["drives"].as_array() {
+        let count = response["count"].as_u64().unwrap_or(drives.len() as u64);
+        lines.push(format!(
+            "Parallel disc intake: {} optical drive{} detected",
+            count,
+            if count == 1 { "" } else { "s" }
+        ));
+        for drive in drives {
+            let title = drive["title"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("no disc");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {}  ·  {}",
+                    drive["drive_id"].as_str().unwrap_or("?"),
+                    drive["kind"].as_str().unwrap_or("?"),
+                    if drive["has_disc"].as_bool().unwrap_or(false) {
+                        "disc present"
+                    } else {
+                        "empty"
+                    },
+                    title,
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let state = if response["paused"].as_bool().unwrap_or(false) {
@@ -9852,6 +9919,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "parallel_disc_intake" {
+            let lines = format_parallel_disc_intake_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "drive_watch" {
             let lines = format_drive_watch_lines(resp);
             if !lines.is_empty() {
@@ -12310,6 +12383,7 @@ impl OperationPanel {
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
                 | "contact_sheet"
+                | "parallel_disc_intake"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -12657,6 +12731,15 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "parallel_disc_intake" {
+                let keep = match self.action {
+                    "detect" => false,
+                    _ => matches!(key, "drives" | "all_drives" | "workers"),
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "per_app_audio" && key == "match_priority"
                 && self.field("window").trim().is_empty()
             {
@@ -12859,6 +12942,11 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == "parallel_disc_intake" && key == "drives"
+                && self.action != "start"
+            {
+                continue;
+            }
             if self.kind == "conversion_profiles" {
                 let keep = match key.as_str() {
                     "markers" => matches!(self.action, "apply" | "export"),
@@ -14157,6 +14245,8 @@ impl App {
                 "export"
             } else if value == "midi_control" {
                 "devices"
+            } else if value == "parallel_disc_intake" {
+                "detect"
             } else {
                 "render"
             };
@@ -17342,6 +17432,17 @@ impl App {
                             | "ignore_suffixes"
                             | "id"
                     ),
+                }
+            });
+        }
+        if self.operation.kind == "parallel_disc_intake" {
+            // Detect only enumerates the optical drives, so the intake
+            // controls belong to the start action alone.
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.operation.action {
+                    "detect" => false,
+                    _ => matches!(key, "drives" | "all_drives" | "workers"),
                 }
             });
         }
@@ -33614,5 +33715,169 @@ mod operation_tests {
         assert_eq!(cap_out["frames"], serde_json::json!(8));
         assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
         assert!(output_path.is_file());
+    }
+
+    #[test]
+    fn parallel_disc_intake_panel_detects_and_starts_a_scoped_batch() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("parallel-disc-panel");
+
+        // The start action reads its destination from <data>/settings, so the
+        // panel needs a valid movie folder before any disc can be saved.
+        let movies = data.path.join("movies");
+        fs::create_dir_all(&movies).unwrap();
+        let base = crate::queue::Config {
+            dest: movies.display().to_string(),
+            ..crate::queue::Config::load()
+        };
+        fs::write(data.path.join("settings"), base.data()).unwrap();
+
+        // One real (tiny) authored DVD tree and one non-disc file: the first
+        // saves while the second fails inside the batch without aborting the
+        // rest. The panel intakes disc images and VIDEO_TS trees, not bare
+        // video files, so the clip is authored into a real disc tree first.
+        let clip = data.path.join("Panel reel.m2v");
+        fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        let reel = data.path.join("Panel reel");
+        let authored = crate::disc_mastering::operation(&serde_json::json!({
+            "action": "author_dvd",
+            "source": clip.to_str().unwrap(),
+            "output": reel.to_str().unwrap(),
+            "include_menu": false,
+        }))
+        .expect("the tiny clip authors into a real DVD tree");
+        assert_eq!(authored["verified"], serde_json::json!(true), "{authored}");
+        assert!(reel.join("VIDEO_TS/VTS_01_1.VOB").is_file());
+        let note = data.path.join("notes.txt");
+        fs::write(&note, b"not a disc").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:parallel_disc_intake").unwrap();
+
+        // The panel opens on detect, which only enumerates the machine's drives.
+        assert_eq!(app.operation.action, "detect");
+        app.draw(&mut canvas);
+        for action in ["op:action:detect", "op:action:start", "op:execute"] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "Missing control {action}"
+            );
+        }
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:list:drives"));
+        let detect: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(detect, serde_json::json!({"action": "detect"}));
+
+        execute(&mut app, &mut canvas);
+        let detected = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("detect must respond");
+        let drives = detected["drives"].as_array().expect("drives array");
+        assert_eq!(detected["count"], serde_json::json!(drives.len()));
+        let (lines, _) = operation_result_lines("parallel_disc_intake", Some(detected), "")
+            .expect("detect receipt");
+        assert!(lines.iter().any(|line| line.contains("Parallel disc intake")));
+
+        // Start exposes the intake controls and builds a two-row batch.
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:list:drives"));
+
+        app.action("op:list:drives").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(reel.to_str().unwrap());
+        app.action("op:cell:title").unwrap();
+        app.input("Panel Movie");
+        app.action("op:cell:feature").unwrap();
+        app.input("1");
+        app.action("op:cell:height").unwrap();
+        app.input("1080");
+        app.action("op:cell:eject").unwrap();
+        app.input("false");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        app.action("op:list:drives").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(note.to_str().unwrap());
+        app.action("op:cell:title").unwrap();
+        app.input("Ghost Movie");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        app.action("op:field:workers").unwrap();
+        app.input("1");
+
+        // The row editor types each cell and drops the empty drive_id column.
+        let start: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(start["action"], "start");
+        assert_eq!(start["workers"], serde_json::json!(1));
+        let rows = start["drives"].as_array().expect("drives rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["source"], serde_json::json!(reel.to_str().unwrap()));
+        assert_eq!(rows[0]["title"], serde_json::json!("Panel Movie"));
+        assert_eq!(rows[0]["feature"], serde_json::json!(1));
+        assert_eq!(rows[0]["height"], serde_json::json!(1080));
+        assert_eq!(rows[0]["eject"], serde_json::json!(false));
+        assert!(rows[0].get("drive_id").is_none());
+        assert_eq!(rows[1]["source"], serde_json::json!(note.to_str().unwrap()));
+        assert_eq!(rows[1]["title"], serde_json::json!("Ghost Movie"));
+
+        // The real disc saves while the text file fails inside the batch.
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(
+            response["completed"],
+            serde_json::json!(1),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(response["failed"], serde_json::json!(1));
+        let results = response["results"].as_array().expect("results");
+        assert_eq!(results.len(), 2);
+        let saved = results
+            .iter()
+            .find(|item| item["phase"] == "Saved")
+            .expect("a saved disc");
+        assert!(PathBuf::from(saved["output"].as_str().unwrap()).is_file());
+        let unavailable = results
+            .iter()
+            .find(|item| item["phase"] == "Unavailable")
+            .expect("a scoped failure");
+        assert!(unavailable["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a readable disc image"));
+
+        let (lines, _) = operation_result_lines("parallel_disc_intake", Some(response), "")
+            .expect("start receipt");
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("Parallel disc intake") && line.contains("completed")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("Panel Movie") && line.contains("Saved")));
+        assert!(lines.iter().any(|line| line.contains("Unavailable")));
     }
 }

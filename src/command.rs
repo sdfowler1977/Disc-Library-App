@@ -1071,12 +1071,13 @@ fn watch_drives(a: &[String]) -> R<String> {
             }
             if watcher.tray_decision(&job.drive, false) == TrayDecision::Eject {
                 let reader = crate::queue::reader_lock(&drive);
-                match reader.try_lock() {
-                    Ok(_permit) => match crate::disc::eject(&drive) {
-                        Ok(()) => eprintln!("Tray ejected"),
-                        Err(e) => eprintln!("Tray held: {e}"),
-                    },
-                    Err(_) => eprintln!("Tray held: the drive is in use"),
+                let tray = match reader.try_lock() {
+                    Ok(_permit) => crate::disc::eject(&drive),
+                    Err(_) => Err("the drive is in use".to_owned()),
+                };
+                match tray {
+                    Ok(()) => eprintln!("Tray ejected"),
+                    Err(e) => eprintln!("Tray held: {e}"),
                 }
             }
             if let Err(e) = watcher.checkpoint(&checkpoint) {

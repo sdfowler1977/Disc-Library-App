@@ -586,10 +586,11 @@ impl Job {
                 named
             } else {
                 let reader = reader_lock(drive);
-                match reader.try_lock() {
+                let title = match reader.try_lock() {
                     Ok(_permit) => drive_title(&p, &label, drive),
                     Err(_) => drive_fallback_title(drive),
-                }
+                };
+                title
             }
         } else {
             lookup(&label)
@@ -920,18 +921,19 @@ impl Job {
             };
             if self.options.is_empty() {
                 let reader = self.drive.as_ref().map(reader_lock);
-                if reader.is_some() {
-                    drop(permit);
-                }
-                let _scan_guard = reader
-                    .as_ref()
-                    .map(|lock| lock_reader(lock, &self.stop))
-                    .transpose()?;
-                if reader.is_some() {
-                    permit = scheduler
-                        .acquire(&self.stop)
-                        .ok_or("Stopped before a disc worker became available")?;
-                }
+                // Hold the drive reader across the scan without occupying a
+                // disc worker slot, then take the slot back for the job.
+                let _scan_guard = match reader.as_ref() {
+                    Some(lock) => {
+                        drop(permit);
+                        let guard = lock_reader(lock, &self.stop)?;
+                        permit = scheduler
+                            .acquire(&self.stop)
+                            .ok_or("Stopped before a disc worker became available")?;
+                        Some(guard)
+                    }
+                    None => None,
+                };
                 self.check()?;
                 if let Some(drive) = &self.drive {
                     if !drives().contains(drive) {
@@ -972,18 +974,17 @@ impl Job {
             if is_disc {
                 self.event(tx, "Queued", 0.0, "Waiting for the disc reader");
                 let drive_lock = self.drive.as_ref().map(reader_lock);
-                if drive_lock.is_some() {
-                    drop(permit);
-                }
-                let _permit = drive_lock
-                    .as_ref()
-                    .map(|lock| lock_reader(lock, &self.stop))
-                    .transpose()?;
-                if drive_lock.is_some() {
-                    permit = scheduler
-                        .acquire(&self.stop)
-                        .ok_or("Stopped before a disc worker became available")?;
-                }
+                let _permit = match drive_lock.as_ref() {
+                    Some(lock) => {
+                        drop(permit);
+                        let guard = lock_reader(lock, &self.stop)?;
+                        permit = scheduler
+                            .acquire(&self.stop)
+                            .ok_or("Stopped before a disc worker became available")?;
+                        Some(guard)
+                    }
+                    None => None,
+                };
                 self.check()?;
                 if let Some(d) = &self.drive {
                     if !drives().contains(d) {
@@ -1448,9 +1449,9 @@ impl Job {
             receipt.note=msg.to_owned();
             receipt.persist()?;
             // Keep this drive occupied until the verified save and tray check
-            // are both finished. The next insertion must get its own job.
+            // are both finished. The next insertion must get its own job: the
+            // worker permit stays held by the running job until it returns.
             self.event(tx,"Saving",1.,"Movie verified · Ejecting the original disc");
-            drop(permit);
             let result=release_disc(&d);
             crate::reliability::step(self,result,"");
             if matches!(result,"eject_failed"|"eject_busy"){

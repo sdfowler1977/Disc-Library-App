@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ec4c9cc8403b6cf9bec2d8388a344bbc5cad80b49b30403720e24d2994655b2e",
+  "content_digest": "sha256:df40b536f488e12fbe8471f818c30e6abf79136449ed9c5551df699bdf1c5321",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1585,7 +1585,7 @@
       "label": "Parallel disc intake",
       "actions": ["detect", "start"],
       "fields": [
-        "drives:list",
+        "drives:list:drive_id.text|source.path|title.text|feature.uint|height.uint|eject.bool",
         "all_drives:bool",
         "workers:uint"
       ]

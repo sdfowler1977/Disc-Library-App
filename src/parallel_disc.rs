@@ -24,6 +24,7 @@ pub(crate) struct IntakeFailure {
     pub message: String,
 }
 
+#[derive(Debug)]
 pub(crate) struct PlannedJob {
     pub job: Job,
     pub config: Config,
@@ -31,6 +32,7 @@ pub(crate) struct PlannedJob {
     pub drive_id: String,
 }
 
+#[derive(Debug)]
 pub(crate) struct BatchPlan {
     pub jobs: Vec<PlannedJob>,
     pub failures: Vec<IntakeFailure>,
@@ -148,8 +150,8 @@ fn source_path(item: &Value) -> Result<(PathBuf, Option<Drive>, String), String>
 
 fn update_config(config: &mut Config, item: &Value) -> Result<(), String> {
     if let Some(title) = item.get("title") {
-        let title = title.as_str().ok_or("title must be text")?;
-        config.extra.disc_title = title.to_owned();
+        // The cleaned title is applied to the job itself by the planner.
+        title.as_str().ok_or("title must be text")?;
     }
     if let Some(height) = item.get("height") {
         config.height = match height.as_u64() {
@@ -256,10 +258,11 @@ pub(crate) fn detect() -> Value {
                 String::new()
             } else {
                 let reader = queue::reader_lock(drive);
-                match reader.try_lock() {
+                let title = match reader.try_lock() {
                     Ok(_permit) => queue::drive_title(&drive.root, &drive.label, drive),
                     Err(_) => String::new(),
-                }
+                };
+                title
             };
             json!({
                 "drive_id": drive.root,
@@ -484,4 +487,257 @@ pub(crate) fn run_sync(input: &Value, cancelled: Option<&AtomicBool>) -> Result<
         "failed": failed,
         "results": responses,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overrides::{test_env_lock, TestDataDir};
+    use std::fs;
+
+    fn base_config(dest: &Path) -> Config {
+        Config {
+            dest: dest.display().to_string(),
+            ..Config::load()
+        }
+    }
+
+    fn disc_tree(root: &Path, name: &str) -> PathBuf {
+        let tree = root.join(name);
+        fs::create_dir_all(tree.join("VIDEO_TS")).unwrap();
+        fs::write(tree.join("VIDEO_TS/VIDEO_TS.IFO"), b"VIDEO FO").unwrap();
+        tree
+    }
+
+    #[test]
+    fn detect_reports_every_enumerated_drive() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-detect");
+        let response = detect();
+        let drives = response["drives"].as_array().unwrap();
+        assert_eq!(response["count"].as_u64().unwrap() as usize, drives.len());
+        for drive in drives {
+            assert!(drive["drive_id"].as_str().is_some());
+            assert!(drive["kind"].as_str().is_some());
+            assert!(drive["has_disc"].is_boolean());
+            assert!(drive["title"].is_string());
+        }
+    }
+
+    #[test]
+    fn worker_policy_honours_an_explicit_request() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-policy");
+        let (workers, _yolo) = worker_policy(&json!({"workers": 2})).unwrap();
+        assert_eq!(workers, 2);
+        let (workers, _yolo) = worker_policy(&json!({})).unwrap();
+        assert!(workers >= 1);
+        assert!(worker_policy(&json!({"workers": -1})).is_err());
+        assert!(worker_policy(&json!({"workers": "two"})).is_err());
+    }
+
+    #[test]
+    fn source_path_rejects_ambiguous_and_missing_discs() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-source");
+        assert!(source_path(&json!({}))
+            .unwrap_err()
+            .contains("Each disc requires a drive_id or source"));
+        assert!(
+            source_path(&json!({"drive_id": "/dev/sr0", "source": "/tmp/x.iso"}))
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(
+            source_path(&json!({"source": "relative.iso"}))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            source_path(&json!({"source": "/definitely/not/a/disc"}))
+                .unwrap_err()
+                .contains("not a readable disc image")
+        );
+        assert!(
+            source_path(&json!({"drive_id": "/not/enumerated"}))
+                .unwrap_err()
+                .contains("not currently enumerated")
+        );
+    }
+
+    #[test]
+    fn disc_images_and_trees_are_recognised() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-kinds");
+        let root = data.path.join("kinds");
+        fs::create_dir_all(&root).unwrap();
+        let image = root.join("movie.iso");
+        fs::write(&image, b"ISO").unwrap();
+        assert!(disc_image_path(&image));
+        assert!(!disc_tree_path(&image));
+        let text = root.join("notes.txt");
+        fs::write(&text, b"x").unwrap();
+        assert!(!disc_image_path(&text));
+        assert!(!disc_tree_path(&text));
+        let dvd = disc_tree(&root, "dvd");
+        assert!(disc_tree_path(&dvd));
+        assert!(!disc_image_path(&dvd));
+        let bluray = root.join("bluray");
+        fs::create_dir_all(bluray.join("BDMV/STREAM")).unwrap();
+        fs::write(bluray.join("BDMV/index.bdmv"), b"INDX").unwrap();
+        assert!(disc_tree_path(&bluray));
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(!disc_tree_path(&empty));
+        assert!(!disc_image_path(&empty));
+    }
+
+    #[test]
+    fn drive_tags_use_the_last_path_component() {
+        let tag = drive_tag("/run/media/shawn/MOVIE");
+        assert!(tag.starts_with("MOVIE-"));
+        assert_eq!(tag.len(), "MOVIE-".len() + 16);
+        assert!(drive_tag("///").starts_with("disc-"));
+        assert!(drive_tag("D:").starts_with("D-"));
+        assert_eq!(drive_tag("D:").len(), "D-".len() + 16);
+    }
+
+    #[test]
+    fn prepare_validates_action_and_selection() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-validate");
+        let base = base_config(&data.path);
+        assert_eq!(
+            prepare(&json!({"action": "detect"}), base.clone()).unwrap_err(),
+            "parallel_disc_intake start requests are required here"
+        );
+        assert!(
+            prepare(&json!({"action": "start"}), base.clone())
+                .unwrap_err()
+                .contains("drives must be an array")
+        );
+        assert!(
+            prepare(&json!({"action": "start", "drives": []}), base.clone())
+                .unwrap_err()
+                .contains("at least one drive")
+        );
+        assert!(
+            prepare(
+                &json!({"action": "start", "all_drives": true, "drives": [{"source": "/x.iso"}]}),
+                base,
+            )
+            .unwrap_err()
+            .contains("not both")
+        );
+    }
+
+    #[test]
+    fn prepare_isolates_unavailable_and_invalid_discs() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-isolate");
+        let good = disc_tree(&data.path, "good");
+        let bad_height = disc_tree(&data.path, "bad-height");
+        let out = data.path.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let base = base_config(&out);
+        let plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 1,
+                "drives": [
+                    {"source": good.display().to_string(), "title": "Good Movie", "feature": 1,
+                     "height": 1080, "engine": "standard", "hardware": false,
+                     "output_dir": out.display().to_string()},
+                    {"source": "/definitely/not/a/disc"},
+                    {"source": good.display().to_string(), "title": "Duplicate"},
+                    {"source": bad_height.display().to_string(), "title": "Bad Height", "height": 720}
+                ]
+            }),
+            base,
+        )
+        .unwrap();
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.failures.len(), 3);
+        assert!(plan
+            .failures
+            .iter()
+            .any(|f| f.message.contains("not a readable disc image")));
+        assert!(plan
+            .failures
+            .iter()
+            .any(|f| f.message.contains("more than once")));
+        assert!(plan
+            .failures
+            .iter()
+            .any(|f| f.message.contains("height must be 0, 1080 or 2160")));
+        assert_eq!(plan.jobs[0].job.name, "Good Movie");
+        assert!(plan.jobs[0].approved);
+        assert_eq!(plan.workers, 1);
+    }
+
+    #[test]
+    fn colliding_output_titles_receive_drive_tags() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-collision");
+        let first = disc_tree(&data.path, "drive-a");
+        let second = disc_tree(&data.path, "drive-b");
+        let out = data.path.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let base = base_config(&out);
+        let plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 2,
+                "drives": [
+                    {"source": first.display().to_string(), "title": "Same Movie", "feature": 1,
+                     "output_dir": out.display().to_string()},
+                    {"source": second.display().to_string(), "title": "Same Movie", "feature": 1,
+                     "output_dir": out.display().to_string()}
+                ]
+            }),
+            base,
+        )
+        .unwrap();
+        assert_eq!(plan.jobs.len(), 2);
+        assert_eq!(plan.jobs[0].job.name, "Same Movie");
+        assert!(plan.jobs[1].job.name.starts_with("Same Movie ("));
+        assert_ne!(plan.jobs[0].job.name, plan.jobs[1].job.name);
+    }
+
+    #[test]
+    fn prepare_reports_scoped_field_errors() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-fields");
+        let out = data.path.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let base = base_config(&out);
+        let sources: Vec<Value> = (0..6)
+            .map(|index| json!({"source": disc_tree(&data.path, &format!("tree{index}")).display().to_string()}))
+            .collect();
+        let plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 1,
+                "drives": [
+                    {"title": 42, "source": sources[0]["source"]},
+                    {"feature": 0, "source": sources[1]["source"]},
+                    {"engine": "bogus", "source": sources[2]["source"]},
+                    {"output_dir": "relative/out", "source": sources[3]["source"]},
+                    {"eject": "yes", "source": sources[4]["source"]},
+                    {"hardware": 1, "source": sources[5]["source"]}
+                ]
+            }),
+            base,
+        )
+        .unwrap();
+        assert!(plan.jobs.is_empty());
+        assert_eq!(plan.failures.len(), 6);
+        let messages: Vec<&str> = plan.failures.iter().map(|f| f.message.as_str()).collect();
+        assert!(messages.contains(&"title must be text"));
+        assert!(messages.contains(&"feature must be a positive 1-based number"));
+        assert!(messages.contains(&"engine must be standard, adaptive or queen"));
+        assert!(messages.contains(&"output_dir must be an absolute path"));
+        assert!(messages.contains(&"eject must be boolean"));
+        assert!(messages.contains(&"hardware must be boolean"));
+    }
 }
