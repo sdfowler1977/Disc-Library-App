@@ -7200,6 +7200,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
+         --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
@@ -7317,6 +7319,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
+Watch state: continue, library, history, status, update, watched, unwatched, resume, clear.
+Use source for a file or disc, title for a disc title, position_ms for update. Omit source with clear to clear all saved entries.
+Watch settings: watch_state.threshold_percent, watch_state.auto_resume, watch_state.checkpoint_ms.
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
@@ -7449,6 +7454,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
+            | "watch_state"
             | "network_delivery"
             | "dlna"
             | "memory_budget"
@@ -7988,6 +7994,9 @@ fn operation_defaults_inner(
     }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
+    }
+    if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
+        return Err("Only threshold_percent can be saved as a watch state operation default".into());
     }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
@@ -9012,6 +9021,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
@@ -9299,6 +9309,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "legacy_intake" => Some("legacy_intake."),
         "preview_viewport" => Some("preview_viewport."),
         "dvd_remote" => Some("dvd_remote."),
+        "watch_state" => Some("watch_state."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
@@ -9338,6 +9349,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
+            if name == "watch_state" && field != "threshold_percent" {
+                continue;
+            }
             if prefix == "render." && explicit.contains_key("color_scopes") &&
                 matches!(field, "height" | "bitrate_kbps") {
                 continue;
@@ -10218,6 +10232,12 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "watch_state" if x["action"] == "library" => {
+            let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
+            crate::watch_state::operation_with_catalog(&x, &queue::home(),
+                catalog.entries().values().map(|entry| entry.path.as_str()))
+        }
+        "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
