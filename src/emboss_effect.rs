@@ -986,20 +986,22 @@ fn precision_reader(
     Ok((reader, lease))
 }
 
-fn run_precision_clip(options: &Options, header: PrecisionHeader) -> R<Value> {
-    use crate::media_pipeline::source::{detect, SourceKind};
-    let container = match options
-        .output
+fn video_container(output: &Path) -> R<&'static str> {
+    match output
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("mov") => "mov",
-        Some("mkv") => "mkv",
-        Some("mp4") => "mp4",
-        _ => return Err("Emboss video output must be an MOV, MKV or MP4 file".into()),
-    };
+        Some("mov") => Ok("mov"),
+        Some("mkv") => Ok("mkv"),
+        Some("mp4" | "m4v") => Ok("mp4"),
+        _ => Err("Emboss video output requires a .mov, .mkv, .mp4 or .m4v extension".into()),
+    }
+}
+
+fn run_precision_clip(options: &Options, header: PrecisionHeader, container: &str) -> R<Value> {
+    use crate::media_pipeline::source::{detect, SourceKind};
     let (reader, _video) = precision_reader(&options.source, &header)?;
     let kind = detect(&options.source)?;
     let policy = crate::memory_budget::shared_system_policy();
@@ -1056,6 +1058,40 @@ impl OutputStage {
         Ok((Self(path), file))
     }
 
+    fn into_matroska(self, output: &Path, expected_frames: u64) -> R<Self> {
+        use crate::media_pipeline::{mkv, mp4, source};
+        check_cancelled()?;
+        // Allow 32 bytes per sample for track tables and 128 for the timeline,
+        // interleave events and sorting, plus copies of the largest packet.
+        let policy = crate::memory_budget::shared_system_policy();
+        let tracks = mp4::read_tracks_budgeted(&self.0, policy.mode.is_yolo())?;
+        let largest = tracks
+            .iter()
+            .flat_map(|t| &t.sizes)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let bytes = tracks
+            .iter()
+            .try_fold(
+                mkv::WRITER_BUFFER_BYTES + 4 * u64::from(largest),
+                |total, t| total.checked_add((t.sizes.len() as u64).checked_mul(160)?),
+            )
+            .ok_or("Emboss Matroska working size overflow")?;
+        drop(tracks);
+        let _mux = reserve(bytes)?;
+        let (stage, file) = Self::open(output, "mkv")?;
+        drop(file);
+        let (frames, _) =
+            mkv::remux_mp4_to_mkv(&self.0, &stage.0, "", &Default::default(), |_| {
+                check_cancelled()
+            })?;
+        if frames != expected_frames || source::detect(&stage.0)? != source::SourceKind::Matroska {
+            return Err("Emboss Matroska output does not match the encoded video".into());
+        }
+        Ok(stage)
+    }
+
     fn publish(self, output: &Path) -> R<()> {
         check_cancelled()?;
         crate::queue::publish(&self.0, output)
@@ -1075,8 +1111,9 @@ fn run_clip(options: &Options) -> R<Value> {
     };
     let source = &options.source;
     let output = &options.output;
+    let container = video_container(output)?;
     if let Some(header) = precision_header(source)? {
-        return run_precision_clip(options, header);
+        return run_precision_clip(options, header, container);
     }
     let probe = crate::media_pipeline::probe(source)?;
     if probe.size.0 < 16 || probe.size.1 < 16 {
@@ -1099,15 +1136,10 @@ fn run_clip(options: &Options) -> R<Value> {
         .and_then(|n| n.checked_add(4 << 20))
         .and_then(|n| n.checked_add(encoder))
         .ok_or("Emboss video working size overflow")?;
-    let _video = reserve(bytes)?;
-    let suffix = if output
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
-    {
-        "mov"
-    } else {
-        "mp4"
-    };
+    let video = reserve(bytes)?;
+    // The byte encoder writes MP4 or MOV. Matroska takes the encoded samples
+    // from a private MP4 stage without a second video encode.
+    let suffix = if container == "mkv" { "mp4" } else { container };
     let (stage, file) = OutputStage::open(output, suffix)?;
     drop(file);
     let engine = std::rc::Rc::new(std::cell::RefCell::new(Engine::new(
@@ -1145,16 +1177,22 @@ fn run_clip(options: &Options) -> R<Value> {
         progress: &mut progress,
     };
     crate::media_pipeline::transcode(&mut request)?;
+    drop(video);
     let engine = engine.borrow();
     if engine.frame == 0 {
         return Err("No emboss frames were processed".into());
     }
+    let stage = if container == "mkv" {
+        stage.into_matroska(output, engine.frame)?
+    } else {
+        stage
+    };
     stage.publish(output)?;
     Ok(clip_receipt(
         options,
         &engine,
         json!({
-            "width": probe.size.0, "height": probe.size.1, "bit_depth": 8,
+            "width": probe.size.0, "height": probe.size.1, "bit_depth": 8, "container": container,
         }),
     ))
 }
@@ -1620,6 +1658,40 @@ mod tests {
     #[test]
     fn cancellation_during_byte_video_discards_the_stage() {
         cancel_staged_movie(&byte_movie());
+    }
+
+    #[test]
+    fn byte_video_rejects_unknown_or_missing_containers_before_staging() {
+        let source = byte_movie();
+        let dir = source.parent().unwrap();
+        for name in [
+            "result",
+            "result.",
+            "result.avi",
+            "result.mp4.webm",
+            "result.png",
+        ] {
+            let output = dir.join(name);
+            let error = operation(&json!({"source":source, "output":output})).unwrap_err();
+            assert!(error.contains("video output"), "{name}: {error}");
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn byte_movie_containers_follow_the_extension_regardless_of_case() {
+        let source = byte_movie();
+        let dir = source.parent().unwrap();
+        for (extension, container, brand) in [
+            ("MoV", "mov", b"ftypqt  "),
+            ("MP4", "mp4", b"ftypisom"),
+            ("m4V", "mp4", b"ftypisom"),
+        ] {
+            let output = dir.join(format!("result.{extension}"));
+            let receipt = operation(&json!({"source":source, "output":output})).unwrap();
+            assert_eq!(receipt["container"], container);
+            assert_eq!(&std::fs::read(&output).unwrap()[4..12], brand);
+        }
     }
 
     #[test]

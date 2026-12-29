@@ -6,7 +6,7 @@
 //! relief is held against a number computed here from the published
 //! geometry of the screen rather than read back from the engine.
 
-use disc_library::media_pipeline::{h264, mp4};
+use disc_library::media_pipeline::{h264, mkv, mp4};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -20,6 +20,7 @@ use std::{
 /// Run an operation and read its receipt.
 fn run(work: &Path, operation: &str, request: Value) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(work)
         .env("DISC_LIBRARY_DATA", work)
         .arg(format!("--{}", operation.replace('_', "-")))
         .arg(request.to_string())
@@ -46,6 +47,7 @@ fn call(work: &Path, request: Value) -> Value {
 /// Run the operation and read the refusal it answers with.
 fn refuse(work: &Path, request: Value) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(work)
         .env("DISC_LIBRARY_DATA", work)
         .arg("--emboss-effect")
         .arg(request.to_string())
@@ -722,6 +724,67 @@ fn a_real_movie_keeps_its_sound_its_timing_and_its_resolution() {
 }
 
 #[test]
+fn eight_bit_movie_writes_matroska_with_relief_sound_and_chapters() {
+    let work = work_dir("matroska");
+    let source = movie(&work);
+    let destination = work.join("exports");
+    fs::create_dir(&destination).unwrap();
+    let unsupported = destination.join("manual-output.avi");
+    let error = refuse(&work, json!({"source":source,"output":unsupported}));
+    assert!(error.contains("video output"), "{error}");
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+
+    let output = destination.join("manual-output.mkv");
+    let receipt = call(&work, json!({"source":source,"output":output,"angle":90.0}));
+    assert_eq!(receipt["output"], json!(output));
+    assert_eq!(receipt["bit_depth"], 8);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert!(fs::read(&output).unwrap().starts_with(b"\x1a\x45\xdf\xa3"));
+    assert_eq!(receipt["container"], "mkv");
+
+    let media = mkv::read_mkv_media(&output).expect("Matroska movie");
+    let video = media.tracks.iter().find(|t| t.track_type == 1).unwrap();
+    let audio = media.tracks.iter().find(|t| t.track_type == 2).unwrap();
+    let blocks: Vec<_> = media
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == video.track_number)
+        .collect();
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let original = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(blocks.len(), original.sizes.len());
+    assert_eq!(receipt["cast_frames"], blocks.len());
+    for (index, block) in blocks.iter().enumerate() {
+        let ticks = index as u64 * u64::from(original.sample_delta);
+        assert_eq!(block.pts_ms, ticks * 1000 / u64::from(original.timescale));
+    }
+    let mut decoder = h264::BaselineH264Decoder::from_avcc(&video.codec_private).unwrap();
+    let picture = decoder.decode_avcc_sample(&blocks[0].data).unwrap();
+    assert_eq!((picture.width, picture.height), (320, 240));
+    assert!(picture.y != first_picture(&source).2, "missing relief");
+    let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+    let samples = media
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == audio.track_number);
+    let mut file = fs::File::open(&source).unwrap();
+    assert!(!sound.sizes.is_empty());
+    assert_eq!(samples.clone().count(), sound.sizes.len());
+    for (index, block) in samples.enumerate() {
+        assert_eq!(
+            block.data,
+            mp4::read_sample(&mut file, sound, index).unwrap()
+        );
+    }
+    let chapters = mp4::read_chapters(&source).unwrap();
+    assert_eq!(media.chapters.len(), chapters.len());
+    for (written, original) in media.chapters.iter().zip(chapters) {
+        assert_eq!(written.start_ms, original.start_ms);
+        assert_eq!(written.label, original.label);
+    }
+}
+
+#[test]
 fn a_time_range_spares_the_pictures_outside_it_and_keyframes_move_the_light() {
     let work = work_dir("range");
     let source = movie(&work);
@@ -932,6 +995,24 @@ fn the_operation_answers_over_the_rpc_surface() {
         "the operation answered with success where a refusal was due"
     );
     assert!(!refused.exists(), "the refusal wrote the output anyway");
+
+    let clip = movie(&work);
+    let unsupported = work.join("relief.webm");
+    let rejected = server.post(&json!({
+        "jsonrpc":"2.0","id":"unsupported","method":"tools/call",
+        "params":{"name":"emboss_effect","arguments":{"source":clip,"output":unsupported}}
+    }));
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert!(!unsupported.exists());
+    let matroska = work.join("relief.MkV");
+    let exported = server.post(&json!({
+        "jsonrpc":"2.0","id":"retry","method":"tools/call",
+        "params":{"name":"emboss_effect","arguments":{"source":clip,"output":matroska}}
+    }));
+    assert_eq!(exported["result"]["isError"], false, "{exported}");
+    assert_eq!(exported["result"]["structuredContent"]["container"], "mkv");
+    assert_eq!(mkv::read_mkv_media(&matroska).unwrap().chapters.len(), 2);
+
     let ready = server.post(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
     let tools = ready["result"]["tools"].as_array().unwrap();
     for name in ["emboss_effect", "halftone_print"] {
@@ -973,6 +1054,7 @@ impl Mcp {
         let port = listener.local_addr().expect("the port is reported").port();
         drop(listener);
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(&data)
             .arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", &data)
