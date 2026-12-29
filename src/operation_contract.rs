@@ -16,6 +16,19 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "target_quality_encoding" => {
+            props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
+            for (key, min, max) in [
+                ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
+                ("keyframe_interval", 1, u32::MAX), ("audio_kbps", 1, u32::MAX),
+                ("histogram_bins", 4, 256), ("block_delta", 0, 255),
+                ("block_change_percent", 0, 100), ("hard_cut_percent", 0, 100),
+            ] {
+                props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
+            }
+            props["block_size"]["minimum"] = json!(2);
+            props["adaptive_window"]["minimum"] = json!(4);
+        }
         "webp_sequence" => {
             props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
             props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
@@ -312,6 +325,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "target_quality_encoding" {
+        schema["required"] = json!(["source", "output"]);
+    }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);

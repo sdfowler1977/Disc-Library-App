@@ -4356,6 +4356,32 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(warning) = response["warning"].as_str() {
+        push_wrapped(&mut lines, format!("Below target · {warning}"));
+    }
+    lines.push(format!(
+        "{} frames  ·  {} scenes  ·  {} bytes  ·  {} workers",
+        response["frames"], response["scene_count"], response["output_bytes"], response["workers"]
+    ));
+    lines.push(format!(
+        "XYB target {}  ·  Minimum {:.4}  ·  Mean {:.4}",
+        response["target_quality"], response["minimum_quality"].as_f64().unwrap_or_default(),
+        response["mean_quality"].as_f64().unwrap_or_default()
+    ));
+    for scene in response["scenes"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "Scene {}  ·  {} frames  ·  QP {}  ·  Minimum {:.4}  ·  {} bytes{}",
+            scene["scene"], scene["frames"], scene["qp"],
+            scene["minimum_quality"].as_f64().unwrap_or_default(), scene["video_bytes"],
+            if scene["target_met"] == false { "  ·  Below target" } else { "" }
+        ));
+    }
+    push_wrapped(&mut lines, format!("Saved to {}", response["output"].as_str().unwrap_or_default()));
+    lines
+}
+
 /// The panel lines of one scene-cut scan: what was measured, every cut with
 /// the evidence behind it, the chapters, the black and freeze runs, and the
 /// files one export wrote.
@@ -10268,6 +10294,9 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "target_quality_encoding" {
+            return Some((format_target_quality_lines(resp), "QP"));
+        }
         if kind == "scene_cut" {
             let lines = format_scene_cut_lines(resp);
             if !lines.is_empty() {
@@ -11052,11 +11081,15 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.quality {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(stop) = &self.watch_folder_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11143,6 +11176,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            quality: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -12320,7 +12354,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if self.kind == "per_app_audio" && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -12404,6 +12438,7 @@ impl OperationPanel {
                 | "bmp_sequence"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -13808,6 +13843,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-encode" {
+            if let Some(progress) = &self.operation.quality {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-movie" {
             if let Some(movie) = &self.operation.movie { movie.cancel(); }
             return Ok(());
@@ -14241,6 +14282,8 @@ impl App {
                 "track"
             } else if value == "scene_cut" {
                 "analyze"
+            } else if value == "target_quality_encoding" {
+                "encode"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
             } else if value == "midi_control" {
@@ -14251,7 +14294,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if matches!(value, "time_remap" | "spherical_video") {
+            self.operation.remap_defaults = if value == "target_quality_encoding" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::quality_panel_defaults()?
+            } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -15649,7 +15696,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -15667,7 +15714,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "video_stabilizer" && movie {
+                if self.operation.kind == "target_quality_encoding" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-quality.mp4"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "video_stabilizer" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-stabilised.mp4"));
@@ -15741,7 +15793,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if name == "per_app_audio" {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -15750,7 +15802,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "photo_slideshow" {
+            if name == "target_quality_encoding" {
+                let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
+                self.operation.quality = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_target_quality(&payload, &progress));
+                });
+            } else if name == "photo_slideshow" {
                 let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
                 self.operation.movie = Some(progress.clone());
                 thread::spawn(move || {
@@ -15991,7 +16049,17 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "music_video_rip" {
+        let hint = if self.operation.kind == "target_quality_encoding" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" => "New MP4 path".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "max_frames" if default == 0 => "Entire video".into(),
+                "qp_step" if default == 1 => "Every QP (1)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "music_video_rip" {
             match &self.operation.music_defaults[key] {
                 OperationValue::Number(n) => format!("Default   {n}"),
                 OperationValue::String(s) => s.clone(),
@@ -16079,7 +16147,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -16244,6 +16312,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.quality {
+            self.operation.result = progress.status();
+        }
         if let Some(rx) = &self.operation.color_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -16338,6 +16409,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -16378,6 +16450,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "target_quality_encoding" {
+                            format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
@@ -17526,6 +17600,7 @@ impl App {
                 } else {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
+                        ("target_quality_encoding", "shortfall") => "If below target".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -17670,7 +17745,9 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "music_video_rip" {
+                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                        if *choice == "fail" { "Stop" } else { "Save + warn" }
+                    } else if self.operation.kind == "music_video_rip" {
                         match *choice {
                             "source" => "Source", "mp4" => "MP4", "mkv" => "MKV",
                             "stream_copy" => "Stream copy", "reencode" => "Re-encode",
@@ -17779,7 +17856,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -17790,7 +17867,20 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "music_video_rip" {
+                let label = if self.operation.kind == "target_quality_encoding" {
+                    match key {
+                        "source" => "Source video", "output" => "Output MP4",
+                        "target_quality" => "XYB target per frame (0–100)",
+                        "min_qp" => "Minimum QP (0–51)", "max_qp" => "Maximum QP (0–51)",
+                        "qp_step" => "QP search step", "keyframe_interval" => "Keyframe interval (frames)",
+                        "audio_kbps" => "AAC bitrate (kbps)", "workers" => "Workers (0 for auto)",
+                        "max_frames" => "Frame limit (0 for all)", "hard_cut_percent" => "Hard cut threshold (%)",
+                        "cut_gap_frames" => "Minimum gap (frames)", "cut_margin_percent" => "Cut margin (%)",
+                        "adaptive_window" => "History (frames)", "histogram_bins" => "Luma histogram bins",
+                        "block_size" => "Block edge (pixels)", "block_delta" => "Block change (luma levels)",
+                        "block_change_percent" => "Changed blocks (%)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "music_video_rip" {
                     match key {
                         "input" => "Recording", "output_dir" => "Clip folder",
                         "output" => "Lyrics file (.lrc)", "catalog_dir" => "Catalog folder",
@@ -18020,6 +18110,12 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
+            let quality = self.operation.kind == "target_quality_encoding";
+            if quality {
+                c.txt(x + width - 307, top - 33, 125,
+                    &format!("Fields {} of {pages}", self.operation.field_page + 1),
+                    13, false, SOFT);
+            }
             let previous_fields =
                 format!("op:fields:{}", self.operation.field_page.saturating_sub(1));
             let next_fields = format!("op:fields:{}", self.operation.field_page + 1);
@@ -18034,7 +18130,7 @@ impl App {
                 } else {
                     ""
                 },
-                "Fields ‹",
+                if quality { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -18048,7 +18144,7 @@ impl App {
                 } else {
                     ""
                 },
-                "Fields ›",
+                if quality { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -18106,6 +18202,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "target_quality_encoding" {
+                "Encode MP4"
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -18121,7 +18219,9 @@ impl App {
             },
             1,
         );
-        if self.operation.movie.is_some() {
+        if self.operation.quality.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
+        } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
         } else if self.operation.watch_folder_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
@@ -18651,7 +18751,8 @@ impl App {
                         .take(per_page)
                         .enumerate()
                     {
-                        let color = if line.starts_with("Condition: unavailable")
+                        let color = if line.starts_with("Below target")
+                            || line.starts_with("Condition: unavailable")
                             || line.starts_with("Condition: unmeasured")
                             || line.starts_with("Fault:")
                             || line.starts_with("Error:")
@@ -33231,6 +33332,125 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn target_quality_encoding_panel_runs_and_recovers_with_measured_results() {
+        use crate::media_pipeline::{mp4::Mp4Writer, MediaTags};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("quality-panel");
+        let source = data.path.join("detail.mov");
+        let output = data.path.join("detail.mp4");
+        let mut writer = Mp4Writer::create(&source, 48, 32, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..4 {
+            let mut bytes = Vec::new();
+            for n in 0..48 * 32 {
+                let level = if frame < 2 { 8192 } else { 40000 + (n * 271 % 21000) as u16 };
+                for channel in [u16::MAX, level, level, level] {
+                    bytes.extend_from_slice(&channel.to_be_bytes());
+                }
+            }
+            writer.write_video_sample(&bytes, true).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:target_quality_encoding").unwrap();
+        assert_eq!(app.operation.action, "encode");
+        assert_eq!(app.operation.remap_defaults["target_quality"], 90.0);
+        let mut reached = BTreeSet::new();
+        for page in 0..3 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("target_quality_encoding", "fields") {
+            let key = spec.split(':').next().unwrap();
+            let action = match key {
+                "overwrite" => "op:toggle:overwrite".into(),
+                "shortfall" => "op:choice:shortfall:report".into(),
+                _ => format!("op:field:{key}"),
+            };
+            assert!(reached.contains(&action), "missing {action}");
+        }
+        assert!(reached.contains("op:pick:output") && reached.contains("op:execute"));
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("min_qp", "40"), ("max_qp", "46"), ("qp_step", "6"), ("workers", "2"),
+            ("target_quality", "100"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:shortfall:fail").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(!output.exists() && app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("below target"), "{}", app.operation.result);
+        app.action("op:choice:shortfall:report").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Below target"), "{}", app.operation.result);
+        assert!(output.is_file());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:choice:shortfall:fail").unwrap();
+        app.action("op:field:target_quality").unwrap();
+        app.input("\u{8}\u{8}\u{8}0.5");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["target_met"], true);
+        assert_eq!(response["target_quality"], 0.5);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["scene_count"], 2);
+        assert_eq!(response["output_bytes"], fs::metadata(&output).unwrap().len());
+        assert!(app.operation.result.contains("QP") && app.operation.result.contains("Minimum"));
+        assert_eq!(app.operation.preview.as_ref(), Some(&output));
+        let screenshot = |canvas: &mut Canvas| {
+            if let Ok(path) = std::env::var("DISC_LIBRARY_QUALITY_PANEL_PNG") {
+                let (w, h) = (canvas.w as usize, canvas.h as usize);
+                fs::write(path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
+            }
+        };
+        screenshot(&mut canvas);
+        let mut short = Canvas::new(1440, 810);
+        app.draw(&mut short);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut short);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        let before = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.quality.is_some());
+        app.action("op:cancel-encode").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.quality.is_none() && app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(before, fs::read(output).unwrap());
+
+        // Optionally exercise the same controls on a local movie as well.
+        if let Ok(movie) = std::env::var("DISC_LIBRARY_QUALITY_MOVIE") {
+            let mut panel = App::new(start(true));
+            let destination = data.path.join("scenes.mp4");
+            panel.action("operations_page").unwrap();
+            panel.action("op:kind:target_quality_encoding").unwrap();
+            for (field, value) in [
+                ("source", movie.as_str()), ("output", destination.to_str().unwrap()),
+                ("target_quality", "80"), ("min_qp", "9"), ("max_qp", "27"),
+                ("qp_step", "3"), ("workers", "4"),
+            ] {
+                panel.action(&format!("op:field:{field}")).unwrap();
+                panel.input(value);
+            }
+            execute(&mut panel, &mut canvas);
+            let report = panel.operation.last_response.as_ref().expect(&panel.operation.result);
+            assert_eq!(report["target_met"], true);
+            assert_eq!(report["output_bytes"], fs::metadata(destination).unwrap().len());
+            println!("{report}");
+            screenshot(&mut canvas);
+        }
     }
 
     #[test]
