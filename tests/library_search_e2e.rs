@@ -2165,6 +2165,82 @@ fn cli_audio_library_refresh_and_field_settings_take_effect() {
 }
 
 #[test]
+fn cli_partial_refresh_drops_metadata_from_replaced_audio() {
+    let scratch = ScratchDir::new("audio-replacement");
+    let path = scratch.library().join("song.flac");
+    write_tagged_flac(&path);
+    let search = |fields: &str| {
+        cli_ok(scratch.path(), &json!({
+            "action": "search", "root": scratch.library(), "directory": scratch.catalog(),
+            "fields": fields
+        }))
+    };
+    let first = search("all");
+    let original = row_by_suffix(&first, "song.flac");
+    assert_eq!(original["artist"], "Harbor Light");
+    assert_eq!(original["has_cover_art"], true);
+
+    let replacement = flac_encoder::encode_flac_with_comments(
+        &tone_track(48_000, 330.0),
+        &[("ARTIST".into(), "Quay Speakers".into())],
+    )
+    .unwrap();
+    fs::write(&path, replacement).unwrap();
+    let partial = search("technical");
+    assert_eq!(partial["incremental"]["updated"], 1);
+    let row = row_by_suffix(&partial, "song.flac");
+    assert_eq!(row["title"], "song");
+    assert_eq!(row["duration_seconds"], 1);
+    assert_eq!(row["has_cover_art"], false);
+    assert_eq!(row["people"], json!([]));
+    assert_eq!(row["codecs"], json!([]));
+    for field in ["artist", "album", "composer", "track_number", "genre", "year"] {
+        assert!(row[field].is_null(), "{field}: {row}");
+    }
+
+    let expanded = search("all");
+    assert_eq!(expanded["incremental"]["updated"], 1);
+    let row = row_by_suffix(&expanded, "song.flac");
+    assert_eq!(row["artist"], "Quay Speakers");
+    assert_eq!(row["people"], json!(["Quay Speakers"]));
+    assert_eq!(row["codecs"], json!(["flac"]));
+    assert_eq!(row["has_cover_art"], false);
+}
+
+#[test]
+fn served_rpc_reindex_drops_search_matches_for_newly_malformed_audio() {
+    let scratch = ScratchDir::new("audio-reindex");
+    let root = scratch.library();
+    let directory = scratch.catalog();
+    let path = root.join("song.flac");
+    write_tagged_flac(&path);
+    write_untagged_wav(&root.join("neighbor.wav"));
+    let harness = ServeHarness::start(scratch.path());
+    let search = |request: Value| {
+        let reply = harness.call_tool("library_search", json!({"input": request}));
+        assert_eq!(reply["isError"], false, "{}", rpc_error_text(&reply));
+        reply["structuredContent"].clone()
+    };
+    let by_artist = json!({
+        "action": "search", "root": root, "directory": directory, "artist": "Harbor Light"
+    });
+    assert_eq!(search(by_artist.clone())["matched"], 1);
+
+    fs::write(&path, b"broken").unwrap();
+    let rebuilt = search(json!({"action": "reindex", "root": root, "directory": directory}));
+    assert_eq!(rebuilt["documents"], 2);
+    assert_eq!(search(by_artist)["matched"], 0);
+    let all = search(json!({"action": "search", "root": root, "directory": directory}));
+    let row = row_by_suffix(&all, "song.flac");
+    assert_eq!(row["title"], "song");
+    assert!(row["duration_seconds"].is_null());
+    assert!(row["bitrate_bps"].is_null());
+    assert_eq!(row["has_cover_art"], false);
+    assert_eq!(row["codecs"], json!([]));
+    assert_eq!(row_by_suffix(&all, "neighbor.wav")["duration_seconds"], 1);
+}
+
+#[test]
 fn cli_media_metadata_catalogs_playable_video_audio_and_photos_without_mutation() {
     let scratch = ScratchDir::new("media-catalog");
     let root = scratch.library().to_path_buf();

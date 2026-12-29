@@ -166,12 +166,16 @@ pub struct SearchDoc {
 }
 
 impl SearchDoc {
+    /// A partial probe can reuse other fields only from the same file revision.
     fn retain_metadata(&mut self, previous: &Self) {
-        if self.size_bytes == previous.size_bytes && self.modified_ns == previous.modified_ns
-            && self.digest == previous.digest && self.fingerprint == previous.fingerprint
+        if self.size_bytes != previous.size_bytes
+            || self.modified_ns != previous.modified_ns
+            || self.digest != previous.digest
+            || self.fingerprint != previous.fingerprint
         {
-            self.probed.extend(previous.probed.iter().cloned());
+            return;
         }
+        self.probed.extend(previous.probed.iter().cloned());
         if self.title.is_empty() || self.title == file_stem(Path::new(&self.path)) {
             self.title.clone_from(&previous.title);
         }
@@ -2477,6 +2481,45 @@ mod tests {
         assert_eq!(stats.removed, 0);
         assert_eq!(stats.kept, 4);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn metadata_is_not_retained_across_file_revisions() {
+        let current = SearchDoc {
+            path: "feature.mkv".into(),
+            size_bytes: 1024,
+            modified_ns: 100,
+            digest: Some("first".into()),
+            fingerprint: Some("original".into()),
+            title: "feature".into(),
+            codecs: vec!["av1".into()],
+            probed: BTreeSet::from(["streams".into()]),
+            ..SearchDoc::default()
+        };
+        let previous = SearchDoc {
+            title: "Opening".into(),
+            artist: Some("Ensemble".into()),
+            track_number: Some(2),
+            duration_seconds: Some(180),
+            has_chapters: true,
+            has_cover_art: true,
+            people: vec!["Director".into()],
+            codecs: vec!["h264".into()],
+            audio_languages: vec!["eng".into()],
+            subtitle_languages: vec!["fra".into()],
+            probed: BTreeSet::from(["descriptive".into()]),
+            ..current.clone()
+        };
+        for mut doc in [
+            SearchDoc { size_bytes: 2048, ..current.clone() },
+            SearchDoc { modified_ns: 101, ..current.clone() },
+            SearchDoc { digest: Some("second".into()), ..current.clone() },
+            SearchDoc { fingerprint: None, ..current },
+        ] {
+            let fresh = doc.clone();
+            doc.retain_metadata(&previous);
+            assert_eq!(doc, fresh);
+        }
     }
 
     #[test]
