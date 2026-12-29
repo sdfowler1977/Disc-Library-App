@@ -1503,7 +1503,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     }
     // The delivery file is decoded in process, so a file that was never
     // finished is not counted as finished.
-    if crate::media_pipeline::analysis::count_decoded_frames_with_progress(
+    if crate::media_pipeline::video_track::count_decoded_frames_with_progress(
         &delivery,
         Some(&job.join("decode.txt")),
         duration.saturating_mul(1000),
