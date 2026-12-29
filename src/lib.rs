@@ -219,6 +219,7 @@ pub mod media_pipeline {
 }
 pub mod render_queue;
 pub mod watch_folder_convert;
+pub mod watch_state;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;
