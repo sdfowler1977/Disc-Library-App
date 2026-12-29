@@ -11091,12 +11091,35 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
             } else if name == "smart_collections" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
+                let condition = |fields: &[&str], ops: &[&str]| json!({
+                    "type":"object", "additionalProperties":false,
+                    "required":["kind", "field", "op", "value"],
+                    "properties":{
+                        "kind":{"const":"condition"}, "field":{"enum":fields},
+                        "op":{"enum":ops}, "value":{"type":"string","minLength":1}
+                    }
+                });
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
                     "action": {"type": "string", "enum": crate::smart_collections::ACTIONS},
                     "name": {"type": "string", "minLength": 1},
                     "new_name": {"type": "string", "minLength": 1},
-                    "rules": {"type": "object"},
+                    "rules": {
+                        "type": "object",
+                        "description": "Match all or any child rules. Duration uses seconds and size uses bytes.",
+                        "oneOf": [
+                            {
+                                "type":"object", "additionalProperties":false,
+                                "required":["kind", "rules"],
+                                "properties":{
+                                    "kind":{"enum":["all","any"]},
+                                    "rules":{"type":"array","minItems":1,"items":{"$ref":"#/properties/rules"}}
+                                }
+                            },
+                            condition(&crate::smart_collections::TEXT_FIELDS, &crate::smart_collections::TEXT_OPS),
+                            condition(&crate::smart_collections::NUMERIC_FIELDS, &crate::smart_collections::NUMERIC_OPS)
+                        ]
+                    },
                     "output": {"type": "string", "minLength": 1},
                     "format": {"type": "string", "enum": crate::smart_collections::EXPORT_FORMATS},
                     "overwrite": {"type": "boolean"}

@@ -23,15 +23,7 @@ const OPERATION: &str = "smart_collections";
 /// The shipped closed-schema enums, mirrored here so the wire schema and the
 /// widget declaration are checked against the same fixed lists.
 const ACTIONS: [&str; 10] = [
-    "status",
-    "list",
-    "describe",
-    "create",
-    "update",
-    "delete",
-    "refresh",
-    "members",
-    "convert",
+    "status", "list", "describe", "create", "update", "delete", "refresh", "members", "convert",
     "export",
 ];
 const FORMATS: [&str; 3] = ["m3u", "pls", "json"];
@@ -126,13 +118,13 @@ impl Scratch {
         fs::write(&path, document.to_string()).expect("the override is rewritten");
     }
 
-    /// The environment every run of the shipped binary sees: an empty
-    /// environment plus this scratch data folder, so no setting from the
+    /// The environment every run of the shipped binary sees: the CPU-only
+    /// environment and this scratch data folder, so no setting from the
     /// live home can reach the collections.
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
         command
-            .env_clear()
+            .env("CUDA_VISIBLE_DEVICES", "")
             .env("DISC_LIBRARY_DATA", &self.data)
             .env("HOME", &self.data)
             .current_dir(&self.data);
@@ -142,7 +134,7 @@ impl Scratch {
     fn operation(&self, input: Value) -> Value {
         let output = self
             .command()
-            .arg(format!("--{OPERATION}"))
+            .arg("--smart-collections")
             .arg(input.to_string())
             .output()
             .expect("the shipped binary runs");
@@ -157,7 +149,7 @@ impl Scratch {
     fn operation_error(&self, input: Value) -> String {
         let output = self
             .command()
-            .arg(format!("--{OPERATION}"))
+            .arg("--smart-collections")
             .arg(input.to_string())
             .output()
             .expect("the shipped binary runs");
@@ -205,8 +197,7 @@ impl Scratch {
     }
 
     fn store(&self) -> Value {
-        let text =
-            fs::read_to_string(self.store_file()).expect("the collection store is on disk");
+        let text = fs::read_to_string(self.store_file()).expect("the collection store is on disk");
         serde_json::from_str(&text).expect("the collection store parses")
     }
 
@@ -257,7 +248,6 @@ fn free_port() -> u16 {
 /// switch turned on exactly as the Connections panel does, and the bearer
 /// key read from the data folder.
 struct LiveServer {
-    data: PathBuf,
     child: Child,
     port: u16,
     key: String,
@@ -270,7 +260,7 @@ impl LiveServer {
         rows[9] = "true";
         fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
-            .env_clear()
+            .env("CUDA_VISIBLE_DEVICES", "")
             .env("DISC_LIBRARY_DATA", data)
             .env("HOME", data)
             .arg("--serve")
@@ -304,17 +294,14 @@ impl LiveServer {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(!key.is_empty(), "the served key was written");
-        Self {
-            data: data.to_path_buf(),
-            child,
-            port,
-            key,
-        }
+        Self { child, port, key }
     }
 
     fn request(&self, method: &str, params: Value) -> Value {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the port answers");
-        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -410,7 +397,8 @@ impl Drop for LiveServer {
 }
 
 fn read_text(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
 }
 
 fn member_paths(value: &Value) -> Vec<String> {
@@ -444,22 +432,75 @@ fn names(value: &Value) -> Vec<String> {
 // Library fixtures: real media files with real NFO sidecars
 // ---------------------------------------------------------------------------
 
-fn media_bytes(tag: &str, length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(length);
-    while bytes.len() < length {
-        bytes.extend_from_slice(tag.as_bytes());
+/// Encode a moving stripe with the product's CPU video encoder and check
+/// the muxed track before using this movie in a catalog or playlist.
+fn movie(path: &Path, phase: usize) {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{encode_ilst_text, read_sample, read_tracks, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(64, 48, 8, 600);
+    config.rate_control = RateControlMode::Cqp { qp: 20 };
+    config.keyframe_interval = 1;
+    config.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let mut writer = Mp4Writer::create(path, 64, 48, 8, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    if phase == 0 {
+        let mut tags = encode_ilst_text(b"\xa9gen", "Adventure");
+        tags.extend(encode_ilst_text(b"\xa9day", "2021"));
+        writer.set_custom_ilst_body(tags);
     }
-    bytes.truncate(length);
-    bytes
+    let chroma = [128; 32 * 24];
+    for frame in 0..6 {
+        let luma: Vec<_> = (0..64 * 48)
+            .map(|pixel| {
+                if (pixel + phase + frame * 4) % 64 < 16 {
+                    210
+                } else {
+                    32
+                }
+            })
+            .collect();
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            frame as u64 * 125_000,
+            true,
+        );
+        batch.extend(encoder.flush_pictures(&topology));
+        for (coded, _) in batch {
+            writer
+                .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                .unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    let tracks = read_tracks(path).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.sizes.len(), 6);
+    let mut file = fs::File::open(path).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    let mut pictures = Vec::new();
+    for index in 0..video.sizes.len() {
+        let sample = read_sample(&mut file, video, index).unwrap();
+        pictures.push(decoder.decode_avcc_sample(&sample).unwrap().y);
+    }
+    assert_ne!(pictures.first(), pictures.last(), "the stripe moves");
 }
 
 /// Writes one media file and, when a sidecar is asked for, the real NFO
 /// document beside it that carries the year, genre and duration the
 /// collection rules read.
-fn write_media(library: &Path, relative: &str, bytes: Vec<u8>, nfo: Option<(&str, &str, &str)>) {
+fn write_media(library: &Path, relative: &str, phase: usize, nfo: Option<(&str, &str, &str)>) {
     let path = library.join(relative);
     fs::create_dir_all(path.parent().expect("every file has a folder")).unwrap();
-    fs::write(&path, bytes).unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
+    movie(&path, phase);
     if let Some((year, genre, duration)) = nfo {
         let sidecar = path.with_extension("nfo");
         fs::write(
@@ -480,29 +521,29 @@ fn library_tree(library: &Path) {
     write_media(
         library,
         "Movies/Dune.2021.mp4",
-        media_bytes("DUNE-MASTER", 4096),
+        0,
         Some(("2021", "Science Fiction", "02:26:00")),
     );
-    write_media(library, "Backup/Dune.2021.mp4", media_bytes("DUNE-MASTER", 4096), None);
+    write_media(library, "Backup/Dune.2021.mp4", 0, None);
     write_media(
         library,
         "Movies/Holder.2024.mp4",
-        media_bytes("HOLDER-ONE", 2048),
+        5,
         Some(("2024", "Documentary", "00:41:12")),
     );
     write_media(
         library,
-        "Shows/North/Season 01/North.S01E01.mkv",
-        media_bytes("NORTH-E01", 3072),
+        "Shows/North/Season 01/North.S01E01.mp4",
+        10,
         Some(("2023", "Drama", "00:52:30")),
     );
     write_media(
         library,
-        "Shows/North/Season 01/North.S01E02.mkv",
-        media_bytes("NORTH-E02", 3072),
+        "Shows/North/Season 01/North.S01E02.mp4",
+        15,
         Some(("2023", "Drama", "00:48:00")),
     );
-    write_media(library, "Movies/notes.txt", b"not a media file".to_vec(), None);
+    fs::write(library.join("Movies/notes.txt"), b"notes").unwrap();
 }
 
 fn condition(field: &str, op: &str, value: &str) -> Value {
@@ -530,7 +571,10 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     let scratch = Scratch::new("rules");
     library_tree(&scratch.library);
     let scan = scratch.scan();
-    assert_eq!(scan["catalog"]["entries"], 5, "five media files are catalogued");
+    assert_eq!(
+        scan["catalog"]["entries"], 5,
+        "five media files are catalogued"
+    );
 
     let vault_rules = all(vec![
         condition("media_type", "contains", "movie"),
@@ -576,7 +620,10 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     let store = scratch.store();
     assert_eq!(store["collections"].as_array().unwrap().len(), 1);
     assert_eq!(scratch.stored_members("Vault"), {
-        let mut expected = vec![dune_backup.display().to_string(), dune_movies.display().to_string()];
+        let mut expected = vec![
+            dune_backup.display().to_string(),
+            dune_movies.display().to_string(),
+        ];
         expected.sort();
         expected
     });
@@ -587,7 +634,10 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     assert_eq!(described["collection"]["name"], "Vault");
     assert_eq!(described["collection"]["kind"], "smart");
     assert_eq!(described["collection"]["rules"], vault_rules);
-    assert_eq!(described["collection"]["members"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        described["collection"]["members"].as_array().unwrap().len(),
+        2
+    );
 
     // List reports the collection with its rules summary and fresh stamp.
     let listed = scratch.operation(json!({"action": "list"}));
@@ -598,7 +648,9 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     assert_eq!(entry["members"], 2);
     assert_eq!(entry["stale"], false);
     assert!(
-        entry["rules_summary"].as_str().is_some_and(|summary| !summary.is_empty()),
+        entry["rules_summary"]
+            .as_str()
+            .is_some_and(|summary| !summary.is_empty()),
         "the list states what the rules select"
     );
 
@@ -641,8 +693,12 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
         "format": "pls",
     }));
     let pls_text = read_text(&pls_path);
-    assert!(pls_text.starts_with("[playlist]\nNumberOfEntries=2\n"), "{pls_text}");
+    assert!(
+        pls_text.starts_with("[playlist]\nNumberOfEntries=2\n"),
+        "{pls_text}"
+    );
     assert!(pls_text.contains("Title1=Dune 2021"));
+    assert!(pls_text.contains("Length1=-1\n") && pls_text.contains("Length2=-1\n"));
 
     let json_path = scratch.exports.join("vault.json");
     scratch.operation(json!({
@@ -694,6 +750,54 @@ fn nested_rules_select_members_from_a_scanned_real_library() {
     scratch.cleanup();
 }
 
+#[test]
+fn embedded_metadata_and_sidecar_edits_refresh_without_touching_the_movie() {
+    let scratch = Scratch::new("metadata");
+    library_tree(&scratch.library);
+    scratch.set_override("compute.parallel_encodes", json!(3));
+    scratch.scan();
+    assert_eq!(scratch.operation(json!({"action":"status"}))["workers"], 3);
+    let created = scratch.operation(json!({
+        "action":"create","name":"Short",
+        "rules":all(vec![condition("folder","ends_with","Backup"),
+            condition("genre","equals","Adventure"),condition("year","equals","2021"),
+            condition("duration","equals","0.75")])
+    }));
+    assert_eq!(created["members"], 1);
+    let sidecar = scratch.library.join("Backup/Dune.2021.nfo");
+    fs::write(&sidecar, "<movie><genre>Drama</genre></movie>").unwrap();
+    scratch.scan();
+    assert!(scratch.stored_members("Short").is_empty());
+    fs::write(&sidecar, "<movie><genre>Adventure</genre></movie>").unwrap();
+    let listed = scratch.operation(json!({"action":"list"}));
+    assert_eq!(listed["auto_refreshed"], json!(["Short"]));
+    assert_eq!(listed["collections"][0]["members"], 1);
+    fs::remove_file(scratch.library.join("Backup/Dune.2021.mp4")).unwrap();
+    scratch.scan();
+    assert!(scratch.stored_members("Short").is_empty());
+}
+
+#[test]
+fn concurrent_writers_preserve_each_collection() {
+    let scratch = Scratch::new("writers");
+    library_tree(&scratch.library);
+    scratch.scan();
+    std::thread::scope(|scope| {
+        for name in ["First", "Second", "Third", "Fourth"] {
+            let scratch = &scratch;
+            scope.spawn(move || {
+                let response = scratch.operation(json!({"action":"create","name":name,
+                    "rules":condition("title","contains","Dune")}));
+                assert_eq!(response["members"], 2);
+            });
+        }
+    });
+    assert_eq!(
+        names(&scratch.operation(json!({"action":"list"}))),
+        ["First", "Fourth", "Second", "Third"]
+    );
+}
+
 /// Membership follows the library: a new real file changes the next list
 /// without a request, the stale flag and the explicit refresh action carry
 /// the same truth when auto-refresh is switched off, and the runtime
@@ -716,7 +820,11 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     assert_eq!(created["members"], 1, "only the 2024 documentary qualifies");
     assert_eq!(
         member_paths(&created)[0],
-        scratch.library.join("Movies/Holder.2024.mp4").display().to_string()
+        scratch
+            .library
+            .join("Movies/Holder.2024.mp4")
+            .display()
+            .to_string()
     );
 
     // The status action reports the runtime settings the operation runs on.
@@ -733,7 +841,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     write_media(
         &scratch.library,
         "Movies/Holder.2025.mp4",
-        media_bytes("HOLDER-TWO", 2048),
+        20,
         Some(("2025", "Documentary", "00:39:00")),
     );
     let rescan = scratch.scan();
@@ -756,9 +864,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     let described = scratch.operation(json!({"action": "describe", "name": "Recent"}));
     let paths = member_paths(&described);
     assert!(
-        paths
-            .iter()
-            .any(|path| path.ends_with("Holder.2025.mp4")),
+        paths.iter().any(|path| path.ends_with("Holder.2025.mp4")),
         "the new film joined the collection: {paths:?}"
     );
 
@@ -768,7 +874,7 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     write_media(
         &scratch.library,
         "Movies/Holder.2026.mp4",
-        media_bytes("HOLDER-THREE", 1024),
+        25,
         Some(("2026", "Documentary", "00:35:00")),
     );
     scratch.scan();
@@ -779,8 +885,14 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
         .iter()
         .find(|entry| entry["name"].as_str() == Some("Recent"))
         .expect("the collection is listed");
-    assert_eq!(recent["stale"], true, "auto-refresh is off, so it stays stale");
-    assert_eq!(recent["members"], 2, "the stale membership is kept until a refresh");
+    assert_eq!(
+        recent["stale"], true,
+        "auto-refresh is off, so it stays stale"
+    );
+    assert_eq!(
+        recent["members"], 2,
+        "the stale membership is kept until a refresh"
+    );
 
     let refreshed = scratch.operation(json!({"action": "refresh", "name": "Recent"}));
     assert_eq!(refreshed["action"], "refresh");
@@ -802,12 +914,11 @@ fn membership_follows_the_library_and_the_settings_steer_it() {
     assert_eq!(recent["stale"], false);
 
     // A refresh without a name covers every smart collection.
-    write_media(
-        &scratch.library,
-        "Backup/Dune.2021.mp4.bak",
-        media_bytes("DUNE-MASTER", 4096),
-        None,
-    );
+    fs::copy(
+        scratch.library.join("Backup/Dune.2021.mp4"),
+        scratch.library.join("Backup/Dune.2021.mp4.bak"),
+    )
+    .unwrap();
     // The .bak extension is not media, so the catalog is unchanged; the
     // refresh simply proves the store stays consistent.
     scratch.scan();
@@ -835,11 +946,13 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
         "name": "Vault",
         "rules": vault_rules,
     }));
-    assert_eq!(scratch.operation(json!({"action": "describe", "name": "Vault"}))["collection"]
-        ["members"]
-        .as_array()
-        .unwrap()
-        .len(), 1);
+    assert_eq!(
+        scratch.operation(json!({"action": "describe", "name": "Vault"}))["collection"]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Convert freezes the collection under a new name.
     let converted = scratch.operation(json!({
@@ -857,7 +970,10 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
     let described = scratch.operation(json!({"action": "describe", "name": "Vault Frozen"}));
     assert_eq!(described["collection"]["kind"], "saved");
     assert_eq!(described["collection"]["rules"], Value::Null);
-    assert_eq!(described["collection"]["members"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        described["collection"]["members"].as_array().unwrap().len(),
+        1
+    );
 
     // The frozen copy stands beside the rule-based original, which keeps
     // following the library on its own.
@@ -874,7 +990,7 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
     write_media(
         &scratch.library,
         "Movies/Arrival.2016.mp4",
-        media_bytes("ARRIVAL-ONE", 8192),
+        30,
         Some(("2016", "Science Fiction", "01:56:00")),
     );
     scratch.scan();
@@ -938,8 +1054,7 @@ fn a_collection_freezes_into_a_saved_one_that_leaves_the_library_behind() {
     }));
     assert_eq!(exported["format"], "pls");
     assert!(
-        read_text(&scratch.exports.join("vault-frozen-default.pls"))
-            .starts_with("[playlist]\n")
+        read_text(&scratch.exports.join("vault-frozen-default.pls")).starts_with("[playlist]\n")
     );
 
     scratch.cleanup();
@@ -965,7 +1080,9 @@ fn the_served_request_surface_carries_smart_collections() {
         .unwrap_or_else(|| panic!("the {OPERATION} tool is registered: {tools}"));
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
-    let properties = schema["properties"].as_object().expect("the schema states properties");
+    let properties = schema["properties"]
+        .as_object()
+        .expect("the schema states properties");
     for field in ["name", "new_name", "rules", "output", "format", "overwrite"] {
         assert!(
             properties.contains_key(field),
@@ -987,6 +1104,22 @@ fn the_served_request_surface_carries_smart_collections() {
         .collect();
     assert_eq!(formats, FORMATS, "the format enum is the shipped list");
     assert_eq!(schema["properties"]["rules"]["type"], json!("object"));
+    let variants = &schema["properties"]["rules"]["oneOf"];
+    assert_eq!(
+        variants[0]["properties"]["rules"]["items"]["$ref"],
+        "#/properties/rules"
+    );
+    for field in FIELDS {
+        assert!(
+            [1, 2].iter().any(
+                |&index: &usize| variants[index]["properties"]["field"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            ),
+            "{field} missing from rule schema"
+        );
+    }
 
     // The wrapped input spelling answers status and list.
     let status = server.call(OPERATION, json!({"action": "status"}));
@@ -1008,9 +1141,15 @@ fn the_served_request_surface_carries_smart_collections() {
     assert_eq!(created["name"], "Served Vault");
     assert_eq!(created["members"], 3, "the three films are the members");
 
-    let described = server.call(OPERATION, json!({"action": "describe", "name": "Served Vault"}));
+    let described = server.call(
+        OPERATION,
+        json!({"action": "describe", "name": "Served Vault"}),
+    );
     assert_eq!(described["collection"]["name"], "Served Vault");
-    assert_eq!(described["collection"]["members"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        described["collection"]["members"].as_array().unwrap().len(),
+        3
+    );
 
     // A refused action comes back as an MCP error, not a crash.
     let refused = server.call_error(
@@ -1023,7 +1162,15 @@ fn the_served_request_surface_carries_smart_collections() {
         .and_then(|item| item["text"].as_str())
         .unwrap_or_default()
         .to_owned();
-    assert!(text.contains("fly"), "the refusal names the bad action: {text}");
+    assert!(
+        text.contains("fly"),
+        "the refusal names the bad action: {text}"
+    );
+
+    let recovered = server.call(OPERATION, json!({"action":"members","name":"Served Vault"}));
+    assert_eq!(recovered["members"].as_array().unwrap().len(), 3);
+    let catalog = server.call("library_catalog", json!({"action":"report"}));
+    assert_eq!(catalog["catalog"]["entries"], 5);
 
     // The store the served surface wrote is the store on disk.
     assert!(scratch.store_file().is_file());
@@ -1060,7 +1207,11 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
     };
 
     // The action and the fields each action reads.
-    refused(&scratch, json!({"action": "fly"}), "unknown smart collection action");
+    refused(
+        &scratch,
+        json!({"action": "fly"}),
+        "unknown smart collection action",
+    );
     refused(
         &scratch,
         json!({"action": "create", "name": "No Rules"}),
@@ -1116,6 +1267,38 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
         json!({"action": "create", "name": "Vault", "rules": condition("media_type", "contains", "movie")}),
         "already exists",
     );
+
+    for (key, value) in [
+        ("output", json!(12)),
+        ("format", json!(42)),
+        ("overwrite", json!("true")),
+    ] {
+        refused(
+            &scratch,
+            json!({"action":"export", "name":"Vault", key:value}),
+            key,
+        );
+    }
+    refused(&scratch, json!({"action":"refresh","name":false}), "name");
+    refused(
+        &scratch,
+        json!({"action":"update","name":"Vault","rules":{
+        "kind":"condition","field":"title","op":"equals","value":"Dune","typo":true}}),
+        "typo",
+    );
+    for path in [
+        scratch.store_file(),
+        scratch.catalog_dir().join("catalog.json"),
+        scratch.library.join("Movies/Dune.2021.mp4"),
+    ] {
+        let before = fs::read(&path).unwrap();
+        refused(
+            &scratch,
+            json!({"action":"export", "name":"Vault", "output":path, "overwrite":true}),
+            "replace library data",
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
 
     // The rule tree itself: an unknown node kind, an unknown field, a
     // numeric operator over text, an empty value and an empty group.
@@ -1201,6 +1384,7 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
         }),
         "max_depth",
     );
+    assert_eq!(read_text(&scratch.store_file()), store_before);
     // A tree within the depth limit is accepted once the limit is lifted.
     scratch.set_override("library.smart_collections_max_depth", json!(0));
     let accepted = scratch.operation(json!({

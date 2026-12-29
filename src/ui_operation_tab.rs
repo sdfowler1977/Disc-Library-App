@@ -3056,11 +3056,11 @@ fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
         )
     };
     let push_members = |out: &mut Vec<String>, members: &[OperationValue]| {
-        for member in members.iter().take(25) {
+        for member in members {
             push_wrapped(out, member_line(member));
-        }
-        if members.len() > 25 {
-            out.push(format!("… and {} more", members.len() - 25));
+            if let Some(path) = member["path"].as_str() {
+                push_wrapped(out, path.to_owned());
+            }
         }
     };
     match action {
@@ -3131,12 +3131,8 @@ fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
             let name = collection["name"].as_str().unwrap_or("Unnamed");
             let kind = collection["kind"].as_str().unwrap_or("smart");
             push_wrapped(&mut lines, format!("{name}  ·  {kind}"));
-            if collection["rules"].is_string() {
-                if let Some(rules) = collection["rules"].as_str() {
-                    push_wrapped(&mut lines, format!("Rules: {rules}"));
-                }
-            } else if !collection["rules"].is_null() {
-                push_wrapped(&mut lines, format!("Rules: {}", collection["rules"]));
+            if let Ok(rule) = serde_json::from_value(collection["rules"].clone()) {
+                push_wrapped(&mut lines, format!("Rules: {}", collections::rule_summary(&rule)));
             }
             if let Some(members) = collection["members"].as_array() {
                 push_members(&mut lines, members);
@@ -11828,7 +11824,10 @@ fn operation_names() -> Vec<&'static str> {
         .collect()
 }
 
+include!("ui_collection_rules.rs");
+
 struct OperationPanel {
+    collection_editor: Option<CollectionEditor>,
     ab_view: Option<crate::preview_viewport::PreviewView>,
     ab_pair: Option<crate::comparison::PreviewPair>,
     ab_open: bool,
@@ -11931,6 +11930,7 @@ impl Drop for OperationPanel {
 impl Default for OperationPanel {
     fn default() -> Self {
         Self {
+            collection_editor: None,
             ab_view: None,
             ab_pair: None,
             ab_open: false,
@@ -12109,18 +12109,8 @@ impl OperationPanel {
                 }
             });
         } else if self.kind == "smart_collections" {
-            fields.retain(|field| {
-                let key = field.split(':').next().unwrap_or("");
-                match self.action {
-                    "status" | "list" => false,
-                    "describe" | "delete" | "refresh" | "members" => key == "name",
-                    "create" => matches!(key, "name" | "rules"),
-                    "update" => matches!(key, "name" | "new_name" | "rules"),
-                    "convert" => matches!(key, "name" | "output" | "overwrite"),
-                    "export" => matches!(key, "name" | "output" | "format" | "overwrite"),
-                    _ => false,
-                }
-            });
+            let allowed = collections::allowed_fields_for_action(self.action).unwrap_or_default();
+            fields.retain(|field| allowed.contains(&field.split(':').next().unwrap_or("")));
         } else if self.kind == "game_capture" {
             if self.action != "capture" {
                 fields.retain(|field| {
@@ -13248,7 +13238,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "smart_collections") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13258,6 +13248,13 @@ impl OperationPanel {
                     field.pop();
                 } else if !ch.is_control() {
                     field.push(ch);
+                }
+            }
+        }
+        if editing == "rule_value" {
+            if let Some(editor) = &mut self.collection_editor {
+                if let CollectionRule::Condition { value, .. } = editor.current() {
+                    value.clone_from(&self.fields["rule_value"]);
                 }
             }
         }
@@ -13649,20 +13646,6 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
-                    _ => false,
-                };
-                if !keep {
-                    continue;
-                }
-            }
-            if self.kind == "smart_collections" {
-                let keep = match self.action {
-                    "status" | "list" => false,
-                    "describe" | "delete" | "refresh" | "members" => key == "name",
-                    "create" => matches!(key, "name" | "rules"),
-                    "update" => matches!(key, "name" | "new_name" | "rules"),
-                    "convert" => matches!(key, "name" | "output" | "overwrite"),
-                    "export" => matches!(key, "name" | "output" | "format" | "overwrite"),
                     _ => false,
                 };
                 if !keep {
@@ -14821,6 +14804,9 @@ impl App {
             self.operation.result = "An operation is running".into();
             return Ok(());
         }
+        if let Some(command) = key.strip_prefix("op:rule:") {
+            return self.operation.collection_command(command);
+        }
         if let Some(index) = key.strip_prefix("op:desktop-source:") {
             if self.operation.kind != "desktop_audio_loopback" || self.operation.action != "list" {
                 return Err("List desktop audio sources before choosing a device.".into());
@@ -15167,6 +15153,10 @@ impl App {
                 // A projector source names a live target, not a path, and
                 // must not reach another operation's source field.
                 self.operation.source.clear();
+            }
+            if self.operation.kind == collections::OPERATION || selected == collections::OPERATION {
+                self.operation.collection_editor = None;
+                self.operation.output.clear();
             }
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
@@ -16428,6 +16418,24 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == collections::OPERATION && self.operation.action != value {
+                collections::allowed_fields_for_action(value)?;
+                self.operation.output.clear();
+                self.operation.fields.remove("overwrite");
+                self.operation.fields.remove("new_name");
+                self.operation.fields.remove("rules");
+                if value == "update" {
+                    if let Some(response) = &self.operation.last_response {
+                        let record = &response["collection"];
+                        if record["name"] == self.operation.field("name") && record["rules"].is_object() {
+                            self.operation.fields.insert("rules".into(), record["rules"].to_string());
+                        }
+                    }
+                }
+                self.operation.collection_editor = None;
+                self.operation.result.clear();
+                self.operation.last_response = None;
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -18053,6 +18061,10 @@ impl App {
                 return;
             }
         }
+        if self.operation.collection_editor.is_some() {
+            self.draw_collection_rules(c, x + 24, width - 48, h);
+            return;
+        }
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" {
                 c.txt(x + 24, 106, width - 48, "Media steps", 24, true, WHITE);
@@ -18303,6 +18315,11 @@ impl App {
             ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
             ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
             ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
+            ("smart_collections", "create" | "update") => "Build nested rules with Edit rules, or paste a rule tree. Describe a collection first to load its rules for editing.",
+            ("smart_collections", "convert") => "Freeze the current members under a new name. The original collection keeps updating.",
+            ("smart_collections", "export") => "Choose a playlist format and file path. Leave the path blank to use the collection folder.",
+            ("smart_collections", "refresh") => "Leave the name blank to refresh all rule-based collections.",
+            ("smart_collections", _) => "List your collections or enter a name to browse members and inspect rules.",
             ("library_export", "embed_art") => "Choose a media file and artwork. Leave output blank to replace the source in place.",
             ("library_export", "export") => "Choose a library root and output folder. Dry run previews the files. Embed updates the source media.",
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
@@ -18464,7 +18481,6 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
-                ("smart_collections", "status") => "Status",
                 ("smart_collections", "list") => "List",
                 ("smart_collections", "describe") => "Describe",
                 ("smart_collections", "create") => "Create",
@@ -19476,7 +19492,15 @@ impl App {
                         _ => key,
                     }.to_owned()
                 } else { key.replace('_', " ") };
-                self.operation_field(c, fx, fy, col, key, &label);
+                if self.operation.kind == collections::OPERATION && key == "rules" {
+                    self.operation_field(c, fx, fy, col - 110, key, "Rules");
+                    self.btn(c, fx + col - 104, fy + 22, 104, 35, "op:rule:open", "Edit rules", 1);
+                } else if self.operation.kind == collections::OPERATION && key == "output" {
+                    let label = if self.operation.action == "convert" { "Saved collection name" } else { "Playlist file" };
+                    self.operation_field(c, fx, fy, col, key, label);
+                } else {
+                    self.operation_field(c, fx, fy, col, key, &label);
+                }
             }
         }
         if fields.len() > 9 {
@@ -20119,6 +20143,11 @@ impl App {
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
+                        let (previous, next) = if self.operation.kind == collections::OPERATION {
+                            ("Back".to_owned(), "Next".to_owned())
+                        } else {
+                            (format!("{label} ‹"), format!("{label} ›"))
+                        };
                         self.btn(
                             c,
                             x + width - 178,
@@ -20126,7 +20155,7 @@ impl App {
                             70,
                             32,
                             &format!("op:jobs:{}", page.saturating_sub(1)),
-                            &format!("{label} ‹"),
+                            &previous,
                             0,
                         );
                         self.btn(
@@ -20136,7 +20165,7 @@ impl App {
                             70,
                             32,
                             &format!("op:jobs:{}", page + 1),
-                            &format!("{label} ›"),
+                            &next,
                             0,
                         );
                     }
@@ -21332,6 +21361,120 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn smart_collections_panel_edits_nested_rules_and_browses_all_members() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("collection-panel");
+        let library = data.path.join("Movies");
+        fs::create_dir_all(&library).unwrap();
+        let clip = library.join("Summer 00.mp4");
+        write_adaptive_panel_movie(&clip);
+        for index in 1..30 {
+            fs::copy(&clip, library.join(format!("Summer {index:02}.mp4"))).unwrap();
+        }
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_COLLECTION_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:library_catalog").unwrap();
+        app.action("op:action:scan").unwrap();
+        app.action("op:field:root").unwrap();
+        app.input(library.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        app.action("op:kind:smart_collections").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.action, "list");
+        for action in collections::ACTIONS {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{action}")), "{action}");
+        }
+        app.action("op:action:create").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:rule:open"));
+        app.action("op:field:name").unwrap();
+        app.input("Summer films");
+        let mut click = |app: &mut App, cmd: &str| {
+            app.draw(&mut canvas);
+            let key = format!("op:rule:{cmd}");
+            assert!(app.hits.iter().any(|hit| hit.action == key), "{key}");
+            app.action(&key).unwrap();
+        };
+        click(&mut app, "open");
+        click(&mut app, "condition");
+        click(&mut app, "folder");
+        click(&mut app, "ends_with");
+        app.input("Movies");
+        click(&mut app, "up");
+        click(&mut app, "group");
+        click(&mut app, "condition");
+        app.input("Summer");
+        click(&mut app, "up");
+        click(&mut app, "condition");
+        click(&mut app, "year");
+        click(&mut app, "after");
+        app.input("2025");
+        click(&mut app, "up");
+        click(&mut app, "up");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "collection-rules.png");
+        app.action("op:rule:apply").unwrap();
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["rules"]["kind"], "all");
+        assert_eq!(request["rules"]["rules"][1]["kind"], "any");
+        assert!(collections::rule_summary(&serde_json::from_value(request["rules"].clone()).unwrap())
+            .contains("folder ends with Movies"));
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["members"], 30, "{result}");
+        app.action("op:action:members").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert!(format_smart_collections_lines(response).iter().any(|line| line.contains("Summer 29")));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        snapshot(&mut canvas, "collection-members.png");
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.job_page, 1);
+        app.action("op:action:describe").unwrap();
+        execute(&mut app, &mut canvas);
+        app.action("op:action:update").unwrap();
+        let loaded: OperationValue = serde_json::from_str(app.operation.field("rules")).unwrap();
+        assert_eq!(loaded, request["rules"]);
+        app.action("op:rule:open").unwrap();
+        app.action("op:rule:1").unwrap();
+        app.action("op:rule:all").unwrap();
+        app.action("op:rule:apply").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["members"], 0);
+        app.action("op:action:convert").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("Still summer");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["kind"], "saved");
+        app.action("op:action:export").unwrap();
+        assert!(app.operation.output.is_empty());
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:field:output").unwrap();
+        let path = data.path.join("films.m3u");
+        app.input(path.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(path.is_file(), "{}", app.operation.result);
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("already exists"), "{}", app.operation.result);
+        app.action("op:action:delete").unwrap();
+        execute(&mut app, &mut canvas);
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let listed = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(listed["collections"][0]["name"], "Still summer");
+        assert_eq!(listed["collections"].as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
         let _lock = crate::overrides::test_env_lock();

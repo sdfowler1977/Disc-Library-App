@@ -10283,8 +10283,8 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => {
             let result = library_catalog::operation(&x, &library_catalog_config());
-            let action = x.get("action").and_then(Value::as_str).unwrap_or_default();
-            if result.is_ok() && matches!(action, "scan" | "save" | "restore") {
+            let action = x.get("action").and_then(Value::as_str).unwrap_or_default().trim().to_ascii_lowercase();
+            if result.is_ok() && matches!(action.as_str(), "scan" | "save" | "recover") {
                 // Smart collection membership follows the library without a
                 // request; a failure here never fails the catalog operation.
                 let _ = crate::smart_collections::refresh_all_stale(&smart_collections_config());

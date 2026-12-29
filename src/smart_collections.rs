@@ -20,15 +20,7 @@ pub const OPERATION: &str = "smart_collections";
 
 /// The actions the operation accepts.
 pub const ACTIONS: [&str; 10] = [
-    "status",
-    "list",
-    "describe",
-    "create",
-    "update",
-    "delete",
-    "refresh",
-    "members",
-    "convert",
+    "status", "list", "describe", "create", "update", "delete", "refresh", "members", "convert",
     "export",
 ];
 
@@ -62,7 +54,14 @@ pub const TEXT_OPS: [&str; 6] = [
 ];
 
 /// The comparisons a numeric field accepts.
-pub const NUMERIC_OPS: [&str; 6] = ["equals", "not_equals", "before", "after", "at_least", "at_most"];
+pub const NUMERIC_OPS: [&str; 6] = [
+    "equals",
+    "not_equals",
+    "before",
+    "after",
+    "at_least",
+    "at_most",
+];
 
 /// The playlist formats an export can write.
 pub const EXPORT_FORMATS: [&str; 3] = ["m3u", "pls", "json"];
@@ -76,7 +75,7 @@ const EXPORT_DIR: &str = "exports";
 /// One node of a smart collection's rule tree: an AND group, an OR group,
 /// or a single condition over one catalog field.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Rule {
     /// Every child rule must match.
     All {
@@ -153,24 +152,13 @@ impl SmartCollection {
     }
 
     fn from_value(value: &Value) -> Option<Self> {
-        Some(Self {
-            name: value.get("name")?.as_str()?.to_owned(),
-            kind: value.get("kind")?.as_str()?.to_owned(),
-            rules: match value.get("rules") {
-                None | Some(Value::Null) => None,
-                Some(rules) => serde_json::from_value(rules.clone()).ok(),
-            },
-            members: value
-                .get("members")?
-                .as_array()?
-                .iter()
-                .map(Member::from_value)
-                .collect::<Option<Vec<_>>>()?,
-            created_ms: value.get("created_ms")?.as_u64()?,
-            updated_ms: value.get("updated_ms")?.as_u64()?,
-            refreshed_ms: value.get("refreshed_ms")?.as_u64()?,
-            catalog_stamp: value.get("catalog_stamp")?.as_str()?.to_owned(),
-        })
+        let collection: Self = serde_json::from_value(value.clone()).ok()?;
+        match (collection.kind.as_str(), &collection.rules) {
+            (KIND_SMART, Some(rule)) => validate_rule(rule, 1, 0, 0).ok()?,
+            (KIND_SAVED, None) => (),
+            _ => return None,
+        }
+        Some(collection)
     }
 
     /// A one-line summary of the rule tree for listings and panels.
@@ -179,17 +167,6 @@ impl SmartCollection {
             None => "saved collection".to_owned(),
             Some(rule) => rule_summary(rule),
         }
-    }
-}
-
-impl Member {
-    fn from_value(value: &Value) -> Option<Self> {
-        Some(Self {
-            path: value.get("path")?.as_str()?.to_owned(),
-            title: value.get("title")?.as_str()?.to_owned(),
-            media_type: value.get("media_type")?.as_str()?.to_owned(),
-            size: value.get("size")?.as_u64()?,
-        })
     }
 }
 
@@ -206,7 +183,7 @@ fn rule_json(rule: &Rule) -> Value {
     serde_json::to_value(rule).unwrap_or(Value::Null)
 }
 
-fn rule_summary(rule: &Rule) -> String {
+pub(crate) fn rule_summary(rule: &Rule) -> String {
     match rule {
         Rule::All { rules } => format!(
             "AND({})",
@@ -224,7 +201,9 @@ fn rule_summary(rule: &Rule) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Rule::Condition { field, op, value } => format!("{field} {op} {value}"),
+        Rule::Condition { field, op, value } => {
+            format!("{} {} {value}", field.replace('_', " "), op.replace('_', " "))
+        }
     }
 }
 
@@ -380,6 +359,17 @@ pub fn validate_request_fields(fields: &Value) -> R<()> {
             }
         }
     }
+    for key in ["name", "new_name", "output", "format"] {
+        if fields.get(key).is_some_and(|value| !value.is_string()) {
+            return Err(format!("The {key} field must be text"));
+        }
+    }
+    if fields
+        .get("overwrite")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err("The overwrite field must be boolean".into());
+    }
     let text = |key: &str| -> R<String> {
         fields
             .get(key)
@@ -435,59 +425,9 @@ pub fn validate_request_fields(fields: &Value) -> R<()> {
     Ok(())
 }
 
-fn validate_rule_tree(rules: &Value) -> R<()> {
+pub(crate) fn validate_rule_tree(rules: &Value) -> R<()> {
     let parsed = rule_from_value(rules)?;
-    validate_shape(&parsed, 0)
-}
-
-/// Structural validation without limits: used where a saved default is
-/// checked before any limit setting is known.
-fn validate_shape(rule: &Rule, depth: u64) -> R<()> {
-    match rule {
-        Rule::All { rules } | Rule::Any { rules } => {
-            if rules.is_empty() {
-                let kind = if matches!(rule, Rule::All { .. }) {
-                    "AND"
-                } else {
-                    "OR"
-                };
-                return Err(format!("A {kind} group needs at least one child rule"));
-            }
-            for child in rules {
-                validate_shape(child, depth + 1)?;
-            }
-        }
-        Rule::Condition { field, op, value } => {
-            if !FIELDS.contains(&field.as_str()) {
-                return Err(format!(
-                    "Unknown smart collection field '{field}'; the catalog publishes {}",
-                    FIELDS.join(", ")
-                ));
-            }
-            if value.trim().is_empty() {
-                return Err(format!("The {field} condition carries an empty value"));
-            }
-            if TEXT_FIELDS.contains(&field.as_str()) {
-                if !TEXT_OPS.contains(&op.as_str()) {
-                    return Err(format!(
-                        "Unknown comparison '{op}' for the text field '{field}'; the field accepts {}",
-                        TEXT_OPS.join(", ")
-                    ));
-                }
-            } else {
-                if !NUMERIC_OPS.contains(&op.as_str()) {
-                    return Err(format!(
-                        "Unknown comparison '{op}' for the numeric field '{field}'; the field accepts {}",
-                        NUMERIC_OPS.join(", ")
-                    ));
-                }
-                parse_number(value).ok_or_else(|| {
-                    format!("The {field} condition value '{value}' is not a number")
-                })?;
-            }
-        }
-    }
-    Ok(())
+    validate_rule(&parsed, 1, 0, 0)
 }
 
 /// Validates a saved smart collection settings document. The document only
@@ -504,13 +444,16 @@ pub fn validate_defaults(values: &Value) -> R<()> {
     }
     if let Some(rules) = values.get("rules").filter(|v| !v.is_null()) {
         let parsed = rule_from_value(rules)?;
-        validate_shape(&parsed, 0)?;
+        validate_rule(&parsed, 1, 0, 0)?;
     }
     Ok(())
 }
 /// Runs one smart collection request against the configured store.
 pub fn operation(fields: &Value, config: &Config) -> R<Value> {
     validate_request_fields(fields)?;
+    // A read can also publish refreshed membership. Serialize the complete
+    // read/modify/write sequence across the desktop, CLI and served requests.
+    let _guard = lock_store(&config.store_dir)?;
     let action = fields
         .get("action")
         .and_then(Value::as_str)
@@ -521,10 +464,23 @@ pub fn operation(fields: &Value, config: &Config) -> R<Value> {
         "list" => list(config),
         "describe" => describe(name(fields)?, config),
         "members" => members(name(fields)?, config),
-        "create" => create(name(fields)?, fields.get("rules").ok_or("The create action needs a rules object")?, config),
+        "create" => create(
+            name(fields)?,
+            fields
+                .get("rules")
+                .ok_or("The create action needs a rules object")?,
+            config,
+        ),
         "update" => update(name(fields)?, fields, config),
         "delete" => delete(name(fields)?, config),
-        "refresh" => refresh(fields.get("name").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()), config),
+        "refresh" => refresh(
+            fields
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            config,
+        ),
         "convert" => convert(name(fields)?, fields, config),
         "export" => export(name(fields)?, fields, config),
         other => Err(format!("Unknown smart collection action '{other}'")),
@@ -556,6 +512,7 @@ fn status(config: &Config) -> R<Value> {
         "catalog_dir": config.catalog_dir.display().to_string(),
         "auto_refresh": config.auto_refresh,
         "export_format": config.export_format,
+        "workers": worker_count(),
         "max_rules": config.max_rules,
         "max_depth": config.max_depth,
         "collections": store.collections.len(),
@@ -565,8 +522,7 @@ fn status(config: &Config) -> R<Value> {
 }
 
 fn list(config: &Config) -> R<Value> {
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let (store, refreshed) = freshen(config, &catalog, &stamp)?;
     let collections = store
         .collections
@@ -592,8 +548,7 @@ fn list(config: &Config) -> R<Value> {
 }
 
 fn describe(collection_name: String, config: &Config) -> R<Value> {
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let (store, refreshed) = freshen(config, &catalog, &stamp)?;
     let collection = store
         .collections
@@ -609,8 +564,7 @@ fn describe(collection_name: String, config: &Config) -> R<Value> {
 }
 
 fn members(collection_name: String, config: &Config) -> R<Value> {
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let (store, refreshed) = freshen(config, &catalog, &stamp)?;
     let collection = store
         .collections
@@ -641,8 +595,7 @@ fn create(collection_name: String, rules: &Value, config: &Config) -> R<Value> {
     }
     let parsed = rule_from_value(rules)?;
     validate_rule(&parsed, 1, config.max_rules, config.max_depth)?;
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let now = now_ms();
     let mut collection = SmartCollection {
         name: collection_name.clone(),
@@ -689,7 +642,9 @@ fn update(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
                 .iter()
                 .any(|collection| &collection.name == candidate)
         {
-            return Err(format!("A collection named '{candidate}' already exists in the store"));
+            return Err(format!(
+                "A collection named '{candidate}' already exists in the store"
+            ));
         }
     }
     let has_rules = fields.get("rules").is_some_and(|v| !v.is_null());
@@ -700,8 +655,7 @@ fn update(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
     } else {
         None
     };
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let now = now_ms();
     {
         let collection = &mut store.collections[index];
@@ -755,8 +709,7 @@ fn delete(collection_name: String, config: &Config) -> R<Value> {
 }
 
 fn refresh(collection_name: Option<&str>, config: &Config) -> R<Value> {
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let mut store = load_store(&config.store_dir)?;
     let mut refreshed: Vec<String> = Vec::new();
     let mut dirty = false;
@@ -821,8 +774,7 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
         }
         store.collections.retain(|c| c.name != target);
     }
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let now = now_ms();
     let mut saved = SmartCollection {
         name: target.clone(),
@@ -836,7 +788,7 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
     };
     // The saved copy snapshots exactly what the source resolves to right
     // now, so refreshing it never moves its contents again.
-    saved.members = resolve_members(&source, &catalog, &stamp);
+    saved.members = resolve_members(&source, &catalog);
     store.collections.push(saved.clone());
     sort_store(&mut store);
     save_store(&config.store_dir, &store)?;
@@ -869,8 +821,7 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
         .get("overwrite")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let (catalog, stamp) = open_catalog(config)?;
     let (store, _) = freshen(config, &catalog, &stamp)?;
     let collection = store
         .collections
@@ -895,6 +846,33 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
             output.display()
         ));
     }
+    if output.exists() {
+        let aliases = |path: &Path| disc_os_ffi::fs::same_file_identity(&output, path);
+        if aliases(&config.store_dir.join(STORE_FILE))
+            || aliases(&config.store_dir.join("collections.lock"))
+            || aliases(&config.catalog_dir.join("catalog.json"))
+            || aliases(&config.catalog_dir.join("journal.jsonl"))
+            || aliases(&crate::queue::home().join("studio.json"))
+            || catalog.iter().any(|entry| {
+                aliases(Path::new(&entry.path))
+                    || aliases(&Path::new(&entry.path).with_extension("nfo"))
+            })
+            || collection
+                .members
+                .iter()
+                .any(|entry| aliases(Path::new(&entry.path)))
+        {
+            return Err("The playlist output would replace library data or source media".into());
+        }
+    }
+    if format != "json"
+        && collection
+            .members
+            .iter()
+            .any(|entry| entry.path.contains(['\r', '\n']) || entry.title.contains(['\r', '\n']))
+    {
+        return Err("Line breaks in a title or path require a JSON playlist".into());
+    }
     let text = match format.as_str() {
         "m3u" => playlist_m3u(collection),
         "pls" => playlist_pls(collection),
@@ -904,8 +882,23 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
         fs::create_dir_all(parent)
             .map_err(|e| format!("The export folder cannot be created: {e}"))?;
     }
-    fs::write(&output, text.as_bytes())
-        .map_err(|e| format!("The export file cannot be written: {e}"))?;
+    if overwrite {
+        crate::queue::save(&output, &text)?;
+    } else {
+        use std::io::Write;
+        let part = output.with_extension(format!("{}.part", crate::queue::id()));
+        let mut file = fs::File::create_new(&part).map_err(|e| e.to_string())?;
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) =
+            written.and_then(|_| disc_os_ffi::fs::atomic_move_no_replace(&part, &output))
+        {
+            let _ = fs::remove_file(&part);
+            return Err(format!("The export file cannot be written: {error}"));
+        }
+    }
     Ok(json!({
         "action": "export",
         "operation": OPERATION,
@@ -922,6 +915,7 @@ fn export(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
 // ---------------------------------------------------------------------------
 
 /// The catalog facts one rule reads for one catalogued entry.
+#[derive(serde::Serialize)]
 struct Facts {
     title: String,
     media_type: &'static str,
@@ -947,7 +941,21 @@ fn facts(entry: &crate::library_catalog::CatalogEntry) -> Facts {
         .parent()
         .map(|parent| parent.display().to_string())
         .unwrap_or_default();
-    let (year, genre, duration) = sidecar_facts(path);
+    let (mut year, mut genre, duration) = sidecar_facts(path);
+    if year.is_none() || genre.is_none() {
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "mp4" | "mov" | "m4v" | "m4a") {
+            if let Ok(tags) = crate::media_pipeline::mp4::read_mp4_metadata(path) {
+                year = year.or_else(|| tags.year.filter(|y| *y > 0).map(|y| y as f64));
+                genre = genre.or(tags.genre);
+            }
+        }
+        year = year.or_else(|| crate::media_organizer::auto_tag(path).year.map(f64::from));
+    }
     let duration = duration.or_else(|| probe_duration(path));
     Facts {
         title,
@@ -978,8 +986,7 @@ fn sidecar_facts(path: &Path) -> (Option<f64>, Option<String>, Option<f64>) {
     let genre = nfo_tag(&text, "genre")
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let duration = nfo_tag(&text, "duration")
-        .and_then(|value| parse_duration(&value));
+    let duration = nfo_tag(&text, "duration").and_then(|value| parse_duration(&value));
     (year, genre, duration)
 }
 
@@ -1026,8 +1033,7 @@ fn parse_duration(value: &str) -> Option<f64> {
     Some(total)
 }
 
-/// The duration a real file states: the RIFF header of a WAV or the
-/// duration element of a Matroska container.
+/// Read fractional seconds from the container without decoding the movie.
 fn probe_duration(path: &Path) -> Option<f64> {
     let extension = path
         .extension()
@@ -1035,47 +1041,51 @@ fn probe_duration(path: &Path) -> Option<f64> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "wav" | "wave" => {
-            let bytes = fs::read(path).ok()?;
-            wav_duration_secs(&bytes)
-        }
-        "mkv" => {
-            crate::media_pipeline::containers::probe_matroska_detail(path)
-                .ok()
-                .and_then(|detail| detail.duration_secs)
-                .filter(|secs| *secs > 0.0)
-        }
+        "wav" | "wave" => wav_duration_secs(fs::File::open(path).ok()?),
+        "mp4" | "m4v" | "mov" | "m4a" => crate::media_pipeline::mp4::inspect_tracks_streaming(path)
+            .ok()?
+            .iter()
+            .filter(|track| track.timescale > 0 && track.duration_ticks > 0)
+            .map(|track| track.duration_ticks as f64 / f64::from(track.timescale))
+            .reduce(f64::max),
+        "mkv" | "webm" => crate::media_pipeline::containers::probe_matroska_detail(path)
+            .ok()
+            .and_then(|detail| detail.duration_secs)
+            .filter(|secs| *secs > 0.0),
         _ => None,
     }
 }
 
 /// The duration of a RIFF/WAVE file, read from its `fmt ` and `data`
 /// chunks.
-fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+fn wav_duration_secs(mut reader: impl std::io::Read + std::io::Seek) -> Option<f64> {
+    use std::io::SeekFrom;
+    let length = reader.seek(SeekFrom::End(0)).ok()?;
+    reader.rewind().ok()?;
+    let mut header = [0; 12];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
         return None;
     }
-    let mut index = 12usize;
-    while index + 8 <= bytes.len() {
-        let id = &bytes[index..index + 4];
-        let size = u32::from_le_bytes(bytes[index + 4..index + 8].try_into().ok()?) as usize;
-        if id == b"fmt " && index + 8 + 16 <= bytes.len() {
-            let byte_rate =
-                u32::from_le_bytes(bytes[index + 16..index + 20].try_into().ok()?) as u64;
-            if byte_rate > 0 {
-                let mut cursor = index + 8 + size;
-                while cursor + 8 <= bytes.len() {
-                    let chunk = &bytes[cursor..cursor + 4];
-                    let chunk_size =
-                        u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().ok()?) as u64;
-                    if chunk == b"data" {
-                        return Some(chunk_size as f64 / byte_rate as f64);
-                    }
-                    cursor += 8 + chunk_size as usize + (chunk_size & 1) as usize;
-                }
-            }
+    let mut byte_rate = None;
+    let mut chunk = [0; 8];
+    while reader.read_exact(&mut chunk).is_ok() {
+        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().ok()?));
+        let end = reader.stream_position().ok()?.checked_add(size)?;
+        if end > length {
+            return None;
         }
-        index += 8 + size + (size & 1);
+        match &chunk[..4] {
+            b"fmt " if size >= 16 => {
+                reader.read_exact(&mut header).ok()?;
+                byte_rate = Some(u32::from_le_bytes(header[8..].try_into().ok()?));
+            }
+            b"data" => return Some(size as f64 / f64::from(byte_rate.filter(|rate| *rate > 0)?)),
+            _ => (),
+        }
+        reader
+            .seek(SeekFrom::Start(end.checked_add(size & 1)?))
+            .ok()?;
     }
     None
 }
@@ -1156,80 +1166,80 @@ fn matches_condition(field: &str, op: &str, value: &str, facts: &Facts) -> bool 
 }
 
 /// The members one collection resolves to against the current catalog.
-fn resolve_members(
-    collection: &SmartCollection,
-    catalog: &crate::library_catalog::Catalog,
-    _stamp: &str,
-) -> Vec<Member> {
+fn resolve_members(collection: &SmartCollection, catalog: &[Facts]) -> Vec<Member> {
     let Some(rules) = &collection.rules else {
         return collection.members.clone();
     };
-    let mut members: Vec<Member> = catalog
-        .entries()
-        .values()
-        .filter(|entry| matches(rules, &facts(entry)))
-        .map(|entry| {
-            let entry_facts = facts(entry);
-            Member {
-                path: entry_facts.path,
-                title: entry_facts.title,
-                media_type: entry_facts.media_type.to_owned(),
-                size: entry_facts.size,
-            }
+    catalog
+        .iter()
+        .filter(|entry| matches(rules, entry))
+        .map(|entry| Member {
+            path: entry.path.clone(),
+            title: entry.title.clone(),
+            media_type: entry.media_type.to_owned(),
+            size: entry.size,
         })
-        .collect();
-    members.sort_by(|left, right| left.path.cmp(&right.path));
-    members
+        .collect()
 }
 
 /// Recomputes one collection's membership and stamp.
-fn refresh_membership(
-    collection: &mut SmartCollection,
-    catalog: &crate::library_catalog::Catalog,
-    stamp: &str,
-) {
-    collection.members = resolve_members(collection, catalog, stamp);
+fn refresh_membership(collection: &mut SmartCollection, catalog: &[Facts], stamp: &str) {
+    collection.members = resolve_members(collection, catalog);
     collection.refreshed_ms = now_ms();
     collection.catalog_stamp = stamp.to_owned();
 }
 
-/// The catalog stamp: a digest of every entry's path, title, type, size
-/// and modification time. It changes exactly when the library contents a
-/// rule can read change.
-fn catalog_stamp(catalog: &crate::library_catalog::Catalog) -> String {
-    let mut lines: Vec<String> = catalog
-        .entries()
-        .values()
-        .map(|entry| {
-            let entry_facts = facts(entry);
-            format!(
-                "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-                entry_facts.path,
-                entry_facts.title,
-                entry_facts.media_type,
-                entry_facts.size,
-                entry.modified_ns
-            )
-        })
-        .collect();
-    lines.sort();
-    let digest = Sha256::digest(lines.join("\n").as_bytes());
-    format!("{:x}", digest)
+fn worker_count() -> usize {
+    use crate::memory_budget::*;
+    shared_parallel_encodes()
+        .unwrap_or_else(|| auto_parallel_encodes(shared_mode(), host_cpu_cores()))
 }
 
-fn open_catalog(config: &Config) -> R<crate::library_catalog::Catalog> {
-    crate::library_catalog::Catalog::open(&config.catalog_dir)
+/// Probe each entry once, in catalog order. Both the change detector and
+/// every rule tree see the same metadata, including sidecar-only edits.
+fn open_catalog(config: &Config) -> R<(Vec<Facts>, String)> {
+    use crate::media_pipeline::{compute, types::MemoryPolicy};
+    use crate::memory_budget::{shared_mode, shared_parallel_encodes, ResourceMode};
+    let catalog = crate::library_catalog::Catalog::open(&config.catalog_dir)?;
+    let entries: Vec<_> = catalog.entries().values().collect();
+    let policy = match shared_mode() {
+        ResourceMode::Standard => MemoryPolicy::Standard,
+        ResourceMode::Performance => MemoryPolicy::Performance,
+        ResourceMode::Yolo => MemoryPolicy::Yolo,
+    };
+    let topology = compute::ComputeTopology::discover(policy, false);
+    let (rows, _) = compute::parallel_map_workers(
+        &topology,
+        OPERATION,
+        worker_count(),
+        shared_parallel_encodes().is_some(),
+        &entries,
+        |entry| facts(entry),
+    );
+    let mut digest = Sha256::new();
+    for (row, entry) in rows.iter().zip(entries) {
+        digest.update(
+            serde_json::to_vec(&(row, entry.modified_ns)).map_err(|error| error.to_string())?,
+        );
+    }
+    Ok((rows, format!("{:x}", digest.finalize())))
 }
 
 /// Refreshes every stale smart collection when auto-refresh is on. This is
-/// the hook the catalog scan, save and restore run after they change the
+/// the hook the catalog scan, save and recovery run after they change the
 /// library, so membership follows the library without a request.
 pub fn refresh_all_stale(config: &Config) -> R<usize> {
-    if !config.auto_refresh {
+    if !config.auto_refresh
+        || !config
+            .store_dir
+            .join(STORE_FILE)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
         return Ok(0);
     }
-    let catalog = open_catalog(config)?;
-    let stamp = catalog_stamp(&catalog);
+    let _guard = lock_store(&config.store_dir)?;
+    let (catalog, stamp) = open_catalog(config)?;
     let (store, refreshed) = freshen_store(config, &catalog, &stamp)?;
     if !refreshed.is_empty() {
         save_store(&config.store_dir, &store)?;
@@ -1239,11 +1249,7 @@ pub fn refresh_all_stale(config: &Config) -> R<usize> {
 
 /// The store brought up to date against the current catalog, plus the names
 /// that were refreshed.
-fn freshen(
-    config: &Config,
-    catalog: &crate::library_catalog::Catalog,
-    stamp: &str,
-) -> R<(Store, Vec<String>)> {
+fn freshen(config: &Config, catalog: &[Facts], stamp: &str) -> R<(Store, Vec<String>)> {
     let (store, refreshed) = freshen_store(config, catalog, stamp)?;
     if !refreshed.is_empty() {
         save_store(&config.store_dir, &store)?;
@@ -1251,11 +1257,7 @@ fn freshen(
     Ok((store, refreshed))
 }
 
-fn freshen_store(
-    config: &Config,
-    catalog: &crate::library_catalog::Catalog,
-    stamp: &str,
-) -> R<(Store, Vec<String>)> {
+fn freshen_store(config: &Config, catalog: &[Facts], stamp: &str) -> R<(Store, Vec<String>)> {
     let mut store = load_store(&config.store_dir)?;
     let mut refreshed: Vec<String> = Vec::new();
     if !config.auto_refresh {
@@ -1309,6 +1311,19 @@ fn sort_store(store: &mut Store) {
         .sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
 }
 
+fn lock_store(dir: &Path) -> R<fs::File> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("collections.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 fn load_store(dir: &Path) -> R<Store> {
     let path = dir.join(STORE_FILE);
     match fs::read_to_string(&path) {
@@ -1345,9 +1360,12 @@ fn playlist_pls(collection: &SmartCollection) -> String {
     for (index, member) in collection.members.iter().enumerate() {
         let number = index + 1;
         text.push_str(&format!("File{number}={}\n", member.path));
-        text.push_str(&format!("Title{number}={}\n", member.title));
+        text.push_str(&format!(
+            "Title{number}={}\nLength{number}=-1\n",
+            member.title
+        ));
     }
-    text.push_str("Length=-1\nVersion=2\n");
+    text.push_str("Version=2\n");
     text
 }
 
@@ -1370,7 +1388,11 @@ fn slug(name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let slug = slug.trim_matches('-').to_owned();
-    if slug.is_empty() { "collection".to_owned() } else { slug }
+    if slug.is_empty() {
+        "collection".to_owned()
+    } else {
+        slug
+    }
 }
 
 #[cfg(test)]
@@ -1435,7 +1457,12 @@ mod tests {
     }
 
     fn movie(path: &str, name: &str, size: u64) -> Value {
-        entry(path, json!({"kind": "movie", "name": name}), size, 1_700_000_000_000_000_000)
+        entry(
+            path,
+            json!({"kind": "movie", "name": name}),
+            size,
+            1_700_000_000_000_000_000,
+        )
     }
 
     fn episode(path: &str, show: &str, season: u32, episode: u32, size: u64) -> Value {
@@ -1461,11 +1488,7 @@ mod tests {
 
     #[test]
     fn the_action_table_matches_the_published_contract() {
-        assert_eq!(
-            ACTIONS.len(),
-            10,
-            "every published action is reachable"
-        );
+        assert_eq!(ACTIONS.len(), 10, "every published action is reachable");
         for action in ACTIONS {
             let allowed = allowed_fields_for_action(action).expect("the action is published");
             assert!(allowed.contains(&"action"));
@@ -1481,11 +1504,11 @@ mod tests {
 
     #[test]
     fn requests_carry_an_action_and_the_fields_their_action_reads() {
-        let error = validate_request_fields(&json!({"name": "x"}))
-            .expect_err("the action is missing");
+        let error =
+            validate_request_fields(&json!({"name": "x"})).expect_err("the action is missing");
         assert!(error.contains("no action"), "{error}");
-        let error = validate_request_fields(&json!({"action": "fly"}))
-            .expect_err("the action is unknown");
+        let error =
+            validate_request_fields(&json!({"action": "fly"})).expect_err("the action is unknown");
         assert!(error.contains("fly"), "{error}");
         let error = validate_request_fields(&json!({"action": "list", "name": "x"}))
             .expect_err("list reads no name");
@@ -1531,25 +1554,20 @@ mod tests {
         let error = validate_rule_tree(&json!({"kind": "any", "rules": []}))
             .expect_err("an empty OR group");
         assert!(error.contains("OR"), "{error}");
-        let error = validate_rule_tree(&rule("title", "contains", "  "))
-            .expect_err("the value is empty");
+        let error =
+            validate_rule_tree(&rule("title", "contains", "  ")).expect_err("the value is empty");
         assert!(error.contains("empty"), "{error}");
     }
 
     #[test]
     fn limits_are_runtime_settings_and_zero_removes_the_ceiling() {
-        let deep = all(vec![
-            all(vec![all(vec![rule("title", "contains", "star")])]),
-        ]);
+        let deep = all(vec![all(vec![all(vec![rule(
+            "title", "contains", "star",
+        )])])]);
         validate_rule(&serde_json::from_value(deep.clone()).unwrap(), 1, 0, 0)
             .expect("zero limits are no limits");
-        let error = validate_rule(
-            &serde_json::from_value(deep.clone()).unwrap(),
-            1,
-            0,
-            2,
-        )
-        .expect_err("the depth ceiling refuses");
+        let error = validate_rule(&serde_json::from_value(deep.clone()).unwrap(), 1, 0, 2)
+            .expect_err("the depth ceiling refuses");
         assert!(error.contains("max_depth"), "{error}");
         let wide = all(vec![
             rule("title", "contains", "a"),
@@ -1572,43 +1590,54 @@ mod tests {
                 episode("/lib/Show S01E02.mkv", "Show", 1, 2, 300),
             ],
         );
-        let catalog = open_catalog(&config(&temp)).unwrap();
-        let stamp = catalog_stamp(&catalog);
+        let (catalog, stamp) = open_catalog(&config(&temp)).unwrap();
         assert!(!stamp.is_empty());
 
         let collection = SmartCollection {
             name: "probe".to_owned(),
             kind: KIND_SMART.to_owned(),
-            rules: Some(serde_json::from_value(all(vec![
-                rule("title", "contains", "star trek"),
-                rule("media_type", "contains", "movie"),
-            ]))
-            .unwrap()),
+            rules: Some(
+                serde_json::from_value(all(vec![
+                    rule("title", "contains", "star trek"),
+                    rule("media_type", "contains", "movie"),
+                ]))
+                .unwrap(),
+            ),
             members: Vec::new(),
             created_ms: 0,
             updated_ms: 0,
             refreshed_ms: 0,
             catalog_stamp: String::new(),
         };
-        let members = resolve_members(&collection, &catalog, &stamp);
-        assert_eq!(members.len(), 2, "the AND of title and media type matches both films");
+        let members = resolve_members(&collection, &catalog);
+        assert_eq!(
+            members.len(),
+            2,
+            "the AND of title and media type matches both films"
+        );
 
         let collection = SmartCollection {
             name: "probe".to_owned(),
             kind: KIND_SMART.to_owned(),
-            rules: Some(serde_json::from_value(any(vec![
-                rule("media_type", "equals", "episode"),
-                rule("title", "starts_with", "star trek second"),
-            ]))
-            .unwrap()),
+            rules: Some(
+                serde_json::from_value(any(vec![
+                    rule("media_type", "equals", "episode"),
+                    rule("title", "starts_with", "star trek second"),
+                ]))
+                .unwrap(),
+            ),
             members: Vec::new(),
             created_ms: 0,
             updated_ms: 0,
             refreshed_ms: 0,
             catalog_stamp: String::new(),
         };
-        let members = resolve_members(&collection, &catalog, &stamp);
-        assert_eq!(members.len(), 2, "the OR matches the episode and the second film");
+        let members = resolve_members(&collection, &catalog);
+        assert_eq!(
+            members.len(),
+            2,
+            "the OR matches the episode and the second film"
+        );
 
         let collection = SmartCollection {
             name: "probe".to_owned(),
@@ -1620,7 +1649,7 @@ mod tests {
             refreshed_ms: 0,
             catalog_stamp: String::new(),
         };
-        let members = resolve_members(&collection, &catalog, &stamp);
+        let members = resolve_members(&collection, &catalog);
         assert_eq!(members.len(), 3, "the folder condition matches every entry");
     }
 
@@ -1637,7 +1666,10 @@ mod tests {
             genre: None,
             duration: None,
         };
-        assert!(!matches(&serde_json::from_value(condition.clone()).unwrap(), &facts));
+        assert!(!matches(
+            &serde_json::from_value(condition.clone()).unwrap(),
+            &facts
+        ));
         let negated = rule("genre", "not_contains", "drama");
         assert!(
             matches(&serde_json::from_value(negated).unwrap(), &facts),
@@ -1697,8 +1729,19 @@ mod tests {
         bytes.extend_from_slice(b"data");
         bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&data);
-        assert_eq!(wav_duration_secs(&bytes), Some(1.0));
-        assert_eq!(wav_duration_secs(b"not a wav at all"), None);
+        use std::io::Cursor;
+        assert_eq!(wav_duration_secs(Cursor::new(&bytes)), Some(1.0));
+        assert_eq!(wav_duration_secs(Cursor::new(b"not a wav at all")), None);
+        bytes.pop();
+        assert_eq!(
+            wav_duration_secs(Cursor::new(&bytes)),
+            None,
+            "truncated audio"
+        );
+        bytes.push(0);
+        bytes.splice(36..36, *b"JUNK\x01\0\0\0x\0");
+        bytes[4..8].copy_from_slice(&(46 + data.len() as u32).to_le_bytes());
+        assert_eq!(wav_duration_secs(Cursor::new(&bytes)), Some(1.0));
     }
 
     #[test]
@@ -1746,13 +1789,13 @@ mod tests {
             "the stale collection refreshed itself"
         );
 
-        let described = operation(
-            &json!({"action": "describe", "name": "Trek"}),
-            &config,
-        )
-        .expect("the describe succeeds");
+        let described = operation(&json!({"action": "describe", "name": "Trek"}), &config)
+            .expect("the describe succeeds");
         assert_eq!(described["collection"]["kind"], json!("smart"));
-        assert_eq!(described["collection"]["members"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            described["collection"]["members"].as_array().unwrap().len(),
+            2
+        );
 
         let updated = operation(
             &json!({
@@ -1778,18 +1821,12 @@ mod tests {
         .expect_err("the name is taken");
         assert!(duplicate.contains("already exists"), "{duplicate}");
 
-        let missing = operation(
-            &json!({"action": "delete", "name": "Nothing"}),
-            &config,
-        )
-        .expect_err("the collection is missing");
+        let missing = operation(&json!({"action": "delete", "name": "Nothing"}), &config)
+            .expect_err("the collection is missing");
         assert!(missing.contains("Nothing"), "{missing}");
 
-        let deleted = operation(
-            &json!({"action": "delete", "name": "Trek Files"}),
-            &config,
-        )
-        .expect("the delete succeeds");
+        let deleted = operation(&json!({"action": "delete", "name": "Trek Files"}), &config)
+            .expect("the delete succeeds");
         assert_eq!(deleted["collections"], json!(0));
     }
 
@@ -1833,10 +1870,7 @@ mod tests {
         )
         .expect("the describe succeeds");
         assert_eq!(
-            described["collection"]["members"]
-                .as_array()
-                .unwrap()
-                .len(),
+            described["collection"]["members"].as_array().unwrap().len(),
             2,
             "a saved collection never loses frozen members"
         );
@@ -1912,7 +1946,10 @@ mod tests {
         assert_eq!(status["auto_refresh"], json!(true));
         assert_eq!(status["export_format"], json!("m3u"));
         assert_eq!(status["collections"], json!(0));
-        assert_eq!(status["store_dir"], json!(config.store_dir.display().to_string()));
+        assert_eq!(
+            status["store_dir"],
+            json!(config.store_dir.display().to_string())
+        );
     }
 
     #[test]
@@ -1956,7 +1993,8 @@ mod tests {
         assert_eq!(refresh_all_stale(&config).unwrap(), 0);
         let listed = operation(&json!({"action": "list"}), &config).expect("the list succeeds");
         assert_eq!(
-            listed["collections"][0]["members"], json!(2),
+            listed["collections"][0]["members"],
+            json!(2),
             "with auto-refresh off the membership stands still"
         );
         assert_eq!(listed["collections"][0]["stale"], json!(true));
@@ -1968,8 +2006,26 @@ mod tests {
         let config = config(&temp);
         fs::create_dir_all(&config.store_dir).unwrap();
         fs::write(config.store_dir.join("collections.json"), "{broken").unwrap();
-        let error = operation(&json!({"action": "status"}), &config).expect_err("the store is damaged");
+        let error =
+            operation(&json!({"action": "status"}), &config).expect_err("the store is damaged");
         assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    #[test]
+    fn damaged_rules_are_never_rewritten_as_a_frozen_collection() {
+        let temp = TempDir::new("broken-rules");
+        let config = config(&temp);
+        operation(
+            &json!({"action":"create", "name":"One", "rules":rule("title","equals","One")}),
+            &config,
+        )
+        .unwrap();
+        let file = config.store_dir.join(STORE_FILE);
+        let mut store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        store["collections"][0]["rules"] = json!({"kind":"broken"});
+        fs::write(&file, store.to_string()).unwrap();
+        assert!(refresh_all_stale(&config).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), store.to_string());
     }
 
     #[test]
@@ -1980,8 +2036,8 @@ mod tests {
             "rules": all(vec![rule("title", "contains", "x")])
         }))
         .expect("a standing rule shape passes");
-        let error = validate_defaults(&json!({"action": "fly"})).expect_err("the action is unknown");
+        let error =
+            validate_defaults(&json!({"action": "fly"})).expect_err("the action is unknown");
         assert!(error.contains("fly"), "{error}");
     }
-
 }
