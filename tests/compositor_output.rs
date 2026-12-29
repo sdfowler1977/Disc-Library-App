@@ -1164,3 +1164,64 @@ fn non_h264_mp4_and_mov_media_sources_route_to_inhouse_decoders() {
         assert_eq!(&ppm[off..off + 3], &[0xE0, 0x30, 0x90]);
     }
 }
+
+#[test]
+fn audio_bitrate_kbps_renders_below_64_and_above_512_and_merged_widget_keeps_all_controls() {
+    let session = Session::new();
+    let make_req = |out_name: &str, audio_bitrate_kbps: u32| {
+        let mut req = request(out_name);
+        req["width"] = json!(32);
+        req["height"] = json!(32);
+        req["frames"] = json!(2);
+        req["fps"] = json!(30);
+        req["codec"] = json!("h264");
+        req["rate_control"] = json!("crf");
+        req["crf"] = json!(24);
+        req["audio_bitrate_kbps"] = json!(audio_bitrate_kbps);
+        req["audio_tracks"] = json!([{
+            "name": "Mix",
+            "tone_hz": 440.0,
+            "duration_seconds": 0.25,
+            "sample_rate": 48000,
+            "channels": 2
+        }]);
+        req
+    };
+
+    for (name, kbps) in [("low_32.mp4", 32u32), ("high_640.mp4", 640u32)] {
+        let rep = session.render(&make_req(name, kbps));
+        assert_eq!(rep["encode"]["audio_tracks"], 1);
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&session.0.join(name))
+            .unwrap_or_else(|e| panic!("read_tracks for {name}: {e}"));
+        assert!(tracks.iter().any(|t| t.is_video()), "{name} missing video track");
+        assert!(tracks.iter().any(|t| t.is_audio()), "{name} missing AAC audio track");
+    }
+
+    // Scoped failure: zero audio_bitrate_kbps is refused cleanly without breaking subsequent renders.
+    let bad = session.invoke(&make_req("bad_zero.mp4", 0));
+    assert!(!bad.status.success(), "audio_bitrate_kbps=0 must fail");
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        err.contains("audio_bitrate_kbps"),
+        "expected audio_bitrate_kbps error, got: {err}"
+    );
+    assert!(!session.0.join("bad_zero.mp4").exists());
+
+    // Confirm merged operations widget preserves both master and studio_compositor controls with valid digest.
+    let widget_raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("design/widgets/widget.disc-library.operations.dzv3"),
+    )
+    .unwrap();
+    let doc: Value = serde_json::from_str(&widget_raw).unwrap();
+    let declared = doc["content_digest"].as_str().unwrap();
+    let computed = disc_library::capture_studio_widgets::canonical_digest(&widget_raw);
+    assert_eq!(declared, computed);
+    let controls = doc["controls"].as_object().unwrap();
+    for key in ["studio_compositor", "farbfeld_sequence", "dds_sequence", "surround_upmix"] {
+        assert!(controls.contains_key(key), "merged operations widget missing {key}");
+    }
+}

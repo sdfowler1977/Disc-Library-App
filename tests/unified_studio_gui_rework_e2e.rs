@@ -1328,9 +1328,15 @@ fn mpeg_ts_live_studio_recording_sustains_realtime_framerate() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let st = server.call("studio_status", json!({}));
-        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
+        let frames = st["capture"]["frames"].as_u64().unwrap_or(0);
+        if frames >= 12 {
             break;
         }
+        assert_ne!(
+            st["capture"]["state"].as_str(),
+            Some("finished"),
+            "capture finished early with {frames} frames in ts: {st}"
+        );
         assert!(Instant::now() < deadline, "timeout waiting for frames in ts: {st}");
         std::thread::sleep(Duration::from_millis(60));
     }

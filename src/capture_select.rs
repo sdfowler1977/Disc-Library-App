@@ -1560,10 +1560,15 @@ impl CompositorVideoEncodeOptions {
     /// Seed defaults from the product's active `SettingsRegistry` so persisted
     /// capture/output settings automatically drive compositor video exports.
     pub fn from_registry_defaults() -> Self {
-        let mut opts = Self::default();
         let Ok(reg) = crate::engine_cli::runtime_settings() else {
-            return opts;
+            return Self::default();
         };
+        Self::from_registry(&reg)
+    }
+
+    /// Seed defaults from an explicit `SettingsRegistry`.
+    pub fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
+        let mut opts = Self::default();
         if let Ok(enc) = reg.get_text("output.video_encoder") {
             let norm = enc.trim().to_ascii_lowercase();
             if matches!(
@@ -1638,7 +1643,7 @@ impl CompositorVideoEncodeOptions {
         }
         if let Ok(abr) = reg.get_int("output.audio_bitrate_kbps") {
             if abr > 0 {
-                opts.audio_bitrate_kbps = (abr as u32).clamp(64, 512);
+                opts.audio_bitrate_kbps = u32::try_from(abr).unwrap_or(u32::MAX);
             }
         }
         opts
@@ -2213,7 +2218,7 @@ pub fn encode_compositor_video(
         check()?;
         let (src_rate, channels, samples) = load_audio_track_f32(track)?;
         let out_rate = AacEncoder::nearest_sample_rate(src_rate);
-        let aac_enc = AacEncoder::new(out_rate, channels, options.audio_bitrate_kbps.clamp(64, 512));
+        let aac_enc = AacEncoder::new(out_rate, channels, options.audio_bitrate_kbps);
         let asc = aac_enc.audio_specific_config();
         let track_idx = writer.add_audio(AudioTrackSpec::aac(
             track.name.clone(),

@@ -180,6 +180,33 @@ fn properties(name: &str, props: &mut Value) {
             props["read_cache_frames"] = json!({"type":"integer","minimum":0});
             props["queue_depth"] = json!({"type":"integer","minimum":0});
         }
+        "dds_sequence" => {
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
+            props["folder"] = text.clone();
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
@@ -389,7 +416,7 @@ fn properties(name: &str, props: &mut Value) {
             props["full_range"] = json!({"type": "boolean"});
             props["audio_source"] = json!({"type": "string", "minLength": 1});
             props["audio_tracks"] = json!({"type": "array", "items": {"type": "object"}});
-            props["audio_bitrate_kbps"] = json!({"type": "integer", "minimum": 64, "maximum": 512});
+            props["audio_bitrate_kbps"] = json!({"type": "integer", "minimum": 1});
             props["audio_resync"] = json!({
                 "type": "object",
                 "additionalProperties": false,

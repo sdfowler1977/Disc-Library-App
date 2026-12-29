@@ -176,7 +176,7 @@ fn live_filters(work: &Render, frame: &mut Surface, layer: &Layer) -> R<()> {
             }
             let y = 0.299 * p[2] + 0.587 * p[1] + 0.114 * p[0];
             for c in &mut p[..3] {
-                *c = (y + (*c - y) * cc.saturation).clamp(0., 1.);
+                *c = (y + (*c - y) * cc.saturation).clamp(0.0_f32, 1.0_f32);
             }
         })?;
     }
@@ -509,11 +509,7 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
         opts.full_range = full;
     }
     if object.contains_key("audio_bitrate_kbps") {
-        let abr = number(object, "audio_bitrate_kbps", opts.audio_bitrate_kbps)?;
-        if !(64..=512).contains(&abr) {
-            return Err("audio_bitrate_kbps must be between 64 and 512".into());
-        }
-        opts.audio_bitrate_kbps = abr;
+        opts.audio_bitrate_kbps = number(object, "audio_bitrate_kbps", opts.audio_bitrate_kbps)?;
     }
     if let Some(audio_path) = path_field(object, "audio_source")? {
         opts.audio_tracks.push(CompositorAudioTrackInput {
@@ -1351,7 +1347,7 @@ fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str)
     }
 }
 
-fn sync_decode_start(vtrack: &crate::media_pipeline::mp4::Mp4Track, target_idx: usize) -> usize {
+fn sync_decode_start(vtrack: &disc_library::media_pipeline::mp4::Mp4Track, target_idx: usize) -> usize {
     let clamped = target_idx.min(vtrack.sizes.len());
     if clamped == 0 || vtrack.sync_samples.is_empty() {
         return clamped;
@@ -1367,7 +1363,7 @@ fn sync_decode_start(vtrack: &crate::media_pipeline::mp4::Mp4Track, target_idx: 
         .unwrap_or(0)
 }
 
-fn track_color_params(vtrack: &crate::media_pipeline::mp4::Mp4Track) -> (u16, bool) {
+fn track_color_params(vtrack: &disc_library::media_pipeline::mp4::Mp4Track) -> (u16, bool) {
     let mut matrix = vtrack
         .color_description
         .map(|(_, _, m, _)| m)
@@ -1382,7 +1378,7 @@ fn track_color_params(vtrack: &crate::media_pipeline::mp4::Mp4Track) -> (u16, bo
         && matches!(vtrack.codec.as_str(), "avc1" | "avc3")
         && !vtrack.avcc_record.is_empty()
     {
-        if let Ok(dec) = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&vtrack.avcc_record) {
+        if let Ok(dec) = disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(&vtrack.avcc_record) {
             if matrix.is_none() {
                 matrix = dec.vui_matrix_coefficients().map(u16::from);
             }
@@ -1468,7 +1464,7 @@ fn yuv_planes_u16_to_rgba_f32(
 
 fn decoded_yuv_to_surface(
     work: &Render,
-    decoded: &crate::media_pipeline::h264::DecodedYuvFrame,
+    decoded: &disc_library::media_pipeline::h264::DecodedYuvFrame,
     matrix: u16,
     full_range: bool,
 ) -> R<Surface> {
@@ -1506,7 +1502,7 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
     if matches!(ext.as_str(), "png" | "bmp" | "ppm" | "jpg" | "jpeg") {
         return load_source_image(work, path);
     }
-    let tracks = crate::media_pipeline::mp4::read_tracks(path)
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
         .map_err(|e| format!("Cannot read media source {}: {e}", path.display()))?;
     let vtrack = tracks
         .iter()
@@ -1524,7 +1520,7 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
         "avc1" | "avc3" | "hvc1" | "hev1" | "av01" => {
             let decode_start = sync_decode_start(vtrack, target_idx);
             let mut picked = None;
-            crate::media_pipeline::video_track::stream_ordered_video_frames_from(
+            disc_library::media_pipeline::video_track::stream_ordered_video_frames_from(
                 &mut file,
                 vtrack,
                 decode_start,
@@ -1554,11 +1550,11 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             decoded_yuv_to_surface(work, &decoded, matrix, full_range)
         }
         "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read ProRes frame {target_idx} from {}: {e}", path.display()))?;
             let fallback_matrix = u8::try_from(matrix).ok();
             let decoded =
-                crate::media_pipeline::prores::decode_frame_rgba16_with_color(&sample, fallback_matrix)
+                disc_library::media_pipeline::prores::decode_frame_rgba16_with_color(&sample, fallback_matrix)
                     .map_err(|e| {
                         format!(
                             "Cannot decode ProRes frame {target_idx} from {}: {e}",
@@ -1581,9 +1577,9 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             Surface::from_pixels(work, w, h, pixels)
         }
         "AVdh" | "AVdn" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read DNxHR/VC-3 frame {target_idx} from {}: {e}", path.display()))?;
-            match crate::media_pipeline::mezzanine::decode_dnxhr_frame_444(&sample) {
+            match disc_library::media_pipeline::mezzanine::decode_dnxhr_frame_444(&sample) {
                 Ok(decoded) => {
                     let w = u32::try_from(decoded.width).map_err(|_| "DNxHR width overflow")?;
                     let h = u32::try_from(decoded.height).map_err(|_| "DNxHR height overflow")?;
@@ -1603,7 +1599,7 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
                     Surface::from_pixels(work, w, h, pixels)
                 }
                 Err(dnxhr_err) => {
-                    let decoded = crate::media_pipeline::vc3::decode_frame(&sample).map_err(|vc3_err| {
+                    let decoded = disc_library::media_pipeline::vc3::decode_frame(&sample).map_err(|vc3_err| {
                         format!(
                             "Cannot decode DNxHR/VC-3 frame {target_idx} from {}: {dnxhr_err}; VC-3 fallback: {vc3_err}",
                             path.display()
@@ -1632,11 +1628,11 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             }
         }
         "FFV1" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read FFV1 frame {target_idx} from {}: {e}", path.display()))?;
             let w = vtrack.width as usize;
             let h = vtrack.height as usize;
-            let (y, u, v, alpha, cfg) = crate::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
+            let (y, u, v, alpha, cfg) = disc_library::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
                 &vtrack.avcc_record,
                 &sample,
                 w,
@@ -1670,11 +1666,11 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
         }
         "vp09" => {
             let decode_start = sync_decode_start(vtrack, target_idx);
-            let mut decoder = crate::media_pipeline::vp9::Vp9Decoder::new();
+            let mut decoder = disc_library::media_pipeline::vp9::Vp9Decoder::new();
             let mut last = None;
             for idx in decode_start..=target_idx {
                 work.check()?;
-                let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
+                let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
                     .map_err(|e| format!("Cannot read VP9 frame {idx} from {}: {e}", path.display()))?;
                 let frame = decoder.decode_packet(&sample).map_err(|e| {
                     format!("Cannot decode VP9 frame {idx} from {}: {e}", path.display())
@@ -1707,22 +1703,22 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             Surface::from_pixels(work, w, h, pixels)
         }
         "vp08" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read VP8 frame {target_idx} from {}: {e}", path.display()))?;
-            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)
+            let (fw, fh, y, u, v) = disc_library::media_pipeline::vp8::decode_vp8_keyframe(&sample)
                 .map_err(|e| format!("Cannot decode VP8 frame {target_idx} from {}: {e}", path.display()))?;
-            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+            let decoded = disc_library::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
                 fw,
                 fh,
                 y,
                 u,
                 v,
-                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                disc_library::media_pipeline::h264::H264FieldOrder::Progressive,
             );
             decoded_yuv_to_surface(work, &decoded, matrix, full_range)
         }
         "jpeg" | "mjpa" | "mjpg" | "AVDJ" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read MJPEG frame {target_idx} from {}: {e}", path.display()))?;
             let decoded = disc_library::preview_stills::decode_jpeg_bytes(&sample, 0)
                 .map_err(|e| format!("Cannot decode MJPEG frame {target_idx} from {}: {e}", path.display()))?;
@@ -1739,7 +1735,7 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             Surface::from_pixels(work, decoded.width, decoded.height, pixels)
         }
         "png " => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read PNG-in-MOV frame {target_idx} from {}: {e}", path.display()))?;
             let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32(&sample)?;
             Surface::from_pixels(work, w, h, pixels)
@@ -1749,39 +1745,39 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
             let mut es = Vec::new();
             for idx in decode_start..=target_idx {
                 work.check()?;
-                let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
+                let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
                     .map_err(|e| format!("Cannot read MPEG-2 frame {idx} from {}: {e}", path.display()))?;
                 es.extend_from_slice(&sample);
             }
-            let frames = crate::media_pipeline::mpeg2::decode_mpeg2(&es)
+            let frames = disc_library::media_pipeline::mpeg2::decode_mpeg2(&es)
                 .map_err(|e| format!("Cannot decode MPEG-2 frame {target_idx} from {}: {e:?}", path.display()))?;
             let rel = target_idx.saturating_sub(decode_start);
             let frame = frames
                 .get(rel)
                 .or_else(|| frames.last())
                 .ok_or_else(|| format!("No decoded MPEG-2 frame from {}", path.display()))?;
-            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+            let decoded = disc_library::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
                 frame.width,
                 frame.height,
                 frame.y.clone(),
                 frame.cb.clone(),
                 frame.cr.clone(),
-                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                disc_library::media_pipeline::h264::H264FieldOrder::Progressive,
             );
             decoded_yuv_to_surface(work, &decoded, matrix, full_range)
         }
         "dvc " | "dvcp" | "dvpp" | "dv5n" | "dv5p" | "dvhp" | "dvh6" | "dvh5" => {
-            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+            let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
                 .map_err(|e| format!("Cannot read DV frame {target_idx} from {}: {e}", path.display()))?;
-            let frame = crate::media_pipeline::dv::decode_dv_frame_video(&sample)
+            let frame = disc_library::media_pipeline::dv::decode_dv_frame_video(&sample)
                 .map_err(|e| format!("Cannot decode DV frame {target_idx} from {}: {e}", path.display()))?;
-            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+            let decoded = disc_library::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
                 frame.width,
                 frame.height,
                 frame.y,
                 frame.u,
                 frame.v,
-                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                disc_library::media_pipeline::h264::H264FieldOrder::Progressive,
             );
             decoded_yuv_to_surface(work, &decoded, matrix, full_range)
         }
@@ -2283,6 +2279,34 @@ mod tests {
         assert_eq!(
             opts.audio_tracks[0].samples_f32.as_ref().unwrap().len(),
             605 * 8_000
+        );
+    }
+
+    #[test]
+    fn audio_bitrate_kbps_passes_through_without_64_to_512_clamp() {
+        for bitrate in [24u32, 32, 192, 640, 768] {
+            let req = json!({ "audio_bitrate_kbps": bitrate });
+            let opts = parse_video_options(req.as_object().unwrap(), 2)
+                .unwrap_or_else(|e| panic!("audio_bitrate_kbps={bitrate} must pass through: {e}"));
+            assert_eq!(opts.audio_bitrate_kbps, bitrate);
+
+            let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+            reg.set_user(
+                "output.audio_bitrate_kbps",
+                disc_library::settings_registry::SettingValue::Int(i128::from(bitrate)),
+            )
+            .unwrap();
+            let from_reg = CompositorVideoEncodeOptions::from_registry(&reg);
+            assert_eq!(
+                from_reg.audio_bitrate_kbps, bitrate,
+                "from_registry must preserve output.audio_bitrate_kbps={bitrate} without clamping"
+            );
+        }
+
+        let zero_req = json!({ "audio_bitrate_kbps": 0 });
+        assert!(
+            parse_video_options(zero_req.as_object().unwrap(), 2).is_err(),
+            "audio_bitrate_kbps=0 must be rejected as non-positive"
         );
     }
 }
