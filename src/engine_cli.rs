@@ -2075,6 +2075,20 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "sgi_rgb_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The SGI RGB sequence action must be text")?,
+            };
+            let allowed = crate::sgi_rgb_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown sgi_rgb_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -2241,6 +2255,39 @@ fn validate_strict_operation_fields(
             if let Some(digest) = fields.get("digest") {
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+        }
+        "library_search" => {
+            let configured = match fields.get("action") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("The library search action must be text")?
+                        .to_ascii_lowercase(),
+                ),
+            };
+            let action = configured.as_deref().unwrap_or("search");
+            let allowed = crate::library_search::allowed_fields_for_action(action)?;
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "library_search",
+                allowed,
+            )?;
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(workers) = fields.get("workers") {
+                if !workers.is_null()
+                    && !workers.as_i64().is_some_and(|n| n >= 0)
+                {
+                    return Err(
+                        "Invalid workers: expected a whole number of 0 or more.".into(),
+                    );
                 }
             }
         }
@@ -7200,6 +7247,87 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
         };
     }
+    if name == "audio_visualization" {
+        if let [body] = args {
+            if body.trim_start().starts_with('{') {
+                return Ok(body.clone());
+            }
+        }
+        if args.len() < 2 {
+            return Err("Use --audio-visualization SOURCE OUTPUT [OPTIONS...] or a JSON object".into());
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("source".into(), json!(args[0]));
+        obj.insert("output".into(), json!(args[1]));
+        let mut i = 2usize;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {flag}"))?;
+            match flag {
+                "--background" => {
+                    obj.insert("background".into(), json!(val));
+                }
+                "--title" => {
+                    obj.insert("title".into(), json!(val));
+                }
+                "--show-title" => {
+                    let b = val
+                        .parse::<bool>()
+                        .map_err(|_| format!("Invalid boolean for {flag}: {val}"))?;
+                    obj.insert("show_title".into(), json!(b));
+                }
+                "--colors" => {
+                    obj.insert("colors".into(), json!(val));
+                }
+                "--frequency-scale" => {
+                    obj.insert("frequency_scale".into(), json!(val));
+                }
+                "--codec" => {
+                    obj.insert("codec".into(), json!(val));
+                }
+                "--container" => {
+                    obj.insert("container".into(), json!(val));
+                }
+                "--rdd36-profile" => {
+                    obj.insert("rdd36_profile".into(), json!(val));
+                }
+                "--h264-rate-control" => {
+                    obj.insert("h264_rate_control".into(), json!(val));
+                }
+                "--audio-track-mode" => {
+                    obj.insert("audio_track_mode".into(), json!(val));
+                }
+                "--smoothing" => {
+                    let n = val
+                        .parse::<f64>()
+                        .map_err(|_| format!("Invalid number for {flag}: {val}"))?;
+                    obj.insert("smoothing".into(), json!(n));
+                }
+                "--width"
+                | "--height"
+                | "--fps"
+                | "--denominator"
+                | "--fft-size"
+                | "--h264-crf"
+                | "--h264-bitrate-kbps"
+                | "--audio-track"
+                | "--workers" => {
+                    let n = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid integer for {flag}: {val}"))?;
+                    let key = flag.trim_start_matches("--").replace('-', "_");
+                    obj.insert(key, json!(n));
+                }
+                _ => {
+                    return Err(format!(
+                        "Unknown --audio-visualization flag {flag}. Use --audio-visualization SOURCE OUTPUT [OPTIONS...] or a JSON object"
+                    ));
+                }
+            }
+            i += 2;
+        }
+        return Ok(Value::Object(obj).to_string());
+    }
     if name == "adaptive_stream_export" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -7261,6 +7389,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "library_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -7893,6 +8022,9 @@ fn operation_defaults_inner(
     if name == "photo_slideshow" {
         crate::photo_slideshow::validate_options(&values)?;
     }
+    if name == "audio_visualization" {
+        crate::audio_visualization::validate_options(&values)?;
+    }
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
@@ -7926,6 +8058,9 @@ fn operation_defaults_inner(
     }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "rolling_shutter" {
+        crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
@@ -8313,6 +8448,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
+        "library_search" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8490,6 +8626,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "library_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8525,6 +8662,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "psd_sequence"
             | "farbfeld_sequence"
             | "dds_sequence"
+            | "sgi_rgb_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8625,6 +8763,22 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The library search reads a different field set per action, so a saved
+    // default is dropped for the fields the action does not read.
+    let library_search_allowed = if name == "library_search" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "search".to_owned());
+        let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8767,10 +8921,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "rolling_shutter"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -8779,6 +8934,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
+                | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
@@ -8814,6 +8970,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "sgi_rgb_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -8938,7 +9095,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = action_allowed.or(library_export_allowed) {
+        if let Some(allowed) = action_allowed
+            .or(library_export_allowed)
+            .or(library_search_allowed)
+        {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
@@ -8955,6 +9115,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
         if let Some(ref allowed) = psd_sequence_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if name == "sgi_rgb_sequence" {
+            let action = explicit
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("export");
+            if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(action) {
+                saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+            }
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
@@ -9007,6 +9176,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
+        "audio_visualization" => Some("audio_visualization."),
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
@@ -9024,6 +9194,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "dds_sequence" => Some("dds_sequence."),
+        "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9381,6 +9552,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                         .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
                     fields.insert(field.into(), parsed);
                     continue;
+                }
+            }
+            // Each SGI RGB action reads its own fields, so a saved setting the
+            // action does not read is left out rather than carried into a
+            // request the action would refuse.
+            if name == "sgi_rgb_sequence" {
+                let action = explicit
+                    .get("action")
+                    .or_else(|| fields.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("export");
+                if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(action) {
+                    if !allowed.contains(&field) {
+                        continue;
+                    }
                 }
             }
             fields.insert(field.into(), value);
@@ -9926,6 +10112,7 @@ fn run_operation_inner(
         }
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
+        "audio_visualization" => audio_visualization::operation(&x),
         "disc_mastering" => disc_mastering::operation(&x),
         "iso_archive" => iso_archive::operation(&x),
         "transport_srt" => stream::operation(&x),
@@ -9949,6 +10136,7 @@ fn run_operation_inner(
         "psd_sequence" => crate::psd_sequence::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
+        "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -9960,6 +10148,7 @@ fn run_operation_inner(
         }
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -10146,6 +10335,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "rolling_shutter" => {
+            sync_memory_budget_settings()?;
+            crate::rolling_shutter::operation(&x)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;

@@ -9023,6 +9023,38 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "directory": {"type": "string"},
                     "digest": {"type": ["boolean", "null"]}
                 });
+            } else if name == "library_search" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
+                    "root": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "q": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "format": {"type": "string"},
+                    "year_min": {"type": "integer"},
+                    "year_max": {"type": "integer"},
+                    "resolution": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "audio_language": {"type": "string"},
+                    "subtitle_language": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "person": {"type": "string"},
+                    "min_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "has_duplicate": {"type": "boolean"},
+                    "sort": {"type": ["string", "array", "object"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "saved": {"type": "string"},
+                    "name": {"type": "string"}
+                });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
