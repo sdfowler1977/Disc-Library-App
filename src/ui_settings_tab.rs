@@ -1541,6 +1541,7 @@ impl App {
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::BoundedFloat { .. }
                     | crate::settings_registry::Rule::MinInt { .. }
                     | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
@@ -2206,6 +2207,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if let crate::settings_registry::Rule::BoundedFloat { min, max } = rule {
+                        next = next.clamp(min, max);
                     } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
                         next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
