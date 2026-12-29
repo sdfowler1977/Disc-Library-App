@@ -7215,6 +7215,87 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
         };
     }
+    if name == "audio_visualization" {
+        if let [body] = args {
+            if body.trim_start().starts_with('{') {
+                return Ok(body.clone());
+            }
+        }
+        if args.len() < 2 {
+            return Err("Use --audio-visualization SOURCE OUTPUT [OPTIONS...] or a JSON object".into());
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("source".into(), json!(args[0]));
+        obj.insert("output".into(), json!(args[1]));
+        let mut i = 2usize;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            let val = args.get(i + 1).ok_or_else(|| format!("Missing value for {flag}"))?;
+            match flag {
+                "--background" => {
+                    obj.insert("background".into(), json!(val));
+                }
+                "--title" => {
+                    obj.insert("title".into(), json!(val));
+                }
+                "--show-title" => {
+                    let b = val
+                        .parse::<bool>()
+                        .map_err(|_| format!("Invalid boolean for {flag}: {val}"))?;
+                    obj.insert("show_title".into(), json!(b));
+                }
+                "--colors" => {
+                    obj.insert("colors".into(), json!(val));
+                }
+                "--frequency-scale" => {
+                    obj.insert("frequency_scale".into(), json!(val));
+                }
+                "--codec" => {
+                    obj.insert("codec".into(), json!(val));
+                }
+                "--container" => {
+                    obj.insert("container".into(), json!(val));
+                }
+                "--rdd36-profile" => {
+                    obj.insert("rdd36_profile".into(), json!(val));
+                }
+                "--h264-rate-control" => {
+                    obj.insert("h264_rate_control".into(), json!(val));
+                }
+                "--audio-track-mode" => {
+                    obj.insert("audio_track_mode".into(), json!(val));
+                }
+                "--smoothing" => {
+                    let n = val
+                        .parse::<f64>()
+                        .map_err(|_| format!("Invalid number for {flag}: {val}"))?;
+                    obj.insert("smoothing".into(), json!(n));
+                }
+                "--width"
+                | "--height"
+                | "--fps"
+                | "--denominator"
+                | "--fft-size"
+                | "--h264-crf"
+                | "--h264-bitrate-kbps"
+                | "--audio-track"
+                | "--workers" => {
+                    let n = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid integer for {flag}: {val}"))?;
+                    let key = flag.trim_start_matches("--").replace('-', "_");
+                    obj.insert(key, json!(n));
+                }
+                _ => {
+                    return Err(format!(
+                        "Unknown --audio-visualization flag {flag}. Use --audio-visualization SOURCE OUTPUT [OPTIONS...] or a JSON object"
+                    ));
+                }
+            }
+            i += 2;
+        }
+        return Ok(Value::Object(obj).to_string());
+    }
     if name == "adaptive_stream_export" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -7907,6 +7988,9 @@ fn operation_defaults_inner(
     }
     if name == "photo_slideshow" {
         crate::photo_slideshow::validate_options(&values)?;
+    }
+    if name == "audio_visualization" {
+        crate::audio_visualization::validate_options(&values)?;
     }
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_layout_scaling_input(
@@ -8804,6 +8888,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
+                | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
@@ -9033,6 +9118,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
+        "audio_visualization" => Some("audio_visualization."),
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
@@ -9953,6 +10039,7 @@ fn run_operation_inner(
         }
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
+        "audio_visualization" => audio_visualization::operation(&x),
         "disc_mastering" => disc_mastering::operation(&x),
         "iso_archive" => iso_archive::operation(&x),
         "transport_srt" => stream::operation(&x),

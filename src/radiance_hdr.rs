@@ -1680,19 +1680,14 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
     use crate::memory_budget::{
         apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
         ResourceMode,
     };
 
-    /// Serialises unit tests in this module that share the process-global R16
-    /// memory budget and ledger so tight-ceiling tests cannot starve sibling
-    /// tests running in parallel.
-    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn lock_budget() -> MutexGuard<'static, ()> {
-        BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::memory_budget::shared_budget_test_lock()
     }
 
     /// Guard that restores the shared R16 memory configuration when dropped.
@@ -1820,13 +1815,21 @@ mod tests {
 
     #[test]
     fn decoder_accounts_memory_in_r16_ledger_and_yolo_lifts_ceiling() {
+        // Hold the shared budget lock before allocating any leased HDR buffer
+        // so `encoded` cannot occupy shared ledger bytes while another test
+        // holds `shared_budget_test_lock()`, and drops before the lock releases.
+        let _guard = BudgetGuard::set(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
         let pixels = vec![[1.0, 2.0, 3.0]; 32 * 32];
         let encoded =
             try_encode_frame(&pixels, 32, 32, true, 1.0, true, None).expect("encodes 32x32");
 
         // Tight Standard ceiling: 32x32 decoded pixels need 24,576 bytes +
         // 128-byte scanline scratch = 24,704 bytes, exceeding an 8 KiB ceiling.
-        let _guard = BudgetGuard::set(BudgetConfig {
+        apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
             ceiling: Ceiling::Bytes(8 * 1024),
             reserve: None,

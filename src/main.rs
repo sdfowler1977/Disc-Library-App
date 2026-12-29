@@ -124,6 +124,7 @@ mod net;
 mod network_delivery;
 mod output_projector;
 mod photo_slideshow;
+mod audio_visualization;
 mod radio_subscriptions;
 mod projector_feed;
 mod projector_window;
