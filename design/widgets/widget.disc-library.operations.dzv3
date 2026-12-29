@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2e9a0d1b0d1bcc28328c997b2367c696b77742d92bf2bed616f6aaf84373a7a7",
+  "content_digest": "sha256:bbbb1a899476abc537359540bd7fb5e80657ac7b14c1874aaee7927c505ebda5",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2768,7 +2768,7 @@
         "bitrate_kbps:uint",
         "max_concurrent:uint",
         "poll_interval_ms:uint",
-        "id:uint",
+        "id:text",
         "start_epoch_secs:uint",
         "now_epoch_secs:uint",
         "repeat:choice:once|daily|weekly",

@@ -174,18 +174,37 @@ fn wrap_display_line(text: &str, max_chars: usize) -> Vec<String> {
     for word in trimmed.split_whitespace() {
         let word_len = word.chars().count();
         let cur_len = current.chars().count();
-        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
-            lines.push(std::mem::take(&mut current));
-        }
-        if word_len > max_chars {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
+        let split_inline = word_len > max_chars
+            || (lines.is_empty()
+                && current.ends_with(':')
+                && cur_len + 16 <= max_chars
+                && cur_len + 1 + word_len > max_chars
+                && (word.contains('/') || word.contains('\\') || word.contains("://")));
+        if split_inline {
             let chars: Vec<char> = word.chars().collect();
-            for chunk in chars.chunks(max_chars) {
-                lines.push(chunk.iter().collect());
+            let mut offset = 0;
+            if !current.is_empty() {
+                if cur_len + 1 < max_chars {
+                    let take = max_chars - cur_len - 1;
+                    current.push(' ');
+                    current.extend(&chars[..take]);
+                    lines.push(std::mem::take(&mut current));
+                    offset = take;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                }
+            }
+            for chunk in chars[offset..].chunks(max_chars) {
+                if chunk.len() == max_chars {
+                    lines.push(chunk.iter().collect());
+                } else {
+                    current = chunk.iter().collect();
+                }
             }
         } else {
+            if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                lines.push(std::mem::take(&mut current));
+            }
             if !current.is_empty() {
                 current.push(' ');
             }
@@ -13297,6 +13316,17 @@ impl OperationPanel {
                     }
                     OperationValue::Array(ids)
                 }
+                "text" if self.kind == "radio_recorder" && key == "id" => {
+                    if matches!(self.action, "wishlist_remove" | "schedule_remove") {
+                        if let Ok(num) = raw.parse::<u64>() {
+                            OperationValue::from(num)
+                        } else {
+                            OperationValue::String(raw.to_owned())
+                        }
+                    } else {
+                        OperationValue::String(raw.to_owned())
+                    }
+                }
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -22485,6 +22515,13 @@ mod operation_tests {
     #[test]
     fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
         let _lock = crate::overrides::test_env_lock();
+        struct UnloadDvdPlayers;
+        impl Drop for UnloadDvdPlayers {
+            fn drop(&mut self) {
+                let _ = crate::dvd_remote::unload_all_players();
+            }
+        }
+        let _unload = UnloadDvdPlayers;
         let data = crate::overrides::TestDataDir::new("disc-remote");
         let disc = crate::remote_disc::disc_fixture(&data.path);
         crate::engine_cli::settings_command(&[
@@ -23242,6 +23279,7 @@ mod operation_tests {
     #[test]
     fn operations_stepping_and_scrubbing_reapply_transform_guides_and_advance_both_compare_sources() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("ops-step-reapply");
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -31632,16 +31670,22 @@ mod operation_tests {
     fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
         use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("halftone-preview-budget");
         let source = data.path.join("source.ppm");
         let mut ppm = b"P6\n128 128\n255\n".to_vec();
         const PIXELS: u64 = 128 * 128;
         ppm.extend(vec![128; PIXELS as usize * 3]);
         fs::write(&source, ppm).unwrap();
+        let status = crate::memory_budget::shared_status();
+        let baseline = status
+            .resident_system
+            .saturating_add(if status.unified { status.resident_accelerator } else { 0 })
+            .saturating_add(crate::memory_budget::shared_reserved_host_bytes());
         let request = serde_json::json!({"source": source, "workers": 1});
         let preview = crate::engine_cli::halftone_preview(&request).unwrap();
         let mut policy = crate::memory_budget::shared_system_policy();
-        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        policy.ceiling = Ceiling::Bytes(baseline + 4 * PIXELS);
         assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
         let frame =
@@ -31650,11 +31694,15 @@ mod operation_tests {
         assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
         drop(frame);
+        assert!(
+            reserve_dispatch(&policy, 1, None).is_ok(),
+            "dropping the display frame must release its 4*PIXELS lease"
+        );
         {
             // Decoding fits, but the RGB planes and four 16-bit samples per
             // pixel cannot coexist under this ceiling.
             let _limited = enter_local_config(BudgetConfig {
-                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ceiling: Ceiling::Bytes(baseline + 13 * PIXELS),
                 ..BudgetConfig::default()
             });
             let err = crate::engine_cli::halftone_preview(&request).err();
@@ -35046,14 +35094,19 @@ mod operation_tests {
             .expect(&app.operation.result);
         assert_eq!(response["action"], "export");
         assert_eq!(response["frames"], 3);
-        assert_eq!(response["width"], 8);
-        assert_eq!(response["height"], 4);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
         assert_eq!(response["bit_depth"], 32);
         assert_eq!(response["row_order"], "bottom_up");
+        let first_bmp = output.join("frame0001.bmp");
         assert!(
-            output.join("frame0001.bmp").is_file(),
+            first_bmp.is_file(),
             "the GUI bitmap sequence export must write the bitmaps"
         );
+        let bmp_bytes = fs::read(&first_bmp).unwrap();
+        assert!(bmp_bytes.len() >= 54 && &bmp_bytes[0..2] == b"BM");
+        assert_eq!(i32::from_le_bytes(bmp_bytes[18..22].try_into().unwrap()), 16);
+        assert_eq!(i32::from_le_bytes(bmp_bytes[22..26].try_into().unwrap()), 16);
 
         let (lines, label) = operation_result_lines("bmp_sequence", Some(response), "")
             .expect("the bitmap sequence details format");
@@ -37043,5 +37096,96 @@ mod operation_tests {
             serde_json::json!("frame_0000000000001.sgi")
         );
         assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
+    }
+
+    #[test]
+    fn wrap_display_line_keeps_label_prefixes_with_long_paths_and_preserves_word_boundaries() {
+        let long_path = format!("/{}/labeled_master.iso", "segment_dir".repeat(11));
+        assert!(long_path.len() > 108);
+        let wrapped_long = wrap_display_line(&format!("Output: {long_path}"), 108);
+        assert!(wrapped_long.len() >= 2, "{wrapped_long:?}");
+        assert!(
+            wrapped_long[0].starts_with("Output: /"),
+            "long path must stay attached to its label prefix: {wrapped_long:?}"
+        );
+        assert!(wrapped_long.iter().all(|l| l.chars().count() <= 108), "{wrapped_long:?}");
+        assert_eq!(wrapped_long.concat(), format!("Output: {long_path}"));
+
+        // Path of 104 chars (<= 108 alone, > 108 with "Output: ") must also keep its prefix.
+        let med_path = format!("/{}/out.iso", "a".repeat(95));
+        assert_eq!(med_path.len(), 104);
+        let wrapped_med = wrap_display_line(&format!("Output: {med_path}"), 108);
+        assert!(
+            wrapped_med[0].starts_with("Output: /"),
+            "104-char path must stay attached to its label prefix: {wrapped_med:?}"
+        );
+        assert!(wrapped_med.iter().all(|l| l.chars().count() <= 108), "{wrapped_med:?}");
+        assert_eq!(wrapped_med.concat(), format!("Output: {med_path}"));
+
+        // Normal prose wraps at word boundaries without splitting words mid-word.
+        let prose = "Note: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi";
+        let wrapped_prose = wrap_display_line(prose, 40);
+        assert!(wrapped_prose.iter().all(|l| l.chars().count() <= 40), "{wrapped_prose:?}");
+        assert_eq!(wrapped_prose.join(" "), prose);
+
+        // Disc mastering formatter keeps "Output: " on long paths with zero raw JSON braces.
+        let resp = serde_json::json!({
+            "action": "master_iso",
+            "verified": true,
+            "filesystem": "iso9660_udf",
+            "volume_label": "LONG_PATH_DISC",
+            "total_bytes": 4096,
+            "total_sectors": 2,
+            "file_count": 1,
+            "directory_count": 0,
+            "session_count": 1,
+            "finalized": true,
+            "output": long_path,
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        });
+        let (lines, tab) = operation_result_lines("disc_mastering", Some(&resp), "").unwrap();
+        assert_eq!(tab, "Details");
+        assert!(lines.iter().any(|l| l.starts_with("Output: ")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('{') && !l.contains('}')), "{lines:?}");
+    }
+
+    #[test]
+    fn radio_recorder_gui_payload_supports_slug_and_numeric_ids() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-id-payloads");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        // station_add always serializes id as a string slug (even when all digits).
+        app.action("op:action:station_add").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("ui-jazz-fm");
+        app.action("op:field:name").unwrap();
+        app.input("Jazz FM");
+        app.action("op:field:url").unwrap();
+        app.input("http://127.0.0.1:9/stream");
+        let slug_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(slug_payload["id"], serde_json::json!("ui-jazz-fm"));
+
+        *app.operation.field_mut("id").unwrap() = "42".into();
+        let numeric_slug: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(numeric_slug["id"], serde_json::json!("42"));
+
+        // wishlist_remove & schedule_remove accept both numeric store IDs and string slugs.
+        for action in ["wishlist_remove", "schedule_remove"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            *app.operation.field_mut("id").unwrap() = "7".into();
+            let num_payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(num_payload["id"], serde_json::json!(7), "{action} numeric id");
+
+            *app.operation.field_mut("id").unwrap() = "wl-jazz".into();
+            let str_payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(str_payload["id"], serde_json::json!("wl-jazz"), "{action} slug id");
+        }
     }
 }
