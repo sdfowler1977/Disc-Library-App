@@ -2050,6 +2050,7 @@ fn add_log2_ceil(value: u32) -> u32 {
 
 /// The predictor state of one plane. `west`, `north` and `north west` follow
 /// the format's own update rule.
+#[cfg(test)]
 struct PredictorState {
     width: usize,
     previous_row: Vec<u32>,
@@ -2060,6 +2061,7 @@ struct PredictorState {
     x: usize,
 }
 
+#[cfg(test)]
 impl PredictorState {
     fn new(width: usize) -> PredictorState {
         PredictorState {
@@ -2133,6 +2135,7 @@ pub struct Picture {
     pub tone_mapping: ToneMapping,
 }
 
+#[cfg(test)]
 impl Picture {
     /// A picture from interleaved samples.
     pub fn from_interleaved(
@@ -2163,13 +2166,11 @@ impl Picture {
     }
 
     /// The sample at `channel`, `x`, `y`.
-    #[cfg(test)]
     pub fn sample(&self, channel: usize, x: usize, y: usize) -> u32 {
         self.planes[channel][y * self.width + x]
     }
 
     /// The interleaved samples.
-    #[cfg(test)]
     pub fn to_interleaved(&self) -> Vec<u32> {
         let mut out = vec![0u32; self.width * self.height * self.channels];
         for y in 0..self.height {
@@ -2252,15 +2253,6 @@ fn ceil_log2(n: usize) -> u32 {
 
 /// Writes a picture as a JPEG XL codestream (ISO/IEC 18181-1 Modular,
 /// Progressive Modular Squeeze, VarDCT, or Progressive VarDCT).
-pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, String> {
-    let plan = AcceleratorPlan::resolve(
-        AcceleratorChoice::Auto,
-        disc_library::overrides::accelerators_enabled(),
-    );
-    let counters = AccelCounters::default();
-    encode_with_accel(picture, options, &plan, &counters)
-}
-
 fn encode_with_accel(
     picture: &Picture,
     options: &CodingOptions,
@@ -5905,6 +5897,15 @@ pub fn operation(request: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, String> {
+        let plan = AcceleratorPlan::resolve(
+            AcceleratorChoice::Auto,
+            disc_library::overrides::accelerators_enabled(),
+        );
+        let counters = AccelCounters::default();
+        encode_with_accel(picture, options, &plan, &counters)
+    }
 
     /// A residual survives the round trip through its packed token.
     #[test]

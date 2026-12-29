@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 // library and the shipped source tree.
 // ---------------------------------------------------------------------------
 
+use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+use disc_library::media_pipeline::profile::Colour as PipelineColour;
 use disc_library::media_pipeline::types::MediaTags;
 use disc_library::time_remap::{Colour, Picture};
 
@@ -216,6 +218,56 @@ fn write_uncompressed_rgba_with_color(
 
 fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
     write_uncompressed_rgba_with_color(path, pictures, None, None);
+}
+
+/// Write a real uncompressed 16-bit RGBA (`b64a`) Matroska movie using the
+/// product's own `MkvWriter`, with optional EBML `Colour` tags.
+fn write_uncompressed_rgba_mkv_with_color(
+    path: &Path,
+    pictures: &[Picture],
+    colour: PipelineColour,
+) {
+    let first = pictures.first().expect("the movie carries a picture");
+    let frame_duration_ns = 1_000_000_000u64 / u64::from(FPS);
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_UNCOMPRESSED".to_owned(),
+        codec_private: b"b64a".to_vec(),
+        language: *b"und",
+        name: "Video".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: first.width(),
+            height: first.height(),
+            default_duration_ns: frame_duration_ns,
+            colour,
+            bits_per_channel: 16,
+        },
+    };
+    let mut writer = MkvWriter::create(path, "jpegxl-mkv-fixture", &[track])
+        .expect("the Matroska writer starts");
+    for (idx, picture) in pictures.iter().enumerate() {
+        let mut sample = Vec::with_capacity(picture.pixels().len() * 8);
+        for (pixel_index, colour) in picture.pixels().iter().enumerate() {
+            let alpha = picture
+                .alpha()
+                .and_then(|plane| plane.get(pixel_index))
+                .copied()
+                .unwrap_or(65_535);
+            sample.extend_from_slice(&alpha.to_be_bytes());
+            sample.extend_from_slice(&colour.r.to_be_bytes());
+            sample.extend_from_slice(&colour.g.to_be_bytes());
+            sample.extend_from_slice(&colour.b.to_be_bytes());
+        }
+        let ts_ms = (idx as u64) * 1000 / u64::from(FPS);
+        writer
+            .write_block(1, ts_ms, true, &sample)
+            .expect("the Matroska frame is written");
+    }
+    let total_ms = (pictures.len() as u64) * 1000 / u64::from(FPS);
+    writer
+        .finish(Some(total_ms))
+        .expect("the Matroska movie is closed");
 }
 
 /// Builds a valid minimal ICC v4 RGB display profile for E2E regression tests.
@@ -3254,4 +3306,98 @@ fn the_cli_settings_and_served_rpc_configure_read_cache_frames_and_account_for_c
         10 * single_frame_bytes,
         "RPC read_cache_frames=12 must add 10 decoded frames over read_cache_frames=2"
     );
+}
+
+#[test]
+fn the_cli_and_served_rpc_preserve_explicit_bt709_matroska_colour_tags() {
+    let scratch = Scratch::new("mkv-explicit-bt709");
+    let root = scratch.path();
+    let data = scratch.data();
+    let pictures = fixture_pictures();
+
+    // 1. Matroska clip explicitly tagged as BT.709 in EBML Colour (0x55B0).
+    let src_bt709 = root.join("explicit-bt709.mkv");
+    write_uncompressed_rgba_mkv_with_color(
+        &src_bt709,
+        &pictures,
+        PipelineColour {
+            transfer: Some("bt709".to_owned()),
+            primaries: Some("bt709".to_owned()),
+            space: Some("bt709".to_owned()),
+            range: Some("tv".to_owned()),
+        },
+    );
+
+    // Export via CLI with color_profile=auto (omitted): must preserve explicit
+    // BT.709 as source_cicp rather than falling back to default_srgb.
+    let cli_out = root.join("out-mkv-bt709-cli");
+    let cli_receipt = jpegxl(
+        &data,
+        json!({
+            "source": src_bt709.to_string_lossy(),
+            "output": cli_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(cli_receipt["color_profile"], json!("bt709"));
+    assert_eq!(cli_receipt["color_source"], json!("source_cicp"));
+    assert_eq!(cli_receipt["primaries"], json!("srgb"));
+    assert_eq!(cli_receipt["transfer_function"], json!("bt709"));
+    assert_eq!(cli_receipt["hdr"], json!(false));
+    assert_eq!(cli_receipt["lossless"], json!(true));
+    assert_eq!(cli_receipt["frame_count"], json!(FRAMES));
+
+    let cli_bytes = fs::read(cli_out.join("frame_0000.jxl")).expect("read CLI MKV BT.709 frame");
+    let cli_decoded = jpegxl::decode(&cli_bytes).expect("decode CLI MKV BT.709 frame");
+    assert_eq!(cli_decoded.colour_profile, jpegxl::ColourProfile::bt709());
+    let cli_verified = verify_iso_jxl_codestream(&cli_bytes).expect("ISO verify MKV BT.709 frame");
+    assert_eq!(cli_verified.colour_profile, jpegxl::ColourProfile::bt709());
+    let alpha0 = pictures[0].alpha().expect("source alpha");
+    for (i, colour) in pictures[0].pixels().iter().enumerate() {
+        assert_eq!(cli_verified.planes[0][i], u32::from(colour.r));
+        assert_eq!(cli_verified.planes[1][i], u32::from(colour.g));
+        assert_eq!(cli_verified.planes[2][i], u32::from(colour.b));
+        assert_eq!(cli_verified.planes[3][i], u32::from(alpha0[i]));
+    }
+
+    // Export the same explicit BT.709 Matroska clip via served RPC.
+    let server = Server::start(&data);
+    let rpc_out = root.join("out-mkv-bt709-rpc");
+    let rpc_ans = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": src_bt709.to_string_lossy(),
+            "output": rpc_out.to_string_lossy(),
+            "color_profile": "auto",
+        }),
+    );
+    let rpc_receipt: Value = serde_json::from_str(&answer_text(&rpc_ans)).unwrap();
+    assert_eq!(rpc_receipt["color_profile"], json!("bt709"));
+    assert_eq!(rpc_receipt["color_source"], json!("source_cicp"));
+    assert_eq!(rpc_receipt["transfer_function"], json!("bt709"));
+    assert_eq!(rpc_receipt["frame_count"], json!(FRAMES));
+    let rpc_verified =
+        verify_iso_jxl_codestream(&fs::read(rpc_out.join("frame_0000.jxl")).unwrap())
+            .expect("ISO verify RPC MKV BT.709 frame");
+    assert_eq!(rpc_verified.colour_profile, jpegxl::ColourProfile::bt709());
+
+    // 2. Untagged Matroska clip (only BitsPerChannel=16 in 0x55B0, no primaries,
+    //    transfer, matrix, or range): color_profile=auto must select default_srgb.
+    let src_untagged = root.join("untagged.mkv");
+    write_uncompressed_rgba_mkv_with_color(&src_untagged, &pictures, PipelineColour::default());
+    let untagged_out = root.join("out-mkv-untagged");
+    let untagged_receipt = jpegxl(
+        &data,
+        json!({
+            "source": src_untagged.to_string_lossy(),
+            "output": untagged_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(untagged_receipt["color_profile"], json!("srgb"));
+    assert_eq!(untagged_receipt["color_source"], json!("default_srgb"));
+    assert_eq!(untagged_receipt["transfer_function"], json!("srgb"));
+    assert_eq!(untagged_receipt["frame_count"], json!(FRAMES));
+    let untagged_verified =
+        verify_iso_jxl_codestream(&fs::read(untagged_out.join("frame_0000.jxl")).unwrap())
+            .expect("ISO verify untagged MKV frame");
+    assert_eq!(untagged_verified.colour_profile, jpegxl::ColourProfile::srgb());
 }
