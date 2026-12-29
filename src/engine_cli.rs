@@ -10630,6 +10630,7 @@ fn run_operation_inner(
             crate::dlna::validate_request(action, &fields)?;
             crate::dlna::operation(&x)
         }
+        crate::bonus_extras::OPERATION => crate::bonus_extras::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
