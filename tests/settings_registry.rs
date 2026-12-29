@@ -2393,6 +2393,59 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     );
 }
 
+#[test]
+fn psd_sequence_settings_validate_all_depths_color_modes_and_runtime_tuning() {
+    let mut reg = SettingsRegistry::new();
+    for depth in [1, 8, 16, 32] {
+        reg.set_user("psd_sequence.bit_depth", SettingValue::Int(depth))
+            .unwrap_or_else(|e| panic!("psd_sequence.bit_depth={depth} rejected: {e}"));
+    }
+    for bad_depth in [0, 4, 12, 24, 64] {
+        assert!(
+            reg.set_user("psd_sequence.bit_depth", SettingValue::Int(bad_depth))
+                .is_err(),
+            "psd_sequence.bit_depth={bad_depth} must be refused"
+        );
+    }
+    for mode in [
+        "bitmap",
+        "grayscale",
+        "indexed",
+        "rgb",
+        "cmyk",
+        "multichannel",
+        "duotone",
+        "lab",
+    ] {
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.color_mode={mode} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text("yuv".into()))
+            .is_err(),
+        "unknown psd_sequence.color_mode must be refused"
+    );
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(32)).unwrap();
+    assert!(reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(-1)).is_err());
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(16)).unwrap();
+    assert!(reg.set_user("psd_sequence.queue_depth", SettingValue::Int(-1)).is_err());
+    for codec in ["lossless", "h264"] {
+        reg.set_user("psd_sequence.codec", SettingValue::Text(codec.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.codec={codec} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.codec", SettingValue::Text("vp9".into()))
+            .is_err(),
+        "unknown psd_sequence.codec must be refused"
+    );
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(150)).unwrap();
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(12000)).unwrap();
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(0)).is_err());
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(-5)).is_err());
+}
+
 /// The PNG sequence reader cache is a count, and a count the user chose
 /// reaches past the signed 32-bit range without being rounded.
 #[test]
@@ -2516,4 +2569,50 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
         loaded.get_u64("png_sequence.read_cache_frames").unwrap(),
         u64::MAX
     );
+}
+
+#[test]
+fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(-1))
+        .is_err());
+
+    // Accepts short and arbitrarily large positive timeouts with no artificial ceiling.
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(250))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 250);
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(120_000))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    // Round-trips cleanly through saved JSON and CLI/RPC dispatch.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(loaded.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "radio.transport_timeout_ms", "value": 750}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(via_rpc.get_int("radio.transport_timeout_ms").unwrap(), 750);
+
+    // Audit remains clean and radio setting descriptions stay brand-neutral.
+    assert!(registry.audit().is_empty());
+    for desc in registry.descriptors() {
+        if desc.key.starts_with("radio.") {
+            let label = desc.label.to_ascii_lowercase();
+            assert!(!label.contains("icecast"), "{}", desc.label);
+            assert!(!label.contains("shoutcast"), "{}", desc.label);
+        }
+    }
 }
