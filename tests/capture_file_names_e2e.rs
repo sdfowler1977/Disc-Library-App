@@ -1,4 +1,4 @@
-//! End-to-end tests for the capture batch rename operation.
+//! Capture file names through the product command line and served operations.
 //!
 //! Every fixture here is synthesized in this file: real wave files with
 //! real headers, a capture manifest that names the songs inside them, a
@@ -34,7 +34,7 @@ impl Scratch {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("test-scratch")
-            .join("capture-batch-rename")
+            .join("capture-file-names")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -194,7 +194,7 @@ fn combined(output: &Output) -> String {
 /// Run the operation from the command line and read back its answer.
 fn cli_ok(data: &Path, action: &str, request: Value) -> Value {
     let body = request.to_string();
-    let output = run_cli(data, &["--capture-batch-rename", action, &body]);
+    let output = run_cli(data, &["--capture-file-names", action, &body]);
     assert!(
         output.status.success(),
         "the {action} command succeeds: {}",
@@ -208,7 +208,7 @@ fn cli_ok(data: &Path, action: &str, request: Value) -> Value {
 /// Run the operation from the command line and read back its refusal.
 fn cli_err(data: &Path, action: &str, request: Value) -> String {
     let body = request.to_string();
-    let output = run_cli(data, &["--capture-batch-rename", action, &body]);
+    let output = run_cli(data, &["--capture-file-names", action, &body]);
     assert!(
         !output.status.success(),
         "the {action} command fails: {}",
@@ -575,6 +575,16 @@ fn the_library_index_and_the_queued_reference_follow_the_rename() {
     assert_eq!(lines[2], dir.join("001 - Quiet Town.wav").to_str().unwrap());
     assert_eq!(lines[3], dir.join("001 - Quiet Town.wav").to_str().unwrap());
     assert_eq!(lines[4], dir.join("001 - Quiet Town.wav").to_str().unwrap());
+
+    cli_ok(&data, "undo", json!({"library_dir": dir}));
+    let refreshed = MediaCatalog::load(&catalog_path).unwrap();
+    let entries = refreshed.entries();
+    let original = entries.iter().find(|entry| entry.file_name == FIRST).unwrap();
+    assert_eq!(original.facts.unwrap().size_bytes, fs::metadata(dir.join(FIRST)).unwrap().len());
+    let restored = fs::read_to_string(&job).unwrap();
+    for line in restored.lines().skip(2).take(3) {
+        assert_eq!(line, dir.join(FIRST).to_str().unwrap());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -830,6 +840,7 @@ fn a_gui_shaped_request_carries_every_field_at_once() {
             "items": [FIRST],
             "name_template": "{sequence:03} - {title}",
             "sequence_start": 1,
+            "metadata_read_bytes": 0,
             "collision_policy": "skip",
             "catalog_path": scratch.data().join("media-catalog.json").display().to_string(),
         }),
@@ -849,9 +860,11 @@ fn the_served_tool_list_carries_the_operation() {
     let tools = tools["tools"].as_array().expect("the tools are listed");
     let entry = tools
         .iter()
-        .find(|tool| tool["name"] == json!("capture_batch_rename"))
+        .find(|tool| tool["name"] == json!("capture_file_names"))
         .expect("the operation is served: {tools:?}");
     let schema = &entry["inputSchema"]["properties"];
+    assert_eq!(schema["metadata_read_bytes"]["type"], "integer");
+    assert_eq!(schema["metadata_read_bytes"]["minimum"], 0);
     assert_eq!(
         schema["items"]["items"]["type"],
         json!("string"),
@@ -884,7 +897,7 @@ fn the_served_operation_renames_a_batch() {
     let before = fs::read(dir.join(FIRST)).expect("the item reads");
 
     let preview = server.call(
-        "capture_batch_rename",
+        "capture_file_names",
         json!({
             "library_dir": dir.display().to_string(),
             "items": [FIRST, SECOND],
@@ -904,7 +917,7 @@ fn the_served_operation_renames_a_batch() {
     assert!(dir.join(FIRST).is_file());
 
     let applied = server.call(
-        "capture_batch_rename",
+        "capture_file_names",
         json!({
             "library_dir": dir.display().to_string(),
             "items": [FIRST, SECOND],
@@ -935,7 +948,7 @@ fn the_served_operation_reports_a_scoped_failure() {
     let dir = library(scratch.path());
     let server = Server::start(&data);
     let answer = server.call(
-        "capture_batch_rename",
+        "capture_file_names",
         json!({
             "library_dir": dir.display().to_string(),
             "items": [FIRST],
@@ -994,7 +1007,7 @@ fn a_parent_traversal_item_is_refused_and_never_renamed_outside_library() {
     // Served MCP RPC also refuses traversal without breaking subsequent valid calls.
     let server = Server::start(&data);
     let rpc_err = server.call(
-        "capture_batch_rename",
+        "capture_file_names",
         json!({
             "library_dir": dir.display().to_string(),
             "items": ["../runtime-traversal-outside.wav"],
@@ -1017,7 +1030,7 @@ fn a_parent_traversal_item_is_refused_and_never_renamed_outside_library() {
     assert!(dir.join(FIRST).is_file());
 
     // Scoped failure isolation: a legitimate call still works on the same server.
-    let status = server.call("capture_batch_rename", json!({ "action": "status" }));
+    let status = server.call("capture_file_names", json!({ "action": "status" }));
     assert_ne!(status["isError"], json!(true), "server remains healthy: {status}");
 }
 
@@ -1080,10 +1093,12 @@ fn a_journal_write_failure_rolls_back_files_manifest_catalog_and_queue() {
     let catalog_before = fs::read(&catalog_path).expect("catalog reads");
     let job_before = fs::read(&job_path).expect("queued job reads");
 
-    // Block organizer_append_journal_batch by placing a regular file where the
-    // organizer's `libraries` directory must be created.
-    fs::write(data.join("libraries"), b"not-a-directory")
-        .expect("block libraries store creation");
+    // Acquire the directory lock once to locate its store, then make journal
+    // publication fail *after* the files and connected records have changed.
+    cli_err(&data, "undo", json!({"library_dir": dir}));
+    let store = fs::read_dir(data.join("libraries")).unwrap().next().unwrap().unwrap().path();
+    let journal = store.join("organizer-renames.json");
+    fs::create_dir(&journal).unwrap();
 
     let message = cli_err(
         &data,
@@ -1096,8 +1111,8 @@ fn a_journal_write_failure_rolls_back_files_manifest_catalog_and_queue() {
         }),
     );
     assert!(
-        !message.is_empty(),
-        "apply must report the journal persistence error"
+        message.contains("Apply rolled back"),
+        "apply must report the journal persistence error: {message}"
     );
 
     // Every file, sidecar, manifest, catalog, and queued job must be fully restored.
@@ -1260,4 +1275,146 @@ fn an_undo_failure_rolls_back_files_manifests_and_journal() {
     assert!(disc1.join(FIRST).is_file());
     assert!(disc1.join("01 - Quiet Town.cue").is_file());
     assert!(disc2.join(SECOND).is_file());
+}
+
+#[test]
+fn sidecar_conflicts_use_one_free_stem_for_the_whole_group() {
+    let scratch = Scratch::new("sidecars");
+    let dir = library(scratch.path());
+    manifest(&dir);
+    let data = scratch.data();
+    let cue = fs::read(dir.join("01 - Quiet Town.cue")).unwrap();
+    fs::write(dir.join("Field.cue"), b"other cue").unwrap();
+    write_wav(&dir.join("Field (2).wav"), &tone(440.0));
+    fs::write(dir.join("Field (3).cue"), b"third cue").unwrap();
+    let request = json!({
+        "library_dir": dir, "items": [FIRST],
+        "name_template": "Field", "collision_policy": "suffix"
+    });
+    let preview = cli_ok(&data, "preview", request.clone());
+    assert_eq!(preview["ready"], 1, "{preview}");
+    assert_eq!(preview["entries"][0]["to"], "Field (4).wav");
+    assert_eq!(preview["entries"][0]["companions"][0]["to_path"], json!(dir.join("Field (4).cue")));
+    let result = cli_ok(&data, "apply", request);
+    assert_eq!(result["applied"], 1);
+    assert_eq!(fs::read(dir.join("Field (4).cue")).unwrap(), cue);
+    assert!(dir.join("Field (4).wav").is_file());
+    assert_eq!(fs::read(dir.join("Field.cue")).unwrap(), b"other cue");
+    assert_eq!(fs::read(dir.join("Field (3).cue")).unwrap(), b"third cue");
+    cli_ok(&data, "undo", json!({"library_dir": dir}));
+    assert_eq!(fs::read(dir.join("01 - Quiet Town.cue")).unwrap(), cue);
+    assert!(dir.join(FIRST).is_file());
+}
+
+#[test]
+fn sequence_overflow_refuses_the_entire_selection() {
+    let scratch = Scratch::new("overflow");
+    let dir = library(scratch.path());
+    let data = scratch.data();
+    let before = names(&dir);
+    let mut request = json!({
+        "library_dir": dir, "items": [FIRST, SECOND],
+        "name_template": "{sequence}", "sequence_start": u64::MAX
+    });
+    for action in ["preview", "apply"] {
+        let error = cli_err(&data, action, request.clone());
+        assert!(error.contains("sequence") && error.contains("overflow"), "{error}");
+        assert_eq!(names(&dir), before);
+    }
+    request["sequence_start"] = json!(u64::MAX - 1);
+    let preview = cli_ok(&data, "preview", request);
+    assert_eq!(preview["entries"][1]["sequence"], u64::MAX.to_string());
+}
+
+fn write_trailing_title(path: &Path) {
+    use disc_library::media_pipeline::{active_topology, h264::RealH264Encoder, mp4::Mp4Writer, types::MediaTags};
+    let mut encoder = RealH264Encoder::new(32, 32, 25, 800);
+    let (frame, _) = encoder.encode_yuv420p(
+        &active_topology(false), &[110; 1024], &[128; 256], &[128; 256], 0, true,
+    );
+    let tags = MediaTags { title: "Evening Light".into(), ..MediaTags::default() };
+    let mut writer = Mp4Writer::create(path, 32, 32, 25, &tags, &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    writer.write_video_sample(&frame.avcc_sample, true).unwrap();
+    writer.finish().unwrap();
+
+    // Move moov to the end, replacing it with equal-sized padding so the
+    // encoded frame's original chunk offset remains valid.
+    let mut bytes = fs::read(path).unwrap();
+    let start = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let len = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+    let movie = bytes[start..start + len].to_vec();
+    assert_eq!(&movie[4..8], b"moov");
+    bytes[start + 4..start + 8].copy_from_slice(b"free");
+    bytes[start + 8..start + len].fill(0);
+    bytes.extend_from_slice(&700_008u32.to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(bytes.len() + 700_000, 0);
+    bytes.extend_from_slice(&movie);
+    fs::write(path, bytes).unwrap();
+    let frames = disc_library::media_pipeline::analysis::count_decoded_frames_software_with_progress(
+        path, None, 0,
+    ).unwrap();
+    assert_eq!(frames, 1);
+}
+
+#[test]
+fn trailing_metadata_is_available_to_the_template() {
+    let scratch = Scratch::new("trailing");
+    let dir = library(scratch.path());
+    let data = scratch.data();
+    write_trailing_title(&dir.join("take.mp4"));
+    let mut request = json!({"library_dir": dir, "items": ["take.mp4"], "name_template": "{title}"});
+    let preview = cli_ok(&data, "preview", request.clone());
+    assert_eq!(preview["entries"][0]["to"], "Evening Light.mp4", "{preview}");
+    let saved = run_cli(&data, &["--settings-set", "capture_file_names.metadata_read_bytes=4096"]);
+    assert!(saved.status.success(), "{}", combined(&saved));
+    let limited = cli_ok(&data, "preview", request.clone());
+    assert_eq!(limited["entries"][0]["to"], "take.mp4", "{limited}");
+    assert_eq!(limited["entries"][0]["metadata_limited"], true);
+    let mut listing = json!({"library_dir": dir, "metadata_read_bytes": 0});
+    let result = cli_ok(&data, "items", listing.clone());
+    assert!(result["items"].as_array().unwrap().iter().any(|item| item["values"]["title"] == "Evening Light"));
+    listing["metadata_read_bytes"] = json!(-1);
+    assert!(cli_err(&data, "items", listing).contains("metadata_read_bytes"));
+    request["action"] = json!("apply");
+    request["metadata_read_bytes"] = json!(1_000_000);
+    let server = Server::start(&data);
+    let report = server.call("capture_file_names", request);
+    assert_eq!(report["structuredContent"]["applied"], 1, "{report}");
+    assert!(dir.join("Evening Light.mp4").is_file());
+}
+
+#[test]
+fn served_metadata_errors_leave_the_library_and_other_tools_available() {
+    let scratch = Scratch::new("isolation");
+    let dir = library(scratch.path());
+    manifest(&dir);
+    let data = scratch.data();
+    let server = Server::start(&data);
+    let applied = server.call("capture_file_names", json!({
+        "action": "apply", "library_dir": dir, "items": [FIRST], "name_template": "{title}"
+    }));
+    assert_eq!(applied["structuredContent"]["applied"], 1, "{applied}");
+    let renamed = dir.join("Quiet Town.wav");
+    let bytes = fs::read(&renamed).unwrap();
+    fs::write(dir.join("broken.mp4"), b"\0\0\0\x0cftypisom").unwrap();
+    let before = names(&dir);
+    let rejected = server.call("capture_file_names", json!({
+        "action": "apply", "library_dir": dir, "items": [SECOND, "broken.mp4"]
+    }));
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(rejected.to_string().contains("broken.mp4"), "{rejected}");
+    let invalid = server.call("capture_file_names", json!({
+        "action": "preview", "library_dir": dir, "items": [SECOND], "name_template": "{mood}"
+    }));
+    assert_eq!(invalid["isError"], true, "{invalid}");
+    assert_eq!(names(&dir), before);
+    assert_eq!(fs::read(renamed).unwrap(), bytes);
+    let status = server.call("library_catalog", json!({"action": "status"}));
+    assert_eq!(status["structuredContent"]["action"], "status", "{status}");
+    let preview = server.call("capture_file_names", json!({
+        "action": "preview", "library_dir": dir, "items": [SECOND]
+    }));
+    assert_eq!(preview["structuredContent"]["ready"], 1, "{preview}");
 }

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:cecd064cdf9606279273db8465ee1a64bfdfce7ed50ad7706476178aecde7bc7",
+  "content_digest": "sha256:121e29e3166076a5311d30a0260277d0d09b583f64539ebc6802e99e9b9b6e3a",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3704,8 +3704,8 @@
         "wishlist_dir:path"
       ]
     },
-    "capture_batch_rename": {
-      "label": "Capture batch rename",
+    "capture_file_names": {
+      "label": "Capture file names",
       "actions": [
         "status",
         "items",
@@ -3718,6 +3718,7 @@
         "items:list:item.text",
         "name_template:text",
         "sequence_start:uint",
+        "metadata_read_bytes:uint",
         "collision_policy:choice:skip|suffix|abort",
         "catalog_path:path"
       ]

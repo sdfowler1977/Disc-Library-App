@@ -1,4 +1,4 @@
-//! Batch rename of captured library items.
+//! Capture file names.
 //!
 //! A capture writes its songs to disk as they arrive. The names it gives
 //! them are the names the recorder happened to use: a number and a title, a
@@ -32,16 +32,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::audials_autotag::manifest::{CaptureManifest, MANIFEST_NAME};
-use crate::audio_track_splitter::stream::R;
+use crate::audio_track_splitter::stream::{detect_format, InputFormat, R};
+use crate::audio_track_splitter::tags::{read_input_tags, TrackTags};
+use crate::library::OrganizerBatch;
 
 /// The name this operation refuses under.
-const CONTEXT: &str = "capture_batch_rename";
+const CONTEXT: &str = "capture_file_names";
 
 /// The actions the operation runs.
 pub const ACTIONS: &[&str] = &["status", "items", "preview", "apply", "undo"];
@@ -71,7 +74,12 @@ pub const DEFAULT_TEMPLATE: &str = "{sequence:03} - {title}";
 ///
 /// Paths are not on this list: a persisted preference must never redirect a
 /// run to another library, so every path is named by the request.
-pub const SAVED_DEFAULT_FIELDS: &[&str] = &["name_template", "sequence_start", "collision_policy"];
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "name_template",
+    "sequence_start",
+    "collision_policy",
+    "metadata_read_bytes",
+];
 
 /// The longest file name the library writes, in bytes. It is the limit the
 /// filesystems the library is read on carry.
@@ -80,7 +88,7 @@ const MAX_NAME_BYTES: usize = 255;
 /// The request the operation runs.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BatchRenameRequest {
+pub struct FileNameRequest {
     /// The action to run. It defaults to `status`.
     #[serde(default)]
     pub action: Option<String>,
@@ -97,6 +105,9 @@ pub struct BatchRenameRequest {
     /// The number the first item of the batch carries.
     #[serde(default)]
     pub sequence_start: Option<u64>,
+    /// Search this many bytes from the start, or the entire file at zero.
+    #[serde(default)]
+    pub metadata_read_bytes: u64,
     /// What happens to an item whose name is already taken.
     #[serde(default)]
     pub collision_policy: Option<String>,
@@ -105,7 +116,7 @@ pub struct BatchRenameRequest {
     pub catalog_path: Option<String>,
 }
 
-/// Run one capture batch rename.
+/// Process a selection of captured files.
 ///
 /// The merged operation input - the built-in defaults, the persisted
 /// operation settings and the explicit request fields - arrives already
@@ -113,8 +124,8 @@ pub struct BatchRenameRequest {
 /// reports what happened. Invalid input is refused with the reason and
 /// writes nothing.
 pub fn operation(input: &Value) -> R<Value> {
-    let request: BatchRenameRequest = serde_json::from_value(input.clone())
-        .map_err(|error| format!("{CONTEXT}: {error}"))?;
+    let request: FileNameRequest =
+        serde_json::from_value(input.clone()).map_err(|error| format!("{CONTEXT}: {error}"))?;
     validate_values(&request)?;
     let action = request.action.as_deref().unwrap_or("status");
     if !ACTIONS.contains(&action) {
@@ -135,6 +146,12 @@ pub fn operation(input: &Value) -> R<Value> {
     // result can tell a preview from an apply without reading the request.
     if let Some(object) = report.as_object_mut() {
         object.insert("action".to_owned(), json!(action));
+        if action != "undo" {
+            object.insert(
+                "metadata_read_bytes".to_owned(),
+                json!(request.metadata_read_bytes),
+            );
+        }
     }
     Ok(report)
 }
@@ -156,12 +173,12 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
             return Err(format!("{CONTEXT}: saved default `{key}` cannot be null"));
         }
     }
-    let request: BatchRenameRequest = serde_json::from_value(Value::Object(values.clone()))
+    let request: FileNameRequest = serde_json::from_value(Value::Object(values.clone()))
         .map_err(|error| format!("{CONTEXT}: {error}"))?;
     validate_values(&request)
 }
 
-/// Validate one dotted `capture_batch_rename.<field>` setting value using
+/// Validate one dotted `capture_file_names.<field>` setting value using
 /// the exact same [`validate_defaults`] rules enforced on whole-JSON saved
 /// defaults.
 pub fn validate_default_field(field: &str, value: Value) -> R<()> {
@@ -172,7 +189,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
 
 /// Check every value the request carries, so a bad value is refused before
 /// any file is written.
-pub fn validate_values(request: &BatchRenameRequest) -> R<()> {
+pub fn validate_values(request: &FileNameRequest) -> R<()> {
     if let Some(policy) = request.collision_policy.as_deref() {
         if !COLLISION_POLICIES.contains(&policy) {
             return Err(format!(
@@ -258,6 +275,8 @@ struct Item {
     extension: String,
     /// The size of the file in bytes.
     size_bytes: u64,
+    /// The manifest and segment path used to name this item.
+    manifest: Option<(PathBuf, String)>,
     /// The values the name template may draw on.
     values: BTreeMap<String, String>,
 }
@@ -327,22 +346,24 @@ impl Plan {
 /// Nothing is written: the listing names the items, the place each one
 /// holds in the listing and the values a template can draw on, so a caller
 /// can choose the items the batch covers before naming a template.
-fn list_items(request: &BatchRenameRequest) -> R<Value> {
+fn list_items(request: &FileNameRequest) -> R<Value> {
     let library_dir = library_dir(request)?;
     let extensions = crate::library::configured_extensions();
     let mut files = Vec::new();
     collect_media(&library_dir, &extensions, &mut files)?;
     files.sort();
     let mut items = Vec::with_capacity(files.len());
-    for (index, path) in files.iter().enumerate() {
-        let item = read_item(path, &library_dir, Some(index as u64 + 1))?;
-        let manifest = manifest_naming(path, &library_dir);
+    for (index, item) in read_items(&files, &library_dir, 1, request.metadata_read_bytes)?
+        .into_iter()
+        .enumerate()
+    {
         items.push(json!({
             "path": item.relative,
             "file_name": item.file_name,
             "size_bytes": item.size_bytes,
+            "metadata_limited": request.metadata_read_bytes != 0 && request.metadata_read_bytes < item.size_bytes,
             "sequence": index as u64 + 1,
-            "captured": manifest.is_some(),
+            "captured": item.manifest.is_some(),
             "values": item.values,
         }));
     }
@@ -359,7 +380,7 @@ fn list_items(request: &BatchRenameRequest) -> R<Value> {
 /// Nothing is written. The report names every selected item, the name it
 /// would carry and the name it has now, and it says which items cannot be
 /// renamed and why.
-fn preview(request: &BatchRenameRequest) -> R<Value> {
+fn preview(request: &FileNameRequest) -> R<Value> {
     let library_dir = library_dir(request)?;
     let plan = build_plan(request, &library_dir)?;
     Ok(plan_report(&plan, &library_dir, request, false))
@@ -370,27 +391,39 @@ fn preview(request: &BatchRenameRequest) -> R<Value> {
 /// Every item the plan holds ready is renamed, the sidecars that travel
 /// with it travel with it, the capture manifest that names it names it
 /// again under the new name, the library index follows and the queued
-/// references follow. A failure halfway rolls the whole batch back, so the
-/// library is never left half renamed.
-fn apply(request: &BatchRenameRequest) -> R<Value> {
+/// references follow. Failures include any errors encountered during rollback.
+fn apply(request: &FileNameRequest) -> R<Value> {
     let library_dir = library_dir(request)?;
-    let canonical_library = canonicalize_library_dir(&library_dir)?;
-    let policy = request
-        .collision_policy
-        .as_deref()
-        .unwrap_or("skip")
-        .to_owned();
-    let plan = build_plan(request, &library_dir)?;
+    OrganizerBatch::run(&library_dir, "Apply", |batch| {
+        apply_batch(request, &library_dir, batch)
+    })
+    .map_err(|error| {
+        if error.starts_with(CONTEXT) {
+            error
+        } else {
+            format!("{CONTEXT}: {error}")
+        }
+    })
+}
+
+fn apply_batch(
+    request: &FileNameRequest,
+    library_dir: &Path,
+    batch: &mut OrganizerBatch,
+) -> R<Value> {
+    let canonical_library = canonicalize_library_dir(library_dir)?;
+    let policy = request.collision_policy.as_deref().unwrap_or("skip");
+    let plan = build_plan(request, library_dir)?;
     if policy == "abort" && !plan.collisions().is_empty() {
         let first = plan.collisions()[0];
         return Err(format!(
-            "{CONTEXT}: {} already exists, and the collision policy is abort; nothing was renamed",
-            first.target_path.display()
+            "{}. The collision policy is abort. Nothing was renamed.",
+            first.reason.as_deref().unwrap_or("File name collision")
         ));
     }
     let ready: Vec<PlanEntry> = plan.ready().cloned().collect();
     if ready.is_empty() {
-        let mut report = plan_report(&plan, &library_dir, request, true);
+        let mut report = plan_report(&plan, library_dir, request, true);
         report["applied"] = json!(0);
         report["undo_available"] = json!(false);
         return Ok(report);
@@ -399,40 +432,29 @@ fn apply(request: &BatchRenameRequest) -> R<Value> {
     // Re-verify every source and target stays inside the selected library
     // before mutating disk.
     for entry in &ready {
-        ensure_within_library(&entry.item.path, &library_dir, &canonical_library)?;
-        ensure_target_within_library(&entry.target_path, &library_dir, &canonical_library)?;
+        ensure_within_library(&entry.item.path, library_dir, &canonical_library)?;
+        ensure_target_within_library(&entry.target_path, library_dir, &canonical_library)?;
         for (from, to) in &entry.companions {
-            ensure_within_library(from, &library_dir, &canonical_library)?;
-            ensure_target_within_library(to, &library_dir, &canonical_library)?;
+            ensure_within_library(from, library_dir, &canonical_library)?;
+            ensure_target_within_library(to, library_dir, &canonical_library)?;
         }
     }
 
     let mut journal_entries: Vec<Value> = Vec::with_capacity(ready.len());
-    let mut rollback = BatchRollback::default();
+    let catalog_path = catalog_path(request);
+    let mut renames = HashMap::new();
     for entry in &ready {
-        // The media moves first, then the sidecars that travel with it, then
-        // the manifest that names it.
-        if let Err(error) = fs::rename(&entry.item.path, &entry.target_path) {
-            rollback.rollback();
-            return Err(format!("{CONTEXT}: {error}"));
-        }
-        rollback.record_move(entry.item.path.clone(), entry.target_path.clone());
+        batch.move_file(&entry.item.path, &entry.target_path)?;
+        renames.insert(
+            entry.item.path.display().to_string(),
+            entry.target_path.display().to_string(),
+        );
         for (from, to) in &entry.companions {
-            if let Err(error) = fs::rename(from, to) {
-                rollback.rollback();
-                return Err(format!("{CONTEXT}: {error}"));
-            }
-            rollback.record_move(from.clone(), to.clone());
+            batch.move_file(from, to)?;
         }
         for (manifest_path, from_path, to_path) in &entry.manifest_edits {
-            if let Err(error) = rollback.snapshot_file(manifest_path) {
-                rollback.rollback();
-                return Err(error);
-            }
-            if let Err(error) = rewrite_manifest(manifest_path, from_path, to_path) {
-                rollback.rollback();
-                return Err(format!("{CONTEXT}: {error}"));
-            }
+            batch.snapshot_file(manifest_path)?;
+            rewrite_manifest(manifest_path, from_path, to_path)?;
         }
         journal_entries.push(json!({
             "from": entry.item.file_name,
@@ -440,6 +462,7 @@ fn apply(request: &BatchRenameRequest) -> R<Value> {
             "from_path": entry.item.path.display().to_string(),
             "to_path": entry.target_path.display().to_string(),
             "size_bytes": entry.item.size_bytes,
+            "catalog_path": catalog_path,
             "companions": entry.companions.iter().map(|(from, to)| json!({
                 "from_path": from.display().to_string(),
                 "to_path": to.display().to_string(),
@@ -452,34 +475,16 @@ fn apply(request: &BatchRenameRequest) -> R<Value> {
         }));
     }
 
-    let catalog_path = catalog_path(request);
-    let catalog = match update_catalog(&catalog_path, &ready, &mut rollback) {
-        Ok(updated) => updated,
-        Err(error) => {
-            rollback.rollback();
-            return Err(format!("{CONTEXT}: {error}"));
-        }
-    };
-    let queued = match update_queued_references(&ready, &mut rollback) {
-        Ok(updated) => updated,
-        Err(error) => {
-            rollback.rollback();
-            return Err(format!("{CONTEXT}: {error}"));
-        }
-    };
-    if let Err(error) =
-        crate::library::organizer_append_journal_batch(&library_dir, &journal_entries)
-    {
-        rollback.rollback();
-        return Err(format!("{CONTEXT}: {error}"));
-    }
-    let mut report = plan_report(&plan, &library_dir, request, true);
+    let catalog = update_catalog(&catalog_path, &ready, batch)?;
+    let queued = update_queued_references(&renames, batch)?;
+    batch.append_journal(&journal_entries)?;
+    let mut report = plan_report(&plan, library_dir, request, true);
     report["applied"] = json!(ready.len());
     report["catalog_path"] = json!(catalog_path.display().to_string());
     report["catalog_entries_updated"] = json!(catalog);
     report["queued_references_updated"] = json!(queued);
     report["undo_available"] = json!(true);
-    report["journal_path"] = json!(crate::library::organizer_journal_file(&library_dir)
+    report["journal_path"] = json!(crate::library::organizer_journal_file(library_dir)
         .display()
         .to_string());
     Ok(report)
@@ -489,19 +494,22 @@ fn apply(request: &BatchRenameRequest) -> R<Value> {
 ///
 /// The undo journal of the library holds every applied batch, so one undo
 /// serves the library whatever wrote the batch.
-fn undo(request: &BatchRenameRequest) -> R<Value> {
+fn undo(request: &FileNameRequest) -> R<Value> {
     let library_dir = library_dir(request)?;
-    let catalog_path = catalog_path(request);
-    let mut report = crate::library::organizer_undo_dir(
-        &library_dir,
-        Some(catalog_path.as_path()),
-    )?;
+    let catalog_path = request
+        .catalog_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
+    let mut report = crate::library::organizer_undo_dir(&library_dir, catalog_path)
+        .map_err(|error| format!("{CONTEXT}: {error}"))?;
     report["operation"] = json!(CONTEXT);
     Ok(report)
 }
 
 /// Build the plan for the selected items.
-fn build_plan(request: &BatchRenameRequest, library_dir: &Path) -> R<Plan> {
+fn build_plan(request: &FileNameRequest, library_dir: &Path) -> R<Plan> {
     let selection = request.items.clone().unwrap_or_default();
     if selection.is_empty() {
         return Err(format!(
@@ -543,130 +551,158 @@ fn build_plan(request: &BatchRenameRequest, library_dir: &Path) -> R<Plan> {
 
     let extensions = crate::library::configured_extensions();
     let mut plan = Plan::default();
-    // The names the batch has already claimed, so two items cannot be
-    // renamed to the same name.
-    let mut claimed: HashSet<PathBuf> = HashSet::new();
-    for (index, path) in paths.iter().enumerate() {
-        let sequence = sequence_start.saturating_add(index as u64);
-        let item = read_item(path, library_dir, Some(sequence))?;
-        let extension = item.extension.clone();
-        let stem = item.stem.clone();
-        let rendered = render_template(&template, &item.values)?;
-        let sanitized = sanitize_name(&rendered);
-        let mut target_stem = sanitized.clone();
-        let mut target_name = with_extension(&target_stem, &extension);
-        let mut target_path = path.with_file_name(&target_name);
-        let mut status = PlanStatus::Ready;
-        let mut reason: Option<String> = None;
-
-        if let Err(problem) = validate_name(&sanitized).and_then(|_| validate_name(&target_name)) {
-            status = PlanStatus::Invalid;
-            reason = Some(problem);
-        } else if sanitized == stem {
-            status = PlanStatus::Unchanged;
-            reason = Some("the template gives the item the name it already has".to_owned());
+    let mut claimed = HashSet::new();
+    let mut sidecar_sources = HashSet::new();
+    for item in read_items(
+        &paths,
+        library_dir,
+        sequence_start,
+        request.metadata_read_bytes,
+    )? {
+        let stem = sanitize_name(&render_template(&template, &item.values)?);
+        let target_name = with_extension(&stem, &item.extension);
+        let mut entry = PlanEntry {
+            target_path: item.path.with_file_name(&target_name),
+            target_name,
+            item,
+            status: PlanStatus::Ready,
+            reason: None,
+            companions: Vec::new(),
+            manifest_edits: Vec::new(),
+        };
+        if let Err(problem) = validate_name(&stem).and_then(|_| validate_name(&entry.target_name)) {
+            entry.status = PlanStatus::Invalid;
+            entry.reason = Some(problem);
+        } else if stem == entry.item.stem {
+            entry.status = PlanStatus::Unchanged;
+            entry.reason = Some("the template gives the item the name it already has".to_owned());
         } else {
-            // A name that is taken on disk, or that another item of this
-            // batch has already claimed, is a collision.
-            let mut taken = target_path.exists() || claimed.contains(&target_path);
-            if taken && policy == "suffix" {
-                if let Some(parent) = path.parent() {
-                    if let Some((candidate, candidate_name, candidate_path)) =
-                        next_free_suffix(parent, &sanitized, &extension, &claimed)
-                    {
-                        target_stem = candidate;
-                        target_name = candidate_name;
-                        target_path = candidate_path;
-                        taken = false;
+            let path = &entry.item.path;
+            let sources = companions_of(path, &extensions, &paths)?;
+            let parent = canonicalize_library_dir(path.parent().unwrap_or(library_dir))?;
+            let mut group = vec![entry.item.extension.as_str()];
+            for (source, extension) in &sources {
+                let canonical = ensure_within_library(source, library_dir, &canonical_library)?;
+                if sidecar_sources.contains(&canonical) {
+                    entry.status = PlanStatus::Collision;
+                    entry.reason = Some(format!(
+                        "{} already belongs to another item",
+                        source.display()
+                    ));
+                    break;
+                }
+                if group.contains(&extension.as_str()) {
+                    entry.status = PlanStatus::Collision;
+                    entry.reason = Some(format!("Two files would share the extension {extension}"));
+                    break;
+                }
+                group.push(extension);
+            }
+            if entry.status == PlanStatus::Ready {
+                match available_stem(&parent, &stem, &group, &claimed, policy == "suffix")? {
+                    Destination::Invalid(problem) => {
+                        entry.status = PlanStatus::Invalid;
+                        entry.reason = Some(problem);
+                    }
+                    Destination::Collision(occupied) => {
+                        entry.status = PlanStatus::Collision;
+                        entry.reason = Some(format!("{} already exists", occupied.display()));
+                    }
+                    Destination::Available(stem) => {
+                        entry.target_name = with_extension(&stem, &entry.item.extension);
+                        entry.target_path = path.with_file_name(&entry.target_name);
+                        ensure_target_within_library(
+                            &entry.target_path,
+                            library_dir,
+                            &canonical_library,
+                        )?;
+                        claimed.insert(parent.join(&entry.target_name));
+                        for (source, extension) in sources {
+                            let name = with_extension(&stem, &extension);
+                            let target = path.with_file_name(&name);
+                            ensure_target_within_library(&target, library_dir, &canonical_library)?;
+                            sidecar_sources.insert(ensure_within_library(
+                                &source,
+                                library_dir,
+                                &canonical_library,
+                            )?);
+                            claimed.insert(parent.join(name));
+                            entry.companions.push((source, target));
+                        }
+                        if let Some((manifest, current)) = &entry.item.manifest {
+                            let updated = replace_file_name(current, &entry.target_name);
+                            entry
+                                .manifest_edits
+                                .push((manifest.clone(), current.clone(), updated));
+                        }
                     }
                 }
             }
-            if taken {
-                status = PlanStatus::Collision;
-                reason = Some(format!(
-                    "{} already exists",
-                    target_path.display()
-                ));
-            }
         }
-
-        if status == PlanStatus::Ready {
-            ensure_target_within_library(&target_path, library_dir, &canonical_library)?;
-        }
-
-        let mut companions = Vec::new();
-        let mut manifest_edits = Vec::new();
-        if status == PlanStatus::Ready {
-            let companions_for_item = companions_of(path, library_dir, &extensions, &paths)?;
-            for companion in companions_for_item {
-                let companion_name = with_extension(&target_stem, &companion.1);
-                if let Err(problem) = validate_name(&companion_name) {
-                    status = PlanStatus::Invalid;
-                    reason = Some(problem);
-                    companions.clear();
-                    break;
-                }
-                let companion_target = path.with_file_name(&companion_name);
-                ensure_within_library(&companion.0, library_dir, &canonical_library)?;
-                ensure_target_within_library(&companion_target, library_dir, &canonical_library)?;
-                if companion_target.exists() {
-                    status = PlanStatus::Collision;
-                    reason = Some(format!(
-                        "{} already exists",
-                        companion_target.display()
-                    ));
-                    companions.clear();
-                    break;
-                }
-                companions.push((companion.0.clone(), companion_target));
-            }
-        }
-        if status == PlanStatus::Ready {
-            manifest_edits = manifest_edits_for(path, library_dir, &target_name)?;
-        }
-        if status == PlanStatus::Ready {
-            claimed.insert(target_path.clone());
-        }
-        plan.entries.push(PlanEntry {
-            item,
-            target_name,
-            target_path,
-            status,
-            reason,
-            companions,
-            manifest_edits,
-        });
+        plan.entries.push(entry);
     }
     Ok(plan)
 }
 
-/// Pick the first free numbered variant `<stem> (<n>).<ext>` for a taken name.
-///
-/// Probing stops only when the candidate exceeds the filesystem file-name byte
-/// limit (`MAX_NAME_BYTES`) or `u64` is exhausted.
-fn next_free_suffix(
+#[derive(Debug, PartialEq)]
+enum Destination {
+    Available(String),
+    Collision(PathBuf),
+    Invalid(String),
+}
+
+/// Probe one common basename for all destinations, including names already
+/// reserved by earlier items. The first candidate has no numeric suffix.
+fn available_stem(
     parent: &Path,
-    sanitized: &str,
-    extension: &str,
+    original: &str,
+    extensions: &[&str],
     claimed: &HashSet<PathBuf>,
-) -> Option<(String, String, PathBuf)> {
-    let mut counter: u64 = 2;
+    suffix: bool,
+) -> R<Destination> {
+    let mut index = 1u64;
     loop {
-        let candidate = format!("{sanitized} ({counter})");
-        let candidate_name = with_extension(&candidate, extension);
-        if candidate_name.len() > MAX_NAME_BYTES {
-            return None;
+        let stem = if index == 1 {
+            original.to_owned()
+        } else {
+            format!("{original} ({index})")
+        };
+        let mut collision = None;
+        for extension in extensions {
+            let name = with_extension(&stem, extension);
+            if let Err(error) = validate_name(&name) {
+                return Ok(Destination::Invalid(error));
+            }
+            let target = parent.join(name);
+            if claimed.contains(&target) || occupied(&target)? {
+                collision = Some(target);
+                break;
+            }
         }
-        let candidate_path = parent.join(&candidate_name);
-        if !claimed.contains(&candidate_path) && !candidate_path.exists() {
-            return Some((candidate, candidate_name, candidate_path));
+        let Some(taken) = collision else {
+            return Ok(Destination::Available(stem));
+        };
+        if !suffix || index == u64::MAX {
+            return Ok(Destination::Collision(taken));
         }
-        counter = counter.checked_add(1)?;
+        index += 1;
+    }
+}
+
+/// A dangling link occupies a name. Only a missing entry is free.
+fn occupied(path: &Path) -> R<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "{CONTEXT}: cannot inspect {}: {error}",
+            path.display()
+        )),
     }
 }
 
 /// Report the plan.
-fn plan_report(plan: &Plan, library_dir: &Path, request: &BatchRenameRequest, applied: bool) -> Value {
+fn plan_report(plan: &Plan, library_dir: &Path, request: &FileNameRequest, applied: bool) -> Value {
     let entries: Vec<Value> = plan
         .entries
         .iter()
@@ -679,6 +715,7 @@ fn plan_report(plan: &Plan, library_dir: &Path, request: &BatchRenameRequest, ap
                 "status": entry.status.as_str(),
                 "reason": entry.reason,
                 "sequence": entry.item.values.get("sequence").cloned(),
+                "metadata_limited": request.metadata_read_bytes != 0 && request.metadata_read_bytes < entry.item.size_bytes,
                 "values": entry.item.values,
                 "companions": entry.companions.iter().map(|(from, to)| json!({
                     "from_path": from.display().to_string(),
@@ -702,7 +739,7 @@ fn plan_report(plan: &Plan, library_dir: &Path, request: &BatchRenameRequest, ap
 }
 
 /// The library folder the batch works on.
-fn library_dir(request: &BatchRenameRequest) -> R<PathBuf> {
+fn library_dir(request: &FileNameRequest) -> R<PathBuf> {
     let dir = request
         .library_dir
         .as_deref()
@@ -722,7 +759,7 @@ fn library_dir(request: &BatchRenameRequest) -> R<PathBuf> {
 }
 
 /// The library index the batch updates.
-fn catalog_path(request: &BatchRenameRequest) -> PathBuf {
+fn catalog_path(request: &FileNameRequest) -> PathBuf {
     request
         .catalog_path
         .as_deref()
@@ -753,11 +790,7 @@ fn has_parent_component(raw: &str) -> bool {
 
 /// Verify an existing file path has no parent components and canonicalizes
 /// inside the selected library folder.
-fn ensure_within_library(
-    path: &Path,
-    library_dir: &Path,
-    canonical_library: &Path,
-) -> R<PathBuf> {
+fn ensure_within_library(path: &Path, library_dir: &Path, canonical_library: &Path) -> R<PathBuf> {
     if path
         .components()
         .any(|component| matches!(component, std::path::Component::ParentDir))
@@ -859,7 +892,13 @@ fn resolve_selection(
     } else {
         library_dir.join(candidate)
     };
-    if !path.is_file() {
+    let metadata = fs::metadata(&path).map_err(|error| {
+        format!(
+            "{CONTEXT}: the selected item is not a file: {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
         return Err(format!(
             "{CONTEXT}: the selected item is not a file: {}",
             path.display()
@@ -869,8 +908,40 @@ fn resolve_selection(
     Ok((path, canonical_path))
 }
 
+/// Resolve every sequence number before starting any metadata work. The
+/// scheduler preserves input order for collision handling and reporting.
+fn read_items(
+    paths: &[PathBuf],
+    library_dir: &Path,
+    first: u64,
+    metadata_read_bytes: u64,
+) -> R<Vec<Item>> {
+    let selection = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let sequence = first.checked_add(index as u64).ok_or_else(|| {
+                format!(
+                    "{CONTEXT}: sequence overflow for {} items starting at {first}",
+                    paths.len()
+                )
+            })?;
+            Ok((path, sequence))
+        })
+        .collect::<R<Vec<_>>>()?;
+    let topology = crate::media_pipeline::active_topology(false);
+    let (items, _) = crate::media_pipeline::compute::parallel_map_scheduled(
+        &topology,
+        CONTEXT,
+        0,
+        &selection,
+        |&(path, sequence)| read_item(path, library_dir, sequence, metadata_read_bytes),
+    );
+    items.into_iter().collect()
+}
+
 /// Read one library item and the values its name template can draw on.
-fn read_item(path: &Path, library_dir: &Path, sequence: Option<u64>) -> R<Item> {
+fn read_item(path: &Path, library_dir: &Path, sequence: u64, metadata_read_bytes: u64) -> R<Item> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -886,15 +957,26 @@ fn read_item(path: &Path, library_dir: &Path, sequence: Option<u64>) -> R<Item> 
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
         .to_owned();
-    let size_bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let metadata = fs::metadata(path).map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read metadata for {}: {error}",
+            path.display()
+        )
+    })?;
+    let size_bytes = metadata.len();
     let relative = path
         .strip_prefix(library_dir)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| file_name.clone());
 
     let tags = crate::media_organizer::auto_tag(path);
-    let embedded = embedded_tags(path);
-    let manifest = manifest_naming(path, library_dir);
+    let embedded = embedded_tags(path, size_bytes, metadata_read_bytes).map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read tags for {}: {error}",
+            path.display()
+        )
+    })?;
+    let manifest = manifest_naming(path, library_dir)?;
     let segment = manifest
         .as_ref()
         .and_then(|(_, manifest)| manifest.segment_for_file(&file_name));
@@ -930,7 +1012,11 @@ fn read_item(path: &Path, library_dir: &Path, sequence: Option<u64>) -> R<Item> 
         .unwrap_or_default();
     let track = segment
         .and_then(|segment| segment.track_number.map(u32::from))
-        .or_else(|| embedded.as_ref().and_then(|tags| tags.track_number.map(u32::from)))
+        .or_else(|| {
+            embedded
+                .as_ref()
+                .and_then(|tags| tags.track_number.map(u32::from))
+        })
         .or(tags.track);
     let year = embedded
         .as_ref()
@@ -946,11 +1032,14 @@ fn read_item(path: &Path, library_dir: &Path, sequence: Option<u64>) -> R<Item> 
     values.insert("episode".to_owned(), number_text(tags.episode));
     values.insert("track".to_owned(), number_text(track));
     values.insert("year".to_owned(), number_text(year));
-    values.insert("capture_date".to_owned(), capture_date(path));
-    values.insert(
-        "sequence".to_owned(),
-        sequence.map(|value| value.to_string()).unwrap_or_default(),
-    );
+    let modified = metadata.modified().map_err(|error| {
+        format!(
+            "{CONTEXT}: cannot read modification time for {}: {error}",
+            path.display()
+        )
+    })?;
+    values.insert("capture_date".to_owned(), capture_date(modified));
+    values.insert("sequence".to_owned(), sequence.to_string());
     values.insert("original_stem".to_owned(), stem.clone());
 
     Ok(Item {
@@ -960,6 +1049,9 @@ fn read_item(path: &Path, library_dir: &Path, sequence: Option<u64>) -> R<Item> 
         stem,
         extension,
         size_bytes,
+        manifest: manifest
+            .as_ref()
+            .and_then(|(path, _)| Some((path.clone(), segment?.path.clone()?))),
         values,
     })
 }
@@ -970,10 +1062,7 @@ fn number_text(value: Option<u32>) -> String {
 }
 
 /// The day the file was written, which is the day the capture recorded it.
-fn capture_date(path: &Path) -> String {
-    let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
-        return String::new();
-    };
+fn capture_date(modified: std::time::SystemTime) -> String {
     let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) else {
         return String::new();
     };
@@ -982,100 +1071,95 @@ fn capture_date(path: &Path) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The tags the file itself carries.
-fn embedded_tags(path: &Path) -> Option<crate::audio_track_splitter::tags::TrackTags> {
-    use std::io::Read;
-    let mut file = fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 512 * 1024];
-    let read = file.read(&mut head).ok()?;
-    head.truncate(read);
-    let format = crate::audio_track_splitter::stream::detect_format(&head)?;
-    Some(crate::audio_track_splitter::tags::read_input_tags(
-        format, &head,
-    ))
+/// With no prefix limit, follow container offsets and skip media payloads.
+/// An explicit shorter range restricts the tag parser to those bytes.
+fn embedded_tags(path: &Path, size: u64, limit: u64) -> R<Option<TrackTags>> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let length = if limit == 0 { size } else { size.min(limit) };
+    let mut header = [0u8; 12];
+    let header = &mut header[..length.min(12) as usize];
+    file.read_exact(header).map_err(|error| error.to_string())?;
+    let Some(format) = detect_format(header) else {
+        return Ok(None);
+    };
+    if format == InputFormat::Wav {
+        return Ok(None);
+    }
+    if length == size {
+        return crate::music_video_rip::identify::read_container_tags(path, format).map(Some);
+    }
+    let bytes = usize::try_from(length).map_err(|_| "Metadata range exceeds addressable memory")?;
+    let mut prefix = crate::memory_budget::AccountedVec::new(
+        CONTEXT,
+        crate::memory_budget::shared_mode().is_yolo(),
+    );
+    prefix.resize_filled(bytes, 0u8, "capture metadata range")?;
+    prefix[..header.len()].copy_from_slice(header);
+    file.read_exact(&mut prefix[header.len()..])
+        .map_err(|error| error.to_string())?;
+    Ok(Some(read_input_tags(format, &prefix)))
 }
 
-/// The capture manifest that names the file, and the manifest itself.
-fn manifest_naming(path: &Path, library_dir: &Path) -> Option<(PathBuf, CaptureManifest)> {
-    let file_name = path.file_name().and_then(|name| name.to_str())?;
-    let mut candidates = Vec::new();
-    if let Some(parent) = path.parent() {
-        candidates.push(parent.join(MANIFEST_NAME));
-    }
-    candidates.push(library_dir.join(MANIFEST_NAME));
-    for candidate in candidates {
-        if !candidate.is_file() {
+/// Missing manifests are optional. An existing, unreadable manifest must
+/// never be skipped when a batch would leave its paths stale.
+fn manifest_naming(path: &Path, library_dir: &Path) -> R<Option<(PathBuf, CaptureManifest)>> {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let parent = path.parent().filter(|parent| *parent != library_dir);
+    for dir in parent.into_iter().chain([library_dir]) {
+        let candidate = dir.join(MANIFEST_NAME);
+        if !occupied(&candidate)? {
             continue;
         }
-        let Ok(manifest) = CaptureManifest::read(&candidate) else {
-            continue;
-        };
+        let manifest =
+            CaptureManifest::read(&candidate).map_err(|error| format!("{CONTEXT}: {error}"))?;
         if manifest.segment_for_file(file_name).is_some() {
-            return Some((candidate, manifest));
+            return Ok(Some((candidate, manifest)));
         }
     }
-    None
-}
-
-/// The capture manifest entries that name the file, and the paths they
-/// would carry under the new name.
-fn manifest_edits_for(
-    path: &Path,
-    library_dir: &Path,
-    target_name: &str,
-) -> R<Vec<(PathBuf, String, String)>> {
-    let Some((manifest_path, manifest)) = manifest_naming(path, library_dir) else {
-        return Ok(Vec::new());
-    };
-    let Some(segment) = manifest.segment_for_file(
-        path.file_name().and_then(|name| name.to_str()).unwrap_or(""),
-    ) else {
-        return Ok(Vec::new());
-    };
-    let Some(current) = segment.path.clone() else {
-        return Ok(Vec::new());
-    };
-    let updated = replace_file_name(&current, target_name);
-    if updated == current {
-        return Ok(Vec::new());
-    }
-    Ok(vec![(manifest_path, current, updated)])
+    Ok(None)
 }
 
 /// The path a manifest entry would carry when the file it names is renamed.
 fn replace_file_name(path: &str, file_name: &str) -> String {
-    let separator = path
-        .rfind(['/', '\\'])
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    let separator = path.rfind(['/', '\\']).map(|index| index + 1).unwrap_or(0);
     let mut updated = path[..separator].to_owned();
     updated.push_str(file_name);
     updated
 }
 
 /// Rewrite one capture manifest entry to name the new path.
-fn rewrite_manifest(manifest_path: &Path, from_path: &str, to_path: &str) -> R<()> {
+pub(crate) fn rewrite_manifest(manifest_path: &Path, from_path: &str, to_path: &str) -> R<()> {
     let mut manifest = CaptureManifest::read(manifest_path)?;
     for segment in manifest.segments.iter_mut() {
         if segment.path.as_deref() == Some(from_path) {
             segment.path = Some(to_path.to_owned());
         }
     }
-    CaptureManifest::write(manifest_path, &manifest)
+    let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
+    crate::queue::save(manifest_path, &text).map_err(|error| {
+        format!(
+            "Cannot update manifest {}: {error}",
+            manifest_path.display()
+        )
+    })
 }
 
 /// The sidecars that travel with the item: the files beside it that carry
 /// its name and are not media of their own.
 fn companions_of(
     path: &Path,
-    _library_dir: &Path,
     extensions: &[String],
     selection: &[PathBuf],
 ) -> R<Vec<(PathBuf, String)>> {
     let Some(parent) = path.parent() else {
         return Ok(Vec::new());
     };
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
     let extension = path.extension().and_then(|extension| extension.to_str());
     let entries = fs::read_dir(parent).map_err(|error| {
         format!(
@@ -1092,17 +1176,28 @@ fn companions_of(
             )
         })?;
         let candidate = entry.path();
-        if candidate == path || !candidate.is_file() {
+        if candidate == path {
             continue;
         }
         if selection.contains(&candidate) {
             continue;
         }
-        let candidate_stem = candidate.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+        let candidate_stem = candidate
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
         if candidate_stem != stem {
             continue;
         }
-        let Some(candidate_extension) = candidate.extension().and_then(|extension| extension.to_str())
+        let metadata = fs::metadata(&candidate).map_err(|error| {
+            format!("{CONTEXT}: cannot inspect {}: {error}", candidate.display())
+        })?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(candidate_extension) = candidate
+            .extension()
+            .and_then(|extension| extension.to_str())
         else {
             continue;
         };
@@ -1201,7 +1296,11 @@ fn render_placeholder(spec: &str, values: &BTreeMap<String, String>) -> R<String
 fn sanitize_name(text: &str) -> String {
     let mut replaced = String::with_capacity(text.len());
     for character in text.chars() {
-        if character.is_control() || matches!(character, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        if character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
         {
             replaced.push(' ');
         } else {
@@ -1292,62 +1391,27 @@ fn collect_media(dir: &Path, extensions: &[String], files: &mut Vec<PathBuf>) ->
         let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
             continue;
         };
-        if extensions
-            .iter()
-            .any(|known| known.trim_start_matches('.').eq_ignore_ascii_case(extension))
-        {
+        if extensions.iter().any(|known| {
+            known
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(extension)
+        }) {
             files.push(path);
         }
     }
     Ok(())
 }
 
-/// Captures every file move and connected-state rewrite performed by one
-/// batch apply so a failure at any later step restores disk state completely.
-#[derive(Default)]
-struct BatchRollback {
-    moved_paths: Vec<(PathBuf, PathBuf)>,
-    saved_files: Vec<(PathBuf, Vec<u8>)>,
-    snapshotted: HashSet<PathBuf>,
-}
-
-impl BatchRollback {
-    fn snapshot_file(&mut self, path: &Path) -> R<()> {
-        if self.snapshotted.contains(path) {
-            return Ok(());
-        }
-        let bytes = fs::read(path).map_err(|error| {
-            format!(
-                "{CONTEXT}: cannot read {} before updating it: {error}",
-                path.display()
-            )
-        })?;
-        self.snapshotted.insert(path.to_path_buf());
-        self.saved_files.push((path.to_path_buf(), bytes));
-        Ok(())
-    }
-
-    fn record_move(&mut self, from: PathBuf, to: PathBuf) {
-        self.moved_paths.push((from, to));
-    }
-
-    fn rollback(&self) {
-        for (path, bytes) in self.saved_files.iter().rev() {
-            let _ = fs::write(path, bytes);
-        }
-        for (from, to) in self.moved_paths.iter().rev() {
-            let _ = fs::rename(to, from);
-        }
-    }
-}
-
 /// Bring the library index in line with the names that changed.
 fn update_catalog(
     catalog_path: &Path,
     ready: &[PlanEntry],
-    rollback: &mut BatchRollback,
+    batch: &mut OrganizerBatch,
 ) -> R<usize> {
-    if !catalog_path.exists() {
+    if !catalog_path
+        .try_exists()
+        .map_err(|error| format!("Cannot inspect {}: {error}", catalog_path.display()))?
+    {
         return Ok(0);
     }
     if !catalog_path.is_file() {
@@ -1374,7 +1438,7 @@ fn update_catalog(
         updated += 1;
     }
     if updated > 0 {
-        rollback.snapshot_file(catalog_path)?;
+        batch.snapshot_file(catalog_path)?;
         catalog.save(catalog_path)?;
     }
     Ok(updated)
@@ -1385,27 +1449,22 @@ fn update_catalog(
 /// A queue job holds the files it is working on. When one of them is
 /// renamed, the job has to name the new file, or the job goes on working
 /// on a path that is no longer there.
-fn update_queued_references(ready: &[PlanEntry], rollback: &mut BatchRollback) -> R<usize> {
-    let mut renames: HashMap<String, String> = HashMap::new();
-    for entry in ready {
-        renames.insert(
-            entry.item.path.display().to_string(),
-            entry.target_path.display().to_string(),
-        );
-    }
+pub(crate) fn update_queued_references(
+    renames: &HashMap<String, String>,
+    batch: &mut OrganizerBatch,
+) -> R<usize> {
     if renames.is_empty() {
         return Ok(0);
     }
     let cache = crate::queue::home().join("cache");
-    if !cache.exists() {
+    if !cache
+        .try_exists()
+        .map_err(|error| format!("Cannot inspect {}: {error}", cache.display()))?
+    {
         return Ok(0);
     }
-    let entries = fs::read_dir(&cache).map_err(|error| {
-        format!(
-            "cannot read queue cache {}: {error}",
-            cache.display()
-        )
-    })?;
+    let entries = fs::read_dir(&cache)
+        .map_err(|error| format!("cannot read queue cache {}: {error}", cache.display()))?;
     let mut updated = 0;
     for entry in entries {
         let entry = entry.map_err(|error| {
@@ -1414,13 +1473,15 @@ fn update_queued_references(ready: &[PlanEntry], rollback: &mut BatchRollback) -
                 cache.display()
             )
         })?;
-        let job = entry.path().join("job");
-        if !job.is_file() {
+        if !entry.path().is_dir() {
             continue;
         }
-        let text = fs::read_to_string(&job).map_err(|error| {
-            format!("cannot read queued job {}: {error}", job.display())
-        })?;
+        let job = entry.path().join("job");
+        if !occupied(&job)? {
+            continue;
+        }
+        let text = fs::read_to_string(&job)
+            .map_err(|error| format!("cannot read queued job {}: {error}", job.display()))?;
         let mut lines: Vec<String> = text.lines().map(|line| line.to_owned()).collect();
         let mut changed = false;
         // The source, the ready file and the saved file are the three lines
@@ -1435,12 +1496,11 @@ fn update_queued_references(ready: &[PlanEntry], rollback: &mut BatchRollback) -
             }
         }
         if changed {
-            rollback.snapshot_file(&job)?;
+            batch.snapshot_file(&job)?;
             let mut body = lines.join("\n");
             body.push('\n');
-            fs::write(&job, body).map_err(|error| {
-                format!("cannot update queued job {}: {error}", job.display())
-            })?;
+            crate::queue::save(&job, &body)
+                .map_err(|error| format!("cannot update queued job {}: {error}", job.display()))?;
             updated += 1;
         }
     }
@@ -1484,9 +1544,11 @@ mod tests {
 
     #[test]
     fn a_width_only_shapes_a_number() {
-        let rendered = render_template("{season:02}", &values(&[("season", "4")])).expect("renders");
+        let rendered =
+            render_template("{season:02}", &values(&[("season", "4")])).expect("renders");
         assert_eq!(rendered, "04");
-        let rendered = render_template("{title:02}", &values(&[("title", "Aria")])).expect("renders");
+        let rendered =
+            render_template("{title:02}", &values(&[("title", "Aria")])).expect("renders");
         assert_eq!(rendered, "Aria");
     }
 
@@ -1523,13 +1585,19 @@ mod tests {
             replace_file_name("Radio/01 - Aria.mp3", "001 - Aria.mp3"),
             "Radio/001 - Aria.mp3"
         );
-        assert_eq!(replace_file_name("Aria.mp3", "001 - Aria.mp3"), "001 - Aria.mp3");
+        assert_eq!(
+            replace_file_name("Aria.mp3", "001 - Aria.mp3"),
+            "001 - Aria.mp3"
+        );
     }
 
     #[test]
     fn the_status_names_what_the_operation_can_do() {
         let report = status_report();
-        assert!(report["actions"].as_array().expect("actions").contains(&json!("preview")));
+        assert!(report["actions"]
+            .as_array()
+            .expect("actions")
+            .contains(&json!("preview")));
         assert!(report["placeholders"]
             .as_array()
             .expect("placeholders")
@@ -1542,7 +1610,7 @@ mod tests {
 
     #[test]
     fn a_collision_policy_outside_the_vocabulary_is_refused() {
-        let request = BatchRenameRequest {
+        let request = FileNameRequest {
             collision_policy: Some("clobber".to_owned()),
             ..Default::default()
         };
@@ -1562,7 +1630,11 @@ mod tests {
         values.insert("name_template".to_owned(), json!("{title}"));
         values.insert("sequence_start".to_owned(), json!(10));
         values.insert("collision_policy".to_owned(), json!("suffix"));
+        values.insert("metadata_read_bytes".to_owned(), json!(u64::MAX));
         assert!(validate_defaults(&values).is_ok());
+        for bad in [json!(-1), json!(1.5), json!(null), json!("123")] {
+            assert!(validate_default_field("metadata_read_bytes", bad).is_err());
+        }
     }
 
     #[test]
@@ -1576,7 +1648,7 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("test-scratch")
-            .join("capture-batch-rename")
+            .join("capture-file-names")
             .join(format!(
                 "unit-{}-{}",
                 std::process::id(),
@@ -1591,9 +1663,111 @@ mod tests {
     }
 
     #[test]
+    fn failed_metadata_reads_are_distinct_from_empty_files() {
+        let dir = library_with_one_item();
+        let path = dir.join("missing.wav");
+        let error = read_item(&path, &dir, 1, 0).unwrap_err();
+        assert!(
+            error.contains(CONTEXT) && error.contains("missing.wav"),
+            "{error}"
+        );
+        fs::write(&path, []).unwrap();
+        assert_eq!(read_item(&path, &dir, 1, 0).unwrap().size_bytes, 0);
+        fs::write(dir.join(MANIFEST_NAME), b"{").unwrap();
+        let error = read_item(&path, &dir, 1, 0).unwrap_err();
+        assert!(error.contains(MANIFEST_NAME), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn destination_and_rollback_conflicts_preserve_new_files_and_report_every_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("file-names");
+        let dir = library_with_one_item();
+        let source = dir.join("01 - Quiet Town.wav");
+        let destination = dir.join("Field.wav");
+        let cue = source.with_extension("cue");
+        let target_cue = destination.with_extension("cue");
+        let record = dir.join("job");
+        fs::write(&cue, b"original cue").unwrap();
+        fs::write(&record, b"original job").unwrap();
+        let error = OrganizerBatch::run(&dir, "Apply", |batch| {
+            batch.move_file(&source, &destination)?;
+            batch.snapshot_file(&record)?;
+            // A writer outside the organizer has taken the next destination
+            // and the original media path, and the record is no longer writable.
+            fs::write(&target_cue, b"new cue").unwrap();
+            fs::write(&source, b"new recording").unwrap();
+            fs::remove_file(&record).unwrap();
+            fs::create_dir(&record).unwrap();
+            batch.move_file(&cue, &target_cue)
+        })
+        .unwrap_err();
+        for expected in ["Field.cue", "Rollback failed", "job", "01 - Quiet Town.wav"] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"new recording");
+        assert_eq!(fs::read(&destination).unwrap(), b"RIFF");
+        assert_eq!(fs::read(&cue).unwrap(), b"original cue");
+        assert_eq!(fs::read(&target_cue).unwrap(), b"new cue");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn organizer_lock_excludes_apply_and_undo_before_any_changes() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("file-names-lock");
+        let dir = library_with_one_item();
+        let request = FileNameRequest {
+            library_dir: Some(dir.display().to_string()),
+            items: Some(vec!["01 - Quiet Town.wav".into()]),
+            name_template: Some("Field".into()),
+            ..Default::default()
+        };
+        OrganizerBatch::run(&dir, "Apply", |_| {
+            assert!(apply(&request).unwrap_err().contains("busy"));
+            assert!(undo(&request).unwrap_err().contains("busy"));
+            assert_eq!(preview(&request)?["ready"], 1);
+            assert!(dir.join("01 - Quiet Town.wav").is_file());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(apply(&request).unwrap()["applied"], 1);
+        assert_eq!(undo(&request).unwrap()["undone"], true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_claims_participate_in_suffix_skip_and_abort_planning() {
+        let dir = library_with_one_item();
+        for name in ["01 - Quiet Town.cue", "Other.cue", "Other.mp3"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        let mut request = FileNameRequest {
+            library_dir: Some(dir.display().to_string()),
+            items: Some(vec!["01 - Quiet Town.wav".into(), "Other.mp3".into()]),
+            name_template: Some("Field".into()),
+            ..Default::default()
+        };
+        for policy in ["skip", "abort", "suffix"] {
+            request.collision_policy = Some(policy.into());
+            let plan = build_plan(&request, &dir).unwrap();
+            let second = &plan.entries[1];
+            if policy == "suffix" {
+                assert_eq!(second.target_name, "Field (2).mp3");
+                assert_eq!(second.companions[0].1, dir.join("Field (2).cue"));
+            } else {
+                assert_eq!(second.status, PlanStatus::Collision);
+                assert!(second.reason.as_ref().unwrap().contains("Field.cue"));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_suffix_policy_only_touches_a_name_that_is_taken() {
         let dir = library_with_one_item();
-        let request = BatchRenameRequest {
+        let request = FileNameRequest {
             library_dir: Some(dir.display().to_string()),
             items: Some(vec!["01 - Quiet Town.wav".to_owned()]),
             name_template: Some("{sequence:03} - {title}".to_owned()),
@@ -1620,7 +1794,7 @@ mod tests {
     fn the_skip_policy_refuses_a_name_that_is_taken() {
         let dir = library_with_one_item();
         fs::write(dir.join("001 - Quiet Town.wav"), b"RIFF").expect("the name is taken");
-        let request = BatchRenameRequest {
+        let request = FileNameRequest {
             library_dir: Some(dir.display().to_string()),
             items: Some(vec!["01 - Quiet Town.wav".to_owned()]),
             name_template: Some("{sequence:03} - {title}".to_owned()),
@@ -1660,7 +1834,7 @@ mod tests {
             "sub/../01 - Quiet Town.wav".to_owned(),
             absolute_with_parent,
         ] {
-            let request = BatchRenameRequest {
+            let request = FileNameRequest {
                 library_dir: Some(library.display().to_string()),
                 items: Some(vec![bad_item.clone()]),
                 name_template: Some("{sequence:03} - {title}".to_owned()),
@@ -1702,11 +1876,8 @@ mod tests {
         .expect("width 7 renders cleanly");
         assert_eq!(rendered, "0000007 - Quiet Town");
 
-        let rendered_12 = render_template(
-            "{sequence:012}",
-            &values(&[("sequence", "42")]),
-        )
-        .expect("width 12 renders cleanly");
+        let rendered_12 = render_template("{sequence:012}", &values(&[("sequence", "42")]))
+            .expect("width 12 renders cleanly");
         assert_eq!(rendered_12, "000000000042");
     }
 
@@ -1717,11 +1888,13 @@ mod tests {
         for counter in 2u64..=10_005 {
             claimed.insert(dir.join(format!("001 - Quiet Town ({counter}).wav")));
         }
-        let (stem, name, path) = next_free_suffix(&dir, "001 - Quiet Town", "wav", &claimed)
+        claimed.insert(dir.join("001 - Quiet Town.wav"));
+        let destination = available_stem(&dir, "001 - Quiet Town", &["wav"], &claimed, true)
             .expect("a free suffix past 9999 is found");
-        assert_eq!(stem, "001 - Quiet Town (10006)");
-        assert_eq!(name, "001 - Quiet Town (10006).wav");
-        assert_eq!(path, dir.join("001 - Quiet Town (10006).wav"));
+        assert_eq!(
+            destination,
+            Destination::Available("001 - Quiet Town (10006)".into())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1735,12 +1908,18 @@ mod tests {
         let missing = dir.join("does-not-exist");
         let missing_err = collect_media(&missing, &extensions, &mut files)
             .expect_err("a missing directory must return an error");
-        assert!(missing_err.contains("cannot read library directory"), "{missing_err}");
+        assert!(
+            missing_err.contains("cannot read library directory"),
+            "{missing_err}"
+        );
 
         let regular_file = dir.join("01 - Quiet Town.wav");
         let file_err = collect_media(&regular_file, &extensions, &mut files)
             .expect_err("a non-directory path must return an error");
-        assert!(file_err.contains("cannot read library directory"), "{file_err}");
+        assert!(
+            file_err.contains("cannot read library directory"),
+            "{file_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

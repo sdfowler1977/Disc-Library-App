@@ -2423,11 +2423,11 @@ fn format_dds_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
-/// Turn a capture batch rename result into the lines the operations page
+/// Turn the capture file names result into the lines the operations page
 /// shows. The preview names every item and the name it would carry, so the
 /// old name and the new one can be read side by side before the batch is
 /// applied.
-fn format_capture_batch_rename_lines(response: &OperationValue) -> Vec<String> {
+fn format_capture_file_names_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("");
     let joined = |value: &OperationValue| -> String {
@@ -2444,7 +2444,7 @@ fn format_capture_batch_rename_lines(response: &OperationValue) -> Vec<String> {
     };
     match action {
         "status" => {
-            push_wrapped(&mut lines, "Capture batch rename ready".to_owned());
+            push_wrapped(&mut lines, "Capture file names".to_owned());
             push_wrapped(&mut lines, format!("Actions: {}", joined(&response["actions"])));
             push_wrapped(
                 &mut lines,
@@ -2460,6 +2460,7 @@ fn format_capture_batch_rename_lines(response: &OperationValue) -> Vec<String> {
             if let Some(template) = response["default_template"].as_str() {
                 push_wrapped(&mut lines, format!("Template: {template}"));
             }
+            push_wrapped(&mut lines, "Metadata range in bytes (0 for the entire file)".to_owned());
             return lines;
         }
         "items" => {
@@ -2516,6 +2517,9 @@ fn format_capture_batch_rename_lines(response: &OperationValue) -> Vec<String> {
             return lines;
         }
         _ => {}
+    }
+    if let Some(limit) = response["metadata_read_bytes"].as_u64().filter(|&n| n > 0) {
+        push_wrapped(&mut lines, format!("Metadata search within the first {limit} bytes"));
     }
     let selected = response["selected"].as_u64().unwrap_or(0);
     let ready = response["ready"].as_u64().unwrap_or(0);
@@ -10995,8 +10999,8 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
-        if kind == "capture_batch_rename" {
-            let lines = format_capture_batch_rename_lines(resp);
+        if kind == "capture_file_names" {
+            let lines = format_capture_file_names_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -11335,6 +11339,7 @@ fn operation_result_lines(
                 | "cd_rip"
                 | "radio_hub"
                 | "audials_autotag"
+                | "capture_file_names"
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "layout_scaling"
@@ -13314,6 +13319,7 @@ impl OperationPanel {
                 | "radio_hub"
                 | "video_capture_device"
                 | "audials_autotag"
+                | "capture_file_names"
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "recording_pause"
@@ -13967,7 +13973,7 @@ impl OperationPanel {
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
-            if self.kind == "capture_batch_rename" && key == "items" {
+            if self.kind == "capture_file_names" && key == "items" {
                 // The selection is the list of the library items the batch
                 // covers, named by their path inside the library folder.
                 let mut items = Vec::with_capacity(rows.len());
@@ -15246,7 +15252,7 @@ impl App {
                 "dump"
             } else if value == "spherical_video" {
                 "preview"
-            } else if value == "capture_batch_rename" {
+            } else if value == "capture_file_names" {
                 "preview"
             } else if value == "clip_color_match" {
                 "analyze"
@@ -16494,7 +16500,9 @@ impl App {
                 self.operation.result.clear();
                 self.operation.picture_open = false;
             }
-            if self.operation.kind == "desktop_audio_loopback" && self.operation.action != value {
+            if matches!(self.operation.kind, "desktop_audio_loopback" | "capture_file_names")
+                && self.operation.action != value
+            {
                 self.operation.last_response = None;
                 self.operation.result.clear();
             }
@@ -17678,8 +17686,8 @@ impl App {
                             format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
-                        } else if self.operation.kind == "capture_batch_rename" {
-                            format_capture_batch_rename_lines(&v).join("\n")
+                        } else if self.operation.kind == "capture_file_names" {
+                            format_capture_file_names_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -23999,6 +24007,76 @@ mod operation_tests {
         assert_eq!(app.preview_frames.len(), 1);
 
         crate::memory_budget::apply_shared_config(prev_budget);
+    }
+
+    #[test]
+    fn capture_file_names_panel_previews_applies_and_undoes_one_selection() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("file-names-panel");
+        let dir = data.path.join("Recordings");
+        fs::create_dir(&dir).unwrap();
+        let pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(8000, 1, vec![0.0; 8000]);
+        let wave = crate::audio_track_splitter::stream::write_wav(&pcm).unwrap();
+        fs::write(dir.join("Morning.wav"), &wave).unwrap();
+        fs::write(dir.join("Morning.cue"), b"REM Morning").unwrap();
+        fs::write(dir.join("001 - Morning.cue"), b"REM other recording").unwrap();
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides": {
+                "capture_file_names.metadata_read_bytes": 32,
+                "capture_file_names.collision_policy": "abort"
+            }
+        }).to_string()).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:capture_file_names").unwrap();
+        assert_eq!(app.operation.action, "preview");
+        app.draw(&mut canvas);
+        for action in ["op:field:metadata_read_bytes", "op:field:library_dir", "op:list:items"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:field:library_dir").unwrap();
+        app.input(dir.to_str().unwrap());
+        app.action("op:field:metadata_read_bytes").unwrap();
+        app.input("8192");
+        app.action("op:choice:collision_policy:suffix").unwrap();
+        app.action("op:list:items").unwrap();
+        app.action("op:cell:item").unwrap();
+        app.input("Morning.wav");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["metadata_read_bytes"], 8192);
+        assert_eq!(request["action"], "preview");
+        assert_eq!(request["items"], serde_json::json!(["Morning.wav"]));
+        execute(&mut app, &mut canvas);
+        let preview = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(preview["metadata_read_bytes"], 8192, "{preview}");
+        assert_eq!(preview["entries"][0]["to"], "001 - Morning (2).wav", "{preview}");
+        assert!(app.operation.result.contains("001 - Morning (2).wav"), "{}", app.operation.result);
+        app.draw(&mut canvas);
+        if let Some(root) = std::env::var_os("DISC_CAPTURE_FILE_NAMES_SNAPSHOTS") {
+            let path = PathBuf::from(root).join("capture-file-names.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Capture file names");
+        }
+        app.action("op:action:apply").unwrap();
+        assert!(app.operation.last_response.is_none());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["applied"], 1);
+        assert_eq!(fs::read(dir.join("001 - Morning (2).wav")).unwrap(), wave);
+        app.action("op:action:undo").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["undone"], true);
+        assert_eq!(fs::read(dir.join("Morning.wav")).unwrap(), wave);
+        assert_eq!(fs::read(dir.join("001 - Morning.cue")).unwrap(), b"REM other recording");
+        app.action("op:action:preview").unwrap();
+        app.action("op:field:name_template").unwrap();
+        app.input("{mood}");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        let (lines, _) = operation_result_lines("capture_file_names", None, &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("mood")), "{lines:?}");
     }
 
     #[test]

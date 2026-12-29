@@ -1945,6 +1945,10 @@ const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
 
 /// The names the earlier builds saved, and the names they read as now.
 const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
+    ("capture_batch_rename", "capture_file_names"),
+    ("capture_batch_rename.name_template", "capture_file_names.name_template"),
+    ("capture_batch_rename.sequence_start", "capture_file_names.sequence_start"),
+    ("capture_batch_rename.collision_policy", "capture_file_names.collision_policy"),
     ("cap.adv.fps", "cap.pro.fps"),
     ("cap.adv.record", "cap.pro.record"),
     ("cap.adv.endpoint", "cap.pro.endpoint"),
@@ -6743,9 +6747,9 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":150,"output_format":"source","name_template":"{index:02} - {artist} - {title}","write_tags":true,"embed_cover":true,"match_genre":true,"min_track_seconds":0.0}"#,
     ),
     (
-        "capture_batch_rename",
-        "Batched rename of captured library items from a runtime template, with a preview, collision handling and a one-batch undo (status, items, preview, apply, undo; library_dir, items, name_template, sequence_start, collision_policy, catalog_path)",
-        r#"{"name_template":"{sequence:03} - {title}","sequence_start":1,"collision_policy":"skip"}"#,
+        "capture_file_names",
+        "Capture file names from a template, with batch preview, collision handling and undo (status, items, preview, apply, undo; library_dir, items, name_template, sequence_start, collision_policy, metadata_read_bytes, catalog_path)",
+        r#"{"name_template":"{sequence:03} - {title}","sequence_start":1,"collision_policy":"skip","metadata_read_bytes":0}"#,
     ),
     (
         "podcast_hub",
@@ -10766,10 +10770,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
-    // The batch rename of captured library items.
+    // Capture file names.
     entries.push(descriptor(
-        "capture_batch_rename.name_template",
-        "Capture batch rename name template",
+        "capture_file_names.name_template",
+        "Capture file name template",
         ValueType::Text,
         Unit::None,
         SettingValue::Text("{sequence:03} - {title}".into()),
@@ -10778,8 +10782,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "capture_batch_rename.sequence_start",
-        "Capture batch rename sequence number the first item carries",
+        "capture_file_names.sequence_start",
+        "First capture sequence number",
         ValueType::Int,
         Unit::None,
         SettingValue::Int(1),
@@ -10788,8 +10792,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "capture_batch_rename.collision_policy",
-        "Capture batch rename handling of a name that is already taken",
+        "capture_file_names.metadata_read_bytes",
+        "Capture metadata search range in bytes (0 for the entire file)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "capture_file_names.collision_policy",
+        "Capture file name collision policy",
         ValueType::Text,
         Unit::Choice,
         SettingValue::Text("skip".into()),

@@ -140,23 +140,33 @@ pub(super) fn from_tags(path: &Path, catalog_dir: Option<&Path>, tags: &TrackTag
 /// The tags a recording carries inside itself, read from container headers
 /// without loading full media payloads into memory.
 pub(super) fn read_tags(path: &Path) -> R<TrackTags> {
-    use crate::audio_track_splitter::stream::InputFormat;
-    use crate::media_pipeline::mp4;
-    use crate::audio_track_splitter::tags::CoverImage;
-
     let Some(format) = super::detect_file_format(path) else {
         std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
         return Ok(TrackTags::default());
     };
+    read_container_tags(path, format)
+}
+
+/// Read tag blocks for an identified container, seeking past media payloads.
+pub fn read_container_tags(
+    path: &Path,
+    format: crate::audio_track_splitter::stream::InputFormat,
+) -> R<TrackTags> {
+    use crate::audio_track_splitter::stream::InputFormat;
+    use crate::media_pipeline::mp4;
+    use crate::audio_track_splitter::tags::CoverImage;
+
     Ok(match format {
         InputFormat::Mp4 => {
             let policy = crate::memory_budget::shared_system_policy();
             let moov = mp4::top_level_box_budgeted(path, b"moov", policy.mode.is_yolo())?;
             let mut tags = TrackTags::default();
-            if let Some(ilst) = mp4::find_box(&moov, b"udta")
-                .and_then(|udta| mp4::find_box(udta, b"meta"))
-                .and_then(|meta| meta.get(4..))
-                .and_then(|children| mp4::find_box(children, b"ilst"))
+            if let Some(ilst) = mp4::find_box(&moov, b"udta").and_then(|udta| {
+                mp4::find_box(udta, b"meta")
+                    .and_then(|meta| meta.get(4..))
+                    .and_then(|children| mp4::find_box(children, b"ilst"))
+                    .or_else(|| mp4::find_box(udta, b"ilst"))
+            })
             {
                 let _lease = super::acquire_budget(&policy, "mp4_tags", ilst.len() as u64)?;
                 crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);

@@ -484,7 +484,7 @@ fn properties(name: &str, props: &mut Value) {
                 ]
             });
         }
-        "capture_batch_rename" => {
+        "capture_file_names" => {
             // The selection is the list of the library items the batch
             // covers, named by their path inside the library folder.
             props["items"] = json!({"type":"array","items":{"type":"string","minLength":1}});
@@ -492,6 +492,10 @@ fn properties(name: &str, props: &mut Value) {
             props["catalog_path"] = text.clone();
             props["name_template"] = text.clone();
             props["sequence_start"] = uint.clone();
+            props["metadata_read_bytes"] = json!({
+                "type": "integer", "minimum": 0,
+                "description": "Search the first N bytes for embedded tags. Zero searches the entire file."
+            });
         }
         _ => sound::properties(name, props),
     }
