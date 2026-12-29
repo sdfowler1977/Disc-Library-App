@@ -6618,6 +6618,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_chorus",
+        "Chorus for audio files and video soundtracks (source, output, voices, delay_ms, rate_hz, depth_ms, stereo_spread, feedback, mix, track, format, bitrate_kbps, workers, resource_mode, overwrite). Depth is the swing on either side of the delay. Spread and wet mix range from 0 to 1. Leave track blank for all tracks.",
+        r#"{"voices":3,"delay_ms":20.0,"rate_hz":0.8,"depth_ms":4.0,"stereo_spread":0.75,"feedback":0.0,"mix":0.4,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
@@ -11779,6 +11784,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, kind, unit, default, rule) in [
+        ("audio_chorus.voices", "Chorus voices", ValueType::Int, Unit::Count, SettingValue::Int(3), Rule::Positive),
+        ("audio_chorus.delay_ms", "Chorus centre delay", ValueType::Float, Unit::Milliseconds, SettingValue::Float(20.0), Rule::NonNegative),
+        ("audio_chorus.rate_hz", "Chorus modulation rate", ValueType::Float, Unit::Hertz, SettingValue::Float(0.8), Rule::NonNegative),
+        ("audio_chorus.depth_ms", "Chorus modulation depth", ValueType::Float, Unit::Milliseconds, SettingValue::Float(4.0), Rule::NonNegative),
+        ("audio_chorus.stereo_spread", "Chorus stereo spread", ValueType::Float, Unit::Fraction, SettingValue::Float(0.75), Rule::Fraction),
+        ("audio_chorus.feedback", "Chorus feedback (strictly between -1 and 1)", ValueType::Float, Unit::Ratio, SettingValue::Float(0.0), Rule::BoundedFloat { min: -0.9999999999999999, max: 0.9999999999999999 }),
+        ("audio_chorus.mix", "Chorus wet mix", ValueType::Float, Unit::Fraction, SettingValue::Float(0.4), Rule::Fraction),
+        ("audio_chorus.format", "Chorus output format", ValueType::Text, Unit::Choice, SettingValue::Text("auto".into()), Rule::Choice(AUDIO_FORMAT_CHOICES)),
+        ("audio_chorus.bitrate_kbps", "Chorus audio bitrate (zero for automatic)", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(0), Rule::NonNegativeU32),
+        ("audio_chorus.workers", "Chorus CPU workers (zero for automatic)", ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegativeU64),
+        ("audio_chorus.resource_mode", "Chorus resource mode", ValueType::Text, Unit::Choice, SettingValue::Text("auto".into()), Rule::Choice(&["auto", "standard", "performance", "yolo"])),
+    ] {
+        entries.push(descriptor(key, label, kind, unit, default, rule, BOTH_MODES, 1));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -13575,6 +13595,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "broadcast_output"
     } else if key.starts_with("audio.")
+        || key == "audio_chorus"
+        || key.starts_with("audio_chorus.")
         || key.starts_with("video.")
         || key.starts_with("jpeg2000.")
         || key == "jpeg2000"

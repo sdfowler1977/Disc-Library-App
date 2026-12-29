@@ -16,6 +16,22 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "audio_chorus" => {
+            for field in ["source", "output"] {
+                props[field]["minLength"] = json!(1);
+            }
+            props["voices"]["minimum"] = json!(1);
+            for field in ["delay_ms", "depth_ms", "rate_hz", "mix", "stereo_spread"] {
+                props[field]["minimum"] = json!(0);
+            }
+            for field in ["mix", "stereo_spread"] {
+                props[field]["maximum"] = json!(1);
+            }
+            props["feedback"]["exclusiveMinimum"] = json!(-1);
+            props["feedback"]["exclusiveMaximum"] = json!(1);
+            props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+            props["track"]["description"] = json!("Zero-based audio track to process. Omit for all tracks.");
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -492,7 +508,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "audio_chorus") {
         schema["required"] = json!(["source", "output"]);
     }
     let props = &mut schema["properties"];

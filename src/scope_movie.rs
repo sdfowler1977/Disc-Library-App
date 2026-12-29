@@ -1004,3 +1004,269 @@ pub(crate) fn samples(
     }
     Ok(samples)
 }
+
+/// Keep the source movie clock, edits, track IDs, defaults, video sample
+/// descriptions and subtitles. Only replace the sample tables and media
+/// chunks belonging to edited audio. No obsolete audio payload remains.
+pub(crate) fn movie_soundtracks(
+    source: &Path,
+    sound: &Path,
+    output: &Path,
+    format: disc_library::audio_codecs::AudioFormat,
+    selected: Option<usize>,
+    bypass: bool,
+    check: &dyn Fn() -> R<()>,
+) -> R<()> {
+    use crate::media_pipeline::{metadata, mp4};
+    use disc_library::audio_codecs::AudioFormat;
+    fn media(file: &mut File) -> R<Vec<(u64, u64)>> {
+        let mut ranges = Vec::new();
+        top_level(file, |tag, start, end| {
+            if tag == b"mdat" {
+                ranges.push((start, end));
+            } else if tag == b"moof" {
+                return Err("Fragmented movie requires a continuous sample table".into());
+            }
+            Ok(())
+        })?;
+        Ok(ranges)
+    }
+    let mut original = File::open(source).map_err(|e| e.to_string())?;
+    let mut encoded = File::open(sound).map_err(|e| e.to_string())?;
+    let original_media = media(&mut original)?;
+    let encoded_media = media(&mut encoded)?;
+    let header = mp4::top_level_box(source, b"moov")?;
+    let tracks = mp4::tracks_from_header(&header)?;
+    let rendered = mp4::top_level_box(sound, b"moov")?;
+    let mut replacements = Vec::new();
+    for (tag, s, e) in children(&rendered)? {
+        if &tag == b"trak" {
+            let mdia = find(&rendered[s..e], b"mdia")?;
+            if find(mdia, b"hdlr")?.get(8..12) == Some(b"soun") {
+                let clock = find(mdia, b"mdhd")?;
+                let scale = u32be(clock, if clock.first() == Some(&1) { 20 } else { 12 })?;
+                replacements.push((find(find(mdia, b"minf")?, b"stbl")?, scale));
+            }
+        }
+    }
+    let ftyp: &[u8] = match format {
+        AudioFormat::Mov => b"qt  \0\0\0\0qt  ",
+        AudioFormat::Mp4 => b"isom\0\0\x02\0isomiso2mp41",
+        _ => b"M4A \0\0\0\0M4A isommp42",
+    };
+    let mut out = File::create_new(output).map_err(|e| e.to_string())?;
+    let write = |out: &mut File, buf: &[u8]| out.write_all(buf).map_err(|e| e.to_string());
+    write(&mut out, &atom(b"ftyp", ftyp)?)?;
+    let start = out.stream_position().map_err(|e| e.to_string())?;
+    write(&mut out, b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0")?;
+    let mut result = Vec::new();
+    let mut audio = 0;
+    let mut replaced = 0;
+    let mut original_tracks = tracks.iter();
+    for (tag, s, e) in children(&header)? {
+        check()?;
+        let body = &header[s..e];
+        if &tag != b"trak" {
+            result.extend(playback_atom(&tag, body)?);
+            continue;
+        }
+        let track = original_tracks
+            .next()
+            .ok_or("Inconsistent movie track table")?;
+        if track.is_video() && !format.supports_video() {
+            return Err("The delivery container must retain the source video".into());
+        }
+        let mut table = find(find(find(body, b"mdia")?, b"minf")?, b"stbl")?;
+        let edit = track.is_audio() && !bypass && selected.is_none_or(|n| n == audio);
+        let mut rate = 0;
+        let (input, ranges) = if edit {
+            (table, rate) = *replacements
+                .get(replaced)
+                .ok_or("Missing rendered soundtrack")?;
+            replaced += 1;
+            (&mut encoded, &encoded_media)
+        } else {
+            (&mut original, &original_media)
+        };
+        if track.is_audio() {
+            audio += 1;
+        }
+        let mut mapping = HashMap::new();
+        for (offset, len) in audio_chunks(table, ranges)? {
+            check()?;
+            mapping.insert(offset, out.stream_position().map_err(|e| e.to_string())?);
+            input
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| e.to_string())?;
+            let mut remaining = len;
+            while remaining != 0 {
+                check()?;
+                let size = remaining.min(1 << 20);
+                let copied = std::io::copy(&mut (&mut *input).take(size), &mut out)
+                    .map_err(|e| e.to_string())?;
+                if copied != size {
+                    return Err("Truncated movie media chunk".into());
+                }
+                remaining -= size;
+            }
+        }
+        let mut new_table = audio_stbl(table, &mapping)?;
+        let mut priming = 0;
+        if edit {
+            let (durations, delay) = soundtrack_timing(table, track, rate)?;
+            priming = delay;
+            new_table = replace(&new_table, b"stts", &mut |_| Ok(durations.clone()))?;
+        }
+        let mut new_track = replace(body, b"mdia", &mut |mdia| {
+            replace(mdia, b"minf", &mut |minf| {
+                replace(minf, b"stbl", &mut |_| Ok(new_table.clone()))
+            })
+        })?;
+        if priming != 0 {
+            new_track = audio_priming(&new_track, priming, track.duration_ticks)?;
+        }
+        if !track.name.is_empty()
+            && !metadata::looks_like_provenance(&track.name)
+            && !mp4::is_generic_mp4_handler_name(&track.name)
+        {
+            new_track.extend(atom(b"udta", &atom(b"name", track.name.as_bytes())?)?);
+        }
+        result.extend(atom(b"trak", &new_track)?);
+    }
+    if (!bypass && replaced != replacements.len()) || original_tracks.next().is_some() {
+        return Err("Movie soundtrack count changed during rendering".into());
+    }
+    let end = out.stream_position().map_err(|e| e.to_string())?;
+    write(&mut out, &atom(b"moov", &result)?)?;
+    out.seek(SeekFrom::Start(start + 8))
+        .map_err(|e| e.to_string())?;
+    write(&mut out, &(end - start).to_be_bytes())
+}
+
+/// Map cumulative packet boundaries onto the original media clock. The last
+/// packet can be partial or padded, so retain the exact original end tick.
+fn soundtrack_timing(
+    stbl: &[u8],
+    track: &crate::media_pipeline::mp4::Mp4Track,
+    rate: u32,
+) -> R<(Vec<u8>, u64)> {
+    let count = sample_count(stbl)?;
+    let rate = u128::from(rate);
+    if rate == 0 || count == 0 {
+        return Err("Missing soundtrack sample clock".into());
+    }
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut samples = 0u128;
+    let mut ticks = 0u128;
+    let mut packet = 0;
+    // The AAC encoder retains the first overlap packet for decoder warm-up
+    // and flushes the final samples into an additional packet.
+    let aac = find(stbl, b"stsd")?.get(12..16) == Some(b"mp4a");
+    let mut priming = 0;
+    for row in table(stbl, b"stts", 8)? {
+        let duration = u128::from(u32be(row, 4)?);
+        for _ in 0..u32be(row, 0)? {
+            packet += 1;
+            samples += duration;
+            let mut end = (samples * u128::from(track.timescale) + rate / 2) / rate;
+            if packet == 1 && aac {
+                priming = u64::try_from(end).map_err(|_| "Audio delay overflow")?;
+            }
+            if packet == count {
+                end = u128::from(track.duration_ticks) + u128::from(priming);
+            }
+            let delta = end
+                .checked_sub(ticks)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|n| *n != 0)
+                .ok_or("Soundtrack timing cannot fit the source clock")?;
+            if let Some((n, _)) = runs.last_mut().filter(|(_, d)| *d == delta) {
+                *n += 1;
+            } else {
+                runs.push((1, delta));
+            }
+            ticks = end;
+        }
+    }
+    if packet != count {
+        return Err("Rendered audio packet count mismatch".into());
+    }
+    let mut data = vec![0; 4];
+    data.extend((runs.len() as u32).to_be_bytes());
+    for (n, delta) in runs {
+        data.extend(n.to_be_bytes());
+        data.extend(delta.to_be_bytes());
+    }
+    Ok((data, priming))
+}
+
+/// Keep decoder warm-up in the media, outside the playback interval. Shift
+/// every media edit equally, keeping empty edits and the movie clock intact.
+fn audio_priming(track: &[u8], delay: u64, duration: u64) -> R<Vec<u8>> {
+    let duration = duration
+        .checked_add(delay)
+        .ok_or("Audio duration overflow")?;
+    let mut result = replace(track, b"mdia", &mut |media| {
+        replace(media, b"mdhd", &mut |clock| {
+            let scale = if clock.first() == Some(&1) { 20 } else { 12 };
+            let suffix = if scale == 20 { 32 } else { 20 };
+            let mut header = vec![0; 20];
+            header[0] = 1;
+            header.extend(u32be(clock, scale)?.to_be_bytes());
+            header.extend(duration.to_be_bytes());
+            header.extend(clock.get(suffix..).ok_or("Truncated audio clock")?);
+            Ok(header)
+        })
+    })?;
+    let delay = i64::try_from(delay).map_err(|_| "Audio edit offset overflow")?;
+    let mut edits = vec![1, 0, 0, 0];
+    if let Ok(existing) = find(track, b"edts") {
+        let list = find(existing, b"elst")?;
+        let count = u32be(list, 4)?;
+        let width = match list[0] {
+            0 => 12,
+            1 => 20,
+            _ => return Err("Unknown audio edit layout".into()),
+        };
+        let entries = list[8..].chunks_exact(width);
+        if entries.len() != count as usize || !entries.remainder().is_empty() {
+            return Err("Truncated audio edit list".into());
+        }
+        edits.extend(count.to_be_bytes());
+        for entry in entries {
+            let (length, time) = if width == 12 {
+                (
+                    u64::from(u32be(entry, 0)?),
+                    i64::from(u32be(entry, 4)? as i32),
+                )
+            } else {
+                (u64be(entry, 0)?, u64be(entry, 8)? as i64)
+            };
+            let start = if time < 0 {
+                time
+            } else {
+                time.checked_add(delay)
+                    .ok_or("Audio edit offset overflow")?
+            };
+            edits.extend(length.to_be_bytes());
+            edits.extend(start.to_be_bytes());
+            edits.extend(&entry[width - 4..]);
+        }
+        result = replace(&result, b"edts", &mut |old| {
+            replace(old, b"elst", &mut |_| Ok(edits.clone()))
+        })?;
+    } else {
+        let header = find(track, b"tkhd")?;
+        let length = if header.first() == Some(&1) {
+            u64be(header, 28)?
+        } else {
+            u64::from(u32be(header, 20)?)
+        };
+        edits.extend(1u32.to_be_bytes());
+        edits.extend(length.to_be_bytes());
+        edits.extend(delay.to_be_bytes());
+        edits.extend(0x0001_0000u32.to_be_bytes());
+        result.extend(atom(b"edts", &atom(b"elst", &edits)?)?);
+    }
+    Ok(result)
+}

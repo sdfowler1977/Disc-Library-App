@@ -1362,6 +1362,36 @@ fn output_projector_settings_bounds_match_projector_limits() {
 }
 
 #[test]
+fn audio_chorus_defaults_match_the_typed_controls_and_reject_invalid_values() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text("audio_chorus").unwrap()).unwrap();
+    for (key, expected) in defaults.as_object().unwrap() {
+        let value = registry.get(&format!("audio_chorus.{key}")).unwrap();
+        assert_eq!(value.to_json(), *expected, "{key}");
+    }
+    for (key, value) in [
+        ("voices", SettingValue::Int(0)),
+        ("depth_ms", SettingValue::Float(-0.5)),
+        ("rate_hz", SettingValue::Float(f64::INFINITY)),
+        ("mix", SettingValue::Float(1.01)),
+        ("stereo_spread", SettingValue::Float(-0.01)),
+        ("feedback", SettingValue::Float(1.0)),
+        ("feedback", SettingValue::Float(-1.0)),
+        ("workers", SettingValue::Int(-1)),
+        ("resource_mode", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(registry.set_user(&format!("audio_chorus.{key}"), value).is_err(), "{key}");
+    }
+    for mode in [Mode::Standard, Mode::Professional] {
+        registry.set_mode(mode);
+        registry.set_user("audio_chorus.voices", SettingValue::Int(513)).unwrap();
+        registry.set_user("audio_chorus.workers", SettingValue::Int(1025)).unwrap();
+        assert_eq!(registry.get_int("audio_chorus.voices").unwrap(), 513);
+        assert_eq!(registry.get_int("audio_chorus.workers").unwrap(), 1025);
+    }
+}
+
+#[test]
 fn music_video_rip_settings_match_effective_defaults() {
     let status = music_video_rip::operation(&json!({"action":"status"})).unwrap();
     let mut fields = std::collections::BTreeSet::new();

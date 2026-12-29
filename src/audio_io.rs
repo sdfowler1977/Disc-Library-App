@@ -152,8 +152,6 @@ fn read_isobmff_inner(
     reorder_english_first: bool,
 ) -> Result<(MediaProgram, Vec<bool>), String> {
     let tracks = mp4::read_tracks(path)?;
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
 
     let video_compressed =
         if let Some(v) = tracks.iter().find(|t| t.is_video() && !t.sizes.is_empty()) {
@@ -216,6 +214,25 @@ fn read_isobmff_inner(
             None
         };
 
+    let (audio, defaults) = movie_audio(path, &tracks, reorder_english_first)?;
+    Ok((
+        MediaProgram {
+            video_compressed,
+            video_decoded: None,
+            audio,
+        },
+        defaults,
+    ))
+}
+
+/// Decode only sound when the destination will re-use the source video tables.
+pub(crate) fn movie_audio(
+    path: &Path,
+    tracks: &[mp4::Mp4Track],
+    reorder_english_first: bool,
+) -> Result<(Vec<Soundtrack>, Vec<bool>), String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut sound_tracks: Vec<&mp4::Mp4Track> =
         tracks.iter().filter(|t| &t.handler == b"soun").collect();
     if reorder_english_first {
@@ -240,14 +257,7 @@ fn read_isobmff_inner(
     } else {
         validate_soundtracks_in_order(&mut audio)?;
     }
-    Ok((
-        MediaProgram {
-            video_compressed,
-            video_decoded: None,
-            audio,
-        },
-        defaults,
-    ))
+    Ok((audio, defaults))
 }
 
 /// Decode in the supplied order. Channel routing uses physical track order,
@@ -432,7 +442,23 @@ fn read_mkv_inner(
         }
     });
 
-    let (mut audio, defaults) = if reorder_english_first {
+    let (audio, defaults) = matroska_audio(path, reorder_english_first)?;
+    Ok((
+        MediaProgram {
+            video_compressed,
+            video_decoded: None,
+            audio,
+        },
+        defaults,
+    ))
+}
+
+/// Decode the audio tracks independently of the video codec and packet count.
+pub(crate) fn matroska_audio(
+    path: &Path,
+    reorder_english_first: bool,
+) -> Result<(Vec<Soundtrack>, Vec<bool>), String> {
+    if reorder_english_first {
         let mut audio = crate::legacy_footage::read_matroska_audio_only(path)?;
         for tr in &mut audio {
             if metadata::looks_like_provenance(&tr.name) {
@@ -441,7 +467,7 @@ fn read_mkv_inner(
         }
         validate_soundtracks(&mut audio)?;
         let defaults = (0..audio.len()).map(|idx| idx == 0).collect();
-        (audio, defaults)
+        Ok((audio, defaults))
     } else {
         let pairs = crate::legacy_footage::read_matroska_audio_tracks_in_order(path)?;
         let mut audio = Vec::with_capacity(pairs.len());
@@ -454,16 +480,8 @@ fn read_mkv_inner(
             defaults.push(is_default);
         }
         validate_soundtracks_in_order(&mut audio)?;
-        (audio, defaults)
-    };
-    Ok((
-        MediaProgram {
-            video_compressed,
-            video_decoded: None,
-            audio,
-        },
-        defaults,
-    ))
+        Ok((audio, defaults))
+    }
 }
 
 /// Refuse any path containing `..` (`ParentDir`) segments before reading or

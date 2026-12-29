@@ -5143,6 +5143,25 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn format_chorus_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!("{} voices  ·  {} ms ± {} ms  ·  {} Hz", response["voices"],
+            response["delay_ms"], response["depth_ms"], response["rate_hz"]),
+        format!("Wet {}  ·  Spread {}  ·  Feedback {}", response["mix"],
+            response["stereo_spread"], response["feedback"]),
+    ];
+    for track in response["tracks"].as_array().into_iter().flatten() {
+        push_wrapped(&mut lines, format!("Track {}  ·  {}  ·  {} ch  ·  {} Hz  ·  {} frames",
+            track["track"], if track["processed"] == true { "Chorus" } else { "Original" },
+            track["channels"], track["sample_rate"], track["frames"]));
+    }
+    lines.push(format!("{} CPU workers  ·  {}{}", response["workers_used"],
+        response["resource_mode"].as_str().unwrap_or_default(),
+        if response["video_preserved"] == true { "  ·  Video retained" } else { "" }));
+    push_wrapped(&mut lines, response["output"].as_str().unwrap_or_default().to_owned());
+    lines
+}
+
 /// The lines the room acoustics panel shows after a run.
 fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10815,6 +10834,9 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_chorus" {
+            return Some((format_chorus_lines(resp), "Delivery"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11221,6 +11243,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_chorus"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11800,11 +11823,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    chorus_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.chorus_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11931,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            chorus_cancel: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13082,6 +13110,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_chorus" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -13120,7 +13150,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_chorus") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14643,6 +14673,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-chorus" {
+            if let Some(cancel) = &self.operation.chorus_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling chorus…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15147,7 +15184,12 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "audio_chorus" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::chorus_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16632,7 +16674,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let chorus = self.operation.kind == "audio_chorus" && field == "output";
+            let folder = color_report || timecode_report || movie || chorus || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16684,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if chorus {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16694,17 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if chorus {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let extension = match self.operation.display_choice("format") {
+                        "" | "auto" => disc_library::audio_codecs::AudioFormat::from_path(source)
+                            .map(|format| format.extension()).unwrap_or("mkv"),
+                        requested => requested,
+                    };
+                    path.push(format!("{stem}-chorus.{extension}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16783,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_chorus") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16792,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_chorus" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.chorus_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17046,16 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_chorus" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New file or choose folder".into(),
+                "track" => "All audio tracks".into(),
+                "workers" | "bitrate_kbps" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,13 +17153,23 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_chorus")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
+        };
+        let abbreviated;
+        let shown_path = if self.operation.kind == "audio_chorus" && path_field && !active
+            && c.text_size(&value, entry_width * 2, 13, true).0 > c.px(entry_width - 12)
+        {
+            let name = std::path::Path::new(&value).file_name().and_then(|s| s.to_str()).unwrap_or(&value);
+            abbreviated = format!("…{name}");
+            &abbreviated
+        } else {
+            &value
         };
         self.btn(
             c,
@@ -17109,7 +17189,7 @@ impl App {
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
-                &value
+                shown_path
             },
             if active { 2 } else { 0 },
         );
@@ -17440,6 +17520,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.chorus_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17568,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "audio_chorus" {
+                            format_chorus_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18175,6 +18258,10 @@ impl App {
             ("preview_viewport", "guides") => "Choose a video or picture, or enter width and height to calculate broadcast safe-area guides.",
             ("preview_viewport", "scopes") => "Choose a video or picture to measure 16-bit RGB parade, luma waveform, vectorscope and histogram.",
             ("preview_viewport", _) => "Choose a video or picture, or enter width and height to inspect framing, colour and timing metadata.",
+            ("audio_chorus", _) if self.operation.field_page == 0 =>
+                "Depth sets the swing on each side of the delay. Choose Next for track, format and CPU settings.",
+            ("audio_chorus", _) =>
+                "Leave track blank to process all audio tracks. For video, choose MP4, MOV or MKV.",
             ("per_app_audio", "start") => "Enter one target or pick from Sessions. Use Fields for audio quality, duration and speaker mute.",
             ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
             ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
@@ -18670,6 +18757,8 @@ impl App {
                 let enabled = self.operation.effective_bool(key);
                 let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_chorus" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
                         "downmix" => "Downmix",
@@ -18757,7 +18846,8 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_chorus", "format") => "Output format".into(),
+                        ("audio_chorus" | "audio_reverb", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -18896,7 +18986,7 @@ impl App {
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
                         }
-                    } else if self.operation.kind == "live_voice_chain" && key == "format" {
+                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_chorus") && key == "format" {
                         if current.is_empty() || current == "auto" {
                             "From output file".to_owned()
                         } else {
@@ -19091,7 +19181,23 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "audio_chorus" {
+                    match key {
+                        "source" => "Source audio or video",
+                        "output" => "Output file",
+                        "voices" => "Voices",
+                        "delay_ms" => "Centre delay (ms)",
+                        "rate_hz" => "Modulation rate (Hz)",
+                        "depth_ms" => "Depth (ms, up to delay)",
+                        "stereo_spread" => "Stereo spread (0–1)",
+                        "feedback" => "Feedback (between -1 and 1)",
+                        "mix" => "Mix (0 dry, 1 wet)",
+                        "track" => "Audio track (from zero)",
+                        "workers" => "CPU workers (0 for auto)",
+                        "bitrate_kbps" => "Bitrate (kbps, 0 for auto)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,8 +19453,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let short_labels = matches!(self.operation.kind, "target_quality_encoding" | "audio_chorus");
+            if short_labels {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19367,7 +19473,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if short_labels { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19381,7 +19487,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if short_labels { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19447,6 +19553,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "audio_chorus" {
+                "Apply chorus"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19572,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.chorus_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-chorus", "Cancel chorus", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31048,80 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_chorus_panel_edits_each_parameter_and_recovers_after_cancel_and_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("chorus-panel");
+        let source = dir.path.join("recording.wav");
+        let output = dir.path.join("chorus.wav");
+        let samples = (0..48_000).map(|i| (i as f32 * 0.085).sin() * 0.15).collect();
+        crate::audio_mastering::write_wave(&source,
+            &crate::audio_mastering::Soundtrack::new(48_000, 1, samples),
+            crate::audio_mastering::WaveFormat::Pcm16).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_chorus").unwrap();
+        assert!(operation_names().contains(&"audio_chorus"));
+        assert_eq!(app.operation.remap_defaults["voices"], 3);
+        for (page, fields) in [
+            vec![("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+                ("voices", "5"), ("delay_ms", "15.5"), ("rate_hz", "0.45"), ("depth_ms", "3.75"),
+                ("stereo_spread", "0.6"), ("feedback", "-0.2"), ("mix", "0.55")],
+            vec![("track", "0"), ("bitrate_kbps", "0"), ("workers", "3")],
+        ].into_iter().enumerate() {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for (key, raw) in fields {
+                let hit = format!("op:field:{key}");
+                assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+                app.action(&hit).unwrap();
+                app.input(raw);
+            }
+            if page == 1 {
+                for hit in ["op:choice:format:wav", "op:choice:resource_mode:standard", "op:toggle:overwrite"] {
+                    assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+                    app.action(hit).unwrap();
+                }
+            }
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, if page == 0 { "chorus" } else { "chorus-output" });
+        }
+        let fields: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(fields, json!({"source":source,"output":output,"voices":5,"delay_ms":15.5,
+            "rate_hz":0.45,"depth_ms":3.75,"stereo_spread":0.6,"feedback":-0.2,"mix":0.55,
+            "track":0,"format":"wav","bitrate_kbps":0,"workers":3,"resource_mode":"standard","overwrite":true}));
+        fs::copy(&source, &output).unwrap();
+        let original = fs::read(&output).unwrap();
+        app.operation.fields.insert("voices".into(), "2048".into());
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cancel-chorus"));
+        app.action("op:cancel-chorus").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.fields.insert("voices".into(), "5".into());
+        app.operation.fields.insert("depth_ms".into(), "20".into());
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("depth_ms"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), original);
+        app.operation.fields.insert("depth_ms".into(), "3.75".into());
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        for key in ["voices","delay_ms","rate_hz","depth_ms","stereo_spread","feedback","mix","workers","resource_mode","format"] {
+            assert_eq!(report[key], fields[key], "{key}");
+        }
+        assert!(app.operation.result.contains("5 voices"));
+        assert_ne!(fs::read(&output).unwrap(), original);
+        assert_eq!(crate::audio_mastering::read_wave(&output).unwrap().frames(), 48_000);
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "chorus-delivery");
     }
 
     #[test]

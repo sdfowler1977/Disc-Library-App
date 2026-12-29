@@ -7202,6 +7202,7 @@ pub fn help() -> String {
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
+         --audio-chorus SOURCE OUTPUT [--voices N] [--delay-ms MS] [--rate-hz HZ] [--depth-ms MS] [--stereo-spread 0..1] [--feedback F] [--mix 0..1] [--track N] [--format FORMAT] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
@@ -7348,6 +7349,34 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_chorus" && args.len() >= 2 {
+        let mut input = json!({"source": args[0], "output": args[1]});
+        let mut args = args[2..].iter();
+        while let Some(flag) = args.next() {
+            let key = flag.strip_prefix("--").ok_or_else(|| format!("Expected option, got {flag}"))?
+                .replace('-', "_");
+            if input.get(&key).is_some() {
+                return Err(format!("Duplicate chorus option {flag}"));
+            }
+            let mut next = || args.next().ok_or_else(|| format!("Missing value for {flag}"));
+            input[&key] = match key.as_str() {
+                "overwrite" => json!(true),
+                "resource_mode" | "format" => json!(next()?),
+                "voices" | "track" | "bitrate_kbps" | "workers" => {
+                    json!(next()?.parse::<u64>().map_err(|_| format!("Invalid {flag}"))?)
+                }
+                "delay_ms" | "depth_ms" | "rate_hz" | "stereo_spread" | "mix" | "feedback" => {
+                    let n = next()?.parse::<f64>().map_err(|_| format!("Invalid {flag}"))?;
+                    if !n.is_finite() {
+                        return Err(format!("{flag} must be finite"));
+                    }
+                    json!(n)
+                }
+                _ => return Err(format!("Unknown chorus option {flag}")),
+            };
+        }
+        return Ok(input.to_string());
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8014,6 +8043,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_chorus" {
+        crate::audio_chorus::validate_defaults(&values)?;
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8533,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_chorus" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_chorus::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8697,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn chorus_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_chorus", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9062,7 +9103,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_chorus"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -9355,6 +9396,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
+        "audio_chorus" => Some("audio_chorus."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -10395,6 +10437,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
         }
+        "audio_chorus" => {
+            sync_memory_budget_settings()?;
+            crate::audio_chorus::operation(&x, None)
+        }
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
@@ -10639,6 +10685,7 @@ fn run_operation_inner(
 #[path = "scope_movie.rs"]
 mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
+pub(crate) use scope_movie::movie_soundtracks;
 
 fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
