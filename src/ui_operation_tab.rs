@@ -2721,6 +2721,71 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     let integrity = &response["journal_integrity"];
     let integrity_state = integrity["state"].as_str().unwrap_or("clean");
 
+    if matches!(
+        action,
+        "collections"
+            | "create_collection"
+            | "rename_collection"
+            | "order_collections"
+            | "order_items"
+            | "delete_collection"
+            | "assign_items"
+            | "remove_items"
+            | "auto_group_franchises"
+    ) {
+        let collections = response["collections"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Library collections: {} collection(s)  ·  {} sidecar(s) updated",
+                collections.len(),
+                response["metadata_written"].as_u64().unwrap_or(0)
+            ),
+        );
+        if let Some(name) = response["collection"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+        {
+            push_wrapped(&mut lines, format!("Collection: {name}"));
+        }
+        if let Some(assigned) = response["assigned"].as_u64() {
+            push_wrapped(&mut lines, format!("Assigned: {assigned} item(s)"));
+        }
+        if let Some(removed) = response["removed"].as_u64() {
+            push_wrapped(&mut lines, format!("Removed: {removed} item(s)"));
+        }
+        if let Some(groups) = response["groups_found"].as_u64() {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Franchises found: {groups}  ·  created: {}  ·  assigned: {}  ·  skipped: {}",
+                    response["created"].as_u64().unwrap_or(0),
+                    response["assigned"].as_u64().unwrap_or(0),
+                    response["skipped"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        for collection in collections {
+            let name = collection["name"].as_str().unwrap_or("Collection");
+            let count = collection["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  {count} item(s){}",
+                    if collection["automatic"] == true {
+                        "  ·  automatic"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        return lines;
+    }
+
     let push_integrity_warnings = |out: &mut Vec<String>| {
         if let Some(qfile) = integrity["quarantined_file"]
             .as_str()
@@ -11389,8 +11454,17 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
-                    "scan" => matches!(key, "root" | "directory"),
+                    "scan" => matches!(key, "root" | "directory" | "digest"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    "collections" | "auto_group_franchises" => key == "root",
+                    "create_collection" => matches!(key, "root" | "name"),
+                    "rename_collection" => matches!(key, "root" | "collection" | "new_name"),
+                    "order_collections" => matches!(key, "root" | "names"),
+                    "order_items" => matches!(key, "root" | "collection" | "items"),
+                    "delete_collection" => matches!(key, "root" | "collection"),
+                    "assign_items" | "remove_items" => {
+                        matches!(key, "root" | "collection" | "items")
+                    }
                     _ => key == "directory",
                 }
             });
@@ -12882,8 +12956,17 @@ impl OperationPanel {
             }
             if self.kind == "library_catalog" {
                 let keep = match self.action {
-                    "scan" => matches!(key, "root" | "directory"),
+                    "scan" => matches!(key, "root" | "directory" | "digest"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    "collections" | "auto_group_franchises" => key == "root",
+                    "create_collection" => matches!(key, "root" | "name"),
+                    "rename_collection" => matches!(key, "root" | "collection" | "new_name"),
+                    "order_collections" => matches!(key, "root" | "names"),
+                    "order_items" => matches!(key, "root" | "collection" | "items"),
+                    "delete_collection" => matches!(key, "root" | "collection"),
+                    "assign_items" | "remove_items" => {
+                        matches!(key, "root" | "collection" | "items")
+                    }
                     "report" | "recover" | "status" => key == "directory",
                     _ => false,
                 };
