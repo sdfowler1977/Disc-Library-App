@@ -1051,4 +1051,147 @@ fn served_mcp_carries_the_operation() {
         message.contains("bogus"),
         "the unknown field is refused by name: {message}"
     );
+
+    // An unreadable index path (directory) fails truthfully over MCP without
+    // poisoning subsequent status calls.
+    let bad_index = server.call(
+        "audio_fingerprint",
+        json!({"action": "status", "index_path": fixtures.root.display().to_string()}),
+    );
+    assert_eq!(bad_index["isError"], json!(true), "{bad_index}");
+    assert!(bad_index.get("structuredContent").is_none());
+    let recovered_status = server.call("audio_fingerprint", json!({"action": "status"}));
+    assert_eq!(recovered_status["isError"], json!(false), "{recovered_status}");
+
+    // A malformed explicit match candidate fails over MCP when no valid
+    // candidate remains, and is reported in `failed`/`errors` when mixed with
+    // a valid candidate.
+    let malformed = fixtures.root.join("malformed-candidate.wav");
+    fs::write(&malformed, b"RIFF....not-valid-wave-payload").expect("write malformed wav");
+    let bad_match = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "sources": [malformed.display().to_string()],
+        }),
+    );
+    assert_eq!(bad_match["isError"], json!(true), "{bad_match}");
+    let bad_match_msg = bad_match["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        bad_match_msg.contains("malformed-candidate.wav"),
+        "malformed candidate error names file: {bad_match_msg}"
+    );
+
+    let mixed_match = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "sources": [
+                fixtures.gained.display().to_string(),
+                malformed.display().to_string(),
+            ],
+        }),
+    );
+    assert_eq!(mixed_match["isError"], json!(false), "{mixed_match}");
+    let mixed_payload = &mixed_match["structuredContent"];
+    assert_eq!(mixed_payload["candidates"], json!(1));
+    assert_eq!(mixed_payload["matched"], json!(1));
+    assert_eq!(mixed_payload["failed"], json!(1));
+    assert_eq!(
+        mixed_payload["errors"].as_array().map(|a| a.len()),
+        Some(1),
+        "mixed match reports candidate error: {mixed_payload}"
+    );
+}
+
+#[test]
+fn status_and_match_report_unreadable_index_and_malformed_candidates() {
+    let fixtures = Fixtures::build("error-reporting");
+    let data = &fixtures.data;
+
+    // A directory supplied as index_path is an I/O error, never a fake empty index.
+    let dir_err = fingerprint_fails(
+        data,
+        &json!({
+            "action": "status",
+            "index_path": fixtures.root.display().to_string(),
+        }),
+    );
+    assert!(
+        !dir_err.trim().is_empty(),
+        "directory index_path reports an error: {dir_err}"
+    );
+
+    // Scoped failure isolation: a following status against the default path still succeeds.
+    let healthy_status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(healthy_status["action"], json!("status"));
+    assert_eq!(healthy_status["records"], json!(0));
+
+    // A malformed candidate alone causes match to fail truthfully instead of
+    // returning a silent zero-candidate success.
+    let malformed = fixtures.root.join("malformed-candidate.wav");
+    fs::write(&malformed, b"RIFF....corrupt-audio-bytes").expect("write malformed candidate");
+    let malformed_err = fingerprint_fails(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "sources": [malformed.display().to_string()],
+        }),
+    );
+    assert!(
+        malformed_err.contains("malformed-candidate.wav"),
+        "malformed candidate failure names the file: {malformed_err}"
+    );
+
+    // Mixed valid + malformed explicit candidates keep the valid match and
+    // report the malformed candidate in `failed` and `errors`.
+    let mixed = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "sources": [
+                fixtures.gained.display().to_string(),
+                malformed.display().to_string(),
+            ],
+        }),
+    );
+    assert_eq!(mixed["candidates"], json!(1));
+    assert_eq!(mixed["matched"], json!(1));
+    assert_eq!(mixed["failed"], json!(1));
+    let errors = mixed["errors"].as_array().expect("errors array");
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0]["source"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("malformed-candidate.wav")),
+        "error names malformed candidate: {mixed}"
+    );
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "error carries decode message: {mixed}"
+    );
+
+    // Matching against an index with a corrupt line reports `skipped_records`.
+    let _ = scan(data, &fixtures.index, &[&fixtures.gained], false);
+    let mut index_text = fs::read_to_string(&fixtures.index).expect("read index");
+    index_text.push_str("{not valid json}\n");
+    fs::write(&fixtures.index, index_text).expect("append corrupt line");
+    let indexed_match = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.original.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(indexed_match["candidates"], json!(1));
+    assert_eq!(indexed_match["matched"], json!(1));
+    assert_eq!(indexed_match["failed"], json!(0));
+    assert_eq!(indexed_match["skipped_records"], json!(1));
 }

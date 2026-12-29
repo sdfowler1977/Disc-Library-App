@@ -3434,13 +3434,25 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "match" => {
+            let failed = response["failed"].as_u64().unwrap_or(0);
+            let skipped = response["skipped_records"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Match against {}: {} candidate(s)  ·  {} match(es) at {}% and {} overlap",
+                    "Match against {}: {} candidate(s)  ·  {} match(es){}{} at {}% and {} overlap",
                     response["source"].as_str().unwrap_or(""),
                     response["candidates"].as_u64().unwrap_or(0),
                     response["matched"].as_u64().unwrap_or(0),
+                    if failed > 0 {
+                        format!("  ·  {failed} failed")
+                    } else {
+                        String::new()
+                    },
+                    if skipped > 0 {
+                        format!("  ·  {skipped} skipped")
+                    } else {
+                        String::new()
+                    },
                     format!("{:.1}", response["threshold_percent"].as_f64().unwrap_or(0.0)),
                     seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
                 ),
@@ -3463,6 +3475,19 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     push_wrapped(
                         &mut lines,
                         format!("  … and {} more", matches.len() - 24),
+                    );
+                }
+            }
+            if let Some(errors) = response["errors"].as_array() {
+                for entry in errors.iter().take(24) {
+                    let source = entry["source"].as_str().unwrap_or("");
+                    let error = entry["error"].as_str().unwrap_or("unreadable candidate");
+                    push_wrapped(&mut lines, format!("  [error] {source}: {error}"));
+                }
+                if errors.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more error(s)", errors.len() - 24),
                     );
                 }
             }
@@ -33828,5 +33853,76 @@ mod operation_tests {
         assert_eq!(cap_out["frames"], serde_json::json!(8));
         assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
         assert!(output_path.is_file());
+    }
+
+    #[test]
+    fn audio_fingerprint_panel_reports_index_and_candidate_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-fingerprint-gui");
+
+        // Formatter surfaces failed candidates, skipped index records, and per-candidate errors.
+        let sample = serde_json::json!({
+            "action": "match",
+            "source": "query.wav",
+            "candidates": 1,
+            "matched": 1,
+            "failed": 1,
+            "skipped_records": 2,
+            "threshold_percent": 40.0,
+            "min_match_seconds": 3.0,
+            "matches": [{
+                "record": "copy.wav",
+                "offset_seconds": 0.0,
+                "overlap_seconds": 10.0,
+                "confidence_percent": 92.5,
+                "matched": true,
+            }],
+            "errors": [{
+                "source": "malformed.wav",
+                "error": "corrupt wav header",
+            }],
+        });
+        let lines = format_audio_fingerprint_lines(&sample);
+        assert!(
+            lines.iter().any(|l| l.contains("1 failed") && l.contains("2 skipped")),
+            "summary line reports failed and skipped counts: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("malformed.wav") && l.contains("corrupt wav header")),
+            "error line reports malformed candidate: {lines:?}"
+        );
+
+        let (err_lines, heading) =
+            operation_result_lines("audio_fingerprint", None, "Error: index unreadable")
+                .expect("error rendering");
+        assert_eq!(heading, "Details");
+        assert!(err_lines.iter().any(|l| l.contains("Error: index unreadable")));
+
+        // GUI op:execute surfaces a directory index_path failure and recovers on valid status.
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+        assert_eq!(app.operation.action, "status");
+
+        app.operation
+            .fields
+            .insert("index_path".into(), data.path.to_string_lossy().into_owned());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "directory index_path must fail in GUI, got {:?}",
+            app.operation.result
+        );
+
+        app.operation.fields.remove("index_path");
+        execute(&mut app, &mut canvas);
+        let status_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI status recovers after scoped failure");
+        assert_eq!(status_out["action"], serde_json::json!("status"));
+        assert_eq!(status_out["records"], serde_json::json!(0));
     }
 }

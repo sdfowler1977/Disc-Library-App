@@ -1,8 +1,8 @@
-//! Acoustic fingerprint matching: robust in-house audio fingerprints that
+//! Acoustic fingerprint matching: in-house audio fingerprints that
 //! find the same recording across files and folders even after re-encoding,
 //! gain change or trimming.
 //!
-//! The fingerprint is a Shazam-style constellation computed entirely in
+//! The fingerprint is a spectral-peak constellation computed entirely in
 //! this module: the sound is mixed down to one mono channel, resampled to a
 //! fixed analysis rate, analysed in Hann-windowed frames by an in-house
 //! radix-2 FFT, and every frame's spectral peaks are paired into hashes of
@@ -108,7 +108,7 @@ const MAX_TIMES_PER_HASH: usize = 8;
 
 /// The runtime settings one matching session runs at. Every operational
 /// parameter is user-configurable through the CLI, the served RPC and the
-/// native UI; nothing here is a ceiling the program invented.
+/// UI; nothing here is a ceiling the program invented.
 pub struct MatchSettings {
     pub threshold_percent: f64,
     pub min_match_seconds: f64,
@@ -142,10 +142,6 @@ fn field_str<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     fields.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn field_f64(fields: &Map<String, Value>, key: &str) -> Option<f64> {
-    fields.get(key).and_then(Value::as_f64)
-}
-
 fn field_bool(fields: &Map<String, Value>, key: &str) -> Option<bool> {
     fields.get(key).and_then(Value::as_bool)
 }
@@ -154,38 +150,58 @@ fn field_bool(fields: &Map<String, Value>, key: &str) -> Option<bool> {
 /// refusals the settings registry applies to the persisted values.
 fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, String> {
     let mut settings = MatchSettings::default();
-    if let Some(value) = field_str(fields, "index_path") {
-        settings.index_path = PathBuf::from(value);
+    if let Some(raw) = fields.get("index_path").filter(|v| !v.is_null()) {
+        let value = raw.as_str().ok_or("The index path must be text")?.trim();
+        if !value.is_empty() {
+            settings.index_path = PathBuf::from(value);
+        }
     }
-    if let Some(value) = field_f64(fields, "threshold_percent") {
+    if let Some(raw) = fields.get("threshold_percent").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The match threshold must be a percentage between 0 and 100")?;
         if !value.is_finite() || value < 0.0 || value > 100.0 {
             return Err("The match threshold must be a percentage between 0 and 100".into());
         }
         settings.threshold_percent = value;
     }
-    if let Some(value) = field_f64(fields, "min_match_seconds") {
+    if let Some(raw) = fields.get("min_match_seconds").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_f64()
+            .ok_or("The minimum match duration must be zero or more seconds")?;
         if !value.is_finite() || value < 0.0 {
             return Err("The minimum match duration must be zero or more seconds".into());
         }
         settings.min_match_seconds = value;
     }
-    if let Some(value) = fields.get("fft_size").and_then(Value::as_i64) {
+    if let Some(raw) = fields.get("fft_size").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The analysis window must be a whole power of two")?;
         settings.fft_size = valid_fft_size(value)?;
     }
-    if let Some(value) = fields.get("hop_samples").and_then(Value::as_i64) {
+    if let Some(raw) = fields.get("hop_samples").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The frame hop must be a whole number of samples")?;
         if value < 1 {
             return Err("The frame hop must be at least one sample".into());
         }
         settings.hop_samples = value as usize;
     }
-    if let Some(value) = fields.get("workers").and_then(Value::as_i64) {
+    if let Some(raw) = fields.get("workers").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The worker count must be zero or more")?;
         if value < 0 {
             return Err("The worker count must be zero or more".into());
         }
         settings.workers = value as usize;
     }
-    if let Some(value) = field_bool(fields, "recursive") {
-        settings.recursive = value;
+    if let Some(raw) = fields.get("recursive").filter(|v| !v.is_null()) {
+        settings.recursive = raw
+            .as_bool()
+            .ok_or("The recursive switch must be true or false")?;
     }
     Ok(settings)
 }
@@ -289,6 +305,19 @@ pub fn validate_policy(request: &Value) -> Result<(), String> {
         }
     }
     settings_from_request(fields)?;
+    if let Some(raw_sources) = fields.get("sources").filter(|v| !v.is_null()) {
+        let list = raw_sources
+            .as_array()
+            .ok_or("The audio fingerprint sources must be a list of paths")?;
+        if list.is_empty() {
+            return Err("The audio fingerprint sources list must not be empty".into());
+        }
+        for item in list {
+            if item.as_str().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                return Err("Every audio fingerprint source path must be non-empty text".into());
+            }
+        }
+    }
     match action {
         "fingerprint" | "match" => {
             if field_str(fields, "source").is_none() {
@@ -430,7 +459,7 @@ fn frame_peaks(mag: &[f64], sample_rate: u32, fft_size: usize) -> Vec<(usize, f6
     peaks
 }
 
-/// Compute the fingerprint of one mono channel at its native sample rate.
+/// Compute the fingerprint of one mono channel at its input sample rate.
 pub fn fingerprint_sound(samples: &[f32], sample_rate: u32, fft_size: usize, hop: usize) -> Fingerprint {
     let duration = if sample_rate == 0 {
         0.0
@@ -652,8 +681,10 @@ fn write_index(path: &Path, records: &[IndexRecord]) -> Result<(), String> {
     ));
     std::fs::write(&temporary, document.as_bytes())
         .map_err(|fault| format!("{}: {fault}", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|fault| format!("{}: {fault}", path.display()))?;
+    if let Err(fault) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("{}: {fault}", path.display()));
+    }
     Ok(())
 }
 
@@ -814,7 +845,7 @@ fn expand_inputs(inputs: &[String], recursive: bool) -> Result<Vec<PathBuf>, Str
 // The operation
 // ---------------------------------------------------------------------------
 
-/// The operation surface shared by the CLI, the served RPC and the native UI.
+/// The operation surface shared by the CLI, the served RPC and the UI.
 pub fn operation(x: &Value) -> Result<Value, String> {
     let Some(fields) = x.as_object() else {
         return Err("The audio fingerprint request must be an object".into());
@@ -826,7 +857,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         Some(v) => v.as_str().ok_or("The audio fingerprint action must be text")?,
     };
     match action {
-        "status" => Ok(status_report(&settings)),
+        "status" => status_report(&settings),
         "fingerprint" => fingerprint_action(fields, &settings),
         "scan" => scan_action(fields, &settings),
         "match" => match_action(fields, &settings),
@@ -835,9 +866,9 @@ pub fn operation(x: &Value) -> Result<Value, String> {
     }
 }
 
-fn status_report(settings: &MatchSettings) -> Value {
-    let (records, skipped) = read_index(&settings.index_path).unwrap_or_default();
-    json!({
+fn status_report(settings: &MatchSettings) -> Result<Value, String> {
+    let (records, skipped) = read_index(&settings.index_path)?;
+    Ok(json!({
         "action": "status",
         "index_path": settings.index_path.to_string_lossy(),
         "records": records.len(),
@@ -849,7 +880,7 @@ fn status_report(settings: &MatchSettings) -> Value {
         "workers": settings.workers,
         "recursive": settings.recursive,
         "format": FORMAT_MARKER,
-    })
+    }))
 }
 
 fn fingerprint_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
@@ -871,7 +902,7 @@ fn scan_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<
         return Err("The audio fingerprint scan needs sources".into());
     }
     let files = expand_inputs(&inputs, settings.recursive)?;
-    let mut records = read_index(&settings.index_path)?.0;
+    let (mut records, skipped_records) = read_index(&settings.index_path)?;
     let mut results = Vec::with_capacity(files.len());
     // The scans run on the bounded worker pool; the index is written once,
     // in the stable input order, so two scans of one folder cannot race.
@@ -921,6 +952,7 @@ fn scan_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<
         "indexed": indexed,
         "failed": results.len() - indexed,
         "records": records.len(),
+        "skipped_records": skipped_records,
         "results": results,
     }))
 }
@@ -1011,31 +1043,54 @@ fn match_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
     let query_path = std::fs::canonicalize(Path::new(source)).unwrap_or_else(|_| PathBuf::from(source));
     // The explicit sources replace the index: the match runs against the
     // files named in the request, computed on the spot, and never against
-    // the query itself.
+    // the query itself. Candidate decode or fingerprint failures are preserved
+    // and reported rather than silently discarded.
+    let mut candidate_errors: Vec<Value> = Vec::new();
+    let mut skipped_records = 0usize;
     let candidates: Vec<(String, Fingerprint)> = if !inputs.is_empty() {
         let files = expand_inputs(&inputs, settings.recursive)?;
         let outcomes = scan_files(&files, settings);
-        files
-            .into_iter()
-            .zip(outcomes)
-            .filter_map(|(file, outcome)| match outcome {
+        let mut usable = Vec::new();
+        for (file, outcome) in files.into_iter().zip(outcomes) {
+            match outcome {
                 Ok((fingerprint, canonical)) => {
                     if canonical == query_path {
-                        return None;
+                        continue;
                     }
-                    Some((file.to_string_lossy().into_owned(), fingerprint))
+                    usable.push((file.to_string_lossy().into_owned(), fingerprint));
                 }
-                Err(_) => None,
-            })
-            .collect()
+                Err(error) => {
+                    candidate_errors.push(json!({
+                        "source": file.to_string_lossy(),
+                        "error": error,
+                    }));
+                }
+            }
+        }
+        usable
     } else {
-        read_index(&settings.index_path)?
-            .0
+        let (records, skipped) = read_index(&settings.index_path)?;
+        skipped_records = skipped;
+        records
             .into_iter()
             .filter(|record| record.path != query_path)
             .map(|record| (record.path.to_string_lossy().into_owned(), record.fingerprint))
             .collect()
     };
+    if candidates.is_empty() && !candidate_errors.is_empty() {
+        let first_source = candidate_errors[0]["source"].as_str().unwrap_or("");
+        let first_error = candidate_errors[0]["error"]
+            .as_str()
+            .unwrap_or("unreadable candidate");
+        return Err(if candidate_errors.len() == 1 {
+            format!("Match candidate failed ({first_source}): {first_error}")
+        } else {
+            format!(
+                "All {} match candidates failed; first failure ({first_source}): {first_error}",
+                candidate_errors.len()
+            )
+        });
+    }
     let mut alignments: Vec<Alignment> = Vec::new();
     for (path, reference) in &candidates {
         let mut alignment = align(&query, reference);
@@ -1069,6 +1124,9 @@ fn match_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         "action": "match",
         "source": source,
         "candidates": alignments.len(),
+        "failed": candidate_errors.len(),
+        "errors": candidate_errors,
+        "skipped_records": skipped_records,
         "matches": matches,
         "matched": match_count,
         "threshold_percent": settings.threshold_percent,
@@ -1106,4 +1164,406 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         "skipped_records": skipped,
         "removed": removed,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "audio-fingerprint-unit-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("unit scratch directory");
+        root
+    }
+
+    fn tone_signal(sample_rate: u32, seconds: usize) -> Vec<f32> {
+        let total = sample_rate as usize * seconds;
+        let mut samples = vec![0.0f32; total];
+        let segments: [(f64, f64, [(f64, f64); 2]); 4] = [
+            (0.0, 2.5, [(440.0, 0.55), (1320.0, 0.22)]),
+            (2.5, 5.0, [(660.0, 0.50), (990.0, 0.25)]),
+            (5.0, 7.5, [(880.0, 0.45), (1760.0, 0.18)]),
+            (7.5, 10.0, [(550.0, 0.50), (1100.0, 0.24)]),
+        ];
+        for (start, end, tones) in segments {
+            let from = ((start * sample_rate as f64) as usize).min(total);
+            let to = ((end * sample_rate as f64) as usize).min(total);
+            for (index, slot) in samples[from..to].iter_mut().enumerate() {
+                let t = (from + index) as f64 / sample_rate as f64;
+                let mut acc = 0.0f64;
+                for &(hz, amp) in &tones {
+                    acc += (std::f64::consts::TAU * hz * t).sin() * amp;
+                }
+                *slot = acc as f32;
+            }
+        }
+        samples
+    }
+
+    fn noise_signal(len: usize) -> Vec<f32> {
+        let mut state = 0xD1B54A32D192ED03u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 33) as f32 / 268_435_456.0) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn write_pcm16_wav(path: &Path, sample_rate: u32, samples: &[f32]) {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            let q = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write wav");
+    }
+
+    #[test]
+    fn fft_recovers_single_sine_bin() {
+        let n = 1024usize;
+        let bin = 37usize;
+        let mut re: Vec<f64> = (0..n)
+            .map(|i| (std::f64::consts::TAU * bin as f64 * i as f64 / n as f64).sin())
+            .collect();
+        let mut im = vec![0.0f64; n];
+        fft(&mut re, &mut im);
+        let mags: Vec<f64> = re
+            .iter()
+            .zip(im.iter())
+            .map(|(r, i)| (r * r + i * i).sqrt())
+            .collect();
+        let (peak_bin, peak_mag) = mags[..n / 2]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(peak_bin, bin);
+        assert!((peak_mag - (n as f64 / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hann_window_is_symmetric_and_zero_at_start() {
+        let window = hann_window(256);
+        assert_eq!(window.len(), 256);
+        assert!(window[0].abs() < 1e-12);
+        assert!((window[128] - 1.0).abs() < 1e-12);
+        for i in 1..128 {
+            assert!((window[i] - window[256 - i]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn pack_hash_and_normalized_bin_fit_in_48_bits() {
+        let half = DEFAULT_FFT_SIZE as usize / 2;
+        for bin in [0, 1, 31, 32, 512, half - 1, half * 2] {
+            let norm = normalized_bin(bin, half);
+            assert!(norm <= 65_535);
+            let hash = pack_hash(norm, norm, 70_000);
+            assert!(hash < (1u64 << 48));
+        }
+    }
+
+    #[test]
+    fn fingerprint_sound_and_align_handle_gain_trim_and_noise() {
+        let base = tone_signal(ANALYSIS_SAMPLE_RATE, 10);
+        let fp_base = fingerprint_sound(
+            &base,
+            ANALYSIS_SAMPLE_RATE,
+            DEFAULT_FFT_SIZE as usize,
+            DEFAULT_HOP_SAMPLES as usize,
+        );
+        assert!(fp_base.peak_count > 50);
+        assert!(fp_base.anchors.len() > 50);
+        assert!((fp_base.duration_seconds - 10.0).abs() < 1e-6);
+
+        let gained: Vec<f32> = base.iter().map(|s| s * 0.25).collect();
+        let fp_gain = fingerprint_sound(
+            &gained,
+            ANALYSIS_SAMPLE_RATE,
+            DEFAULT_FFT_SIZE as usize,
+            DEFAULT_HOP_SAMPLES as usize,
+        );
+        let gain_align = align(&fp_base, &fp_gain);
+        assert!(gain_align.confidence_percent >= 80.0, "gain confidence: {}", gain_align.confidence_percent);
+        assert!(gain_align.offset_seconds.abs() <= 0.05);
+        assert!(gain_align.overlap_seconds >= 9.5);
+
+        let from = 2 * ANALYSIS_SAMPLE_RATE as usize;
+        let to = 8 * ANALYSIS_SAMPLE_RATE as usize;
+        let fp_trim = fingerprint_sound(
+            &base[from..to],
+            ANALYSIS_SAMPLE_RATE,
+            DEFAULT_FFT_SIZE as usize,
+            DEFAULT_HOP_SAMPLES as usize,
+        );
+        let trim_align = align(&fp_base, &fp_trim);
+        assert!(trim_align.confidence_percent >= 40.0, "trim confidence: {}", trim_align.confidence_percent);
+        assert!((trim_align.offset_seconds - 2.0).abs() <= 0.15, "trim offset: {}", trim_align.offset_seconds);
+        assert!((trim_align.overlap_seconds - 4.0).abs() <= 0.25, "trim overlap: {}", trim_align.overlap_seconds);
+
+        let noise = noise_signal(base.len());
+        let fp_noise = fingerprint_sound(
+            &noise,
+            ANALYSIS_SAMPLE_RATE,
+            DEFAULT_FFT_SIZE as usize,
+            DEFAULT_HOP_SAMPLES as usize,
+        );
+        let noise_align = align(&fp_base, &fp_noise);
+        assert!(noise_align.confidence_percent < DEFAULT_THRESHOLD_PERCENT);
+
+        let silent = vec![0.0f32; ANALYSIS_SAMPLE_RATE as usize * 2];
+        let fp_silent = fingerprint_sound(
+            &silent,
+            ANALYSIS_SAMPLE_RATE,
+            DEFAULT_FFT_SIZE as usize,
+            DEFAULT_HOP_SAMPLES as usize,
+        );
+        assert_eq!(fp_silent.peak_count, 0);
+        assert!(fp_silent.anchors.is_empty());
+    }
+
+    #[test]
+    fn status_and_read_index_propagate_io_errors_and_count_corrupt_lines() {
+        let dir = test_dir("index-io");
+        let missing_index = dir.join("missing.jsonl");
+
+        // A nonexistent index is legitimately empty.
+        let status = operation(&json!({
+            "action": "status",
+            "index_path": missing_index.to_string_lossy(),
+        }))
+        .expect("missing index status succeeds");
+        assert_eq!(status["records"], json!(0));
+        assert_eq!(status["skipped_records"], json!(0));
+
+        // A directory supplied as index_path must return an I/O error, never an empty index.
+        let err = operation(&json!({
+            "action": "status",
+            "index_path": dir.to_string_lossy(),
+        }))
+        .expect_err("directory index_path must fail status");
+        assert!(
+            err.contains(&dir.to_string_lossy().to_string()),
+            "error names path: {err}"
+        );
+
+        // A non-UTF-8 binary file supplied as index_path must fail status.
+        let binary_index = dir.join("binary.jsonl");
+        std::fs::write(&binary_index, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let bin_err = operation(&json!({
+            "action": "status",
+            "index_path": binary_index.to_string_lossy(),
+        }))
+        .expect_err("non-utf8 index_path must fail status");
+        assert!(
+            bin_err.contains("binary.jsonl"),
+            "binary error names file: {bin_err}"
+        );
+
+        // Valid records round-trip and corrupt/foreign lines are counted as skipped.
+        let valid_index = dir.join("valid.jsonl");
+        let sample_fp = Fingerprint {
+            sample_rate: 44_100,
+            duration_seconds: 5.0,
+            peak_count: 12,
+            anchors: vec![(100, 0.25), (200, 0.5)],
+        };
+        let record = IndexRecord {
+            path: dir.join("clip.wav"),
+            sample_rate: 44_100,
+            duration_seconds: 5.0,
+            peak_count: 12,
+            fingerprint: sample_fp,
+        };
+        write_index(&valid_index, &[record]).expect("write index");
+        let mut raw = std::fs::read_to_string(&valid_index).unwrap();
+        raw.push_str("{broken json}\n");
+        raw.push_str("{\"format\":\"foreign.marker\",\"path\":\"x\",\"fingerprints\":[]}\n");
+        std::fs::write(&valid_index, raw).unwrap();
+
+        let (records, skipped) = read_index(&valid_index).expect("read valid index with skips");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fingerprint.anchors, vec![(100, 0.25), (200, 0.5)]);
+        assert_eq!(skipped, 2);
+
+        let status_with_skips = operation(&json!({
+            "action": "status",
+            "index_path": valid_index.to_string_lossy(),
+        }))
+        .expect("status with valid index");
+        assert_eq!(status_with_skips["records"], json!(1));
+        assert_eq!(status_with_skips["skipped_records"], json!(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn match_reports_malformed_candidates_and_skipped_index_records() {
+        let dir = test_dir("match-errors");
+        let samples = tone_signal(16_000, 10);
+        let gained: Vec<f32> = samples.iter().map(|s| s * 0.4).collect();
+        let query_wav = dir.join("query.wav");
+        let copy_wav = dir.join("copy.wav");
+        let bad_wav = dir.join("malformed-candidate.wav");
+        write_pcm16_wav(&query_wav, 16_000, &samples);
+        write_pcm16_wav(&copy_wav, 16_000, &gained);
+        std::fs::write(&bad_wav, b"RIFF....not-actually-wave-audio").unwrap();
+
+        // When every explicit candidate fails to decode, match must return an error.
+        let err = operation(&json!({
+            "action": "match",
+            "source": query_wav.to_string_lossy(),
+            "sources": [bad_wav.to_string_lossy()],
+        }))
+        .expect_err("all malformed candidates must fail match");
+        assert!(
+            err.contains("malformed-candidate.wav"),
+            "error names malformed candidate: {err}"
+        );
+
+        // When valid and malformed candidates are mixed, valid candidates match
+        // and the malformed candidate is truthfully reported in `failed` and `errors`.
+        let mixed = operation(&json!({
+            "action": "match",
+            "source": query_wav.to_string_lossy(),
+            "sources": [copy_wav.to_string_lossy(), bad_wav.to_string_lossy()],
+        }))
+        .expect("mixed candidates preserve valid matches and report failures");
+        assert_eq!(mixed["candidates"], json!(1));
+        assert_eq!(mixed["matched"], json!(1));
+        assert_eq!(mixed["failed"], json!(1));
+        let errors = mixed["errors"].as_array().expect("errors array");
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]["source"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("malformed-candidate.wav"))
+        );
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        );
+
+        // Matching against an index containing a corrupt line reports `skipped_records`.
+        let index = dir.join("index.jsonl");
+        let _ = operation(&json!({
+            "action": "scan",
+            "sources": [copy_wav.to_string_lossy()],
+            "index_path": index.to_string_lossy(),
+        }))
+        .expect("scan valid copy");
+        let mut text = std::fs::read_to_string(&index).unwrap();
+        text.push_str("{corrupt index line}\n");
+        std::fs::write(&index, text).unwrap();
+
+        let from_index = operation(&json!({
+            "action": "match",
+            "source": query_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+        }))
+        .expect("index match succeeds");
+        assert_eq!(from_index["candidates"], json!(1));
+        assert_eq!(from_index["matched"], json!(1));
+        assert_eq!(from_index["failed"], json!(0));
+        assert_eq!(from_index["skipped_records"], json!(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_and_default_validation_cover_valid_and_invalid_inputs() {
+        assert!(allowed_fields_for_action("status").is_ok());
+        assert!(allowed_fields_for_action("fingerprint").is_ok());
+        assert!(allowed_fields_for_action("scan").is_ok());
+        assert!(allowed_fields_for_action("match").is_ok());
+        assert!(allowed_fields_for_action("index").is_ok());
+        assert!(allowed_fields_for_action("unknown").is_err());
+
+        assert!(valid_fft_size(256).is_ok());
+        assert!(valid_fft_size(4096).is_ok());
+        assert!(valid_fft_size(128).is_err());
+        assert!(valid_fft_size(3000).is_err());
+
+        assert!(validate_default_field("threshold_percent", json!(55.0)).is_ok());
+        assert!(validate_default_field("threshold_percent", json!(101.0)).is_err());
+        assert!(validate_default_field("threshold_percent", json!("high")).is_err());
+        assert!(validate_default_field("min_match_seconds", json!(-0.1)).is_err());
+        assert!(validate_default_field("fft_size", json!(3000)).is_err());
+        assert!(validate_default_field("fft_size", json!("4096")).is_err());
+        assert!(validate_default_field("hop_samples", json!(0)).is_err());
+        assert!(validate_default_field("workers", json!(-1)).is_err());
+        assert!(validate_default_field("recursive", json!("yes")).is_err());
+        assert!(validate_default_field("index_path", json!(42)).is_err());
+        assert!(validate_default_field("bogus", json!(1)).is_err());
+
+        assert!(validate_policy(&json!({"action": "status"})).is_ok());
+        assert!(validate_policy(&json!({"action": "match"})).is_err());
+        assert!(validate_policy(&json!({"action": "scan"})).is_err());
+        assert!(validate_policy(&json!({"action": "scan", "sources": []})).is_err());
+        assert!(validate_policy(&json!({"action": "scan", "sources": [""]})).is_err());
+        assert!(validate_policy(&json!({"action": "match", "source": "a.wav", "sources": []})).is_err());
+        assert!(validate_policy(&json!({"action": "status", "prune": true})).is_err());
+    }
+
+    #[test]
+    fn scan_files_preserves_order_across_worker_counts() {
+        let dir = test_dir("workers");
+        let samples = tone_signal(16_000, 6);
+        let mut files = Vec::new();
+        for idx in 0..3 {
+            let scaled: Vec<f32> = samples
+                .iter()
+                .map(|s| s * (0.3 + 0.2 * idx as f32))
+                .collect();
+            let path = dir.join(format!("clip-{idx}.wav"));
+            write_pcm16_wav(&path, 16_000, &scaled);
+            files.push(path);
+        }
+
+        let mut base = MatchSettings::default();
+        base.workers = 1;
+        let single = scan_files(&files, &base);
+        assert_eq!(single.len(), 3);
+
+        for workers in [0usize, 2, 8] {
+            let mut settings = MatchSettings::default();
+            settings.workers = workers;
+            let parallel = scan_files(&files, &settings);
+            assert_eq!(parallel.len(), 3);
+            for (lhs, rhs) in single.iter().zip(parallel.iter()) {
+                let (fp_l, path_l) = lhs.as_ref().expect("single ok");
+                let (fp_r, path_r) = rhs.as_ref().expect("parallel ok");
+                assert_eq!(path_l, path_r);
+                assert_eq!(fp_l.anchors.len(), fp_r.anchors.len());
+                assert_eq!(fp_l.peak_count, fp_r.peak_count);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
