@@ -7,14 +7,8 @@
 //! continues from the last written frame and sample, so the file holds one
 //! continuous timeline that excludes the paused span.
 
-use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
-
-/// Callback invoked after [`perform_action`] transitions the recording pause
-/// state. Returning `false` unregisters the observer (for example when a weak
-/// reference to a finished marker session has expired).
-pub type PauseObserver = Arc<dyn Fn(PauseState) -> bool + Send + Sync>;
 
 /// Maximum length in bytes accepted for a `recording_pause` connection file path.
 pub const MAX_CONNECTION_PATH_BYTES: usize = 4096;
@@ -87,6 +81,7 @@ impl PauseAction {
 }
 
 /// One recording's pause state, pause clock and accounting.
+#[derive(Debug)]
 pub struct PauseController {
     state: PauseState,
     last_transition: Instant,
@@ -94,21 +89,6 @@ pub struct PauseController {
     paused_total: Duration,
     pause_count: u64,
     resume_keyframe_pending: bool,
-    observers: Vec<PauseObserver>,
-}
-
-impl fmt::Debug for PauseController {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PauseController")
-            .field("state", &self.state)
-            .field("last_transition", &self.last_transition)
-            .field("recorded_before_pause", &self.recorded_before_pause)
-            .field("paused_total", &self.paused_total)
-            .field("pause_count", &self.pause_count)
-            .field("resume_keyframe_pending", &self.resume_keyframe_pending)
-            .field("observers", &self.observers.len())
-            .finish()
-    }
 }
 
 impl Default for PauseController {
@@ -130,14 +110,7 @@ impl PauseController {
             paused_total: Duration::ZERO,
             pause_count: 0,
             resume_keyframe_pending: false,
-            observers: Vec::new(),
         }
-    }
-
-    /// Register a callback notified after [`perform_action`] transitions the
-    /// controller between [`PauseState::Recording`] and [`PauseState::Paused`].
-    pub fn add_observer(&mut self, observer: PauseObserver) {
-        self.observers.push(observer);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -282,60 +255,31 @@ pub fn perform_action(
     action: PauseAction,
     pause_enabled: bool,
 ) -> Result<PauseStatus, String> {
-    let (status, transitioned) = {
-        let mut guard = controller
-            .lock()
-            .map_err(|_| "The recording pause lock failed".to_string())?;
-        match action {
-            PauseAction::Status => (guard.status(), None),
-            PauseAction::Resume => {
-                let status = guard.resume()?;
-                let observers = guard.observers.clone();
-                (status, Some(observers))
+    let mut guard = controller
+        .lock()
+        .map_err(|_| "The recording pause lock failed".to_string())?;
+    match action {
+        PauseAction::Status => Ok(guard.status()),
+        PauseAction::Resume => guard.resume(),
+        PauseAction::Pause => {
+            if !pause_enabled {
+                return Err("Recording pause is disabled by the recording.pause_enabled setting".into());
             }
-            PauseAction::Pause => {
+            guard.pause()
+        }
+        PauseAction::Toggle => {
+            if guard.is_paused() {
+                guard.resume()
+            } else {
                 if !pause_enabled {
                     return Err(
                         "Recording pause is disabled by the recording.pause_enabled setting".into(),
                     );
                 }
-                let status = guard.pause()?;
-                let observers = guard.observers.clone();
-                (status, Some(observers))
-            }
-            PauseAction::Toggle => {
-                let status = if guard.is_paused() {
-                    guard.resume()?
-                } else {
-                    if !pause_enabled {
-                        return Err(
-                            "Recording pause is disabled by the recording.pause_enabled setting"
-                                .into(),
-                        );
-                    }
-                    guard.pause()?
-                };
-                let observers = guard.observers.clone();
-                (status, Some(observers))
-            }
-        }
-    };
-    if let Some(observers) = transitioned {
-        let mut expired = Vec::new();
-        for observer in observers {
-            if !observer(status.state) {
-                expired.push(observer);
-            }
-        }
-        if !expired.is_empty() {
-            if let Ok(mut guard) = controller.lock() {
-                guard
-                    .observers
-                    .retain(|obs| !expired.iter().any(|dead| Arc::ptr_eq(obs, dead)));
+                guard.pause()
             }
         }
     }
-    Ok(status)
 }
 
 static ACTIVE: OnceLock<Mutex<Option<Weak<Mutex<PauseController>>>>> = OnceLock::new();

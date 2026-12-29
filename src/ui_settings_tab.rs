@@ -155,11 +155,6 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
-        if key == "streaming_outputs" {
-            if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
-                let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
-            }
-        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;
@@ -1311,7 +1306,8 @@ impl App {
             }
             "cfg:reload" => {
                 self.settings_editing = None;
-                return Some(self.reload_studio_settings_from_disk().map(|()| {
+                return Some(crate::engine_cli::runtime_settings().map(|reg| {
+                    self.studio_settings = reg;
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.sync_window_scale();

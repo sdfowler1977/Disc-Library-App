@@ -172,9 +172,6 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "recording_pause"
                 | "streaming_outputs"
-                | "live_chapter_markers"
-                | "scene_collections"
-                | "whep_studio"
         ) {
             continue;
         }
@@ -369,14 +366,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
-                | "live_chapter_markers"
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
                 | "recording_pause"
                 | "streaming_outputs"
-                | "scene_collections"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -392,8 +387,6 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             if v.as_str().is_some_and(|s| s.trim().is_empty()) {
                 return Err(format!("{key} must not be empty"));
             }
-        } else if d.is_null() {
-            return Err(format!("Unknown {k} field '{key}'"));
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
@@ -452,18 +445,13 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             })),
             _ => false,
         };
-        let enum_ok = d["enum"].as_array().is_none_or(|choices| {
-            choices.contains(v)
-                || (k == "scene_collections"
-                    && matches!(key.as_str(), "format" | "export_format")
-                    && v.as_str()
-                        .and_then(disc_library::scene_collections::normalize_export_format)
-                        .is_some())
-        });
-        if !ok || !enum_ok {
+        if !ok
+            || d["enum"]
+                .as_array()
+                .is_some_and(|choices| !choices.contains(v))
+        {
             if d["enum"].is_array() {
-                let shown: String = v.to_string().chars().take(80).collect();
-                return Err(format!("Invalid {key}: {shown}"));
+                return Err(format!("Invalid {key}: {v}"));
             }
             return Err(format!("Invalid {key}"));
         }
@@ -612,8 +600,6 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "restore_presets"
                             | "recording_pause"
                             | "streaming_outputs"
-                            | "live_chapter_markers"
-                            | "scene_collections"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

@@ -25,7 +25,6 @@ pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
-pub mod live_chapter_markers;
 pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
@@ -33,7 +32,6 @@ pub mod render_queue;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
-pub mod scene_collections;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.

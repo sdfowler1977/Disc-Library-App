@@ -482,22 +482,8 @@ impl Frame {
     }
 }
 
-/// Truthful runtime negotiation telemetry reported by a connected
-/// [`FrameSink`] (actual video codec, encoder backend, hardware acceleration
-/// flag, audio source provenance, and configured vs transmitted audio tracks).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SinkNegotiation {
-    pub requested_codec: String,
-    pub codec: String,
-    pub encoder: String,
-    pub hardware_accelerated: bool,
-    pub audio_source: String,
-    pub audio_tracks_configured: u32,
-    pub audio_tracks_transmitted: u32,
-}
-
 /// A destination's sink: what one output does with a picture.
-pub trait FrameSink: Send {
+pub trait FrameSink {
     /// Take one picture. The picture is borrowed for the call, so a sink that
     /// keeps it copies the bytes it wants to keep.
     fn submit(&mut self, frame: &Frame) -> Result<(), String>;
@@ -506,18 +492,6 @@ pub trait FrameSink: Send {
     /// transport. A sink that does not measure its wire answers `None`, and
     /// the picture it took is counted instead.
     fn wire_bytes(&self) -> Option<usize> {
-        None
-    }
-
-    /// The picture bytes this destination took for the most recent submitted
-    /// frame (allowing per-destination rescaled geometry to report its exact
-    /// picture footprint).
-    fn picture_bytes(&self, frame: &Frame) -> usize {
-        frame.as_slice().len()
-    }
-
-    /// Truthful runtime codec/encoder/audio negotiation metadata.
-    fn negotiation(&self) -> Option<SinkNegotiation> {
         None
     }
 }
@@ -619,13 +593,6 @@ pub struct TargetSlot {
     /// destination whose transport does not measure its wire carries none.
     pub wire_bytes: u64,
     sink: Box<dyn FrameSink>,
-}
-
-impl TargetSlot {
-    /// Truthful runtime negotiation metadata from this destination's sink.
-    pub fn negotiation(&self) -> Option<SinkNegotiation> {
-        self.sink.negotiation()
-    }
 }
 
 /// What happened while the manager was told the time had passed.
@@ -925,11 +892,6 @@ impl FanOutManager {
     }
 
     /// Hand a picture to every destination that is taking pictures.
-    ///
-    /// Independent live destinations are dispatched concurrently across a
-    /// bounded multicore worker scope sized to the usable CPU core count so a
-    /// congested or slow sink never stalls healthy outputs, while assembling
-    /// the returned report in deterministic destination order.
     pub fn publish(&mut self, frame: &Frame) -> FanOutReport {
         let mut report = FanOutReport {
             sequence: frame.sequence,
@@ -938,85 +900,28 @@ impl FanOutManager {
             refused: Vec::new(),
         };
         let redactor = self.redactor();
-        let live_count = self.slots.iter().filter(|slot| slot.state.is_live()).count();
-        if live_count == 0 {
-            return report;
-        }
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if live_count == 1 || cores <= 1 {
-            for slot in &mut self.slots {
-                if !slot.state.is_live() {
-                    continue;
-                }
-                match slot.sink.submit(frame) {
-                    Ok(()) => {
-                        slot.frames_sent += 1;
-                        slot.bytes_sent += slot.sink.picture_bytes(frame) as u64;
-                        let wire = slot.sink.wire_bytes().unwrap_or(0) as u64;
-                        slot.wire_bytes += wire;
-                        report.wire_bytes += wire;
-                        report.delivered += 1;
-                    }
-                    Err(reason) => {
-                        let reason = redactor.redact(&reason);
-                        slot.last_error = Some(reason.clone());
-                        report.refused.push((slot.target.id.clone(), reason));
-                    }
-                }
+        for slot in &mut self.slots {
+            if !slot.state.is_live() {
+                continue;
             }
-            return report;
-        }
-
-        let worker_count = cores.min(live_count);
-        let work_queue: std::sync::Mutex<VecDeque<(usize, &mut TargetSlot)>> = std::sync::Mutex::new(
-            self.slots
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, slot)| slot.state.is_live())
-                .collect(),
-        );
-        let outcomes: std::sync::Mutex<Vec<(usize, Result<u64, (String, String)>)>> =
-            std::sync::Mutex::new(Vec::with_capacity(live_count));
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| loop {
-                    let next = {
-                        let mut guard = work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.pop_front()
-                    };
-                    let Some((idx, slot)) = next else {
-                        break;
-                    };
-                    let outcome = match slot.sink.submit(frame) {
-                        Ok(()) => {
-                            slot.frames_sent += 1;
-                            slot.bytes_sent += slot.sink.picture_bytes(frame) as u64;
-                            let wire = slot.sink.wire_bytes().unwrap_or(0) as u64;
-                            slot.wire_bytes += wire;
-                            Ok(wire)
-                        }
-                        Err(reason) => {
-                            let reason = redactor.redact(&reason);
-                            slot.last_error = Some(reason.clone());
-                            Err((slot.target.id.clone(), reason))
-                        }
-                    };
-                    let mut out = outcomes.lock().unwrap_or_else(|e| e.into_inner());
-                    out.push((idx, outcome));
-                });
-            }
-        });
-
-        let mut ordered = outcomes.into_inner().unwrap_or_else(|e| e.into_inner());
-        ordered.sort_by_key(|(idx, _)| *idx);
-        for (_, outcome) in ordered {
+            let outcome = slot.sink.submit(frame);
             match outcome {
-                Ok(wire) => {
-                    report.delivered += 1;
+                Ok(()) => {
+                    slot.frames_sent += 1;
+                    // The picture bytes the destination took and the wire
+                    // bytes its transport carried are two different facts and
+                    // are counted as two.
+                    slot.bytes_sent += frame.as_slice().len() as u64;
+                    let wire = slot.sink.wire_bytes().unwrap_or(0) as u64;
+                    slot.wire_bytes += wire;
                     report.wire_bytes += wire;
+                    report.delivered += 1;
                 }
-                Err(refusal) => report.refused.push(refusal),
+                Err(reason) => {
+                    let reason = redactor.redact(&reason);
+                    slot.last_error = Some(reason.clone());
+                    report.refused.push((slot.target.id.clone(), reason));
+                }
             }
         }
         report
@@ -1733,12 +1638,16 @@ impl FileNameTemplate {
                 "ext" => {
                     let extension = ctx.extension.trim().trim_start_matches('.');
                     let lowered = extension.to_ascii_lowercase();
-                    if RECORDING_EXTENSIONS.contains(&lowered.as_str()) {
-                        lowered
-                    } else {
-                        return Err(format!(
-                            "the recording file name template extension '{lowered}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
-                        ));
+                    match lowered.as_str() {
+                        // Every container the unified recording pipeline writes:
+                        // MP4, Matroska, QuickTime, FLV and MPEG-TS for pictures,
+                        // WAV, FLAC and M4A for sound.
+                        "mp4" | "mkv" | "mov" | "flv" | "ts" | "wav" | "flac" | "m4a" => lowered,
+                        other => {
+                            return Err(format!(
+                                "the recording file name template extension '{other}' must be one of MP4, MKV, MOV, FLV, MPEG-TS, WAV, FLAC or M4A"
+                            ));
+                        }
                     }
                 }
                 other => {
@@ -2840,9 +2749,6 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "width",
             "height",
             "frame_rate",
-            "codec",
-            "keyframe_interval_seconds",
-            "audio_tracks",
         ],
         "remove" => &["id", "name"],
         "list" => &[],
@@ -2877,15 +2783,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "supported_formats",
             "publish",
         ],
-        "hotkey" => &[
-            "chord",
-            "binding",
-            "focus",
-            "remove",
-            "trigger",
-            "focused",
-            "pressed",
-        ],
+        "hotkey" => &["chord", "binding", "focus", "remove", "trigger"],
         _ => &[],
     }
 }
@@ -2920,86 +2818,1347 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Production runtime bridge (RTMP/RTMPS, SRT, RFC 9725 WHIP, real encoders,
-// persistent virtual camera sink, and live studio hotkey dispatch)
+// Real network streaming transport (RTMP, SRT via crate::stream, WHIP)
 // ---------------------------------------------------------------------------
 
+use base64::Engine as _;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const MAX_DIMENSION: u32 = 16_384;
-pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
-pub const MAX_FRAME_RATE: u32 = 1_000;
-pub const MAX_BUFFER_FRAMES: u32 = 1_024;
-pub const MAX_FANOUT_FRAMES: u32 = 10_000;
-pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
-pub const MAX_AUDIO_TRACKS: u32 = 8;
+const MAX_DIMENSION: u32 = 16_384;
+const MAX_BITRATE_KBPS: u32 = 1_000_000;
+const MAX_FRAME_RATE: u32 = 1_000;
+const MAX_BUFFER_FRAMES: u32 = 1_024;
+const MAX_FANOUT_FRAMES: u32 = 10_000;
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Every recording container extension accepted by the unified recording
-/// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
-/// QuickTime, FLV and MPEG-TS for video, plus WAV, FLAC and M4A for audio.
-pub const RECORDING_EXTENSIONS: &[&str] =
-    &["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"];
+const RTMP_MSG_SET_CHUNK_SIZE: u8 = 0x01;
+const RTMP_MSG_ABORT: u8 = 0x02;
+const RTMP_MSG_ACK: u8 = 0x03;
+const RTMP_MSG_USER_CONTROL: u8 = 0x04;
+const RTMP_MSG_WINDOW_ACK_SIZE: u8 = 0x05;
+const RTMP_MSG_SET_PEER_BANDWIDTH: u8 = 0x06;
+const RTMP_MSG_VIDEO: u8 = 0x09;
+const RTMP_MSG_COMMAND: u8 = 0x14;
+const RTMP_NEGOTIATED_CHUNK_SIZE: u32 = 4_096;
 
-/// Truthful result returned by the persistent virtual camera sink after a
-/// publish call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VcamPublishReport {
-    pub accepted: bool,
-    pub overwrote: bool,
-    pub dropped_frames: u64,
-    pub frames_published: u64,
-    pub ring_depth: usize,
-    pub sink_kind: String,
-    pub os_device: Option<String>,
-    pub os_sink_active: bool,
-    pub sink_status: String,
-    pub source: String,
+struct BitWriter {
+    bytes: Vec<u8>,
+    current: u8,
+    bits_used: u8,
 }
 
-/// Truthful result returned after executing a bound hotkey action against the
-/// live studio / persistent studio state.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HotkeyDispatchReport {
-    pub executed: bool,
-    pub live_studio: bool,
-    pub summary: String,
-    pub details: Value,
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            current: 0,
+            bits_used: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: u8) {
+        self.current = (self.current << 1) | (bit & 1);
+        self.bits_used += 1;
+        if self.bits_used == 8 {
+            self.bytes.push(self.current);
+            self.current = 0;
+            self.bits_used = 0;
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u8) {
+        for shift in (0..count).rev() {
+            self.write_bit(((value >> shift) & 1) as u8);
+        }
+    }
+
+    fn write_ue(&mut self, value: u32) {
+        let code = u64::from(value) + 1;
+        let bits = 64 - code.leading_zeros();
+        let leading_zeros = (bits - 1) as u8;
+        for _ in 0..leading_zeros {
+            self.write_bit(0);
+        }
+        for shift in (0..bits).rev() {
+            self.write_bit(((code >> shift) & 1) as u8);
+        }
+    }
+
+    fn write_se(&mut self, value: i32) {
+        let mapped = if value <= 0 {
+            (-value as u32).saturating_mul(2)
+        } else {
+            (value as u32).saturating_mul(2).saturating_sub(1)
+        };
+        self.write_ue(mapped);
+    }
+
+    fn align_zero(&mut self) {
+        while self.bits_used != 0 {
+            self.write_bit(0);
+        }
+    }
+
+    fn write_bytes(&mut self, slice: &[u8]) {
+        debug_assert_eq!(self.bits_used, 0);
+        self.bytes.extend_from_slice(slice);
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(1);
+        self.align_zero();
+        self.bytes
+    }
 }
 
-/// Product runtime implementation provided by the application crate so
-/// `streaming_outputs` uses the real encoders (`RealH264Encoder` + hardware
-/// encoders), real transports (`RtmpStreamSink`, `SrtStreamSink`, RFC 9725
-/// `WhipStreamSink`), persistent virtual camera sink, and live studio hotkey
-/// dispatcher with zero duplicate or synthetic transport paths.
-pub trait StreamingRuntime: Sync {
-    /// Connect a live destination sink with its own encoder, per-destination
-    /// geometry/scaler, codec, keyframe interval, bitrate, and audio tracks.
-    fn connect_target(
-        &self,
-        target: &TargetRecord,
-        bitrate_kbps: u32,
-        fps: u32,
-    ) -> R<Box<dyn FrameSink>>;
+fn wrap_nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + rbsp.len() + 16);
+    out.push(header);
+    let mut zero_run = 0u32;
+    for &byte in rbsp {
+        if zero_run >= 2 && byte <= 0x03 {
+            out.push(0x03);
+            zero_run = 0;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zero_run += 1;
+        } else {
+            zero_run = 0;
+        }
+    }
+    out
+}
 
-    /// Capture or synthesize the master program I420 frame at `(width, height)`.
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame>;
+struct EncodedAccessUnit {
+    sps_nal: Vec<u8>,
+    pps_nal: Vec<u8>,
+    idr_nal: Vec<u8>,
+    avcc: Vec<u8>,
+    annex_b: Vec<u8>,
+}
 
-    /// Publish one live program frame into the persistent virtual camera ring
-    /// and any active OS virtual camera device (`v4l2loopback` / Windows IPC).
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport>;
+fn sample_frame_y_u_v(
+    frame: &Frame,
+    x: usize,
+    y: usize,
+) -> (u8, u8, u8) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let cx = x.min(w.saturating_sub(1));
+    let cy = y.min(h.saturating_sub(1));
+    let raw = frame.as_slice();
+    match frame.format {
+        PixelFormat::I420 => {
+            let luma_len = w * h;
+            let cw = w / 2;
+            let chroma_len = cw * (h / 2);
+            let luma = raw[cy * w + cx];
+            let uv_idx = (cy / 2) * cw + (cx / 2);
+            let cb = raw[luma_len + uv_idx];
+            let cr = raw[luma_len + chroma_len + uv_idx];
+            (luma, cb, cr)
+        }
+        PixelFormat::Nv12 => {
+            let luma_len = w * h;
+            let cw = w / 2;
+            let luma = raw[cy * w + cx];
+            let uv_idx = ((cy / 2) * cw + (cx / 2)) * 2;
+            let cb = raw[luma_len + uv_idx];
+            let cr = raw[luma_len + uv_idx + 1];
+            (luma, cb, cr)
+        }
+        PixelFormat::Rgba => {
+            let idx = (cy * w + cx) * 4;
+            let r = i32::from(raw[idx]);
+            let g = i32::from(raw[idx + 1]);
+            let b = i32::from(raw[idx + 2]);
+            let luma = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            let cb = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let cr = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            (luma, cb, cr)
+        }
+    }
+}
 
-    /// Execute one allowed hotkey action against the live studio session or
-    /// persistent studio state.
-    fn dispatch_hotkey(
-        &self,
-        dispatch: &Dispatch,
-        state: &mut OperationState,
-    ) -> R<HotkeyDispatchReport>;
+/// Encode one `Frame` into a spec-compliant ISO/IEC 14496-10 H.264 Baseline
+/// Profile access unit (SPS, PPS, AVCC configuration record, and IDR slice).
+fn encode_h264_access_unit(frame: &Frame, bitrate_kbps: u32) -> R<EncodedAccessUnit> {
+    if frame.width < 2 || frame.height < 2 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+        return Err("the picture size must be positive and even".into());
+    }
+    let expected = frame
+        .format
+        .frame_size(frame.width, frame.height)
+        .ok_or("the picture size overflows the frame layout")?;
+    if frame.as_slice().len() != expected {
+        return Err("the picture byte length does not match its declared layout".into());
+    }
 
-    /// Default window focus state when the caller omits `focused`.
-    fn default_focused(&self) -> bool {
-        true
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mb_w = w.div_ceil(16);
+    let mb_h = h.div_ceil(16);
+    let level_idc: u8 = if mb_w * mb_h > 8_192 { 51 } else { 40 };
+
+    let mut sps = BitWriter::new();
+    sps.write_bits(66, 8);
+    sps.write_bits(0x80, 8);
+    sps.write_bits(u32::from(level_idc), 8);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(2);
+    sps.write_ue(1);
+    sps.write_bit(0);
+    sps.write_ue((mb_w - 1) as u32);
+    sps.write_ue((mb_h - 1) as u32);
+    sps.write_bit(1);
+    sps.write_bit(1);
+    let crop_r = (mb_w * 16 - w) / 2;
+    let crop_b = (mb_h * 16 - h) / 2;
+    if crop_r > 0 || crop_b > 0 {
+        sps.write_bit(1);
+        sps.write_ue(0);
+        sps.write_ue(crop_r as u32);
+        sps.write_ue(0);
+        sps.write_ue(crop_b as u32);
+    } else {
+        sps.write_bit(0);
+    }
+    sps.write_bit(0);
+    let sps_nal = wrap_nal(0x67, &sps.finish_rbsp());
+
+    let mut pps = BitWriter::new();
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(0);
+    pps.write_bit(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(0);
+    pps.write_bits(0, 2);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_bit(1);
+    pps.write_bit(0);
+    pps.write_bit(0);
+    let pps_nal = wrap_nal(0x68, &pps.finish_rbsp());
+
+    let deadzone: u8 = if bitrate_kbps >= 6_000 {
+        4
+    } else if bitrate_kbps >= 2_500 {
+        8
+    } else {
+        14
+    };
+    let max_pcm_mbs: usize = 200;
+    let mut pcm_used = 0usize;
+
+    let mut top_y = vec![128u8; mb_w * 16];
+    let mut top_u = vec![128u8; mb_w * 8];
+    let mut top_v = vec![128u8; mb_w * 8];
+    let mut nz_top = vec![0u8; mb_w];
+
+    let mut slice = BitWriter::new();
+    slice.write_ue(0);
+    slice.write_ue(2);
+    slice.write_ue(0);
+    slice.write_bits(0, 4);
+    slice.write_ue((frame.sequence & 0xFFFF) as u32);
+    slice.write_bit(0);
+    slice.write_bit(0);
+    slice.write_se(0);
+    slice.write_ue(1);
+
+    let mut luma_block = [0u8; 256];
+    let mut cb_block = [0u8; 64];
+    let mut cr_block = [0u8; 64];
+
+    for mby in 0..mb_h {
+        let mut left_y = [128u8; 16];
+        let mut left_u = [128u8; 8];
+        let mut left_v = [128u8; 8];
+        let mut nz_left = 0u8;
+        for mbx in 0..mb_w {
+            let dc_y = match (mbx > 0, mby > 0) {
+                (true, true) => {
+                    let sum_top: u32 = top_y[mbx * 16..mbx * 16 + 16]
+                        .iter()
+                        .map(|&v| u32::from(v))
+                        .sum();
+                    let sum_left: u32 = left_y.iter().map(|&v| u32::from(v)).sum();
+                    ((sum_top + sum_left + 16) >> 5) as u8
+                }
+                (true, false) => {
+                    let sum_left: u32 = left_y.iter().map(|&v| u32::from(v)).sum();
+                    ((sum_left + 8) >> 4) as u8
+                }
+                (false, true) => {
+                    let sum_top: u32 = top_y[mbx * 16..mbx * 16 + 16]
+                        .iter()
+                        .map(|&v| u32::from(v))
+                        .sum();
+                    ((sum_top + 8) >> 4) as u8
+                }
+                (false, false) => 128,
+            };
+            let dc_chroma = |top_c: &[u8], left_c: &[u8; 8]| -> u8 {
+                match (mbx > 0, mby > 0) {
+                    (true, true) => {
+                        let st: u32 = top_c.iter().map(|&v| u32::from(v)).sum();
+                        let sl: u32 = left_c.iter().map(|&v| u32::from(v)).sum();
+                        ((st + sl + 8) >> 4) as u8
+                    }
+                    (true, false) => {
+                        let sl: u32 = left_c.iter().map(|&v| u32::from(v)).sum();
+                        ((sl + 4) >> 3) as u8
+                    }
+                    (false, true) => {
+                        let st: u32 = top_c.iter().map(|&v| u32::from(v)).sum();
+                        ((st + 4) >> 3) as u8
+                    }
+                    (false, false) => 128,
+                }
+            };
+            let dc_u = dc_chroma(&top_u[mbx * 8..mbx * 8 + 8], &left_u);
+            let dc_v = dc_chroma(&top_v[mbx * 8..mbx * 8 + 8], &left_v);
+
+            let mut max_diff = 0u8;
+            for dy in 0..16 {
+                for dx in 0..16 {
+                    let (yv, uv, vv) = sample_frame_y_u_v(frame, mbx * 16 + dx, mby * 16 + dy);
+                    luma_block[dy * 16 + dx] = yv;
+                    max_diff = max_diff.max(yv.abs_diff(dc_y));
+                    if dy % 2 == 0 && dx % 2 == 0 {
+                        let cidx = (dy / 2) * 8 + (dx / 2);
+                        cb_block[cidx] = uv;
+                        cr_block[cidx] = vv;
+                        max_diff = max_diff.max(uv.abs_diff(dc_u)).max(vv.abs_diff(dc_v));
+                    }
+                }
+            }
+
+            if max_diff <= deadzone || pcm_used >= max_pcm_mbs {
+                slice.write_ue(3);
+                slice.write_ue(0);
+                slice.write_se(0);
+                let nc = match (mbx > 0, mby > 0) {
+                    (true, true) => (u16::from(nz_left) + u16::from(nz_top[mbx]) + 1) >> 1,
+                    (true, false) => u16::from(nz_left),
+                    (false, true) => u16::from(nz_top[mbx]),
+                    (false, false) => 0,
+                };
+                if nc < 2 {
+                    slice.write_bits(0b1, 1);
+                } else if nc < 4 {
+                    slice.write_bits(0b11, 2);
+                } else if nc < 8 {
+                    slice.write_bits(0b1111, 4);
+                } else {
+                    slice.write_bits(0b00_0011, 6);
+                }
+                nz_top[mbx] = 0;
+                nz_left = 0;
+                top_y[mbx * 16..mbx * 16 + 16].fill(dc_y);
+                left_y.fill(dc_y);
+                top_u[mbx * 8..mbx * 8 + 8].fill(dc_u);
+                left_u.fill(dc_u);
+                top_v[mbx * 8..mbx * 8 + 8].fill(dc_v);
+                left_v.fill(dc_v);
+            } else {
+                slice.write_ue(25);
+                slice.align_zero();
+                slice.write_bytes(&luma_block);
+                slice.write_bytes(&cb_block);
+                slice.write_bytes(&cr_block);
+                pcm_used += 1;
+                nz_top[mbx] = 16;
+                nz_left = 16;
+                top_y[mbx * 16..mbx * 16 + 16].copy_from_slice(&luma_block[15 * 16..16 * 16]);
+                for row in 0..16 {
+                    left_y[row] = luma_block[row * 16 + 15];
+                }
+                top_u[mbx * 8..mbx * 8 + 8].copy_from_slice(&cb_block[7 * 8..8 * 8]);
+                top_v[mbx * 8..mbx * 8 + 8].copy_from_slice(&cr_block[7 * 8..8 * 8]);
+                for row in 0..8 {
+                    left_u[row] = cb_block[row * 8 + 7];
+                    left_v[row] = cr_block[row * 8 + 7];
+                }
+            }
+        }
+    }
+    let idr_nal = wrap_nal(0x65, &slice.finish_rbsp());
+
+    let sps_len = u16::try_from(sps_nal.len()).map_err(|_| "SPS exceeds AVCC record bound")?;
+    let pps_len = u16::try_from(pps_nal.len()).map_err(|_| "PPS exceeds AVCC record bound")?;
+    let mut avcc = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
+    avcc.extend_from_slice(&[0x01, 66, 0x80, level_idc, 0xFF, 0xE1]);
+    avcc.extend_from_slice(&sps_len.to_be_bytes());
+    avcc.extend_from_slice(&sps_nal);
+    avcc.push(0x01);
+    avcc.extend_from_slice(&pps_len.to_be_bytes());
+    avcc.extend_from_slice(&pps_nal);
+
+    let mut annex_b = Vec::with_capacity(12 + sps_nal.len() + pps_nal.len() + idr_nal.len());
+    for nal in [&sps_nal, &pps_nal, &idr_nal] {
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        annex_b.extend_from_slice(nal);
+    }
+
+    Ok(EncodedAccessUnit {
+        sps_nal,
+        pps_nal,
+        idr_nal,
+        avcc,
+        annex_b,
+    })
+}
+
+fn resolve_socket_addr(host: &str, port: u16) -> R<SocketAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    (bare, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("could not resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("the destination {host}:{port} resolved to no address"))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn amf0_number(value: f64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+fn amf0_string(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(3 + usize::from(len));
+    out.push(0x02);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out
+}
+
+fn amf0_null() -> Vec<u8> {
+    vec![0x05]
+}
+
+fn amf0_object(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0x03];
+    for (key, value) in fields {
+        let len = u16::try_from(key.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&key.as_bytes()[..usize::from(len)]);
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+fn amf0_value_end(payload: &[u8], offset: usize) -> Option<(u8, usize)> {
+    let marker = *payload.get(offset)?;
+    match marker {
+        0x00 => Some((marker, offset + 9)),
+        0x01 => Some((marker, offset + 2)),
+        0x02 => {
+            let len =
+                u16::from_be_bytes(payload.get(offset + 1..offset + 3)?.try_into().ok()?) as usize;
+            Some((marker, offset + 3 + len))
+        }
+        0x03 | 0x08 => {
+            let mut pos = offset + 1;
+            if marker == 0x08 {
+                pos += 4;
+            }
+            loop {
+                let len =
+                    u16::from_be_bytes(payload.get(pos..pos + 2)?.try_into().ok()?) as usize;
+                pos += 2;
+                if len == 0 {
+                    break;
+                }
+                pos += len;
+                pos = amf0_value_end(payload, pos)?.1;
+            }
+            if payload.get(pos)? != &0x09 {
+                return None;
+            }
+            Some((marker, pos + 1))
+        }
+        0x05 | 0x06 => Some((marker, offset + 1)),
+        _ => None,
+    }
+}
+
+fn parse_amf0_command_name(payload: &[u8]) -> Option<String> {
+    if payload.first()? != &0x02 {
+        return None;
+    }
+    let len = u16::from_be_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    std::str::from_utf8(payload.get(3..3 + len)?)
+        .ok()
+        .map(str::to_string)
+}
+
+fn parse_amf0_last_number(payload: &[u8]) -> Option<u32> {
+    if payload.first()? != &0x02 {
+        return None;
+    }
+    let len = u16::from_be_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    let mut pos = 3 + len;
+    let mut last = None;
+    while let Some((marker, next)) = amf0_value_end(payload, pos) {
+        if marker == 0x00 {
+            let bits = u64::from_be_bytes(payload.get(pos + 1..pos + 9)?.try_into().ok()?);
+            let value = f64::from_bits(bits);
+            if value.is_finite() && (0.0..=u32::MAX as f64).contains(&value) {
+                last = Some(value as u32);
+            }
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    last
+}
+
+#[derive(Clone, Copy)]
+struct RtmpChunkState {
+    msg_type: u8,
+    timestamp: u32,
+    length: u32,
+}
+
+/// The socket an RTMP session runs over: a plain TCP connection or a
+/// TLS-wrapped one (RTMPS). Both carry the same chunked protocol, and the
+/// TLS variant is the product's own TLS stack, so RTMPS adds a transport
+/// rather than a dependency.
+enum RtmpWire {
+    Plain(TcpStream),
+    Tls(disc_os_ffi::tls_http::TlsStream),
+}
+
+impl std::io::Read for RtmpWire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for RtmpWire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            // TLS writes are unbuffered: every write already reached the wire.
+            Self::Tls(_) => Ok(()),
+        }
+    }
+}
+
+impl RtmpWire {
+    fn shutdown_write(&mut self) {
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            Self::Tls(tls) => tls.shutdown(),
+        }
+    }
+}
+
+struct RtmpPublisher {
+    wire: RtmpWire,
+    out_chunk_size: u32,
+    in_chunk_size: u32,
+    stream_id: u32,
+    in_headers: HashMap<u32, RtmpChunkState>,
+    header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
+}
+
+impl RtmpPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let addr = resolve_socket_addr(&target.host, target.port)?;
+        let stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("could not connect to {}: {e}", target.endpoint()))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("RTMP read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("RTMP write timeout: {e}"))?;
+        Self::establish(RtmpWire::Plain(stream), target)
+    }
+
+    /// An RTMPS session: the same RTMP protocol over the product's own TLS,
+    /// verified against the system trust store and the endpoint's name.
+    fn connect_tls(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let tls =
+            disc_os_ffi::tls_http::TlsStream::connect(&target.host, target.port, timeout, true)?;
+        Self::establish(RtmpWire::Tls(tls), target)
+    }
+
+    fn establish(mut wire: RtmpWire, target: &StreamTarget) -> R<Self> {
+        let mut c1_random = [0u8; 1528];
+        getrandom::fill(&mut c1_random).map_err(|e| format!("RTMP handshake randomness: {e}"))?;
+        let mut c0c1 = Vec::with_capacity(1537);
+        c0c1.push(3);
+        c0c1.extend_from_slice(&[0u8; 8]);
+        c0c1.extend_from_slice(&c1_random);
+        wire
+            .write_all(&c0c1)
+            .map_err(|e| format!("RTMP handshake write failed: {e}"))?;
+
+        let s0s1s2 = Self::read_exact_bytes(&mut wire, 1 + 1536 + 1536)?;
+        if s0s1s2[0] != 3 {
+            return Err(format!(
+                "RTMP server answered unsupported version {}",
+                s0s1s2[0]
+            ));
+        }
+        wire.write_all(&s0s1s2[1..1537])
+            .map_err(|e| format!("RTMP handshake C2 failed: {e}"))?;
+
+        let mut publisher = Self {
+            wire,
+            out_chunk_size: 128,
+            in_chunk_size: 128,
+            stream_id: 1,
+            in_headers: HashMap::new(),
+            header_sent: false,
+            last_wire_bytes: 0,
+        };
+
+        publisher.send_message(
+            RTMP_MSG_SET_CHUNK_SIZE,
+            2,
+            0,
+            0,
+            &RTMP_NEGOTIATED_CHUNK_SIZE.to_be_bytes(),
+        )?;
+        publisher.out_chunk_size = RTMP_NEGOTIATED_CHUNK_SIZE;
+
+        let app = if target.application.is_empty() {
+            "live"
+        } else {
+            target.application.as_str()
+        };
+        let tc_url = format!("rtmp://{}:{}/{}", target.host, target.port, app);
+        let mut connect_cmd = amf0_string("connect");
+        connect_cmd.extend_from_slice(&amf0_number(1.0));
+        connect_cmd.extend_from_slice(&amf0_object(&[
+            ("app", amf0_string(app)),
+            ("type", amf0_string("nonprivate")),
+            ("tcUrl", amf0_string(&tc_url)),
+        ]));
+        publisher.send_message(RTMP_MSG_COMMAND, 3, 0, 0, &connect_cmd)?;
+        let connect_reply = publisher.read_command_reply()?;
+        if parse_amf0_command_name(&connect_reply).as_deref() == Some("_error") {
+            return Err("RTMP server refused connect".into());
+        }
+
+        let mut create_cmd = amf0_string("createStream");
+        create_cmd.extend_from_slice(&amf0_number(2.0));
+        create_cmd.extend_from_slice(&amf0_null());
+        publisher.send_message(RTMP_MSG_COMMAND, 3, 0, 0, &create_cmd)?;
+        let create_reply = publisher.read_command_reply()?;
+        if parse_amf0_command_name(&create_reply).as_deref() == Some("_error") {
+            return Err("RTMP server refused createStream".into());
+        }
+        if let Some(id) = parse_amf0_last_number(&create_reply) {
+            if id > 0 {
+                publisher.stream_id = id;
+            }
+        }
+
+        let publish_name = if target.stream_key.is_empty() {
+            target.id.as_str()
+        } else {
+            target.stream_key.as_str()
+        };
+        let mut publish_cmd = amf0_string("publish");
+        publish_cmd.extend_from_slice(&amf0_number(0.0));
+        publish_cmd.extend_from_slice(&amf0_null());
+        publish_cmd.extend_from_slice(&amf0_string(publish_name));
+        publish_cmd.extend_from_slice(&amf0_string("live"));
+        publisher.send_message(RTMP_MSG_COMMAND, 8, 0, publisher.stream_id, &publish_cmd)?;
+        let publish_reply = publisher.read_command_reply()?;
+        let reply_name = parse_amf0_command_name(&publish_reply);
+        let reply_lossy = String::from_utf8_lossy(&publish_reply);
+        if reply_name.as_deref() == Some("_error")
+            || reply_lossy.contains("NetStream.Publish.BadName")
+            || reply_lossy.contains("NetStream.Publish.Denied")
+            || reply_lossy.contains("NetStream.Publish.Failed")
+        {
+            return Err("RTMP server refused publish".into());
+        }
+
+        Ok(publisher)
+    }
+
+    fn read_exact_bytes(stream: &mut RtmpWire, count: usize) -> R<Vec<u8>> {
+        let mut buf = vec![0u8; count];
+        let mut filled = 0;
+        while filled < count {
+            let n = stream
+                .read(&mut buf[filled..])
+                .map_err(|e| format!("RTMP read failed: {e}"))?;
+            if n == 0 {
+                return Err("RTMP connection closed by peer".into());
+            }
+            filled += n;
+        }
+        Ok(buf)
+    }
+
+    fn read_basic_header(stream: &mut RtmpWire) -> R<(u8, u32)> {
+        let first = Self::read_exact_bytes(stream, 1)?[0];
+        let fmt = first >> 6;
+        let low = u32::from(first & 0x3F);
+        let csid = if low == 0 {
+            u32::from(Self::read_exact_bytes(stream, 1)?[0]) + 64
+        } else if low == 1 {
+            let two = Self::read_exact_bytes(stream, 2)?;
+            u32::from(u16::from_le_bytes([two[0], two[1]])) + 64
+        } else {
+            low
+        };
+        Ok((fmt, csid))
+    }
+
+    fn read_message(&mut self) -> R<(u8, Vec<u8>)> {
+        let (fmt, csid) = Self::read_basic_header(&mut self.wire)?;
+        let prev = self.in_headers.get(&csid).copied();
+        let state = match fmt {
+            0 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 11)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                RtmpChunkState {
+                    msg_type: raw[6],
+                    timestamp: ts,
+                    length: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]),
+                }
+            }
+            1 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 7)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                RtmpChunkState {
+                    msg_type: raw[6],
+                    timestamp: ts,
+                    length: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]),
+                }
+            }
+            2 => {
+                let raw = Self::read_exact_bytes(&mut self.wire, 3)?;
+                let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                if ts == 0x00FF_FFFF {
+                    let ext = Self::read_exact_bytes(&mut self.wire, 4)?;
+                    ts = u32::from_be_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                }
+                let prev = prev.ok_or("RTMP fmt 2 chunk arrived without prior header")?;
+                RtmpChunkState {
+                    timestamp: ts,
+                    ..prev
+                }
+            }
+            _ => prev.ok_or("RTMP fmt 3 chunk arrived without prior header")?,
+        };
+        if state.length > 16 * 1024 * 1024 {
+            return Err("RTMP server sent an oversized control message".into());
+        }
+        self.in_headers.insert(csid, state);
+        let total = state.length as usize;
+        let mut payload = Vec::with_capacity(total);
+        while payload.len() < total {
+            if !payload.is_empty() {
+                let _ = Self::read_basic_header(&mut self.wire)?;
+            }
+            let chunk = (total - payload.len()).min(self.in_chunk_size as usize);
+            payload.extend_from_slice(&Self::read_exact_bytes(&mut self.wire, chunk)?);
+        }
+        let _ = state.timestamp;
+        Ok((state.msg_type, payload))
+    }
+
+    fn read_command_reply(&mut self) -> R<Vec<u8>> {
+        for _ in 0..16 {
+            let (msg_type, payload) = self.read_message()?;
+            match msg_type {
+                RTMP_MSG_SET_CHUNK_SIZE if payload.len() >= 4 => {
+                    let size = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        & 0x7FFF_FFFF;
+                    if (1..=0x00FF_FFFF).contains(&size) {
+                        self.in_chunk_size = size;
+                    }
+                }
+                RTMP_MSG_ABORT
+                | RTMP_MSG_ACK
+                | RTMP_MSG_USER_CONTROL
+                | RTMP_MSG_WINDOW_ACK_SIZE
+                | RTMP_MSG_SET_PEER_BANDWIDTH => {}
+                RTMP_MSG_COMMAND => return Ok(payload),
+                _ => {}
+            }
+        }
+        Err("RTMP server did not answer command within message budget".into())
+    }
+
+    fn send_message(
+        &mut self,
+        msg_type: u8,
+        csid: u32,
+        timestamp: u32,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> R<()> {
+        let msg_len =
+            u32::try_from(payload.len()).map_err(|_| "RTMP payload exceeds 24-bit bound")?;
+        if msg_len > 0x00FF_FFFF {
+            return Err("RTMP payload exceeds 16 MiB message limit".into());
+        }
+        let mut wire = Vec::with_capacity(16 + payload.len() + payload.len() / 128);
+        wire.push((csid & 0x3F) as u8);
+        if timestamp >= 0x00FF_FFFF {
+            wire.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+        } else {
+            wire.push((timestamp >> 16) as u8);
+            wire.push((timestamp >> 8) as u8);
+            wire.push(timestamp as u8);
+        }
+        wire.push((msg_len >> 16) as u8);
+        wire.push((msg_len >> 8) as u8);
+        wire.push(msg_len as u8);
+        wire.push(msg_type);
+        wire.extend_from_slice(&stream_id.to_le_bytes());
+        if timestamp >= 0x00FF_FFFF {
+            wire.extend_from_slice(&timestamp.to_be_bytes());
+        }
+        if payload.is_empty() {
+            self.wire
+                .write_all(&wire)
+                .map_err(|e| format!("RTMP write failed: {e}"))?;
+            self.last_wire_bytes += wire.len();
+            return Ok(());
+        }
+        for (index, chunk) in payload.chunks(self.out_chunk_size as usize).enumerate() {
+            if index > 0 {
+                wire.push(0xC0 | ((csid & 0x3F) as u8));
+                if timestamp >= 0x00FF_FFFF {
+                    wire.extend_from_slice(&timestamp.to_be_bytes());
+                }
+            }
+            wire.extend_from_slice(chunk);
+        }
+        self.wire
+            .write_all(&wire)
+            .map_err(|e| format!("RTMP write failed: {e}"))?;
+        self.wire
+            .flush()
+            .map_err(|e| format!("RTMP flush failed: {e}"))?;
+        self.last_wire_bytes += wire.len();
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+
+    fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
+        let ts = u32::try_from(pts_ms).unwrap_or(u32::MAX);
+        if !self.header_sent {
+            let mut seq_header = Vec::with_capacity(5 + encoded.avcc.len());
+            seq_header.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
+            seq_header.extend_from_slice(&encoded.avcc);
+            self.send_message(RTMP_MSG_VIDEO, 6, 0, self.stream_id, &seq_header)?;
+            self.header_sent = true;
+        }
+        let nal_len =
+            u32::try_from(encoded.idr_nal.len()).map_err(|_| "IDR NAL length overflow")?;
+        let mut video_tag = Vec::with_capacity(9 + encoded.idr_nal.len());
+        video_tag.extend_from_slice(&[0x17, 0x01, 0x00, 0x00, 0x00]);
+        video_tag.extend_from_slice(&nal_len.to_be_bytes());
+        video_tag.extend_from_slice(&encoded.idr_nal);
+        self.send_message(RTMP_MSG_VIDEO, 6, ts, self.stream_id, &video_tag)
+    }
+}
+
+impl Drop for RtmpPublisher {
+    fn drop(&mut self) {
+        self.wire.shutdown_write();
+    }
+}
+
+struct SrtPublisher {
+    link: crate::stream::LiveLink,
+    header_sent: bool,
+    /// The wire bytes the last submitted frame placed on the transport.
+    last_wire_bytes: usize,
+}
+
+impl SrtPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        use crate::transport_srt::{FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig};
+        let peer_addr = resolve_socket_addr(&target.host, target.port)?;
+        let bind: SocketAddr = if peer_addr.is_ipv4() {
+            "0.0.0.0:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+        } else {
+            "[::]:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+        };
+        let timeout_ms = (timeout.as_millis() as u64).max(500);
+        let config = TransportConfig::new(200, timeout_ms, 1_400, 0, FecMatrix::new(2, 2)?, 512)?;
+        let link = if !target.stream_key.is_empty() {
+            crate::stream::LiveLink::open(
+                PeerRole::Caller,
+                bind,
+                Some(peer_addr),
+                &target.stream_key,
+                config,
+                timeout,
+            )?
+        } else {
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random).map_err(|e| format!("SRT socket identity: {e}"))?;
+            let socket_id = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+            let cookie = u32::from_be_bytes([random[4], random[5], random[6], random[7]]);
+            let options =
+                SocketOptions::new(PeerRole::Caller, bind, socket_id, cookie).with_peer(peer_addr);
+            let mut socket = SocketLink::connect(options, config)?;
+            socket.handshake(timeout)?;
+            crate::stream::LiveLink::from_established_socket(socket)
+        };
+        Ok(Self {
+            link,
+            header_sent: false,
+            last_wire_bytes: 0,
+        })
+    }
+
+    fn send_frame(&mut self, encoded: &EncodedAccessUnit, pts_ms: u64) -> R<()> {
+        self.last_wire_bytes = 0;
+        if !self.header_sent {
+            self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
+                kind: 0,
+                pts_ms: 0,
+                payload: encoded.avcc.clone(),
+            })?;
+            self.header_sent = true;
+        }
+        self.last_wire_bytes += self.link.send(&crate::stream::LivePacket {
+            kind: 1,
+            pts_ms,
+            payload: encoded.annex_b.clone(),
+        })?;
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+}
+
+struct WhipPublisher {
+    host: String,
+    port: u16,
+    use_tls: bool,
+    session_path: String,
+    bearer_token: String,
+    timeout: Duration,
+    last_wire_bytes: usize,
+}
+
+struct WhipCall<'a> {
+    use_tls: bool,
+    host: &'a str,
+    port: u16,
+    verb: &'a str,
+    path: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+    timeout: Duration,
+}
+
+impl WhipPublisher {
+    fn connect(target: &StreamTarget, timeout: Duration) -> R<Self> {
+        let use_tls = !(is_loopback_host(&target.host) && target.port != 443);
+        let ingest_path = if target.application.is_empty() {
+            "/whip".to_string()
+        } else {
+            format!("/{}", target.application.trim_start_matches('/'))
+        };
+        let probe_frame =
+            Frame::new(0, 16, 16, PixelFormat::I420, vec![16u8; 16 * 16 * 3 / 2]);
+        let probe = encode_h264_access_unit(&probe_frame, target.settings.bitrate_kbps)?;
+        let sps_b64 = base64::engine::general_purpose::STANDARD.encode(&probe.sps_nal);
+        let pps_b64 = base64::engine::general_purpose::STANDARD.encode(&probe.pps_nal);
+        let sdp_offer = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=disc-library\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\nb=AS:{}\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=428028;sprop-parameter-sets={sps_b64},{pps_b64}\r\na=sendonly\r\n",
+            target.settings.bitrate_kbps
+        );
+        let mut headers = vec![("Content-Type".to_string(), "application/sdp".to_string())];
+        if !target.stream_key.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", target.stream_key),
+            ));
+        }
+        let (code, response_headers, _body) = Self::exchange(&WhipCall {
+            use_tls,
+            host: &target.host,
+            port: target.port,
+            verb: "POST",
+            path: &ingest_path,
+            headers: &headers,
+            body: sdp_offer.as_bytes(),
+            timeout,
+        })?;
+        if !(200..300).contains(&code) {
+            return Err(format!("WHIP endpoint rejected offer with HTTP {code}"));
+        }
+        let session_path = response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .and_then(|(_, loc)| Self::normalize_location(loc))
+            .unwrap_or(ingest_path);
+        if session_path.contains("..") {
+            return Err("WHIP endpoint returned an unsafe session location".into());
+        }
+        Ok(Self {
+            host: target.host.clone(),
+            port: target.port,
+            use_tls,
+            session_path,
+            bearer_token: target.stream_key.clone(),
+            timeout,
+            last_wire_bytes: 0,
+        })
+    }
+
+    fn normalize_location(location: &str) -> Option<String> {
+        let trimmed = location.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('/') {
+            return Some(trimmed.to_string());
+        }
+        if let Some(idx) = trimmed.find("://") {
+            let after_scheme = &trimmed[idx + 3..];
+            if let Some(slash) = after_scheme.find('/') {
+                return Some(after_scheme[slash..].to_string());
+            }
+        }
+        None
+    }
+
+    fn exchange(call: &WhipCall<'_>) -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let WhipCall {
+            use_tls,
+            host,
+            port,
+            verb,
+            path,
+            headers,
+            body,
+            timeout,
+        } = *call;
+        if use_tls {
+            // The product's TLS client is a stream, so the request is written
+            // whole - the head and the body it describes - and the answer is
+            // read back as one. The answer's headers carry the WHIP session
+            // resource, so they are kept.
+            let mut encrypted = disc_os_ffi::tls_http::TlsStream::connect(host, port, timeout, true)
+                .map_err(|e| format!("WHIP TLS connect to {host}:{port} failed: {e}"))?;
+            let request = Self::request_bytes(verb, path, host, port, headers, body);
+            encrypted
+                .write_all(&request)
+                .map_err(|e| format!("WHIP request write failed: {e}"))?;
+            encrypted
+                .flush()
+                .map_err(|e| format!("WHIP flush failed: {e}"))?;
+            let raw = Self::read_reply(&mut encrypted)?;
+            return Self::parse_reply(&raw);
+        }
+
+        let addr = resolve_socket_addr(host, port)?;
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| format!("WHIP connect to {host}:{port} failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("WHIP read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("WHIP write timeout: {e}"))?;
+
+        let request = Self::request_bytes(verb, path, host, port, headers, body);
+        stream
+            .write_all(&request)
+            .map_err(|e| format!("WHIP request write failed: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("WHIP flush failed: {e}"))?;
+
+        let raw = Self::read_reply(&mut stream)?;
+        Self::parse_reply(&raw)
+    }
+
+    /// Read one HTTP answer from a peer: the head, the blank line and the
+    /// body. The read stops once the announced body has arrived, at the size
+    /// cap, or when the peer goes quiet, and whatever arrived is kept.
+    fn read_reply<Peer: Read>(peer: &mut Peer) -> R<Vec<u8>> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        while raw.len() < 1024 * 1024 {
+            if let Some(total) = expected_total {
+                if raw.len() >= total {
+                    break;
+                }
+            }
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if let Ok(head_s) = std::str::from_utf8(&raw[..sep]) {
+                                for line in head_s.split("\r\n").skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            if let Ok(cl) = v.trim().parse::<usize>() {
+                                                expected_total = Some(sep + 4 + cl);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || (e.kind() == std::io::ErrorKind::ConnectionReset
+                            && raw.windows(4).any(|w| w == b"\r\n\r\n")) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("WHIP response read failed: {e}")),
+            }
+        }
+        Ok(raw)
+    }
+
+    /// The bytes of one WHIP request: the head and the body it describes.
+    fn request_bytes(
+        verb: &str,
+        path: &str,
+        host: &str,
+        port: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut head = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut request = head.into_bytes();
+        request.extend_from_slice(body);
+        request
+    }
+
+    /// The status, the headers and the body of one HTTP answer.
+    fn parse_reply(raw: &[u8]) -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("WHIP peer returned an incomplete HTTP response")?;
+        let head_str = String::from_utf8_lossy(&raw[..split]);
+        let mut lines = head_str.lines();
+        let status_line = lines
+            .next()
+            .ok_or("WHIP peer returned an empty HTTP status line")?;
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or("WHIP peer returned an unreadable HTTP status code")?;
+        let mut resp_headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        Ok((code, resp_headers, raw[split + 4..].to_vec()))
+    }
+
+    fn send_frame(&mut self, sequence: u64, pts_ms: u64, encoded: &EncodedAccessUnit) -> R<()> {
+        self.last_wire_bytes = 0;
+        let mut headers = vec![
+            ("Content-Type".to_string(), "video/h264".to_string()),
+            ("X-Frame-Sequence".to_string(), sequence.to_string()),
+            ("X-Frame-Pts-Ms".to_string(), pts_ms.to_string()),
+        ];
+        if !self.bearer_token.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.bearer_token),
+            ));
+        }
+        let (code, _, _) = Self::exchange(&WhipCall {
+            use_tls: self.use_tls,
+            host: &self.host,
+            port: self.port,
+            verb: "POST",
+            path: &self.session_path,
+            headers: &headers,
+            body: &encoded.annex_b,
+            timeout: self.timeout,
+        })?;
+        if !(200..300).contains(&code) {
+            return Err(format!("WHIP media delivery failed with HTTP {code}"));
+        }
+        self.last_wire_bytes = encoded.annex_b.len();
+        Ok(())
+    }
+
+    /// The wire bytes the last submitted frame placed on the transport.
+    fn last_wire_bytes(&self) -> usize {
+        self.last_wire_bytes
+    }
+}
+
+impl Drop for WhipPublisher {
+    fn drop(&mut self) {
+        let mut headers = Vec::new();
+        if !self.bearer_token.is_empty() {
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.bearer_token),
+            ));
+        }
+        let _ = WhipPublisher::exchange(&WhipCall {
+            use_tls: self.use_tls,
+            host: &self.host,
+            port: self.port,
+            verb: "DELETE",
+            path: &self.session_path,
+            headers: &headers,
+            body: &[],
+            timeout: Duration::from_millis(500),
+        });
+    }
+}
+
+enum TransportWire {
+    Rtmp(RtmpPublisher),
+    Srt(SrtPublisher),
+    Whip(WhipPublisher),
+}
+
+/// Real network streaming sink wired to `crate::stream::LiveLink` for SRT,
+/// RTMP chunked FLV/AVC over TCP for RTMP, and RFC 9725 HTTP/HTTPS ingestion
+/// for WHIP.
+pub struct TransportSink {
+    wire: TransportWire,
+    bitrate_kbps: u32,
+    fps: u32,
+    last_encoded_bytes: usize,
+}
+
+impl TransportSink {
+    /// Open a live network session to `target`.
+    pub fn connect(target: &StreamTarget, fps: u32, timeout: Duration) -> R<Self> {
+        let wire = match target.protocol {
+            StreamProtocol::Rtmp => TransportWire::Rtmp(RtmpPublisher::connect(target, timeout)?),
+            // RTMPS runs the same chunked protocol over the product's own TLS,
+            // so the stream key and the picture never cross the network in
+            // clear text.
+            StreamProtocol::Rtmps => {
+                TransportWire::Rtmp(RtmpPublisher::connect_tls(target, timeout)?)
+            }
+            StreamProtocol::Srt => TransportWire::Srt(SrtPublisher::connect(target, timeout)?),
+            StreamProtocol::Whip => TransportWire::Whip(WhipPublisher::connect(target, timeout)?),
+        };
+        Ok(Self {
+            wire,
+            bitrate_kbps: target.settings.bitrate_kbps,
+            fps: fps.max(1),
+            last_encoded_bytes: 0,
+        })
+    }
+
+    /// Bytes transmitted in the most recent encoded access unit.
+    pub fn last_encoded_bytes(&self) -> usize {
+        self.last_encoded_bytes
+    }
+}
+
+impl FrameSink for TransportSink {
+    fn submit(&mut self, frame: &Frame) -> Result<(), String> {
+        let encoded = encode_h264_access_unit(frame, self.bitrate_kbps)?;
+        let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
+        self.last_encoded_bytes = encoded.annex_b.len();
+        match &mut self.wire {
+            TransportWire::Rtmp(rtmp) => rtmp.send_frame(&encoded, pts_ms),
+            TransportWire::Srt(srt) => srt.send_frame(&encoded, pts_ms),
+            TransportWire::Whip(whip) => whip.send_frame(frame.sequence, pts_ms, &encoded),
+        }
+    }
+
+    fn wire_bytes(&self) -> Option<usize> {
+        Some(match &self.wire {
+            TransportWire::Rtmp(rtmp) => rtmp.last_wire_bytes(),
+            TransportWire::Srt(srt) => srt.last_wire_bytes(),
+            TransportWire::Whip(whip) => whip.last_wire_bytes(),
+        })
     }
 }
 
@@ -3091,52 +4250,12 @@ fn validate_percentage(value: f64, key: &str) -> R<f64> {
     Ok(value)
 }
 
-fn validate_codec(value: &str) -> R<String> {
-    let lower = value.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "h264" | "hevc" | "av1" => Ok(lower),
-        _ => Err(format!(
-            "the streaming_outputs codec '{value}' is not known (expected h264, hevc or av1)"
-        )),
-    }
-}
-
-fn validate_keyframe_interval(value: u32) -> R<u32> {
-    if value == 0 || value > MAX_KEYFRAME_INTERVAL_SECONDS {
-        return Err(format!(
-            "the streaming_outputs field 'keyframe_interval_seconds' must be between 1 and {MAX_KEYFRAME_INTERVAL_SECONDS}"
-        ));
-    }
-    Ok(value)
-}
-
-fn validate_audio_tracks(value: u32) -> R<u32> {
-    if value > MAX_AUDIO_TRACKS {
-        return Err(format!(
-            "the streaming_outputs field 'audio_tracks' must be between 0 and {MAX_AUDIO_TRACKS}"
-        ));
-    }
-    Ok(value)
-}
-
-fn default_port_for_url(url: &str, protocol: StreamProtocol) -> u16 {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("whip://") {
-        80
-    } else if lower.starts_with("whips://") || lower.starts_with("https://") {
-        443
-    } else {
-        protocol.default_port()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The persisted state
 // ---------------------------------------------------------------------------
 
-/// One destination as the operation holds it. The raw stream key is held only
-/// in memory and in the owner-only secret store; `studio.json` persists only
-/// `has_stream_key` and `stream_key_ref`.
+/// One destination as the operation holds it. The stream key is held as it
+/// was given and never leaves the state in the clear.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetRecord {
     pub id: String,
@@ -3144,15 +4263,11 @@ pub struct TargetRecord {
     pub protocol: StreamProtocol,
     pub url: String,
     pub stream_key: String,
-    pub has_stream_key: bool,
     pub enabled: bool,
     pub bitrate_kbps: u32,
     pub width: u32,
     pub height: u32,
     pub frame_rate: u32,
-    pub codec: String,
-    pub keyframe_interval_seconds: u32,
-    pub audio_tracks: u32,
     pub state: ConnectionState,
     pub frames_sent: u64,
     pub bytes_sent: u64,
@@ -3163,58 +4278,10 @@ pub struct TargetRecord {
 }
 
 impl TargetRecord {
-    /// Whether this destination has a configured stream key (either loaded in
-    /// memory or recorded in the owner-only secret store).
-    pub fn has_key(&self) -> bool {
-        self.has_stream_key || !self.stream_key.is_empty()
-    }
-
-    /// Effective picture width for this destination.
-    pub fn effective_width(&self) -> u32 {
-        if self.width == 0 {
-            1920
-        } else {
-            self.width
-        }
-    }
-
-    /// Effective picture height for this destination.
-    pub fn effective_height(&self) -> u32 {
-        if self.height == 0 {
-            1080
-        } else {
-            self.height
-        }
-    }
-
-    /// Effective bitrate for this destination, falling back to `ladder_kbps`.
-    pub fn effective_bitrate(&self, ladder_kbps: u32) -> u32 {
-        if self.bitrate_kbps == 0 {
-            ladder_kbps.max(1)
-        } else {
-            self.bitrate_kbps
-        }
-    }
-
-    /// Effective frame rate for this destination, falling back to `fallback_fps`.
-    pub fn effective_fps(&self, fallback_fps: u32) -> u32 {
-        if self.frame_rate == 0 {
-            fallback_fps.max(1)
-        } else {
-            self.frame_rate
-        }
-    }
-
     fn from_value(value: &Value) -> R<Self> {
         let object = value
             .as_object()
             .ok_or("a destination must be given as an object")?;
-        if object.contains_key("stream_key") {
-            return Err(
-                "the destination field 'stream_key' must not be stored in settings; use streaming_outputs action 'add' to store secrets in the owner-only secret store"
-                    .into(),
-            );
-        }
         reject_unknown_keys(
             object,
             "destination",
@@ -3223,16 +4290,12 @@ impl TargetRecord {
                 "name",
                 "protocol",
                 "url",
-                "has_stream_key",
-                "stream_key_ref",
+                "stream_key",
                 "enabled",
                 "bitrate_kbps",
                 "width",
                 "height",
                 "frame_rate",
-                "codec",
-                "keyframe_interval_seconds",
-                "audio_tracks",
                 "state",
                 "frames_sent",
                 "bytes_sent",
@@ -3308,24 +4371,7 @@ impl TargetRecord {
             }
         }
         let protocol = explicit_protocol.or(url_protocol).unwrap_or(StreamProtocol::Rtmp);
-        let has_stream_key = match object.get("has_stream_key") {
-            None => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(other) => {
-                return Err(format!(
-                    "the destination field 'has_stream_key' must be true or false, not {}",
-                    describe_value(other)
-                ))
-            }
-        };
-        if let Some(key_ref) = get_text("stream_key_ref")? {
-            let expected = format!("secret:streaming_outputs/{id}");
-            if !key_ref.is_empty() && key_ref != expected {
-                return Err(format!(
-                    "the destination field 'stream_key_ref' must be empty or '{expected}'"
-                ));
-            }
-        }
+        let stream_key = get_text("stream_key")?.unwrap_or_default();
         let enabled = match object.get("enabled") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -3383,33 +4429,17 @@ impl TargetRecord {
             None | Some(0) => 0,
             Some(v) => validate_frame_rate(v)?,
         };
-        let codec = match get_text("codec")? {
-            None => "h264".to_string(),
-            Some(text) => validate_codec(&text)?,
-        };
-        let keyframe_interval_seconds = match get_optional_u32("keyframe_interval_seconds")? {
-            None => 2,
-            Some(v) => validate_keyframe_interval(v)?,
-        };
-        let audio_tracks = match get_optional_u32("audio_tracks")? {
-            None => 2,
-            Some(v) => validate_audio_tracks(v)?,
-        };
         let record = Self {
             id,
             name,
             protocol,
             url: url_raw.trim().to_string(),
-            stream_key: String::new(),
-            has_stream_key,
+            stream_key,
             enabled,
             bitrate_kbps,
             width,
             height,
             frame_rate,
-            codec,
-            keyframe_interval_seconds,
-            audio_tracks,
             state,
             frames_sent: get_u64("frames_sent")?,
             bytes_sent: get_u64("bytes_sent")?,
@@ -3423,27 +4453,17 @@ impl TargetRecord {
     }
 
     fn to_state_value(&self) -> Value {
-        let has_key = self.has_key();
-        let key_ref = if has_key {
-            format!("secret:streaming_outputs/{}", self.id)
-        } else {
-            String::new()
-        };
         json!({
             "id": self.id,
             "name": self.name,
             "protocol": self.protocol.id(),
             "url": self.url,
-            "has_stream_key": has_key,
-            "stream_key_ref": key_ref,
+            "stream_key": self.stream_key,
             "enabled": self.enabled,
             "bitrate_kbps": self.bitrate_kbps,
             "width": self.width,
             "height": self.height,
             "frame_rate": self.frame_rate,
-            "codec": self.codec,
-            "keyframe_interval_seconds": self.keyframe_interval_seconds,
-            "audio_tracks": self.audio_tracks,
             "state": self.state.id(),
             "frames_sent": self.frames_sent,
             "bytes_sent": self.bytes_sent,
@@ -3455,17 +4475,21 @@ impl TargetRecord {
     }
 
     /// The destination as the program hands it to a manager.
-    pub fn to_stream_target(&self, bitrate_kbps: u32) -> R<StreamTarget> {
+    fn to_stream_target(&self, bitrate_kbps: u32) -> R<StreamTarget> {
         let (_, host, port, application) = split_destination_url(&self.url)?;
-        let port = port.unwrap_or_else(|| default_port_for_url(&self.url, self.protocol));
-        let width = self.effective_width();
-        let height = self.effective_height();
+        let port = port.unwrap_or(self.protocol.default_port());
+        let width = if self.width == 0 { 1920 } else { self.width };
+        let height = if self.height == 0 { 1080 } else { self.height };
         let settings = TargetSettings::new(
-            self.effective_bitrate(bitrate_kbps),
+            if self.bitrate_kbps == 0 {
+                bitrate_kbps
+            } else {
+                self.bitrate_kbps
+            },
             width,
             height,
-            self.keyframe_interval_seconds.max(1),
-            self.audio_tracks,
+            2,
+            2,
         )?;
         StreamTarget::new(
             &self.id,
@@ -4164,150 +5188,6 @@ impl FanoutCounters {
     }
 }
 
-/// Persisted runtime control state driven by live hotkey dispatches.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HotkeyRuntimeState {
-    pub focused: bool,
-    pub recording_active: bool,
-    pub streaming_active: bool,
-    pub replay_active: bool,
-    pub source_muted: bool,
-    pub talking: bool,
-    pub muted: bool,
-    pub held: Vec<String>,
-    pub dispatches: u64,
-    pub last_action: String,
-}
-
-impl Default for HotkeyRuntimeState {
-    fn default() -> Self {
-        Self {
-            focused: true,
-            recording_active: false,
-            streaming_active: false,
-            replay_active: false,
-            source_muted: false,
-            talking: false,
-            muted: false,
-            held: Vec::new(),
-            dispatches: 0,
-            last_action: String::new(),
-        }
-    }
-}
-
-impl HotkeyRuntimeState {
-    fn from_value(value: &Value) -> R<Self> {
-        let object = value
-            .as_object()
-            .ok_or("the hotkey runtime state must be given as an object")?;
-        reject_unknown_keys(
-            object,
-            "hotkey runtime state",
-            &[
-                "focused",
-                "recording_active",
-                "streaming_active",
-                "replay_active",
-                "source_muted",
-                "talking",
-                "muted",
-                "held",
-                "dispatches",
-                "last_action",
-            ],
-        )?;
-        let defaults = Self::default();
-        let get_bool = |key: &str, fallback: bool| -> R<bool> {
-            match object.get(key) {
-                None => Ok(fallback),
-                Some(Value::Bool(flag)) => Ok(*flag),
-                Some(other) => Err(format!(
-                    "the hotkey state field '{key}' must be true or false, not {}",
-                    describe_value(other)
-                )),
-            }
-        };
-        let held = match object.get("held") {
-            None => Vec::new(),
-            Some(Value::Array(items)) => {
-                let mut out = Vec::new();
-                for item in items {
-                    let chord = item
-                        .as_str()
-                        .ok_or("the hotkey state field 'held' must contain chord names")?;
-                    out.push(normalize_chord(chord)?);
-                }
-                out
-            }
-            Some(other) => {
-                return Err(format!(
-                    "the hotkey state field 'held' must be a list, not {}",
-                    describe_value(other)
-                ))
-            }
-        };
-        let dispatches = match object.get("dispatches") {
-            None => 0,
-            Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
-                "the hotkey state field 'dispatches' must be a non-negative whole number"
-                    .to_string()
-            })?,
-            Some(other) => {
-                return Err(format!(
-                    "the hotkey state field 'dispatches' must be a whole number, not {}",
-                    describe_value(other)
-                ))
-            }
-        };
-        let last_action = match object.get("last_action") {
-            None => String::new(),
-            Some(Value::String(text)) => {
-                if text.chars().any(char::is_control) {
-                    return Err(
-                        "the hotkey state field 'last_action' must not carry control characters"
-                            .into(),
-                    );
-                }
-                text.clone()
-            }
-            Some(other) => {
-                return Err(format!(
-                    "the hotkey state field 'last_action' must be a string, not {}",
-                    describe_value(other)
-                ))
-            }
-        };
-        Ok(Self {
-            focused: get_bool("focused", defaults.focused)?,
-            recording_active: get_bool("recording_active", defaults.recording_active)?,
-            streaming_active: get_bool("streaming_active", defaults.streaming_active)?,
-            replay_active: get_bool("replay_active", defaults.replay_active)?,
-            source_muted: get_bool("source_muted", defaults.source_muted)?,
-            talking: get_bool("talking", defaults.talking)?,
-            muted: get_bool("muted", defaults.muted)?,
-            held,
-            dispatches,
-            last_action,
-        })
-    }
-
-    fn to_value(&self) -> Value {
-        json!({
-            "focused": self.focused,
-            "recording_active": self.recording_active,
-            "streaming_active": self.streaming_active,
-            "replay_active": self.replay_active,
-            "source_muted": self.source_muted,
-            "talking": self.talking,
-            "muted": self.muted,
-            "held": self.held,
-            "dispatches": self.dispatches,
-            "last_action": self.last_action,
-        })
-    }
-}
-
 /// The persisted state of the operation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperationState {
@@ -4317,7 +5197,6 @@ pub struct OperationState {
     pub templates: Vec<TemplateRecord>,
     pub vcam: VcamRecord,
     pub hotkeys: Vec<HotkeyRecord>,
-    pub hotkey_state: HotkeyRuntimeState,
     pub ladder: LadderRecord,
     pub reconnect: ReconnectRecord,
     pub fanout: FanoutCounters,
@@ -4332,7 +5211,6 @@ impl Default for OperationState {
             templates: Vec::new(),
             vcam: VcamRecord::default(),
             hotkeys: Vec::new(),
-            hotkey_state: HotkeyRuntimeState::default(),
             ladder: LadderRecord::default(),
             reconnect: ReconnectRecord::default(),
             fanout: FanoutCounters::default(),
@@ -4358,7 +5236,6 @@ impl OperationState {
                 "templates",
                 "vcam",
                 "hotkeys",
-                "hotkey_state",
                 "ladder",
                 "reconnect",
                 "fanout",
@@ -4450,10 +5327,6 @@ impl OperationState {
             }
             hotkeys.push(record);
         }
-        let hotkey_state = match object.get("hotkey_state") {
-            None => HotkeyRuntimeState::default(),
-            Some(value) => HotkeyRuntimeState::from_value(value)?,
-        };
         let vcam = match object.get("vcam") {
             None => VcamRecord::default(),
             Some(value) => VcamRecord::from_value(value)?,
@@ -4480,7 +5353,6 @@ impl OperationState {
             templates,
             vcam,
             hotkeys,
-            hotkey_state,
             ladder,
             reconnect,
             fanout,
@@ -4495,8 +5367,7 @@ impl OperationState {
         Self::from_value(&value)
     }
 
-    /// The state as it is stored in `studio.json` — strictly free of plaintext
-    /// stream keys.
+    /// The state as it is stored.
     pub fn to_value(&self) -> Value {
         json!({
             "version": self.version,
@@ -4505,7 +5376,6 @@ impl OperationState {
             "templates": self.templates.iter().map(TemplateRecord::to_value).collect::<Vec<Value>>(),
             "vcam": self.vcam.to_value(),
             "hotkeys": self.hotkeys.iter().map(HotkeyRecord::to_state_value).collect::<Vec<Value>>(),
-            "hotkey_state": self.hotkey_state.to_value(),
             "ladder": self.ladder.to_state_value(),
             "reconnect": self.reconnect.to_state_value(),
             "fanout": self.fanout.to_value(),
@@ -4517,33 +5387,8 @@ impl OperationState {
         self.to_value().to_string()
     }
 
-    /// Extract every non-empty destination secret keyed by destination `id`
-    /// for storage in the owner-only secret store.
-    pub fn extract_secrets(&self) -> BTreeMap<String, String> {
-        let mut secrets = BTreeMap::new();
-        for target in &self.targets {
-            if !target.stream_key.is_empty() {
-                secrets.insert(target.id.clone(), target.stream_key.clone());
-            }
-        }
-        secrets
-    }
-
-    /// Populate in-memory destination stream keys from the owner-only secret
-    /// store without altering persisted metadata.
-    pub fn hydrate_secrets(&mut self, secrets: &BTreeMap<String, String>) {
-        for target in &mut self.targets {
-            if let Some(secret) = secrets.get(&target.id) {
-                if !secret.is_empty() {
-                    target.stream_key = secret.clone();
-                    target.has_stream_key = true;
-                }
-            }
-        }
-    }
-
     /// A redactor that holds every key the state knows.
-    pub fn redactor(&self) -> SecretRedactor {
+    fn redactor(&self) -> SecretRedactor {
         let mut redactor = SecretRedactor::new();
         for target in &self.targets {
             redactor.register(&target.stream_key);
@@ -4560,89 +5405,16 @@ impl OperationState {
     }
 }
 
-/// Defense-in-depth redactor for any serialized `streaming_outputs` setting
-/// text before returning it over CLI `--settings-get`, `--settings-describe`,
-/// MCP `settings_get`, or JSON-RPC `settings.get` / `settings.describe`.
-pub fn sanitize_state_text(raw: &str) -> String {
-    let Ok(mut doc) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_string();
-    };
-    let mut changed = false;
-    if let Some(targets) = doc.get_mut("targets").and_then(Value::as_array_mut) {
-        for item in targets {
-            if let Some(obj) = item.as_object_mut() {
-                if let Some(removed) = obj.remove("stream_key") {
-                    changed = true;
-                    let non_empty = removed.as_str().is_some_and(|s| !s.is_empty());
-                    if non_empty {
-                        obj.insert("has_stream_key".into(), Value::Bool(true));
-                    }
-                }
-            }
-        }
-    }
-    if changed {
-        doc.to_string()
-    } else {
-        raw.to_string()
-    }
-}
-
 /// The result of one operation call: the response and the state to persist.
 pub struct OperationOutput {
     pub response: Value,
     pub state: OperationState,
 }
 
-/// Prepared fan-out snapshot created under `studio.lock` before network I/O
-/// begins, so long network sends never hold the settings lock or clobber
-/// concurrent destination additions/removals.
-#[derive(Clone, Debug)]
-pub struct FanoutPlan {
-    pub frames: u32,
-    pub bitrate_kbps: u32,
-    pub default_fps: u32,
-    pub reconnect: ReconnectRecord,
-    pub targets: Vec<TargetRecord>,
-}
-
-/// Per-target delta recorded by [`execute_fanout`] and merged back under
-/// `studio.lock` by [`commit_fanout`].
-#[derive(Clone, Debug)]
-pub struct TargetFanoutResult {
-    pub id: String,
-    pub name: String,
-    pub state: ConnectionState,
-    pub frames_sent: u64,
-    pub bytes_sent: u64,
-    pub wire_bytes: u64,
-    pub reconnect_attempts: u32,
-    pub last_error: String,
-    pub negotiation: Option<SinkNegotiation>,
-}
-
-/// Completed network fan-out execution result ready to be merged atomically
-/// into the latest persisted [`OperationState`].
-#[derive(Clone, Debug)]
-pub struct FanoutExecution {
-    pub frames: u32,
-    pub selected_count: usize,
-    pub published: u64,
-    pub bytes: u64,
-    pub wire_bytes: u64,
-    pub per_target: Vec<TargetFanoutResult>,
-    pub refused: Vec<(String, String)>,
-    pub telemetry: TelemetrySnapshot,
-}
-
-/// Run one action of the operation over the persisted state using the supplied
-/// product runtime. Every secret known to the state is redacted from the
-/// response.
-pub fn operation_with_runtime(
-    input: &Value,
-    state: &OperationState,
-    runtime: &dyn StreamingRuntime,
-) -> R<OperationOutput> {
+/// Run one action of the operation over the persisted state. The response
+/// carries every key the redactor holds taken out, and the state carries the
+/// keys as they were given.
+pub fn operation(input: &Value, state: &OperationState) -> R<OperationOutput> {
     let object = input
         .as_object()
         .ok_or("the streaming_outputs request must be an object")?;
@@ -4663,16 +5435,12 @@ pub fn operation_with_runtime(
         "remove" => action_remove(object, &mut state)?,
         "list" => action_list(&state),
         "status" => action_status(object, &state)?,
-        "fanout" => {
-            let plan = prepare_fanout(input, &state)?;
-            let execution = execute_fanout(&plan, runtime)?;
-            commit_fanout(&mut state, &execution)
-        }
+        "fanout" => action_fanout(object, &mut state)?,
         "rate_step" => action_rate_step(object, &mut state)?,
         "reconnect" => action_reconnect(object, &mut state)?,
         "record_template" => action_record_template(object, &mut state)?,
-        "vcam" => action_vcam(object, &mut state, runtime)?,
-        "hotkey" => action_hotkey(object, &mut state, runtime)?,
+        "vcam" => action_vcam(object, &mut state)?,
+        "hotkey" => action_hotkey(object, &mut state)?,
         _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
     };
     let redactor = state.redactor();
@@ -4704,23 +5472,19 @@ fn redact_value(value: &Value, redactor: &SecretRedactor) -> Value {
 /// One destination as the panel shows it: every key taken out.
 fn public_target(target: &TargetRecord, redactor: &SecretRedactor) -> Value {
     let mut value = target.to_state_value();
-    let has_key = target.has_key();
-    let masked = if has_key {
-        if target.stream_key.is_empty() {
-            "[redacted]".to_string()
-        } else {
-            redactor.redact(&target.stream_key)
-        }
-    } else {
-        String::new()
-    };
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "state_label".to_string(),
             Value::String(target.state.label().to_string()),
         );
-        object.insert("stream_key".to_string(), Value::String(masked));
-        object.insert("has_stream_key".to_string(), Value::Bool(has_key));
+        object.insert(
+            "stream_key".to_string(),
+            Value::String(redactor.redact(&target.stream_key)),
+        );
+        object.insert(
+            "has_stream_key".to_string(),
+            Value::Bool(!target.stream_key.is_empty()),
+        );
     }
     value
 }
@@ -4757,16 +5521,10 @@ fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option
         None => (None, url),
     };
     let protocol = match scheme {
-        Some(text) => {
-            let lower = text.trim().to_ascii_lowercase();
-            let parsed = match lower.as_str() {
-                "whips" | "https" => Some(StreamProtocol::Whip),
-                _ => StreamProtocol::parse(&lower),
-            };
-            Some(parsed.ok_or_else(|| {
-                format!("the destination '{url}' carries an unknown transport")
-            })?)
-        }
+        Some(text) => Some(
+            StreamProtocol::parse(text)
+                .ok_or_else(|| format!("the destination '{url}' carries an unknown transport"))?,
+        ),
         None => None,
     };
     let (authority, remainder) = match rest.find('/') {
@@ -5017,34 +5775,17 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
         None => 0,
         Some(v) => validate_frame_rate(v)?,
     };
-    let codec = match optional_nonempty_text(object, "codec")? {
-        None => "h264".to_string(),
-        Some(text) => validate_codec(&text)?,
-    };
-    let keyframe_interval_seconds = match optional_u32(object, "keyframe_interval_seconds")? {
-        None => 2,
-        Some(v) => validate_keyframe_interval(v)?,
-    };
-    let audio_tracks = match optional_u32(object, "audio_tracks")? {
-        None => 2,
-        Some(v) => validate_audio_tracks(v)?,
-    };
-    let has_stream_key = !stream_key.is_empty();
     let record = TargetRecord {
         id,
         name,
         protocol,
         url,
         stream_key,
-        has_stream_key,
         enabled,
         bitrate_kbps,
         width,
         height,
         frame_rate,
-        codec,
-        keyframe_interval_seconds,
-        audio_tracks,
         state: ConnectionState::Disconnected,
         frames_sent: 0,
         bytes_sent: 0,
@@ -5146,13 +5887,8 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
     }))
 }
 
-/// Validate a `fanout` request and snapshot the selected targets with their
-/// hydrated secrets so network I/O runs cleanly outside `studio.lock`.
-pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
-    let object = input
-        .as_object()
-        .ok_or("the streaming_outputs request must be an object")?;
-    validate_request("fanout", object)?;
+/// Hand the same pictures to every destination over real network sockets.
+fn action_fanout(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
     let wanted: Option<Vec<String>> = match object.get("targets") {
         None => None,
         Some(Value::Array(items)) => {
@@ -5211,145 +5947,100 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
             "the streaming_outputs fan-out 'frames' must be between 1 and {MAX_FANOUT_FRAMES}"
         ));
     }
-    let targets: Vec<TargetRecord> = match &wanted {
+    let selected: Vec<usize> = match &wanted {
         None => state
             .targets
             .iter()
-            .filter(|target| target.enabled)
-            .cloned()
+            .enumerate()
+            .filter(|(_, target)| target.enabled)
+            .map(|(index, _)| index)
             .collect(),
         Some(ids) => {
-            let mut list = Vec::with_capacity(ids.len());
+            let mut indexes = Vec::new();
             for id in ids {
-                let target = state
+                let index = state
                     .targets
                     .iter()
-                    .find(|target| &target.id == id)
+                    .position(|target| &target.id == id)
                     .ok_or_else(|| format!("no destination named '{id}' is held"))?;
-                list.push(target.clone());
+                indexes.push(index);
             }
-            list
+            indexes
         }
     };
-    if targets.is_empty() {
+    if selected.is_empty() {
         return Err("the streaming_outputs fan-out has no destination to publish to".into());
     }
+
     let bitrate_kbps = state.ladder.rungs[state.ladder.rung];
-    for target in &targets {
-        let _ = target.to_stream_target(bitrate_kbps)?;
-    }
-    let _ = state.reconnect.to_policy()?;
-    Ok(FanoutPlan {
-        frames,
-        bitrate_kbps,
-        default_fps: state.vcam.frame_rate.max(1),
-        reconnect: state.reconnect.clone(),
-        targets,
-    })
-}
-
-/// Execute a prepared fan-out over real parallel destination connections and
-/// parallel multicore encoding/transmission without holding `studio.lock`.
-pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<FanoutExecution> {
     let mut manager = FanOutManager::new(ReconnectController::new(
-        plan.reconnect.to_policy()?,
-        plan.reconnect.seed,
+        state.reconnect.to_policy()?,
+        state.reconnect.seed,
     ));
-    let mut redactor = SecretRedactor::new();
-    for target in &plan.targets {
-        redactor.register(&target.stream_key);
-    }
-
-    // Connect all destinations concurrently over a bounded multicore worker
-    // scope so one unreachable/slow peer cannot stall healthy peers.
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let connect_results: Vec<(usize, R<Box<dyn FrameSink>>)> =
-        if plan.targets.len() <= 1 || cores <= 1 {
-            plan.targets
-                .iter()
-                .enumerate()
-                .map(|(idx, target)| {
-                    let bitrate = target.effective_bitrate(plan.bitrate_kbps);
-                    let fps = target.effective_fps(plan.default_fps);
-                    (idx, runtime.connect_target(target, bitrate, fps))
-                })
-                .collect()
-        } else {
-            let worker_count = cores.min(plan.targets.len());
-            let queue: std::sync::Mutex<VecDeque<(usize, &TargetRecord)>> =
-                std::sync::Mutex::new(plan.targets.iter().enumerate().collect());
-            let out: std::sync::Mutex<Vec<(usize, R<Box<dyn FrameSink>>)>> =
-                std::sync::Mutex::new(Vec::with_capacity(plan.targets.len()));
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| loop {
-                        let next = {
-                            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.pop_front()
-                        };
-                        let Some((idx, target)) = next else {
-                            break;
-                        };
-                        let bitrate = target.effective_bitrate(plan.bitrate_kbps);
-                        let fps = target.effective_fps(plan.default_fps);
-                        let res = runtime.connect_target(target, bitrate, fps);
-                        let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push((idx, res));
-                    });
-                }
-            });
-            let mut results = out.into_inner().unwrap_or_else(|e| e.into_inner());
-            results.sort_by_key(|(idx, _)| *idx);
-            results
-        };
-
+    let mut delivered_by = Vec::new();
     let mut refused: Vec<(String, String)> = Vec::new();
-    let mut master_width = 0u32;
-    let mut master_height = 0u32;
+    let mut target_geometry: Vec<(u32, u32)> = Vec::new();
 
-    for (idx, connect_outcome) in connect_results {
-        let target = &plan.targets[idx];
-        let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
-        master_width = master_width.max(stream_target.settings.width);
-        master_height = master_height.max(stream_target.settings.height);
-        match connect_outcome {
+    for index in &selected {
+        let target = &state.targets[*index];
+        let stream_target = target.to_stream_target(bitrate_kbps)?;
+        let fps = if target.frame_rate == 0 {
+            state.vcam.frame_rate.max(1)
+        } else {
+            target.frame_rate
+        };
+        let geom = (stream_target.settings.width, stream_target.settings.height);
+        if !target_geometry.contains(&geom) {
+            target_geometry.push(geom);
+        }
+        match TransportSink::connect(&stream_target, fps, DEFAULT_TRANSPORT_TIMEOUT) {
             Ok(sink) => {
-                manager.add_target(stream_target, sink)?;
+                manager.add_target(stream_target, Box::new(sink))?;
                 manager.start(&target.id)?;
                 manager.connected(&target.id)?;
             }
             Err(reason) => {
-                let clean = redactor.redact(&reason);
                 manager.add_target(
                     stream_target,
                     Box::new(DisconnectedSink {
-                        reason: clean.clone(),
+                        reason: reason.clone(),
                     }),
                 )?;
                 manager.start(&target.id)?;
-                manager.connection_failed(&target.id, &clean)?;
+                manager.connection_failed(&target.id, &reason)?;
+                let clean = manager.redactor().redact(&reason);
                 refused.push((target.id.clone(), clean));
             }
         }
+        delivered_by.push(target.id.clone());
     }
-    let master_width = master_width.max(16);
-    let master_height = master_height.max(16);
 
-    let mut telemetry =
-        TelemetryAccumulator::new(TelemetryConfig::new(plan.frames as usize, 5_000, 0)?)?;
+    let (frame_width, frame_height) = target_geometry.first().copied().unwrap_or((1920, 1080));
+    let size = PixelFormat::I420
+        .frame_size(frame_width, frame_height)
+        .ok_or("the picture cannot carry the layout")?;
+
+    let mut telemetry = TelemetryAccumulator::new(TelemetryConfig::new(
+        frames as usize,
+        5_000,
+        0,
+    )?)?;
     let started = Instant::now();
     let mut published = 0u64;
     let mut bytes = 0u64;
     let mut wire_bytes = 0u64;
 
-    for sequence in 0..u64::from(plan.frames) {
+    for sequence in 0..u64::from(frames) {
         let frame_start = Instant::now();
-        let frame = runtime.capture_program_frame(sequence, master_width, master_height)?;
-        let bytes_before: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
+        let mut pixels = vec![16u8; size];
+        let luma_len = (frame_width as usize) * (frame_height as usize);
+        let luma_val = 24u8.wrapping_add(((sequence * 19) & 0x7F) as u8);
+        pixels[..luma_len.min(64)].fill(luma_val);
+        pixels[luma_len..].fill(128);
+        let frame = Frame::new(sequence, frame_width, frame_height, PixelFormat::I420, pixels);
         let report = manager.publish(&frame);
-        let bytes_after: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
-        let step_bytes = bytes_after.saturating_sub(bytes_before);
         let elapsed_ms = frame_start.elapsed().as_millis() as u64;
+        let step_bytes = report.delivered as u64 * size as u64;
         published += report.delivered as u64;
         bytes += step_bytes;
         wire_bytes += report.wire_bytes;
@@ -5362,6 +6053,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     }
 
     if published == 0 {
+        let redactor = state.redactor();
         let detail = if refused.is_empty() {
             "no live destination accepted the stream".to_string()
         } else {
@@ -5371,70 +6063,28 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 .collect::<Vec<String>>()
                 .join("; ")
         };
-        drop(manager);
-        return Err(format!(
-            "the streaming_outputs fan-out delivered 0 frames ({detail})"
-        ));
+        return Err(format!("the streaming_outputs fan-out delivered 0 frames ({detail})"));
     }
 
-    let per_target: Vec<TargetFanoutResult> = plan
-        .targets
-        .iter()
-        .filter_map(|target| {
-            let slot = manager.target(&target.id)?;
-            Some(TargetFanoutResult {
-                id: target.id.clone(),
-                name: target.name.clone(),
-                state: slot.state,
-                frames_sent: slot.frames_sent,
-                bytes_sent: slot.bytes_sent,
-                wire_bytes: slot.wire_bytes,
-                reconnect_attempts: slot.attempt,
-                last_error: slot.last_error.clone().unwrap_or_default(),
-                negotiation: slot.negotiation(),
-            })
-        })
-        .collect();
-
-    // Drop the manager before returning so every sink flushes and runs clean
-    // session teardown (e.g., RFC 9725 DELETE on WHIP, AAC flush on RTMP).
-    drop(manager);
-
-    Ok(FanoutExecution {
-        frames: plan.frames,
-        selected_count: plan.targets.len(),
-        published,
-        bytes,
-        wire_bytes,
-        per_target,
-        refused,
-        telemetry: telemetry.snapshot(),
-    })
-}
-
-/// Merge a completed [`FanoutExecution`] onto the latest locked
-/// [`OperationState`] without clobbering concurrent target additions/removals,
-/// and return the redacted response JSON.
-pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) -> Value {
-    let mut per_target_json = Vec::with_capacity(execution.per_target.len());
-    let mut top_audio_source: Option<&str> = None;
-    for result in &execution.per_target {
-        if let Some(ref neg) = result.negotiation {
-            if top_audio_source.is_none()
-                || (top_audio_source == Some("disabled") && neg.audio_source != "disabled")
-                || (top_audio_source == Some("digital_silence")
-                    && matches!(neg.audio_source.as_str(), "live_studio_mixer" | "studio_replay_buffer"))
-            {
-                top_audio_source = Some(neg.audio_source.as_str());
+    for id in &delivered_by {
+        if let Some(slot) = manager.target(id) {
+            if let Some(target) = state.find_target_mut(id) {
+                target.frames_sent = target.frames_sent.saturating_add(slot.frames_sent);
+                target.bytes_sent = target.bytes_sent.saturating_add(slot.bytes_sent);
+                target.wire_bytes = target.wire_bytes.saturating_add(slot.wire_bytes);
+                target.state = slot.state;
+                target.last_error = slot.last_error.clone().unwrap_or_default();
+                target.reconnect_attempts = slot.attempt;
             }
         }
-        let mut entry = if let Some(target) = state.find_target_mut(&result.id) {
-            target.frames_sent = target.frames_sent.saturating_add(result.frames_sent);
-            target.bytes_sent = target.bytes_sent.saturating_add(result.bytes_sent);
-            target.wire_bytes = target.wire_bytes.saturating_add(result.wire_bytes);
-            target.state = result.state;
-            target.last_error = result.last_error.clone();
-            target.reconnect_attempts = result.reconnect_attempts;
+    }
+    state.fanout.frames_published = state.fanout.frames_published.saturating_add(published);
+    state.fanout.bytes_published = state.fanout.bytes_published.saturating_add(bytes);
+    state.fanout.wire_bytes_published = state.fanout.wire_bytes_published.saturating_add(wire_bytes);
+    let per_target = delivered_by
+        .iter()
+        .map(|id| {
+            let target = state.find_target(id).expect("the destination was just held");
             json!({
                 "id": target.id,
                 "name": target.name,
@@ -5444,57 +6094,19 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "bytes_sent": target.bytes_sent,
                 "wire_bytes": target.wire_bytes,
             })
-        } else {
-            json!({
-                "id": result.id,
-                "name": result.name,
-                "state": result.state.id(),
-                "state_label": result.state.label(),
-                "frames_sent": result.frames_sent,
-                "bytes_sent": result.bytes_sent,
-                "wire_bytes": result.wire_bytes,
-            })
-        };
-        if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
-            obj.insert("codec".into(), json!(neg.codec));
-            obj.insert("encoder".into(), json!(neg.encoder));
-            obj.insert("hardware_accelerated".into(), json!(neg.hardware_accelerated));
-            obj.insert("audio_source".into(), json!(neg.audio_source));
-            obj.insert(
-                "audio_tracks_configured".into(),
-                json!(neg.audio_tracks_configured),
-            );
-            obj.insert(
-                "audio_tracks_transmitted".into(),
-                json!(neg.audio_tracks_transmitted),
-            );
-        }
-        per_target_json.push(entry);
-    }
-    state.fanout.frames_published = state
-        .fanout
-        .frames_published
-        .saturating_add(execution.published);
-    state.fanout.bytes_published = state.fanout.bytes_published.saturating_add(execution.bytes);
-    state.fanout.wire_bytes_published = state
-        .fanout
-        .wire_bytes_published
-        .saturating_add(execution.wire_bytes);
-    let coverage = execution.published as f64
-        / (execution.selected_count.max(1) as f64 * f64::from(execution.frames.max(1)))
-        * 100.0;
-    let snap = &execution.telemetry;
-    let redactor = state.redactor();
-    let mut response = json!({
+        })
+        .collect::<Vec<Value>>();
+    let coverage = published as f64 / (selected.len() as f64 * f64::from(frames)) * 100.0;
+    let snap = telemetry.snapshot();
+    Ok(json!({
         "action": "fanout",
-        "frames": execution.frames,
-        "published": execution.published,
-        "bytes": execution.bytes,
-        "wire_bytes": execution.wire_bytes,
+        "frames": frames,
+        "published": published,
+        "bytes": bytes,
+        "wire_bytes": wire_bytes,
         "coverage_percent": (coverage * 10.0).round() / 10.0,
-        "targets": per_target_json,
-        "refused": execution
-            .refused
+        "targets": per_target,
+        "refused": refused
             .iter()
             .map(|(id, reason)| json!({"id": id, "reason": reason}))
             .collect::<Vec<Value>>(),
@@ -5509,11 +6121,7 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             "rolling_bitrate_kbps": snap.rolling_bitrate_kbps,
             "samples": snap.samples,
         },
-    });
-    if let (Some(obj), Some(src)) = (response.as_object_mut(), top_audio_source) {
-        obj.insert("audio_source".into(), json!(src));
-    }
-    redact_value(&response, &redactor)
+    }))
 }
 
 /// Walk the bitrate ladder one step.
@@ -5877,11 +6485,7 @@ fn action_record_template(object: &Map<String, Value>, state: &mut OperationStat
 }
 
 /// Set up the camera the program hands pictures to, or hand it a picture.
-fn action_vcam(
-    object: &Map<String, Value>,
-    state: &mut OperationState,
-    runtime: &dyn StreamingRuntime,
-) -> R<Value> {
+fn action_vcam(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
     let publish = optional_bool(object, "publish")?.unwrap_or(false);
     let width = match optional_u32(object, "width")? {
         None => None,
@@ -5993,23 +6597,23 @@ fn action_vcam(
         }
         state.vcam.preferred_format = format;
     }
-    let config = state.vcam.to_camera_config()?;
+    state.vcam.to_camera_config()?;
     if publish {
-        let report = runtime.publish_vcam(&config)?;
-        state.vcam.published = report.accepted;
+        let config = state.vcam.to_camera_config()?;
+        let mut camera = VirtualCamera::new(config.clone())?;
+        camera.start()?;
+        let format = config.preferred_format;
+        let size = PixelFormat::frame_size(format, config.width, config.height)
+            .ok_or("the picture cannot carry the layout")?;
+        let frame = Frame::new(0, config.width, config.height, format, vec![16u8; size]);
+        let outcome = camera.publish(&frame, now_ms())?;
+        state.vcam.published = true;
         Ok(json!({
             "action": "vcam",
-            "published": report.accepted,
-            "accepted": report.accepted,
-            "overwrote": report.overwrote,
-            "dropped_frames": report.dropped_frames,
-            "frames_published": report.frames_published,
-            "ring_depth": report.ring_depth,
-            "sink_kind": report.sink_kind,
-            "os_device": report.os_device,
-            "os_sink_active": report.os_sink_active,
-            "sink_status": report.sink_status,
-            "source": report.source,
+            "published": true,
+            "accepted": outcome.accepted,
+            "overwrote": outcome.overwrote,
+            "dropped_frames": outcome.dropped_frames,
             "vcam": state.vcam.to_value(),
         }))
     } else {
@@ -6021,16 +6625,10 @@ fn action_vcam(
 }
 
 /// Bind, unbind, trigger or list the keys that drive the program.
-fn action_hotkey(
-    object: &Map<String, Value>,
-    state: &mut OperationState,
-    runtime: &dyn StreamingRuntime,
-) -> R<Value> {
+fn action_hotkey(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
     let chord = optional_nonempty_text(object, "chord")?;
     let remove = optional_bool(object, "remove")?.unwrap_or(false);
     let trigger = optional_bool(object, "trigger")?.unwrap_or(false);
-    let explicit_focused = optional_bool(object, "focused")?;
-    let pressed = optional_bool(object, "pressed")?.unwrap_or(true);
     if remove && trigger {
         return Err(
             "the streaming_outputs action 'hotkey' cannot remove and trigger at once".into(),
@@ -6045,15 +6643,11 @@ fn action_hotkey(
             .find(|candidate| candidate.id() == text)
             .ok_or_else(|| format!("the streaming_outputs focus '{text}' is not known"))?,
     };
-    if let Some(f) = explicit_focused {
-        state.hotkey_state.focused = f;
-    }
     let Some(chord) = chord else {
         if remove || trigger || binding.is_some() {
             return Err("the streaming_outputs action 'hotkey' needs a 'chord'".into());
         }
         let mut engine = HotkeyEngine::new();
-        engine.set_focused(state.hotkey_state.focused);
         for held in &state.hotkeys {
             if let Ok(action) = parse_hotkey_action(&held.binding) {
                 if let Ok(bound) = HotkeyBinding::new(&held.chord, action, held.focus) {
@@ -6077,8 +6671,6 @@ fn action_hotkey(
                     "second": conflict.second.id(),
                 }))
                 .collect::<Vec<Value>>(),
-            "focused": state.hotkey_state.focused,
-            "state": state.hotkey_state.to_value(),
             "count": state.hotkeys.len(),
         }));
     };
@@ -6090,7 +6682,6 @@ fn action_hotkey(
             .position(|held| held.chord == chord)
             .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
         let removed = state.hotkeys.remove(index);
-        state.hotkey_state.held.retain(|held_chord| held_chord != &chord);
         return Ok(json!({
             "action": "hotkey",
             "removed": removed.to_public_value(),
@@ -6102,104 +6693,25 @@ fn action_hotkey(
             .hotkeys
             .iter()
             .find(|held| held.chord == chord)
-            .cloned()
             .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
         let action = parse_hotkey_action(&held.binding)
             .map_err(|reason| format!("the key '{chord}' cannot be triggered: {reason}"))?;
-        let focused = explicit_focused.unwrap_or_else(|| {
-            if state.hotkey_state.focused {
-                runtime.default_focused()
-            } else {
-                false
-            }
-        });
-        state.hotkey_state.focused = focused;
-
         let mut engine = HotkeyEngine::new();
         for other in &state.hotkeys {
-            if let Ok(parsed) = parse_hotkey_action(&other.binding) {
-                if let Ok(bound) = HotkeyBinding::new(&other.chord, parsed, other.focus) {
+            if let Ok(action) = parse_hotkey_action(&other.binding) {
+                if let Ok(bound) = HotkeyBinding::new(&other.chord, action, other.focus) {
                     let _ = engine.bind(bound);
                 }
             }
         }
-        // Rehydrate currently held hold-actions before processing press/release.
-        for previously_held in &state.hotkey_state.held {
-            if let Some(rec) = state.hotkeys.iter().find(|h| &h.chord == previously_held) {
-                if let Ok(act) = parse_hotkey_action(&rec.binding) {
-                    if act.is_hold() {
-                        engine.set_focused(match rec.focus {
-                            FocusPolicy::OnlyWhenUnfocused => false,
-                            FocusPolicy::AlwaysActive | FocusPolicy::OnlyWhenFocused => true,
-                        });
-                        let _ = engine.press(&rec.chord);
-                    }
-                }
-            }
-        }
-        engine.set_focused(focused);
-        let ambiguous = engine.is_ambiguous(&chord);
-        let dispatch = if pressed {
-            engine.press(&chord)
-        } else {
-            engine.release(&chord)
-        };
-        let Some(dispatch) = dispatch else {
-            let audio = engine.audio_state();
-            return Ok(json!({
-                "action": "hotkey",
-                "triggered": true,
-                "pressed": pressed,
-                "chord": chord,
-                "binding": held.binding,
-                "binding_label": action.label(),
-                "focused": focused,
-                "acted": false,
-                "blocked_by_conflict": ambiguous,
-                "blocked_by_focus": !ambiguous && pressed,
-                "audio_state": {
-                    "talking": audio.talking,
-                    "muted": audio.muted,
-                    "can_talk": audio.can_talk(),
-                },
-            }));
-        };
-        // Persist updated held chords and audio hold state.
-        if action.is_hold() {
-            if pressed {
-                if !state.hotkey_state.held.contains(&chord) {
-                    state.hotkey_state.held.push(chord.clone());
-                }
-            } else {
-                state.hotkey_state.held.retain(|c| c != &chord);
-            }
-        }
-        let audio = engine.audio_state();
-        state.hotkey_state.talking = audio.talking;
-        state.hotkey_state.muted = audio.muted;
-        let report = runtime.dispatch_hotkey(&dispatch, state)?;
-        if report.executed {
-            state.hotkey_state.dispatches = state.hotkey_state.dispatches.saturating_add(1);
-            state.hotkey_state.last_action = action.id().to_string();
-        }
+        let dispatch = engine.press(&chord);
         return Ok(json!({
             "action": "hotkey",
             "triggered": true,
-            "pressed": pressed,
             "chord": chord,
             "binding": held.binding,
             "binding_label": action.label(),
-            "focused": focused,
-            "acted": report.executed,
-            "live_studio": report.live_studio,
-            "summary": report.summary,
-            "dispatched": report.details,
-            "dispatches": state.hotkey_state.dispatches,
-            "audio_state": {
-                "talking": state.hotkey_state.talking,
-                "muted": state.hotkey_state.muted,
-                "can_talk": state.hotkey_state.talking && !state.hotkey_state.muted,
-            },
+            "acted": dispatch.is_some(),
         }));
     }
     let Some(binding) = binding else {

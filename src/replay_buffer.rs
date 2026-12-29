@@ -419,30 +419,6 @@ impl ReplayBuffer {
         Ok(())
     }
 
-    /// Non-destructive read of up to `max_packets` most recent retained audio
-    /// packets as `(track_index, pts_ms, pcm_bytes)`.
-    #[allow(dead_code)]
-    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(u8, u64, Vec<u8>)> {
-        if max_packets == 0 {
-            return Vec::new();
-        }
-        let mut out: Vec<(u8, u64, Vec<u8>)> = self
-            .retained
-            .iter()
-            .rev()
-            .filter_map(|packet| {
-                let track = packet.kind.audio_track_index()?;
-                if packet.bytes.is_empty() {
-                    return None;
-                }
-                Some((track, packet.pts_ms, packet.bytes.clone()))
-            })
-            .take(max_packets)
-            .collect();
-        out.reverse();
-        out
-    }
-
     /// Hand the retained packets over as one clip covering the window that
     /// ends at `end_ms`, and remove the delivered packets from the ring.
     ///

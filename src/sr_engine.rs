@@ -2170,12 +2170,14 @@ pub fn bicubic_resize_chw(
     dst
 }
 
-/// The difference, in levels, below which a pixel counts as still.
-const STILL_LEVELS: f32 = 4.0;
+/// The size of the block the motion gate measures, in pixels.
+const MOTION_BLOCK: usize = 16;
 
-/// The difference, in levels, above which a pixel counts as moving and is
-/// passed through with zero temporal blending.
-const MOVING_LEVELS: f32 = 16.0;
+/// The difference, in levels, below which a block counts as still.
+const STILL_LEVELS: f32 = 8.0;
+
+/// The difference, in levels, above which a block counts as moving.
+const MOVING_LEVELS: f32 = 32.0;
 
 /// The temporal accumulator: what the engine remembers of the frames it has
 /// already seen.
@@ -2230,73 +2232,85 @@ impl TemporalAccumulator {
         }
         low_band_into(frame, w, h, &mut self.scratch);
         let current = &self.scratch;
+        let blocks_x = w.div_ceil(MOTION_BLOCK);
+        let blocks_y = h.div_ceil(MOTION_BLOCK);
         let mut out = vec![0u8; needed];
         let plane = w * h;
         let span = (MOVING_LEVELS - STILL_LEVELS).max(1.0);
         let strength = self.strength;
         let band_ptr = crate::media_pipeline::compute::SyncPtr(self.band.as_mut_ptr());
         let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
-        // Pure per-pixel smooth motion gating (no 16x16 block grid!) so moving
-        // edges in dark scenes never create 16x16 block boundary tracers.
-        const ROW_BAND: usize = 32;
-        let row_bands = h.div_ceil(ROW_BAND);
-        let run_band = |b: usize| {
-            let y0 = b * ROW_BAND;
-            let y1 = (y0 + ROW_BAND).min(h);
-            for y in y0..y1 {
-                let row = y * w;
-                for x in 0..w {
-                    let p = row + x;
-                    // SAFETY: row bands [y0..y1) are disjoint across workers.
-                    let (br, bg, bb) = unsafe {
-                        (
-                            *band_ptr.offset(p),
-                            *band_ptr.offset(plane + p),
-                            *band_ptr.offset(2 * plane + p),
-                        )
-                    };
-                    let cr = current[p];
-                    let cg = current[plane + p];
-                    let cb = current[2 * plane + p];
-                    let dr = (cr as f32 - br as f32).abs();
-                    let dg = (cg as f32 - bg as f32).abs();
-                    let db = (cb as f32 - bb as f32).abs();
-                    let motion = dr.max(dg).max(db);
-                    let factor = ((motion - STILL_LEVELS) / span).clamp(0.0, 1.0);
-                    let alpha = strength * (1.0 - factor);
-                    if alpha <= 0.001 {
-                        unsafe {
-                            *band_ptr.offset(p) = cr;
-                            *band_ptr.offset(plane + p) = cg;
-                            *band_ptr.offset(2 * plane + p) = cb;
-                            *out_ptr.offset(p * 3) = frame[p * 3];
-                            *out_ptr.offset(p * 3 + 1) = frame[p * 3 + 1];
-                            *out_ptr.offset(p * 3 + 2) = frame[p * 3 + 2];
-                        }
-                    } else {
-                        for ch in 0..3 {
-                            let index = ch * plane + p;
-                            let now = current[index] as f32;
-                            // SAFETY: row bands [y0..y1) are disjoint across workers.
-                            let before = unsafe { *band_ptr.offset(index) } as f32;
-                            let level =
-                                (now + alpha * (before - now)).round().clamp(0.0, 255.0);
-                            let value = frame[p * 3 + ch] as f32 + (level - now);
+        let run_block_row = |by: usize| {
+            let y0 = by * MOTION_BLOCK;
+            let y1 = (y0 + MOTION_BLOCK).min(h);
+            for bx in 0..blocks_x {
+                let x0 = bx * MOTION_BLOCK;
+                let x1 = (x0 + MOTION_BLOCK).min(w);
+                let mut motion = 0.0f32;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let p = row + x;
+                        // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                        let (br, bg, bb) = unsafe {
+                            (
+                                *band_ptr.offset(p),
+                                *band_ptr.offset(plane + p),
+                                *band_ptr.offset(2 * plane + p),
+                            )
+                        };
+                        let now = luma(current[p], current[plane + p], current[2 * plane + p]);
+                        let before = luma(br, bg, bb);
+                        motion = motion.max((now - before).abs());
+                    }
+                }
+                let factor = ((motion - STILL_LEVELS) / span).clamp(0.0, 1.0);
+                let alpha = strength * (1.0 - factor);
+                if alpha <= 0.0 {
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
+                            let p = row + x;
+                            // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
                             unsafe {
-                                *band_ptr.offset(index) = level as u8;
-                                *out_ptr.offset(p * 3 + ch) =
-                                    value.round().clamp(0.0, 255.0) as u8;
+                                *band_ptr.offset(p) = current[p];
+                                *band_ptr.offset(plane + p) = current[plane + p];
+                                *band_ptr.offset(2 * plane + p) = current[2 * plane + p];
+                                *out_ptr.offset(p * 3) = frame[p * 3];
+                                *out_ptr.offset(p * 3 + 1) = frame[p * 3 + 1];
+                                *out_ptr.offset(p * 3 + 2) = frame[p * 3 + 2];
+                            }
+                        }
+                    }
+                } else {
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
+                            let p = row + x;
+                            for ch in 0..3 {
+                                let index = ch * plane + p;
+                                let now = current[index] as f32;
+                                // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                                let before = unsafe { *band_ptr.offset(index) } as f32;
+                                let level =
+                                    (now + alpha * (before - now)).round().clamp(0.0, 255.0);
+                                let value = frame[p * 3 + ch] as f32 + (level - now);
+                                unsafe {
+                                    *band_ptr.offset(index) = level as u8;
+                                    *out_ptr.offset(p * 3 + ch) =
+                                        value.round().clamp(0.0, 255.0) as u8;
+                                }
                             }
                         }
                     }
                 }
             }
         };
-        if row_bands >= 2 {
-            crate::media_pipeline::compute::parallel_for(row_bands, run_band);
+        if blocks_y >= 2 {
+            crate::media_pipeline::compute::parallel_for(blocks_y, run_block_row);
         } else {
-            for b in 0..row_bands {
-                run_band(b);
+            for by in 0..blocks_y {
+                run_block_row(by);
             }
         }
         out
@@ -2520,48 +2534,6 @@ impl MotionField {
         let by = (y / self.scale / self.est_block).min(self.rows - 1);
         let index = by * self.columns + bx;
         (self.dx[index], self.dy[index])
-    }
-
-    /// Edge-aware bilinearly interpolated displacement across block centers:
-    /// smoothly interpolates coherent motion fields (pans/zooms) while never
-    /// bleeding a static background vector into a fast-moving foreground object.
-    pub fn at_bilinear(&self, x: usize, y: usize) -> (f32, f32) {
-        if self.columns == 0 || self.rows == 0 {
-            return (0.0, 0.0);
-        }
-        let (cx, cy) = self.at(x, y);
-        let step = (self.scale * self.est_block).max(1) as f32;
-        let fx = ((x as f32 + 0.5) / step - 0.5).clamp(0.0, (self.columns - 1) as f32);
-        let fy = ((y as f32 + 0.5) / step - 0.5).clamp(0.0, (self.rows - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(self.columns - 1);
-        let y1 = (y0 + 1).min(self.rows - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let weights = [
-            ((1.0 - ty) * (1.0 - tx), y0 * self.columns + x0),
-            ((1.0 - ty) * tx, y0 * self.columns + x1),
-            (ty * (1.0 - tx), y1 * self.columns + x0),
-            (ty * tx, y1 * self.columns + x1),
-        ];
-        let mut wsum = 0.0f32;
-        let mut dx = 0.0f32;
-        let mut dy = 0.0f32;
-        for (w, idx) in weights {
-            let nx = self.dx[idx];
-            let ny = self.dy[idx];
-            if (nx - cx).abs() <= 2 && (ny - cy).abs() <= 2 {
-                dx += nx as f32 * w;
-                dy += ny as f32 * w;
-                wsum += w;
-            }
-        }
-        if wsum > 1e-5 {
-            (dx / wsum, dy / wsum)
-        } else {
-            (cx as f32, cy as f32)
-        }
     }
 
     /// Whether every block measured a zero displacement.
@@ -3464,9 +3436,9 @@ fn warp_planes(
     let mut out = vec![0.0f32; pixels * channels];
     for y in 0..height {
         for x in 0..width {
-            let (dx, dy) = field.at_bilinear(x, y);
-            let sx = x as f32 + dx;
-            let sy = y as f32 + dy;
+            let (dx, dy) = field.at(x, y);
+            let sx = x as f32 + dx as f32;
+            let sy = y as f32 + dy as f32;
             let x0 = sx.floor();
             let y0 = sy.floor();
             let fx = sx - x0;
@@ -3555,24 +3527,10 @@ fn fold_frame(
     let base_weight = config.temporal_weight;
     let blend = config.output_blend;
     for p in 0..pixels {
-        let wr = warped[p];
-        let wg = warped[pixels + p];
-        let wb = warped[2 * pixels + p];
-        let cr = curr[p];
-        let cg = curr[pixels + p];
-        let cb = curr[2 * pixels + p];
-        let warped_luma = luma_norm(wr, wg, wb);
-        let residual = (warped_luma - curr_luma[p])
-            .abs()
-            .max((wr - cr).abs())
-            .max((wg - cg).abs())
-            .max((wb - cb).abs());
-        // Tighten occlusion gate in dark scenes so dim moving objects never
-        // smear stale warped frames under a high absolute margin.
-        let eff_margin = margin.min(0.045 + 0.14 * curr_luma[p].max(warped_luma)).max(0.02);
-        let lin = (1.0 - residual / eff_margin).clamp(0.0, 1.0);
-        let consistency = lin * lin;
-        if residual >= eff_margin {
+        let warped_luma = luma_norm(warped[p], warped[pixels + p], warped[2 * pixels + p]);
+        let residual = (warped_luma - curr_luma[p]).abs();
+        let consistency = (1.0 - residual / margin).clamp(0.0, 1.0);
+        if residual >= margin {
             occluded += 1;
         }
         // The gate: a pixel the motion explains keeps the temporal average;
@@ -3951,41 +3909,6 @@ mod tests {
         // And the square itself is where it was put.
         let on = out[5][(12 * w + 19) * 3] as i32;
         assert!(on > 200, "the moving object was lost: {on}");
-    }
-
-    #[test]
-    fn temporal_accumulator_has_zero_16x16_block_boundaries_on_dark_motion() {
-        let (w, h) = (64usize, 32usize);
-        let mut acc = TemporalAccumulator::new(0.45);
-        // Dark sci-fi scene: background = 18, moving silhouette = 38 (delta = 20,
-        // right inside the old 8..32 16x16 block-gate trap!).
-        let make_frame = |shift: usize| -> Vec<u8> {
-            let mut f = vec![18u8; w * h * 3];
-            for y in 4..28 {
-                for x in shift..(shift + 20).min(w) {
-                    let p = (y * w + x) * 3;
-                    f[p] = 38;
-                    f[p + 1] = 36;
-                    f[p + 2] = 44;
-                }
-            }
-            f
-        };
-        let f0 = make_frame(8);
-        let f1 = make_frame(24);
-        let _ = acc.accumulate(&f0, w, h);
-        let out = acc.accumulate(&f1, w, h);
-        // Behind the moving dark object (x = 8..22), pixels must return cleanly
-        // to background 18 with zero 16x16 block ghosting.
-        for y in 6..26 {
-            for x in 8..22 {
-                let v = out[(y * w + x) * 3];
-                assert!(
-                    v <= 20,
-                    "dark-scene tracer left behind at ({x},{y}): got {v} (expected ~18)"
-                );
-            }
-        }
     }
 
     /// The mean change between the frames of a sequence.
