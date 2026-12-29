@@ -23,9 +23,12 @@ use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The fixture picture size: four macroblocks wide, so one 16-pixel block
 /// is one macroblock and every block measurement is exact.
@@ -753,14 +756,16 @@ fn scoped_bad_requests_are_refused_with_clear_errors() {
 
     // A marker needs a kind. The sidecar path is resolved before the marker
     // fields are checked, so these requests carry the real fixture source.
+    // Serialize the request with serde_json so Windows backslashes are escaped.
     let real = source.to_string_lossy().into_owned();
-    let failure = cli_fails(
-        &root,
-        &[
-            "--intro-credits-markers",
-            format!(r#"{{"action":"markers","action_value":"add","source":"{}"}}"#, real).as_str(),
-        ],
-    );
+    let add_missing_kind = json!({
+        "action": "markers",
+        "action_value": "add",
+        "source": real,
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &add_missing_kind]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(
         failure.contains("The add action needs a marker object or a kind"),
         "{failure}"
@@ -768,34 +773,34 @@ fn scoped_bad_requests_are_refused_with_clear_errors() {
 
     // An unknown marker kind is refused by the published operation contract,
     // whose kind enum carries the four marker kinds and nothing else.
-    let failure = cli_fails(
-        &root,
-        &[
-            "--intro-credits-markers",
-            format!(
-                r#"{{"action":"markers","action_value":"add","source":"{}","kind":"cold_open","start_ms":0,"end_ms":1}}"#,
-                real
-            )
-            .as_str(),
-        ],
-    );
+    let add_unknown_kind = json!({
+        "action": "markers",
+        "action_value": "add",
+        "source": real,
+        "kind": "cold_open",
+        "start_ms": 0,
+        "end_ms": 1,
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &add_unknown_kind]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(
         failure.contains("Invalid kind: \"cold_open\" (intro_credits_markers.kind)"),
         "{failure}"
     );
 
     // A marker that ends at or before its start is refused.
-    let failure = cli_fails(
-        &root,
-        &[
-            "--intro-credits-markers",
-            format!(
-                r#"{{"action":"markers","action_value":"add","source":"{}","kind":"intro","start_ms":500,"end_ms":500}}"#,
-                real
-            )
-            .as_str(),
-        ],
-    );
+    let add_zero_length = json!({
+        "action": "markers",
+        "action_value": "add",
+        "source": real,
+        "kind": "intro",
+        "start_ms": 500,
+        "end_ms": 500,
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &add_zero_length]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(failure.contains("not after its"), "{failure}");
 
     // An export over a sidecar with no markers is refused.
@@ -808,34 +813,234 @@ fn scoped_bad_requests_are_refused_with_clear_errors() {
     // A source that carries no media is refused.
     let plain = root.join("notes.txt");
     fs::write(&plain, "not media").expect("the plain file is written");
-    let failure = cli_fails(
-        &root,
-        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, plain.display()).as_str()],
-    );
+    let analyze_plain = json!({
+        "action": "analyze",
+        "source": plain.to_string_lossy(),
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &analyze_plain]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(failure.contains(&plain.to_string_lossy().into_owned()), "{failure}");
 
     // A folder with no video file is refused.
     let empty = root.join("empty-folder");
     fs::create_dir_all(&empty).expect("the empty folder is created");
-    let failure = cli_fails(
-        &root,
-        &["--intro-credits-markers", format!(r#"{{"action":"analyze","source":"{}"}}"#, empty.display()).as_str()],
-    );
+    let analyze_empty = json!({
+        "action": "analyze",
+        "source": empty.to_string_lossy(),
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &analyze_empty]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(failure.contains("holds no video file"), "{failure}");
 
     // A marker index outside the store is refused. The sidecar written by the
     // analysis above holds two markers, so index 9 is out of range.
     markers_op(&root, &json!({ "action": "analyze", "source": source, "save": true }));
-    let failure = cli_fails(
-        &root,
-        &[
-            "--intro-credits-markers",
-            format!(
-                r#"{{"action":"markers","action_value":"edit","source":"{}","index":9}}"#,
-                source.to_string_lossy()
-            )
-            .as_str(),
-        ],
-    );
+    let edit_out_of_range = json!({
+        "action": "markers",
+        "action_value": "edit",
+        "source": source.to_string_lossy(),
+        "index": 9,
+    })
+    .to_string();
+    let failure = cli_fails(&root, &["--intro-credits-markers", &edit_out_of_range]);
+    assert!(!failure.contains("invalid escape"), "{failure}");
     assert!(failure.contains("outside the"), "{failure}");
+}
+
+#[test]
+fn explicit_workers_above_256_are_honored_without_clamping() {
+    let scratch = Scratch::new("workers-unbounded");
+    let root = scratch.data();
+    let source = single_episode_fixture(scratch.path());
+
+    // Saving a worker count above 256 through the settings registry succeeds
+    // and is not clamped to 256.
+    settings_set(&root, "intro_credits_markers.workers=512");
+    assert_eq!(
+        settings_get(&root, "intro_credits_markers.workers")["value"],
+        json!(512)
+    );
+
+    // Running real-media analysis with workers > 256 succeeds and preserves the
+    // requested count in the report.
+    let report = markers_op(
+        &root,
+        &json!({
+            "action": "analyze",
+            "source": source,
+            "workers": 512
+        }),
+    );
+    assert_eq!(report["settings"]["workers"], json!(512));
+    assert_eq!(report["episodes"].as_array().unwrap().len(), 1);
+
+    // Negative worker counts remain refused on both surfaces.
+    let failure = cli_fails(&root, &["--settings-set", "intro_credits_markers.workers=-1"]);
+    assert!(failure.contains("workers") || failure.contains("zero"), "{failure}");
+}
+
+struct ServedRpc {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl ServedRpc {
+    fn start(data: &Path) -> Self {
+        fs::create_dir_all(data).expect("the server data dir is created");
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .expect("server settings are seeded");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("ephemeral addr").port();
+        drop(listener);
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command.env("DISC_LIBRARY_DATA", data);
+        for key in operation_envs() {
+            command.env_remove(key);
+        }
+        let mut child = command
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disc-library --serve");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("server stdout"))
+            .read_line(&mut line)
+            .expect("read server banner");
+        assert!(
+            line.starts_with("http://127.0.0.1:"),
+            "unexpected --serve startup banner: {line:?}"
+        );
+        let key = fs::read_to_string(data.join("server.key")).expect("read server.key");
+        Self { child, port, key }
+    }
+
+    fn rpc(&self, payload: Value) -> Value {
+        let body = payload.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect loopback");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("set read timeout");
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .expect("write HTTP request");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read HTTP response");
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        serde_json::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
+    }
+}
+
+impl Drop for ServedRpc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn served_rpc_analyzes_real_media_honors_workers_above_256_and_isolates_refusals() {
+    let scratch = Scratch::new("served-rpc");
+    let root = scratch.data();
+    let source = single_episode_fixture(scratch.path());
+    let server = ServedRpc::start(&root);
+
+    // 1. tools/list exposes intro_credits_markers with no artificial 256 cap on workers.
+    let listed = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("tools/list returns tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("intro_credits_markers"))
+        .expect("intro_credits_markers is listed");
+    assert!(
+        tool["inputSchema"]["properties"]["workers"]
+            .get("maximum")
+            .is_none(),
+        "served RPC schema must not cap workers: {}",
+        tool["inputSchema"]["properties"]["workers"]
+    );
+
+    // 2. Ordinary real-media analysis over RPC with explicit workers > 256 succeeds.
+    let ok_reply = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "intro_credits_markers",
+            "arguments": {
+                "action": "analyze",
+                "source": source,
+                "workers": 512
+            }
+        }
+    }));
+    assert!(ok_reply.get("error").is_none(), "protocol error: {ok_reply}");
+    let ok_result = &ok_reply["result"];
+    assert_eq!(ok_result["isError"], json!(false), "{ok_result}");
+    let report = &ok_result["structuredContent"];
+    assert_eq!(report["settings"]["workers"], json!(512));
+    let episodes = array_of(report, "episodes");
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(array_of(&episodes[0], "markers").len(), 2);
+
+    // 3. A scoped bad request returns isError=true without degrading the server.
+    let err_reply = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "intro_credits_markers",
+            "arguments": {
+                "action": "markers",
+                "action_value": "add",
+                "source": source,
+                "kind": "intro",
+                "start_ms": 500,
+                "end_ms": 500
+            }
+        }
+    }));
+    assert!(err_reply.get("error").is_none(), "protocol error: {err_reply}");
+    let err_result = &err_reply["result"];
+    assert_eq!(err_result["isError"], json!(true), "{err_result}");
+    let err_text = err_result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(err_text.contains("not after its"), "{err_result}");
+
+    // 4. Unrelated capability queries still succeed after the scoped failure.
+    let caps_reply = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "get_capabilities",
+            "arguments": {}
+        }
+    }));
+    assert!(caps_reply.get("error").is_none(), "protocol error: {caps_reply}");
+    assert_eq!(caps_reply["result"]["isError"], json!(false), "{caps_reply}");
 }

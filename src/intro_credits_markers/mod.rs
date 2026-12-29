@@ -3,7 +3,7 @@
 //! closing credits.
 //!
 //! The detector reads real audio and video with the product's own decoders
-//! (see [`detect`]) and never shells out. Repeated spans across episodes are
+//! (see [`detection`]) and never shells out. Repeated spans across episodes are
 //! matched spectrally, black fades and credit text are measured from sampled
 //! frames, and every marker carries the evidence that produced it plus a
 //! confidence in `0.0..=1.0`.
@@ -19,7 +19,7 @@
 //! settings registry, so the CLI, the JSON-RPC bridge, and the settings UI
 //! all configure the same knobs at runtime.
 
-pub mod detect;
+pub mod detection;
 pub mod store;
 
 use crate::intro_credits_markers::store::{Marker, MarkerStore};
@@ -336,7 +336,7 @@ impl Settings {
         settings.min_confidence =
             bounded_f64(object, "min_confidence", settings.min_confidence, 0.0, 1.0)?;
         settings.max_frames = bounded_u64(object, "max_frames", settings.max_frames, 0, u64::MAX / 2)?;
-        settings.workers = bounded_u64(object, "workers", settings.workers, 0, 256)?;
+        settings.workers = bounded_u64(object, "workers", settings.workers, 0, u64::MAX / 2)?;
         settings.auto_skip = match object.get("auto_skip") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
@@ -573,12 +573,12 @@ fn analyze(settings: &Settings) -> R<Value> {
             .min(paths.len())
             .max(1)
     } else {
-        settings.workers as usize
+        usize::try_from(settings.workers).unwrap_or(usize::MAX)
     };
     let analyses = run_analyses(&paths, settings, workers)?;
     let count = analyses.len();
     let batch = if count >= 2 {
-        Some(detect::match_batch(&analyses, settings))
+        Some(detection::match_batch(&analyses, settings))
     } else {
         None
     };
@@ -593,7 +593,7 @@ fn analyze(settings: &Settings) -> R<Value> {
         // The single-file fallback runs for every episode: it adds the
         // visual-credits and silence-boundary findings the audio match cannot
         // see, and `merge_markers` keeps the stronger of any overlap.
-        markers.extend(detect::single_file_markers(analysis, settings));
+        markers.extend(detection::single_file_markers(analysis, settings));
         let markers = merge_markers(markers, Vec::new(), settings, analysis.duration_ms);
         let mut entry = analysis.to_json();
         entry["markers"] = Value::Array(
@@ -649,9 +649,9 @@ fn run_analyses(
     paths: &[PathBuf],
     settings: &Settings,
     workers: usize,
-) -> R<Vec<detect::FileAnalysis>> {
+) -> R<Vec<detection::FileAnalysis>> {
     let count = paths.len();
-    let slots: Vec<std::sync::Mutex<Option<detect::FileAnalysis>>> =
+    let slots: Vec<std::sync::Mutex<Option<detection::FileAnalysis>>> =
         (0..count).map(|_| std::sync::Mutex::new(None)).collect();
     let failures: Vec<std::sync::Mutex<Option<String>>> =
         (0..count).map(|_| std::sync::Mutex::new(None)).collect();
@@ -663,7 +663,7 @@ fn run_analyses(
                 if index >= paths.len() {
                     break;
                 }
-                let outcome = detect::analyse_file(&paths[index], settings);
+                let outcome = detection::analyse_file(&paths[index], settings);
                 match outcome {
                     Ok(analysis) => {
                         *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(analysis);
@@ -1108,5 +1108,21 @@ mod tests {
         assert_eq!(kind_label("end_credits"), "End credits");
         assert_eq!(kind_label("recap"), "Recap");
         assert_eq!(kind_label("preview"), "Preview");
+    }
+
+    #[test]
+    fn workers_above_256_are_accepted_without_clamping() {
+        let settings = Settings::from_value(&json!({ "workers": 512 })).unwrap();
+        assert_eq!(settings.workers, 512);
+        assert_eq!(settings.to_json()["workers"], json!(512));
+        validate_default_field("workers", json!(1024)).unwrap();
+        assert!(Settings::from_value(&json!({ "workers": -1 })).is_err());
+        assert!(validate_default_field("workers", json!(-1)).is_err());
+    }
+
+    #[test]
+    fn detection_module_is_wired_under_neutral_name() {
+        assert_eq!(detection::FINGERPRINT_BANDS, 16);
+        assert_eq!(detection::FINGERPRINT_RATE, 8000);
     }
 }

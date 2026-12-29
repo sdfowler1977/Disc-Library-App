@@ -9335,7 +9335,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(0),
-        Rule::BoundedInt { min: 0, max: 256 },
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));

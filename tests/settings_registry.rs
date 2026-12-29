@@ -2571,3 +2571,31 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
         u64::MAX
     );
 }
+
+#[test]
+fn intro_credits_markers_workers_has_no_256_cap() {
+    let mut registry = SettingsRegistry::new();
+    let descriptor = registry
+        .descriptor("intro_credits_markers.workers")
+        .expect("intro_credits_markers.workers is registered");
+    assert_eq!(descriptor.rule, Rule::NonNegative);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Explicit worker counts above 256 are accepted without clamping so YOLO
+    // and high-core runs are never artificially capped.
+    registry
+        .set_user("intro_credits_markers.workers", SettingValue::Int(512))
+        .expect("workers above 256 must be accepted");
+    assert_eq!(
+        registry.get_int("intro_credits_markers.workers").unwrap(),
+        512
+    );
+
+    // Negative worker counts remain refused.
+    assert!(
+        registry
+            .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
+            .is_err(),
+        "negative worker counts must be refused"
+    );
+}

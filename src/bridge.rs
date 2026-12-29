@@ -9037,7 +9037,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "credits_tail_share": {"type": "number", "minimum": 0.05, "maximum": 0.9},
                     "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                     "max_frames": {"type": "integer", "minimum": 0},
-                    "workers": {"type": "integer", "minimum": 0, "maximum": 256},
+                    "workers": {"type": "integer", "minimum": 0},
                     "auto_skip": {"type": "boolean"}
                 });
             } else if name == "beat_analysis" {
