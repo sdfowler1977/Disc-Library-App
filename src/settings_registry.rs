@@ -2180,6 +2180,58 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // Moved-media recovery: where a moved source is looked for, and how
+        // hard a candidate is checked before it is offered as a relink.
+        descriptor(
+            "media_recovery.folders",
+            "Recovery search folders",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.search_depth",
+            "Recovery search depth",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.verify_digest",
+            "Recovery digest verification",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.max_matches",
+            "Recovery match limit",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(16),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.workers",
+            "Recovery scan workers",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            2,
+        ),
         // The registry itself.
         descriptor(
             MODE_KEY,
@@ -6312,6 +6364,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "bonus_extras",
+        "Find trailers, featurettes, behind-the-scenes, deleted scenes, interviews and bonus-disc titles, then save them beside the movie (action, source, output, movie, titles, folder, name_template, container, height, replace)",
+        "{}",
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
@@ -6395,6 +6452,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "hdr_metadata",
+        "High dynamic range signalling of a movie (action inspect or preserve, source, output, mode off/preserve/strict, overwrite)",
+        "{}",
+    ),
+    (
         "adaptive_stream_export",
         "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
@@ -6423,6 +6485,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "bmp_sequence",
         "Bitmap image sequence export (source, timeline, sources, output, bit_depth, row_order, alpha, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers)",
         r#"{"bit_depth":24,"row_order":"bottom_up","alpha":"source","prefix":"frame","start_number":1,"digits":4,"overwrite":false}"#,
+    ),
+    (
+        "jpeg_xl_sequence_export",
+        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, encoding_mode, progressive, passes, color_profile, icc_profile, max_icc_profile_bytes, memory_budget_bytes, intensity_target, accelerator, workers, read_cache_frames, overwrite, yolo; quality 0 or absent is lossless; color_profile auto preserves source ICC/HDR; read_cache_frames 0 follows active resource mode; overwrite defaults to false; workers 0 is automatic multicore)",
+        "{}",
     ),
     (
         "psd_sequence",
@@ -7879,6 +7946,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "hdr_metadata.mode", "High dynamic range signalling kept when a movie is copied", ValueType::Text, Unit::Choice,
+        SettingValue::Text("preserve".into()),
+        Rule::Choice(&["off", "preserve", "strict"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
         SettingValue::Text("lossless".into()),
         Rule::Choice(&["lossless", "lossy"]),
@@ -8140,6 +8213,147 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.color_profile",
+        "Colour profile for JPEG XL sequence export (auto preserves source ICC/HDR colourimetry)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&[
+            "auto",
+            "srgb",
+            "bt709",
+            "display_p3",
+            "p3_pq",
+            "bt2020_sdr",
+            "bt2020_pq",
+            "bt2020_hlg",
+            "linear_srgb",
+            "linear_bt2020",
+        ]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.icc_profile",
+        "Optional ICC profile file path to embed into exported JPEG XL frames",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.intensity_target",
+        "Target peak luminance in nits for JPEG XL sequence export (0 = automatic)",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.encoding_mode",
+        "Coding mode for JPEG XL sequence export (auto selects modular for lossless and vardct for lossy quality)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "modular", "vardct"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.progressive",
+        "Enable progressive coding for JPEG XL sequence export (multi-pass VarDCT or Haar Squeeze Modular)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.passes",
+        "Progressive pass count for JPEG XL sequence export (0 = automatic, 1..=11)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.max_icc_profile_bytes",
+        "Maximum embedded ICC profile size in bytes for JPEG XL sequence export (0 = uncapped; uncapped in YOLO)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(64 * 1024 * 1024),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.memory_budget_bytes",
+        "Optional resident memory budget override in bytes for JPEG XL sequence export (0 = active resource policy)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.accelerator",
+        "Hardware acceleration mode for JPEG XL sequence export (auto, gpu, simd, or cpu fallback)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "simd", "cpu"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.workers",
+        "CPU worker count for JPEG XL sequence export (0 = automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.read_cache_frames",
+        "Decoded frame cache capacity per video reader for JPEG XL sequence export (0 = automatic for active resource mode)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.overwrite",
+        "Whether existing JPEG XL output files may be replaced",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.yolo",
+        "Lift worker and memory ceilings for JPEG XL sequence export",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "psd_sequence.compression", "Way the picture of a written document is stored", ValueType::Text, Unit::Choice,
@@ -12411,6 +12625,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "standard", "performance", "yolo"],
         ),
         (
+            "disc.bonus_extras_policy",
+            "Bonus extras handling (Auto-save, Review before saving, Skip extras)",
+            "review",
+            &["auto", "review", "skip"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -12878,6 +13098,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+        (
+            "disc.bonus_extras_folder",
+            "Folder for saved bonus extras (empty keeps them beside the movie)",
+            "",
+        ),
+        (
+            "disc.bonus_extras_name_template",
+            "Bonus extras file name template ({movie}, {kind})",
+            "{movie} - {kind}",
+        ),
         (
             "disc.aacs_keydb_path",
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
@@ -13387,6 +13617,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("qoi_sequence.")
         || key == "bmp_sequence"
         || key.starts_with("bmp_sequence.")
+        || key == "jpeg_xl_sequence_export"
+        || key.starts_with("jpeg_xl_sequence_export.")
         || key == "farbfeld_sequence"
         || key.starts_with("farbfeld_sequence.")
         || key == "dds_sequence"
@@ -13399,6 +13631,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("tga_sequence_export.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
+        || key == "hdr_metadata"
+        || key.starts_with("hdr_metadata.")
     {
         "nle_color"
     } else if key == "autopilot"
