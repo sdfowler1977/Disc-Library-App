@@ -4609,6 +4609,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+<<<<<<< HEAD
         "radio_recorder",
         "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
         "{}",
@@ -4616,6 +4617,10 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "podcast_manager",
         "Podcast feed subscriptions, RSS/Atom episode discovery, episode download/transcoding, and scheduled polling (status, list_subscriptions, subscribe, unsubscribe, refresh, episodes, download_episode, schedule_set, schedule_run_due)",
+=======
+        "conversion_profiles",
+        "Batch conversion profiles and Premiere Pro XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, ProRes, DNxHR, FFV1 and routed stems",
+>>>>>>> fbd76f755cf59ebf67429a697bad6ce5920a8197
         "{}",
     ),
     (

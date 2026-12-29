@@ -208,6 +208,21 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         |t| t.name.as_str(),
     );
 
+    let mut audio = decode_movie_audio(&mut file, sound_tracks)?;
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed,
+        video_decoded: None,
+        audio,
+    })
+}
+
+/// Decode in the supplied order. Channel routing uses physical track order,
+/// while the mastering workflow orders tracks by language before decoding.
+pub(crate) fn decode_movie_audio(
+    mut file: &mut fs::File,
+    sound_tracks: Vec<&mp4::Mp4Track>,
+) -> Result<Vec<Soundtrack>, String> {
     let mut audio = Vec::with_capacity(sound_tracks.len());
     for track in sound_tracks {
         let mut sound = if track.is_ac3 {
@@ -257,10 +272,11 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
                 "in24" => raw
                     .chunks_exact(3)
                     .map(|c| {
-                        let v = ((i32::from(c[0]) << 24)
-                            | (i32::from(c[1]) << 16)
-                            | (i32::from(c[2]) << 8))
-                            >> 8;
+                        let v = if track.pcm_little_endian {
+                            i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8
+                        } else {
+                            i32::from_be_bytes([c[0], c[1], c[2], 0]) >> 8
+                        };
                         (f64::from(v) / 8_388_608.0) as f32
                     })
                     .collect(),
@@ -284,12 +300,7 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         audio.push(sound);
     }
 
-    validate_soundtracks(&mut audio)?;
-    Ok(MediaProgram {
-        video_compressed,
-        video_decoded: None,
-        audio,
-    })
+    Ok(audio)
 }
 
 /// Read a Matroska source, extracting compressed video (if present) without

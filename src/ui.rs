@@ -2313,7 +2313,7 @@ impl App {
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
-                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+                && (matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out") || key.starts_with("lib:edit:profile-")))
             || (self.lib.stream_view
                 && matches!(
                     key,
@@ -7859,4 +7859,5 @@ audio_mute track=3 mute=true
     }
 }
 
+include!("conversion_controls.rs");
 include!("library_ui.rs");

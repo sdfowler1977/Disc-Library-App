@@ -5535,6 +5535,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--conversion-profiles list
+--conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
+--convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
+--conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
@@ -5662,6 +5666,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "timecode_slate"
             | "streaming_outputs"
             | "stream_health"
+            | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
@@ -6067,6 +6072,10 @@ fn operation_defaults_inner(
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
+        return Ok(values);
+    }
+    if name == "conversion_profiles" {
+        crate::conversion_profiles::validate_defaults(&values)?;
         return Ok(values);
     }
     for field in [
@@ -6751,11 +6760,15 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
+<<<<<<< HEAD
         } else if name == "scene_collections"
             || name == "audio_track_splitter"
             || name == "radio_recorder"
             || name == "podcast_manager"
         {
+=======
+        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "conversion_profiles") {
+>>>>>>> fbd76f755cf59ebf67429a697bad6ce5920a8197
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -7619,6 +7632,7 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
+        "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "radio_podcast" => crate::radio_podcast::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {

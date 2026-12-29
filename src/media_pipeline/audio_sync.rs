@@ -324,11 +324,8 @@ pub fn resync_mp4_audio(
     opts: &ResyncOptions,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<ResyncReport> {
-    if !opts.video_speed_ratio.is_finite() || !(0.5..=2.0).contains(&opts.video_speed_ratio) {
-        return Err("Video speed ratio must be between 0.5 and 2.0".into());
-    }
-    if opts.offset_ms.abs() > 3_600_000 {
-        return Err("Audio offset exceeds ±1 hour limit".into());
+    if !opts.video_speed_ratio.is_finite() || opts.video_speed_ratio <= 0.0 {
+        return Err("Video speed ratio must be positive and finite".into());
     }
 
     let tracks = mp4::read_tracks(input)?;
@@ -897,13 +894,63 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
     if ext == "wav" {
         return decode_wav_corr_window(path, start_sec, window_sec);
     }
+    if ext == "flac" {
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(path)
+                .map_err(|e| format!("Cannot read FLAC '{}': {e}", path.display()))?,
+        );
+        let header = crate::audio_codecs::flac::read_flac_header(&mut reader)?;
+        let ch = header.info.channels.max(1);
+        let sr = header.info.sample_rate.max(1);
+        let start_frame = (start_sec.max(0.0) * f64::from(sr)).floor() as u64;
+        let max_frames = (window_sec * f64::from(sr)).ceil() as u64;
+        let end_frame = start_frame.saturating_add(max_frames);
+        let known_total = header.info.total_samples;
+        let mut mono = Vec::with_capacity(max_frames.min(1_048_576) as usize);
+        let mut cursor = 0u64;
+        let decoded_frames = crate::audio_codecs::flac::decode_flac_frames_streaming(
+            &mut reader,
+            &header,
+            |_| Ok(()),
+            |block| {
+                let block_frames = (block.len() / ch) as u64;
+                let block_end = cursor.saturating_add(block_frames);
+                if block_end > start_frame && cursor < end_frame {
+                    let lo = start_frame.saturating_sub(cursor) as usize;
+                    let hi = (end_frame.min(block_end) - cursor) as usize;
+                    for frame in lo..hi {
+                        let mut sum = 0.0f64;
+                        for c in 0..ch {
+                            sum += f64::from(block[frame * ch + c]);
+                        }
+                        mono.push(sum / ch as f64);
+                    }
+                }
+                cursor = block_end;
+                Ok(known_total == 0 || cursor < end_frame)
+            },
+        )?;
+        let total_frames = if known_total > 0 {
+            known_total
+        } else {
+            decoded_frames
+        };
+        if total_frames == 0 {
+            return Err("FLAC file holds no audio samples".into());
+        }
+        let total_dur_sec = total_frames as f64 / f64::from(sr);
+        return Ok((downsample_mono_for_corr(&mono, sr), total_dur_sec));
+    }
     if ext == "ac3" {
         let raw = std::fs::read(path)
             .map_err(|e| format!("Cannot read AC-3 '{}': {e}", path.display()))?;
         return decode_ac3_bytes_window(&raw, start_sec, window_sec);
     }
     let kind = source::detect(path).ok();
-    if matches!(kind, Some(source::SourceKind::Mp4)) || matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+    if matches!(kind, Some(source::SourceKind::Mp4))
+        || matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a")
+    {
         return decode_mp4_corr_window(path, start_sec, window_sec);
     }
     if matches!(kind, Some(source::SourceKind::ProgramStream))
@@ -913,7 +960,7 @@ fn decode_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Vec<f6
         return decode_ac3_bytes_window(&synced.bytes, start_sec, window_sec);
     }
     Err(format!(
-        "Unsupported audio reference format '{}' (supported: .mp4, .mpg, .vob, .ac3, .wav)",
+        "Unsupported audio reference format '{}' (supported: .mp4, .mov, .m4a, .mpg, .vob, .ac3, .wav, .flac)",
         path.display()
     ))
 }
@@ -925,7 +972,10 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         .find(|t| t.is_audio())
         .ok_or_else(|| format!("No audio track in '{}'", path.display()))?;
     let sr = audio.timescale.max(audio.sample_rate).max(1);
-    let spf = if audio.is_ac3 {
+    let pcm = matches!(audio.codec.as_str(), "sowt" | "twos" | "in24");
+    let spf = if pcm {
+        audio.sample_delta.max(1)
+    } else if audio.is_ac3 {
         1536u32
     } else {
         audio.sample_delta.max(1024)
@@ -952,9 +1002,28 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
     } else {
         0
     };
-    let mut mono = vec![0.0f64; lead_zero_samples];
+    let max_samples = (window_sec * f64::from(sr)).round() as usize;
+    let mut mono = vec![0.0f64; lead_zero_samples.min(max_samples)];
 
-    if audio.is_ac3 {
+    if pcm {
+        let start = first_sample.min(audio.sizes.len());
+        let end = start.saturating_add(need_frames).min(audio.sizes.len());
+        let raw = mp4::read_sample_range(&mut file, audio, start..end)?;
+        let width = if audio.codec == "in24" { 3 } else { 2 };
+        let channels = usize::from(audio.channels.max(1));
+        for frame in raw.chunks_exact(channels * width) {
+            let sum: f64 = frame.chunks_exact(width).map(|c| {
+                let value = match (width, audio.pcm_little_endian) {
+                    (3, true) => i32::from_le_bytes([0, c[0], c[1], c[2]]),
+                    (3, false) => i32::from_be_bytes([c[0], c[1], c[2], 0]),
+                    (_, true) => i32::from_le_bytes([0, 0, c[0], c[1]]),
+                    (_, false) => i32::from_be_bytes([c[0], c[1], 0, 0]),
+                };
+                f64::from(value) / 2147483648.
+            }).sum();
+            mono.push(sum / channels as f64);
+        }
+    } else if audio.is_ac3 {
         let end_sample = (first_sample + need_frames).min(audio.sizes.len());
         let mut raw = Vec::new();
         let mut buf = Vec::new();
@@ -1002,7 +1071,6 @@ fn decode_mp4_corr_window(path: &Path, start_sec: f64, window_sec: f64) -> R<(Ve
         ));
     }
 
-    let max_samples = (window_sec * f64::from(sr)).round() as usize;
     if mono.len() > max_samples {
         mono.truncate(max_samples);
     }

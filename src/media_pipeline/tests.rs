@@ -322,6 +322,10 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         "expected ffv1.rs to be scanned in src/media_pipeline"
     );
     assert!(
+        module_files.iter().any(|(name, _)| name == "vc3.rs"),
+        "expected vc3.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
         module_files.iter().any(|(name, _)| name == "av1.rs"),
         "expected av1.rs to be scanned in src/media_pipeline"
     );

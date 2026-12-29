@@ -33,7 +33,11 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
+<<<<<<< HEAD
 mod recording_recovery_prompt;
+=======
+mod conversion_profiles;
+>>>>>>> fbd76f755cf59ebf67429a697bad6ce5920a8197
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;

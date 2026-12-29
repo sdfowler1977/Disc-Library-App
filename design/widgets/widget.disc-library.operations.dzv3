@@ -4,7 +4,11 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
+<<<<<<< HEAD
   "content_digest": "sha256:2232cb68108f2e3a803c3052058508985b9c50a91008323bad99d8c414b1e99e",
+=======
+  "content_digest": "sha256:c3ce34e60aae0316a54f65616dafad9abfbc00a6cc37ffee672c5725f66cc0b1",
+>>>>>>> fbd76f755cf59ebf67429a697bad6ce5920a8197
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1308,6 +1312,48 @@
         "max_lines:uint",
         "cea_channel:choice:cc1|cc2|cc3|cc4|708",
         "overwrite:bool"
+      ]
+    },
+    "conversion_profiles": {
+      "label": "Conversion profiles",
+      "actions": [
+        "list",
+        "load",
+        "validate",
+        "save",
+        "apply",
+        "export"
+      ],
+      "fields": [
+        "profile:text",
+        "name:text",
+        "source:path",
+        "output:path",
+        "reference:path",
+        "start_frame:uint",
+        "workers:uint",
+        "codec:choice:auto|h264|h264_intra|prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_hq|ffv1",
+        "container:choice:auto|mp4|mov|mkv",
+        "rate_control:choice:auto|intra|vbr_1pass|vbr_2pass|cqp|crf|cbr",
+        "target_kbps:uint",
+        "max_kbps:uint",
+        "buffer_size_kbps:uint",
+        "multipass:choice:auto|full_res|quarter_res|two_pass",
+        "quantizer:uint",
+        "keyframe_interval:uint",
+        "cfr:text",
+        "drop_frame:choice:auto|true|false",
+        "sidecars:choice:auto|true|false",
+        "detect_scenes:choice:auto|true|false",
+        "scene_threshold:uint",
+        "audio_codec:choice:auto|aac|pcm|flac|ac3",
+        "audio_bit_depth:choice:auto|16|24",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:uint",
+        "audio_offset_ms:int",
+        "drift_ppm:int",
+        "stems:list:name.text|track.uint|channels.text|offset_ms.int",
+        "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
       ]
     },
     "live_chapter_markers": {
