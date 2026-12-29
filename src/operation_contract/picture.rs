@@ -204,6 +204,8 @@ pub(super) fn schema_constraints(name: &str, schema: &mut Value) {
         schema["allOf"] = crate::net::interchange_atoms_constraints();
     } else if name == "scene_cut" {
         schema["allOf"] = crate::net::scene_cut_constraints();
+    } else if name == "beat_analysis" {
+        schema["allOf"] = crate::net::beat_analysis_constraints();
     }
 }
 

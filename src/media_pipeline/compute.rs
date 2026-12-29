@@ -670,7 +670,15 @@ fn yolo_pool() -> &'static ThreadPool {
 }
 
 fn active_pool() -> &'static ThreadPool {
-    if disc_os_ffi::compute::is_yolo_compute_mode() {
+    if disc_library::memory_budget::local_config().is_some() {
+        if disc_library::memory_budget::shared_mode().is_yolo() {
+            yolo_pool()
+        } else {
+            standard_pool()
+        }
+    } else if disc_os_ffi::compute::is_yolo_compute_mode()
+        || disc_library::memory_budget::shared_mode().is_yolo()
+    {
         yolo_pool()
     } else {
         standard_pool()
@@ -825,6 +833,25 @@ where
     R: Send,
     F: Fn(&T) -> R + Sync,
 {
+    let workers = topology.resolve_workers(requested_workers, items.len());
+    parallel_map_workers(topology, operation, workers, requested_workers != 0, items, f)
+}
+
+/// Execute a batch with a caller-resolved memory and worker budget. Explicit
+/// counts reserve their slots even when they exceed the detected CPU count.
+pub fn parallel_map_workers<T, R, F>(
+    topology: &ComputeTopology,
+    operation: &str,
+    workers: usize,
+    explicit: bool,
+    items: &[T],
+    f: F,
+) -> (Vec<R>, ExecReceipt)
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
     let start = Instant::now();
     if items.is_empty() {
         return (
@@ -850,7 +877,7 @@ where
     let target_workers = if nested {
         1
     } else {
-        topology.resolve_workers(requested_workers, items.len()).max(1)
+        workers.min(items.len()).max(1)
     };
     let (results, actual_workers) = if nested {
         (items.iter().map(&f).collect(), 1)
@@ -861,9 +888,9 @@ where
         // oversubscribe the host CPU cores. Explicit user worker overrides
         // preserve their requested concurrency while accounting for their
         // active workers; YOLO mode remains completely uncapped.
-        let (_budget_guard, active_workers) = match (topology.memory.policy, requested_workers) {
+        let (_budget_guard, active_workers) = match (topology.memory.policy, explicit) {
             (MemoryPolicy::Yolo, _) => (None, target_workers),
-            (_, 0) => {
+            (_, false) => {
                 let guard = compute_budget().acquire_bounded(target_workers);
                 let slots = guard.slots();
                 (Some(guard), slots)
@@ -1052,6 +1079,21 @@ mod tests {
         assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 10), 10);
         assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 1), 1);
         assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 0), 0);
+    }
+
+    #[test]
+    fn target_quality_explicit_workers_outnumber_automatic_slots() {
+        for policy in [MemoryPolicy::Standard, MemoryPolicy::Performance, MemoryPolicy::Yolo] {
+            let topo = ComputeTopology {
+                cpu_cores: 1, default_workers: 1,
+                memory: MemoryBudget::compute(32 << 30, false, policy),
+                accelerators_enabled: false,
+            };
+            let (items, receipt) = parallel_map_workers(&topo, "quantizers", 3, true,
+                &[1, 2, 3], |&n| n * 2);
+            assert_eq!(items, [2, 4, 6]);
+            assert_eq!(receipt.threads, 3);
+        }
     }
 
     #[test]

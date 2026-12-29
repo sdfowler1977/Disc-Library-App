@@ -6039,6 +6039,15 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 
+/// The standing settings of the beat and tempo analyzer: the document the
+/// operation starts from when a request names none of them, and the shape
+/// [`crate::beat_analysis`] reads and validates.
+pub const BEAT_ANALYSIS_DEFAULTS_JSON: &str = concat!(
+    r#"{"beats_per_bar":4,"sensitivity":1.0,"split_format":"pcm16","split_mode":"beats","#,
+    r#""tempo_change_tolerance_percent":5,"tempo_max_bpm":220,"tempo_min_bpm":40,"#,
+    r#""tempo_window_seconds":5.0,"window_ms":46.0,"workers":0,"write_bpm_tag":false}"#
+);
+
 /// The standing thresholds of the scene-cut detector: the document the
 /// operation starts from when a request names none of them, and the shape
 /// [`crate::scene_cut`] reads and validates. The detector module re-exports
@@ -6048,6 +6057,13 @@ pub const SCENE_CUT_DEFAULTS_JSON: &str = concat!(
     r#""black_threshold":16,"block_change_percent":35,"block_delta":8,"block_size":16,"#,
     r#""cut_gap_frames":12,"cut_margin_percent":250,"cut_mode":"segments","freeze_min_frames":2,"#,
     r#""freeze_threshold":1,"histogram_bins":64,"max_frames":0,"stream_copy":true,"workers":0}"#
+);
+
+pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
+    r#"{"target_quality":90.0,"min_qp":0,"max_qp":51,"qp_step":1,"shortfall":"fail","#,
+    r#""keyframe_interval":48,"audio_kbps":192,"workers":0,"max_frames":0,"histogram_bins":64,"#,
+    r#""block_size":16,"block_delta":8,"block_change_percent":35,"adaptive_window":96,"#,
+    r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
@@ -6143,6 +6159,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "contact_sheet",
+        "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
+        "{}",
+    ),
+    (
+        "adaptive_stream_export",
+        "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
     ),
     (
@@ -6360,6 +6386,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "desktop_audio_loopback",
         "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
+    ),
+    (
+        "target_quality_encoding",
+        "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
+        TARGET_QUALITY_DEFAULTS_JSON,
+    ),
+    (
+        "beat_analysis",
+        "Music beat and tempo analysis (analyze, export, split; input, output, overwrite, sensitivity, tempo_min_bpm, tempo_max_bpm, window_ms, beats_per_bar, tempo_window_seconds, tempo_change_tolerance_percent, split_mode, split_format, write_bpm_tag, workers)",
+        BEAT_ANALYSIS_DEFAULTS_JSON,
     ),
     (
         "scene_cut",
@@ -7311,6 +7347,114 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("interval".into()),
+        Rule::Choice(&["interval", "count", "scene", "chapter"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.interval_seconds", "Contact sheet interval between sampled frames", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.frame_count", "Contact sheet frames to sample when sampling by count", ValueType::Int, Unit::Count,
+        SettingValue::Int(25), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_change_percent", "Contact sheet scene change threshold as a percent of the baseline", ValueType::Int, Unit::None,
+        SettingValue::Int(250), Rule::BoundedInt { min: 1, max: 100_000 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_gap", "Contact sheet minimum frames between scene changes", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_scan_frames", "Contact sheet frames the scene scan covers (zero scans the whole range)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.rows", "Contact sheet rows per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.columns", "Contact sheet columns per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_width", "Contact sheet thumbnail width", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(320), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_height", "Contact sheet thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scale_filter", "Contact sheet thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bilinear".into()),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.fit", "Contact sheet thumbnail fit", ValueType::Text, Unit::Choice,
+        SettingValue::Text("contain".into()),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.spacing", "Contact sheet spacing between thumbnails", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.margin", "Contact sheet margin around the sheet", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.background", "Contact sheet background colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_timestamp", "Contact sheet draws a timestamp on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_chapter", "Contact sheet draws a chapter title on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_px", "Contact sheet label text size in pixels", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_color", "Contact sheet label colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#FFFFFF".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.format", "Contact sheet image format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("png".into()),
+        Rule::Choice(&["png", "jpeg", "bmp", "webp", "qoi"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.name_pattern", "Contact sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_contact_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.output_dir", "Contact sheet output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::OutputFolder, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.start_ms", "Contact sheet range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.end_ms", "Contact sheet range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
         SettingValue::Text("lossless".into()),
         Rule::Choice(&["lossless", "lossy"]),
@@ -8236,6 +8380,119 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The beat and tempo analyzer's own settings. Every one of them is a
+    // setting the user can hold, so each one is registered here and read by
+    // the operation, and each default is the value the analyzer ships with.
+    entries.push(descriptor(
+        "beat_analysis.beats_per_bar",
+        "Beats in one bar of the detected music",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 64 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.sensitivity",
+        "Onset detection sensitivity (higher reads quieter onsets)",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(1.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_format",
+        "Sample encoding of split audio segments (pcm16 or float32)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("pcm16".into()),
+        Rule::Choice(&["pcm16", "float32"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_mode",
+        "Split boundary source (beats or bars)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("beats".into()),
+        Rule::Choice(&["beats", "bars"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_change_tolerance_percent",
+        "Percent two neighbouring tempo estimates may differ and stay one run",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(5),
+        Rule::BoundedInt { min: 0, max: 100 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_max_bpm",
+        "Upper tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(220),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_min_bpm",
+        "Lower tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(40),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_window_seconds",
+        "Seconds of audio each tempo estimate covers",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(5.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.window_ms",
+        "Spectral analysis window in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(46.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.workers",
+        "Worker threads the detector runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.write_bpm_tag",
+        "Write a BPM sidecar tag next to the source",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     // The music video ripper: the container and the way a clip is cut, the
     // name the clips are given, where the words of a song come from, and the
     // bounds the detection measures the recording against.
@@ -8761,6 +9018,35 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
+        ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "target_quality_encoding.shortfall", "Unreachable target (fail or publish with a warning)",
+        ValueType::Text, Unit::Choice, SettingValue::Text("fail".into()),
+        Rule::Choice(&["fail", "report"]), BOTH_MODES, 1,
+    ));
+    for (key, label, default, min, max) in [
+        ("target_quality_encoding.min_qp", "Finest scene quantizer", 0, 0, 51),
+        ("target_quality_encoding.max_qp", "Coarsest scene quantizer", 51, 0, 51),
+        ("target_quality_encoding.qp_step", "Quantizer search step (one tests every value)", 1, 1, 51),
+        ("target_quality_encoding.keyframe_interval", "Keyframe interval in frames", 48, 1, u32::MAX as i64),
+        ("target_quality_encoding.audio_kbps", "AAC bitrate in kbps", 192, 1, u32::MAX as i64),
+        ("target_quality_encoding.workers", "Scene search workers (zero for automatic)", 0, 0, i64::MAX),
+        ("target_quality_encoding.max_frames", "Frames to encode (zero for all)", 0, 0, i64::MAX),
+        ("target_quality_encoding.histogram_bins", "Luma histogram bins", 64, 4, 256),
+        ("target_quality_encoding.block_size", "Scene analysis block edge in pixels", 16, 2, i64::MAX),
+        ("target_quality_encoding.block_delta", "Block change in luma levels", 8, 0, 255),
+        ("target_quality_encoding.block_change_percent", "Minimum percentage of changed blocks", 35, 0, 100),
+        ("target_quality_encoding.adaptive_window", "Scene analysis history in frames", 96, 4, i64::MAX),
+        ("target_quality_encoding.cut_margin_percent", "Cut margin as percent of standard deviation", 250, 0, i64::MAX),
+        ("target_quality_encoding.cut_gap_frames", "Minimum spacing between cuts in frames", 1, 0, i64::MAX),
+        ("target_quality_encoding.hard_cut_percent", "Immediate cut at this global change percentage (zero for adaptive only)", 30, 0, 100),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
+    }
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -10398,6 +10684,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Count,
             SettingValue::Int(0),
             Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.yolo",
+            "Lift software memory and worker budget caps for this export",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
         ),
     ] {
         entries.push(descriptor(
