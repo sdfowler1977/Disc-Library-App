@@ -8146,6 +8146,7 @@ mod tests {
     #[test]
     fn radio_worker_pool_caps_standard_concurrency_and_lifts_cap_in_yolo() {
         use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let prev = memory_budget::shared_config();
 
         memory_budget::apply_shared_config(BudgetConfig {
@@ -8209,6 +8210,7 @@ mod tests {
         assert_eq!(radio_worker_limit_for(128, ResourceMode::Yolo, 2, 16), 128);
 
         // Verify live shared-policy Performance resolution matches host CPU cores.
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let prev = memory_budget::shared_config();
         memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Performance,

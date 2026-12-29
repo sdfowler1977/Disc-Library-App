@@ -1264,6 +1264,18 @@ pub fn decode_prores_frame_within_budget(
         &PRORES_PROGRESSIVE_SCAN
     };
 
+    // Existing progressive 4:2:2 recordings select the next DC codebook
+    // from the coded delta. Use their component reader before the common
+    // full-precision inverse transform, also when seeking a single picture.
+    let progressive_422 = chroma_code == 2 && !interlaced && &hdr[4..8] == b"pr42";
+    let component = |data: &[u8], blocks| {
+        if progressive_422 {
+            mezzanine_intra::decode_prores_component(data, blocks)
+        } else {
+            decode_prores_plane_blocks(data, blocks, scan)
+        }
+    };
+
     let dequant_idct = |qblk: &[i32; 64], qmat: &[u8; 64], qfactor: f64| -> [f64; 64] {
         let mut dct = [0.0f64; 64];
         for i in 0..64 {
@@ -1299,7 +1311,11 @@ pub fn decode_prores_frame_within_budget(
                 return Err("Invalid ProRes slice header size".into());
             }
             let qscale = slice[1];
-            let qfactor = prores_qscale_factor(qscale);
+            let qfactor = if progressive_422 {
+                f64::from(decode_prores_qscale(qscale)?)
+            } else {
+                prores_qscale_factor(qscale)
+            };
             let y_len = u16::from_be_bytes([slice[2], slice[3]]) as usize;
             let u_len = u16::from_be_bytes([slice[4], slice[5]]) as usize;
             let (v_len, a_off) = if sh_size >= 8 {
@@ -1316,10 +1332,10 @@ pub fn decode_prores_frame_within_budget(
             let u_data = &slice[sh_size + y_len..sh_size + y_len + u_len];
             let v_data = &slice[sh_size + y_len + u_len..sh_size + y_len + u_len + v_len];
 
-            let y_blks = decode_prores_plane_blocks(y_data, sw * 4, scan)?;
+            let y_blks = component(y_data, sw * 4)?;
             let c_per_mb = if is_444 { 4 } else { 2 };
-            let u_blks = decode_prores_plane_blocks(u_data, sw * c_per_mb, scan)?;
-            let v_blks = decode_prores_plane_blocks(v_data, sw * c_per_mb, scan)?;
+            let u_blks = component(u_data, sw * c_per_mb)?;
+            let v_blks = component(v_data, sw * c_per_mb)?;
 
             for dx in 0..sw {
                 let px0 = (mx0 + dx) * 16;
@@ -2186,6 +2202,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progressive_recording_preview_decodes_solid_and_changing_blocks() {
+        let (w, h) = (64, 32);
+        let mut encoder = ProRes422Encoder::new(w, h, (60, 1), ProResProfile::Hq, 1, 1, 1);
+        for colors in [[220, 220], [36, 196], [181, 53]] {
+            let y = (0..w * h).map(|i| colors[(i % w / 8) % 2]).collect::<Vec<_>>();
+            let chroma = vec![128; w * h / 4];
+            let sample = encoder.encode_yuv420p(&y, &chroma, &chroma).unwrap();
+            let preview = decode_prores_frame_within_budget(&sample, sample.len()).unwrap();
+            assert_eq!(preview.bit_depth, 10);
+            for (pixel, luma) in preview.rgba16.chunks_exact(4).zip(y) {
+                let expected = ((luma as f64 - 16.0) * 65535.0 / 219.0).round() as u16;
+                assert!(pixel[0].abs_diff(expected) < 512, "{pixel:?} for luma {luma}");
+            }
+        }
+    }
+
+    #[test]
     fn prores_422_hq_and_4444_round_trip_with_alpha() {
         let w = 32usize;
         let h = 16usize;
@@ -2298,6 +2331,7 @@ mod tests {
                 let _ = crate::memory_budget::apply_shared_config(self.0);
             }
         }
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let prev = crate::memory_budget::shared_config();
         let _restore = BudgetRestore(prev);
         let _ = crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
@@ -3338,7 +3372,7 @@ pub fn decode_prores422_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     })
 }
 
-fn decode_prores_component(data: &[u8], num_blocks: usize) -> R<Vec<[i32; 64]>> {
+pub(super) fn decode_prores_component(data: &[u8], num_blocks: usize) -> R<Vec<[i32; 64]>> {
     let mut blocks = vec![[0i32; 64]; num_blocks];
     if num_blocks == 0 {
         return Ok(blocks);
@@ -3352,7 +3386,7 @@ fn decode_prores_component(data: &[u8], num_blocks: usize) -> R<Vec<[i32; 64]>> 
         let code = prores_read_codeword(&mut br, PRORES_DC_CODEBOOK[cb_idx.min(6)])?;
         let coded_delta = unsigned_to_signed(code);
         let delta = (coded_delta ^ prev_sign) - prev_sign;
-        prev_dc += delta;
+        prev_dc = prev_dc.checked_add(delta).ok_or("ProRes DC coefficient overflow")?;
         block[0] = prev_dc;
         cb_idx = (code as usize).min(6);
         prev_sign = if delta < 0 { -1 } else { 0 };

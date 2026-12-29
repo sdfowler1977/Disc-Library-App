@@ -7656,6 +7656,10 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // Ensure baseline OS system environment variables (such as Windows
+        // SystemRoot for Winsock provider expansion) are present even when
+        // launched under a cleared environment.
+        disc_os_ffi::fs::ensure_system_env();
         // Individual widget operations own their input validation. Local
         // protocol listeners depend on configured endpoints, never on optional
         // design files on disk.
@@ -8503,6 +8507,38 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "new_name": {"type": "string"},
                     "names": {"type": "array", "items": {"type": "string"}},
                     "items": {"type": "array", "items": {"type": "string"}}
+                });
+            } else if name == "library_search" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
+                    "root": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "q": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "format": {"type": "string"},
+                    "year_min": {"type": "integer"},
+                    "year_max": {"type": "integer"},
+                    "resolution": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "audio_language": {"type": "string"},
+                    "subtitle_language": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "person": {"type": "string"},
+                    "min_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "has_duplicate": {"type": "boolean"},
+                    "sort": {"type": ["string", "array", "object"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "saved": {"type": "string"},
+                    "name": {"type": "string"}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -10861,6 +10897,34 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
+            } else if name == "spoken_language" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "track": {"type": "integer", "minimum": 0},
+                    "report": {"type": "string"},
+                    "minimum_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "analysis_seconds": {"type": "number", "minimum": 0.0},
+                    "window_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "window_hop_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_share": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "performance", "yolo"]
+                    },
+                    "preferred_languages": {"type": "string"},
+                    "mismatch_policy": {
+                        "type": "string",
+                        "enum": ["preserve_all", "prefer_detected", "keep_tagged"]
+                    }
+                });
             } else if name == "audio_ducking" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12081,12 +12145,20 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "compute.parallel_encodes" {
+                    crate::overrides::remove_cli_override("parallel_encodes");
+                }
+                if key == "compute.io_chunk_bytes" {
+                    crate::overrides::remove_cli_override("io_chunk_bytes");
+                }
                 if key == "stream.max_fanout_frames" {
                     crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 } else if key == "stream.max_buffer_frames" {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
                 }
-                if key.starts_with("memory_budget.") {
+                if key.starts_with("memory_budget.")
+                    || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+                {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
@@ -13015,6 +13087,7 @@ pub fn studio_remote(args: &[String]) -> R<()> {
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {
+    disc_os_ffi::fs::ensure_system_env();
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     let _ = crate::engine_cli::sync_memory_budget_settings();
@@ -15234,6 +15307,7 @@ mod tests {
     #[test]
     fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
         let out = replay_test_dir("copy-accounting");
         let studio = filled_replay_studio();
@@ -16807,5 +16881,30 @@ audio_mute track=1 mute=false
         // Targeting the matching second_id reaps it cleanly (returning the worker's error).
         assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
         assert!(studio.lock().capture.is_none());
+    }
+
+    #[test]
+    fn start_headless_fills_served_banner_endpoint_address() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("headless-served-banner");
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
+        let (state, _rx) = State::start_headless(Some(0)).expect("headless MCP listener starts");
+        let addresses = state.addresses();
+        assert!(
+            !addresses.is_empty(),
+            "headless server must emit at least one served banner endpoint"
+        );
+        let mcp = addresses
+            .iter()
+            .find(|url| url.ends_with("/mcp"))
+            .expect("served banner includes the /mcp endpoint");
+        assert!(
+            mcp.starts_with("http://127.0.0.1:"),
+            "served banner endpoint must target loopback: {mcp}"
+        );
+        let port = state.bound_port().expect("listener reports bound port");
+        assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
     }
 }

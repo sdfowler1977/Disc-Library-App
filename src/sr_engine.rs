@@ -336,6 +336,12 @@ impl SrTopology {
     /// switching between Standard, Performance, and YOLO updates worker
     /// admission dynamically.
     pub fn discover() -> Self {
+        if let Some(schedule) = crate::media_pipeline::compute::ConversionSchedule::current() {
+            return Self {
+                cores: schedule.workers,
+                memory_ceiling_bytes: schedule.memory_bytes,
+            };
+        }
         static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let cores = *CORES.get_or_init(memory_budget::host_cpu_cores);
         let policy = memory_budget::shared_policy();
@@ -1142,6 +1148,7 @@ impl SrModel {
         let patch_w = tile.saturating_add(pad.saturating_mul(2)).min(w);
         let patch_h = tile.saturating_add(pad.saturating_mul(2)).min(h);
         let bytes_per_tile = (3 + 2 * self.channels + self.out_channels * s * s).saturating_mul(patch_w).saturating_mul(patch_h).saturating_mul(std::mem::size_of::<f32>());
+        let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
         let max_workers = topology.workers(tiles.len(), bytes_per_tile).max(1);
 
         let device_used = std::sync::atomic::AtomicUsize::new(0);
@@ -1205,9 +1212,12 @@ impl SrModel {
                 std::thread::scope(|scope| {
                     let chunk_size = (tiles.len() + max_workers - 1) / max_workers.max(1);
                     let mut handles = Vec::new();
-                    for chunk in tiles.chunks(chunk_size.max(1)) {
+                    for (stripe, chunk) in tiles.chunks(chunk_size.max(1)).enumerate() {
                         let process_tiles = &process_tiles;
-                        let device = pinned.clone();
+                        let device = schedule.as_ref()
+                            .filter(|_| selected == ModelBackend::Gpu)
+                            .and_then(|s| s.tile_device(stripe))
+                            .or_else(|| pinned.clone());
                         handles.push(scope.spawn(move || process_tiles(chunk, device)));
                     }
                     handles
@@ -3858,6 +3868,7 @@ mod tests {
     #[test]
     fn sr_topology_discover_tracks_shared_budget_and_yolo_lifts_worker_cap() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let saved = memory_budget::shared_config();
         struct Restore(memory_budget::BudgetConfig);
         impl Drop for Restore {
