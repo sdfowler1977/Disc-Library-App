@@ -1476,6 +1476,11 @@ pub(crate) fn sync_live_playback(
     }
 
     if stream_changed {
+        // A new player restores the saved clock, including an explicit
+        // Continue Watching request. A live angle, subtitle or audio change
+        // already has a running clock and must present its new cell and
+        // soundtrack without discarding the beginning as resume preroll.
+        let restoring = guard.stream_key.is_none();
         let budget = PlaybackBudget::active();
         let decoded = if req.format == "dvd" {
             decode_dvd_state(&req, &budget)?
@@ -1607,7 +1612,7 @@ pub(crate) fn sync_live_playback(
             clock_running: req.in_title && !req.paused && decoded.media_backed,
             media_note: decoded.media_note,
         };
-        if req.in_title && guard.snapshot.media_backed && initial_ms > req.chapter_anchor_ms {
+        if restoring && req.in_title && guard.snapshot.media_backed && initial_ms > req.chapter_anchor_ms {
             let target = (initial_ms - req.chapter_anchor_ms)
                 .saturating_mul(u64::from(guard.fps.0.max(1)))
                 / (1000 * u64::from(guard.fps.1.max(1)));

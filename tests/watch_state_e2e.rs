@@ -306,6 +306,29 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
         resumed["playback"]["playback"]["frame_digest"],
         jump["playback"]["frame_digest"]
     );
+    enable_mcp_settings(&lib.0);
+    let (server, port, key) = start_serve(&lib.0);
+    let opened = tool_call(
+        port,
+        &key,
+        "dvd_remote",
+        json!({"source":disc,"action":"status"}),
+    );
+    assert_eq!(
+        opened["playback"]["frame_digest"],
+        resumed["playback"]["playback"]["frame_digest"]
+    );
+    let switched = tool_call(
+        port,
+        &key,
+        "dvd_remote",
+        json!({"source":disc, "action":"press", "button":"angle"}),
+    );
+    assert_eq!(switched["current_angle"], 2);
+    assert_eq!(switched["playback"]["active_cell"], 4);
+    assert_eq!(switched["playback"]["current_frame_index"], 0);
+    assert!(switched["position_ms"].as_u64().unwrap() >= 60160);
+    drop(server);
     lib.watch("watched", json!({"source":disc,"title":2}));
     assert_eq!(
         lib.watch("continue", json!({}))["items"]
