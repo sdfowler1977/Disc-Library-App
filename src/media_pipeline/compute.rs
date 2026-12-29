@@ -1201,6 +1201,162 @@ where
     (results, receipt)
 }
 
+/// Measured R16 memory-admission outcome for a scheduled batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryAdmissionReceipt {
+    pub policy: MemoryPolicy,
+    pub resident_ceiling_bytes: u64,
+    pub per_worker_bytes: u64,
+    pub retained_bytes: u64,
+    pub admitted_bytes: u64,
+    pub workers_admitted: usize,
+    pub explicit_workers: bool,
+}
+
+/// Multicore parallel map with explicit R16 resident-memory admission.
+///
+/// - In `Standard` and `Performance` modes, checks both `topology.memory.resident_ceiling_bytes`
+///   and the live shared `memory_budget` ledger before dispatching any worker.
+///   - Automatic worker counts (`requested_workers == 0`) start from the policy default
+///     and smoothly scale down to fit available resident-memory headroom; if even one worker
+///     plus `retained_bytes` exceeds the ceiling, returns a scoped `Err` before spawning work.
+///   - Explicit user-requested worker counts (`requested_workers > 0`) are honored without
+///     clamping to `cpu_cores`; if the requested workers' memory working set exceeds the active
+///     non-YOLO ceiling, returns a scoped `Err` rather than silently clamping or oversubscribing.
+/// - In `Yolo` mode, lifts all software memory and worker caps, honors explicit worker counts,
+///   and uses all available CPU cores when `requested_workers == 0`.
+pub fn parallel_map_admitted<T, R, F>(
+    topology: &ComputeTopology,
+    operation: &str,
+    requested_workers: usize,
+    per_worker_bytes: u64,
+    retained_bytes: u64,
+    items: &[T],
+    f: F,
+) -> Result<(Vec<R>, ExecReceipt, MemoryAdmissionReceipt), String>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let explicit = requested_workers != 0;
+    let per_worker = per_worker_bytes.max(1);
+    let policy = topology.memory.policy;
+    let is_yolo = policy == MemoryPolicy::Yolo
+        || disc_library::memory_budget::effective_config().mode.is_yolo();
+
+    if items.is_empty() {
+        let (out, receipt) = parallel_map_workers(topology, operation, 0, explicit, items, f);
+        return Ok((
+            out,
+            receipt,
+            MemoryAdmissionReceipt {
+                policy,
+                resident_ceiling_bytes: if is_yolo {
+                    u64::MAX
+                } else {
+                    topology.memory.resident_ceiling_bytes
+                },
+                per_worker_bytes: per_worker,
+                retained_bytes,
+                admitted_bytes: retained_bytes,
+                workers_admitted: 0,
+                explicit_workers: explicit,
+            },
+        ));
+    }
+
+    let desired_workers = if explicit {
+        requested_workers.min(items.len()).max(1)
+    } else {
+        topology.resolve_workers(0, items.len()).max(1)
+    };
+
+    let (admitted_workers, admitted_bytes, _retained_lease, _worker_lease, ceiling) = if is_yolo {
+        let needed = retained_bytes.saturating_add(per_worker.saturating_mul(desired_workers as u64));
+        let lease = disc_library::memory_budget::record_host_memory(needed);
+        (
+            desired_workers,
+            needed,
+            lease,
+            disc_library::memory_budget::HostMemoryLease::empty(),
+            u64::MAX,
+        )
+    } else {
+        let topology_ceiling = topology.memory.resident_ceiling_bytes;
+        let min_workers = if explicit { desired_workers } else { 1 };
+        let min_total = retained_bytes
+            .checked_add(
+                per_worker
+                    .checked_mul(min_workers as u64)
+                    .ok_or_else(|| format!("{operation}: working-set memory estimate overflows u64"))?,
+            )
+            .ok_or_else(|| format!("{operation}: total memory estimate overflows u64"))?;
+        if min_total > topology_ceiling {
+            return Err(format!(
+                "{operation}: requires {min_total} bytes ({min_workers} worker(s) x {per_worker} bytes + {retained_bytes} retained bytes), exceeding resident memory ceiling of {topology_ceiling} bytes in {} mode",
+                match policy {
+                    MemoryPolicy::Standard => "standard",
+                    MemoryPolicy::Performance => "performance",
+                    MemoryPolicy::Yolo => "yolo",
+                }
+            ));
+        }
+
+        // First cap desired workers against topology_ceiling, then reserve atomically
+        // against the process-wide R16 memory ledger.
+        let topo_max_workers = if explicit {
+            desired_workers
+        } else {
+            let avail_for_workers = topology_ceiling.saturating_sub(retained_bytes);
+            let fit = (avail_for_workers / per_worker) as usize;
+            fit.clamp(1, desired_workers)
+        };
+
+        let retained_lease = disc_library::memory_budget::reserve_host_memory(retained_bytes, 0)
+            .map_err(|error| format!("{operation}: {error}"))?;
+        let preferred_worker_bytes = per_worker
+            .checked_mul(topo_max_workers as u64)
+            .ok_or_else(|| format!("{operation}: worker memory estimate overflows u64"))?;
+        let min_worker_bytes = per_worker
+            .checked_mul(min_workers as u64)
+            .ok_or_else(|| format!("{operation}: minimum worker memory estimate overflows u64"))?;
+        let (worker_lease, granted_worker_bytes) =
+            disc_library::memory_budget::reserve_host_chunk(
+                preferred_worker_bytes,
+                min_worker_bytes,
+                per_worker,
+                0,
+            )
+            .map_err(|error| format!("{operation}: {error}"))?;
+
+        let admitted_workers = ((granted_worker_bytes / per_worker) as usize)
+            .clamp(min_workers, topo_max_workers);
+        let admitted_bytes = retained_bytes.saturating_add(granted_worker_bytes);
+        (
+            admitted_workers,
+            admitted_bytes,
+            retained_lease,
+            worker_lease,
+            topology_ceiling,
+        )
+    };
+
+    let (results, receipt) =
+        parallel_map_workers(topology, operation, admitted_workers, explicit, items, f);
+
+    let admission = MemoryAdmissionReceipt {
+        policy,
+        resident_ceiling_bytes: ceiling,
+        per_worker_bytes: per_worker,
+        retained_bytes,
+        admitted_bytes,
+        workers_admitted: admitted_workers,
+        explicit_workers: explicit,
+    };
+    Ok((results, receipt, admission))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
