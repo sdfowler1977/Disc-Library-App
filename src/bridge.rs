@@ -8958,7 +8958,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "save": {"type": "boolean"},
                     "marker": {"type": ["object", "null"]},
                     "index": {"type": ["integer", "null"], "minimum": 0},
-                    "kind": {"type": "string", "enum": ["", "intro", "recap", "preview", "end_credits"]},
+                    "kind": {"type": "string", "enum": ["intro", "recap", "preview", "end_credits"]},
                     "start_ms": {"type": ["integer", "null"], "minimum": 0},
                     "end_ms": {"type": ["integer", "null"], "minimum": 0},
                     "note": {"type": "string"},
@@ -8981,7 +8981,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "credits_tail_share": {"type": "number", "minimum": 0.05, "maximum": 0.9},
                     "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                     "max_frames": {"type": "integer", "minimum": 0},
-                    "workers": {"type": "integer", "minimum": 0, "maximum": 256}
+                    "workers": {"type": "integer", "minimum": 0, "maximum": 256},
+                    "auto_skip": {"type": "boolean"}
                 });
             } else if name == "beat_analysis" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

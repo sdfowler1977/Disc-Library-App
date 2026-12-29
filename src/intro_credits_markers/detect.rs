@@ -1564,7 +1564,7 @@ mod tests {
         let mono: Vec<f32> = (0..48000).map(|i| (i % 100) as f32 / 100.0).collect();
         let (rate, out) = resample(&mono, 48000, 8000);
         assert_eq!(rate, 8000);
-        assert_eq!(out.len(), 6000);
+        assert_eq!(out.len(), 8000);
         let (rate, passthrough) = resample(&mono, 8000, 8000);
         assert_eq!(rate, 8000);
         assert_eq!(passthrough, mono);
