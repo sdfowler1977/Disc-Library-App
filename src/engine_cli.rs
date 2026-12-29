@@ -933,9 +933,10 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
 }
 
 /// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
-/// `--memory-budget-mode=MODE`, `--yolo`, and `--parallel-encodes N` /
-/// `--parallel-encodes=N`) from `args`, validate them strictly, and record the
-/// chosen values as CLI overrides.
+/// `--memory-budget-mode=MODE`, `--yolo`, `--parallel-encodes N` /
+/// `--parallel-encodes=N`, and `--io-chunk-bytes N` / `--io-chunk-bytes=N`)
+/// from `args`, validate them strictly, and record the chosen values as CLI
+/// overrides.
 pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
     if let Some(first) = args.first() {
@@ -943,6 +944,7 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     }
     let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
     let mut chosen_parallel: Option<u32> = None;
+    let mut chosen_io_chunk: Option<usize> = None;
     let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
         if let Some((prev_flag, prev_mode)) = &chosen {
             if *prev_mode != mode {
@@ -962,6 +964,15 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         }
         trimmed.parse::<u32>().map_err(|_| {
             format!("Invalid --parallel-encodes value {raw:?} (expected a non-negative integer)")
+        })
+    };
+    let parse_io_chunk = |raw: &str| -> R<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Missing --io-chunk-bytes value (expected a non-negative integer)".into());
+        }
+        trimmed.parse::<usize>().map_err(|_| {
+            format!("Invalid --io-chunk-bytes value {raw:?} (expected a non-negative integer)")
         })
     };
     let mut i = 1usize;
@@ -997,6 +1008,16 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         } else if let Some(value) = token.strip_prefix("--parallel-encodes=") {
             chosen_parallel = Some(parse_parallel(value)?);
             i += 1;
+        } else if token == "--io-chunk-bytes" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --io-chunk-bytes value (expected a non-negative integer)")?;
+            chosen_io_chunk = Some(parse_io_chunk(value)?);
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--io-chunk-bytes=") {
+            chosen_io_chunk = Some(parse_io_chunk(value)?);
+            i += 1;
         } else {
             clean.push(token.clone());
             i += 1;
@@ -1012,7 +1033,14 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
             &count.to_string(),
         );
     }
-    if chosen.is_some() || chosen_parallel.is_some() {
+    if let Some(bytes) = chosen_io_chunk {
+        crate::overrides::set_cli_override(
+            "io_chunk_bytes",
+            "--io-chunk-bytes",
+            &bytes.to_string(),
+        );
+    }
+    if chosen.is_some() || chosen_parallel.is_some() || chosen_io_chunk.is_some() {
         let _ = sync_memory_budget_settings();
     }
     Ok(clean)
@@ -1356,6 +1384,7 @@ fn runtime_limits_json(limits: &crate::memory_budget::RuntimeLimits) -> Value {
 /// The telemetry of one memory budget as the CLI reports it.
 pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value {
     json!({
+        "conversion": crate::conversion_resources::Profile::current(crate::memory_budget::shared_config()).description(),
         "mode": status.mode.label(),
         "ceiling": status.ceiling.label(),
         "ceiling_source": match status.ceiling_source {
@@ -2170,6 +2199,9 @@ fn validate_strict_operation_fields(
         }
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
+        }
+        "watercolor_effect" => {
+            crate::watercolor_effect::validate_request_object(fields)?;
         }
         "audials_autotag" => {
             let action = match fields.get("action") {
@@ -3586,6 +3618,32 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "spoken_language" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "sources",
+                "track",
+                "report",
+                "minimum_confidence",
+                "analysis_seconds",
+                "window_seconds",
+                "window_hop_seconds",
+                "min_speech_seconds",
+                "min_speech_share",
+                "workers",
+                "resource_mode",
+                "preferred_languages",
+                "mismatch_policy",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown spoken_language action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown spoken_language field {key:?}"));
+                }
+            }
+        }
         "audio_ducking" => {
             const ALLOWED: &[&str] = &[
                 "action",
@@ -4367,6 +4425,49 @@ fn sync_parallel_encodes_setting() {
     crate::memory_budget::set_shared_parallel_encodes(None);
 }
 
+/// Sync runtime `compute.io_chunk_bytes` from CLI, environment, or studio.json
+/// registry into [`crate::memory_budget`].
+fn sync_io_chunk_bytes_setting() {
+    let parse_positive = |raw: &str| -> Option<Option<usize>> {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| (n > 0).then_some(n))
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("io_chunk_bytes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+            return;
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_IO_CHUNK_BYTES") {
+        if !raw.trim().is_empty() {
+            if let Some(parsed) = parse_positive(&raw) {
+                crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+                return;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("compute.io_chunk_bytes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+            return;
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok((val, origin)) = settings.get_with_origin("compute.io_chunk_bytes") {
+            if origin != crate::settings_registry::Origin::BuiltInDefault {
+                if let Some(n) = val.as_int() {
+                    let parsed = (n > 0).then_some(n as usize);
+                    crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    crate::memory_budget::set_shared_io_chunk_bytes(None);
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
@@ -4374,6 +4475,7 @@ fn sync_parallel_encodes_setting() {
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
     sync_preview_decode_chunk_setting();
     sync_parallel_encodes_setting();
+    sync_io_chunk_bytes_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -7388,7 +7490,7 @@ pub fn help() -> String {
     let mut lines = String::from(
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
-         --convert INPUT OUTPUT [--lossless] [--height N] [--upscale-mode auto|fast|temporal_ai|deep_ai] [--bit-depth 16|24] [--loudness -16|-23|off] [--audio-restore off|broadcast|tape] [--split-chapters] [--title T] [--artist A] [--album B] [--year Y] [--audio-track N] [--audio-bitrate KBPS] [--format mp4|mkv|mov|flac|wav|m4a|ac3|srt]\n\
+         --convert INPUT OUTPUT [--memory-budget-mode standard|performance|yolo | --yolo] [--lossless] [--height N] [--upscale-mode auto|fast|temporal_ai|deep_ai] [--bit-depth 16|24] [--loudness -16|-23|off] [--audio-restore off|broadcast|tape] [--split-chapters] [--title T] [--artist A] [--album B] [--year Y] [--audio-track N] [--audio-bitrate KBPS] [--format mp4|mkv|mov|flac|wav|m4a|ac3|srt]\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
          --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
@@ -7412,6 +7514,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
+         --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
@@ -7529,6 +7633,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
+Watch state: continue, library, history, status, update, watched, unwatched, resume, clear.
+Use source for a file or disc, title for a disc title, position_ms for update. Omit source with clear to clear all saved entries.
+Watch settings: watch_state.threshold_percent, watch_state.auto_resume, watch_state.checkpoint_ms.
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
@@ -7661,6 +7768,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
+            | "watch_state"
             | "network_delivery"
             | "dlna"
             | "memory_budget"
@@ -8174,7 +8282,12 @@ fn operation_defaults_inner(
     }
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+            | "speech_boost"
+            | "spoken_language"
+            | "live_voice_chain"
     ) {
         if values.is_empty() {
             return Err(format!(
@@ -8196,11 +8309,17 @@ fn operation_defaults_inner(
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
+    if name == "frame_interpolation" {
+        crate::frame_interpolation::validate_defaults(&values)?;
+    }
     if name == "spherical_video" {
         crate::spherical_video::validate_defaults(&values)?;
     }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
+    }
+    if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
+        return Err("Only threshold_percent can be saved as a watch state operation default".into());
     }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
@@ -8397,6 +8516,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "watercolor_effect" {
+        crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8448,6 +8570,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("disc.spoken_language_") {
+        crate::sound::validate_spoken_language_field(field, &value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
         disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
     }
@@ -8480,6 +8605,9 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("frame_interpolation.") {
+        crate::frame_interpolation::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
         let mut map = serde_json::Map::new();
@@ -8741,8 +8869,8 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
-            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "spoken_language"
+        | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
@@ -8801,6 +8929,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
                 crate::sound::validate_remap_options(&normalized)
             }
         }
+        "frame_interpolation" => crate::frame_interpolation::validate_request(request),
         _ => Ok(()),
     };
     match detail {
@@ -8947,6 +9076,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_route"
             | "universal_auto_capture"
             | "speech_boost"
+            | "spoken_language"
             | "audio_ducking"
             | "web_page"
             | "motion_tracking_masks"
@@ -8959,6 +9089,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "premiere_ingest"
             | "bmp_sequence"
             | "halftone_print"
+            | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
             | "dds_sequence"
@@ -8976,7 +9107,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
-        | "spherical_video")
+        | "spherical_video" | "frame_interpolation")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -9222,6 +9353,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
@@ -9239,6 +9371,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
                 | "time_remap"
+                | "frame_interpolation"
                 | "interchange_atoms"
                 | "nested_sequences"
                 | "autopilot"
@@ -9291,6 +9424,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // operation's own state document rather than request fields, so the
     // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
+    // The fields the operation's own saved document names. The document is
+    // the operation's own, so a setting that only the family carries does
+    // not ride over the field the document itself names.
+    let mut saved_document_fields: Vec<String> = Vec::new();
     if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
         let mut saved_map =
@@ -9384,7 +9521,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
         } else if matches!(
             name,
-            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+            "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
+                | "speech_boost"
+                | "spoken_language"
+                | "live_voice_chain"
         ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
@@ -9425,6 +9567,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 saved_map.retain(|key, _| allowed.contains(&key.as_str()));
             }
         }
+        saved_document_fields = saved_map.keys().cloned().collect();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -9480,6 +9623,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
+        "frame_interpolation" => Some("frame_interpolation."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
@@ -9509,6 +9653,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "legacy_intake" => Some("legacy_intake."),
         "preview_viewport" => Some("preview_viewport."),
         "dvd_remote" => Some("dvd_remote."),
+        "watch_state" => Some("watch_state."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
@@ -9533,6 +9678,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // The extra speech-boost track carries its own band, gate and front-end
         // settings, so its saved settings sit under the operation's own name.
         "speech_boost" => Some("speech_boost."),
+        // The spoken-language reading keeps its own confidence floor, read
+        // length and disagreement policy beside the operation that asks for it.
+        "spoken_language" => Some("disc.spoken_language_"),
         "disc_mastering" => Some("burn."),
         "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
@@ -9548,6 +9696,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
+            if name == "watch_state" && field != "threshold_percent" {
+                continue;
+            }
             if prefix == "render." && explicit.contains_key("color_scopes") &&
                 matches!(field, "height" | "bitrate_kbps") {
                 continue;
@@ -9582,6 +9733,25 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if prefix == "disc.spoken_language_" {
+                // The spoken-language family carries a switch for the delivery
+                // pipeline beside the operational parameters the command reads;
+                // a switch that names no request field is left out.
+                const CONSUMED: &[&str] = &[
+                    "minimum_confidence",
+                    "analysis_seconds",
+                    "window_seconds",
+                    "window_hop_seconds",
+                    "min_speech_seconds",
+                    "min_speech_share",
+                    "workers",
+                    "resource_mode",
+                    "mismatch_policy",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
             if prefix == "radio." && name == "radio_recorder" {
                 const CONSUMED: &[&str] = &[
                     "output_dir",
@@ -9613,6 +9783,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            // The operation's own saved document is the operation's own
+            // choice, so the family setting does not ride over the field
+            // the document names. Without this the two settings would be
+            // honoured or ignored by turns, depending on whether the
+            // family setting happened to be left at its built-in value.
+            if name == "spoken_language"
+                && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
             }
@@ -10418,7 +10598,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" => {
+        | "chroma_key" | "halftone_print" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10428,6 +10608,12 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "watch_state" if x["action"] == "library" => {
+            let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
+            crate::watch_state::operation_with_catalog(&x, &queue::home(),
+                catalog.entries().values().map(|entry| entry.path.as_str()))
+        }
+        "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
@@ -10453,7 +10639,8 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "spoken_language" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
@@ -10771,6 +10958,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Paint the first frame of a source for the live preview of the watercolour
+/// operation panel.
+pub(crate) fn watercolor_preview(input: &Value) -> R<crate::watercolor_effect::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::watercolor_effect::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
@@ -13327,7 +13522,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if is_daemon_endpoint_setting(final_row.key) {
                 save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
-            if final_row.key.starts_with("memory_budget.") {
+            if final_row.key.starts_with("memory_budget.")
+                || matches!(
+                    final_row.key,
+                    "compute.parallel_encodes" | "compute.io_chunk_bytes"
+                )
+            {
                 sync_memory_budget_settings()?;
             }
             if final_row.key.starts_with("hardware_decode.") {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:558c640883d876448ac3b49e4761d3b4b5a3527923c0288d921c573b24db6a36",
+  "content_digest": "sha256:aff8d9f4f592a1b7daabd43b19babd9fbebccadeaa6828b68aa074699b43770e",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -33,6 +33,27 @@
         "audio_bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
+
+      ]
+    },
+    "watch_state": {
+      "label": "Continue Watching",
+      "actions": [
+        "continue",
+        "library",
+        "history",
+        "resume",
+        "status",
+        "update",
+        "watched",
+        "unwatched",
+        "clear"
+      ],
+      "fields": [
+        "source:path",
+        "title:uint",
+        "position_ms:uint",
+        "threshold_percent:float"
       ]
     },
     "web_page": {
@@ -228,6 +249,22 @@
         "bitrate_kbps:uint"
       ]
     },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
     "capture_playbooks": {
       "label": "Capture playbook",
       "fields": [
@@ -345,6 +382,35 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "frame_interpolation": {
+      "label": "Frame interpolation",
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_fps:text",
+        "scene_cut_threshold:float",
+        "refinements:uint",
+        "search_radius:uint",
+        "window_radius:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|cpu",
+        "container:choice:auto|mp4|hybrid_mp4|fmp4|mov|mkv|webm|avi|ts|flv",
+        "video_codec:choice:auto|h264|h264_intra|hevc_intra|v210|yuv16|rgba16|vp8",
+        "audio_codec:choice:auto|aac|pcm|flac|alac|ac3|vorbis",
+        "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf|lossless",
+        "bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp:uint",
+        "crf:float",
+        "passes:uint",
+        "keyframe_interval:uint",
+        "bit_depth:choice:auto|8|10|12|16",
+        "chroma:choice:auto|420|422|444",
+        "preserve_alpha:bool",
+        "audio_bitrate_kbps:uint",
+        "audio_bit_depth:choice:auto|0|16|24"
       ]
     },
     "ab_compare": {
@@ -1399,6 +1465,25 @@
         "limiter_attack_ms:float",
         "limiter_release_ms:float",
         "limiter_lookahead_ms:float"
+      ]
+    },
+    "spoken_language": {
+      "label": "Spoken language reading",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "track:uint",
+        "report:path",
+        "minimum_confidence:float",
+        "analysis_seconds:float",
+        "window_seconds:float",
+        "window_hop_seconds:float",
+        "min_speech_seconds:float",
+        "min_speech_share:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "preferred_languages:text",
+        "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
       ]
     },
     "loudness_normalizer": {
