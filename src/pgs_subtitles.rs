@@ -61,6 +61,47 @@ impl PgsAssembler {
         }
     }
 
+    pub fn push_pes_payload_checked(&mut self, pts_ms: u64, payload: &[u8]) -> Result<(), String> {
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            if pos + 3 > payload.len() {
+                return Err("Truncated PGS subtitle segment header".into());
+            }
+            let seg_type = payload[pos];
+            if !matches!(
+                seg_type,
+                PGS_SEG_PDS | PGS_SEG_ODS | PGS_SEG_PCS | PGS_SEG_WDS | PGS_SEG_END
+            ) {
+                return Err(format!("Invalid PGS subtitle segment type 0x{seg_type:02x}"));
+            }
+            let seg_len = u16::from_be_bytes([payload[pos + 1], payload[pos + 2]]) as usize;
+            let total = 3 + seg_len;
+            if pos + total > payload.len() {
+                return Err("Truncated PGS subtitle segment payload".into());
+            }
+            if seg_type == PGS_SEG_END && seg_len != 0 {
+                return Err("Invalid PGS END segment length".into());
+            }
+            if seg_type == PGS_SEG_PCS && seg_len < 11 {
+                return Err("Truncated PGS presentation composition segment".into());
+            }
+            if self.current_pts_ms.is_none() {
+                self.current_pts_ms = Some(pts_ms);
+            }
+            self.current_buf.extend_from_slice(&payload[pos..pos + total]);
+            if seg_type == PGS_SEG_END {
+                let ts = self.current_pts_ms.take().unwrap_or(pts_ms);
+                let raw_segments = std::mem::take(&mut self.current_buf);
+                self.sets.push(PgsDisplaySet {
+                    pts_ms: ts,
+                    raw_segments,
+                });
+            }
+            pos += total;
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self) -> Vec<PgsDisplaySet> {
         if !self.current_buf.is_empty() {
             let ts = self.current_pts_ms.take().unwrap_or(0);
@@ -70,6 +111,13 @@ impl PgsAssembler {
             });
         }
         self.sets
+    }
+
+    pub fn finish_checked(self) -> Result<Vec<PgsDisplaySet>, String> {
+        if !self.current_buf.is_empty() {
+            return Err("Incomplete PGS subtitle display set".into());
+        }
+        Ok(self.sets)
     }
 }
 
