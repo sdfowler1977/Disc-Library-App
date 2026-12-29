@@ -9107,6 +9107,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
+                | "audio_fingerprint"
                 | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"

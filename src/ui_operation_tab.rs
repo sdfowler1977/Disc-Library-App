@@ -3800,6 +3800,11 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
 fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let seconds = |value: f64| format!("{value:.2} s");
+    let track = |value: &OperationValue| match value {
+        OperationValue::Number(n) => format!("Track {n}"),
+        _ if value == "all" => "All tracks".to_owned(),
+        _ => "Primary track".to_owned(),
+    };
     match response["action"].as_str().unwrap_or("") {
         "status" => {
             let incompatible = response["incompatible_records"].as_u64().unwrap_or(0);
@@ -3831,7 +3836,8 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Threshold {}  ·  minimum overlap {}  ·  rate {} Hz  ·  window {} / hop {} samples  ·  peaks/frame {}  ·  times/hash {}  ·  workers {}  ·  subfolders {}",
+                    "{}  ·  Threshold {}  ·  minimum overlap {}  ·  rate {} Hz  ·  window {} / hop {} samples  ·  peaks/frame {}  ·  times/hash {}  ·  workers {}  ·  subfolders {}",
+                    track(&response["audio_track"]),
                     format!("{:.1}%", response["threshold_percent"].as_f64().unwrap_or(0.0)),
                     seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
                     response["analysis_sample_rate"].as_u64().unwrap_or(crate::audio_fingerprint::ANALYSIS_SAMPLE_RATE as u64),
@@ -3873,23 +3879,28 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         "fingerprint" => {
-            push_wrapped(
-                &mut lines,
-                format!(
-                    "Fingerprinted {}: {}  ·  {} peak(s)  ·  {} hash(es)",
-                    response["source"].as_str().unwrap_or(""),
-                    seconds(response["duration_seconds"].as_f64().unwrap_or(0.0)),
-                    response["peak_count"].as_u64().unwrap_or(0),
-                    response["hash_count"].as_u64().unwrap_or(0),
-                ),
-            );
+            push_wrapped(&mut lines, format!("Fingerprinted {}", response["source"].as_str().unwrap_or("")));
+            for row in response["tracks"].as_array().into_iter().flatten() {
+                let label = track(&row["audio_track"]);
+                if let Some(error) = row["error"].as_str() {
+                    push_wrapped(&mut lines, format!("{label}  ·  {error}"));
+                } else {
+                    push_wrapped(&mut lines, format!(
+                        "{label}  ·  {} Hz  ·  {}  ·  {} peak(s)  ·  {} hash(es)",
+                        row["sample_rate"].as_u64().unwrap_or(0),
+                        seconds(row["duration_seconds"].as_f64().unwrap_or(0.0)),
+                        row["peak_count"].as_u64().unwrap_or(0),
+                        row["hash_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+            }
         }
         "scan" => {
             let reindexed = response["reindexed"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Scan: {} file(s)  ·  {} indexed{}  ·  {} failed  ·  {} record(s) in {}",
+                    "Scan: {} file(s)  ·  {} track(s) indexed{}  ·  {} failed  ·  {} record(s) in {}",
                     response["scanned"].as_u64().unwrap_or(0),
                     response["indexed"].as_u64().unwrap_or(0),
                     if reindexed > 0 {
@@ -3910,7 +3921,8 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                         None => push_wrapped(
                             &mut lines,
                             format!(
-                                "  {source}: {} @ {} Hz, {} hash(es)",
+                                "  {}  ·  {source}: {} @ {} Hz, {} hash(es)",
+                                track(&result["audio_track"]),
                                 seconds(result["duration_seconds"].as_f64().unwrap_or(0.0)),
                                 result["sample_rate"].as_u64().unwrap_or(0),
                                 result["hash_count"].as_u64().unwrap_or(0),
@@ -3957,7 +3969,9 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     push_wrapped(
                         &mut lines,
                         format!(
-                            "  [{verdict}] {record}: offset {}, overlap {}, {}% agreement",
+                            "  [{verdict}] Query {}  →  {}  ·  {record}: offset {}, overlap {}, {}% agreement",
+                            track(&entry["query_audio_track"]),
+                            track(&entry["audio_track"]),
                             seconds(entry["offset_seconds"].as_f64().unwrap_or(0.0)),
                             seconds(entry["overlap_seconds"].as_f64().unwrap_or(0.0)),
                             format!("{:.1}", entry["confidence_percent"].as_f64().unwrap_or(0.0)),
@@ -4021,7 +4035,8 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     push_wrapped(
                         &mut lines,
                         format!(
-                            "  {}: {} @ {} Hz, {} hash(es)",
+                            "  {}  ·  {}: {} @ {} Hz, {} hash(es)",
+                            track(&record["audio_track"]),
                             record["path"].as_str().unwrap_or(""),
                             seconds(record["duration_seconds"].as_f64().unwrap_or(0.0)),
                             record["sample_rate"].as_u64().unwrap_or(0),
@@ -12541,6 +12556,7 @@ impl OperationPanel {
                 fields.retain(|field| {
                     let key = field.split(':').next().unwrap_or("");
                     allowed.iter().any(|name| name == key)
+                        && !(self.action == "index" && key == "audio_track")
                 });
             }
         } else if self.kind == "premiere_ingest" {
@@ -13547,6 +13563,11 @@ impl OperationPanel {
                 (_, _, raw) => raw,
             };
             if raw.is_empty() {
+                if self.kind == "audio_fingerprint" && key == "audio_track"
+                    && self.dynamic_editing == key
+                {
+                    return Err("Enter a track number starting at 1, or choose Primary or All.".into());
+                }
                 continue;
             }
             let value = match kind {
@@ -13563,6 +13584,9 @@ impl OperationPanel {
                         return Err("Enter station IDs separated by commas.".into());
                     }
                     OperationValue::Array(ids)
+                }
+                "text" if self.kind == "audio_fingerprint" && key == "audio_track" => {
+                    crate::settings_registry::FingerprintTrack::parse(&OperationValue::from(raw))?.to_json()
                 }
                 "text" if self.kind == "audio_fingerprint" && key == "sources" => {
                     let inputs: Vec<_> = raw
@@ -15393,6 +15417,7 @@ impl App {
                 for (key, fallback) in [("recursive", true), ("prune", false), ("reindex", false)] {
                     self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
+                self.operation.remap_defaults = defaults;
             }
             if value == "spherical_video" {
                 self.operation.workers.clear();
@@ -16448,6 +16473,15 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "audio_fingerprint" && field == "audio_track" {
+                if !matches!(choice, "primary" | "all") {
+                    return Err("Unknown track choice".into());
+                }
+                self.operation.fields.insert(field.into(), choice.into());
+                self.operation.dynamic_editing.clear();
+                self.operation.editing = "";
+                return Ok(());
+            }
             if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
                 if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
                     return Err("Unknown choice".into());
@@ -16817,6 +16851,11 @@ impl App {
         }
         if let Some(value) = key.strip_prefix("op:field:") {
             self.operation.dynamic_editing.clear();
+            if self.operation.kind == "audio_fingerprint" && value == "audio_track"
+                && matches!(self.operation.field(value), "primary" | "all")
+            {
+                self.operation.fields.remove(value);
+            }
             self.operation.editing = match value {
                 "source" => "source",
                 "output" => "output",
@@ -18835,6 +18874,34 @@ impl App {
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
             let fy = top + (i / 3) as i32 * 70;
+            if self.operation.kind == "audio_fingerprint" && key == "audio_track" {
+                let label = if self.operation.action == "match" {
+                    "Query track (from 1)"
+                } else {
+                    "Audio track (from 1)"
+                };
+                c.txt(fx, fy, col, label, 14, true, SOFT);
+                let editing = self.operation.dynamic_editing == key;
+                let raw = self.operation.field(key);
+                let default = &self.operation.remap_defaults[key];
+                let selected = if raw.is_empty() && !editing {
+                    default.as_str().map(str::to_owned).unwrap_or_else(|| default.to_string())
+                } else {
+                    raw.to_owned()
+                };
+                let numeric = !matches!(selected.as_str(), "primary" | "all");
+                let number = if numeric && !selected.is_empty() {
+                    format!("No. {selected}")
+                } else {
+                    "Number".to_owned()
+                };
+                self.seg_row(c, fx, fy + 22, col, 35, &[
+                    ("op:choice:audio_track:primary", "Primary", selected == "primary"),
+                    ("op:choice:audio_track:all", "All", selected == "all"),
+                    ("op:field:audio_track", &number, numeric),
+                ]);
+                continue;
+            }
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
                 let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
@@ -37492,6 +37559,66 @@ mod operation_tests {
     }
 
     #[test]
+    fn audio_fingerprint_panel_selects_and_reports_container_tracks() {
+        use crate::media_pipeline::{
+            mp4::{AudioTrackSpec, Mp4Writer, PcmDepth},
+            types::MediaTags,
+        };
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("fingerprint-panel-tracks");
+        let movie = data.path.join("program.mov");
+        let mut writer = Mp4Writer::create(&movie, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+        for (rate, hz) in [(16_000, 440.0), (24_000, 880.0)] {
+            let track = writer.add_audio(AudioTrackSpec::pcm("", *b"eng", rate, 1, PcmDepth::Float32));
+            let samples: Vec<_> = (0..rate * 4)
+                .map(|i| (i as f32 * std::f32::consts::TAU * hz / rate as f32).sin() * 0.5)
+                .collect();
+            writer.write_pcm_samples(track, &samples).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.apply_studio_json_setting("audio_fingerprint", r#"{"audio_track":1}"#).unwrap();
+        app.apply_studio_json_setting("audio_fingerprint.audio_track", "all").unwrap();
+        assert!(app.apply_studio_json_setting("audio_fingerprint.audio_track", "0").is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+        app.action("op:action:fingerprint").unwrap();
+        app.operation.source = movie.to_string_lossy().into_owned();
+        app.draw(&mut canvas);
+        for key in ["op:choice:audio_track:primary", "op:choice:audio_track:all", "op:field:audio_track"] {
+            assert!(app.hits.iter().any(|hit| hit.action == key), "{key}");
+        }
+        execute(&mut app, &mut canvas);
+        let both = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(both["tracks"].as_array().unwrap().len(), 2);
+        assert!(app.operation.result.contains("Track 1") && app.operation.result.contains("Track 2"));
+        app.action("op:choice:audio_track:primary").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["sample_rate"], 16_000);
+        app.action("op:field:audio_track").unwrap();
+        assert!(app.operation.payload().is_err());
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let second = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(second["audio_track"], 2);
+        assert_eq!(second["sample_rate"], 24_000);
+        app.action("op:field:audio_track").unwrap();
+        app.input("\u{8}3");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("track 3"), "{}", app.operation.result);
+        app.action("op:choice:audio_track:all").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["tracks"].as_array().unwrap().len(), 2);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_FINGERPRINT_PANEL_PNG") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:index").unwrap();
+        assert!(!app.operation.visible_fields().contains(&"audio_track:text"));
+    }
+
+    #[test]
     fn audio_fingerprint_panel_exposes_limits_and_index_compatibility() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("audio-fingerprint-gui-limits");
@@ -37513,6 +37640,7 @@ mod operation_tests {
             .as_array()
             .expect("audio_fingerprint fields");
         for expected in [
+            "audio_track:text",
             "analysis_sample_rate:uint",
             "max_peaks_per_frame:uint",
             "max_times_per_hash:uint",

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a693ee54160cc49166ca964eaf979140d73a9a1dd9e4e82de2f505008293e53a",
+  "content_digest": "sha256:741b662776dfdcc4b720b0000fa876deffacaf6f446faa178470403cffb9f79c",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3534,9 +3534,9 @@
     },
     "audio_fingerprint": {
       "label": "Acoustic fingerprint",
-      "description": "Find matching recordings across files and folders after re-encoding, gain change or trimming.",
+      "description": "Fingerprint the primary track, a numbered track or all tracks. Match against every reference track.",
       "actions": ["status", "fingerprint", "scan", "match", "index"],
-      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
+      "fields": ["source:path", "sources:text", "audio_track:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",

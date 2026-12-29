@@ -685,6 +685,40 @@ pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The primary track follows the product's language preference. Explicit
+/// numbers always identify the one-based position in the container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FingerprintTrack {
+    Primary,
+    All,
+    Number(usize),
+}
+
+impl FingerprintTrack {
+    pub fn parse(raw: &Value) -> Result<Self, String> {
+        let number = match raw.as_str() {
+            Some("primary") => return Ok(Self::Primary),
+            Some("all") => return Ok(Self::All),
+            Some(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<usize>().ok()
+            }
+            Some(_) => None,
+            None => raw.as_u64().and_then(|n| usize::try_from(n).ok()),
+        };
+        number.filter(|n| *n > 0).map(Self::Number).ok_or_else(|| {
+            "audio_track must be primary, all or a track number starting at 1".to_owned()
+        })
+    }
+
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Primary => json!("primary"),
+            Self::All => json!("all"),
+            Self::Number(n) => json!(n),
+        }
+    }
+}
+
 /// Parse and validate `stream.whip_audio_tracks` (empty follows primary track `[1]`;
 /// otherwise comma-separated unique track indices in `1..=6`).
 pub fn parse_whip_audio_tracks(raw: &str) -> Result<Vec<u64>, String> {
@@ -6024,6 +6058,9 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_fingerprint.audio_track" {
+        FingerprintTrack::parse(&value.to_json())?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6758,8 +6795,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "audio_fingerprint",
-        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
-        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, audio_track (primary, all or a one-based track number), index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
+        r#"{"audio_track":"primary","threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -10294,6 +10331,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     // must reach, the index the fingerprints persist in, the transform
     // geometry they run at, the workers batch work spreads across, and the
     // folder depth a scan follows.
+    entries.push(descriptor(
+        "audio_fingerprint.audio_track",
+        "Audio track (primary, all or a number from 1)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("primary".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     entries.push(descriptor(
         "audio_fingerprint.threshold_percent",
         "Agreement percentage a fingerprint match must reach",

@@ -20,6 +20,7 @@
 //! on a bounded set of CPU workers. All processing stays local.
 
 use crate::memory_budget::{AccountedVec, BudgetLease, BudgetPolicy};
+use crate::settings_registry::FingerprintTrack;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -100,6 +101,7 @@ pub const DEFAULT_OFFSET_HZ: f64 = 64.0;
 /// The fields a saved operation default may carry. The request-specific
 /// fields (the action, the sources and the query) travel with the request.
 pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "audio_track",
     "threshold_percent",
     "min_match_seconds",
     "index_path",
@@ -532,6 +534,7 @@ impl AnalysisConfig {
 /// UI; nothing here is a ceiling the program invented.
 #[derive(Clone)]
 pub struct MatchSettings {
+    pub audio_track: FingerprintTrack,
     pub threshold_percent: f64,
     pub min_match_seconds: f64,
     pub index_path: PathBuf,
@@ -558,6 +561,7 @@ pub struct MatchSettings {
 impl Default for MatchSettings {
     fn default() -> Self {
         Self {
+            audio_track: FingerprintTrack::Primary,
             threshold_percent: DEFAULT_THRESHOLD_PERCENT,
             min_match_seconds: DEFAULT_MIN_MATCH_SECONDS,
             index_path: default_index_path(),
@@ -600,6 +604,9 @@ fn field_bool(fields: &Map<String, Value>, key: &str) -> Option<bool> {
 /// refusals the settings registry applies to the persisted values.
 fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, String> {
     let mut settings = MatchSettings::default();
+    if let Some(raw) = fields.get("audio_track") {
+        settings.audio_track = FingerprintTrack::parse(raw)?;
+    }
     if let Some(raw) = fields.get("index_path").filter(|v| !v.is_null()) {
         let value = raw.as_str().ok_or("The index path must be text")?.trim();
         if !value.is_empty() {
@@ -805,6 +812,9 @@ fn valid_fft_size(value: i64) -> Result<usize, String> {
 /// refuse it at run time.
 pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
     match field {
+        "audio_track" => {
+            FingerprintTrack::parse(&value)?;
+        }
         "pair_frame_distances" => {
             parse_pair_frame_distances(&value)?;
         }
@@ -876,30 +886,8 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
 /// request validator never refuses the discriminator; each action adds only
 /// the request fields it alone reads.
 pub fn allowed_fields_for_action(action: &str) -> Result<Vec<String>, String> {
-    let mut allowed = vec![
-        "action".to_owned(),
-        "threshold_percent".to_owned(),
-        "min_match_seconds".to_owned(),
-        "index_path".to_owned(),
-        "analysis_sample_rate".to_owned(),
-        "fft_size".to_owned(),
-        "hop_samples".to_owned(),
-        "max_peaks_per_frame".to_owned(),
-        "max_times_per_hash".to_owned(),
-        "min_freq_hz".to_owned(),
-        "max_freq_fraction".to_owned(),
-        "relative_floor".to_owned(),
-        "frame_dynamic_floor".to_owned(),
-        "peak_neighbours".to_owned(),
-        "floor_window_bins".to_owned(),
-        "pair_frame_distances".to_owned(),
-        "max_pair_frame_distance".to_owned(),
-        "frequency_bins_per_bucket".to_owned(),
-        "hash_dt_hz".to_owned(),
-        "offset_hz".to_owned(),
-        "workers".to_owned(),
-        "recursive".to_owned(),
-    ];
+    let mut allowed = vec!["action".to_owned()];
+    allowed.extend(SAVED_DEFAULT_FIELDS.iter().map(|key| (*key).to_owned()));
     match action {
         "status" => {}
         "fingerprint" => allowed.push("source".to_owned()),
@@ -1668,7 +1656,7 @@ fn fingerprint_sound_budgeted(
 /// across `workers` threads, pair peaks over a bounded sliding window sized by
 /// the effective pair frame distances, and account every buffer against the
 /// active R16 memory budget.
-fn fingerprint_stream_budgeted<S: MonoSampleSource>(
+fn fingerprint_stream_budgeted<S: MonoSampleSource + ?Sized>(
     source: &mut S,
     config: &AnalysisConfig,
     workers: usize,
@@ -1954,115 +1942,170 @@ fn fingerprint_stream_budgeted<S: MonoSampleSource>(
     })
 }
 
-/// The primary sound track of any supported audio or media file, admitted
-/// against the active R16 memory budget and mixed down into an accounted mono
-/// vector.
-fn read_mono_budgeted(path: &Path, policy: &BudgetPolicy) -> Result<(AccountedVec<f32>, u32), String> {
+/// A decoded source is shared by all selected tracks. Keep failures next to
+/// their track number so a silent stream cannot hide a usable sibling.
+struct FileFingerprints {
+    path: PathBuf,
+    primary: usize,
+    tracks: BTreeMap<usize, Result<Fingerprint, String>>,
+}
+
+impl FileFingerprints {
+    fn require_audio(&self) -> Result<(), String> {
+        if self.tracks.values().any(Result::is_ok) {
+            return Ok(());
+        }
+        Err(self
+            .tracks
+            .values()
+            .find_map(|r| r.as_ref().err())
+            .cloned()
+            .unwrap_or_else(|| format!("{}: no audio track found", self.path.display())))
+    }
+}
+
+fn mono_samples(
+    track: &crate::audio_mastering::Soundtrack,
+    policy: &BudgetPolicy,
+) -> Result<AccountedVec<f32>, String> {
+    let mut samples = AccountedVec::try_with_exact_capacity(
+        track.frames(),
+        "audio_fingerprint.mono_samples",
+        "decoded mono audio",
+        policy.mode.is_yolo(),
+    )?;
+    for frame in track.samples.chunks_exact(track.channels) {
+        samples.push(frame.iter().sum::<f32>() / track.channels as f32)?;
+    }
+    Ok(samples)
+}
+
+fn fingerprint_file(path: &Path, settings: &MatchSettings) -> Result<FileFingerprints, String> {
+    let policy = active_policy();
+    let workers = effective_worker_count(settings.workers, &policy);
+    let file =
+        fingerprint_file_with_workers(path, settings, settings.audio_track, workers, &policy)?;
+    file.require_audio()?;
+    Ok(file)
+}
+
+/// Keep WAV streaming and the same bounded FFT pool for each track. Decode
+/// other containers once in physical order, accounting for all resident PCM.
+fn fingerprint_file_with_workers(
+    path: &Path,
+    settings: &MatchSettings,
+    selection: FingerprintTrack,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> Result<FileFingerprints, String> {
+    let config = AnalysisConfig::from_settings(settings);
+    let mut result = FileFingerprints {
+        path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        primary: 1,
+        tracks: BTreeMap::new(),
+    };
+    let check_range = |count: usize| {
+        if let FingerprintTrack::Number(n) = selection {
+            if n > count {
+                return Err(format!(
+                    "{}: audio track {n} is out of range ({count} available)",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+    let analyze = |source: &mut dyn MonoSampleSource| {
+        let mut fp =
+            fingerprint_stream_budgeted(source, &config, workers, settings.workers > 0, policy)?;
+        if fp.anchors.is_empty() {
+            return Err("no spectral peaks found to fingerprint".to_owned());
+        }
+        fp.sample_rate = source.sample_rate();
+        Ok(fp)
+    };
+    if let Some(mut wav) = WavMonoStream::try_open(path)? {
+        check_range(1)?;
+        let fp = analyze(&mut wav).map_err(|e| format!("{}: audio track 1: {e}", path.display()));
+        result.tracks.insert(1, fp);
+        return Ok(result);
+    }
+
     let yolo = policy.mode.is_yolo();
     let file_len = std::fs::metadata(path)
         .map_err(|error| format!("{}: {error}", path.display()))?
         .len();
-    let mut decode_lease =
-        BudgetLease::reserve("audio_fingerprint.decode_input", file_len, yolo)?;
-    let program = crate::audio_io::read_media(path)?;
-    let track = program
-        .audio
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
-    let channels = track.channels.max(1);
-    let decoded_bytes = (track.samples.len() as u64)
-        .saturating_mul(std::mem::size_of::<f32>() as u64);
-    decode_lease.resize("audio_fingerprint.decode_input", decoded_bytes, yolo)?;
-    let mono_frames = track.samples.len() / channels;
-    let mut samples = AccountedVec::try_with_exact_capacity(
-        mono_frames,
-        "audio_fingerprint.mono_samples",
-        "decoded mono audio",
-        yolo,
-    )?;
-    for block in track.samples.chunks(channels) {
-        let mut mean = 0.0f32;
-        for sample in block {
-            mean += *sample;
-        }
-        samples.push(mean / channels as f32)?;
-    }
-    let sample_rate = track.sample_rate;
-    drop(track);
-    decode_lease.release();
-    Ok((samples, sample_rate))
-}
-
-/// Compute the fingerprint of one file. Uncompressed PCM/float WAV files
-/// stream directly from disk in budget-sized chunks; all other containers
-/// admit their decode buffers against the active R16 memory policy. Audio is
-/// resampled in bounded chunks to `settings.analysis_sample_rate` while
-/// independent FFT frames run in parallel across the worker pool; the report
-/// keeps the file's own sample rate.
-fn fingerprint_file(
-    path: &Path,
-    settings: &MatchSettings,
-) -> Result<(Fingerprint, PathBuf), String> {
-    let policy = active_policy();
-    let workers = effective_worker_count(settings.workers, &policy);
-    fingerprint_file_with_workers(path, settings, workers, &policy)
-}
-
-fn fingerprint_file_with_workers(
-    path: &Path,
-    settings: &MatchSettings,
-    workers: usize,
-    policy: &BudgetPolicy,
-) -> Result<(Fingerprint, PathBuf), String> {
-    let explicit_workers = settings.workers > 0;
-    let config = AnalysisConfig::from_settings(settings);
-    let (mut fingerprint, sample_rate) = if let Some(mut wav_stream) = WavMonoStream::try_open(path)? {
-        let sr = wav_stream.sample_rate();
-        let fp = fingerprint_stream_budgeted(
-            &mut wav_stream,
-            &config,
-            workers,
-            explicit_workers,
-            policy,
-        )?;
-        (fp, sr)
-    } else {
-        let (samples, sr) = read_mono_budgeted(path, policy)?;
-        if samples.is_empty() {
-            return Err(format!("{}: the audio track is empty", path.display()));
-        }
-        let mut slice_source = SliceMonoSource {
-            samples: samples.as_slice(),
-            sample_rate: sr,
-        };
-        let fp = fingerprint_stream_budgeted(
-            &mut slice_source,
-            &config,
-            workers,
-            explicit_workers,
-            policy,
-        )?;
-        (fp, sr)
+    let mut lease = BudgetLease::reserve("audio_fingerprint.decode_input", file_len, yolo)?;
+    let audio = crate::audio_io::read_media_container_order(path)?.0.audio;
+    check_range(audio.len())?;
+    // Preserve the previous preferred-language default without changing the
+    // track numbers used by explicit requests and by the index.
+    let mut order: Vec<_> = audio.iter().enumerate().collect();
+    disc_library::audio_codecs::order_english_first(
+        &mut order,
+        |(_, t)| t.language,
+        |(_, t)| t.channels,
+        |(_, t)| &t.name,
+    );
+    result.primary = order
+        .first()
+        .ok_or_else(|| format!("{}: no audio track found", path.display()))?
+        .0
+        + 1;
+    let selected = match selection {
+        FingerprintTrack::Primary => Some(result.primary),
+        FingerprintTrack::Number(n) => Some(n),
+        FingerprintTrack::All => None,
     };
-    fingerprint.sample_rate = sample_rate;
-    if fingerprint.anchors.is_empty() {
-        return Err(format!(
-            "{}: no spectral peaks found to fingerprint",
-            path.display()
-        ));
+    let tracks: Vec<_> = audio
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| selected.is_none_or(|n| n == i + 1))
+        .collect();
+    let pcm_bytes = |track: &crate::audio_mastering::Soundtrack| {
+        let floats = track.samples.capacity() * std::mem::size_of::<f32>();
+        let doubles = track
+            .source_f64_samples
+            .as_ref()
+            .map_or(0, |s| s.capacity() * std::mem::size_of::<f64>());
+        (floats + doubles) as u64
+    };
+    let mut resident = tracks
+        .iter()
+        .map(|(_, track)| pcm_bytes(track))
+        .sum::<u64>();
+    for (i, track) in tracks {
+        lease.resize("audio_fingerprint.decode_input", resident, yolo)?;
+        resident -= pcm_bytes(&track);
+        let number = i + 1;
+        let fp = (|| {
+            let mono;
+            let samples = if track.channels == 1 {
+                track.samples.as_slice()
+            } else {
+                mono = mono_samples(&track, policy)?;
+                mono.as_slice()
+            };
+            analyze(&mut SliceMonoSource {
+                samples,
+                sample_rate: track.sample_rate,
+            })
+        })()
+        .map_err(|e| format!("{}: audio track {number}: {e}", path.display()));
+        result.tracks.insert(number, fp);
     }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    Ok((fingerprint, canonical))
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
 // The persistent index
 // ---------------------------------------------------------------------------
 
-/// One stored fingerprint, keyed by the absolute path it was computed from.
+/// Keyed by canonical path and physical audio track. Older records without
+/// track information represent the preferred track, which need not be first.
 struct IndexRecord {
     path: PathBuf,
+    audio_track: FingerprintTrack,
     sample_rate: u32,
     duration_seconds: f64,
     peak_count: usize,
@@ -2071,10 +2114,30 @@ struct IndexRecord {
 }
 
 impl IndexRecord {
+    fn new(path: PathBuf, number: usize, fingerprint: Fingerprint, config: &AnalysisConfig) -> Self {
+        Self {
+            path,
+            audio_track: FingerprintTrack::Number(number),
+            sample_rate: fingerprint.sample_rate,
+            duration_seconds: fingerprint.duration_seconds,
+            peak_count: fingerprint.peak_count,
+            analysis_config: Some(config.clone()),
+            fingerprint,
+        }
+    }
+
+    fn track_number(&self, primary: usize) -> usize {
+        match self.audio_track {
+            FingerprintTrack::Number(n) => n,
+            _ => primary,
+        }
+    }
+
     fn to_json(&self) -> Value {
         let mut entry = json!({
             "format": FORMAT_MARKER,
             "path": self.path.to_string_lossy(),
+            "audio_track": self.audio_track.to_json(),
             "sample_rate": self.sample_rate,
             "duration_seconds": self.duration_seconds,
             "peak_count": self.peak_count,
@@ -2097,6 +2160,7 @@ impl IndexRecord {
     ) -> Result<
         (
             PathBuf,
+            FingerprintTrack,
             u32,
             f64,
             usize,
@@ -2111,6 +2175,13 @@ impl IndexRecord {
         let path = value["path"]
             .as_str()
             .ok_or("the record carries no path")?;
+        let audio_track = match value.get("audio_track") {
+            None => FingerprintTrack::Primary,
+            Some(raw) => match FingerprintTrack::parse(raw)? {
+                FingerprintTrack::All => return Err("An index record needs one audio track".into()),
+                track => track,
+            },
+        };
         let sample_rate = value["sample_rate"].as_u64().unwrap_or(0) as u32;
         let duration_seconds = value["duration_seconds"].as_f64().unwrap_or(0.0);
         let peak_count = value["peak_count"].as_u64().unwrap_or(0) as usize;
@@ -2137,6 +2208,7 @@ impl IndexRecord {
         }
         Ok((
             PathBuf::from(path),
+            audio_track,
             sample_rate,
             duration_seconds,
             peak_count,
@@ -2240,7 +2312,7 @@ fn read_index(path: &Path) -> Result<(Vec<IndexRecord>, usize), String> {
                 continue;
             }
         };
-        let (rec_path, sample_rate, duration_seconds, peak_count, analysis_config, entries) =
+        let (rec_path, audio_track, sample_rate, duration_seconds, peak_count, analysis_config, entries) =
             parsed;
         let mut anchors = AccountedVec::try_with_exact_capacity(
             entries.len(),
@@ -2255,6 +2327,7 @@ fn read_index(path: &Path) -> Result<(Vec<IndexRecord>, usize), String> {
         let anchor_lease = (anchor_lease.reserved_bytes() > 0).then(|| Arc::new(anchor_lease));
         records.push(IndexRecord {
             path: rec_path,
+            audio_track,
             sample_rate,
             duration_seconds,
             peak_count,
@@ -2317,6 +2390,7 @@ fn write_index(path: &Path, records: &[IndexRecord]) -> Result<(), String> {
 /// One candidate alignment between a query and a stored fingerprint.
 pub struct Alignment {
     pub path: String,
+    pub audio_track: FingerprintTrack,
     pub offset_seconds: f64,
     pub overlap_seconds: f64,
     pub confidence_percent: f64,
@@ -2447,6 +2521,7 @@ fn align_with_query_index(
     let _ = agreements;
     Ok(Alignment {
         path: String::new(),
+        audio_track: FingerprintTrack::Primary,
         offset_seconds,
         overlap_seconds,
         confidence_percent,
@@ -2491,7 +2566,7 @@ fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize
 /// reusing one shared query hash index and preserving deterministic ordering.
 fn align_candidates_parallel(
     query: &Fingerprint,
-    candidates: &[(String, Fingerprint)],
+    candidates: &[(String, FingerprintTrack, Fingerprint)],
     settings: &MatchSettings,
     policy: &BudgetPolicy,
 ) -> Result<Vec<Alignment>, String> {
@@ -2508,9 +2583,9 @@ fn align_candidates_parallel(
     let worker_count = effective_worker_count(settings.workers, policy)
         .min(candidates.len())
         .max(1);
-    let mut alignments: Vec<Alignment> = if worker_count <= 1 {
+    let alignments: Vec<Alignment> = if worker_count <= 1 {
         let mut out = Vec::with_capacity(candidates.len());
-        for (path, reference) in candidates {
+        for (path, track, reference) in candidates {
             let mut alignment = align_with_query_index(
                 &query_by_hash,
                 query.duration_seconds,
@@ -2520,6 +2595,7 @@ fn align_candidates_parallel(
                 yolo,
             )?;
             alignment.path = path.clone();
+            alignment.audio_track = *track;
             alignment.matched = alignment.confidence_percent >= settings.threshold_percent
                 && alignment.overlap_seconds >= settings.min_match_seconds;
             out.push(alignment);
@@ -2547,7 +2623,7 @@ fn align_candidates_parallel(
                             if idx >= candidates.len() {
                                 break;
                             }
-                            let (ref path, ref reference) = candidates[idx];
+                            let (ref path, track, ref reference) = candidates[idx];
                             let res = align_with_query_index(
                                 query_ref,
                                 query_dur,
@@ -2558,6 +2634,7 @@ fn align_candidates_parallel(
                             )
                             .map(|mut alignment| {
                                 alignment.path = path.clone();
+                                alignment.audio_track = track;
                                 alignment.matched = alignment.confidence_percent >= threshold
                                     && alignment.overlap_seconds >= min_match;
                                 alignment
@@ -2580,14 +2657,6 @@ fn align_candidates_parallel(
         }
         slots.into_iter().map(|slot| slot.unwrap()).collect()
     };
-    alignments.sort_by(|left, right| {
-        right
-            .confidence_percent
-            .total_cmp(&left.confidence_percent)
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.offset_seconds.total_cmp(&right.offset_seconds))
-            .then_with(|| right.overlap_seconds.total_cmp(&left.overlap_seconds))
-    });
     Ok(alignments)
 }
 
@@ -2725,6 +2794,7 @@ fn status_report(settings: &MatchSettings) -> Result<Value, String> {
     let index_analysis = index_analysis_summary(&records);
     Ok(json!({
         "action": "status",
+        "audio_track": settings.audio_track.to_json(),
         "index_path": settings.index_path.to_string_lossy(),
         "records": records.len(),
         "skipped_records": skipped,
@@ -2755,18 +2825,43 @@ fn status_report(settings: &MatchSettings) -> Result<Value, String> {
     }))
 }
 
-fn fingerprint_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
-    let source = field_str(fields, "source").ok_or("The audio fingerprint needs one source file")?;
-    let (fingerprint, _) = fingerprint_file(Path::new(source), settings)?;
-    Ok(json!({
+fn fingerprint_action(
+    fields: &Map<String, Value>,
+    settings: &MatchSettings,
+) -> Result<Value, String> {
+    let source =
+        field_str(fields, "source").ok_or("The audio fingerprint needs one source file")?;
+    let file = fingerprint_file(Path::new(source), settings)?;
+    let tracks: Vec<_> = file
+        .tracks
+        .iter()
+        .map(|(&number, result)| match result {
+            Ok(fp) => json!({
+                "audio_track": number,
+                "sample_rate": fp.sample_rate,
+                "duration_seconds": fp.duration_seconds,
+                "peak_count": fp.peak_count,
+                "hash_count": fp.anchors.len(),
+            }),
+            Err(error) => json!({"audio_track": number, "error": error}),
+        })
+        .collect();
+    let mut report = json!({
         "action": "fingerprint",
         "source": source,
-        "sample_rate": fingerprint.sample_rate,
-        "duration_seconds": fingerprint.duration_seconds,
-        "peak_count": fingerprint.peak_count,
-        "hash_count": fingerprint.anchors.len(),
+        "audio_track": settings.audio_track.to_json(),
         "analysis": AnalysisConfig::from_settings(settings).to_json(),
-    }))
+        "failed": file.tracks.values().filter(|r| r.is_err()).count(),
+    });
+    // Preserve the original single-track measurements for existing clients.
+    if tracks.len() == 1 {
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(tracks[0].as_object().unwrap().clone());
+    }
+    report["tracks"] = Value::Array(tracks);
+    Ok(report)
 }
 
 fn scan_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
@@ -2789,96 +2884,60 @@ where
     let files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
     let (mut records, skipped_records) = read_index(&settings.index_path)?;
     let expected = AnalysisConfig::from_settings(settings);
-    let mut results = Vec::with_capacity(files.len());
-    // The scans run on the bounded worker pool; the index is written once,
-    // in the stable input order, so two scans of one folder cannot race.
+    let mut results = Vec::new();
+    let mut indexed = 0usize;
     let outcomes = scan_files(&files, settings);
-    for (file, outcome) in files.into_iter().zip(outcomes) {
-        match outcome {
-            Ok((fingerprint, canonical)) => {
-                let shown = file.to_string_lossy().into_owned();
-                records.retain(|record| record.path != canonical);
-                records.push(IndexRecord {
-                    path: canonical.clone(),
-                    sample_rate: fingerprint.sample_rate,
-                    duration_seconds: fingerprint.duration_seconds,
-                    peak_count: fingerprint.peak_count,
-                    analysis_config: Some(expected.clone()),
-                    fingerprint: fingerprint.clone(),
-                });
-                results.push(json!({
-                    "source": shown,
-                    "duration_seconds": fingerprint.duration_seconds,
-                    "sample_rate": fingerprint.sample_rate,
-                    "hash_count": fingerprint.anchors.len(),
-                    "indexed": true,
-                    "error": Value::Null,
-                }));
-            }
+    for (file, outcome) in files.iter().zip(outcomes) {
+        let batch = match outcome {
+            Ok(batch) => batch,
             Err(error) => {
-                results.push(json!({
-                    "source": file.to_string_lossy(),
-                    "duration_seconds": Value::Null,
-                    "sample_rate": Value::Null,
-                    "hash_count": 0,
-                    "indexed": false,
-                    "error": error,
-                }));
+                results.push(scan_failure(file, settings.audio_track, error));
+                continue;
             }
-        }
-    }
-    // Keep the index internally consistent when settings changed since earlier
-    // records were written: reindex any remaining incompatible records under
-    // the current analysis settings before persisting, or refuse without
-    // modifying the index if any existing record cannot be reindexed.
-    let stale_indices: Vec<usize> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.analysis_config.as_ref() != Some(&expected))
-        .map(|(idx, _)| idx)
-        .collect();
-    let mut reindexed = 0usize;
-    if !stale_indices.is_empty() {
-        let stale_paths: Vec<PathBuf> = stale_indices
-            .iter()
-            .map(|&idx| records[idx].path.clone())
-            .collect();
-        let reindex_outcomes = scan_files(&stale_paths, settings);
-        for (&idx, outcome) in stale_indices.iter().zip(reindex_outcomes) {
-            match outcome {
-                Ok((fingerprint, canonical)) => {
-                    records[idx] = IndexRecord {
-                        path: canonical,
-                        sample_rate: fingerprint.sample_rate,
-                        duration_seconds: fingerprint.duration_seconds,
-                        peak_count: fingerprint.peak_count,
-                        analysis_config: Some(expected.clone()),
-                        fingerprint,
-                    };
-                    reindexed += 1;
-                }
+        };
+        // Only replace the selected identities. A complete rescan also
+        // retires streams no longer present in a replaced container.
+        let complete = settings.audio_track == FingerprintTrack::All
+            && batch.tracks.values().all(Result::is_ok);
+        records.retain(|record| {
+            if record.path != batch.path {
+                return true;
+            }
+            let number = record.track_number(batch.primary);
+            !complete && !batch.tracks.get(&number).is_some_and(Result::is_ok)
+        });
+        for (number, result) in batch.tracks {
+            let fp = match result {
+                Ok(fp) => fp,
                 Err(error) => {
-                    return Err(format!(
-                        "Index {} has {} existing incompatible record(s) that could not be reindexed under {} (failed on {}: {}). Prune missing records with action \"index\" (prune: true) or use a separate index_path.",
-                        settings.index_path.display(),
-                        stale_indices.len(),
-                        expected.describe(),
-                        records[idx].path.display(),
-                        error
-                    ));
+                    results.push(scan_failure(file, FingerprintTrack::Number(number), error));
+                    continue;
                 }
-            }
+            };
+            results.push(json!({
+                "source": file.to_string_lossy(),
+                "audio_track": number,
+                "duration_seconds": fp.duration_seconds,
+                "sample_rate": fp.sample_rate,
+                "hash_count": fp.anchors.len(),
+                "indexed": true,
+                "error": Value::Null,
+            }));
+            records.push(IndexRecord::new(batch.path.clone(), number, fp, &expected));
+            indexed += 1;
         }
     }
-    write_index(&settings.index_path, &records)?;
-    let indexed = results
-        .iter()
-        .filter(|result| result["indexed"] == true)
-        .count();
+    let mut reindexed = 0;
+    if indexed > 0 || results.is_empty() {
+        reindexed = reindex_incompatible(&mut records, settings, &expected)?;
+        records.sort_by(|a, b| a.path.cmp(&b.path).then(a.audio_track.cmp(&b.audio_track)));
+        write_index(&settings.index_path, &records)?;
+    }
     Ok(json!({
         "action": "scan",
         "index_path": settings.index_path.to_string_lossy(),
-        "scanned": results.len(),
+        "audio_track": settings.audio_track.to_json(),
+        "scanned": files.len(),
         "indexed": indexed,
         "reindexed": reindexed,
         "failed": results.len() - indexed,
@@ -2887,6 +2946,59 @@ where
         "analysis": expected.to_json(),
         "results": results,
     }))
+}
+
+fn scan_failure(file: &Path, track: FingerprintTrack, error: String) -> Value {
+    json!({
+        "source": file.to_string_lossy(),
+        "audio_track": track.to_json(),
+        "duration_seconds": Value::Null,
+        "sample_rate": Value::Null,
+        "hash_count": 0,
+        "indexed": false,
+        "error": error,
+    })
+}
+
+/// Rebuild the original tracks, independent of the active scan selector.
+/// Group siblings so one container decode serves every stale record. The
+/// caller publishes only when every required replacement succeeded.
+fn reindex_incompatible(
+    records: &mut [IndexRecord],
+    settings: &MatchSettings,
+    expected: &AnalysisConfig,
+) -> Result<usize, String> {
+    let mut stale = BTreeMap::<PathBuf, Vec<usize>>::new();
+    for (idx, record) in records.iter().enumerate() {
+        if record.analysis_config.as_ref() != Some(expected) {
+            stale.entry(record.path.clone()).or_default().push(idx);
+        }
+    }
+    let jobs: Vec<_> = stale
+        .iter()
+        .map(|(path, indices)| {
+            let selection = if indices.len() == 1 {
+                records[indices[0]].audio_track
+            } else {
+                FingerprintTrack::All
+            };
+            (path.as_path(), selection)
+        })
+        .collect();
+    let mut count = 0;
+    for ((path, indices), result) in stale.iter().zip(scan_jobs(&jobs, settings)) {
+        let mut batch = result.map_err(|e| format!("Failed to reindex {}: {e}", path.display()))?;
+        for &idx in indices {
+            let number = records[idx].track_number(batch.primary);
+            let fp = batch
+                .tracks
+                .remove(&number)
+                .ok_or_else(|| format!("{}: audio track {number} is missing", path.display()))??;
+            records[idx] = IndexRecord::new(batch.path.clone(), number, fp, expected);
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// The files and folders of one request, from `sources` and `source` alike.
@@ -2913,7 +3025,15 @@ fn input_list(fields: &Map<String, Value>) -> Vec<String> {
 fn scan_files(
     files: &[PathBuf],
     settings: &MatchSettings,
-) -> Vec<Result<(Fingerprint, PathBuf), String>> {
+) -> Vec<Result<FileFingerprints, String>> {
+    let jobs: Vec<_> = files.iter().map(|p| (p.as_path(), settings.audio_track)).collect();
+    scan_jobs(&jobs, settings)
+}
+
+fn scan_jobs(
+    files: &[(&Path, FingerprintTrack)],
+    settings: &MatchSettings,
+) -> Vec<Result<FileFingerprints, String>> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -2922,7 +3042,7 @@ fn scan_files(
     if files.len() == 1 || total_workers <= 1 {
         return files
             .iter()
-            .map(|file| fingerprint_file_with_workers(file, settings, total_workers, &policy))
+            .map(|&(file, track)| fingerprint_file_with_workers(file, settings, track, total_workers, &policy))
             .collect();
     }
     let max_concurrent_files = total_workers.min(files.len()).max(1);
@@ -2937,7 +3057,7 @@ fn scan_files(
             );
         let max_non_wav_bytes = files
             .iter()
-            .filter_map(|p| {
+            .filter_map(|(p, _)| {
                 let is_wav = p
                     .extension()
                     .and_then(|e| e.to_str())
@@ -2963,12 +3083,12 @@ fn scan_files(
     if concurrent_files <= 1 {
         return files
             .iter()
-            .map(|file| fingerprint_file_with_workers(file, settings, per_file_workers, &policy))
+            .map(|&(file, track)| fingerprint_file_with_workers(file, settings, track, per_file_workers, &policy))
             .collect();
     }
     let local_cfg = crate::memory_budget::local_config();
     let next_index = AtomicUsize::new(0);
-    let worker_batches: Vec<Vec<(usize, Result<(Fingerprint, PathBuf), String>)>> =
+    let worker_batches: Vec<Vec<(usize, Result<FileFingerprints, String>)>> =
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(concurrent_files);
             for _ in 0..concurrent_files {
@@ -2981,8 +3101,9 @@ fn scan_files(
                             break;
                         }
                         let outcome = fingerprint_file_with_workers(
-                            &files[idx],
+                            files[idx].0,
                             settings,
+                            files[idx].1,
                             per_file_workers,
                             &policy,
                         );
@@ -2996,7 +3117,7 @@ fn scan_files(
                 .map(|h| h.join().expect("file scan worker completed"))
                 .collect()
         });
-    let mut slots: Vec<Option<Result<(Fingerprint, PathBuf), String>>> =
+    let mut slots: Vec<Option<Result<FileFingerprints, String>>> =
         (0..files.len()).map(|_| None).collect();
     for batch in worker_batches {
         for (idx, outcome) in batch {
@@ -3023,7 +3144,7 @@ where
     I: IntoIterator<Item = std::io::Result<PathBuf>>,
 {
     let source = field_str(fields, "source").ok_or("The audio fingerprint match needs one source file")?;
-    let (query, _) = fingerprint_file(Path::new(source), settings)?;
+    let query = fingerprint_file(Path::new(source), settings)?;
     let inputs: Vec<String> = fields
         .get("sources")
         .and_then(Value::as_array)
@@ -3036,31 +3157,29 @@ where
                 .collect()
         })
         .unwrap_or_default();
-    let query_path = std::fs::canonicalize(Path::new(source)).unwrap_or_else(|_| PathBuf::from(source));
-    // The explicit sources replace the index: the match runs against the
-    // files named in the request, computed on the spot, and never against
-    // the query itself. Candidate decode or fingerprint failures are preserved
-    // and reported rather than silently discarded.
+    // Search every reference track, whether read from the index or supplied
+    // directly. Its position does not have to match the query's position.
     let mut candidate_errors: Vec<Value> = Vec::new();
     let mut skipped_records = 0usize;
-    let candidates: Vec<(String, Fingerprint)> = if !inputs.is_empty() {
-        let files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
-        let outcomes = scan_files(&files, settings);
+    let candidates: Vec<(String, FingerprintTrack, Fingerprint)> = if !inputs.is_empty() {
+        let mut files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
+        files.retain(|file| std::fs::canonicalize(file).as_ref().unwrap_or(file) != &query.path);
+        let jobs: Vec<_> = files.iter().map(|p| (p.as_path(), FingerprintTrack::All)).collect();
         let mut usable = Vec::new();
-        for (file, outcome) in files.into_iter().zip(outcomes) {
+        for (file, outcome) in files.iter().zip(scan_jobs(&jobs, settings)) {
+            let path = file.to_string_lossy();
             match outcome {
-                Ok((fingerprint, canonical)) => {
-                    if canonical == query_path {
-                        continue;
+                Ok(batch) => {
+                    for (number, track) in batch.tracks {
+                        match track {
+                            Ok(fp) => usable.push((path.to_string(), FingerprintTrack::Number(number), fp)),
+                            Err(error) => candidate_errors.push(json!({
+                                "source": path, "audio_track": number, "error": error,
+                            })),
+                        }
                     }
-                    usable.push((file.to_string_lossy().into_owned(), fingerprint));
                 }
-                Err(error) => {
-                    candidate_errors.push(json!({
-                        "source": file.to_string_lossy(),
-                        "error": error,
-                    }));
-                }
+                Err(error) => candidate_errors.push(json!({"source": path, "error": error})),
             }
         }
         usable
@@ -3075,8 +3194,8 @@ where
         }
         records
             .into_iter()
-            .filter(|record| record.path != query_path)
-            .map(|record| (record.path.to_string_lossy().into_owned(), record.fingerprint))
+            .filter(|record| record.path != query.path)
+            .map(|record| (record.path.to_string_lossy().into_owned(), record.audio_track, record.fingerprint))
             .collect()
     };
     if candidates.is_empty() && !candidate_errors.is_empty() {
@@ -3094,12 +3213,33 @@ where
         });
     }
     let policy = active_policy();
-    let alignments = align_candidates_parallel(&query, &candidates, settings, &policy)?;
+    let mut alignments = Vec::new();
+    for (number, result) in query.tracks {
+        match result {
+            Ok(fp) => {
+                let rows = align_candidates_parallel(&fp, &candidates, settings, &policy)?;
+                alignments.extend(rows.into_iter().map(|row| (number, row)));
+            }
+            Err(error) => candidate_errors.push(json!({
+                "source": source, "query_audio_track": number, "error": error,
+            })),
+        }
+    }
+    alignments.sort_by(|(a, left), (b, right)| {
+        right.confidence_percent.total_cmp(&left.confidence_percent)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.audio_track.cmp(&right.audio_track))
+            .then_with(|| a.cmp(b))
+            .then_with(|| left.offset_seconds.total_cmp(&right.offset_seconds))
+            .then_with(|| right.overlap_seconds.total_cmp(&left.overlap_seconds))
+    });
     let matches: Vec<Value> = alignments
         .iter()
-        .map(|alignment| {
+        .map(|(number, alignment)| {
             json!({
                 "record": alignment.path,
+                "query_audio_track": number,
+                "audio_track": alignment.audio_track.to_json(),
                 "offset_seconds": alignment.offset_seconds,
                 "overlap_seconds": alignment.overlap_seconds,
                 "confidence_percent": alignment.confidence_percent,
@@ -3113,7 +3253,9 @@ where
     Ok(json!({
         "action": "match",
         "source": source,
-        "candidates": alignments.len(),
+        "audio_track": settings.audio_track.to_json(),
+        "candidates": candidates.len(),
+        "comparisons": alignments.len(),
         "failed": candidate_errors.len(),
         "errors": candidate_errors,
         "skipped_records": skipped_records,
@@ -3139,43 +3281,11 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         records.retain(|record| record.path.exists());
         removed = before - records.len();
     }
-    let mut reindexed = 0usize;
-    if reindex {
-        let stale_indices: Vec<usize> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.analysis_config.as_ref() != Some(&expected))
-            .map(|(idx, _)| idx)
-            .collect();
-        if !stale_indices.is_empty() {
-            let stale_paths: Vec<PathBuf> = stale_indices
-                .iter()
-                .map(|&idx| records[idx].path.clone())
-                .collect();
-            let outcomes = scan_files(&stale_paths, settings);
-            for (&idx, outcome) in stale_indices.iter().zip(outcomes) {
-                match outcome {
-                    Ok((fingerprint, canonical)) => {
-                        records[idx] = IndexRecord {
-                            path: canonical,
-                            sample_rate: fingerprint.sample_rate,
-                            duration_seconds: fingerprint.duration_seconds,
-                            peak_count: fingerprint.peak_count,
-                            analysis_config: Some(expected.clone()),
-                            fingerprint,
-                        };
-                        reindexed += 1;
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "Failed to reindex {}: {error}",
-                            records[idx].path.display()
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    let reindexed = if reindex {
+        reindex_incompatible(&mut records, settings, &expected)?
+    } else {
+        0
+    };
     if removed > 0 || reindexed > 0 {
         write_index(&settings.index_path, &records)?;
     }
@@ -3188,6 +3298,7 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         .map(|record| {
             json!({
                 "path": record.path.to_string_lossy(),
+                "audio_track": record.audio_track.to_json(),
                 "sample_rate": record.sample_rate,
                 "duration_seconds": record.duration_seconds,
                 "hash_count": record.fingerprint.anchors.len(),
@@ -3592,6 +3703,7 @@ mod tests {
         let default_cfg = AnalysisConfig::from_settings(&MatchSettings::default());
         let record = IndexRecord {
             path: dir.join("clip.wav"),
+            audio_track: FingerprintTrack::Number(1),
             sample_rate: 44_100,
             duration_seconds: 5.0,
             peak_count: 12,
@@ -3696,6 +3808,42 @@ mod tests {
     }
 
     #[test]
+    fn track_selection_is_shared_by_requests_defaults_and_index_migration() {
+        for (raw, selected) in [
+            (json!("primary"), FingerprintTrack::Primary),
+            (json!("all"), FingerprintTrack::All),
+            (json!(2), FingerprintTrack::Number(2)),
+            (json!("12"), FingerprintTrack::Number(12)),
+        ] {
+            let values = json!({"audio_track": raw});
+            let fields = values.as_object().unwrap();
+            validate_defaults(fields).unwrap();
+            assert_eq!(settings_from_request(fields).unwrap().audio_track, selected);
+        }
+        for raw in [json!(0), json!(null), json!(false), json!("-1"), json!(1.25), json!([1])] {
+            assert!(validate_default_field("audio_track", raw.clone()).is_err());
+            assert!(validate_policy(&json!({"audio_track": raw})).is_err());
+        }
+        let dir = test_dir("track-migration");
+        let wav = dir.join("excerpt.wav");
+        let index = dir.join("tracks.jsonl");
+        write_pcm16_wav(&wav, 16_000, &tone_signal(16_000, 4));
+        let request = json!({"action":"scan", "source":wav, "index_path":index});
+        operation(&request).unwrap();
+        let mut legacy: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("audio_track");
+        let mut corrupt = legacy.clone();
+        corrupt["audio_track"] = json!("all");
+        std::fs::write(&index, format!("{legacy}\n{corrupt}\n")).unwrap();
+        let (records, skipped) = read_index(&index).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(records[0].audio_track, FingerprintTrack::Primary);
+        assert_eq!(operation(&request).unwrap()["records"], 1);
+        assert_eq!(read_index(&index).unwrap().0[0].audio_track, FingerprintTrack::Number(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn policy_and_default_validation_cover_valid_and_invalid_inputs() {
         assert!(allowed_fields_for_action("status").is_ok());
         assert!(allowed_fields_for_action("fingerprint").is_ok());
@@ -3773,9 +3921,11 @@ mod tests {
             let parallel = scan_files(&files, &settings);
             assert_eq!(parallel.len(), 3);
             for (lhs, rhs) in single.iter().zip(parallel.iter()) {
-                let (fp_l, path_l) = lhs.as_ref().expect("single ok");
-                let (fp_r, path_r) = rhs.as_ref().expect("parallel ok");
-                assert_eq!(path_l, path_r);
+                let left = lhs.as_ref().expect("single ok");
+                let right = rhs.as_ref().expect("parallel ok");
+                assert_eq!(left.path, right.path);
+                let fp_l = left.tracks[&1].as_ref().unwrap();
+                let fp_r = right.tracks[&1].as_ref().unwrap();
                 assert_eq!(fp_l.anchors.len(), fp_r.anchors.len());
                 assert_eq!(fp_l.peak_count, fp_r.peak_count);
             }
@@ -4354,12 +4504,14 @@ mod tests {
         let mut settings_1 = MatchSettings::default();
         settings_1.workers = 1;
         settings_1.analysis_sample_rate = 16_000;
-        let (fp_serial, _) =
-            fingerprint_file_with_workers(&wav_path, &settings_1, 1, &policy)
-                .expect("serial single-file fingerprint succeeds");
+        let serial = fingerprint_file(&wav_path, &settings_1)
+            .expect("serial single-file fingerprint succeeds");
+        let fp_serial = serial.tracks[&1].as_ref().unwrap();
 
         // Compare against explicit full-buffer resample_f32 + serial fingerprint_sound_budgeted.
-        let (mono_full, sr_full) = read_mono_budgeted(&wav_path, &policy).expect("read mono");
+        let full = crate::audio_io::read_media(&wav_path).expect("read mono");
+        let mono_full = mono_samples(&full.audio[0], &policy).unwrap();
+        let sr_full = full.audio[0].sample_rate;
         let resampled_full = disc_library::audio_codecs::resample_f32(
             mono_full.as_slice(),
             1,
@@ -4388,8 +4540,9 @@ mod tests {
             if workers > 0 {
                 assert_eq!(resolved, workers, "explicit worker count must not be clamped");
             }
-            let (fp_par, _) = fingerprint_file(&wav_path, &s)
+            let parallel = fingerprint_file(&wav_path, &s)
                 .expect("parallel single-file fingerprint succeeds");
+            let fp_par = parallel.tracks[&1].as_ref().unwrap();
             assert_eq!(fp_par.peak_count, fp_serial.peak_count, "workers={workers}");
             assert_eq!(fp_par.anchors, fp_serial.anchors, "workers={workers}");
         }
@@ -4406,7 +4559,7 @@ mod tests {
                 noise_signal(16_000 * 6 + idx * 100)
             };
             let fp = fingerprint_sound(&sig, 16_000, 4096, 1024, 8);
-            candidates.push((format!("candidate-{idx:02}.wav"), fp));
+            candidates.push((format!("candidate-{idx:02}.wav"), FingerprintTrack::Number(idx + 1), fp));
         }
 
         let mut serial_settings = MatchSettings::default();
@@ -4423,6 +4576,7 @@ mod tests {
             assert_eq!(par_aligns.len(), serial_aligns.len());
             for (lhs, rhs) in serial_aligns.iter().zip(par_aligns.iter()) {
                 assert_eq!(lhs.path, rhs.path, "workers={workers}");
+                assert_eq!(lhs.audio_track, rhs.audio_track, "workers={workers}");
                 assert_eq!(lhs.offset_seconds, rhs.offset_seconds, "workers={workers}");
                 assert_eq!(lhs.overlap_seconds, rhs.overlap_seconds, "workers={workers}");
                 assert_eq!(lhs.confidence_percent, rhs.confidence_percent, "workers={workers}");

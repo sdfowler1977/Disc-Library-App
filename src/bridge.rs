@@ -10338,6 +10338,14 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "enum": ["status", "fingerprint", "scan", "match", "index"],
                     },
                     "source": {"type": "string", "minLength": 1},
+                    "audio_track": {
+                        "description": "Source track for fingerprint, scan or match query. Use primary (default), all or a one-based number in container order. Matching searches all reference tracks.",
+                        "default": "primary",
+                        "oneOf": [
+                            {"type": "integer", "minimum": 1},
+                            {"type": "string", "pattern": "^(primary|all|[1-9][0-9]*)$"}
+                        ]
+                    },
                     "sources": {
                         "type": "array",
                         "minItems": 1,

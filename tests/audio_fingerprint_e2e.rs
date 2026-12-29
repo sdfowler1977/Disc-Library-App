@@ -513,6 +513,254 @@ fn fingerprint_measures_one_file() {
 // The batch scan.
 // ---------------------------------------------------------------------------
 
+fn two_track_movie(path: &Path, first: &[f32], second: &[f32], languages: [[u8; 3]; 2]) {
+    use disc_library::media_pipeline::{
+        mp4::{AudioTrackSpec, Mp4Writer, PcmDepth},
+        types::MediaTags,
+    };
+    let mut writer = Mp4Writer::create(path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+    for (samples, language, rate) in [
+        (first, languages[0], 16_000),
+        (second, languages[1], RATE / 2),
+    ] {
+        let track = writer.add_audio(AudioTrackSpec::pcm(
+            "",
+            language,
+            rate,
+            1,
+            PcmDepth::Float32,
+        ));
+        writer.write_pcm_samples(track, samples).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn multitrack_fingerprints_find_a_secondary_recording_through_cli_and_served_rpc() {
+    let root = scratch("fingerprint-tracks");
+    let data = root.join("data");
+    fs::create_dir(&data).unwrap();
+    let movie = root.join("program.mov");
+    let query = root.join("excerpt.wav");
+    let index = data.join("tracks.jsonl");
+    let excerpt: Vec<_> = performance_samples()
+        .into_iter()
+        .take(6 * RATE as usize)
+        .step_by(2)
+        .collect();
+    two_track_movie(
+        &movie,
+        &noise_samples(5 * 16_000),
+        &excerpt,
+        [*b"eng", *b"fra"],
+    );
+    write_wav(&query, RATE / 2, &excerpt);
+
+    let scan_request = json!({"action":"scan", "index_path":index, "source":movie});
+    let query_request = json!({"action":"match", "index_path":index, "source":query});
+    let primary = fingerprint_ok(&data, &scan_request);
+    assert_eq!(primary["indexed"], 1, "{primary}");
+    assert_eq!(fingerprint_ok(&data, &query_request)["matched"], 0);
+    let mut all = scan_request.clone();
+    all["audio_track"] = json!("all");
+    let scanned = fingerprint_ok(&data, &all);
+    assert_eq!(scanned["indexed"], 2, "{scanned}");
+    assert_eq!(scanned["records"], 2);
+    for (i, rate) in [16_000, RATE / 2].into_iter().enumerate() {
+        let row = &scanned["results"][i];
+        assert_eq!(row["audio_track"], i + 1);
+        assert_eq!(row["sample_rate"], rate);
+        assert!(row["hash_count"].as_u64().unwrap() > 0);
+    }
+    let matched = fingerprint_ok(&data, &query_request);
+    assert_eq!(matched["matched"], 1, "{matched}");
+    assert_eq!(matched["matches"][0]["audio_track"], 2);
+    assert_eq!(matched["matches"][0]["query_audio_track"], 1);
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+
+    // A single-track rescan replaces just that record. Both the automatic
+    // analysis upgrade and an explicit reindex keep the other track intact.
+    let rescan = fingerprint_ok(
+        &data,
+        &json!({
+            "action":"scan", "source":movie, "index_path":index, "audio_track":2, "hop_samples":512,
+        }),
+    );
+    assert_eq!(rescan["indexed"], 1);
+    assert_eq!(rescan["reindexed"], 1);
+    assert_eq!(rescan["records"], 2);
+    let rebuilt = fingerprint_ok(
+        &data,
+        &json!({
+            "action":"index", "index_path":index, "reindex":true,
+        }),
+    );
+    assert_eq!(rebuilt["reindexed"], 2);
+    for (i, rate) in [16_000, RATE / 2].into_iter().enumerate() {
+        assert_eq!(rebuilt["records"][i]["audio_track"], i + 1);
+        assert_eq!(rebuilt["records"][i]["sample_rate"], rate);
+    }
+    let before = fs::read(&index).unwrap();
+    let failed = fingerprint_ok(
+        &data,
+        &json!({
+            "action":"scan", "source":movie, "index_path":index, "audio_track":3,
+        }),
+    );
+    assert_eq!(failed["failed"], 1);
+    assert_eq!(failed["indexed"], 0);
+    assert!(failed["results"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("track 3"));
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert_eq!(fingerprint_ok(&data, &query_request), matched);
+
+    settings_set(&data, r#"audio_fingerprint={"audio_track":2}"#);
+    let measure = json!({"action":"fingerprint", "source":movie});
+    let selected = fingerprint_ok(&data, &measure);
+    assert_eq!(selected["audio_track"], 2);
+    assert_eq!(selected["sample_rate"], RATE / 2);
+    settings_set(&data, "audio_fingerprint.audio_track=all");
+    assert_eq!(
+        settings_get(&data, "audio_fingerprint.audio_track")["value"],
+        "all"
+    );
+    let both = fingerprint_ok(&data, &measure);
+    assert_eq!(both["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(both["tracks"][1], selected["tracks"][0]);
+    assert!(!cli_fails(
+        &data,
+        &["--settings-set", "audio_fingerprint.audio_track=0"]
+    )
+    .is_empty());
+    assert!(!cli_fails(
+        &data,
+        &["--settings-set", r#"audio_fingerprint={"audio_track":-1}"#]
+    )
+    .is_empty());
+    let single_error = fingerprint_fails(
+        &data,
+        &json!({
+            "action":"fingerprint", "source":query, "audio_track":2,
+        }),
+    );
+    assert!(single_error.contains("track 2"), "{single_error}");
+
+    let server = Server::start(&data);
+    let served = server.rpc("audio_fingerprint", measure);
+    assert_eq!(served, both);
+    let schema = server.tools_list()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "audio_fingerprint")
+        .unwrap()["inputSchema"]
+        .clone();
+    assert_eq!(schema["properties"]["audio_track"]["default"], "primary");
+    let wrapped = server.call(
+        "audio_fingerprint",
+        json!({"input":{
+            "action":"match", "source":movie, "audio_track":2, "sources":[query],
+        }}),
+    );
+    assert_eq!(wrapped["isError"], false, "{wrapped}");
+    let hit = &wrapped["structuredContent"]["matches"][0];
+    assert_eq!(hit["matched"], true);
+    assert_eq!(hit["query_audio_track"], 2);
+    assert_eq!(hit["audio_track"], 1);
+    let all_queries = server.rpc(
+        "audio_fingerprint",
+        json!({
+            "action":"match", "source":movie, "sources":[query, movie], "audio_track":"all",
+        }),
+    );
+    assert_eq!(all_queries["comparisons"], 2);
+    assert_eq!(all_queries["matched"], 1);
+    assert_eq!(all_queries["matches"][0], *hit);
+    let explicit = server.rpc(
+        "audio_fingerprint",
+        json!({
+            "action":"match", "source":query, "sources":[movie], "audio_track":1,
+        }),
+    );
+    assert_eq!(explicit["candidates"], 2);
+    assert_eq!(explicit["matched"], 1);
+    assert_eq!(explicit["matches"][0]["audio_track"], 2);
+    assert_eq!(
+        explicit["matches"][0]["confidence_percent"],
+        matched["matches"][0]["confidence_percent"]
+    );
+    let rpc_index = data.join("served.jsonl");
+    let rpc_scan = server.call(
+        "audio_fingerprint",
+        json!({
+            "action":"scan", "source":movie, "index_path":rpc_index, "audio_track":"all",
+        }),
+    );
+    assert_eq!(rpc_scan["structuredContent"]["results"], scanned["results"]);
+    for bad in [
+        json!(3),
+        json!(-1),
+        json!(0),
+        json!(1.5),
+        json!("both"),
+        json!(true),
+    ] {
+        let refusal = server.call(
+            "audio_fingerprint",
+            json!({
+                "action":"fingerprint", "source":movie, "audio_track":bad,
+            }),
+        );
+        assert_eq!(refusal["isError"], true, "{refusal}");
+        assert!(refusal.get("structuredContent").is_none());
+    }
+    let healthy = server.rpc(
+        "audio_fingerprint",
+        json!({
+            "action":"match", "source":query, "index_path":rpc_index,
+        }),
+    );
+    assert_eq!(healthy["matches"], matched["matches"]);
+    let unrelated = server.call("settings_get", json!({"key":"memory_budget.mode"}));
+    assert_eq!(unrelated["isError"], false, "{unrelated}");
+}
+
+#[test]
+fn multitrack_primary_preference_and_silent_track_failures_preserve_container_numbers() {
+    let root = scratch("fingerprint-track-order");
+    let data = root.join("data");
+    fs::create_dir(&data).unwrap();
+    let movie = root.join("program.mov");
+    let index = data.join("index.jsonl");
+    let excerpt = &performance_samples()[..3 * RATE as usize];
+    two_track_movie(&movie, &vec![0.0; 16_000], excerpt, [*b"fra", *b"eng"]);
+    let preferred = fingerprint_ok(&data, &json!({"action":"fingerprint", "source":movie}));
+    assert_eq!(preferred["audio_track"], 2);
+    let error = fingerprint_fails(
+        &data,
+        &json!({
+            "action":"fingerprint", "source":movie, "audio_track":1,
+        }),
+    );
+    assert!(
+        error.contains("track 1") && error.contains("no spectral peaks"),
+        "{error}"
+    );
+    let scan = fingerprint_ok(
+        &data,
+        &json!({
+            "action":"scan", "source":movie, "audio_track":"all", "index_path":index,
+        }),
+    );
+    assert_eq!(scan["failed"], 1);
+    assert_eq!(scan["indexed"], 1);
+    assert_eq!(scan["results"][0]["audio_track"], 1);
+    assert_eq!(scan["results"][1]["hash_count"], preferred["hash_count"]);
+    assert_eq!(list_index(&data, &index)["records"][0]["audio_track"], 2);
+}
+
 #[test]
 fn scan_indexes_files_and_folders() {
     let fixtures = Fixtures::build("scan");

@@ -3105,6 +3105,23 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
 }
 
 #[test]
+fn audio_fingerprint_track_selection_round_trips_and_rejects_invalid_positions() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_fingerprint.audio_track";
+    assert_eq!(registry.get_text(key).unwrap(), "primary");
+    for selection in ["2", "all", "primary", "1234"] {
+        registry.set_user(key, SettingValue::Text(selection.into())).unwrap();
+        let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        assert_eq!(saved.get_text(key).unwrap(), selection);
+        assert!(saved.audit().is_empty());
+    }
+    for bad in ["", "0", "-1", "1.5", "1,2", "second", "18446744073709551616"] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    assert_eq!(registry.get_text(key).unwrap(), "1234");
+}
+
+#[test]
 fn audio_fingerprint_operational_parameters_register_validate_and_audit_cleanly() {
     let mut reg = SettingsRegistry::new();
 
