@@ -3795,6 +3795,7 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, 
 // studio sources are shared with the product, so the test build carries the
 // same two modules the product carries.
 pub use disc_library::stream_ingest;
+#[cfg(windows)]
 #[path = "../src/video_capture_device.rs"]
 mod video_capture_device;
 #[cfg(windows)]
@@ -3989,6 +3990,7 @@ mod engine_cli {
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
+    #[cfg(windows)]
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {

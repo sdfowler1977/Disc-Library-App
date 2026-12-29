@@ -10916,8 +10916,6 @@ impl MatroskaWriter {
                 (b"V_UNCOMPRESSED", v_config.to_vec())
             } else if v_fourcc == *b"FFV1" {
                 (b"V_FFV1", v_config.to_vec())
-            } else if v_fourcc == *b"AVdh" {
-                (b"V_MS/VFW/FOURCC", v_config.to_vec())
             } else if v_fourcc == *b"jpeg" {
                 (b"V_MJPEG", Vec::new())
             } else if matches!(&v_fourcc, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x") {
@@ -10954,13 +10952,18 @@ impl MatroskaWriter {
                 img_desc.extend_from_slice(&(-1i16).to_be_bytes());
                 (b"V_QUICKTIME", img_desc)
             } else if matches!(&v_fourcc, b"AVdn" | b"AVdh") {
-                let mut bih = vec![0u8; 40];
-                bih[0..4].copy_from_slice(&40u32.to_le_bytes());
-                bih[4..8].copy_from_slice(&(options.width as i32).to_le_bytes());
-                bih[8..12].copy_from_slice(&(options.height as i32).to_le_bytes());
-                bih[12..14].copy_from_slice(&1u16.to_le_bytes());
-                bih[14..16].copy_from_slice(&24u16.to_le_bytes());
-                bih[16..20].copy_from_slice(&v_fourcc);
+                let bih = if v_config.len() >= 40 && &v_config[16..20] == &v_fourcc {
+                    v_config.to_vec()
+                } else {
+                    let mut bih = vec![0u8; 40];
+                    bih[0..4].copy_from_slice(&40u32.to_le_bytes());
+                    bih[4..8].copy_from_slice(&(options.width as i32).to_le_bytes());
+                    bih[8..12].copy_from_slice(&(options.height as i32).to_le_bytes());
+                    bih[12..14].copy_from_slice(&1u16.to_le_bytes());
+                    bih[14..16].copy_from_slice(&24u16.to_le_bytes());
+                    bih[16..20].copy_from_slice(&v_fourcc);
+                    bih
+                };
                 (b"V_MS/VFW/FOURCC", bih)
             } else {
                 (b"V_MPEG4/ISO/AVC", v_config.to_vec())
@@ -16563,6 +16566,61 @@ mod tests {
             let bytes = std::fs::read(&out_path).unwrap();
             let decoded = crate::media_pipeline::vc3_mezzanine::decode_vc3_frame(&bytes)
                 .unwrap_or_else(|e| panic!("failed to decode .vc3 recorded via {alias}: {e}"));
+            assert_eq!(decoded.width, 64);
+            assert_eq!(decoded.height, 48);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matroska_avdh_writes_bitmapinfoheader_codec_private_with_fourcc() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-mkv-avdh-bih-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out_path = dir.join("vc3_hr_avdh.mkv");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            10_000,
+            None,
+        );
+        opts.video_codec = RecordingVideoCodec::Vc3Hr;
+        let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+        for f in 0..2 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let track = disc_library::media_pipeline::mkv::extract_mkv_video_any(&out_path)
+            .unwrap()
+            .expect("Matroska AVdh video track must parse");
+        assert_eq!(track.codec_id, "V_MS/VFW/FOURCC");
+        assert_eq!(
+            track.codec_private.len(),
+            40,
+            "AVdh Matroska CodecPrivate must be a 40-byte BITMAPINFOHEADER"
+        );
+        assert_eq!(&track.codec_private[0..4], &40u32.to_le_bytes());
+        assert_eq!(&track.codec_private[4..8], &64i32.to_le_bytes());
+        assert_eq!(&track.codec_private[8..12], &48i32.to_le_bytes());
+        assert_eq!(&track.codec_private[12..14], &1u16.to_le_bytes());
+        assert_eq!(&track.codec_private[14..16], &24u16.to_le_bytes());
+        assert_eq!(&track.codec_private[16..20], b"AVdh");
+        assert_eq!(track.packets.len(), 2);
+        for (idx, pkt) in track.packets.iter().enumerate() {
+            let decoded = crate::media_pipeline::vc3_mezzanine::decode_vc3_frame(&pkt.data)
+                .unwrap_or_else(|e| panic!("AVdh MKV packet {idx} failed VC-3 decode: {e}"));
             assert_eq!(decoded.width, 64);
             assert_eq!(decoded.height, 48);
         }

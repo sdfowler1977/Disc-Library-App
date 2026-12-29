@@ -410,6 +410,26 @@ fn containers_carry_the_vc_3_stream_and_read_back() {
                 raw.windows(codec_id.len()).any(|w| w == codec_id.as_bytes()),
                 "{name} carries no {codec_id} codec id"
             );
+            let track = disc_library::media_pipeline::mkv::extract_mkv_video_any(&output)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} must expose a Matroska video track"));
+            assert_eq!(track.codec_id, codec_id, "{name} Matroska CodecID mismatch");
+            assert!(
+                track.codec_private.len() >= 40,
+                "{name} Matroska CodecPrivate must hold a 40-byte BITMAPINFOHEADER, got {} bytes",
+                track.codec_private.len()
+            );
+            assert_eq!(&track.codec_private[0..4], &40u32.to_le_bytes(), "{name} biSize");
+            assert_eq!(&track.codec_private[4..8], &(width as i32).to_le_bytes(), "{name} biWidth");
+            assert_eq!(&track.codec_private[8..12], &(height as i32).to_le_bytes(), "{name} biHeight");
+            assert_eq!(&track.codec_private[12..14], &1u16.to_le_bytes(), "{name} biPlanes");
+            assert_eq!(&track.codec_private[14..16], &24u16.to_le_bytes(), "{name} biBitCount");
+            assert_eq!(
+                &track.codec_private[16..20],
+                fourcc.as_bytes(),
+                "{name} BITMAPINFOHEADER FourCC mismatch"
+            );
+            assert_eq!(track.packets.len(), 2, "{name} Matroska packet count");
         }
         let probe = cli_ok(
             scratch.path(),
@@ -1574,29 +1594,45 @@ fn container_sample_entry_follows_effective_cid() {
         assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
     }
 
-    // Explicit HD family on non-HD 320x240 raster selects HR CID 1271 -> AVdh.
+    // Explicit HD family on non-HD 320x240 raster selects HR CID 1271 -> AVdh in MOV and MKV.
     let src_320 = scratch.path().join("src_320.yuv");
     write_real_picture(&src_320, 320, 240, 1);
-    let out_320 = scratch.path().join("hd_req_320.mov");
-    let enc_320 = cli_ok(
-        scratch.path(),
-        &json!({
-            "action": "encode",
-            "source": src_320.to_string_lossy(),
-            "output": out_320.to_string_lossy(),
-            "frames": 1,
-            "family": "vc3_hd",
-            "width": 320,
-            "height": 240,
-            "bit_depth": 10,
-            "chroma": "422",
-            "bitrate_mbps": 145,
-        }),
-    );
-    assert_eq!(enc_320["report"]["frames_detail"][0]["cid"], json!(1271));
-    let raw_320 = fs::read(&out_320).unwrap();
-    assert!(raw_320.windows(4).any(|w| w == b"AVdh"), "CID 1271 MOV must write AVdh");
-    assert!(!raw_320.windows(4).any(|w| w == b"AVdn"), "CID 1271 MOV must not write AVdn");
+    for ext in ["mov", "mkv"] {
+        let out_320 = scratch.path().join(format!("hd_req_320.{ext}"));
+        let enc_320 = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "encode",
+                "source": src_320.to_string_lossy(),
+                "output": out_320.to_string_lossy(),
+                "frames": 1,
+                "family": "vc3_hd",
+                "width": 320,
+                "height": 240,
+                "bit_depth": 10,
+                "chroma": "422",
+                "bitrate_mbps": 145,
+            }),
+        );
+        assert_eq!(enc_320["report"]["frames_detail"][0]["cid"], json!(1271));
+        let raw_320 = fs::read(&out_320).unwrap();
+        assert!(
+            raw_320.windows(4).any(|w| w == b"AVdh"),
+            "CID 1271 {ext} must write AVdh"
+        );
+        assert!(
+            !raw_320.windows(4).any(|w| w == b"AVdn"),
+            "CID 1271 {ext} must not write AVdn"
+        );
+        if ext == "mkv" {
+            let track = disc_library::media_pipeline::mkv::extract_mkv_video_any(&out_320)
+                .unwrap()
+                .expect("CID 1271 MKV must expose a video track");
+            assert_eq!(track.codec_id, "V_MS/VFW/FOURCC");
+            assert_eq!(track.codec_private.len(), 40);
+            assert_eq!(&track.codec_private[16..20], b"AVdh");
+        }
+    }
 }
 
 /// Regression (Finding 3): `rate_control: false` must preserve the fixed
