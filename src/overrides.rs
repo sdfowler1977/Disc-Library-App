@@ -784,6 +784,22 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+/// The folder the product keeps its data in.
+///
+/// The environment names the folder directly; otherwise the settings file
+/// beside the default folder names it. Every part of the product reads the
+/// folder through this one place, so the command line, the server and the
+/// desktop all look at the same data.
+pub fn data_home() -> PathBuf {
+    let mut extra = ExtraSettings::default();
+    if env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(text) = fs::read_to_string(default_data_dir().join("settings")) {
+            extra.load_from_lines(text.lines().skip(16));
+        }
+    }
+    resolve_data_dir(&extra).value
+}
+
 /// Neutral primary names and their legacy aliases (DL-103). When both are set, the neutral one wins.
 pub const ENV_ALIASES: &[(&str, &str)] = &[
     ("DISC_PLANNER", "DISC_RLLM"),

@@ -498,6 +498,9 @@ pub struct Mp4Writer {
     video_sample_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
+    /// The boxes of the visual sample entry that carry the high dynamic
+    /// range signalling of the picture.
+    hdr_boxes: Vec<([u8; 4], Vec<u8>)>,
     avcc_record: Vec<u8>,
     /// False when the visual sample entry carries no configuration box.
     ///
@@ -635,6 +638,7 @@ impl Mp4Writer {
             video_sample_depth: 0x0018,
             color_nclx: None,
             color_icc: None,
+            hdr_boxes: Vec::new(),
             avcc_record: Vec::new(),
             video_has_config: true,
             video: VideoState {
@@ -751,6 +755,17 @@ impl Mp4Writer {
     /// Supply an ISO BMFF `colr` (`rICC`) ICC colour profile for the video track.
     pub fn set_color_icc(&mut self, icc: Vec<u8>) {
         self.color_icc = if icc.is_empty() { None } else { Some(icc) };
+    }
+
+    /// Carry the high dynamic range signalling of a picture into the file.
+    ///
+    /// The boxes are the ones the standard defines for the signalling of a
+    /// picture: the colour description, the mastering display colour volume,
+    /// the content light level and the HDR configuration records (`dvcC`/`dvvC`).
+    /// They are written into the visual sample entry, so a player reads the
+    /// light of the picture from the file itself.
+    pub fn set_hdr_boxes(&mut self, boxes: Vec<([u8; 4], Vec<u8>)>) {
+        self.hdr_boxes = boxes;
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -1687,6 +1702,16 @@ impl Mp4Writer {
             colr_body.extend_from_slice(icc);
             vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
         }
+        // The signalling of a high dynamic range picture travels in the
+        // sample entry itself. The colour description is written above from
+        // the writer's own reading of the picture, so the copy the signalling
+        // carries is left out here.
+        for (code, body) in &self.hdr_boxes {
+            if *code == *b"colr" && self.color_nclx.is_some() {
+                continue;
+            }
+            vis_body.extend_from_slice(&box_wrap(code, body));
+        }
         let avc1 = box_wrap(&self.video_fourcc, &vis_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -2584,6 +2609,11 @@ pub struct Mp4Track {
     pub color_description: Option<(u16, u16, u16, Option<bool>)>,
     /// Container ICC colour profile from a `colr` (`rICC`/`prof`) box.
     pub color_icc: Option<Vec<u8>>,
+    /// The boxes of the visual sample entry that carry the high dynamic
+    /// range signalling of the picture: the colour description, the
+    /// mastering display colour volume, the content light level and the
+    /// HDR configuration records (`dvcC`/`dvvC`).
+    pub hdr_boxes: Vec<([u8; 4], Vec<u8>)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -2838,6 +2868,36 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
     iter_boxes(rest)
         .find(|(code, _)| code == fourcc)
         .map(|(_, (start, end))| &rest[start..end])
+}
+
+/// Copy the high dynamic range signalling boxes of a visual sample entry's
+/// child payload (`body[78..]`), reserving R16 memory budget before each
+/// allocation.
+///
+/// The bodies are kept byte for byte, so a record the product does not
+/// interpret is still carried into the file it belongs in.
+fn copy_hdr_boxes_budgeted(
+    children: &[u8],
+    yolo: bool,
+) -> R<(Vec<([u8; 4], Vec<u8>)>, Vec<BudgetLease>)> {
+    let mut hdr_boxes = Vec::new();
+    let mut leases = Vec::new();
+    for (code, (start, end)) in iter_boxes(children) {
+        if !matches!(&code, b"colr" | b"mdcv" | b"clli" | b"dvcC" | b"dvvC") {
+            continue;
+        }
+        if let Some(slice) = children.get(start..end) {
+            let (body, lease) = copy_slice_budgeted(
+                slice,
+                "mp4_reader:track_config",
+                "MP4 HDR signalling box",
+                yolo,
+            )?;
+            hdr_boxes.push((code, body));
+            leases.push(lease);
+        }
+    }
+    Ok((hdr_boxes, leases))
 }
 
 /// Read one top-level box without loading the rest of the file.
@@ -4739,6 +4799,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         }
         None => (None, BudgetLease::empty()),
     };
+    let (hdr_boxes, hdr_leases) = copy_hdr_boxes_budgeted(parsed.hdr_children, yolo)?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -4966,6 +5027,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         color_nclx,
         color_description,
         color_icc,
+        hdr_boxes,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -4986,22 +5048,21 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         sync_samples,
         composition_offsets,
     };
-    Ok(Some((
-        track,
-        vec![
-            name_lease,
-            codec_lease,
-            avcc_lease,
-            asc_lease,
-            alac_lease,
-            icc_lease,
-            durations_lease,
-            sizes_lease,
-            offsets_lease,
-            sync_lease,
-            ctts_lease,
-        ],
-    )))
+    let mut leases = vec![
+        name_lease,
+        codec_lease,
+        avcc_lease,
+        asc_lease,
+        alac_lease,
+        icc_lease,
+        durations_lease,
+        sizes_lease,
+        offsets_lease,
+        sync_lease,
+        ctts_lease,
+    ];
+    leases.extend(hdr_leases);
+    Ok(Some((track, leases)))
 }
 
 /// Work out where each sample starts, following the sample-to-chunk table,
@@ -5066,6 +5127,7 @@ struct ParsedStsd<'a> {
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_description: Option<(u16, u16, u16, Option<bool>)>,
     color_icc: Option<&'a [u8]>,
+    hdr_children: &'a [u8],
     audio_specific_config: [u8; 2],
     audio_specific_config_raw: &'a [u8],
     alac_cookie: &'a [u8],
@@ -5089,6 +5151,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
     let mut color_nclx = None;
     let mut color_description = None;
     let mut color_icc: Option<&'a [u8]> = None;
+    let mut hdr_children: &'a [u8] = &[];
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw: &'a [u8] = &[];
     let mut alac_cookie: &'a [u8] = &[];
@@ -5180,6 +5243,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
                 }
             }
         }
+        hdr_children = body.get(78..).unwrap_or(&[]);
     } else if matches!(
         &code,
         b"mp4a"
@@ -5324,6 +5388,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
         color_nclx,
         color_description,
         color_icc,
+        hdr_children,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
