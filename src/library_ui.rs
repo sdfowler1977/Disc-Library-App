@@ -4128,6 +4128,13 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
             "missing Library catalog view control {expected}"
         );
     }
+    a.action("lib:watch").unwrap();
+    assert!(a.page == Page::Operations);
+    assert_eq!(a.operation.kind, "watch_state");
+    assert_eq!(a.operation.action, "continue");
+    a.action("op:action:library").unwrap();
+    let items = &a.operation.last_response.as_ref().unwrap()["items"];
+    assert_eq!(items[0]["source"], serde_json::json!(movies.join("Arrival.2016.mp4")));
 
     // Even when NO movie folder is configured anywhere, clicking "Library catalog"
     // must still open the live Library Catalog view without blocking on TV-shows gate
