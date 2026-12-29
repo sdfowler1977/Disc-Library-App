@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d0666ddaa775c31e5738f9b5d7742569e91cb964b88d9e272135b03b15c1f337",
+  "content_digest": "sha256:24d4a6760eeb42b1302db0dcefca8223461ffed9eb8dd210aa8edb1286508037",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1537,6 +1537,43 @@
         "bitrate_kbps:uint",
         "overwrite:bool",
         "strip_metadata:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "flanger_effect": {
+      "label": "Flanger effect",
+      "actions": [
+        "render",
+        "monitor"
+      ],
+      "fields": [
+        "action:choice:render|monitor",
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "rate_hz:float",
+        "depth_ms:float",
+        "base_delay_ms:float",
+        "feedback:float",
+        "mix:float",
+        "waveform:choice:sine|triangle",
+        "phase:float",
+        "link_channels:bool",
+        "stereo_spread:float",
+        "output_gain_db:float",
+        "peak_ceiling_db:float",
+        "smoothing_ms:float",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "hardware:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
       ]

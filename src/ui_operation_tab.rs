@@ -5215,6 +5215,59 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the flanger panel shows after a run.
+fn format_flanger_effect_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("render");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Flanger: {processed} file(s)  ·  {action}  ·  mode {mode}"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  {backend}  ·  {}  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let shortest = report["min_delay_ms"].as_f64().unwrap_or(0.0);
+            let longest = report["max_delay_ms"].as_f64().unwrap_or(0.0);
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let video = report["video_preserved"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  delay {shortest:.1}–{longest:.1} ms  ·  output {output_peak:.1} dBFS  ·  trim {trim:.2} dB"
+                ),
+            );
+            if video {
+                push_wrapped(
+                    &mut lines,
+                    "Video carried through with its timing".to_owned(),
+                );
+            }
+        }
+    }
+    lines
+}
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10669,6 +10722,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "flanger_effect" {
+            let lines = format_flanger_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -11059,6 +11118,7 @@ fn operation_result_lines(
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -13718,6 +13778,12 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "flanger_effect" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -15386,6 +15452,29 @@ impl App {
                     ("limiter", true),
                     ("overwrite", false),
                     ("strip_metadata", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "flanger_effect" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("link_channels", false),
+                    ("hardware", true),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
@@ -18559,6 +18648,19 @@ impl App {
                         }
                         ("surround_upmix", "limiter_release_ms") => "Limiter release (ms)".into(),
                         ("surround_upmix", "resource_mode") => "Resource mode".into(),
+                        ("flanger_effect", "rate_hz") => "Modulation rate (Hz)".into(),
+                        ("flanger_effect", "depth_ms") => "Modulation depth (ms)".into(),
+                        ("flanger_effect", "base_delay_ms") => "Base delay (ms)".into(),
+                        ("flanger_effect", "feedback") => "Comb feedback".into(),
+                        ("flanger_effect", "mix") => "Dry / wet balance".into(),
+                        ("flanger_effect", "waveform") => "Sweep waveform".into(),
+                        ("flanger_effect", "phase") => "Starting phase".into(),
+                        ("flanger_effect", "link_channels") => "Link channels".into(),
+                        ("flanger_effect", "stereo_spread") => "Stereo spread".into(),
+                        ("flanger_effect", "output_gain_db") => "Output level (dB)".into(),
+                        ("flanger_effect", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
+                        ("flanger_effect", "smoothing_ms") => "Figure smoothing (ms)".into(),
+                        ("flanger_effect", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),

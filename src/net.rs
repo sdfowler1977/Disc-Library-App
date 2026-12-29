@@ -507,6 +507,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "library_export"
                 | "library_search"
                 | "live_voice_chain"

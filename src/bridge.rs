@@ -10042,6 +10042,79 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "flanger_effect" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["render", "monitor"]}),
+                );
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "rate_hz".into(),
+                    json!({"type": "number", "minimum": 0.01, "maximum": 20}),
+                );
+                props.insert(
+                    "depth_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20}),
+                );
+                props.insert(
+                    "base_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 50}),
+                );
+                props.insert(
+                    "feedback".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 0.95}),
+                );
+                props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "waveform".into(),
+                    json!({"type": "string", "enum": ["sine", "triangle"]}),
+                );
+                props.insert("phase".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("link_channels".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "stereo_spread".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "output_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 24}),
+                );
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 0}),
+                );
+                props.insert(
+                    "smoothing_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1000}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();

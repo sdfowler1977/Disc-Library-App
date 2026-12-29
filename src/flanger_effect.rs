@@ -1,0 +1,2231 @@
+//! Flanger effect for audio and media.
+//!
+//! Everything here is plain safe Rust over the soundtrack types the product
+//! already carries: there is no external program, no unsafe code, and the same
+//! programme always produces the same output on every core count.
+//!
+//! The effect is the classic flanger. The input is mixed with a copy of
+//! itself that has been delayed by a short, continuously swept delay, and the
+//! delayed copy is fed back into itself so the sweep rings the way a flanger
+//! does. A low-frequency oscillator moves the delay between a base delay and
+//! that delay plus a sweep depth; the oscillator's rate, waveform, depth and
+//! starting phase are the caller's to choose, as are the feedback the comb
+//! returns and the balance between the dry programme and the flanged one.
+//!
+//! The delay is read with linear interpolation, so the sweep moves in
+//! sub-sample steps and does not click. Every figure the caller can change is
+//! smoothed as it moves, so a change made while the programme is playing
+//! arrives without a step.
+//!
+//! The oscillator runs a quarter turn apart across the stereo field when the
+//! channels are independent, so the two ears hear the sweep at different
+//! moments and the programme opens and closes. Linked channels run the same
+//! oscillator, so the programme widens and narrows as one.
+//!
+//! The programme keeps its frame count, its channel count and its video, so a
+//! delivery stays in step with the picture it was cut with, and the source
+//! file is never touched.
+//!
+//! The operation at the foot of the module carries its requests and its
+//! reports as JSON, so the command line, the RPC surface and the settings
+//! panel all speak the same document.
+
+use crate::audio_io::{self, MediaProgram};
+use crate::audio_mastering::Soundtrack;
+use crate::memory_budget::{BudgetPolicy, DispatchLease, ResourceMode};
+use disc_library::audio_codecs::AudioFormat;
+use disc_os_ffi::audio_out::AudioOutputSink;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+pub type R<T> = Result<T, String>;
+
+const PI: f64 = std::f64::consts::PI;
+
+// ---------------------------------------------------------------------------
+// The published constants of the effect
+// ---------------------------------------------------------------------------
+
+/// The slowest modulation the engine reads, in hertz.
+const MIN_RATE_HZ: f64 = 0.01;
+
+/// The fastest modulation the engine reads, in hertz.
+const MAX_RATE_HZ: f64 = 20.0;
+
+/// The longest base delay the engine reads, in milliseconds.
+const MAX_BASE_DELAY_MS: f64 = 50.0;
+
+/// The deepest sweep the engine reads, in milliseconds.
+const MAX_DEPTH_MS: f64 = 20.0;
+
+/// The strongest comb feedback the engine reads.
+const MAX_FEEDBACK: f64 = 0.95;
+
+/// The longest time a figure takes to arrive at a new value, in milliseconds.
+const MAX_SMOOTHING_MS: f64 = 1_000.0;
+
+/// The number of frames the offline render carries at a time.
+const BLOCK_FRAMES: usize = 4_096;
+
+/// The number of frames the live preview pushes at a time.
+const MONITOR_CHUNK_FRAMES: usize = 4_096;
+
+// ---------------------------------------------------------------------------
+// The shapes and the actions
+// ---------------------------------------------------------------------------
+
+/// The shape of the modulation oscillator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waveform {
+    /// A raised cosine, the shape most flangers use.
+    Sine,
+    /// A triangle, which sweeps through the delay at a constant rate.
+    Triangle,
+}
+
+impl Waveform {
+    /// Every waveform the engine reads.
+    pub const ALL: [Waveform; 2] = [Waveform::Sine, Waveform::Triangle];
+
+    /// The name the request and the report carry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Waveform::Sine => "sine",
+            Waveform::Triangle => "triangle",
+        }
+    }
+
+    /// Read a waveform by name.
+    pub fn parse(text: &str) -> Option<Waveform> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "sine" => Some(Waveform::Sine),
+            "triangle" => Some(Waveform::Triangle),
+            _ => None,
+        }
+    }
+
+    /// The oscillator's value at `phase` turns into its cycle, in `[-1, 1]`.
+    fn value(self, phase: f64) -> f64 {
+        let turn = phase - phase.floor();
+        match self {
+            Waveform::Sine => (2.0 * PI * turn).sin(),
+            Waveform::Triangle => 1.0 - 4.0 * (turn - 0.5).abs(),
+        }
+    }
+}
+
+/// What the operation does with the programme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Write the flanged programme to a new file.
+    Render,
+    /// Play the flanged programme out of the sound card.
+    Monitor,
+}
+
+impl Action {
+    /// Every action the operation reads.
+    pub const ALL: [Action; 2] = [Action::Render, Action::Monitor];
+
+    /// The name the request and the report carry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Render => "render",
+            Action::Monitor => "monitor",
+        }
+    }
+
+    /// Read an action by name.
+    pub fn parse(text: &str) -> Option<Action> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "render" => Some(Action::Render),
+            "monitor" => Some(Action::Monitor),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The figures that describe the effect
+// ---------------------------------------------------------------------------
+
+/// The figures that describe the flanger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlangerConfig {
+    /// The rate of the modulation oscillator, in hertz.
+    pub rate_hz: f64,
+    /// The depth of the sweep, in milliseconds.
+    pub depth_ms: f64,
+    /// The delay the sweep runs between, in milliseconds.
+    pub base_delay_ms: f64,
+    /// How much of the delayed signal returns into the delay line.
+    pub feedback: f64,
+    /// The balance between the dry programme and the flanged one.
+    pub mix: f64,
+    /// The shape of the modulation oscillator.
+    pub waveform: Waveform,
+    /// Where the modulation oscillator starts, in turns of its cycle.
+    pub phase: f64,
+    /// Whether every channel runs the same oscillator.
+    pub link_channels: bool,
+    /// How far apart the channels' oscillators run, in turns at full width.
+    pub stereo_spread: f64,
+    /// The trim applied to the finished programme, in decibels.
+    pub output_gain_db: f64,
+    /// The peak the finished programme is held under, in decibels.
+    pub peak_ceiling_db: f64,
+    /// The time a figure takes to arrive at a new value, in milliseconds.
+    pub smoothing_ms: f64,
+}
+
+impl Default for FlangerConfig {
+    fn default() -> Self {
+        Self {
+            rate_hz: 0.5,
+            depth_ms: 3.0,
+            base_delay_ms: 1.0,
+            feedback: 0.5,
+            mix: 0.5,
+            waveform: Waveform::Sine,
+            phase: 0.0,
+            link_channels: false,
+            stereo_spread: 0.5,
+            output_gain_db: 0.0,
+            peak_ceiling_db: -1.0,
+            smoothing_ms: 25.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The delay line
+// ---------------------------------------------------------------------------
+
+/// A feed-forward comb filter with a swept, fractionally read delay.
+///
+/// The line holds the comb's own output, so the feedback the caller asks for
+/// returns the delayed signal into the delay and the sweep rings.
+#[derive(Debug, Clone)]
+struct Comb {
+    /// The delay line itself.
+    line: Vec<f64>,
+    /// Where the next sample is written.
+    write: usize,
+}
+
+impl Comb {
+    /// Open a line that holds `max_delay_frames` of delay.
+    fn new(max_delay_frames: usize) -> Self {
+        let length = max_delay_frames.saturating_add(3).max(8);
+        Self {
+            line: vec![0.0; length],
+            write: 0,
+        }
+    }
+
+    /// The signal the line holds `delay_frames` frames behind the input.
+    ///
+    /// The read is interpolated between the two neighbouring frames, so the
+    /// sweep moves in sub-sample steps.
+    fn read(&self, delay_frames: f64) -> f64 {
+        let length = self.line.len();
+        let delay = delay_frames.clamp(1.0, (length - 2) as f64);
+        let whole = delay.floor();
+        let fraction = delay - whole;
+        let index = ((self.write + length) as isize - whole as isize).rem_euclid(length as isize)
+            as usize;
+        let older = (index + length - 1) % length;
+        self.line[index] * (1.0 - fraction) + self.line[older] * fraction
+    }
+
+    /// Run one sample through the comb and return the flanged signal.
+    ///
+    /// The line holds the values the comb has pushed, and what it returns is
+    /// the value pushed `delay_frames` frames ago. What the comb pushes is
+    /// the dry sample plus the returned value fed back, so the delay returns
+    /// as a comb and the sweep rings the way a flanger does.
+    fn process(&mut self, input: f64, delay_frames: f64, feedback: f64) -> f64 {
+        let wet = self.read(delay_frames);
+        let pushed = input + feedback * wet;
+        self.line[self.write] = pushed;
+        self.write = (self.write + 1) % self.line.len();
+        wet
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The figures one frame runs with
+// ---------------------------------------------------------------------------
+
+/// The figures the engine works with on one frame.
+///
+/// These are the request's figures after the smoother has moved them, and
+/// they are the same for every channel, so linked channels stay locked
+/// together and independent channels differ only in where their oscillator
+/// stands.
+#[derive(Debug, Clone, Copy)]
+struct FrameParams {
+    waveform: Waveform,
+    base_delay_ms: f64,
+    depth_ms: f64,
+    feedback: f64,
+    mix: f64,
+    rate_hz: f64,
+    gain: f64,
+}
+
+impl FrameParams {
+    /// Move the working figures toward the request's figures.
+    fn smooth_toward(&mut self, target: &FrameParams, coefficient: f64) {
+        self.base_delay_ms += (target.base_delay_ms - self.base_delay_ms) * coefficient;
+        self.depth_ms += (target.depth_ms - self.depth_ms) * coefficient;
+        self.feedback += (target.feedback - self.feedback) * coefficient;
+        self.mix += (target.mix - self.mix) * coefficient;
+        self.rate_hz += (target.rate_hz - self.rate_hz) * coefficient;
+        self.gain += (target.gain - self.gain) * coefficient;
+    }
+}
+
+/// The request's figures, read into the shape the engine works with.
+fn params_of(config: &FlangerConfig) -> FrameParams {
+    FrameParams {
+        waveform: config.waveform,
+        base_delay_ms: config.base_delay_ms,
+        depth_ms: config.depth_ms,
+        feedback: config.feedback,
+        mix: config.mix,
+        rate_hz: config.rate_hz,
+        gain: 10f64.powf(config.output_gain_db / 20.0),
+    }
+}
+
+/// How far the working figures move toward the request on each frame.
+fn smoothing_coefficient(rate: u32, smoothing_ms: f64) -> f64 {
+    if smoothing_ms <= 0.0 {
+        return 1.0;
+    }
+    let frames = smoothing_ms * f64::from(rate) / 1_000.0;
+    if frames <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-1.0 / frames).exp()
+}
+
+/// The longest delay the sweep can reach, in frames.
+fn max_delay_frames(rate: u32, config: &FlangerConfig) -> usize {
+    let longest_ms = config.base_delay_ms + config.depth_ms;
+    ((longest_ms * f64::from(rate) / 1_000.0).ceil() as usize).max(1)
+}
+
+/// How far ahead of the first channel the channel's oscillator stands, in
+/// turns of its cycle.
+fn phase_offset(config: &FlangerConfig, channel: usize) -> f64 {
+    if config.link_channels {
+        return 0.0;
+    }
+    channel as f64 * config.stereo_spread * 0.5
+}
+
+// ---------------------------------------------------------------------------
+// The state one channel carries
+// ---------------------------------------------------------------------------
+
+/// The state one channel carries from frame to frame.
+#[derive(Debug, Clone)]
+struct ChannelState {
+    /// The delay line.
+    comb: Comb,
+    /// Where the modulation oscillator stands, in turns of its cycle.
+    phase: f64,
+    /// The shortest delay the sweep reached, in milliseconds.
+    min_delay_ms: f64,
+    /// The longest delay the sweep reached, in milliseconds.
+    max_delay_ms: f64,
+    /// The loudest flanged sample the channel carried.
+    peak_wet: f64,
+}
+
+impl ChannelState {
+    fn new(rate: u32, config: &FlangerConfig, channel: usize) -> Self {
+        let phase = config.phase + phase_offset(config, channel);
+        Self {
+            comb: Comb::new(max_delay_frames(rate, config)),
+            phase: phase - phase.floor(),
+            min_delay_ms: f64::INFINITY,
+            max_delay_ms: f64::NEG_INFINITY,
+            peak_wet: 0.0,
+        }
+    }
+}
+
+/// Run one sample of one channel through the flanger.
+///
+/// The dry sample is mixed with the comb's output and the trim is applied, so
+/// the caller receives the finished channel.
+fn step_channel(state: &mut ChannelState, params: &FrameParams, rate: u32, input: f64) -> f64 {
+    let oscillator = params.waveform.value(state.phase);
+    let sweep = (oscillator + 1.0) * 0.5;
+    let delay_ms = params.base_delay_ms + params.depth_ms * sweep;
+    if delay_ms < state.min_delay_ms {
+        state.min_delay_ms = delay_ms;
+    }
+    if delay_ms > state.max_delay_ms {
+        state.max_delay_ms = delay_ms;
+    }
+    let delay_frames = (delay_ms * f64::from(rate) / 1_000.0).max(1.0);
+    let wet = state.comb.process(input, delay_frames, params.feedback);
+    if wet.abs() > state.peak_wet {
+        state.peak_wet = wet.abs();
+    }
+    state.phase += params.rate_hz / f64::from(rate);
+    state.phase -= state.phase.floor();
+    (input * (1.0 - params.mix) + wet * params.mix) * params.gain
+}
+
+// ---------------------------------------------------------------------------
+// The engine
+// ---------------------------------------------------------------------------
+
+/// The flanger, ready to run over a programme.
+///
+/// The engine carries the request's figures and the figures it is working
+/// with right now; the two meet over the smoothing time, so a figure changed
+/// while the programme plays arrives without a step.
+pub struct FlangerEngine {
+    /// The figures the caller asked for.
+    config: FlangerConfig,
+    /// The figures the engine is working with right now.
+    current: FrameParams,
+    /// How far the working figures move toward the request on each frame.
+    coefficient: f64,
+    /// The rate the programme runs at.
+    rate: u32,
+    /// The state each channel carries.
+    states: Vec<ChannelState>,
+    /// The loudest dry sample the engine carried.
+    peak_dry: f64,
+    /// The number of frames the engine has run.
+    frames_seen: u64,
+}
+
+impl FlangerEngine {
+    /// Open a flanger over a programme of `channels` channels at `rate` hertz.
+    pub fn new(rate: u32, channels: usize, config: &FlangerConfig) -> R<Self> {
+        if rate == 0 {
+            return Err("The audio track carries a sample rate of zero".to_string());
+        }
+        let channels = channels.max(1);
+        let params = params_of(config);
+        let coefficient = smoothing_coefficient(rate, config.smoothing_ms);
+        let mut states = Vec::with_capacity(channels);
+        for channel in 0..channels {
+            states.push(ChannelState::new(rate, config, channel));
+        }
+        Ok(Self {
+            config: config.clone(),
+            current: params,
+            coefficient,
+            rate,
+            states,
+            peak_dry: 0.0,
+            frames_seen: 0,
+        })
+    }
+
+    /// The figures the engine is working with right now.
+    pub fn config(&self) -> &FlangerConfig {
+        &self.config
+    }
+
+    /// Take on new figures, which the engine moves toward over the smoothing
+    /// time.
+    pub fn apply(&mut self, config: &FlangerConfig) {
+        self.config = config.clone();
+        self.coefficient = smoothing_coefficient(self.rate, config.smoothing_ms);
+    }
+
+    /// Run one block of the programme through the flanger.
+    ///
+    /// The block holds interleaved samples, `channels` to a frame, and the
+    /// flanged programme is written back into it.
+    pub fn process_block(&mut self, block: &mut [f64]) -> R<usize> {
+        let channels = self.states.len();
+        if channels == 0 {
+            return Err("The flanger carries no channels".to_string());
+        }
+        if block.len() % channels != 0 {
+            return Err(format!(
+                "The block of {} samples does not divide into {channels} channel frames",
+                block.len()
+            ));
+        }
+        let frames = block.len() / channels;
+        let target = params_of(&self.config);
+        for frame in 0..frames {
+            self.current.smooth_toward(&target, self.coefficient);
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                let dry = block[index];
+                if dry.abs() > self.peak_dry {
+                    self.peak_dry = dry.abs();
+                }
+                let out = step_channel(&mut self.states[channel], &self.current, self.rate, dry);
+                block[index] = out;
+            }
+        }
+        self.frames_seen += frames as u64;
+        Ok(frames)
+    }
+
+    /// The number of frames the engine has run.
+    pub fn frames_seen(&self) -> u64 {
+        self.frames_seen
+    }
+
+    /// The loudest dry sample the engine carried.
+    pub fn peak_dry(&self) -> f64 {
+        self.peak_dry
+    }
+
+    /// The loudest flanged sample the engine carried.
+    pub fn peak_wet(&self) -> f64 {
+        self.states
+            .iter()
+            .map(|state| state.peak_wet)
+            .fold(0.0f64, f64::max)
+    }
+
+    /// The shortest and the longest delay the sweep reached, in milliseconds.
+    pub fn delay_span_ms(&self) -> (f64, f64) {
+        let mut shortest = f64::INFINITY;
+        let mut longest = f64::NEG_INFINITY;
+        for state in &self.states {
+            if state.min_delay_ms < shortest {
+                shortest = state.min_delay_ms;
+            }
+            if state.max_delay_ms > longest {
+                longest = state.max_delay_ms;
+            }
+        }
+        if !shortest.is_finite() {
+            shortest = 0.0;
+        }
+        if !longest.is_finite() {
+            longest = 0.0;
+        }
+        (shortest, longest)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------
+
+/// What the flanger did to one programme.
+#[derive(Debug, Clone)]
+pub struct FlangerReport {
+    /// The number of channels the programme carried.
+    pub channels: usize,
+    /// The rate the programme ran at.
+    pub sample_rate: u32,
+    /// The number of frames the programme arrived with.
+    pub input_frames: usize,
+    /// The number of frames the delivery carries.
+    pub output_frames: usize,
+    /// The loudest dry sample the programme carried.
+    pub input_peak_dbfs: f64,
+    /// The loudest sample the delivery carries.
+    pub output_peak_dbfs: f64,
+    /// The loudest flanged sample the engine produced.
+    pub wet_peak_dbfs: f64,
+    /// The shortest delay the sweep reached, in milliseconds.
+    pub min_delay_ms: f64,
+    /// The longest delay the sweep reached, in milliseconds.
+    pub max_delay_ms: f64,
+    /// The trim the peak ceiling applied, in decibels.
+    pub ceiling_trim_db: f64,
+    /// Whether the delivery carried the source's video through.
+    pub video_preserved: bool,
+    /// The resource mode the render ran under.
+    pub resource_mode: String,
+    /// The number of CPU cores the render used.
+    pub workers: usize,
+}
+
+impl FlangerReport {
+    /// The report as the operation's document.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "input_frames": self.input_frames,
+            "output_frames": self.output_frames,
+            "input_peak_dbfs": self.input_peak_dbfs,
+            "output_peak_dbfs": self.output_peak_dbfs,
+            "wet_peak_dbfs": self.wet_peak_dbfs,
+            "min_delay_ms": self.min_delay_ms,
+            "max_delay_ms": self.max_delay_ms,
+            "ceiling_trim_db": self.ceiling_trim_db,
+            "video_preserved": self.video_preserved,
+            "resource_mode": self.resource_mode,
+            "workers": self.workers,
+        })
+    }
+}
+
+/// What the live preview heard.
+#[derive(Debug, Clone)]
+pub struct MonitorReport {
+    /// The backend that took the sound.
+    pub backend: String,
+    /// Whether the backend was the native device.
+    pub hardware_active: bool,
+    /// The number of samples the preview wrote.
+    pub samples_written: u64,
+    /// The rate the preview ran at.
+    pub sample_rate: u32,
+    /// The number of channels the preview carried.
+    pub channels: usize,
+    /// The number of frames the preview read.
+    pub frames_in: u64,
+    /// The loudest sample the preview carried.
+    pub peak_dbfs: f64,
+    /// The resource mode the preview ran under.
+    pub resource_mode: String,
+    /// The number of CPU cores the preview used.
+    pub workers: usize,
+}
+
+impl MonitorReport {
+    /// The report as the operation's document.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "hardware_active": self.hardware_active,
+            "samples_written": self.samples_written,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "frames_in": self.frames_in,
+            "peak_dbfs": self.peak_dbfs,
+            "resource_mode": self.resource_mode,
+            "workers": self.workers,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The offline render
+// ---------------------------------------------------------------------------
+
+/// Apply the flanger to one programme, keeping the frame count.
+///
+/// The programme's channels are independent, so they are rendered across
+/// `workers` CPU cores and assembled in channel order; the result is the
+/// same on every core count.
+pub fn apply_with_policy(
+    track: &Soundtrack,
+    config: &FlangerConfig,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<(Soundtrack, FlangerReport)> {
+    let rate = track.sample_rate;
+    if rate == 0 {
+        return Err("The audio track carries a sample rate of zero".to_string());
+    }
+    let channels = track.channels.max(1);
+    let frames = track.frames();
+    if frames == 0 {
+        return Err("The audio track carries no frames".to_string());
+    }
+
+    let channel_workers = workers.max(1).clamp(1, channels);
+    let delay_frames = max_delay_frames(rate, config);
+    let line_bytes = (delay_frames as u64)
+        .saturating_add(3)
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .and_then(|value| value.checked_mul(channels as u64))
+        .ok_or_else(|| "Flanger delay line memory accounting overflow".to_string())?;
+    let scratch_bytes = (BLOCK_FRAMES as u64)
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .ok_or_else(|| "Flanger scratch memory accounting overflow".to_string())?;
+    let working_bytes = line_bytes
+        .checked_add(scratch_bytes)
+        .ok_or_else(|| "Flanger working-set byte count overflow".to_string())?;
+    let _lease = reserve_for_policy(policy, working_bytes, "offline flanger render")?;
+
+    let params = params_of(config);
+    let source = track.samples.clone();
+    let mut mixed: Vec<Vec<f64>> = Vec::with_capacity(channels);
+    for _ in 0..channels {
+        mixed.push(try_vec_zeroed(frames, "flanger channel buffer")?);
+    }
+
+    let run_channel = |channel: usize, state: &mut ChannelState, out: &mut [f64]| {
+        let mut position = 0usize;
+        let mut block = vec![0.0f64; BLOCK_FRAMES];
+        while position < frames {
+            let count = BLOCK_FRAMES.min(frames - position);
+            for frame in 0..count {
+                block[frame] = f64::from(source[(position + frame) * channels + channel]);
+            }
+            for frame in 0..count {
+                out[position + frame] = step_channel(state, &params, rate, block[frame]);
+            }
+            position += count;
+        }
+    };
+
+    let mut states: Vec<ChannelState> = Vec::with_capacity(channels);
+    for channel in 0..channels {
+        states.push(ChannelState::new(rate, config, channel));
+    }
+
+    if channel_workers > 1 {
+        let group = channels.div_ceil(channel_workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = states
+                .chunks_mut(group)
+                .zip(mixed.chunks_mut(group))
+                .enumerate()
+                .map(|(index, (state_group, out_group))| {
+                    let start = index * group;
+                    scope.spawn(move || {
+                        for (offset, (state, out)) in
+                            state_group.iter_mut().zip(out_group.iter_mut()).enumerate()
+                        {
+                            run_channel(start + offset, state, out);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+    } else {
+        for channel in 0..channels {
+            run_channel(channel, &mut states[channel], &mut mixed[channel]);
+        }
+    }
+
+    let mut peak_in = 0.0f64;
+    let mut peak_wet = 0.0f64;
+    for channel in 0..channels {
+        for frame in 0..frames {
+            let dry = f64::from(source[frame * channels + channel]).abs();
+            if dry > peak_in {
+                peak_in = dry;
+            }
+            let wet = mixed[channel][frame].abs();
+            if wet > peak_wet {
+                peak_wet = wet;
+            }
+        }
+    }
+
+    let ceiling = 10f64.powf(config.peak_ceiling_db / 20.0);
+    let mut peak_out = 0.0f64;
+    for channel in mixed.iter() {
+        for value in channel.iter() {
+            let absolute = value.abs();
+            if absolute > peak_out {
+                peak_out = absolute;
+            }
+        }
+    }
+    let ceiling_trim_db = if peak_out > ceiling && peak_out > 0.0 {
+        let trim = ceiling / peak_out;
+        for channel in mixed.iter_mut() {
+            for value in channel.iter_mut() {
+                *value *= trim;
+            }
+        }
+        20.0 * trim.log10()
+    } else {
+        0.0
+    };
+
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(frames * channels)
+        .map_err(|error| format!("Could not allocate flanger delivery: {error}"))?;
+    for frame in 0..frames {
+        for channel in mixed.iter() {
+            samples.push(channel[frame] as f32);
+        }
+    }
+    let mut output = Soundtrack::new(rate, channels, samples);
+    output.language = track.language;
+    output.name = track.name.clone();
+    output.source_pcm_bits = track.source_pcm_bits;
+    output.source_pcm_float = track.source_pcm_float;
+
+    let (min_delay_ms, max_delay_ms) = {
+        let mut shortest = f64::INFINITY;
+        let mut longest = f64::NEG_INFINITY;
+        for state in &states {
+            if state.min_delay_ms < shortest {
+                shortest = state.min_delay_ms;
+            }
+            if state.max_delay_ms > longest {
+                longest = state.max_delay_ms;
+            }
+        }
+        (shortest, longest)
+    };
+
+    let report = FlangerReport {
+        channels,
+        sample_rate: rate,
+        input_frames: frames,
+        output_frames: frames,
+        input_peak_dbfs: peak_dbfs(peak_in),
+        output_peak_dbfs: peak_dbfs(peak_out),
+        wet_peak_dbfs: peak_dbfs(peak_wet),
+        min_delay_ms,
+        max_delay_ms,
+        ceiling_trim_db,
+        video_preserved: false,
+        resource_mode: policy.mode.key().to_string(),
+        workers: channel_workers,
+    };
+    Ok((output, report))
+}
+
+// ---------------------------------------------------------------------------
+// The live preview
+// ---------------------------------------------------------------------------
+
+/// The live preview, which streams the programme out of the sound card.
+pub struct FlangerMonitor {
+    /// The engine the programme runs through.
+    engine: FlangerEngine,
+    /// The sound card the programme is written to.
+    sink: AudioOutputSink,
+    /// The rate the programme runs at.
+    rate: u32,
+    /// The number of channels the programme carries.
+    channels: usize,
+    /// The chunk of PCM waiting to be written.
+    pcm: Vec<i16>,
+    /// The lease against the memory budget.
+    _lease: Option<DispatchLease>,
+    /// The resource mode the preview runs under.
+    resource_mode: String,
+    /// The number of CPU cores the preview uses.
+    workers: usize,
+    /// The loudest sample the preview carried.
+    peak: f64,
+    /// The figures the request named, which keep their own values.
+    owned: Vec<String>,
+}
+
+impl FlangerMonitor {
+    /// Open a live preview under an explicit resource policy.
+    pub fn new_with_policy(
+        rate: u32,
+        channels: usize,
+        config: &FlangerConfig,
+        allow_hardware: bool,
+        policy: &BudgetPolicy,
+        workers: usize,
+    ) -> R<Self> {
+        let channels = channels.max(1);
+        if channels > usize::from(u16::MAX) {
+            return Err(format!(
+                "The live preview cannot monitor {channels} channels (maximum is {})",
+                u16::MAX
+            ));
+        }
+        let pcm_cap = MONITOR_CHUNK_FRAMES
+            .checked_mul(channels)
+            .ok_or_else(|| "Live flanger PCM chunk size overflow".to_string())?;
+        let pcm_bytes = (pcm_cap as u64)
+            .checked_mul(std::mem::size_of::<i16>() as u64)
+            .ok_or_else(|| "Live flanger PCM byte count overflow".to_string())?;
+        let line_bytes = (max_delay_frames(rate, config) as u64)
+            .saturating_add(3)
+            .checked_mul(std::mem::size_of::<f64>() as u64)
+            .and_then(|value| value.checked_mul(channels as u64))
+            .ok_or_else(|| "Live flanger delay line memory accounting overflow".to_string())?;
+        let total_bytes = pcm_bytes
+            .checked_add(line_bytes)
+            .ok_or_else(|| "Live flanger memory accounting overflow".to_string())?;
+        let lease = reserve_for_policy(policy, total_bytes, "live flanger preview")?;
+        let engine = FlangerEngine::new(rate, channels, config)?;
+        let sink = AudioOutputSink::open(rate, allow_hardware);
+        let owned = named_fields(config);
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(pcm_cap)
+            .map_err(|error| format!("Could not allocate the live flanger PCM chunk: {error}"))?;
+        Ok(Self {
+            engine,
+            sink,
+            rate,
+            channels,
+            pcm,
+            _lease: lease,
+            resource_mode: policy.mode.key().to_string(),
+            workers: workers.max(1),
+            peak: 0.0,
+            owned,
+        })
+    }
+
+    /// The figures the preview is working with right now.
+    pub fn config(&self) -> &FlangerConfig {
+        self.engine.config()
+    }
+
+    /// Take on new figures, which the engine moves toward over the smoothing
+    /// time.
+    pub fn apply(&mut self, config: &FlangerConfig) {
+        self.engine.apply(config);
+    }
+
+    /// Run one block of the programme through the flanger and write it out.
+    pub fn push(&mut self, block: &mut [f64]) -> R<usize> {
+        let frames = self.engine.process_block(block)?;
+        self.write(block, frames);
+        Ok(frames)
+    }
+
+    /// Report what was heard.
+    pub fn finish(&mut self) -> R<MonitorReport> {
+        let stats = self.sink.stats();
+        Ok(MonitorReport {
+            backend: stats.backend,
+            hardware_active: stats.hardware_active,
+            samples_written: stats.samples_written,
+            sample_rate: self.rate,
+            channels: self.channels,
+            frames_in: self.engine.frames_seen(),
+            peak_dbfs: peak_dbfs(self.peak),
+            resource_mode: self.resource_mode.clone(),
+            workers: self.workers,
+        })
+    }
+
+    /// Write a block of the flanged programme to the sound card.
+    fn write(&mut self, block: &[f64], frames: usize) {
+        let channels = self.channels;
+        let mut start = 0usize;
+        while start < frames {
+            let end = (start + MONITOR_CHUNK_FRAMES).min(frames);
+            self.pcm.clear();
+            for frame in start..end {
+                for channel in 0..channels {
+                    let value = block[frame * channels + channel].clamp(-1.0, 1.0);
+                    if value.abs() > self.peak {
+                        self.peak = value.abs();
+                    }
+                    self.pcm.push((value * 32767.0).round() as i16);
+                }
+            }
+            self.sink
+                .write_pcm_i16(&self.pcm, self.rate, channels as u16);
+            start = end;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// The fields the operation reads.
+pub const FIELDS: &[&str] = &[
+    "action",
+    "source",
+    "sources",
+    "output",
+    "output_directory",
+    "report",
+    "name_template",
+    "rate_hz",
+    "depth_ms",
+    "base_delay_ms",
+    "feedback",
+    "mix",
+    "waveform",
+    "phase",
+    "link_channels",
+    "stereo_spread",
+    "output_gain_db",
+    "peak_ceiling_db",
+    "smoothing_ms",
+    "track",
+    "downmix",
+    "format",
+    "bitrate_kbps",
+    "overwrite",
+    "strip_metadata",
+    "hardware",
+    "workers",
+    "resource_mode",
+];
+
+/// The fields that describe the effect, and the order the report carries them.
+pub const CONFIG_FIELDS: &[&str] = &[
+    "rate_hz",
+    "depth_ms",
+    "base_delay_ms",
+    "feedback",
+    "mix",
+    "waveform",
+    "phase",
+    "link_channels",
+    "stereo_spread",
+    "output_gain_db",
+    "peak_ceiling_db",
+    "smoothing_ms",
+];
+
+/// The fields a saved settings document may carry.
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "rate_hz",
+    "depth_ms",
+    "base_delay_ms",
+    "feedback",
+    "mix",
+    "waveform",
+    "phase",
+    "link_channels",
+    "stereo_spread",
+    "output_gain_db",
+    "peak_ceiling_db",
+    "smoothing_ms",
+];
+
+/// The request the operation runs.
+struct Request {
+    action: Action,
+    sources: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    output_directory: Option<PathBuf>,
+    report: Option<PathBuf>,
+    name_template: String,
+    config: FlangerConfig,
+    track: Option<usize>,
+    downmix: bool,
+    format: Option<String>,
+    resolved_format: Option<AudioFormat>,
+    bitrate_kbps: u32,
+    overwrite: bool,
+    strip_metadata: bool,
+    hardware: bool,
+    workers: usize,
+    resource_mode: Option<ResourceMode>,
+}
+
+/// The field a request carries as text, when it carries one.
+fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(value) => Err(format!("{key} carries {value}, which is not text")),
+    }
+}
+
+/// The field a request carries as a path, when it carries one.
+fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    Ok(text_of(input, key)?.map(PathBuf::from))
+}
+
+/// The field a request carries as a number, when it carries one.
+fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("{key} carries a number that is not finite")),
+        Some(value) => Err(format!("{key} carries {value}, which is not a number")),
+    }
+}
+
+/// The field a request carries as a whole number, when it carries one.
+fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            if let Some(value) = number.as_u64() {
+                Ok(Some(value))
+            } else if let Some(value) = number.as_i64() {
+                if value < 0 {
+                    Err(format!("{key} carries {value}, which is negative"))
+                } else {
+                    Ok(Some(value as u64))
+                }
+            } else if let Some(value) = number.as_f64() {
+                if !value.is_finite() {
+                    Err(format!("{key} carries a number that is not finite"))
+                } else if value < 0.0 {
+                    Err(format!("{key} carries {value}, which is negative"))
+                } else if value.fract() != 0.0 {
+                    Err(format!("{key} carries {value}, which is not a whole number"))
+                } else {
+                    Ok(Some(value as u64))
+                }
+            } else {
+                Err(format!("{key} carries a number that is not finite"))
+            }
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not a number")),
+    }
+}
+
+/// The field a request carries as a flag, when it carries one.
+fn flag_of(input: &Value, key: &str, fallback: bool) -> R<bool> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(value) => Err(format!("{key} carries {value}, which is not a flag")),
+    }
+}
+
+/// Refuse any key the operation does not read, naming every offending key.
+fn refuse_unknown_keys(input: &Value) -> R<()> {
+    let Some(map) = input.as_object() else {
+        return Err("the request is not a JSON object".to_string());
+    };
+    let mut unknown = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !FIELDS.contains(key))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    Err(format!(
+        "Unknown flanger_effect field {}. It reads {}.",
+        unknown.join(", "),
+        FIELDS.join(", ")
+    ))
+}
+
+/// Refuse a path that climbs out of its own directory, so a request cannot
+/// reach outside the tree it names.
+fn refuse_traversal(path: &Path, subject: &str) -> R<()> {
+    crate::audio_io::refuse_parent_dir_segments(path, subject)
+}
+
+/// Refuse a number outside the range the engine accepts.
+fn number_in_range(value: f64, key: &str, low: f64, high: f64) -> R<f64> {
+    if !value.is_finite() {
+        return Err(format!("{key} carries a number that is not finite"));
+    }
+    if value < low || value > high {
+        return Err(format!(
+            "{key} carries {value}, which is outside the range {low} to {high}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Read the figures the request names into a complete configuration.
+fn config_of(input: &Value) -> R<FlangerConfig> {
+    let waveform = match text_of(input, "waveform")? {
+        Some(text) => Waveform::parse(&text).ok_or_else(|| {
+            format!(
+                "Unknown waveform {text:?}. It reads {}.",
+                Waveform::ALL
+                    .iter()
+                    .map(|waveform| waveform.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?,
+        None => Waveform::Sine,
+    };
+
+    let mut config = FlangerConfig {
+        waveform,
+        ..FlangerConfig::default()
+    };
+    if let Some(value) = number_of(input, "rate_hz")? {
+        config.rate_hz = number_in_range(value, "rate_hz", MIN_RATE_HZ, MAX_RATE_HZ)?;
+    }
+    if let Some(value) = number_of(input, "depth_ms")? {
+        config.depth_ms = number_in_range(value, "depth_ms", 0.0, MAX_DEPTH_MS)?;
+    }
+    if let Some(value) = number_of(input, "base_delay_ms")? {
+        config.base_delay_ms = number_in_range(value, "base_delay_ms", 0.0, MAX_BASE_DELAY_MS)?;
+    }
+    if let Some(value) = number_of(input, "feedback")? {
+        config.feedback = number_in_range(value, "feedback", 0.0, MAX_FEEDBACK)?;
+    }
+    if let Some(value) = number_of(input, "mix")? {
+        config.mix = number_in_range(value, "mix", 0.0, 1.0)?;
+    }
+    if let Some(value) = number_of(input, "phase")? {
+        config.phase = number_in_range(value, "phase", 0.0, 1.0)?;
+    }
+    if let Some(value) = number_of(input, "stereo_spread")? {
+        config.stereo_spread = number_in_range(value, "stereo_spread", 0.0, 1.0)?;
+    }
+    if let Some(value) = number_of(input, "output_gain_db")? {
+        config.output_gain_db = number_in_range(value, "output_gain_db", -60.0, 24.0)?;
+    }
+    if let Some(value) = number_of(input, "peak_ceiling_db")? {
+        config.peak_ceiling_db = number_in_range(value, "peak_ceiling_db", -60.0, 0.0)?;
+    }
+    if let Some(value) = number_of(input, "smoothing_ms")? {
+        config.smoothing_ms = number_in_range(value, "smoothing_ms", 0.0, MAX_SMOOTHING_MS)?;
+    }
+    config.link_channels = flag_of(input, "link_channels", config.link_channels)?;
+    Ok(config)
+}
+
+/// The figures as the request fields that describe them.
+fn config_to_map(config: &FlangerConfig) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("rate_hz".into(), json!(config.rate_hz));
+    map.insert("depth_ms".into(), json!(config.depth_ms));
+    map.insert("base_delay_ms".into(), json!(config.base_delay_ms));
+    map.insert("feedback".into(), json!(config.feedback));
+    map.insert("mix".into(), json!(config.mix));
+    map.insert("waveform".into(), json!(config.waveform.name()));
+    map.insert("phase".into(), json!(config.phase));
+    map.insert("link_channels".into(), json!(config.link_channels));
+    map.insert("stereo_spread".into(), json!(config.stereo_spread));
+    map.insert("output_gain_db".into(), json!(config.output_gain_db));
+    map.insert("peak_ceiling_db".into(), json!(config.peak_ceiling_db));
+    map.insert("smoothing_ms".into(), json!(config.smoothing_ms));
+    map
+}
+
+/// The figures the settings panel holds, or nothing when it holds none.
+///
+/// The panel holds no figures until the user saves them, so the row the
+/// program ships with is not a set of figures the user chose and never stands
+/// against a request.
+fn saved_row() -> Map<String, Value> {
+    let Ok(settings) = crate::engine_cli::runtime_settings() else {
+        return Map::new();
+    };
+    let Ok((saved, origin)) = settings.get_with_origin("flanger_effect") else {
+        return Map::new();
+    };
+    if origin == crate::settings_registry::Origin::BuiltInDefault {
+        return Map::new();
+    }
+    let Some(text) = saved.as_text() else {
+        return Map::new();
+    };
+    crate::engine_cli::operation_defaults("flanger_effect", text).unwrap_or_default()
+}
+
+/// The figures the program ships with.
+fn built_in_row() -> Map<String, Value> {
+    crate::settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "flanger_effect")
+        .and_then(|(_, _, defaults)| serde_json::from_str(defaults).ok())
+        .unwrap_or_default()
+}
+
+/// The figures the request named itself.
+///
+/// The panel's row over the row the program ships with is the set of figures
+/// the request would have run without the caller's own words, so every figure
+/// where the request's configuration differs from it was named by the caller,
+/// and the caller keeps it.
+fn named_fields(config: &FlangerConfig) -> Vec<String> {
+    let mut reference_input = built_in_row();
+    for (key, value) in saved_row() {
+        reference_input.insert(key, value);
+    }
+    let Ok(reference) = config_of(&Value::Object(reference_input)) else {
+        return Vec::new();
+    };
+    let mine = config_to_map(config);
+    let theirs = config_to_map(&reference);
+    CONFIG_FIELDS
+        .iter()
+        .filter(|field| mine.get(**field) != theirs.get(**field))
+        .map(|field| (**field).to_owned())
+        .collect()
+}
+
+/// The figures the settings panel holds, read over the figures the request
+/// named.
+///
+/// The live preview reads them between blocks, so a figure changed in the
+/// panel while a programme plays takes effect at once and arrives without a
+/// step. A figure the request named is the request's to decide and keeps its
+/// value.
+fn panel_config(base: &FlangerConfig, owned: &[String]) -> Option<FlangerConfig> {
+    let saved = saved_row();
+    if saved.is_empty() {
+        return None;
+    }
+    let mut input = config_to_map(base);
+    for (key, value) in &saved {
+        if !CONFIG_FIELDS.contains(&key.as_str()) {
+            continue;
+        }
+        if owned.iter().any(|field| field == key) {
+            continue;
+        }
+        input.insert(key.clone(), value.clone());
+    }
+    config_of(&Value::Object(input)).ok()
+}
+
+/// Read the request into a complete configuration.
+fn request_of(input: &Value) -> R<Request> {
+    refuse_unknown_keys(input)?;
+
+    let action = match text_of(input, "action")? {
+        Some(text) => Action::parse(&text).ok_or_else(|| {
+            format!(
+                "Unknown action {text:?}. It reads {}.",
+                Action::ALL
+                    .iter()
+                    .map(|action| action.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?,
+        None => Action::Render,
+    };
+
+    let config = config_of(input)?;
+
+    let mut sources = Vec::new();
+    if let Some(text) = text_of(input, "source")? {
+        sources.push(PathBuf::from(text));
+    }
+    if let Some(Value::Array(entries)) = input.get("sources") {
+        for entry in entries {
+            let text = entry
+                .as_str()
+                .ok_or_else(|| "the sources list carries an entry that is not a path".to_string())?;
+            sources.push(PathBuf::from(text));
+        }
+    }
+    if sources.is_empty() {
+        return Err("the request carries no source".to_string());
+    }
+    let output = path_of(input, "output")?;
+    let output_directory = path_of(input, "output_directory")?;
+    if output.is_some() && output_directory.is_some() {
+        return Err("the request carries both output and output_directory".to_string());
+    }
+    if output.is_none() && output_directory.is_none() && sources.len() > 1 {
+        return Err(
+            "a batch of several sources needs output_directory, or one output for one source"
+                .to_string(),
+        );
+    }
+
+    let format = text_of(input, "format")?;
+    let resolved_format = match format.as_deref() {
+        Some(raw) => AudioFormat::parse_option(raw)?,
+        None => None,
+    };
+    let name_template = text_of(input, "name_template")?.unwrap_or_else(|| "{name}".to_owned());
+    let bitrate_kbps = count_of(input, "bitrate_kbps")?.unwrap_or(192) as u32;
+    let workers = match count_of(input, "workers")? {
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("workers carries {value}, which exceeds host addressable range")
+        })?,
+        None => 0,
+    };
+    let resource_mode = match text_of(input, "resource_mode")? {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => None,
+            "standard" => Some(ResourceMode::Standard),
+            "performance" => Some(ResourceMode::Performance),
+            "yolo" => Some(ResourceMode::Yolo),
+            _ => {
+                return Err(format!(
+                    "Unknown resource_mode {raw:?}. It reads auto, standard, performance, yolo."
+                ))
+            }
+        },
+    };
+
+    let track = match count_of(input, "track")? {
+        Some(value) => Some(value as usize),
+        None => None,
+    };
+
+    Ok(Request {
+        action,
+        sources,
+        output,
+        output_directory,
+        report: path_of(input, "report")?,
+        name_template,
+        config,
+        track,
+        downmix: flag_of(input, "downmix", false)?,
+        format,
+        resolved_format,
+        bitrate_kbps,
+        overwrite: flag_of(input, "overwrite", false)?,
+        strip_metadata: flag_of(input, "strip_metadata", false)?,
+        hardware: flag_of(input, "hardware", true)?,
+        workers,
+        resource_mode,
+    })
+}
+
+/// The output path of one source.
+fn output_for(source: &Path, request: &Request) -> R<PathBuf> {
+    if request.sources.len() == 1 {
+        if let Some(output) = &request.output {
+            return Ok(output.clone());
+        }
+    }
+    let directory = request
+        .output_directory
+        .as_ref()
+        .ok_or_else(|| "the batch carries no output directory".to_string())?;
+    let stem = source
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| format!("{} carries no file name", source.display()))?;
+    let extension = request
+        .resolved_format
+        .map(|format| format.extension())
+        .unwrap_or_else(|| {
+            source
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("wav")
+        });
+    let name = request.name_template.replace("{name}", stem);
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!(
+            "the name template renders {name:?} for {}, which is not one file name",
+            source.display()
+        ));
+    }
+    Ok(directory.join(format!("{name}.{extension}")))
+}
+
+/// Write the report as one JSON document.
+fn write_report(path: &Path, document: &Value) -> R<()> {
+    refuse_traversal(path, "report")?;
+    if path.exists() || path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "the report must be a new path: {} already exists or is a dangling symlink",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create the report directory: {error}"))?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(document).map_err(|error| error.to_string())?;
+    std::fs::write(path, bytes).map_err(|error| format!("Cannot write the report: {error}"))?;
+    Ok(())
+}
+
+/// Fold a programme with more than two channels down to stereo.
+fn fold_to_stereo(track: &Soundtrack) -> Soundtrack {
+    if track.channels <= 2 {
+        return track.clone();
+    }
+    let frames = track.frames();
+    let mut samples = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
+        let mut sum = 0.0f32;
+        for channel in 0..track.channels {
+            sum += track.samples[frame * track.channels + channel];
+        }
+        let value = sum / track.channels as f32;
+        samples.push(value);
+        samples.push(value);
+    }
+    let mut folded = Soundtrack::new(track.sample_rate, 2, samples);
+    folded.language = track.language;
+    folded.name = track.name.clone();
+    folded.source_pcm_bits = track.source_pcm_bits;
+    folded.source_pcm_float = track.source_pcm_float;
+    folded
+}
+
+/// The loudest sample a set of samples carries.
+fn peak(samples: &[f32]) -> f64 {
+    let mut loudest = 0.0f64;
+    for value in samples {
+        let absolute = f64::from(value.abs());
+        if absolute > loudest {
+            loudest = absolute;
+        }
+    }
+    loudest
+}
+
+/// The level of a peak, in decibels below full scale.
+fn peak_dbfs(value: f64) -> f64 {
+    if value <= 1e-9 {
+        -96.0
+    } else {
+        20.0 * value.log10()
+    }
+}
+
+/// A zeroed buffer, or an honest refusal when it cannot be had.
+fn try_vec_zeroed(len: usize, what: &str) -> R<Vec<f64>> {
+    let mut buffer: Vec<f64> = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|error| format!("Could not allocate the {what}: {error}"))?;
+    buffer.resize(len, 0.0);
+    Ok(buffer)
+}
+
+/// Resolve the effective worker count for `policy`, honoring an explicit
+/// non-zero `requested` budget without arbitrary ceilings and defaulting to
+/// the host's multicore baseline when `requested == 0`.
+fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
+    if requested > 0 {
+        requested
+    } else {
+        policy.runtime_limits().parallel_encodes.max(1)
+    }
+}
+
+/// Resolve an optional per-request `resource_mode` into a `BudgetPolicy`
+/// without mutating global `memory_budget` state.
+pub fn resolve_resource_policy(resource_mode: Option<ResourceMode>) -> BudgetPolicy {
+    match resource_mode {
+        Some(mode) => crate::memory_budget::system_policy_for(mode),
+        None => crate::memory_budget::shared_system_policy(),
+    }
+}
+
+/// Reserve `host_bytes` against `policy` in Standard/Performance modes while
+/// lifting software budget caps in YOLO mode (R16), without mutating global
+/// `memory_budget` configuration.
+fn reserve_for_policy(
+    policy: &BudgetPolicy,
+    host_bytes: u64,
+    context: &str,
+) -> R<Option<DispatchLease>> {
+    if policy.mode.is_yolo() || host_bytes == 0 {
+        return Ok(None);
+    }
+    let ceiling = policy.system_ceiling();
+    if host_bytes > ceiling {
+        return Err(format!(
+            "flanger_effect: {context} requires {host_bytes} bytes which exceeds the {} memory ceiling ({ceiling} bytes)",
+            policy.mode.key()
+        ));
+    }
+    if policy.capacity.system_available != 0 && host_bytes > policy.capacity.system_available {
+        return Err(format!(
+            "flanger_effect: {context} requires {host_bytes} bytes which exceeds currently available memory ({} bytes)",
+            policy.capacity.system_available
+        ));
+    }
+    match crate::memory_budget::reserve_dispatch(policy, host_bytes, None) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) => {
+            let shared_mode = crate::memory_budget::shared_config().mode;
+            if policy.mode == ResourceMode::Performance
+                && shared_mode == ResourceMode::Standard
+                && host_bytes <= ceiling
+            {
+                let live_reserved = crate::memory_budget::shared_reserved_host_bytes();
+                let total = live_reserved.saturating_add(host_bytes);
+                if total <= ceiling {
+                    return Ok(None);
+                }
+            }
+            Err(format!(
+                "flanger_effect: {context} exceeds {} memory budget: {error}",
+                policy.mode.key()
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The operation
+// ---------------------------------------------------------------------------
+
+/// Flanger one source and write the delivery.
+///
+/// The delivery carries the source's video through untouched, so a picture
+/// stays in step with the sound it was cut with.
+fn process_source(
+    source: &Path,
+    output: &Path,
+    request: &Request,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<(Value, FlangerReport)> {
+    refuse_traversal(source, "source")?;
+    refuse_traversal(output, "output")?;
+    if output.exists() && !request.overwrite {
+        return Err(format!(
+            "the output must be a new path: {} already exists; name another output or set `overwrite`",
+            output.display()
+        ));
+    }
+    let program = audio_io::read_media(source)?;
+    if program.audio.is_empty() {
+        return Err(format!(
+            "{} carries no decodable audio track",
+            source.display()
+        ));
+    }
+
+    let format = AudioFormat::resolve_output(output, request.format.as_deref())?;
+    let carries_video = program.has_video();
+    if carries_video && !format.supports_video() {
+        return Err(format!(
+            "{} carries video, which a .{} delivery cannot hold; name an mp4, mkv or mov output",
+            source.display(),
+            format.extension()
+        ));
+    }
+
+    let selected: Vec<Soundtrack> = match request.track {
+        Some(index) => {
+            let track = program.audio.get(index).ok_or_else(|| {
+                format!(
+                    "{} carries {} audio tracks, so track {index} does not exist",
+                    source.display(),
+                    program.audio.len()
+                )
+            })?;
+            vec![track.clone()]
+        }
+        None => program.audio.clone(),
+    };
+
+    let mut rendered = Vec::with_capacity(selected.len());
+    let mut reports = Vec::with_capacity(selected.len());
+    for track in &selected {
+        let track = if request.downmix {
+            fold_to_stereo(track)
+        } else {
+            track.clone()
+        };
+        let (flanged, report) = apply_with_policy(&track, &request.config, policy, workers)?;
+        rendered.push(flanged);
+        reports.push(report);
+    }
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create the output directory: {error}"))?;
+        }
+    }
+
+    let mut delivery = MediaProgram {
+        video_compressed: program.video_compressed,
+        video_decoded: program.video_decoded,
+        audio: rendered,
+    };
+    if request.strip_metadata {
+        for track in delivery.audio.iter_mut() {
+            track.name = String::new();
+            track.language = *b"und";
+        }
+    }
+
+    // The writer refuses to touch a path that already stands there, so a
+    // delivery that is asked to replace one is written beside it and moved
+    // into place once it is complete.
+    let staging = if output.exists() {
+        let stem = output
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("delivery");
+        let extension = output
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        let mut staging = output.to_path_buf();
+        if extension.is_empty() {
+            staging.set_file_name(format!(".{stem}.flanger-staging"));
+        } else {
+            staging.set_file_name(format!(".{stem}.flanger-staging.{extension}"));
+        }
+        Some(staging)
+    } else {
+        None
+    };
+    let destination = staging.as_deref().unwrap_or(output);
+    let receipt = audio_io::write_media(
+        destination,
+        &delivery,
+        request.format.as_deref(),
+        request.bitrate_kbps,
+    )?;
+    if let Some(staging) = &staging {
+        std::fs::rename(staging, output).map_err(|error| {
+            format!(
+                "Cannot move the finished delivery into {}: {error}",
+                output.display()
+            )
+        })?;
+    }
+
+    let bytes = std::fs::metadata(output).map(|meta| meta.len()).unwrap_or(0);
+    let mut report = reports
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the flanger produced no report".to_string())?;
+    report.video_preserved = carries_video && receipt.video_preserved;
+    let document = json!({
+        "source": source.display().to_string(),
+        "output": output.display().to_string(),
+        "bytes": bytes,
+        "format": receipt.format.extension(),
+        "tracks": delivery.audio.len(),
+        "report": report.to_json(),
+    });
+    Ok((document, report))
+}
+
+/// Flanger every source the request names.
+///
+/// The effective worker budget is partitioned across files and per-file
+/// channels so both multi-file batches and single multichannel files use
+/// multiple CPU cores without oversubscription, and results assemble in
+/// deterministic source order.
+fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<(Value, FlangerReport)>, usize)> {
+    let total = request.sources.len();
+    let total_workers = effective_workers(request.workers, policy);
+    let batch_workers = total_workers.clamp(1, total);
+    let per_file_workers = (total_workers / batch_workers).max(1);
+
+    if batch_workers <= 1 {
+        let mut out = Vec::with_capacity(total);
+        for source in &request.sources {
+            let output = output_for(source, request)?;
+            out.push(process_source(source, &output, request, policy, per_file_workers)?);
+        }
+        return Ok((out, total_workers));
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let batches: Vec<Vec<(usize, R<(Value, FlangerReport)>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..batch_workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= total {
+                            break;
+                        }
+                        let source = &request.sources[index];
+                        let outcome = output_for(source, request).and_then(|output| {
+                            process_source(source, &output, request, policy, per_file_workers)
+                        });
+                        mine.push((index, outcome));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut results: Vec<Option<R<(Value, FlangerReport)>>> = vec![None; total];
+    for batch in batches {
+        for (index, outcome) in batch {
+            results[index] = Some(outcome);
+        }
+    }
+    let mut out = Vec::with_capacity(total);
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
+            Some(Ok(value)) => out.push(value),
+            Some(Err(error)) => {
+                return Err(format!("{}: {error}", request.sources[index].display()))
+            }
+            None => return Err("a flanger worker produced no result".to_string()),
+        }
+    }
+    Ok((out, total_workers))
+}
+
+/// Play every source the request names through the live preview.
+///
+/// The programme streams to the sound card as it is read, so the listener
+/// hears the flanger while the file is still being decoded.
+fn run_monitor(request: &Request, policy: &BudgetPolicy, workers: usize) -> R<Vec<Value>> {
+    let mut documents = Vec::with_capacity(request.sources.len());
+    for source in &request.sources {
+        documents.push(monitor_source(source, request, policy, workers)?);
+    }
+    Ok(documents)
+}
+
+/// Stream one source through the live preview and out to the sound card.
+fn monitor_source(
+    source: &Path,
+    request: &Request,
+    policy: &BudgetPolicy,
+    workers: usize,
+) -> R<Value> {
+    refuse_traversal(source, "source")?;
+    let program = audio_io::read_media(source)?;
+    if program.audio.is_empty() {
+        return Err(format!(
+            "{} carries no decodable audio track",
+            source.display()
+        ));
+    }
+    let index = request.track.unwrap_or(0);
+    let track = program.audio.get(index).ok_or_else(|| {
+        format!(
+            "{} carries {} audio tracks, so track {index} does not exist",
+            source.display(),
+            program.audio.len()
+        )
+    })?;
+    let track = if request.downmix {
+        fold_to_stereo(track)
+    } else {
+        track.clone()
+    };
+    let channels = track.channels.max(1);
+
+    let mut monitor = FlangerMonitor::new_with_policy(
+        track.sample_rate,
+        channels,
+        &request.config,
+        request.hardware,
+        policy,
+        workers,
+    )?;
+    let frames = track.frames();
+    let mut block = vec![0.0f64; MONITOR_CHUNK_FRAMES * channels];
+    let mut position = 0usize;
+    let mut panel_checked_at = 0u64;
+    while position < frames {
+        let count = MONITOR_CHUNK_FRAMES.min(frames - position);
+        for frame in 0..count {
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                let source_index = (position + frame) * track.channels + channel;
+                block[index] = track.samples.get(source_index).copied().unwrap_or(0.0) as f64;
+            }
+        }
+        monitor.push(&mut block[..count * channels])?;
+        position += count;
+        // The figures are read from the settings panel between blocks, so a
+        // figure changed while the programme plays takes effect at once.
+        let played = position as u64;
+        if played.saturating_sub(panel_checked_at) >= u64::from(track.sample_rate) {
+            panel_checked_at = played;
+            if let Some(config) = panel_config(monitor.config(), &monitor.owned) {
+                if config != *monitor.config() {
+                    let _ = monitor.apply(&config);
+                }
+            }
+        }
+    }
+    let report = monitor.finish()?;
+    Ok(json!({
+        "source": source.display().to_string(),
+        "report": report.to_json(),
+    }))
+}
+
+/// Run the flanger operation over the sources the request names.
+pub fn operation(input: &Value) -> R<Value> {
+    let request = request_of(input)?;
+    let policy = resolve_resource_policy(request.resource_mode);
+
+    if request.action == Action::Monitor {
+        let workers = effective_workers(request.workers, &policy);
+        let documents = run_monitor(&request, &policy, workers)?;
+        let summary = json!({
+            "processed": documents.len(),
+            "action": request.action.name(),
+            "resource_mode": policy.mode.key(),
+            "workers": workers,
+            "files": documents,
+        });
+        if let Some(path) = &request.report {
+            write_report(path, &summary)?;
+        }
+        return Ok(summary);
+    }
+
+    let (documents, workers) = run_batch(&request, &policy)?;
+    let summary = json!({
+        "processed": documents.len(),
+        "action": request.action.name(),
+        "resource_mode": policy.mode.key(),
+        "workers": workers,
+        "files": documents.into_iter().map(|(document, _)| document).collect::<Vec<_>>(),
+    });
+    if let Some(path) = &request.report {
+        write_report(path, &summary)?;
+    }
+    Ok(summary)
+}
+
+/// Refuse a saved settings document that names a field the operation does not
+/// read, or a value the operation would refuse at run time.
+pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
+    for (key, value) in values {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown flanger_effect field {key:?}"));
+        }
+        if value.is_null() {
+            return Err(format!("The flanger_effect field {key:?} carries null"));
+        }
+    }
+    // A saved document carries no source of its own: every request supplies
+    // one. Probe the document with a placeholder source so each saved value
+    // still passes the very rules the engine applies at run time.
+    let mut probe = serde_json::Map::new();
+    probe.insert("source".into(), json!("saved-default-probe"));
+    for (key, value) in values {
+        probe.insert(key.clone(), value.clone());
+    }
+    let probe = Value::Object(probe);
+    request_of(&probe).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A short tone burst, used as the programme under test.
+    fn tone(seconds: f64, rate: u32, channels: usize, frequency: f64) -> Soundtrack {
+        let frames = (seconds * f64::from(rate)) as usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            let value = (2.0 * PI * frequency * frame as f64 / f64::from(rate)).sin() as f32;
+            for _ in 0..channels {
+                samples.push(value);
+            }
+        }
+        Soundtrack::new(rate, channels, samples)
+    }
+
+    #[test]
+    fn the_delay_line_returns_the_sample_it_holds() {
+        let mut comb = Comb::new(64);
+        comb.process(1.0, 4.0, 0.0);
+        comb.process(2.0, 4.0, 0.0);
+        comb.process(3.0, 4.0, 0.0);
+        comb.process(4.0, 4.0, 0.0);
+        // The fourth frame back holds the first sample.
+        assert!((comb.read(4.0) - 1.0).abs() < 1e-12);
+        assert!((comb.read(2.0) - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_delay_line_reads_between_frames() {
+        let mut comb = Comb::new(64);
+        comb.process(0.0, 4.0, 0.0);
+        comb.process(10.0, 4.0, 0.0);
+        comb.process(20.0, 4.0, 0.0);
+        // Halfway between the second and the third sample.
+        assert!((comb.read(1.5) - 15.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_feedback_returns_the_delay_into_the_line() {
+        let mut comb = Comb::new(64);
+        // The line starts empty, so the first two frames return silence.
+        assert!((comb.process(1.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
+        assert!((comb.process(0.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
+        // The third frame reads the first sample back.
+        assert!((comb.process(0.0, 2.0, 0.5) - 1.0).abs() < 1e-12);
+        // The feedback rides on what the comb pushes, so the ringing arrives
+        // one delay later: the fifth frame reads the second sample, which
+        // carries half of the first.
+        assert!((comb.process(0.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
+        assert!((comb.process(0.0, 2.0, 0.5) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_comb_delays_the_programme_without_feedback() {
+        let mut comb = Comb::new(64);
+        assert!((comb.process(1.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
+        assert!((comb.process(2.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
+        assert!((comb.process(3.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
+        assert!((comb.process(4.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
+        // The first sample comes back four frames later.
+        assert!((comb.process(5.0, 4.0, 0.0) - 1.0).abs() < 1e-12);
+        assert!((comb.process(6.0, 4.0, 0.0) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_sine_and_the_triangle_both_run_from_minus_one_to_one() {
+        for step in 0..100 {
+            let phase = step as f64 / 100.0;
+            let sine = Waveform::Sine.value(phase);
+            let triangle = Waveform::Triangle.value(phase);
+            assert!((-1.0 - 1e-9..=1.0 + 1e-9).contains(&sine));
+            assert!((-1.0 - 1e-9..=1.0 + 1e-9).contains(&triangle));
+        }
+        assert!((Waveform::Sine.value(0.25) - 1.0).abs() < 1e-9);
+        assert!((Waveform::Triangle.value(0.5) - 1.0).abs() < 1e-9);
+        assert!((Waveform::Triangle.value(0.0) + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_dry_mix_leaves_the_programme_alone() {
+        let track = tone(0.2, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            mix: 0.0,
+            output_gain_db: 0.0,
+            peak_ceiling_db: 0.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        assert_eq!(flanged.samples.len(), track.samples.len());
+        assert_eq!(report.output_frames, report.input_frames);
+        for (before, after) in track.samples.iter().zip(flanged.samples.iter()) {
+            assert!((*before - *after).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_full_mix_changes_the_programme() {
+        let track = tone(0.2, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            mix: 1.0,
+            feedback: 0.7,
+            depth_ms: 4.0,
+            peak_ceiling_db: 0.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        assert_eq!(flanged.samples.len(), track.samples.len());
+        let changed = track
+            .samples
+            .iter()
+            .zip(flanged.samples.iter())
+            .filter(|(before, after)| (*before - *after).abs() > 1e-4)
+            .count();
+        assert!(changed > 0, "the flanger left the programme untouched");
+        assert!(report.wet_peak_dbfs > -96.0);
+    }
+
+    #[test]
+    fn the_render_keeps_the_frame_count() {
+        let track = tone(0.5, 48_000, 2, 220.0);
+        let config = FlangerConfig::default();
+        let policy = resolve_resource_policy(None);
+        let (flanged, report) = apply_with_policy(&track, &config, &policy, 4).unwrap();
+        assert_eq!(report.input_frames, report.output_frames);
+        assert_eq!(flanged.frames(), track.frames());
+    }
+
+    #[test]
+    fn the_render_is_the_same_on_every_core_count() {
+        let track = tone(0.4, 48_000, 2, 330.0);
+        let config = FlangerConfig::default();
+        let policy = resolve_resource_policy(None);
+        let (one, _) = apply_with_policy(&track, &config, &policy, 1).unwrap();
+        let (many, _) = apply_with_policy(&track, &config, &policy, 8).unwrap();
+        for (before, after) in one.samples.iter().zip(many.samples.iter()) {
+            assert_eq!(before.to_bits(), after.to_bits());
+        }
+    }
+
+    #[test]
+    fn linked_channels_run_the_same_oscillator() {
+        let track = tone(0.3, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            link_channels: true,
+            mix: 1.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, _) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        for frame in 0..flanged.frames() {
+            let left = flanged.samples[frame * 2];
+            let right = flanged.samples[frame * 2 + 1];
+            assert!((left - right).abs() < 1e-6, "the channels drifted apart");
+        }
+    }
+
+    #[test]
+    fn independent_channels_run_apart() {
+        let track = tone(0.3, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            link_channels: false,
+            stereo_spread: 1.0,
+            mix: 1.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, _) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        let apart = (0..flanged.frames())
+            .filter(|frame| {
+                (flanged.samples[frame * 2] - flanged.samples[frame * 2 + 1]).abs() > 1e-5
+            })
+            .count();
+        assert!(apart > 0, "the channels ran together");
+    }
+
+    #[test]
+    fn the_peak_ceiling_holds_the_delivery() {
+        let track = tone(0.2, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            mix: 1.0,
+            feedback: 0.9,
+            depth_ms: 6.0,
+            peak_ceiling_db: -12.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        let ceiling = 10f64.powf(-12.0 / 20.0);
+        let loudest = peak(&flanged.samples);
+        assert!(loudest <= ceiling + 1e-4, "the delivery ran over the ceiling");
+        assert!(report.ceiling_trim_db < 0.0);
+    }
+
+    #[test]
+    fn the_sweep_reaches_the_delay_the_caller_asked_for() {
+        let track = tone(0.5, 48_000, 2, 440.0);
+        let config = FlangerConfig {
+            base_delay_ms: 2.0,
+            depth_ms: 4.0,
+            rate_hz: 4.0,
+            mix: 1.0,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (_, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        assert!(report.min_delay_ms >= 1.9 && report.min_delay_ms <= 2.2);
+        assert!(report.max_delay_ms >= 5.8 && report.max_delay_ms <= 6.2);
+    }
+
+    #[test]
+    fn a_figure_moved_while_the_programme_plays_arrives_without_a_step() {
+        let config = FlangerConfig {
+            rate_hz: 1.0,
+            smoothing_ms: 50.0,
+            ..FlangerConfig::default()
+        };
+        let mut engine = FlangerEngine::new(48_000, 1, &config).unwrap();
+        let mut block = vec![0.25f64; 4_800];
+        engine.process_block(&mut block).unwrap();
+        // The working figure stands at the request's figure while the request
+        // holds.
+        assert!((engine.current.rate_hz - 1.0).abs() < 1e-9);
+        let moved = FlangerConfig {
+            rate_hz: 8.0,
+            ..config.clone()
+        };
+        engine.apply(&moved);
+        let mut after = vec![0.25f64; 4_800];
+        engine.process_block(&mut after).unwrap();
+        // The figure moves toward the request rather than jumping to it.
+        assert!(engine.current.rate_hz > 1.0, "the figure did not move");
+        assert!(engine.current.rate_hz < 8.0, "the figure arrived as a step");
+        // And the programme shows no step either.
+        let jump = (after[0] - after[1]).abs();
+        assert!(jump < 0.01, "the programme arrived as a step");
+    }
+
+    /// The refusal a request earns, or a panic when it is accepted.
+    fn request_error(input: &Value) -> String {
+        match request_of(input) {
+            Ok(_) => panic!("the request was accepted"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn the_request_refuses_a_figure_outside_its_range() {
+        let input = json!({
+            "source": "probe.wav",
+            "rate_hz": 400.0,
+        });
+        let error = request_error(&input);
+        assert!(error.contains("rate_hz"), "{error}");
+    }
+
+    #[test]
+    fn the_request_refuses_a_figure_it_does_not_read() {
+        let input = json!({
+            "source": "probe.wav",
+            "reverb_gain_db": 3.0,
+        });
+        let error = request_error(&input);
+        assert!(error.contains("reverb_gain_db"), "{error}");
+    }
+
+    #[test]
+    fn the_request_refuses_an_unknown_waveform() {
+        let input = json!({
+            "source": "probe.wav",
+            "waveform": "square",
+        });
+        let error = request_error(&input);
+        assert!(error.contains("waveform"), "{error}");
+    }
+
+    #[test]
+    fn the_request_reads_every_figure() {
+        let input = json!({
+            "source": "probe.wav",
+            "rate_hz": 0.25,
+            "depth_ms": 5.0,
+            "base_delay_ms": 2.0,
+            "feedback": 0.4,
+            "mix": 0.3,
+            "waveform": "triangle",
+            "phase": 0.25,
+            "link_channels": true,
+            "stereo_spread": 0.75,
+            "output_gain_db": -3.0,
+            "peak_ceiling_db": -2.0,
+            "smoothing_ms": 40.0,
+        });
+        let request = request_of(&input).unwrap();
+        assert_eq!(request.config.rate_hz, 0.25);
+        assert_eq!(request.config.depth_ms, 5.0);
+        assert_eq!(request.config.base_delay_ms, 2.0);
+        assert_eq!(request.config.feedback, 0.4);
+        assert_eq!(request.config.mix, 0.3);
+        assert_eq!(request.config.waveform, Waveform::Triangle);
+        assert_eq!(request.config.phase, 0.25);
+        assert!(request.config.link_channels);
+        assert_eq!(request.config.stereo_spread, 0.75);
+        assert_eq!(request.config.output_gain_db, -3.0);
+        assert_eq!(request.config.peak_ceiling_db, -2.0);
+        assert_eq!(request.config.smoothing_ms, 40.0);
+    }
+
+    #[test]
+    fn the_saved_defaults_are_checked_against_the_engine() {
+        let mut values = Map::new();
+        values.insert("rate_hz".into(), json!(0.5));
+        values.insert("waveform".into(), json!("sine"));
+        assert!(validate_defaults(&values).is_ok());
+
+        let mut bad = Map::new();
+        bad.insert("rate_hz".into(), json!(900.0));
+        assert!(validate_defaults(&bad).is_err());
+
+        let mut unknown = Map::new();
+        unknown.insert("room".into(), json!("hall"));
+        assert!(validate_defaults(&unknown).is_err());
+    }
+}
