@@ -56,20 +56,22 @@ pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
 }
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 14] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 16] = [
     "screen",
     "window",
+    "game_capture",
     "camera",
     "microphone",
     "media",
     "image",
     "text",
+    "browser",
     "rist",
     "sdi",
     "color",
     "srt",
     "network_stream",
-    "browser",
+    "whep_stream",
     "web_page",
 ];
 
@@ -111,7 +113,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 51] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -122,7 +124,7 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
     ("kwin-screen-capture", "screen"),
     ("window_capture", "window"),
     ("xcomposite_input", "window"),
-    ("game_capture", "window"),
+    ("game_capture", "game_capture"),
     ("video_capture_device", "camera"),
     ("dshow_input", "camera"),
     ("v4l2_source", "camera"),
@@ -141,8 +143,14 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
     ("ffmpeg_source", "media"),
     ("file_source", "media"),
     ("image_source", "image"),
-    ("text", "text"),
     ("image", "image"),
+    ("text_gdiplus", "text"),
+    ("text_gdiplus_v2", "text"),
+    ("text_gdiplus_v3", "text"),
+    ("text_ft2_source", "text"),
+    ("text_ft2_source_v2", "text"),
+    ("text", "text"),
+    ("browser", "browser"),
     ("rist_stream", "rist"),
     ("srt_stream", "srt"),
     ("color_source", "color"),
@@ -150,9 +158,9 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
     ("network_stream", "network_stream"),
     ("vlc_source", "network_stream"),
     ("net_stream", "network_stream"),
+    ("whep_stream", "whep_stream"),
     ("browser_source", "browser"),
     ("linuxbrowser-source", "browser"),
-    ("browser", "browser"),
     ("web_page", "web_page"),
     ("web-page", "web_page"),
     ("scene", "scene"),
@@ -161,19 +169,22 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 13] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 16] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
+    ("game_capture", "game_capture"),
     ("camera", "video_capture_device"),
     ("microphone", "audio_input_capture"),
     ("media", "ffmpeg_source"),
     ("image", "image_source"),
+    ("text", "text_gdiplus_v3"),
+    ("browser", "browser_source"),
     ("rist", "rist_stream"),
     ("color", "color_source"),
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),
     ("network_stream", "network_stream"),
-    ("browser", "browser_source"),
+    ("whep_stream", "whep_stream"),
     ("web_page", "browser_source"),
 ];
 

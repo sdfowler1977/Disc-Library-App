@@ -565,6 +565,103 @@ pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>>
     Ok(out)
 }
 
+/// Encodes 16-bit RGB or straight-alpha RGBA samples directly into a
+/// standards-compliant 16-bit PNG (`bit_depth = 16`, `color_type = 2` or `6`),
+/// preserving optional `cICP` primaries/transfer metadata and reserving working
+/// buffers under the active system memory policy before allocation.
+pub(super) fn encode_samples16_png_direct(
+    w: u32,
+    h: u32,
+    sample_at: impl Fn(usize) -> [u16; 4],
+    include_alpha: bool,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
+    let width = w as usize;
+    let height = h as usize;
+    let count = width
+        .checked_mul(height)
+        .ok_or("PNG picture dimensions overflow")?;
+    if count == 0 {
+        return Err("PNG 16-bit picture geometry is empty".into());
+    }
+    let bpp = if include_alpha { 8usize } else { 6usize };
+    let row_bytes = width
+        .checked_mul(bpp)
+        .and_then(|n| n.checked_add(1))
+        .ok_or("PNG row size overflows")?;
+    let raw_len = row_bytes
+        .checked_mul(height)
+        .ok_or("PNG image size overflows")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    // Account for filtered scanlines, compressor output, and the fixed-code
+    // dictionary before allocating any encoder memory.
+    let needed = u64::try_from(raw_len)
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(super::PNG_WORKSPACE))
+        .ok_or("PNG encoder memory accounting overflow")?;
+    let _lease = crate::memory_budget::reserve_dispatch(&policy, needed, None).map_err(|err| {
+        format!(
+            "PNG encoder requires {needed} bytes under the {} memory policy: {err}",
+            policy.mode.label()
+        )
+    })?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_len)
+        .map_err(|e| format!("Could not allocate PNG scanlines: {e}"))?;
+    for y in 0..height {
+        raw.push(1);
+        let row_start = y * width;
+        let mut prev = [0u8; 8];
+        for x in 0..width {
+            let [r, g, b, a] = sample_at(row_start + x);
+            let mut cur = [0u8; 8];
+            cur[0..2].copy_from_slice(&r.to_be_bytes());
+            cur[2..4].copy_from_slice(&g.to_be_bytes());
+            cur[4..6].copy_from_slice(&b.to_be_bytes());
+            if include_alpha {
+                cur[6..8].copy_from_slice(&a.to_be_bytes());
+            }
+            for byte in 0..bpp {
+                raw.push(cur[byte].wrapping_sub(prev[byte]));
+            }
+            prev = cur;
+        }
+    }
+    let compressed = zlib_compress_fixed(&raw);
+    drop(raw);
+    let extra = if primaries.is_some() || transfer.is_some() {
+        80
+    } else {
+        64
+    };
+    let out_len = compressed
+        .len()
+        .checked_add(extra)
+        .ok_or("PNG output size overflows")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|e| format!("Could not allocate PNG output buffer: {e}"))?;
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 16;
+    ihdr[9] = if include_alpha { 6 } else { 2 };
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    if primaries.is_some() || transfer.is_some() {
+        let p = u8::try_from(primaries.unwrap_or(2))
+            .map_err(|_| "PNG cICP primaries exceed byte range")?;
+        let t = u8::try_from(transfer.unwrap_or(2))
+            .map_err(|_| "PNG cICP transfer exceed byte range")?;
+        png_chunk(&mut out, b"cICP", &[p, t, 0, 1]);
+    }
+    png_chunk(&mut out, b"IDAT", &compressed);
+    png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 struct DeflateBitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,

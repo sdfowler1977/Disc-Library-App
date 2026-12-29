@@ -778,7 +778,7 @@ impl Delivery {
                 }
                 let mut file = std::fs::File::open(&source)
                     .map_err(|e| format!("Cannot read the source: {e}"))?;
-                analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
+                crate::media_pipeline::video_track::stream_ordered_platform_video_frames(&mut file, video, |_, frame| {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
@@ -1233,7 +1233,7 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
             let Ok(mut file) = std::fs::File::open(source) else {
                 return None;
             };
-            let _ = analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
+            let _ = crate::media_pipeline::video_track::stream_ordered_platform_video_frames(&mut file, video, |_, frame| {
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
@@ -1354,7 +1354,7 @@ fn measure_delivery(
 ) -> R<QualityGuardReport> {
     let reference = source_pictures(source, kind, MEASURED_PICTURES)
         .ok_or("The delivery cannot be measured: the source carries no pictures")?;
-    let delivered = analysis::decode_video(output)?;
+    let delivered = crate::media_pipeline::video_track::decode_video(output)?;
     let width = delivered.width;
     let height = delivered.height;
     let count = reference.len().min(delivered.frames.len());
