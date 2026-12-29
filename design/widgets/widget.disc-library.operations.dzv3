@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:cef450678ebfe446cb6a2b211a82ce835f5e76db511408c7c5273d4d87da9031",
+  "content_digest": "sha256:a356b4d19f5b2bf83153a01e2a80bdb9379184d12258b665c8da34b496a3a982",
   "controls": {
     "watch_state": {
       "label": "Continue Watching",
@@ -197,6 +197,27 @@
         "enabled:bool",
         "invert:bool",
         "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "halftone_print": {
+      "label": "Halftone print",
+      "fields": [
+        "source:path",
+        "output:path",
+        "cell_size:uint",
+        "angle:float",
+        "angle_step:float",
+        "shape:choice:circle|square|diamond|line|cross",
+        "mode:choice:monochrome|cmyk",
+        "dither:choice:none|ordered|error_diffusion",
+        "dither_strength:float",
+        "intensity:float",
+        "ink:text",
+        "paper:text",
+        "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
       ]
     },
@@ -613,6 +634,39 @@
         "overwrite:bool",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "psd_sequence": {
+      "label": "Layered document sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "compression:choice:raw|rle|zip|zip_prediction",
+        "color_mode:choice:bitmap|grayscale|indexed|rgb|cmyk|multichannel|duotone|lab",
+        "alpha:choice:source|opaque",
+        "bit_depth:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "queue_depth:uint",
+        "yolo:bool",
+        "codec:choice:lossless|h264",
+        "bitrate_kbps:uint"
       ]
     },
     "keyframe_motion": {
