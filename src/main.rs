@@ -160,6 +160,7 @@ mod playback;
 mod png_sequence;
 mod projector_feed;
 mod projector_window;
+mod psd_sequence;
 mod qoi_sequence;
 mod quality;
 mod radio_subscriptions;

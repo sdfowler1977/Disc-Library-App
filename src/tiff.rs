@@ -20,7 +20,7 @@
 
 mod compress;
 
-pub use compress::{adler32, lzw_encode, packbits_encode, zlib_encode};
+pub use compress::{adler32, lzw_encode, packbits_encode, zlib_encode, zlib_inflate};
 
 use crate::memory_budget::{reserve_host_memory, shared_mode, HostMemoryLease};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

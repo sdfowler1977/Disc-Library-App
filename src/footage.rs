@@ -4955,6 +4955,27 @@ impl MovieSink {
         })
     }
 
+    pub fn push_rgb24(&mut self, rgb: &[u8]) -> Result<(), String> {
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("Picture dimensions overflow")?;
+        let expected = pixels.checked_mul(3).ok_or("Picture dimensions overflow")?;
+        if rgb.len() != expected {
+            return Err("A picture has invalid RGB24 length".into());
+        }
+        let (y, u, v) = color::rgb24_to_yuv420p(rgb, self.width, self.height)?;
+        let pts = (u128::from(self.frame_index) * 1_000_000 * u128::from(self.fps.1)
+            / u128::from(self.fps.0)) as u64;
+        let (sample, _) =
+            self.encoder
+                .encode_yuv420p(&self.topology, &y, &u, &v, pts, self.frame_index == 0);
+        self.writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        self.frame_index += 1;
+        Ok(())
+    }
+
     pub fn push_bgra(&mut self, frame: &[u8]) -> Result<(), String> {
         let pixels = self
             .width
@@ -4967,16 +4988,7 @@ impl MovieSink {
         for pixel in frame.chunks_exact(4) {
             rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
         }
-        let (y, u, v) = color::rgb24_to_yuv420p(&rgb, self.width, self.height)?;
-        let pts = (u128::from(self.frame_index) * 1_000_000 * u128::from(self.fps.1)
-            / u128::from(self.fps.0)) as u64;
-        let (sample, _) =
-            self.encoder
-                .encode_yuv420p(&self.topology, &y, &u, &v, pts, self.frame_index == 0);
-        self.writer
-            .write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-        self.frame_index += 1;
-        Ok(())
+        self.push_rgb24(&rgb)
     }
 
     pub fn push_audio(&mut self, samples: &[f32]) -> Result<(), String> {
