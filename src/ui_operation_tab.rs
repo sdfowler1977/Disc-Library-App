@@ -21892,6 +21892,7 @@ mod operation_tests {
     #[test]
     fn preview_exact_stepping_at_high_fps_and_runtime_configurable_cache_and_radio_settings() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("preview-high-fps-cache");
         let prev_budget = crate::memory_budget::shared_config();
         crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
@@ -23086,6 +23087,7 @@ mod operation_tests {
     #[test]
     fn memory_budget_and_network_delivery_ui_layout_and_readable_results() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("budget-delivery-ui");
         let saved = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);
@@ -23578,6 +23580,7 @@ mod operation_tests {
     #[test]
     fn yolo_mode_segmented_controls_and_readable_results_across_operations_and_settings_ui() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         crate::overrides::clear_cli_overrides();
         let data = crate::overrides::TestDataDir::new("yolo-ui-segmented");
         let saved = crate::memory_budget::shared_config();
@@ -23743,6 +23746,7 @@ mod operation_tests {
     #[test]
     fn operations_gui_displays_error_on_invalid_memory_budget_numeric_input() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         crate::overrides::clear_cli_overrides();
         let _data = crate::overrides::TestDataDir::new("yolo-ui-invalid-numeric");
         let saved = crate::memory_budget::shared_config();
