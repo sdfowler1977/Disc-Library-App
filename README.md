@@ -47,6 +47,34 @@ means desktop submission failed. Neither changes the saved job result.
 **Clear** requires confirmation and leaves queue status, eject settings and
 media files intact.
 
+## Continue Watching
+
+Open **Library catalog → Continue Watching** or choose **Continue Watching**
+in Operations. **Library** shows catalog files, including unwatched titles. You
+can also open a video directly with **Play / resume**. For a disc, enter the
+path and title number.
+
+Playback remembers the last displayed position anonymously on this device
+without storing viewer names or user profiles. **Replay** starts over.
+Completed items stay in **History**. Marking an item unwatched clears its
+resume point, and **Clear saved** removes one item or clears all saved resume
+entries. Resume state lives in the local application data folder and leaves
+media files unchanged.
+
+```sh
+disc-library --watch-state update '{"source":"movies/Trip.mp4","position_ms":12500}'
+disc-library --watch-state continue
+disc-library --watch-state resume '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{}'
+disc-library --settings-set watch_state.threshold_percent=92.5
+```
+
+Settings also offers `watch_state.auto_resume` for ordinary file playback and
+`watch_state.checkpoint_ms` for the save interval. The defaults are automatic
+resume on, 90 percent watched and a five-second interval. Zero milliseconds
+saves each displayed frame. Explicit Resume works with automatic resume off.
+
 ## Remove commercial breaks or mark chapters
 
 Choose **Operations → Ad breaks & chapters**. In Standard, choose a finished recording and run **Auto cut**. The app saves a separate `name.clean.ext` and an adjacent `.chapters.json` file. Existing files are never overwritten. Enable `capture.clean_copy` to request the same edit when a Studio capture stops. This is independent of live recording pause.

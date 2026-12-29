@@ -76,7 +76,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     rgba: Vec<u8>,
     _preview_lease: Option<L>,
 }
-type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -96,22 +96,22 @@ fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame
     }
     Ok(MenuFrame { width: frame.width, height: frame.height, rgba, _preview_lease: Some(lease) })
 }
-fn halftone_frame_for_canvas(
-    preview: crate::halftone_print::Preview,
-) -> Result<HalftoneFrame, String> {
-    let count = preview
-        .width
-        .checked_mul(preview.height)
-        .ok_or("Preview geometry overflow")?;
+fn paint_frame_for_canvas(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    lease: crate::memory_budget::DispatchLease,
+) -> Result<PaintFrame, String> {
+    let count = width.checked_mul(height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
-    if preview.rgba.len() != bytes {
+    if rgba.len() != bytes {
         return Err("Preview plane geometry mismatch".into());
     }
     Ok(MenuFrame {
-        width: preview.width,
-        height: preview.height,
-        rgba: preview.rgba,
-        _preview_lease: Some(preview._lease),
+        width,
+        height,
+        rgba,
+        _preview_lease: Some(lease),
     })
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
@@ -6933,6 +6933,65 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a watercolour receipt is read as.
+fn format_watercolor_effect_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("watercolor_effect") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let wash = report["wash_strength"].as_f64().unwrap_or(0.0);
+    let edge = report["edge_intensity"].as_f64().unwrap_or(0.0);
+    let detail = report["palette_detail"].as_u64().unwrap_or(0);
+    let colours = report["palette_colours"].as_u64().unwrap_or(0);
+    let texture = report["paper_texture"].as_f64().unwrap_or(0.0);
+    let paper_color = report["paper_color"].as_str().unwrap_or("");
+    let paper_mean = report["paper_mean"].as_f64().unwrap_or(0.0);
+    let blend = report["blend"].as_f64().unwrap_or(0.0);
+    let smooth = report["temporal_smooth"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Watercolour painting  ·  wash {wash:.2}  ·  edges {edge:.2}  ·  blend {blend:.2}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Palette  ·  detail {detail}  ·  {colours} colours held"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Paper  ·  texture {texture:.2}  ·  grain {paper_mean:.3}  ·  {paper_color}"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Temporal smoothing  ·  {smooth:.2}"),
+    );
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let frames = report["frames"].as_u64().unwrap_or(0);
+    let edge_pixels = report["edge_pixels"].as_u64().unwrap_or(0);
+    let coverage = report["edge_coverage"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Pigment edges  ·  {edge_pixels} of {pixels} pixels  ·  {:.1}%",
+            coverage * 100.0
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Workers  ·  {workers}  ·  {elapsed} ms  ·  {frames} frames painted"),
+    );
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10378,6 +10437,33 @@ fn operation_result_lines(
             }
             return Some((lines, "Details"));
         }
+        if kind == "frame_interpolation" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(detail) = resp["execution"]["frame_interpolation"].as_object() {
+                if let Some(source_frames) = detail["source_frames"].as_u64() {
+                    let generated = detail["generated_frames"].as_u64().unwrap_or_default();
+                    lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
+                }
+                let numerator = detail["target_fps_num"].as_u64().unwrap_or_default();
+                let denominator = detail["target_fps_den"].as_u64().unwrap_or(1).max(1);
+                if numerator > 0 {
+                    lines.push(format!("Target rate   {numerator} / {denominator} fps"));
+                }
+                if let Some(threshold) = detail["scene_cut_threshold"].as_f64() {
+                    lines.push(format!("Scene cut threshold   {threshold:.2}"));
+                }
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64() {
+                lines.push(format!("{frames} audio frames   ·   audio kept in sync"));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
             if !lines.is_empty() {
@@ -10801,6 +10887,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "watercolor_effect" {
+            let lines = format_watercolor_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Painting"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -11109,6 +11201,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11661,12 +11754,12 @@ struct OperationPanel {
     color_preview_key: String,
     color_preview_pending: String,
     color_preview_error: String,
-    halftone_frame: Option<HalftoneFrame>,
-    halftone_view: bool,
-    halftone_preview_rx: Option<Receiver<Result<HalftoneFrame, String>>>,
-    halftone_preview_key: String,
-    halftone_preview_pending: String,
-    halftone_preview_error: String,
+    paint_frame: Option<PaintFrame>,
+    paint_view: bool,
+    paint_preview_rx: Option<Receiver<Result<PaintFrame, String>>>,
+    paint_preview_key: String,
+    paint_preview_pending: String,
+    paint_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11766,12 +11859,12 @@ impl Default for OperationPanel {
             color_preview_key: String::new(),
             color_preview_pending: String::new(),
             color_preview_error: String::new(),
-            halftone_frame: None,
-            halftone_view: false,
-            halftone_preview_rx: None,
-            halftone_preview_key: String::new(),
-            halftone_preview_pending: String::new(),
-            halftone_preview_error: String::new(),
+            paint_frame: None,
+            paint_view: false,
+            paint_preview_rx: None,
+            paint_preview_key: String::new(),
+            paint_preview_pending: String::new(),
+            paint_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -11798,7 +11891,17 @@ impl OperationPanel {
                 "bus_timeout_ms" => self.action == "configure" && cfg!(target_os = "linux"),
                 _ => self.action == "configure",
             });
-        } else if self.kind == "ad_breaks" {
+            return fields;
+        }
+        if self.kind == "watch_state" {
+            fields.retain(|field| match self.action {
+                "continue" | "history" | "library" => false,
+                "update" => true,
+                _ => matches!(*field, "source:path" | "title:uint"),
+            });
+            return fields;
+        }
+        if self.kind == "ad_breaks" {
             fields.retain(|f| match f.split(':').next().unwrap_or_default() {
                 "source" => true,
                 "output" => self.action != "analyze",
@@ -13026,6 +13129,7 @@ impl OperationPanel {
                 | "render_queue"
                 | "dvd_nav"
                 | "dvd_remote"
+                | "watch_state"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -13280,7 +13384,9 @@ impl OperationPanel {
                             options.split('|').collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    if self.kind == "per_app_audio" && key == "bit_depth" {
+                    if matches!(self.kind, "per_app_audio" | "jpeg_xl_sequence_export")
+                        && key == "bit_depth"
+                    {
                         OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
                     } else {
                         OperationValue::String(raw.to_owned())
@@ -14066,6 +14172,9 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "frame_interpolation" {
+            crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -14345,6 +14454,9 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if let Some(command) = key.strip_prefix("op:watch:") {
+            return self.watch_row(command);
+        }
         if key == "op:ab:close" {
             self.operation.ab_open = false;
             self.operation.ab_pair = None;
@@ -14434,9 +14546,9 @@ impl App {
             self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
         }
-        if key == "op:halftone-close" || key == "op:halftone-view" {
-            self.operation.halftone_view =
-                key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+        if key == "op:paint-close" || key == "op:paint-view" {
+            self.operation.paint_view =
+                key == "op:paint-view" && self.operation.paint_frame.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -14898,7 +15010,10 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "transport_srt" {
+            self.operation.action = if value == "watch_state" {
+                self.operation.source.clear();
+                "continue"
+            } else if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
             } else if value == "ad_breaks" {
@@ -15049,6 +15164,28 @@ impl App {
                     let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
                     self.operation.bool_defaults.insert(name.into(), enabled);
                 }
+            }
+            if value == "jpeg_xl_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                self.operation.workers.clear();
+                self.operation.bool_defaults.insert(
+                    "progressive".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.progressive")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "overwrite".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.overwrite")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "yolo".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.yolo")
+                        .unwrap_or(false),
+                );
             }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
@@ -16043,6 +16180,9 @@ impl App {
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
+            if value == "watch_state" {
+                self.refresh_watch_list()?;
+            }
             return Ok(());
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
@@ -16340,6 +16480,11 @@ impl App {
             self.operation.action_explicit = true;
             if self.operation.kind == "job_notifications" && value == "history" {
                 return self.operation_action_inner("op:execute");
+            }
+            if self.operation.kind == "watch_state" {
+                self.operation.result.clear();
+                self.operation.last_response = None;
+                self.refresh_watch_list()?;
             }
             return Ok(());
         }
@@ -17186,7 +17331,7 @@ impl App {
             self.operation.color_frames = None;
             self.operation.color_view = false;
         }
-        if let Some(rx) = &self.operation.halftone_preview_rx {
+        if let Some(rx) = &self.operation.paint_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -17195,26 +17340,30 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = completed {
-                self.operation.halftone_preview_rx = None;
-                if self.operation.halftone_preview_key == self.operation.halftone_preview_pending {
+                self.operation.paint_preview_rx = None;
+                if self.operation.paint_preview_key == self.operation.paint_preview_pending {
                     match result {
                         Ok(frame) => {
-                            self.operation.halftone_frame = Some(frame);
-                            self.operation.halftone_preview_error.clear();
+                            self.operation.paint_frame = Some(frame);
+                            self.operation.paint_preview_error.clear();
                         }
                         Err(error) => {
-                            self.operation.halftone_frame = None;
-                            self.operation.halftone_preview_error = error;
+                            self.operation.paint_frame = None;
+                            self.operation.paint_preview_error = error;
                         }
                     }
                 } else {
-                    self.operation.halftone_preview_key.clear();
+                    self.operation.paint_preview_key.clear();
                 }
             }
         }
-        // The screen is previewed as the panel changes, so the picture the
+        // The painting is previewed as the panel changes, so the picture the
         // operation would write is on show before the operation runs.
-        let request = (self.operation.kind == "halftone_print")
+        let painted = matches!(
+            self.operation.kind,
+            "halftone_print" | "watercolor_effect"
+        );
+        let request = painted
             .then(|| self.operation.payload().ok())
             .flatten()
             .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
@@ -17224,32 +17373,51 @@ impl App {
                 object.remove("output");
             }
             let key = value.to_string();
-            if key != self.operation.halftone_preview_pending {
-                self.operation.halftone_frame = None;
-                self.operation.halftone_view = false;
-                self.operation.halftone_preview_error.clear();
-                self.operation.halftone_preview_pending = key.clone();
+            if key != self.operation.paint_preview_pending {
+                self.operation.paint_frame = None;
+                self.operation.paint_view = false;
+                self.operation.paint_preview_error.clear();
+                self.operation.paint_preview_pending = key.clone();
             }
-            if self.operation.halftone_preview_rx.is_none()
-                && key != self.operation.halftone_preview_key
+            if self.operation.paint_preview_rx.is_none()
+                && key != self.operation.paint_preview_key
             {
-                self.operation.halftone_preview_key = key;
+                self.operation.paint_preview_key = key;
+                let kind = self.operation.kind;
                 let (tx, rx) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
-                    let result = crate::engine_cli::halftone_preview(&value)
-                        .and_then(|preview| halftone_frame_for_canvas(preview));
+                    let result = match kind {
+                        "watercolor_effect" => {
+                            crate::engine_cli::watercolor_preview(&value).and_then(|preview| {
+                                paint_frame_for_canvas(
+                                    preview.width,
+                                    preview.height,
+                                    preview.rgba,
+                                    preview._lease,
+                                )
+                            })
+                        }
+                        _ => crate::engine_cli::halftone_preview(&value).and_then(|preview| {
+                            paint_frame_for_canvas(
+                                preview.width,
+                                preview.height,
+                                preview.rgba,
+                                preview._lease,
+                            )
+                        }),
+                    };
                     let _ = tx.send(result);
                 }) {
-                    Ok(_) => self.operation.halftone_preview_rx = Some(rx),
-                    Err(e) => self.operation.halftone_preview_error = e.to_string(),
+                    Ok(_) => self.operation.paint_preview_rx = Some(rx),
+                    Err(e) => self.operation.paint_preview_error = e.to_string(),
                 }
             }
         } else {
-            self.operation.halftone_preview_pending.clear();
-            self.operation.halftone_preview_key.clear();
-            self.operation.halftone_preview_error.clear();
-            self.operation.halftone_frame = None;
-            self.operation.halftone_view = false;
+            self.operation.paint_preview_pending.clear();
+            self.operation.paint_preview_key.clear();
+            self.operation.paint_preview_error.clear();
+            self.operation.paint_frame = None;
+            self.operation.paint_view = false;
         }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
@@ -17329,7 +17497,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "dvd_remote" {
+                        if self.operation.kind == "watch_state" {
+                            watch_summary(&v)
+                        } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
                                 self.operation.remote_repeat_ms = delay;
                             }
@@ -17385,6 +17555,14 @@ impl App {
                 if self.operation.kind == "job_notifications" && self.operation.action == "configure"
                     && self.operation.last_response.is_some() {
                     let _ = self.reload_studio_settings_from_disk();
+                }
+                if self.operation.kind == "watch_state" {
+                    if let Err(e) = self.watch_completed() {
+                        self.operation.result = format!("Error: {e}");
+                    }
+                    if self.page == Page::Preview {
+                        return;
+                    }
                 }
                 if self.operation.kind == "scene_collections" {
                     let _ = self.mcp.studio_reload_scenes();
@@ -17658,11 +17836,21 @@ impl App {
                 return;
             }
         }
-        if self.operation.halftone_view && self.operation.kind == "halftone_print" {
-            if let Some(frame) = &self.operation.halftone_frame {
-                c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
+        if self.operation.paint_view
+            && matches!(
+                self.operation.kind,
+                "halftone_print" | "watercolor_effect"
+            )
+        {
+            if let Some(frame) = &self.operation.paint_frame {
+                let title = if self.operation.kind == "watercolor_effect" {
+                    "Watercolour painting"
+                } else {
+                    "Halftone screen"
+                };
+                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
-                self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:paint-close", "Back", 0);
                 return;
             }
         }
@@ -17992,6 +18180,10 @@ impl App {
             ("job_notifications", "configure") => "Quiet hours use local time. Matching times mute the whole day. History stays available.",
             ("job_notifications", "clear") => "Only notification history will be cleared. Queue entries and media files stay in place.",
             ("job_notifications", _) => "Local disc and conversion results. Refresh to see recent jobs or choose Settings to change alerts.",
+            ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
+            ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
+            ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
+            ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
@@ -18069,6 +18261,10 @@ impl App {
             "›",
             0,
         );
+        if self.operation.kind == "watch_state" {
+            self.draw_watch(c, x + 24, width - 48, h - 50);
+            return;
+        }
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
@@ -19333,12 +19529,17 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
-        } else if self.operation.kind == "halftone_print" {
-            let label = if self.operation.halftone_preview_rx.is_some() { "Updating preview…" }
-                else if self.operation.halftone_frame.is_some() { "View screen" }
+        } else if matches!(
+            self.operation.kind,
+            "halftone_print" | "watercolor_effect"
+        ) {
+            let label = if self.operation.paint_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.paint_frame.is_some() {
+                    if self.operation.kind == "watercolor_effect" { "View painting" } else { "View screen" }
+                }
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
-                if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+                if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -19614,8 +19815,10 @@ impl App {
             if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
             }
-            if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
-                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            if matches!(self.operation.kind, "halftone_print" | "watercolor_effect")
+                && !self.operation.paint_preview_error.is_empty()
+            {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -23828,6 +24031,133 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn frame_interpolation_ui_unifies_crf_and_audio_bit_depth_validation() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("frame-interp-ui-validation");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Settings UI accepts valid CRF (0..=51) and audio_bit_depth (auto/0/16/24).
+        for action in [
+            "cfg:set:frame_interpolation.crf:0",
+            "cfg:set:frame_interpolation.crf:20.5",
+            "cfg:set:frame_interpolation.crf:51",
+            "cfg:inc:frame_interpolation.crf",
+            "cfg:set:frame_interpolation.audio_bit_depth:auto",
+            "cfg:set:frame_interpolation.audio_bit_depth:0",
+            "cfg:set:frame_interpolation.audio_bit_depth:16",
+            "cfg:set:frame_interpolation.audio_bit_depth:24",
+            "cfg:cycle:frame_interpolation.audio_bit_depth",
+        ] {
+            app.action(action).unwrap();
+        }
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert_eq!(
+            app.studio_settings.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            "auto"
+        );
+
+        // Settings UI rejects out-of-range CRF and unsupported audio_bit_depth without persisting.
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for bad in [
+            "cfg:set:frame_interpolation.crf:52",
+            "cfg:set:frame_interpolation.crf:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:8",
+            "cfg:set:frame_interpolation.audio_bit_depth:32",
+            "cfg:set:frame_interpolation.audio_bit_depth:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:bogus",
+            r#"cfg:set:frame_interpolation:{"crf":52}"#,
+            r#"cfg:set:frame_interpolation:{"audio_bit_depth":8}"#,
+        ] {
+            assert!(app.action(bad).is_err(), "{bad} must fail");
+            assert_eq!(fs::read(&settings).unwrap(), saved, "{bad} mutated studio.json");
+        }
+
+        // Operations panel exposes audio_bit_depth as a choice control (auto/0/16/24)
+        // rather than an unrestricted integer field, and enforces CRF 0..=51 on payload build.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:frame_interpolation").unwrap();
+        let mut found_depth_choice_btn = false;
+        let mut found_depth_uint_field = false;
+        let mut found_crf_field = false;
+        for page in 0..4 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            if app.hits.iter().any(|h| h.action == "op:field:crf") {
+                found_crf_field = true;
+            }
+            if app.hits.iter().any(|h| h.action == "op:field:audio_bit_depth") {
+                found_depth_uint_field = true;
+            }
+            if app
+                .hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:audio_bit_depth:"))
+            {
+                found_depth_choice_btn = true;
+            }
+        }
+        assert!(found_crf_field, "frame_interpolation UI must expose crf field");
+        assert!(
+            found_depth_choice_btn,
+            "frame_interpolation UI must expose audio_bit_depth choice control"
+        );
+        assert!(
+            !found_depth_uint_field,
+            "frame_interpolation UI must not expose unrestricted uint input for audio_bit_depth"
+        );
+
+        for choice in ["auto", "0", "16", "24"] {
+            app.action(&format!("op:choice:audio_bit_depth:{choice}")).unwrap();
+        }
+        assert!(app.action("op:choice:audio_bit_depth:8").is_err());
+        assert!(app.action("op:choice:audio_bit_depth:32").is_err());
+
+        app.action("op:choice:audio_bit_depth:16").unwrap();
+        app.action("op:field:crf").unwrap();
+        app.input("22.5");
+        let valid_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(valid_payload["crf"], 22.5);
+        assert_eq!(valid_payload["audio_bit_depth"], "16");
+
+        app.operation.fields.insert("crf".into(), "52".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
+
+        app.operation.fields.insert("crf".into(), "-1".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
+    }
+
+    #[test]
+    fn frame_interpolation_settings_ui_preserves_min_int_and_bounded_float_rules() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("min-int-and-bounded-float-ui");
+        let mut app = App::new(start(true));
+
+        // Rule::MinInt setting accepts floor and uncapped large values, clamps dec at floor,
+        // and rejects values below floor.
+        app.action("cfg:set:ad_breaks.repeat_ms:500").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:dec:ad_breaks.repeat_ms").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:set:ad_breaks.repeat_ms:600000").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 600_000);
+        assert!(app.action("cfg:set:ad_breaks.repeat_ms:499").is_err());
+
+        // Rule::BoundedFloat setting stays clamped at both ends and rejects out-of-range edits.
+        app.action("cfg:set:frame_interpolation.crf:0").unwrap();
+        app.action("cfg:dec:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 0.0);
+        app.action("cfg:set:frame_interpolation.crf:51").unwrap();
+        app.action("cfg:inc:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert!(app.action("cfg:set:frame_interpolation.crf:52").is_err());
     }
 
     #[test]
@@ -31568,7 +31898,8 @@ mod operation_tests {
         policy.ceiling = Ceiling::Bytes(4 * PIXELS);
         assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
-        let frame = halftone_frame_for_canvas(preview).unwrap();
+        let frame =
+            paint_frame_for_canvas(preview.width, preview.height, preview.rgba, preview._lease).unwrap();
         assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
         assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
@@ -31653,16 +31984,16 @@ mod operation_tests {
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while app.operation.halftone_frame.is_none() && std::time::Instant::now() < deadline {
+        while app.operation.paint_frame.is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
             app.draw(&mut canvas);
         }
         let (frame_width, frame_height, frame_rgba) = {
             let frame = app
                 .operation
-                .halftone_frame
+                .paint_frame
                 .as_ref()
-                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.halftone_preview_error));
+                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.paint_preview_error));
             (frame.width, frame.height, frame.rgba.clone())
         };
         assert_eq!((frame_width, frame_height), (8, 8));
@@ -31698,18 +32029,18 @@ mod operation_tests {
         );
 
         // The screen view opens over the panel and closes again.
-        app.action("op:halftone-view").unwrap();
+        app.action("op:paint-view").unwrap();
         app.draw(&mut canvas);
         if let Ok(path) = std::env::var("DISC_HALFTONE_PREVIEW_SNAPSHOT") {
             canvas.save_snapshot(&path, "Halftone screen");
         }
         assert!(
-            app.hits.iter().any(|hit| hit.action == "op:halftone-close"),
+            app.hits.iter().any(|hit| hit.action == "op:paint-close"),
             "the screen view does not close"
         );
-        app.action("op:halftone-close").unwrap();
+        app.action("op:paint-close").unwrap();
         app.draw(&mut canvas);
-        assert!(!app.operation.halftone_view);
+        assert!(!app.operation.paint_view);
 
         // The operation writes the screen the preview showed.
         app.action("op:field:output").unwrap();
@@ -31737,6 +32068,139 @@ mod operation_tests {
         .expect("the halftone receipt formats readable lines");
         assert!(lines[0].starts_with("Halftone"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_watercolour_panel_previews_the_painting_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watercolour-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("painted.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            let (r, g, b) = if index % 2 == 0 {
+                (40u8, 90, 160)
+            } else {
+                (210, 150, 60)
+            };
+            ppm.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:watercolor_effect").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the painting, over the
+        // pages of fields it spreads them across.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:wash_strength",
+            "op:field:edge_intensity",
+            "op:field:palette_detail",
+            "op:field:paper_texture",
+            "op:field:blend",
+            "op:field:paper_color",
+            "op:field:temporal_smooth",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+
+        // A source puts the live preview on show before the operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.paint_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app
+                .operation
+                .paint_frame
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!("the preview failed: {}", app.operation.paint_preview_error)
+                });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        assert!(
+            frame_rgba.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            "the preview must be opaque"
+        );
+        // The preview carries a painting of the picture, not the picture
+        // itself: the washes have moved the colours off the flat.
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] != 40),
+            "the preview carries no wash"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[2] != 160),
+            "the preview carries no wash"
+        );
+
+        // The painting view opens over the panel and closes again.
+        app.action("op:paint-view").unwrap();
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_WATERCOLOUR_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Watercolour painting");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:paint-close"),
+            "the painting view does not close"
+        );
+        app.action("op:paint-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.paint_view);
+
+        // The operation writes the painting the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "the painting did not finish");
+        assert!(output.is_file(), "the painting wrote no picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n8 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "watercolor_effect",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the watercolour receipt formats readable lines");
+        assert!(lines[0].starts_with("Watercolour"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Palette")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Paper")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
@@ -35492,6 +35956,321 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg_xl_sequence_export_gui_wires_workers_yolo_and_rejects_path_traversal() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui");
+        let source = data.path.join("jxl-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(257).wrapping_add(frame * 1000);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x5555).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(77)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the JPEG XL sequence export panel exposes source"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the JPEG XL sequence export panel exposes bit_depth choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:encoding_mode:")),
+            "the JPEG XL sequence export panel exposes encoding_mode choice on page 1"
+        );
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:progressive"),
+            "the JPEG XL sequence export panel exposes progressive toggle on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:max_icc_profile_bytes"),
+            "the JPEG XL sequence export panel exposes max_icc_profile_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:memory_budget_bytes"),
+            "the JPEG XL sequence export panel exposes memory_budget_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:accelerator:")),
+            "the JPEG XL sequence export panel exposes accelerator choice on page 2"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let escaped_parent = data.path.join("escape-check");
+        std::fs::create_dir_all(&escaped_parent).unwrap();
+        let output = escaped_parent.join("out");
+
+        // Reject path traversal through the GUI without writing outside output.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("../escaped_%04d");
+        let bad_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &bad_payload)
+            .expect_err("GUI must reject path traversal in name");
+        assert!(
+            err.contains("jpeg_xl_sequence_export"),
+            "refusal must be scoped to jpeg_xl_sequence_export: {err}"
+        );
+        assert!(
+            !escaped_parent.join("escaped_0000.jxl").exists(),
+            "refused path traversal must not write outside the output directory"
+        );
+        assert!(
+            !output.exists(),
+            "refused path traversal must not create the output directory"
+        );
+
+        // Configure valid Unicode name, color_profile, workers, and YOLO toggle through GUI actions and execute.
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("café_%04d");
+        app.action("op:choice:color_profile:bt2020_pq").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:toggle:yolo").unwrap();
+        assert!(app.operation.effective_bool("yolo"));
+        assert_eq!(app.operation.field("workers"), "3");
+        let good_payload = app.operation.payload().unwrap();
+        let good_json: serde_json::Value = serde_json::from_str(&good_payload).unwrap();
+        assert_eq!(good_json["name"], serde_json::json!("café_%04d"));
+        assert_eq!(good_json["color_profile"], serde_json::json!("bt2020_pq"));
+        assert_eq!(good_json["workers"], serde_json::json!(3));
+        assert_eq!(good_json["yolo"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &good_payload)
+            .expect("GUI JPEG XL export succeeds with valid fields");
+        assert_eq!(receipt["frame_count"], 4);
+        assert_eq!(receipt["requested_workers"], 3);
+        assert_eq!(receipt["workers"], 3);
+        assert_eq!(receipt["yolo"], true);
+        assert_eq!(receipt["color_profile"], "bt2020_pq");
+        assert_eq!(receipt["hdr"], true);
+        assert_eq!(receipt["intensity_target"], 10000.0);
+        for idx in 0..4 {
+            assert!(
+                output.join(format!("café_{idx:04}.jxl")).is_file(),
+                "GUI export must write café_{idx:04}.jxl inside output without mojibake"
+            );
+        }
+
+        // Verify VarDCT, progressive, runtime-configurable max_icc_profile_bytes,
+        // read_cache_frames, and accelerator controls wire end to end through the GUI.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:read_cache_frames"),
+            "the JPEG XL sequence export panel exposes read_cache_frames on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let vardct_output = escaped_parent.join("out-vardct");
+        app.operation.field_mut("output").unwrap().clear();
+        app.action("op:field:output").unwrap();
+        app.input(vardct_output.to_str().unwrap());
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("prog_%04d");
+        app.action("op:choice:encoding_mode:vardct").unwrap();
+        app.action("op:toggle:progressive").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("90");
+        app.action("op:field:max_icc_profile_bytes").unwrap();
+        app.input("0");
+        app.action("op:field:read_cache_frames").unwrap();
+        app.input("6");
+        app.action("op:choice:accelerator:simd").unwrap();
+        let vardct_payload = app.operation.payload().unwrap();
+        let vardct_json: serde_json::Value = serde_json::from_str(&vardct_payload).unwrap();
+        assert_eq!(vardct_json["encoding_mode"], serde_json::json!("vardct"));
+        assert_eq!(vardct_json["progressive"], serde_json::json!(true));
+        assert_eq!(vardct_json["max_icc_profile_bytes"], serde_json::json!(0));
+        assert_eq!(vardct_json["read_cache_frames"], serde_json::json!(6));
+        assert_eq!(vardct_json["accelerator"], serde_json::json!("simd"));
+        let vardct_receipt =
+            crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &vardct_payload)
+                .expect("GUI progressive VarDCT export succeeds");
+        assert_eq!(vardct_receipt["encoding_mode"], "vardct");
+        assert_eq!(vardct_receipt["progressive"], true);
+        assert_eq!(vardct_receipt["passes"], 3);
+        assert_eq!(vardct_receipt["read_cache_frames"], 6);
+        assert_eq!(vardct_receipt["requested_read_cache_frames"], 6);
+        let rc_bytes = vardct_receipt["reader_cache_memory_bytes"]
+            .as_u64()
+            .expect("reader_cache_memory_bytes reported");
+        let ret_bytes = vardct_receipt["returned_frame_memory_bytes"]
+            .as_u64()
+            .expect("returned_frame_memory_bytes reported");
+        let pw_bytes = vardct_receipt["per_worker_memory_bytes"]
+            .as_u64()
+            .expect("per_worker_memory_bytes reported");
+        assert!(rc_bytes > 0 && ret_bytes > 0 && pw_bytes > rc_bytes + ret_bytes);
+        assert_eq!(vardct_receipt["icc_limit_uncapped"], true);
+        assert_eq!(vardct_receipt["memory_admitted"], true);
+        assert_eq!(vardct_receipt["frame_count"], 4);
+        assert!(vardct_output.join("prog_0000.jxl").is_file());
+    }
+
+    #[test]
+    fn jpeg_xl_sequence_export_gui_refuses_overwrite_by_default_and_honors_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui-overwrite");
+        let source = data.path.join("jxl-overwrite-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(173).wrapping_add(frame * 900);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x3333).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(41)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        // Page 3 (index 2) exposes the overwrite toggle defaulting to false.
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "JPEG XL sequence export panel must expose op:toggle:overwrite on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // Later-frame collision in a pre-populated directory is refused in preflight
+        // before writing earlier frames.
+        let output = data.path.join("out-overwrite");
+        std::fs::create_dir_all(&output).unwrap();
+        let sentinel = b"gui-sentinel-frame-2\n";
+        std::fs::write(output.join("shot_0002.jxl"), sentinel).unwrap();
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("shot_%04d");
+
+        let default_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &default_payload)
+            .expect_err("default overwrite=false must refuse existing frame");
+        assert!(
+            err.contains("jpeg_xl_sequence_export") && err.contains("overwrite"),
+            "refusal must be scoped and explain overwrite policy: {err}"
+        );
+        assert_eq!(
+            std::fs::read(output.join("shot_0002.jxl")).unwrap(),
+            sentinel,
+            "refused GUI export must keep existing sentinel intact"
+        );
+        assert!(
+            !output.join("shot_0000.jxl").exists() && !output.join("shot_0001.jxl").exists(),
+            "preflight refusal must not write earlier frames"
+        );
+
+        // Toggling overwrite on replaces the sentinel and writes all 4 valid frames.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        let overwrite_payload = app.operation.payload().unwrap();
+        let overwrite_json: serde_json::Value = serde_json::from_str(&overwrite_payload).unwrap();
+        assert_eq!(overwrite_json["overwrite"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &overwrite_payload)
+            .expect("explicit overwrite=true succeeds through GUI");
+        assert_eq!(receipt["overwrite"], true);
+        assert_eq!(receipt["frame_count"], 4);
+        let replaced = std::fs::read(output.join("shot_0002.jxl")).unwrap();
+        assert_ne!(replaced.as_slice(), sentinel);
+        assert_eq!(&replaced[..2], &[0xFF, 0x0A]);
+
+        // Toggling overwrite back off refuses replacing the newly written files.
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(!app.operation.effective_bool("overwrite"));
+        let off_payload = app.operation.payload().unwrap();
+        let err_off = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &off_payload)
+            .expect_err("toggling overwrite off must refuse overwriting again");
+        assert!(err_off.contains("overwrite"), "{err_off}");
+
+        // Persisted setting `jpeg_xl_sequence_export.overwrite = true` flows into the panel default.
+        std::fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"jpeg_xl_sequence_export.overwrite":true}}"#,
+        )
+        .unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        assert!(
+            app.operation.effective_bool("overwrite"),
+            "saved jpeg_xl_sequence_export.overwrite=true must populate the panel default"
         );
     }
 

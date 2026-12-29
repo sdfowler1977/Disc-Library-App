@@ -497,6 +497,7 @@ pub struct Mp4Writer {
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
+    color_icc: Option<Vec<u8>>,
     avcc_record: Vec<u8>,
     /// False when the visual sample entry carries no configuration box.
     ///
@@ -633,6 +634,7 @@ impl Mp4Writer {
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
             color_nclx: None,
+            color_icc: None,
             avcc_record: Vec::new(),
             video_has_config: true,
             video: VideoState {
@@ -744,6 +746,11 @@ impl Mp4Writer {
         full_range: bool,
     ) {
         self.color_nclx = Some((primaries, transfer, matrix, full_range));
+    }
+
+    /// Supply an ISO BMFF `colr` (`rICC`) ICC colour profile for the video track.
+    pub fn set_color_icc(&mut self, icc: Vec<u8>) {
+        self.color_icc = if icc.is_empty() { None } else { Some(icc) };
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -1674,6 +1681,12 @@ impl Mp4Writer {
             colr_body.push(if full_range { 0x80 } else { 0x00 });
             vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
         }
+        if let Some(ref icc) = self.color_icc {
+            let mut colr_body = Vec::with_capacity(4 + icc.len());
+            colr_body.extend_from_slice(b"rICC");
+            colr_body.extend_from_slice(icc);
+            vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
+        }
         let avc1 = box_wrap(&self.video_fourcc, &vis_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -2569,6 +2582,8 @@ pub struct Mp4Track {
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
     pub color_description: Option<(u16, u16, u16, Option<bool>)>,
+    /// Container ICC colour profile from a `colr` (`rICC`/`prof`) box.
+    pub color_icc: Option<Vec<u8>>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -4712,6 +4727,18 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         "MP4 ALAC cookie",
         yolo,
     )?;
+    let (color_icc, icc_lease) = match parsed.color_icc {
+        Some(slice) => {
+            let (bytes, lease) = copy_slice_budgeted(
+                slice,
+                "mp4_reader:track_config",
+                "MP4 color ICC profile",
+                yolo,
+            )?;
+            (Some(bytes), lease)
+        }
+        None => (None, BudgetLease::empty()),
+    };
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -4938,6 +4965,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
+        color_icc,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -4966,6 +4994,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
             avcc_lease,
             asc_lease,
             alac_lease,
+            icc_lease,
             durations_lease,
             sizes_lease,
             offsets_lease,
@@ -5036,6 +5065,7 @@ struct ParsedStsd<'a> {
     field_order: Option<(u8, u8)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_description: Option<(u16, u16, u16, Option<bool>)>,
+    color_icc: Option<&'a [u8]>,
     audio_specific_config: [u8; 2],
     audio_specific_config_raw: &'a [u8],
     alac_cookie: &'a [u8],
@@ -5058,6 +5088,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
     let mut field_order = None;
     let mut color_nclx = None;
     let mut color_description = None;
+    let mut color_icc: Option<&'a [u8]> = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw: &'a [u8] = &[];
     let mut alac_cookie: &'a [u8] = &[];
@@ -5127,18 +5158,26 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
                 field_order = Some((fiel[0], fiel[1]));
             }
         }
-        if let Some(colr) = find_child_box(body, 78, b"colr") {
-            if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
-                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
-                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
-                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
-                let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
-                    Some((colr[10] & 0x80) != 0)
-                } else {
-                    None
-                };
-                color_description = Some((primaries, transfer, matrix, full_range));
-                color_nclx = Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
+        if let Some(children) = body.get(78..) {
+            for (tag, (cstart, cend)) in iter_boxes(children) {
+                if &tag == b"colr" {
+                    let colr = &children[cstart..cend];
+                    if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
+                        let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                        let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                        let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                        let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
+                            Some((colr[10] & 0x80) != 0)
+                        } else {
+                            None
+                        };
+                        color_description = Some((primaries, transfer, matrix, full_range));
+                        color_nclx =
+                            Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
+                    } else if colr.len() > 4 && matches!(&colr[0..4], b"rICC" | b"prof") {
+                        color_icc = Some(&colr[4..]);
+                    }
+                }
             }
         }
     } else if matches!(
@@ -5284,6 +5323,7 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
         field_order,
         color_nclx,
         color_description,
+        color_icc,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,

@@ -13,6 +13,7 @@ pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
 pub mod job_notifications;
+pub mod spoken_language;
 pub mod sdi_config;
 pub mod sdi_widgets;
 pub mod projector_limits;
@@ -38,6 +39,7 @@ pub mod video_stabilizer;
 pub mod studio_audio_mixer;
 pub mod proxy_smartrender;
 pub mod time_remap;
+pub mod frame_interpolation;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod legacy_intake;
@@ -79,6 +81,7 @@ pub mod music_video_rip;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod halftone_print;
+pub mod watercolor_effect;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod pgs_subtitles;
@@ -218,6 +221,7 @@ pub mod media_pipeline {
 }
 pub mod render_queue;
 pub mod watch_folder_convert;
+pub mod watch_state;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;
