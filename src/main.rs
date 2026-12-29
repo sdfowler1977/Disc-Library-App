@@ -2,6 +2,7 @@
 mod comparison;
 mod output_audit;
 mod accelerator;
+mod adaptive_stream_export;
 mod animated_gif;
 mod frame_bench;
 mod restore_presets;
@@ -16,6 +17,7 @@ mod auto_reframe;
 mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
+mod beat_analysis;
 mod bridge;
 mod capture;
 mod capture_select;

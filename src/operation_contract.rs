@@ -68,7 +68,8 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest" => {
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+        | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
         }
         "web_page" => {
@@ -280,6 +281,57 @@ fn properties(name: &str, props: &mut Value) {
                 "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
             });
         }
+        "adaptive_stream_export" => {
+            props["formats"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["renditions"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "integer", "minimum": 16},
+                        {"type": "object"}
+                    ]}}
+                ]
+            });
+            props["audio_tracks"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 0},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "minimum": 0}
+                    ]}}
+                ]
+            });
+            props["subtitles"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["subtitle_languages"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["fps"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]
+            });
+            props["naming"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]
+            });
+        }
         _ => sound::properties(name, props),
     }
 }
@@ -337,7 +389,8 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         "properties":{"input":{"anyOf":[schema,encoded]}}});
     schema["properties"]["input"] = if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+            | "premiere_ingest"
     ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
