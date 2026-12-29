@@ -337,9 +337,19 @@ pub fn scan_disc(root: &Path, label: Option<&str>) -> R<Scan> {
     Ok(scan)
 }
 
-/// Check a name template: it must name the movie, and it may only place the
-/// movie, the extra kind, and the title number.
+/// Check a name template: it must name the movie, may only place the movie,
+/// the extra kind, and the title number, and must stay strictly inside the
+/// chosen output folder (no absolute paths, drive/UNC prefixes, `..`, or
+/// unsafe path segments).
 pub fn validate_name_template(template: &str) -> R<()> {
+    if template.trim().is_empty() {
+        return Err("The name template must not be empty".into());
+    }
+    if template.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(format!(
+            "The name template contains unsafe control characters: {template}"
+        ));
+    }
     if !template.contains("{movie}") {
         return Err(format!(
             "The name template must contain {{movie}}: {template}"
@@ -349,12 +359,17 @@ pub fn validate_name_template(template: &str) -> R<()> {
     for placeholder in ["{movie}", "{kind}", "{title}"] {
         rest = rest.replace(placeholder, "");
     }
-    for (start, _) in rest.match_indices('{') {
+    if let Some((start, _)) = rest.match_indices('{').next() {
         return Err(format!(
             "Unknown placeholder at byte {start} of the name template: {template}"
         ));
     }
-    Ok(())
+    if let Some((start, _)) = rest.match_indices('}').next() {
+        return Err(format!(
+            "Unmatched '}}' at byte {start} of the name template: {template}"
+        ));
+    }
+    validate_relative_segments(template, "name template")
 }
 
 /// Check an extras folder: a relative path of safe components, never a drive
@@ -363,15 +378,43 @@ pub fn validate_folder(folder: &str) -> R<()> {
     if folder.is_empty() {
         return Ok(());
     }
-    let path = Path::new(folder);
-    if path.is_absolute() {
-        return Err(format!("The extras folder must be relative: {folder}"));
+    if folder.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(format!(
+            "Unsafe extras folder contains control characters: {folder}"
+        ));
     }
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(_) => {}
-            std::path::Component::CurDir => {}
-            _ => return Err(format!("Unsafe extras folder: {folder}")),
+    validate_relative_segments(folder, "extras folder")
+}
+
+fn validate_relative_segments(raw: &str, label: &str) -> R<()> {
+    if raw.starts_with('/') || raw.starts_with('\\') || Path::new(raw).is_absolute() {
+        return Err(format!(
+            "The {label} must be relative to the chosen output folder: {raw}"
+        ));
+    }
+    if raw.contains(':') {
+        return Err(format!(
+            "Unsafe {label} must stay inside the chosen output folder (drive or colon prefix not allowed): {raw}"
+        ));
+    }
+    for component in Path::new(raw).components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(format!(
+                "Unsafe {label} must stay inside the chosen output folder: {raw}"
+            ));
+        }
+    }
+    for segment in raw.split(['/', '\\']) {
+        let trimmed = segment.trim();
+        if segment.is_empty()
+            || trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.chars().all(|c| c == '.')
+        {
+            return Err(format!(
+                "Unsafe {label} must stay inside the chosen output folder: {raw}"
+            ));
         }
     }
     Ok(())
@@ -395,14 +438,205 @@ pub fn sanitize_component(component: &str) -> String {
     }
 }
 
+/// Render one extra's relative subdirectories and file stem from the template,
+/// validating that every path component stays strictly inside the output
+/// folder.
+fn render_target_path(
+    template: &str,
+    movie: &str,
+    kind: &str,
+    title: u16,
+) -> R<(PathBuf, String)> {
+    validate_name_template(template)?;
+    let movie = sanitize_component(movie);
+    let kind = sanitize_component(kind_label(kind));
+    let title_str = title.to_string();
+    let mut rendered_segments: Vec<String> = Vec::new();
+    for raw_seg in template.split(['/', '\\']) {
+        let replaced = raw_seg
+            .replace("{movie}", &movie)
+            .replace("{kind}", &kind)
+            .replace("{title}", &title_str);
+        let safe = sanitize_component(&replaced);
+        if safe.is_empty()
+            || safe == "."
+            || safe == ".."
+            || safe.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(format!(
+                "Rendered name template segment `{safe}` is not a safe path component"
+            ));
+        }
+        rendered_segments.push(safe);
+    }
+    let file_stem = rendered_segments
+        .pop()
+        .ok_or_else(|| format!("The name template produced no file name: {template}"))?;
+    let mut rel_dir = PathBuf::new();
+    for seg in rendered_segments {
+        rel_dir.push(seg);
+    }
+    Ok((rel_dir, file_stem))
+}
+
 /// Render one extra's file name from the template.
+#[allow(dead_code)]
 pub fn render_name(template: &str, movie: &str, kind: &str, title: u16) -> String {
     let movie = sanitize_component(movie);
     let kind = sanitize_component(kind_label(kind));
-    template
-        .replace("{movie}", &movie)
-        .replace("{kind}", &kind)
-        .replace("{title}", &title.to_string())
+    let title_str = title.to_string();
+    let parts: Vec<String> = template
+        .split(['/', '\\'])
+        .filter_map(|seg| {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                return None;
+            }
+            let replaced = seg
+                .replace("{movie}", &movie)
+                .replace("{kind}", &kind)
+                .replace("{title}", &title_str);
+            Some(sanitize_component(&replaced))
+        })
+        .collect();
+    if parts.is_empty() {
+        "Bonus".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_not_symlink(path: &Path) -> R<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Refusing to publish through symlink inside output folder: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Walk `rel` component by component beneath `output_dir`, refusing path
+/// traversal, absolute components, symlinks/reparse points, or any directory
+/// whose canonical location escapes `canonical_output`.
+fn resolve_contained_dir(
+    canonical_output: &Path,
+    output_dir: &Path,
+    rel: &Path,
+    create: bool,
+) -> R<PathBuf> {
+    let canon_root = fs::canonicalize(output_dir).msg()?;
+    if !canon_root.starts_with(canonical_output) {
+        return Err(format!(
+            "Target directory escapes the chosen output folder: {}",
+            output_dir.display()
+        ));
+    }
+    let mut current = output_dir.to_path_buf();
+    let mut missing_ancestor = false;
+    for component in rel.components() {
+        let part = match component {
+            std::path::Component::Normal(p) => p,
+            _ => {
+                return Err(format!(
+                    "Output path escapes the chosen output folder: {}",
+                    rel.display()
+                ))
+            }
+        };
+        let part_str = part.to_string_lossy();
+        if part_str.is_empty()
+            || part_str == "."
+            || part_str == ".."
+            || part_str.contains(['/', '\\', ':', '\0'])
+        {
+            return Err(format!(
+                "Unsafe output directory component `{part_str}` in {}",
+                rel.display()
+            ));
+        }
+        current.push(part);
+        if missing_ancestor {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Refusing to write through symlink inside output folder: {}",
+                        current.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Expected directory inside output folder, found file: {}",
+                        current.display()
+                    ));
+                }
+                let canon = fs::canonicalize(&current).msg()?;
+                if !canon.starts_with(canonical_output) {
+                    return Err(format!(
+                        "Resolved output path escapes the chosen output folder: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if create {
+                    match fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                    let meta = fs::symlink_metadata(&current).msg()?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(format!(
+                            "Refusing to write through symlink inside output folder: {}",
+                            current.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Expected directory inside output folder, found file: {}",
+                            current.display()
+                        ));
+                    }
+                    let canon = fs::canonicalize(&current).msg()?;
+                    if !canon.starts_with(canonical_output) {
+                        return Err(format!(
+                            "Resolved output path escapes the chosen output folder: {}",
+                            current.display()
+                        ));
+                    }
+                } else {
+                    missing_ancestor = true;
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(current)
 }
 
 static NEXT_OP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -411,12 +645,38 @@ fn next_op_seq() -> u64 {
     NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn candidate_path(dir: &Path, base: &str, ext: &str, copy_number: u64) -> PathBuf {
-    if copy_number <= 1 {
-        dir.join(format!("{base}.{ext}"))
-    } else {
-        dir.join(format!("{base} ({copy_number}).{ext}"))
+fn candidate_path(dir: &Path, base: &str, ext: &str, copy_number: u64) -> R<PathBuf> {
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(format!("Unsafe extra file name `{base}`"));
     }
+    let mut base_components = Path::new(base).components();
+    if !matches!(
+        (base_components.next(), base_components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("Unsafe extra file name `{base}`"));
+    }
+    if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("Unsafe extra file extension `{ext}`"));
+    }
+    let name = if copy_number <= 1 {
+        format!("{base}.{ext}")
+    } else {
+        format!("{base} ({copy_number}).{ext}")
+    };
+    let path = dir.join(&name);
+    if path.parent() != Some(dir) {
+        return Err(format!(
+            "Output file path `{}` escapes target directory `{}`",
+            path.display(),
+            dir.display()
+        ));
+    }
+    Ok(path)
 }
 
 struct StagingGuard(PathBuf);
@@ -459,7 +719,8 @@ fn publish_via_reservation(
 ) -> R<PathBuf> {
     let mut n = start;
     loop {
-        let candidate = candidate_path(target_dir, base, ext, n);
+        let candidate = candidate_path(target_dir, base, ext, n)?;
+        ensure_not_symlink(&candidate)?;
         match fs::File::create_new(&candidate) {
             Ok(reserved) => {
                 drop(reserved);
@@ -470,6 +731,7 @@ fn publish_via_reservation(
                 return Ok(candidate);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                ensure_not_symlink(&candidate)?;
                 n = n.checked_add(1).ok_or_else(|| {
                     format!(
                         "No unused copy number remains for `{base}.{ext}` in {}",
@@ -483,19 +745,31 @@ fn publish_via_reservation(
 }
 
 fn publish_staged_file(
-    target_dir: &Path,
+    canonical_output: &Path,
+    output_dir: &Path,
+    rel_dir: &Path,
     staged: &Path,
     base: &str,
     ext: &str,
     replace: bool,
 ) -> R<PathBuf> {
+    let target_dir = resolve_contained_dir(canonical_output, output_dir, rel_dir, false)?;
+    let canon_target = fs::canonicalize(&target_dir).msg()?;
+    if !canon_target.starts_with(canonical_output) {
+        return Err(format!(
+            "Target directory escapes the chosen output folder: {}",
+            target_dir.display()
+        ));
+    }
     let base = sanitize_component(base);
     if replace {
-        let dest = candidate_path(target_dir, &base, ext, 1);
+        let dest = candidate_path(&target_dir, &base, ext, 1)?;
+        ensure_not_symlink(&dest)?;
         static REPLACE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = REPLACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut last_err = None;
         for attempt in 0..8u32 {
+            ensure_not_symlink(&dest)?;
             match fs::rename(staged, &dest) {
                 Ok(()) => return Ok(dest),
                 Err(err) if cfg!(windows) && attempt < 7 => {
@@ -512,10 +786,12 @@ fn publish_staged_file(
 
     let mut n: u64 = 1;
     loop {
-        let candidate = candidate_path(target_dir, &base, ext, n);
+        let candidate = candidate_path(&target_dir, &base, ext, n)?;
+        ensure_not_symlink(&candidate)?;
         match fs::hard_link(staged, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                ensure_not_symlink(&candidate)?;
                 n = n.checked_add(1).ok_or_else(|| {
                     format!(
                         "No unused copy number remains for `{base}.{ext}` in {}",
@@ -525,7 +801,7 @@ fn publish_staged_file(
                 continue;
             }
             Err(_) => {
-                return publish_via_reservation(target_dir, staged, &base, ext, n);
+                return publish_via_reservation(&target_dir, staged, &base, ext, n);
             }
         }
     }
@@ -599,7 +875,7 @@ pub struct SavedExtra {
 }
 
 /// One extra that could not be exported; the others still are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailedExtra {
     /// The disc-wide title number.
     pub title: u16,
@@ -607,6 +883,35 @@ pub struct FailedExtra {
     pub kind: String,
     /// Why the export failed.
     pub error: String,
+}
+
+/// Retain only the extras whose titles failed during an export attempt so the
+/// user can retry just those titles.
+pub fn retain_failed_extras(extras: &[Extra], failed: &[FailedExtra]) -> Vec<Extra> {
+    let failed_titles: std::collections::HashSet<u16> =
+        failed.iter().map(|f| f.title).collect();
+    extras
+        .iter()
+        .filter(|e| failed_titles.contains(&e.title))
+        .cloned()
+        .collect()
+}
+
+/// Format per-title failure details into a compact single-line summary for UI
+/// status notes and copied details.
+pub fn format_failed_extras(failed: &[FailedExtra]) -> String {
+    failed
+        .iter()
+        .map(|f| {
+            format!(
+                "Title {} ({}): {}",
+                f.title,
+                kind_label(&f.kind),
+                f.error.replace(['\r', '\n'], " ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What one export did.
@@ -688,13 +993,27 @@ pub fn export_disc(
     let (inventory, _unknown) = crate::playback::title_inventory(root)
         .map_err(|e| format!("The disc carries no readable DVD title structure: {e}"))?;
     fs::create_dir_all(output_dir).msg()?;
-    let target_dir = if options.folder.is_empty() {
-        output_dir.to_path_buf()
+    let canonical_output = fs::canonicalize(output_dir).msg()?;
+    let folder_rel = if options.folder.is_empty() {
+        PathBuf::new()
     } else {
-        let dir = output_dir.join(&options.folder);
-        fs::create_dir_all(&dir).msg()?;
-        dir
+        PathBuf::from(&options.folder)
     };
+    let ext = if container == "mkv" { "mkv" } else { "mp4" };
+
+    // Pre-flight containment and symlink verification for the configured folder
+    // and every planned extra destination before any media work or publication.
+    resolve_contained_dir(&canonical_output, output_dir, &folder_rel, false)?;
+    for extra in &selected {
+        let (template_rel, file_stem) =
+            render_target_path(&options.name_template, &options.movie, &extra.kind, extra.title)?;
+        let full_rel = folder_rel.join(&template_rel);
+        let publish_dir = resolve_contained_dir(&canonical_output, output_dir, &full_rel, false)?;
+        if publish_dir.exists() {
+            let dest = candidate_path(&publish_dir, &file_stem, ext, 1)?;
+            ensure_not_symlink(&dest)?;
+        }
+    }
 
     let mut report = ExportReport::default();
     let mut seen: Vec<(String, String, u64)> = Vec::new();
@@ -710,8 +1029,9 @@ pub fn export_disc(
 
         let result = export_one(
             root,
+            &canonical_output,
             output_dir,
-            &target_dir,
+            &folder_rel,
             scratch_root,
             &inventory,
             extra,
@@ -746,8 +1066,9 @@ pub fn export_disc(
 #[allow(clippy::too_many_arguments)]
 fn export_one(
     root: &Path,
+    canonical_output: &Path,
     output_dir: &Path,
-    target_dir: &Path,
+    folder_rel: &Path,
     scratch_root: &Path,
     inventory: &[Value],
     extra: &Extra,
@@ -797,8 +1118,11 @@ fn export_one(
             return Err(format!("Title {} produced no video", extra.title));
         }
 
-        let base = render_name(&options.name_template, &options.movie, &extra.kind, extra.title);
-        let mp4 = title_dir.join(format!("{base}.mp4"));
+        let (template_rel, file_stem) =
+            render_target_path(&options.name_template, &options.movie, &extra.kind, extra.title)?;
+        let full_rel = folder_rel.join(&template_rel);
+
+        let mp4 = title_dir.join("extra.mp4");
         let profile = profile_for_height(options.height);
         let request = Request::new(&mpg, &mp4, profile);
         crate::unified_pipeline::run(&request, &mut |progress: &crate::unified_pipeline::Progress| {
@@ -814,15 +1138,15 @@ fn export_one(
         })?;
 
         let (delivered, ext) = if container == "mkv" {
-            let mkv = title_dir.join(format!("{base}.mkv"));
+            let mkv = title_dir.join("extra.mkv");
             remux_to_mkv(&mp4, &mkv, &options.movie)?;
             (mkv, "mkv")
         } else {
             (mp4, "mp4")
         };
 
-        fs::create_dir_all(target_dir).msg()?;
-        let (staged, mut staged_file) = create_unique_staging(target_dir, extra.title)?;
+        let publish_dir = resolve_contained_dir(canonical_output, output_dir, &full_rel, true)?;
+        let (staged, mut staged_file) = create_unique_staging(&publish_dir, extra.title)?;
         let _staging_guard = StagingGuard(staged.clone());
         {
             let mut src = fs::File::open(&delivered).msg()?;
@@ -830,14 +1154,21 @@ fn export_one(
             staged_file.sync_all().msg()?;
         }
         drop(staged_file);
-        let dest = publish_staged_file(target_dir, &staged, &base, ext, options.replace)?;
+        let dest = publish_staged_file(
+            canonical_output,
+            output_dir,
+            &full_rel,
+            &staged,
+            &file_stem,
+            ext,
+            options.replace,
+        )?;
         drop(_staging_guard);
         let bytes = fs::metadata(&dest).msg()?.len();
         let _ = on_progress(
             base_fraction + span,
             &format!("Saved {}", dest.display()),
         );
-        let _ = output_dir;
         Ok(SavedExtra {
             title: extra.title,
             kind: extra.kind.clone(),
@@ -1204,12 +1535,13 @@ mod tests {
         payload: &[u8],
     ) -> PathBuf {
         use std::io::Write;
+        let canonical = fs::canonicalize(dir).unwrap();
         let (staged, mut file) = create_unique_staging(dir, title).unwrap();
         let _guard = StagingGuard(staged.clone());
         file.write_all(payload).unwrap();
         file.sync_all().unwrap();
         drop(file);
-        publish_staged_file(dir, &staged, base, ext, replace).unwrap()
+        publish_staged_file(&canonical, dir, Path::new(""), &staged, base, ext, replace).unwrap()
     }
 
     #[test]
@@ -1468,8 +1800,17 @@ mod tests {
                 file.write_all(payload.as_bytes()).unwrap();
                 file.sync_all().unwrap();
                 drop(file);
-                let dest =
-                    publish_staged_file(&dir, &staged, "Sample - Trailer", "mp4", false).unwrap();
+                let canonical = fs::canonicalize(&dir).unwrap();
+                let dest = publish_staged_file(
+                    &canonical,
+                    &dir,
+                    Path::new(""),
+                    &staged,
+                    "Sample - Trailer",
+                    "mp4",
+                    false,
+                )
+                .unwrap();
                 drop(_guard);
                 (dest, payload)
             }));
@@ -1551,5 +1892,241 @@ mod tests {
         assert_eq!(destinations.len(), workers);
         assert_eq!(actual_payloads, expected_payloads);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn create_dir_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                let link_win = link.to_string_lossy().replace('/', "\\");
+                let target_win = target.to_string_lossy().replace('/', "\\");
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J", &link_win, &target_win])
+                    .status()
+                    .expect("invoke mklink /J");
+                assert!(status.success(), "mklink /J failed for {link_win}");
+            }
+        }
+    }
+
+    #[test]
+    fn name_template_and_folder_reject_traversal_absolute_and_drive_paths() {
+        for bad_template in [
+            "../outside/{movie}",
+            "..\\outside\\{movie}",
+            "{movie}/../outside",
+            "{movie}\\..\\outside",
+            "/outside/{movie}",
+            "\\outside\\{movie}",
+            "\\\\server\\share\\{movie}",
+            "C:\\outside\\{movie}",
+            "C:/outside/{movie}",
+            "C:{movie}",
+            "./{movie}",
+            "{movie}/.",
+            "{movie}/",
+            "sub//{movie}",
+            "{movie}\0 - {kind}",
+            "{movie} - }",
+            "   ",
+        ] {
+            let err = validate_name_template(bad_template).unwrap_err();
+            assert!(
+                !err.is_empty(),
+                "expected non-empty refusal for template `{bad_template}`"
+            );
+            assert!(
+                render_target_path(bad_template, "Sample", "trailer", 2).is_err(),
+                "render_target_path must also refuse `{bad_template}`"
+            );
+        }
+
+        let (rel, stem) =
+            render_target_path("{movie}/{kind}/{title}", "Sample", "trailer", 2).unwrap();
+        assert_eq!(rel, PathBuf::from("Sample").join("Trailer"));
+        assert_eq!(stem, "2");
+        assert_eq!(
+            render_name("{movie} - {kind}", "Sample", "trailer", 2),
+            "Sample - Trailer"
+        );
+        assert_eq!(
+            render_name("../outside/{movie}", "Sample", "trailer", 2),
+            "outside/Sample"
+        );
+
+        for bad_folder in [
+            "../escape",
+            "..\\escape",
+            "/absolute",
+            "\\absolute",
+            "\\\\server\\share",
+            "C:\\escape",
+            "C:escape",
+            "Extras/../escape",
+            "Extras/.",
+            "Extras/",
+        ] {
+            assert!(
+                validate_folder(bad_folder).is_err(),
+                "validate_folder must refuse `{bad_folder}`"
+            );
+        }
+
+        let root = scratch("candidate-guard");
+        for bad_base in ["..", ".", "../escape", "..\\escape", "a/b", "a\\b", "C:foo", ""] {
+            assert!(
+                candidate_path(&root, bad_base, "mp4", 1).is_err(),
+                "candidate_path must refuse `{bad_base}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_and_publish_refuse_symlink_and_junction_escapes() {
+        use std::io::Write;
+
+        let root = scratch("symlink-escape");
+        let disc = root.join("disc");
+        let out = root.join("out");
+        let outside = root.join("outside");
+        let work = root.join("work");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        write_disc(&disc, 3, 1, ("SAMPLE", &["MAIN FEATURE", "TRAILER"]));
+        let scan = scan_disc(&disc, None).unwrap();
+
+        let sentinel = outside.join("Sample - Trailer.mp4");
+        fs::write(&sentinel, b"outside-sentinel").unwrap();
+
+        let link_dir = out.join("link");
+        create_dir_link(&link_dir, &outside);
+
+        // 1. Name template targeting a symlinked subdirectory is refused before publishing.
+        let template_opts = ExportOptions {
+            movie: "Sample".into(),
+            folder: String::new(),
+            name_template: "link/{movie} - {kind}".into(),
+            container: "mp4".into(),
+            height: 0,
+            replace: true,
+            titles: vec![2],
+        };
+        let err = export_disc(&disc, &out, &work, &scan, &template_opts, |_, _| Ok(())).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("symlink") || err.to_lowercase().contains("escape"),
+            "expected symlink refusal for template subdir, got: {err}"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"outside-sentinel");
+
+        // 2. Folder targeting a symlinked subdirectory is refused before publishing.
+        let folder_opts = ExportOptions {
+            movie: "Sample".into(),
+            folder: "link".into(),
+            name_template: DEFAULT_NAME_TEMPLATE.into(),
+            container: "mp4".into(),
+            height: 0,
+            replace: true,
+            titles: vec![2],
+        };
+        let err = export_disc(&disc, &out, &work, &scan, &folder_opts, |_, _| Ok(())).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("symlink") || err.to_lowercase().contains("escape"),
+            "expected symlink refusal for folder, got: {err}"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"outside-sentinel");
+
+        // 3. Direct publish_staged_file also refuses a symlinked relative dir.
+        let canonical_out = fs::canonicalize(&out).unwrap();
+        let (staged, mut file) = create_unique_staging(&out, 2).unwrap();
+        let _guard = StagingGuard(staged.clone());
+        file.write_all(b"new-payload").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let err = publish_staged_file(
+            &canonical_out,
+            &out,
+            Path::new("link"),
+            &staged,
+            "Sample - Trailer",
+            "mp4",
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("symlink") || err.to_lowercase().contains("escape"),
+            "publish_staged_file must refuse symlinked subdir, got: {err}"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"outside-sentinel");
+
+        // 4. File symlink at destination (when host allows creating file symlinks) is refused
+        //    under both replace=true and replace=false.
+        let file_link = out.join("Sample - Trailer.mp4");
+        #[cfg(unix)]
+        let file_link_created = std::os::unix::fs::symlink(&sentinel, &file_link).is_ok();
+        #[cfg(windows)]
+        let file_link_created = std::os::windows::fs::symlink_file(&sentinel, &file_link).is_ok();
+        if file_link_created {
+            for replace in [true, false] {
+                let err = publish_staged_file(
+                    &canonical_out,
+                    &out,
+                    Path::new(""),
+                    &staged,
+                    "Sample - Trailer",
+                    "mp4",
+                    replace,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_lowercase().contains("symlink"),
+                    "publish_staged_file(replace={replace}) must refuse file symlink, got: {err}"
+                );
+                assert_eq!(fs::read(&sentinel).unwrap(), b"outside-sentinel");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retain_and_format_failed_extras_preserve_only_failed_titles_with_details() {
+        let extras = vec![
+            Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 60,
+                source: "movie_disc".into(),
+            },
+            Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "BEHIND THE SCENES".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 120,
+                source: "movie_disc".into(),
+            },
+        ];
+        let failed = vec![FailedExtra {
+            title: 3,
+            kind: "behind_the_scenes".into(),
+            error: "short VOB read\nat sector 2".into(),
+        }];
+        let retained = retain_failed_extras(&extras, &failed);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].title, 3);
+        let formatted = format_failed_extras(&failed);
+        assert!(formatted.contains("Title 3 (Behind the Scenes)"));
+        assert!(formatted.contains("short VOB read at sector 2"));
+        assert!(!formatted.contains('\n'));
     }
 }

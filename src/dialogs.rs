@@ -554,17 +554,37 @@ impl App {
             );
         } else if j.phase == "Extras review" || (j.phase == "Saved" && !j.extras.is_empty()) {
             let n = j.extras.len();
+            let has_failures = !j.extras_failed.is_empty();
             if n > 0 {
-                self.btn(c, x, t + 383, 132, 36, "extras_save", "Save extras", 2);
+                let label = if has_failures {
+                    "Retry extras"
+                } else {
+                    "Save extras"
+                };
+                self.btn(c, x, t + 383, 132, 36, "extras_save", label, 2);
             }
             if j.phase == "Extras review" {
                 let skip_x = if n > 0 { x + 142 } else { x };
                 let text_x = if n > 0 { x + 280 } else { x + 142 };
                 self.btn(c, skip_x, t + 383, 122, 36, "extras_skip", "Skip extras", 0);
-                let prompt = if n > 0 {
-                    format!("{n} bonus extras found. Save them or skip them.")
+                let (prompt, color) = if has_failures {
+                    (
+                        format!(
+                            "{n} failed — retry or skip: {}",
+                            crate::bonus_extras::format_failed_extras(&j.extras_failed)
+                        ),
+                        AMBER,
+                    )
+                } else if n > 0 {
+                    (
+                        format!("{n} bonus extras found. Save them or skip them."),
+                        MUTED,
+                    )
                 } else {
-                    "No bonus extras are queued to save. Reinsert the disc or skip.".into()
+                    (
+                        "No bonus extras are queued to save. Reinsert the disc or skip.".into(),
+                        MUTED,
+                    )
                 };
                 c.txt(
                     text_x,
@@ -573,17 +593,31 @@ impl App {
                     &prompt,
                     13,
                     false,
-                    MUTED,
+                    color,
                 );
             } else {
+                let (prompt, color) = if has_failures {
+                    (
+                        format!(
+                            "{n} failed — retry: {}",
+                            crate::bonus_extras::format_failed_extras(&j.extras_failed)
+                        ),
+                        AMBER,
+                    )
+                } else {
+                    (
+                        format!("{n} bonus extras are ready to save beside the movie."),
+                        MUTED,
+                    )
+                };
                 c.txt(
                     x + 142,
                     t + 393,
                     s - 142,
-                    &format!("{n} bonus extras are ready to save beside the movie."),
+                    &prompt,
                     13,
                     false,
-                    MUTED,
+                    color,
                 );
             }
         } else if can && j.can_repair() {
@@ -3806,9 +3840,15 @@ impl App {
                 let j = &mut self.jobs[ii];
                 let review = j.phase == "Extras review";
                 j.extras.clear();
+                j.extras_failed.clear();
                 if review {
-                    j.phase = "Bonus disc".into();
-                    j.note = "Bonus extras skipped.".into();
+                    if j.saved.is_file() {
+                        j.phase = "Saved".into();
+                        j.note = "Remaining bonus extras skipped.".into();
+                    } else {
+                        j.phase = "Bonus disc".into();
+                        j.note = "Bonus extras skipped.".into();
+                    }
                 }
                 let _ = j.persist();
                 self.mcp.update(&self.jobs);
@@ -3830,6 +3870,7 @@ impl App {
                     return Err("The disc that carried these extras is no longer in the drive".into());
                 }
                 let dest = std::path::PathBuf::from(&self.cfg.dest);
+                let prev_phase = j.phase.clone();
                 j.phase = "Bonus extras".into();
                 j.note = "Saving the bonus extras…".into();
                 j.pct = 0.05;
@@ -3847,7 +3888,7 @@ impl App {
                         } else {
                             crate::bonus_extras::movie_name_from_label(&base.label)
                         };
-                        let output = if base.saved.is_file() {
+                        let output = if prev_phase == "Saved" && base.saved.is_file() {
                             base.saved.parent().unwrap_or(&dest).to_path_buf()
                         } else {
                             dest.clone()
@@ -3888,8 +3929,6 @@ impl App {
                                 let _ = p;
                             }
                         }
-                        out.extras.clear();
-                        out.phase = "Saved".into();
                         if !base.saved.is_file() {
                             if let Some(first) = report.saved.first() {
                                 out.saved = first.path.clone();
@@ -3903,7 +3942,28 @@ impl App {
                             ));
                         }
                         if !report.failed.is_empty() {
-                            note.push_str(&format!(" · {} failed", report.failed.len()));
+                            out.extras = crate::bonus_extras::retain_failed_extras(
+                                &base.extras,
+                                &report.failed,
+                            );
+                            out.extras_failed = report.failed.clone();
+                            out.phase = if prev_phase == "Saved" {
+                                "Saved"
+                            } else {
+                                "Extras review"
+                            }
+                            .into();
+                            out.pct = if prev_phase == "Saved" { 1.0 } else { 0.5 };
+                            note.push_str(&format!(
+                                " · {} failed: {}",
+                                report.failed.len(),
+                                crate::bonus_extras::format_failed_extras(&report.failed)
+                            ));
+                        } else {
+                            out.extras.clear();
+                            out.extras_failed.clear();
+                            out.phase = "Saved".into();
+                            out.pct = 1.0;
                         }
                         out.note = note;
                         let _ = out.persist();
@@ -3912,12 +3972,19 @@ impl App {
                     })();
                     if let Err(e) = result {
                         let mut back = base.clone();
-                        back.phase = if base.saved.is_file() {
+                        back.phase = if prev_phase == "Saved" {
                             "Saved"
                         } else {
                             "Extras review"
                         }
                         .into();
+                        if back.extras.len() == 1 {
+                            back.extras_failed = vec![crate::bonus_extras::FailedExtra {
+                                title: back.extras[0].title,
+                                kind: back.extras[0].kind.clone(),
+                                error: e.clone(),
+                            }];
+                        }
                         back.note = e;
                         let _ = back.persist();
                         let _ = tx.send(back);

@@ -449,6 +449,8 @@ pub struct Job {
     pub duplicate_resolution: DuplicateResolution,
     /// Bonus extras found on the job's disc, waiting for the user's review.
     pub extras: Vec<crate::bonus_extras::Extra>,
+    /// Per-title failure details from the most recent bonus extras export attempt.
+    pub extras_failed: Vec<crate::bonus_extras::FailedExtra>,
 }
 impl Job {
     pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
@@ -574,10 +576,15 @@ impl Job {
         } else {
             serde_json::to_string(&self.extras).map_err(|e| e.to_string())?
         };
+        let extras_failed = if self.extras_failed.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.extras_failed).map_err(|e| e.to_string())?
+        };
         save(
             &dir.join("job"),
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.label,
                 self.source.display(),
@@ -590,7 +597,8 @@ impl Job {
                 self.pick,
                 self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
                 self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or(""),
-                extras
+                extras,
+                extras_failed
             ),
         )
     }
@@ -719,16 +727,27 @@ impl Job {
         if report.duplicates_skipped > 0 {
             note.push_str(&format!(" · {} duplicate skipped", report.duplicates_skipped));
         }
-        if !report.failed.is_empty() {
-            note.push_str(&format!(" · {} failed", report.failed.len()));
-        }
         for s in &report.saved {
             if let Ok(Some(p)) = crate::library::on_save(Path::new(&cfg.dest), &s.path) {
                 let _ = p;
             }
         }
         self.saved = report.saved.first().map(|s| s.path.clone()).unwrap_or_default();
-        self.event(tx, "Saved", 1., &note);
+        if !report.failed.is_empty() {
+            self.extras =
+                crate::bonus_extras::retain_failed_extras(&scan.extras, &report.failed);
+            self.extras_failed = report.failed.clone();
+            note.push_str(&format!(
+                " · {} failed: {}",
+                report.failed.len(),
+                crate::bonus_extras::format_failed_extras(&report.failed)
+            ));
+            self.event(tx, "Extras review", 0.5, &note);
+        } else {
+            self.extras.clear();
+            self.extras_failed.clear();
+            self.event(tx, "Saved", 1., &note);
+        }
         Ok(())
     }
     fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
@@ -1311,9 +1330,19 @@ impl Job {
                                         if !report.saved.is_empty() {
                                             note.push_str(&format!(" · {} bonus extras saved",report.saved.len()));
                                         }
+                                        if !report.failed.is_empty() {
+                                            self.extras=crate::bonus_extras::retain_failed_extras(&scan.extras,&report.failed);
+                                            self.extras_failed=report.failed.clone();
+                                            note.push_str(&format!(
+                                                " · {} failed: {}",
+                                                report.failed.len(),
+                                                crate::bonus_extras::format_failed_extras(&report.failed)
+                                            ));
+                                        }
                                     }
                                     Err(e)=>{
                                         let _=fs::remove_dir_all(&scratch);
+                                        self.extras=scan.extras;
                                         note.push_str(&format!(" · Bonus extras failed: {e}"));
                                     }
                                 }
@@ -1402,6 +1431,14 @@ fn read_job(dir: &Path) -> Option<Job> {
     if !extras_raw.trim().is_empty() {
         if let Ok(extras) = serde_json::from_str::<Vec<crate::bonus_extras::Extra>>(&extras_raw) {
             j.extras = extras;
+        }
+    }
+    let extras_failed_raw = next();
+    if !extras_failed_raw.trim().is_empty() {
+        if let Ok(failed) =
+            serde_json::from_str::<Vec<crate::bonus_extras::FailedExtra>>(&extras_failed_raw)
+        {
+            j.extras_failed = failed;
         }
     }
     if j.phase.is_empty() { return None; }
@@ -2627,6 +2664,12 @@ mod settings_default_tests {
             },
         ];
 
+        let expected_failed = vec![crate::bonus_extras::FailedExtra {
+            title: 3,
+            kind: "behind_the_scenes".into(),
+            error: "VOB sector read truncated".into(),
+        }];
+
         // With an optical drive attached (typical Extras review job).
         let drive = Drive {
             root: disc.clone(),
@@ -2636,41 +2679,50 @@ mod settings_default_tests {
         };
         let mut with_drive = Job::new(disc.clone(), Some(drive));
         with_drive.phase = "Extras review".into();
-        with_drive.note = "2 bonus extras found. Review them before saving.".into();
+        with_drive.note = "1 bonus extras saved · 1 failed: Title 3 (Behind the Scenes): VOB sector read truncated".into();
         with_drive.extras = expected.clone();
+        with_drive.extras_failed = expected_failed.clone();
         with_drive.persist().unwrap();
 
         let restored = read_job(&with_drive.local()).expect("persisted Extras review job reads back");
         assert_eq!(restored.phase, "Extras review");
         assert_eq!(restored.extras, expected);
+        assert_eq!(restored.extras_failed, expected_failed);
         assert!(restored.drive.is_some());
         assert!(
             history()
                 .iter()
-                .any(|j| j.id == with_drive.id && j.phase == "Extras review" && j.extras == expected),
-            "history() must restore persisted Job.extras"
+                .any(|j| j.id == with_drive.id
+                    && j.phase == "Extras review"
+                    && j.extras == expected
+                    && j.extras_failed == expected_failed),
+            "history() must restore persisted Job.extras and Job.extras_failed"
         );
 
-        // Without an optical drive (ensures empty drive lines do not shift the extras line).
+        // Without an optical drive (ensures empty drive lines do not shift the extras lines).
         let mut without_drive = Job::new(disc.clone(), None);
         without_drive.phase = "Extras review".into();
         without_drive.extras = expected.clone();
+        without_drive.extras_failed = expected_failed.clone();
         without_drive.persist().unwrap();
         let restored_no_drive =
             read_job(&without_drive.local()).expect("persisted job without drive reads back");
         assert!(restored_no_drive.drive.is_none());
         assert_eq!(restored_no_drive.extras, expected);
+        assert_eq!(restored_no_drive.extras_failed, expected_failed);
 
-        // Clearing extras and persisting again clears them on disk too.
+        // Clearing extras and failures and persisting again clears them on disk too.
         with_drive.extras.clear();
+        with_drive.extras_failed.clear();
         with_drive.phase = "Bonus disc".into();
         with_drive.note = "Bonus extras skipped.".into();
         with_drive.persist().unwrap();
         let cleared = read_job(&with_drive.local()).expect("cleared job reads back");
         assert_eq!(cleared.phase, "Bonus disc");
         assert!(cleared.extras.is_empty());
+        assert!(cleared.extras_failed.is_empty());
 
-        // Legacy 12-line job files without an extras line continue to load cleanly.
+        // Legacy 12-line job files without extras lines continue to load cleanly.
         let legacy_dir = home().join("cache").join("999999999-1");
         fs::create_dir_all(&legacy_dir).unwrap();
         fs::write(
@@ -2681,5 +2733,6 @@ mod settings_default_tests {
         let legacy = read_job(&legacy_dir).expect("legacy 12-line job file reads back");
         assert_eq!(legacy.phase, "Extras review");
         assert!(legacy.extras.is_empty());
+        assert!(legacy.extras_failed.is_empty());
     }
 }

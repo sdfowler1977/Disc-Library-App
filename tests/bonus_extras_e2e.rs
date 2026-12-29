@@ -801,6 +801,28 @@ fn bonus_extras_works_over_served_rpc_including_refusal_and_recovery() {
         "RPC should refuse overflowing height: {bad_height}"
     );
 
+    // Path-escaping name template is also refused over served RPC without writing outside.
+    let bad_template = rpc(
+        20,
+        json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "name_template": "../outside/{movie}",
+            "replace": true,
+            "titles": [2],
+        }),
+    );
+    assert!(
+        bad_template["result"]["isError"] == json!(true) || bad_template.get("error").is_some(),
+        "RPC should refuse path-escaping name template: {bad_template}"
+    );
+    assert!(
+        !scratch.root.join("outside").exists(),
+        "refused path-escaping RPC export must not create outside folder"
+    );
+
     // Ordinary export still succeeds immediately after the refusal.
     let export_resp = rpc(
         3,
@@ -1078,4 +1100,107 @@ fn concurrent_exports_over_served_rpc_never_clobber_each_other() {
     }
 
     drop(server);
+}
+
+fn create_dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_err() {
+            let link_win = link.to_string_lossy().replace('/', "\\");
+            let target_win = target.to_string_lossy().replace('/', "\\");
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_win, &target_win])
+                .status()
+                .expect("invoke mklink /J");
+            assert!(status.success(), "mklink /J failed for {link_win}");
+        }
+    }
+}
+
+#[test]
+fn name_template_escape_and_symlink_paths_are_refused_before_publishing() {
+    let scratch = Scratch::new("path-escape");
+    write_movie_disc(&scratch.disc);
+
+    let outside = scratch.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("Sample.mp4");
+    fs::write(&sentinel, b"outside-sentinel").unwrap();
+    let trailer_sentinel = outside.join("Sample - Trailer.mp4");
+    fs::write(&trailer_sentinel, b"trailer-sentinel").unwrap();
+
+    // 1. Traversal and absolute templates are refused before publishing, even with replace=true.
+    for bad_template in [
+        "../outside/{movie}",
+        "..\\outside\\{movie}",
+        "{movie}/../outside",
+        "/outside/{movie}",
+        "C:\\outside\\{movie}",
+    ] {
+        scratch.operation_refusal(
+            &json!({
+                "action": "export",
+                "source": scratch.disc,
+                "output": scratch.out,
+                "movie": "Sample",
+                "name_template": bad_template,
+                "replace": true,
+                "titles": [2],
+            }),
+            "output folder",
+        );
+    }
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside-sentinel");
+    assert_eq!(fs::read(&trailer_sentinel).unwrap(), b"trailer-sentinel");
+
+    // 2. Symlinked / junctioned subdirectories inside output are refused for both template and folder.
+    let link_dir = scratch.out.join("link");
+    create_dir_link(&link_dir, &outside);
+
+    scratch.operation_refusal(
+        &json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "name_template": "link/{movie} - {kind}",
+            "replace": true,
+            "titles": [2],
+        }),
+        "symlink",
+    );
+    scratch.operation_refusal(
+        &json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+            "folder": "link",
+            "replace": true,
+            "titles": [2],
+        }),
+        "symlink",
+    );
+    assert_eq!(fs::read(&trailer_sentinel).unwrap(), b"trailer-sentinel");
+
+    // 3. A safe relative nested template stays inside output and publishes a valid MP4.
+    let nested = scratch.operation(&json!({
+        "action": "export",
+        "source": scratch.disc,
+        "output": scratch.out,
+        "movie": "Sample",
+        "name_template": "{movie}/{kind}/{title}",
+        "titles": [2],
+    }));
+    let nested_path = PathBuf::from(nested["saved"][0]["path"].as_str().unwrap());
+    assert_eq!(
+        nested_path,
+        scratch.out.join("Sample").join("Trailer").join("2.mp4")
+    );
+    assert!(nested_path.is_file());
+    scratch.probe(&nested_path);
 }
