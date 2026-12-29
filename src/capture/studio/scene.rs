@@ -898,6 +898,7 @@ mod tests {
     #[test]
     fn chroma_key_scene_colours_honor_memory_policy_and_yolo() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = disc_library::memory_budget::SharedBudgetTestGuard::lock();
         let saved = disc_library::memory_budget::shared_config();
         let make_large_scene = || {
             let colours = vec![json!([0, 255, 0, 255]); 2048];
