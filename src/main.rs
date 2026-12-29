@@ -149,6 +149,8 @@ mod qoi_sequence;
 mod bmp_sequence;
 mod psd_sequence;
 mod farbfeld_sequence;
+mod dds_bc;
+mod dds_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
