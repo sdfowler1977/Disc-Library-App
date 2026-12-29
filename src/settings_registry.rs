@@ -6318,7 +6318,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "spoken_language",
         "Identify the spoken language of audio tracks from the audio itself, with the measured confidence behind the answer, the stretches of the source that carry it and the tracks whose spoken language disagrees with their container tag (source, sources, track, report, minimum_confidence, analysis_seconds, preferred_languages, mismatch_policy)",
-        r#"{"minimum_confidence":0.303650,"analysis_seconds":60,"mismatch_policy":"preserve_all"}"#,
+        r#"{"minimum_confidence":0.441163,"analysis_seconds":60,"mismatch_policy":"preserve_all"}"#,
     ),
     (
         "live_voice_chain",

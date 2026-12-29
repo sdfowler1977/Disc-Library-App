@@ -27,12 +27,7 @@ use super::dsp;
 use super::features::{self, FrontEnd};
 use super::profile::{self, FEATURE_COUNT, FEATURE_NAMES};
 use super::voice;
-
-/// Length of one window of speech the models are fitted on.
-const WINDOW_SECONDS: f64 = 20.0;
-
-/// Number of windows taken from one recording.
-const WINDOWS_PER_FILE: usize = 3;
+use super::{WINDOW_HOP_SECONDS, WINDOW_SECONDS};
 
 /// Smallest number of measurements a model may use.
 const MIN_MEASUREMENTS: usize = 4;
@@ -55,6 +50,10 @@ enum Distance {
     Pooled,
     /// Every language is measured in the spread of its own speech.
     PerLanguage,
+    /// Every language is measured in the shape the whole corpus shows,
+    /// which takes the way the measurements lean on one another into
+    /// account.
+    Mahalanobis,
 }
 
 impl Distance {
@@ -63,6 +62,7 @@ impl Distance {
         match self {
             Distance::Pooled => "pooled",
             Distance::PerLanguage => "per_language",
+            Distance::Mahalanobis => "mahalanobis",
         }
     }
 }
@@ -94,6 +94,7 @@ impl Fitted {
     fn spread(&self, language: usize, measurement: usize, distance: Distance) -> f64 {
         match distance {
             Distance::Pooled => self.pooled[measurement],
+            Distance::Mahalanobis => self.pooled[measurement],
             Distance::PerLanguage => {
                 let own = self.spreads[language][measurement];
                 let pooled = self.pooled[measurement];
@@ -106,16 +107,134 @@ impl Fitted {
     }
 }
 
+/// The shape the measurements are compared in.
+///
+/// The measurements of a voice do not move on their own: a voice that
+/// speaks low speaks low in every measurement at once. A language read
+/// in the shape the whole corpus shows therefore takes the way the
+/// measurements lean on one another into account, which a measurement
+/// read in its own spread cannot do.
+///
+/// The shape is pulled a little toward the spread of the single
+/// measurements, so that a measurement the corpus barely moves in cannot
+/// carry the reading on its own.
+struct Shape {
+    /// The lower triangular factor of the shape.
+    factor: Vec<Vec<f64>>,
+}
+
+/// How much of the shape is taken from the spread of the single
+/// measurements.
+const SHAPE_SHRINKAGE: f64 = 0.2;
+
+impl Shape {
+    /// The shape of the measurements, measured over the training samples.
+    fn of(samples: &[Sample], training: &[bool], fitted: &Fitted, selected: &[usize]) -> Shape {
+        let size = selected.len();
+        let mut covariance = vec![vec![0.0f64; size]; size];
+        let mut count = 0usize;
+        for (language, name) in fitted.languages.iter().enumerate() {
+            let mean = &fitted.means[language];
+            for (index, sample) in samples.iter().enumerate() {
+                if !training[index] || &sample.language != name {
+                    continue;
+                }
+                let delta: Vec<f64> = selected
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, feature)| sample.values[*feature] - mean[slot])
+                    .collect();
+                for row in 0..size {
+                    for column in 0..size {
+                        covariance[row][column] += delta[row] * delta[column];
+                    }
+                }
+                count += 1;
+            }
+        }
+        if count > 0 {
+            for row in 0..size {
+                for column in 0..size {
+                    covariance[row][column] /= count as f64;
+                }
+            }
+        }
+        for row in 0..size {
+            for column in 0..size {
+                if row != column {
+                    covariance[row][column] *= 1.0 - SHAPE_SHRINKAGE;
+                }
+            }
+        }
+        Shape {
+            factor: cholesky(&covariance),
+        }
+    }
+
+    /// The squared distance between a measurement and a language's mean.
+    fn distance(&self, values: &[f64], selected: &[usize], mean: &[f64]) -> f64 {
+        let size = selected.len();
+        let mut total = 0.0f64;
+        let mut solved = vec![0.0f64; size];
+        for row in 0..size {
+            let mut value = values[selected[row]] - mean[row];
+            for index in 0..row {
+                value -= self.factor[row][index] * solved[index];
+            }
+            solved[row] = value / self.factor[row][row].max(1e-9);
+            total += solved[row] * solved[row];
+        }
+        total
+    }
+}
+
+/// The lower triangular factor of a matrix that is read as positive
+/// definite.
+fn cholesky(matrix: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let size = matrix.len();
+    let mut factor = vec![vec![0.0f64; size]; size];
+    for row in 0..size {
+        for column in 0..=row {
+            let mut total = matrix[row][column];
+            for index in 0..column {
+                total -= factor[row][index] * factor[column][index];
+            }
+            if row == column {
+                factor[row][column] = total.max(1e-12).sqrt();
+            } else {
+                factor[row][column] = total / factor[column][column].max(1e-9);
+            }
+        }
+    }
+    factor
+}
+
 /// The result of holding every recording out of the fit that reads it.
 struct Validation {
     /// Accuracy reached with every number of measurements, from
     /// [`MIN_MEASUREMENTS`] upwards.
     accuracy: Vec<f64>,
-    /// The scores every held out window reached, with the language it was
-    /// really read in, for every number of measurements.
-    out_of_fold: Vec<Vec<(usize, Vec<f64>)>>,
-    /// How many windows were held out.
-    windows: usize,
+    /// Accuracy reached when the recording is named by the language most
+    /// of its windows name, for every number of measurements.
+    vote_accuracy: Vec<f64>,
+    /// What every held out recording was read as, for every number of
+    /// measurements.
+    out_of_fold: Vec<Vec<Reading>>,
+    /// How many recordings were held out.
+    recordings: usize,
+}
+
+/// What one held out recording was read as.
+struct Reading {
+    /// Index of the language the recording was really read in.
+    expected: usize,
+    /// Log likelihood under every language, with the evidence of the
+    /// recording's windows averaged.
+    ///
+    /// The average is what the detector reads the belief of a reading
+    /// from, so a recording that carries more speech is held to the same
+    /// belief as a recording that carries less.
+    scores: Vec<f64>,
 }
 
 /// Read a mono or stereo wave file into samples.
@@ -176,6 +295,10 @@ fn read_wave(path: &Path) -> Option<(Vec<f64>, u32)> {
 }
 
 /// Measure every window of one recording.
+///
+/// The windows are the ones the detector reads: the same length and the
+/// same hop, so that the measurements the models are fitted on are the
+/// ones the detector will take.
 fn measure_file(path: &Path, front_end: FrontEnd) -> Vec<(String, String, Vec<f64>)> {
     let name = path
         .file_stem()
@@ -187,30 +310,33 @@ fn measure_file(path: &Path, front_end: FrontEnd) -> Vec<(String, String, Vec<f6
     };
     let resampled = dsp::resample(&mono, rate, dsp::ANALYSIS_RATE);
     let window = (WINDOW_SECONDS * f64::from(dsp::ANALYSIS_RATE)) as usize;
+    let hop = (WINDOW_HOP_SECONDS * f64::from(dsp::ANALYSIS_RATE)).max(1.0) as usize;
     if resampled.len() < window {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for index in 0..WINDOWS_PER_FILE {
-        let span = resampled.len() - window;
-        let start = if WINDOWS_PER_FILE == 1 {
-            0
-        } else {
-            span * index / (WINDOWS_PER_FILE - 1)
-        };
+    let mut start = 0usize;
+    while start + window <= resampled.len() {
         let slice = &resampled[start..start + window];
         let set = features::extract_with(slice, dsp::ANALYSIS_RATE, front_end);
         let analysis = voice::analyze(&set);
         let Some(measured) = profile::profile(&analysis.tokens, &set.frames, &analysis.classes)
         else {
+            start += hop;
             continue;
         };
         out.push((language.clone(), name.clone(), measured.values));
+        start += hop;
     }
     out
 }
 
 /// Every recording in a folder, in name order.
+///
+/// The corpus is read to the same depth for every language, so that a
+/// language the archive holds many readers of does not carry the fit on
+/// its own. The depth is given by
+/// `SPOKEN_LANGUAGE_BOOKS_PER_LANGUAGE`.
 fn recordings(folder: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = fs::read_dir(folder)
         .map(|entries| {
@@ -226,7 +352,31 @@ fn recordings(folder: &Path) -> Vec<PathBuf> {
         })
         .unwrap_or_default();
     paths.sort();
-    paths
+    let depth: Option<usize> = std::env::var("SPOKEN_LANGUAGE_BOOKS_PER_LANGUAGE")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    let Some(depth) = depth else {
+        return paths;
+    };
+    let mut kept: Vec<PathBuf> = Vec::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in paths {
+        let language = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .split('_')
+            .next()
+            .unwrap_or("und")
+            .to_string();
+        let count = counts.entry(language).or_insert(0);
+        if *count >= depth {
+            continue;
+        }
+        *count += 1;
+        kept.push(path);
+    }
+    kept
 }
 
 /// The languages of the corpus, in name order.
@@ -353,12 +503,17 @@ fn score_window(
     selected: &[usize],
     fitted: &Fitted,
     distance: Distance,
+    shape: Option<&Shape>,
 ) -> Vec<f64> {
     fitted
         .means
         .iter()
         .enumerate()
         .map(|(language, mean)| {
+            if let Distance::Mahalanobis = distance {
+                let shape = shape.expect("the shape is measured for the reading");
+                return -0.5 * shape.distance(values, selected, mean);
+            }
             let mut total = 0.0f64;
             for slot in 0..mean.len() {
                 let spread = fitted.spread(language, slot, distance).max(1e-9);
@@ -403,6 +558,11 @@ fn search_counts() -> Vec<usize> {
 /// the same voice saying the same thing and would otherwise appear on both
 /// sides of the hold.
 ///
+/// A held out recording is read the way the detector reads it: the
+/// evidence of its windows is added together and the recording is named
+/// by the language that evidence points at. The accuracy the validation
+/// reports is therefore the accuracy a track of that recording reaches.
+///
 /// The numbers of measurements to try are given, so the search can look at
 /// a few of them while the winning one is measured on its own.
 fn validate(
@@ -413,11 +573,12 @@ fn validate(
 ) -> Validation {
     let files = files_of(samples);
     let mut correct = vec![0usize; counts.len()];
+    let mut voted_correct = vec![0usize; counts.len()];
     let mut total = 0usize;
-    let mut out_of_fold: Vec<Vec<(usize, Vec<f64>)>> = vec![Vec::new(); counts.len()];
+    let mut out_of_fold: Vec<Vec<Reading>> = (0..counts.len()).map(|_| Vec::new()).collect();
     for file in &files {
         let training: Vec<bool> = samples.iter().map(|sample| &sample.file != file).collect();
-        let mut ranking = separability(samples, &training, languages);
+        let ranking = separability(samples, &training, languages);
         let mut order: Vec<usize> = (0..FEATURE_COUNT).collect();
         order.sort_by(|a, b| {
             ranking[*b]
@@ -427,32 +588,72 @@ fn validate(
         for (slot, count) in counts.iter().enumerate() {
             let selected = &order[..*count];
             let fitted = fit_models(samples, &training, languages, selected);
+            let shape = if distance == Distance::Mahalanobis {
+                Some(Shape::of(samples, &training, &fitted, selected))
+            } else {
+                None
+            };
+            let mut totals = vec![0.0f64; languages.len()];
+            let mut votes = vec![0usize; languages.len()];
+            let mut windows = 0usize;
+            let mut expected = usize::MAX;
             for (index, sample) in samples.iter().enumerate() {
                 if training[index] {
                     continue;
                 }
-                let scores = score_window(&sample.values, selected, &fitted, distance);
-                let expected = languages
+                let scores = score_window(&sample.values, selected, &fitted, distance, shape.as_ref());
+                for (language, score) in scores.iter().enumerate() {
+                    totals[language] += *score;
+                }
+                votes[best_of(&scores)] += 1;
+                windows += 1;
+                expected = languages
                     .iter()
                     .position(|language| language == &sample.language)
                     .unwrap_or(usize::MAX);
-                if best_of(&scores) == expected {
-                    correct[slot] += 1;
-                }
-                out_of_fold[slot].push((expected, scores));
             }
+            if windows == 0 {
+                continue;
+            }
+            if best_of(&totals) == expected {
+                correct[slot] += 1;
+            }
+            let mut voted = 0usize;
+            for (language, count) in votes.iter().enumerate() {
+                if *count > votes[voted] {
+                    voted = language;
+                }
+            }
+            if voted == expected {
+                voted_correct[slot] += 1;
+            }
+            // The reading is held to the belief of a single window, so
+            // that the confidence the detector reports means the same
+            // thing for a short clip and for a long track.
+            let averaged: Vec<f64> = totals
+                .iter()
+                .map(|total| total / windows as f64)
+                .collect();
+            out_of_fold[slot].push(Reading {
+                expected,
+                scores: averaged,
+            });
         }
-        total += samples.iter().filter(|s| &s.file == file).count();
-        ranking.clear();
+        total += 1;
     }
     let accuracy = correct
         .iter()
         .map(|hits| *hits as f64 / total.max(1) as f64)
         .collect();
+    let vote_accuracy = voted_correct
+        .iter()
+        .map(|hits| *hits as f64 / total.max(1) as f64)
+        .collect();
     Validation {
         accuracy,
+        vote_accuracy,
         out_of_fold,
-        windows: total,
+        recordings: total,
     }
 }
 
@@ -463,25 +664,30 @@ fn validate(
 /// All three are chosen on the speech the models were not measured from,
 /// so the confidence the detector reports is as sharp and as honest as the
 /// held back speech allows.
-fn calibrate(out_of_fold: &[(usize, Vec<f64>)]) -> (f64, f64, f64) {
+fn calibrate(out_of_fold: &[Reading]) -> (f64, f64, f64) {
     let mut best_temperature = 1.0;
     let mut best_quality = f64::NEG_INFINITY;
     let mut temperature = 0.05;
-    while temperature < 40.0 {
+    while temperature < 400.0 {
         let mut quality = 0.0f64;
         let mut count = 0usize;
-        for (expected, scores) in out_of_fold {
-            if scores.len() < 2 {
+        for reading in out_of_fold {
+            if reading.scores.len() < 2 {
                 continue;
             }
-            let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let total: f64 = scores
+            let top = reading
+                .scores
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = reading
+                .scores
                 .iter()
                 .map(|value| ((value - top) / temperature).exp())
                 .sum();
-            let own = scores[*expected];
+            let own = reading.scores[reading.expected];
             let log_likelihood = (own - top) / temperature - total.ln();
-            quality += if best_of(scores) == *expected {
+            quality += if best_of(&reading.scores) == reading.expected {
                 log_likelihood
             } else {
                 log_likelihood - 10.0
@@ -499,13 +705,15 @@ fn calibrate(out_of_fold: &[(usize, Vec<f64>)]) -> (f64, f64, f64) {
     }
 
     // The score gap below which an answer is not trusted: nine of every
-    // ten correct answers reach it.
+    // ten correct answers reach it. The gap is measured per window, so
+    // that a recording read from more windows is not held to a wider gap
+    // than one read from fewer.
     let mut gaps: Vec<f64> = Vec::new();
-    for (expected, scores) in out_of_fold {
-        if scores.len() < 2 || best_of(scores) != *expected {
+    for reading in out_of_fold {
+        if reading.scores.len() < 2 || best_of(&reading.scores) != reading.expected {
             continue;
         }
-        let mut sorted = scores.clone();
+        let mut sorted = reading.scores.clone();
         sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         gaps.push(sorted[0] - sorted[1]);
     }
@@ -528,21 +736,29 @@ fn calibrate(out_of_fold: &[(usize, Vec<f64>)]) -> (f64, f64, f64) {
 /// wrong ones. A reading under the bar is reported as uncertain, and a
 /// track whose reading is under the bar is never allowed to contradict
 /// its container tag.
-fn trust_threshold(out_of_fold: &[(usize, Vec<f64>)], temperature: f64) -> f64 {
+fn trust_threshold(out_of_fold: &[Reading], temperature: f64) -> f64 {
     let mut readings: Vec<(f64, bool)> = Vec::with_capacity(out_of_fold.len());
-    for (expected, scores) in out_of_fold {
-        if scores.len() < 2 {
+    for reading in out_of_fold {
+        if reading.scores.len() < 2 {
             continue;
         }
-        let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = scores
+        let top = reading
+            .scores
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = reading
+            .scores
             .iter()
             .map(|value| ((value - top) / temperature).exp())
             .sum();
         if total <= 0.0 || !total.is_finite() {
             continue;
         }
-        readings.push((1.0 / total, best_of(scores) == *expected));
+        readings.push((
+            1.0 / total,
+            best_of(&reading.scores) == reading.expected,
+        ));
     }
     let right = readings.iter().filter(|(_, correct)| *correct).count();
     let wrong = readings.len() - right;
@@ -571,17 +787,14 @@ fn trust_threshold(out_of_fold: &[(usize, Vec<f64>)], temperature: f64) -> f64 {
     best_bar
 }
 
-/// The language of every window, and how often each one was named.
-fn confusion(
-    out_of_fold: &[(usize, Vec<f64>)],
-    languages: &[String],
-) -> Vec<Vec<usize>> {
+/// The language of every recording, and how often each one was named.
+fn confusion(out_of_fold: &[Reading], languages: &[String]) -> Vec<Vec<usize>> {
     let mut table = vec![vec![0usize; languages.len()]; languages.len()];
-    for (expected, scores) in out_of_fold {
-        if *expected >= languages.len() {
+    for reading in out_of_fold {
+        if reading.expected >= languages.len() {
             continue;
         }
-        table[*expected][best_of(scores)] += 1;
+        table[reading.expected][best_of(&reading.scores)] += 1;
     }
     table
 }
@@ -593,6 +806,7 @@ fn write_models(
     distance: Distance,
     fitted: &Fitted,
     selected: &[usize],
+    shape: Option<&Shape>,
     temperature: f64,
     margin: f64,
     threshold: f64,
@@ -613,6 +827,7 @@ fn write_models(
     out.push_str(match distance {
         Distance::Pooled => "spread the whole corpus shows",
         Distance::PerLanguage => "spread of each language's own speech",
+        Distance::Mahalanobis => "shape the whole corpus shows",
     });
     out.push_str(".\n");
     out.push('\n');
@@ -627,6 +842,16 @@ fn write_models(
         front_end.name()
     ));
     out.push('\n');
+    out.push_str("/// The comparison the models were measured with.\n");
+    out.push_str("///\n");
+    out.push_str("/// The detector reads the measurements the way the models\n");
+    out.push_str("/// were measured, so that the reading it reports is the\n");
+    out.push_str("/// reading the measurements describe.\n");
+    out.push_str(&format!(
+        "pub const DISTANCE: &str = \"{}\";\n",
+        distance.name()
+    ));
+    out.push('\n');
     out.push_str("/// Indexes of the measurements the models use, in the order of\n");
     out.push_str("/// `super::profile::FEATURE_NAMES`.\n");
     out.push_str("pub const FEATURE_INDEXES: &[usize] = &[");
@@ -637,6 +862,29 @@ fn write_models(
         out.push_str(&format!("{feature}, "));
     }
     out.push_str("\n];\n");
+    out.push('\n');
+    if let Some(shape) = shape {
+        out.push_str("/// The shape the measurements are compared in, row by row.\n");
+        out.push_str("///\n");
+        out.push_str("/// Only the lower triangle is carried, because the upper\n");
+        out.push_str("/// triangle holds the same figures read the other way round.\n");
+        out.push_str("pub const SHAPE: &[f64] = &[");
+        for row in 0..selected.len() {
+            for column in 0..=row {
+                if column % 6 == 0 {
+                    out.push_str("\n    ");
+                }
+                out.push_str(&format!("{:.8}, ", shape.factor[row][column]));
+            }
+        }
+        out.push_str("\n];\n");
+    } else {
+        out.push_str("/// The shape the measurements are compared in, row by row.\n");
+        out.push_str("///\n");
+        out.push_str("/// The models were measured in the spread of the single\n");
+        out.push_str("/// measurements, so no shape is carried.\n");
+        out.push_str("pub const SHAPE: &[f64] = &[];\n");
+    }
     out.push('\n');
     out.push_str("/// Temperature of the posterior, in nats.\n");
     out.push_str("pub const POSTERIOR_TEMPERATURE: f64 = ");
@@ -677,7 +925,16 @@ fn write_models(
             if position % 8 == 0 {
                 out.push_str("\n            ");
             }
-            let spread = fitted.spread(index, position, distance);
+            let spread = match shape {
+                Some(shape) => {
+                    let mut variance = 0.0f64;
+                    for part in 0..=position {
+                        variance += shape.factor[position][part] * shape.factor[position][part];
+                    }
+                    variance.sqrt()
+                }
+                None => fitted.spread(index, position, distance),
+            };
             out.push_str(&format!("{spread:.8}, "));
         }
         out.push_str("\n        ],\n    },\n");
@@ -714,11 +971,28 @@ fn fit_the_language_models() {
     let mut best: Option<(FrontEnd, Distance, usize, f64)> = None;
     let mut best_curve: Vec<(usize, f64)> = Vec::new();
     let mut measured: Vec<(FrontEnd, Vec<Sample>)> = Vec::new();
-    for front_end in [
-        FrontEnd::DoubleDifference,
-        FrontEnd::PreEmphasis,
-        FrontEnd::Plain,
-    ] {
+    // The search finds the front end, the distance and the number of
+    // measurements that read the held back speech best. The refit keeps
+    // the front end and the distance that are shipped and measures the
+    // models again, for a change in the way a source is read.
+    let refit = std::env::var("SPOKEN_LANGUAGE_REFIT").is_ok();
+    let front_ends: Vec<FrontEnd> = if refit {
+        vec![FrontEnd::from_name(super::model_data::FRONT_END)
+            .expect("the shipped front end is one the tool knows")]
+    } else {
+        vec![
+            FrontEnd::DoubleDifference,
+            FrontEnd::PreEmphasis,
+            FrontEnd::Plain,
+        ]
+    };
+    let distances: Vec<Distance> = vec![
+        Distance::Pooled,
+        Distance::PerLanguage,
+        Distance::Mahalanobis,
+    ];
+    let counts: Vec<usize> = search_counts();
+    for front_end in front_ends {
         let mut samples: Vec<Sample> = Vec::new();
         for path in &paths {
             for (language, file, values) in measure_file(path, front_end) {
@@ -734,34 +1008,36 @@ fn fit_the_language_models() {
         }
         measured.push((front_end, samples.clone()));
         let languages = languages_of(&samples);
-        for distance in [Distance::Pooled, Distance::PerLanguage] {
-            let validation = validate(&samples, &languages, distance, &search_counts());
+        for distance in &distances {
+            let validation = validate(&samples, &languages, *distance, &counts);
             let mut reached = 0.0f64;
-            let mut count = MIN_MEASUREMENTS;
+            let mut chosen = 0usize;
             for (index, accuracy) in validation.accuracy.iter().enumerate() {
                 if *accuracy > reached {
                     reached = *accuracy;
-                    count = search_counts()[index];
+                    chosen = index;
                 }
             }
+            let count = counts[chosen];
             println!(
-                "front end {} distance {}: {:.1} on speech held out of the fit, {} measurements, {} windows",
+                "front end {} distance {}: {:.1} on speech held out of the fit, {} measurements, {} recordings, {:.1} by the vote of the windows",
                 front_end.name(),
                 distance.name(),
                 reached * 100.0,
                 count,
-                validation.windows
+                validation.recordings,
+                validation.vote_accuracy[chosen] * 100.0
             );
             let better = match &best {
                 None => true,
                 Some((_, _, _, held)) => reached > *held,
             };
             if better {
-                best = Some((front_end, distance, count, reached));
+                best = Some((front_end, *distance, count, reached));
                 best_curve = validation
                     .accuracy
                     .iter()
-                    .zip(search_counts().iter())
+                    .zip(counts.iter())
                     .map(|(accuracy, count)| (*count, *accuracy))
                     .collect();
             }
@@ -789,22 +1065,26 @@ fn fit_the_language_models() {
         .map(|(_, samples)| samples)
         .expect("the winning front end was measured");
     let languages = languages_of(&samples);
-    let mut ranking = separability(&samples, &vec![true; samples.len()], &languages);
+    let ranking = separability(&samples, &vec![true; samples.len()], &languages);
     let mut order: Vec<usize> = (0..FEATURE_COUNT).collect();
     order.sort_by(|a, b| {
         ranking[*b]
             .partial_cmp(&ranking[*a])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    ranking.clear();
-    let selected = &order[..count];
-    let fitted = fit_models(&samples, &vec![true; samples.len()], &languages, selected);
+    let selected: Vec<usize> = order[..count].to_vec();
+    let fitted = fit_models(&samples, &vec![true; samples.len()], &languages, &selected);
 
     // The temperature, the gap and the bar are taken from the held back
     // speech, so the confidence the detector reports is honest about what
     // the models can tell apart.
     let validation = validate(&samples, &languages, distance, &[count]);
     let held = &validation.out_of_fold[0];
+    println!(
+        "the models name {:.1} of the recordings they were not fitted to, {:.1} by the vote of the windows",
+        validation.accuracy[0] * 100.0,
+        validation.vote_accuracy[0] * 100.0
+    );
     let (temperature, margin, threshold) = calibrate(held);
     println!(
         "temperature {temperature:.3}, score gap {margin:.3}, trust bar {threshold:.3}"
@@ -842,12 +1122,23 @@ fn fit_the_language_models() {
         })
         .collect();
     let path = Path::new(&out);
+    let shape = if distance == Distance::Mahalanobis {
+        Some(Shape::of(
+            &samples,
+            &vec![true; samples.len()],
+            &fitted,
+            &selected,
+        ))
+    } else {
+        None
+    };
     write_models(
         path,
         front_end,
         distance,
         &fitted,
-        selected,
+        &selected,
+        shape.as_ref(),
         temperature,
         margin,
         threshold,

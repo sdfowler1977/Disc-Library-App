@@ -62,14 +62,21 @@ pub const MIN_SPEECH_SECONDS: f64 = 2.0;
 /// Smallest share of a source that must hold speech.
 pub const MIN_SPEECH_SHARE: f64 = 0.15;
 
-/// Length of the window used to read a stretch of the source.
-const SEGMENT_WINDOW_MS: u64 = 5000;
+/// Length of one window of speech the detector reads.
+///
+/// The window is the unit the models were fitted on. A source is read in
+/// several windows and the evidence of the windows is added together, so
+/// a longer stretch of speech is read with more evidence than a shorter
+/// one, and a source that carries less than one window cannot be read at
+/// all.
+///
+/// The belief the reading carries is read from the evidence of one window,
+/// so that the measured bar means the same thing for a short clip and for
+/// a long track.
+pub const WINDOW_SECONDS: f64 = 20.0;
 
-/// Hop between the windows used to read a stretch of the source.
-const SEGMENT_HOP_MS: u64 = 1000;
-
-/// Shortest window that can carry a language answer.
-const MIN_SEGMENT_TOKENS: usize = 3;
+/// Hop between the windows the detector reads.
+pub const WINDOW_HOP_SECONDS: f64 = 10.0;
 
 /// One language the detector considered.
 #[derive(Clone, Debug, Serialize)]
@@ -163,34 +170,135 @@ fn analyze_mono(mono: &[f64], sample_rate: u32, minimum_confidence: f64) -> Spok
     let resampled = dsp::resample(mono, sample_rate, dsp::ANALYSIS_RATE);
     let set = features::extract(&resampled, dsp::ANALYSIS_RATE);
     let analysis = voice::analyze(&set);
-    let scored = match profile::profile(&analysis.tokens, &set.frames, &analysis.classes) {
-        Some(measured) => score::score(&measured),
-        None => Vec::new(),
-    };
-    build_report(&analysis, &scored, &set, minimum_confidence)
+    let windows = read_windows(&analysis, &set, resampled.len());
+    build_report(&analysis, &windows, minimum_confidence)
+}
+
+/// One window of the source the detector read.
+struct Window {
+    /// Start of the window in milliseconds.
+    start_ms: u64,
+    /// End of the window in milliseconds.
+    end_ms: u64,
+    /// Log likelihood under every language, in the order the models are held.
+    likelihoods: Vec<f64>,
+}
+
+/// Read the source in the windows the models were fitted on.
+///
+/// The windows are laid out in the samples of the source, so that the
+/// detector reads a track exactly as the models were fitted on the
+/// recordings. They overlap, so the whole of the source is covered and no
+/// part of it is counted twice in one window. A window that holds no
+/// speech to measure is left out: it carries no evidence either for a
+/// language or against one.
+fn read_windows(
+    analysis: &voice::VoiceAnalysis,
+    set: &features::FrameSet,
+    samples: usize,
+) -> Vec<Window> {
+    let rate = f64::from(dsp::ANALYSIS_RATE);
+    let window = (WINDOW_SECONDS * rate) as usize;
+    let hop = (WINDOW_HOP_SECONDS * rate).max(1.0) as usize;
+    if samples < window {
+        return Vec::new();
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    let mut start = 0usize;
+    while start + window <= samples {
+        starts.push(start);
+        start += hop;
+    }
+
+    // The samples of one frame step, so that a window of samples is the
+    // window of frames that covers the same stretch of the source.
+    let step = (u64::from(dsp::ANALYSIS_RATE) * u64::from(dsp::HOP_MS.max(1)) / 1000).max(1)
+        as usize;
+    let mut windows = Vec::new();
+    for start in starts {
+        // The last window runs to the end of the audio that is there, so
+        // that no stretch of the report reaches past the source.
+        let end = (start + window).min(samples);
+        let start_ms = (start as u64 * 1000) / u64::from(dsp::ANALYSIS_RATE);
+        let end_ms = (end as u64 * 1000) / u64::from(dsp::ANALYSIS_RATE);
+        let tokens: Vec<voice::VowelToken> = analysis
+            .tokens
+            .iter()
+            .filter(|token| {
+                let middle = (token.start_ms + token.end_ms) / 2;
+                middle >= start_ms && middle < end_ms
+            })
+            .cloned()
+            .collect();
+        let first = start / step;
+        let last = (end / step).min(set.frames.len());
+        if last <= first {
+            continue;
+        }
+        let frames = &set.frames[first..last];
+        let classes = &analysis.classes[first..last];
+        let Some(measured) = profile::profile(&tokens, frames, classes) else {
+            continue;
+        };
+        windows.push(Window {
+            start_ms,
+            end_ms,
+            likelihoods: score::log_likelihoods(&measured),
+        });
+    }
+    windows
 }
 
 fn build_report(
     analysis: &voice::VoiceAnalysis,
-    scored: &[score::ScoredLanguage],
-    set: &features::FrameSet,
+    windows: &[Window],
     minimum_confidence: f64,
 ) -> SpokenLanguageReport {
-    let top = scored.first();
-    let runner_up = scored.get(1);
-    let margin = match (top, runner_up) {
-        (Some(first), Some(second)) => first.score - second.score,
-        (Some(first), None) => first.score,
+    // The evidence of every window is gathered and averaged, so that the
+    // belief the reading carries is the belief the windows agree on
+    // rather than a number that grows with the length of the source.
+    let mut totals = vec![0.0f64; models::LANGUAGES.len()];
+    for window in windows {
+        for (slot, likelihood) in window.likelihoods.iter().enumerate() {
+            totals[slot] += *likelihood;
+        }
+    }
+    // The belief the reading carries is read from the evidence of one
+    // window, and not from the evidence of the whole source. A source
+    // that carries more speech is read with more evidence, but it is held
+    // to the same belief, so the measured bar means the same thing for a
+    // short clip and for a long track.
+    let count = windows.len().max(1) as f64;
+    let averaged: Vec<f64> = totals.iter().map(|value| value / count).collect();
+    let probabilities = score::share(&averaged);
+    let mut ranked: Vec<usize> = (0..probabilities.len()).collect();
+    ranked.sort_by(|a, b| {
+        probabilities[*b]
+            .partial_cmp(&probabilities[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // A source that carries no speech to measure is given no language.
+    let best = if windows.is_empty() {
+        None
+    } else {
+        ranked.first().copied()
+    };
+    let runner_up = ranked.get(1).copied();
+    // The gap between the best language and the one behind it is measured
+    // per window, so that a longer stretch of speech is not held to a
+    // wider gap than a shorter one.
+    let margin = match (best, runner_up) {
+        (Some(first), Some(second)) => averaged[first] - averaged[second],
         _ => 0.0,
     };
-    let confidence = top.map(|entry| entry.probability).unwrap_or(0.0);
+    let confidence = best.map(|index| probabilities[index]).unwrap_or(0.0);
 
     let speech_share = if analysis.analyzed_seconds > 0.0 {
         analysis.speech_seconds / analysis.analyzed_seconds
     } else {
         0.0
     };
-    let reason = if analysis.speech_seconds < MIN_SPEECH_SECONDS {
+    let reason = if windows.is_empty() || analysis.speech_seconds < MIN_SPEECH_SECONDS {
         "not_enough_speech"
     } else if speech_share < MIN_SPEECH_SHARE {
         "mostly_not_speech"
@@ -203,21 +311,31 @@ fn build_report(
     };
     let uncertain = reason != "identified";
 
-    let candidates = scored
-        .iter()
-        .take(6)
-        .map(|entry| LanguageCandidate {
-            language: entry.model.code,
-            language_name: entry.model.name,
-            confidence: entry.probability,
-        })
-        .collect();
+    let candidates = if windows.is_empty() {
+        // No window of the source carried speech to measure, so no
+        // language was considered.
+        Vec::new()
+    } else {
+        ranked
+            .iter()
+            .take(6)
+            .map(|index| LanguageCandidate {
+                language: models::LANGUAGES[*index].code,
+                language_name: models::LANGUAGES[*index].name,
+                confidence: probabilities[*index],
+            })
+            .collect()
+    };
 
-    let segments = read_segments(analysis, set);
+    let segments = read_segments(windows, analysis.analyzed_seconds);
 
     SpokenLanguageReport {
-        language: top.map(|entry| entry.model.code).unwrap_or("und"),
-        language_name: top.map(|entry| entry.model.name).unwrap_or("Undetermined"),
+        language: best
+            .map(|index| models::LANGUAGES[index].code)
+            .unwrap_or("und"),
+        language_name: best
+            .map(|index| models::LANGUAGES[index].name)
+            .unwrap_or("Undetermined"),
         confidence,
         uncertain,
         reason,
@@ -233,52 +351,44 @@ fn build_report(
 }
 
 /// Read the language of every stretch of the source.
-fn read_segments(analysis: &voice::VoiceAnalysis, set: &features::FrameSet) -> Vec<LanguageSegment> {
-    if analysis.tokens.is_empty() {
-        return Vec::new();
-    }
-    let total_ms = (analysis.analyzed_seconds * 1000.0) as u64;
-    if total_ms < SEGMENT_WINDOW_MS {
-        return Vec::new();
-    }
-    let hop = u64::from(dsp::HOP_MS.max(1));
-    let mut raw: Vec<LanguageSegment> = Vec::new();
-    let mut start = 0u64;
-    while start + SEGMENT_WINDOW_MS <= total_ms {
-        let end = start + SEGMENT_WINDOW_MS;
-        let window_tokens: Vec<voice::VowelToken> = analysis
-            .tokens
-            .iter()
-            .filter(|token| {
-                let middle = (token.start_ms + token.end_ms) / 2;
-                middle >= start && middle < end
-            })
-            .cloned()
-            .collect();
-        if window_tokens.len() >= MIN_SEGMENT_TOKENS {
-            let first = (start / hop) as usize;
-            let last = ((end / hop) as usize).min(set.frames.len());
-            if last > first {
-                let window_frames = &set.frames[first..last];
-                let window_classes = &analysis.classes[first..last];
-                let window_profile =
-                    profile::profile(&window_tokens, window_frames, window_classes);
-                if let Some(measured) = window_profile {
-                    let window_scored = score::score(&measured);
-                    if let Some(best) = window_scored.first() {
-                        raw.push(LanguageSegment {
-                            start_ms: start,
-                            end_ms: end,
-                            language: best.model.code,
-                            language_name: best.model.name,
-                            confidence: best.probability,
-                        });
-                    }
-                }
+fn read_segments(windows: &[Window], analyzed_seconds: f64) -> Vec<LanguageSegment> {
+    // The stretches of the report cover the audio that was analysed and
+    // no more, so no stretch reaches past the reading.
+    let analyzed_ms = (analyzed_seconds * 1000.0) as u64;
+    let raw: Vec<LanguageSegment> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            let probabilities = score::share(&window.likelihoods);
+            let mut ranked: Vec<usize> = (0..probabilities.len()).collect();
+            ranked.sort_by(|a, b| {
+                probabilities[*b]
+                    .partial_cmp(&probabilities[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let best = ranked.first().copied().unwrap_or(0);
+            // The windows overlap, so a window answers only for the
+            // stretch the next window does not also measure. The stretches
+            // of the report then cover the source once, and no stretch of
+            // the source carries two languages at once.
+            let end_ms = windows
+                .get(index + 1)
+                .map(|next| next.start_ms.min(window.end_ms))
+                .unwrap_or(window.end_ms)
+                .min(analyzed_ms);
+            let start_ms = window.start_ms.min(end_ms);
+            if end_ms <= start_ms {
+                return None;
             }
-        }
-        start += SEGMENT_HOP_MS;
-    }
+            Some(LanguageSegment {
+                start_ms,
+                end_ms,
+                language: models::LANGUAGES[best].code,
+                language_name: models::LANGUAGES[best].name,
+                confidence: probabilities[best],
+            })
+        })
+        .collect();
     merge_segments(raw)
 }
 
@@ -309,6 +419,66 @@ mod tests {
         assert_eq!(report.reason, "not_enough_speech");
         assert_eq!(report.speech_seconds, 0.0);
         assert_eq!(report.syllables, 0);
+        assert_eq!(report.language, "und");
+        assert_eq!(report.language_name, "Undetermined");
+        assert_eq!(report.confidence, 0.0);
+        assert!(report.candidates.is_empty());
+    }
+
+    /// A source that carries no speech to measure is given no language.
+    #[test]
+    fn a_source_without_a_single_window_is_given_no_language() {
+        let analysis = voice::VoiceAnalysis {
+            classes: Vec::new(),
+            tokens: Vec::new(),
+            speech_seconds: 0.0,
+            music_seconds: 12.0,
+            silence_seconds: 8.0,
+            analyzed_seconds: 20.0,
+        };
+        let report = build_report(&analysis, &[], default_minimum_confidence());
+        assert_eq!(report.language, "und");
+        assert_eq!(report.language_name, "Undetermined");
+        assert_eq!(report.confidence, 0.0);
+        assert!(report.candidates.is_empty());
+        assert!(report.uncertain);
+        assert_eq!(report.reason, "not_enough_speech");
+    }
+
+    /// The belief a reading carries is read from the evidence of one
+    /// window, so that a long stretch of speech is held to the same belief
+    /// as a short one and the measured bar means the same thing for every
+    /// source.
+    #[test]
+    fn the_belief_a_reading_carries_does_not_grow_with_the_length_of_the_source() {
+        let analysis = voice::VoiceAnalysis {
+            classes: Vec::new(),
+            tokens: Vec::new(),
+            speech_seconds: 60.0,
+            music_seconds: 0.0,
+            silence_seconds: 0.0,
+            analyzed_seconds: 60.0,
+        };
+        let windows: Vec<Window> = (0..3)
+            .map(|_| Window {
+                start_ms: 0,
+                end_ms: 20_000,
+                likelihoods: (0..models::LANGUAGES.len())
+                    .map(|index| -8.0 - (index as f64) * 1.5)
+                    .collect(),
+            })
+            .collect();
+        let one = build_report(&analysis, &windows[..1], 0.0);
+        let three = build_report(&analysis, &windows, 0.0);
+        assert_eq!(one.language, three.language);
+        assert_eq!(one.language_name, three.language_name);
+        assert!(
+            (one.confidence - three.confidence).abs() < 1e-9,
+            "the belief grew from {} to {} when the source grew",
+            one.confidence,
+            three.confidence
+        );
+        assert_eq!(one.segments.len(), three.segments.len());
     }
 
     #[test]

@@ -8685,6 +8685,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // operation's own state document rather than request fields, so the
     // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
+    // The fields the operation's own saved document names. The document is
+    // the operation's own, so a setting that only the family carries does
+    // not ride over the field the document itself names.
+    let mut saved_document_fields: Vec<String> = Vec::new();
     if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
         let mut saved_map =
@@ -8804,6 +8808,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        saved_document_fields = saved_map.keys().cloned().collect();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -9001,6 +9006,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            // The operation's own saved document is the operation's own
+            // choice, so the family setting does not ride over the field
+            // the document names. Without this the two settings would be
+            // honoured or ignored by turns, depending on whether the
+            // family setting happened to be left at its built-in value.
+            if name == "spoken_language"
+                && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
             }

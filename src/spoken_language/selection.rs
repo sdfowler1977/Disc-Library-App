@@ -225,15 +225,26 @@ pub fn choose_track(
         .is_some();
 
     // The delivery may drop the other tracks only when the leading track is
-    // known to speak a language the user asked for, or when nothing about its
-    // language could be read and the container's own tag is all there is.
-    let may_truncate = match policy {
-        MismatchPolicy::KeepTagged => true,
-        _ => match leading_reading {
+    // known to speak a language the user asked for. A reading that is not
+    // trusted says nothing about the audio, so the container's own tag is
+    // all there is, and it is only followed when it says what the user
+    // asked for. A track the user did not ask for is never delivered on
+    // its own. When the user named no language at all, the delivery is not
+    // about languages and the container's own order stands.
+    let may_truncate = if preferred.is_empty() {
+        true
+    } else {
+        match leading_reading {
             None => true,
-            Some(reading) if !trusted(reading) => true,
-            Some(_) => matches_preference,
-        },
+            Some(reading) if trusted(reading) => matches_preference,
+            Some(reading) => declares(&reading)
+                .map(|declared| {
+                    preferred
+                        .iter()
+                        .any(|code| same_language(code, &declared))
+                })
+                .unwrap_or(false),
+        }
     };
 
     TrackChoice {
@@ -331,12 +342,52 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_that_trusts_the_tags_keeps_them_and_still_truncates() {
+    fn the_policy_that_trusts_the_tags_keeps_them_and_keeps_every_track() {
         let readings = vec![reading(0, "eng", "spa", 0.9)];
         let choice = choose_track(&readings, &["eng".to_owned()], MismatchPolicy::KeepTagged, 0.5);
         assert_eq!(choice.mismatched, vec![0]);
         assert!(choice.corrected.is_empty(), "{choice:?}");
-        assert!(choice.may_truncate);
+        // The audio speaks another language than the user asked for, so the
+        // track is kept beside the others instead of being delivered alone.
+        assert!(!choice.may_truncate, "{choice:?}");
+    }
+
+    #[test]
+    fn a_track_whose_language_could_not_be_read_is_not_delivered_in_another_language() {
+        // Nothing could be read from the audio, so the container's tag is
+        // the only claim there is, and it says another language.
+        let readings = vec![reading(0, "spa", "und", 0.0)];
+        let choice = choose_track(&readings, &["eng".to_owned()], MismatchPolicy::PreserveAll, 0.5);
+        assert!(!choice.may_truncate, "{choice:?}");
+        assert!(!choice.matches_preference, "{choice:?}");
+    }
+
+    #[test]
+    fn a_track_whose_language_could_not_be_read_is_delivered_when_its_tag_says_what_was_asked() {
+        let readings = vec![reading(0, "eng", "und", 0.0)];
+        let choice = choose_track(&readings, &["eng".to_owned()], MismatchPolicy::PreserveAll, 0.5);
+        assert!(choice.may_truncate, "{choice:?}");
+    }
+
+    #[test]
+    fn an_untagged_track_whose_language_could_not_be_read_is_not_delivered_alone() {
+        let readings = vec![reading(0, "und", "und", 0.0)];
+        let choice = choose_track(&readings, &["eng".to_owned()], MismatchPolicy::PreserveAll, 0.5);
+        assert!(!choice.may_truncate, "{choice:?}");
+    }
+
+    #[test]
+    fn a_track_is_delivered_alone_when_no_language_was_asked_for() {
+        let readings = vec![reading(0, "spa", "und", 0.0)];
+        let choice = choose_track(&readings, &[], MismatchPolicy::PreserveAll, 0.5);
+        assert!(choice.may_truncate, "{choice:?}");
+    }
+
+    #[test]
+    fn a_track_that_speaks_another_language_is_not_delivered_alone_when_one_was_asked_for() {
+        let readings = vec![reading(0, "eng", "spa", 0.9)];
+        let choice = choose_track(&readings, &["eng".to_owned()], MismatchPolicy::PreserveAll, 0.5);
+        assert!(!choice.may_truncate, "{choice:?}");
     }
 
     #[test]
