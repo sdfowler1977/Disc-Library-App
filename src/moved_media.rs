@@ -26,6 +26,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -551,10 +555,93 @@ struct Target {
     folder: bool,
 }
 
+struct PathLocks {
+    active: Mutex<BTreeSet<PathBuf>>,
+    ready: Condvar,
+}
+
+fn path_locks() -> &'static PathLocks {
+    static LOCKS: OnceLock<PathLocks> = OnceLock::new();
+    LOCKS.get_or_init(|| PathLocks {
+        active: Mutex::new(BTreeSet::new()),
+        ready: Condvar::new(),
+    })
+}
+
+/// Serializes mutating operations on a recovery ledger across both threads in
+/// this process and separate processes sharing the same ledger path.
+struct StoreLock {
+    key: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the OS file lock before waking in-process waiters.
+        self.file.take();
+        let locks = path_locks();
+        let mut active = locks.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+        locks.ready.notify_all();
+    }
+}
+
+fn canonical_lock_paths(path: &Path) -> R<(PathBuf, PathBuf)> {
+    let abs = absolute_path(path)?;
+    let parent = abs
+        .parent()
+        .ok_or_else(|| format!("Ledger path {} has no parent directory", abs.display()))?;
+    fs::create_dir_all(parent).msg()?;
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let file_name = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| STORE_FILE.to_owned());
+    let key = canonical_parent.join(&file_name);
+    let lock_name = if file_name == STORE_FILE {
+        "moved-media.lock".to_owned()
+    } else {
+        format!("{file_name}.lock")
+    };
+    Ok((key, canonical_parent.join(lock_name)))
+}
+
+fn lock_store(path: &Path) -> R<StoreLock> {
+    let (key, lock_path) = canonical_lock_paths(path)?;
+    let locks = path_locks();
+    {
+        let mut active = locks.active.lock().unwrap_or_else(|e| e.into_inner());
+        while !active.insert(key.clone()) {
+            active = locks.ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    let mut guard = StoreLock { key, file: None };
+    let file = fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("Cannot open {}: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Cannot lock {}: {e}", lock_path.display()))?;
+    guard.file = Some(file);
+    Ok(guard)
+}
+
+#[cfg(test)]
+type ScanHook = Box<dyn FnMut() + Send>;
+
+#[cfg(test)]
+fn scan_test_hook() -> &'static Mutex<Option<ScanHook>> {
+    static HOOK: OnceLock<Mutex<Option<ScanHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
 /// The durable ledger of recovery records.
 pub struct RecoveryStore {
     path: PathBuf,
     records: BTreeMap<String, RecoveryRecord>,
+    dirty: AtomicBool,
 }
 
 impl RecoveryStore {
@@ -563,40 +650,63 @@ impl RecoveryStore {
         home().join(STORE_FILE)
     }
 
+    fn read_records(path: &Path) -> R<BTreeMap<String, RecoveryRecord>> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                if text.trim().is_empty() {
+                    Ok(BTreeMap::new())
+                } else {
+                    serde_json::from_str::<BTreeMap<String, RecoveryRecord>>(&text)
+                        .map_err(|e| format!("Cannot read {}: {e}", path.display()))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+        }
+    }
+
     /// Open the ledger at `path`. A missing file is an empty ledger; a
     /// corrupt file is an error rather than a silent reset.
     pub fn open(path: &Path) -> R<Self> {
-        let records = match fs::read_to_string(path) {
-            Ok(text) => {
-                if text.trim().is_empty() {
-                    BTreeMap::new()
-                } else {
-                    serde_json::from_str::<BTreeMap<String, RecoveryRecord>>(&text)
-                        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
-        };
+        let records = Self::read_records(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             records,
+            dirty: AtomicBool::new(false),
         })
     }
 
-    /// Write the ledger atomically.
-    pub fn save(&self) -> R<()> {
+    /// Reload the latest committed ledger from disk under an active lock when
+    /// this handle has no unsaved local mutations, so a stale snapshot never
+    /// overwrites newer state saved by another operation.
+    fn refresh_if_clean(&mut self) -> R<()> {
+        if !self.dirty.load(Ordering::Relaxed) {
+            self.records = Self::read_records(&self.path)?;
+        }
+        Ok(())
+    }
+
+    fn save_unlocked(&self) -> R<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).msg()?;
         }
         let text =
             serde_json::to_string_pretty(&self.records).map_err(|e| e.to_string())?;
-        queue::save(&self.path, &format!("{text}\n"))
+        queue::save(&self.path, &format!("{text}\n"))?;
+        self.dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Write the ledger atomically.
+    pub fn save(&self) -> R<()> {
+        let _lock = lock_store(&self.path)?;
+        self.save_unlocked()
     }
 
     /// Insert or replace one record.
     pub fn upsert(&mut self, record: RecoveryRecord) {
         self.records.insert(record.id.clone(), record);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// Read one record.
@@ -611,11 +721,13 @@ impl RecoveryStore {
 
     /// Every record in the ledger, mutably.
     pub fn records_mut(&mut self) -> &mut BTreeMap<String, RecoveryRecord> {
+        self.dirty.store(true, Ordering::Relaxed);
         &mut self.records
     }
 
     /// Remove one record, returning it.
     pub fn remove_record(&mut self, id: &str) -> Option<RecoveryRecord> {
+        self.dirty.store(true, Ordering::Relaxed);
         self.records.remove(id)
     }
 
@@ -1006,6 +1118,12 @@ impl ScanReport {
 /// and only an unwritable ledger returns an error.
 pub fn scan(store: &mut RecoveryStore, policy: &RecoveryPolicy) -> R<ScanReport> {
     policy.validate()?;
+    let _lock = lock_store(&store.path)?;
+    store.refresh_if_clean()?;
+    #[cfg(test)]
+    if let Some(mut hook) = scan_test_hook().lock().unwrap_or_else(|e| e.into_inner()).take() {
+        hook();
+    }
     let (targets, mut notes) = enumerate_targets();
     let existing = std::sync::Arc::new(store.records().clone());
 
@@ -1091,7 +1209,7 @@ pub fn scan(store: &mut RecoveryStore, policy: &RecoveryPolicy) -> R<ScanReport>
         .filter(|record| record.state != RecoveryState::Present || !record.matches.is_empty())
         .cloned()
         .collect();
-    store.save()?;
+    store.save_unlocked()?;
     Ok(report)
 }
 
@@ -1106,6 +1224,8 @@ pub fn relink(
     replacement: &Path,
     force: bool,
 ) -> R<RecoveryRecord> {
+    let _lock = lock_store(&store.path)?;
+    store.refresh_if_clean()?;
     let record = store
         .record(id)
         .cloned()
@@ -1173,7 +1293,7 @@ pub fn relink(
     updated.updated_ms = now_ms();
     let _ = policy;
     store.upsert(updated.clone());
-    store.save()?;
+    store.save_unlocked()?;
     Ok(updated)
 }
 
@@ -1218,6 +1338,8 @@ fn apply_source_update(record: &RecoveryRecord, replacement: &Path) -> R<()> {
 /// budget; when it is still missing, the search runs again so the user
 /// sees the current candidates.
 pub fn retry(store: &mut RecoveryStore, policy: &RecoveryPolicy, id: &str) -> R<RecoveryRecord> {
+    let _lock = lock_store(&store.path)?;
+    store.refresh_if_clean()?;
     let mut record = store
         .record(id)
         .cloned()
@@ -1247,12 +1369,14 @@ pub fn retry(store: &mut RecoveryStore, policy: &RecoveryPolicy, id: &str) -> R<
     }
     record.updated_ms = now_ms();
     store.upsert(record.clone());
-    store.save()?;
+    store.save_unlocked()?;
     Ok(record)
 }
 
 /// Park one tracked item out of the way without touching its media.
 pub fn skip(store: &mut RecoveryStore, id: &str) -> R<RecoveryRecord> {
+    let _lock = lock_store(&store.path)?;
+    store.refresh_if_clean()?;
     let mut record = store
         .record(id)
         .cloned()
@@ -1287,7 +1411,7 @@ pub fn skip(store: &mut RecoveryStore, id: &str) -> R<RecoveryRecord> {
     });
     record.updated_ms = now_ms();
     store.upsert(record.clone());
-    store.save()?;
+    store.save_unlocked()?;
     Ok(record)
 }
 
@@ -1295,6 +1419,8 @@ pub fn skip(store: &mut RecoveryStore, id: &str) -> R<RecoveryRecord> {
 /// an audit trail; no user media is deleted unless `delete_file` asks for
 /// the saved output to go with it.
 pub fn remove_item(store: &mut RecoveryStore, id: &str, delete_file: bool) -> R<RecoveryRecord> {
+    let _lock = lock_store(&store.path)?;
+    store.refresh_if_clean()?;
     let record = store
         .record(id)
         .cloned()
@@ -1336,7 +1462,7 @@ pub fn remove_item(store: &mut RecoveryStore, id: &str, delete_file: bool) -> R<
     updated.duplicates = Vec::new();
     updated.updated_ms = now_ms();
     store.upsert(updated.clone());
-    store.save()?;
+    store.save_unlocked()?;
     Ok(updated)
 }
 
@@ -1877,5 +2003,207 @@ mod tests {
         // A fresh open — as after an application restart — reads it back.
         let reopened = RecoveryStore::open(&path).unwrap();
         assert_eq!(reopened.record("batch:1700000000001-1"), Some(&record));
+    }
+
+    fn sample_mpeg2_bytes(frames: u32, luma: u8) -> Vec<u8> {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: frames,
+            telecined: false,
+            letterboxed: false,
+            luma_level: luma,
+        })
+    }
+
+    #[test]
+    fn stale_scan_snapshot_cannot_overwrite_newer_relink() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-stale-scan");
+        let incoming = data.path.join("incoming");
+        let library = data.path.join("library");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        let original = incoming.join("feature.mpg");
+        fs::write(&original, sample_mpeg2_bytes(6, 100)).unwrap();
+
+        let mut bq =
+            crate::batch_queue::BatchQueue::open(&crate::batch_queue::BatchQueue::default_path())
+                .unwrap();
+        let item = bq.enqueue_file("Feature", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut p = policy(4, 16);
+        p.folders.push(library.clone());
+        let ledger_path = RecoveryStore::default_path();
+
+        let mut store = RecoveryStore::open(&ledger_path).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().present, 1);
+
+        let moved = library.join("feature.mpg");
+        fs::rename(&original, &moved).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().missing, 1);
+
+        // Open two independent snapshots before either operation runs.
+        let mut stale_scan_store = RecoveryStore::open(&ledger_path).unwrap();
+        let mut relink_store = RecoveryStore::open(&ledger_path).unwrap();
+
+        // Relink commits newer Linked state first.
+        let linked = relink(&mut relink_store, &p, &record_id, &moved, false).unwrap();
+        assert_eq!(linked.state, RecoveryState::Linked);
+
+        // A scan using the earlier snapshot must refresh under lock and keep
+        // Linked rather than overwriting with stale Missing state.
+        let report = scan(&mut stale_scan_store, &p).unwrap();
+        assert_eq!(report.linked, 1);
+        assert_eq!(report.missing, 0);
+
+        let reopened = RecoveryStore::open(&ledger_path).unwrap();
+        let rec = reopened.record(&record_id).unwrap();
+        assert_eq!(rec.state, RecoveryState::Linked);
+        assert_eq!(
+            rec.source.canonicalize().ok(),
+            moved.canonicalize().ok(),
+            "persisted record must keep relinked source"
+        );
+    }
+
+    #[test]
+    fn concurrent_scan_and_relink_serialize_without_losing_updates() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-concurrent-lock");
+        let incoming = data.path.join("incoming");
+        let library = data.path.join("library");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        let original = incoming.join("clip.mpg");
+        fs::write(&original, sample_mpeg2_bytes(6, 120)).unwrap();
+
+        let mut bq =
+            crate::batch_queue::BatchQueue::open(&crate::batch_queue::BatchQueue::default_path())
+                .unwrap();
+        let item = bq.enqueue_file("Concurrent Clip", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut p = policy(4, 16);
+        p.folders.push(library.clone());
+        let ledger_path = RecoveryStore::default_path();
+
+        let mut store = RecoveryStore::open(&ledger_path).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().present, 1);
+
+        let moved = library.join("clip.mpg");
+        fs::rename(&original, &moved).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().missing, 1);
+
+        // Deterministically pause the background scan while it holds StoreLock,
+        // then start a concurrent relink and verify it blocks until scan finishes.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *super::scan_test_hook().lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let scan_path = ledger_path.clone();
+        let scan_policy = p.clone();
+        let scan_thread = std::thread::spawn(move || {
+            let mut s = RecoveryStore::open(&scan_path)?;
+            scan(&mut s, &scan_policy)
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scan thread entered critical section");
+
+        let (relink_done_tx, relink_done_rx) = std::sync::mpsc::channel::<()>();
+        let relink_path = ledger_path.clone();
+        let relink_policy = p.clone();
+        let relink_id = record_id.clone();
+        let relink_moved = moved.clone();
+        let relink_thread = std::thread::spawn(move || {
+            let mut s = RecoveryStore::open(&relink_path)?;
+            let out = relink(&mut s, &relink_policy, &relink_id, &relink_moved, false);
+            let _ = relink_done_tx.send(());
+            out
+        });
+
+        // While scan holds the lock, relink must stay serialized behind it.
+        assert!(
+            relink_done_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "relink must wait until the in-flight scan releases the ledger lock"
+        );
+
+        release_tx.send(()).unwrap();
+        let scan_res = scan_thread.join().unwrap().unwrap();
+        let relink_res = relink_thread.join().unwrap().unwrap();
+        assert_eq!(scan_res.missing, 1);
+        assert_eq!(relink_res.state, RecoveryState::Linked);
+
+        // Final persisted state must retain the relink and never revert to Missing.
+        let reopened = RecoveryStore::open(&ledger_path).unwrap();
+        let rec = reopened.record(&record_id).unwrap();
+        assert_eq!(rec.state, RecoveryState::Linked);
+        assert_eq!(rec.source.canonicalize().ok(), moved.canonicalize().ok());
+
+        let mut verify_store = RecoveryStore::open(&ledger_path).unwrap();
+        let follow_up = scan(&mut verify_store, &p).unwrap();
+        assert_eq!(follow_up.linked, 1);
+        assert_eq!(follow_up.missing, 0);
+    }
+
+    #[test]
+    fn independent_store_handles_preserve_each_others_updates() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-independent-handles");
+        let incoming = data.path.join("incoming");
+        let library = data.path.join("library");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        let clip_a = incoming.join("a.mpg");
+        let clip_b = incoming.join("b.mpg");
+        fs::write(&clip_a, sample_mpeg2_bytes(6, 90)).unwrap();
+        fs::write(&clip_b, sample_mpeg2_bytes(8, 140)).unwrap();
+
+        let mut bq =
+            crate::batch_queue::BatchQueue::open(&crate::batch_queue::BatchQueue::default_path())
+                .unwrap();
+        let item_a = bq.enqueue_file("Clip A", &clip_a).unwrap();
+        let item_b = bq.enqueue_file("Clip B", &clip_b).unwrap();
+        let id_a = format!("batch:{}", item_a.id);
+        let id_b = format!("batch:{}", item_b.id);
+
+        let mut p = policy(4, 16);
+        p.folders.push(library.clone());
+        let ledger_path = RecoveryStore::default_path();
+
+        let mut store = RecoveryStore::open(&ledger_path).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().present, 2);
+
+        let moved_a = library.join("a.mpg");
+        let moved_b = library.join("b.mpg");
+        fs::rename(&clip_a, &moved_a).unwrap();
+        fs::rename(&clip_b, &moved_b).unwrap();
+        assert_eq!(scan(&mut store, &p).unwrap().missing, 2);
+
+        // Open both handles against the same Missing snapshot before either writes.
+        let mut handle_a = RecoveryStore::open(&ledger_path).unwrap();
+        let mut handle_b = RecoveryStore::open(&ledger_path).unwrap();
+
+        relink(&mut handle_a, &p, &id_a, &moved_a, false).unwrap();
+        super::skip(&mut handle_b, &id_b).unwrap();
+
+        let reopened = RecoveryStore::open(&ledger_path).unwrap();
+        assert_eq!(reopened.record(&id_a).unwrap().state, RecoveryState::Linked);
+        assert_eq!(reopened.record(&id_b).unwrap().state, RecoveryState::Skipped);
     }
 }

@@ -1943,27 +1943,33 @@ impl App {
     /// Run a recovery scan on a background thread so the UI stays responsive.
     /// A scan never blocks the poll loop and one bad item never stops it.
     fn moved_media_start_scan(&mut self) {
-        if self.moved_media_busy.load(Ordering::Relaxed) {
+        if self
+            .moved_media_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
-        self.moved_media_busy.store(true, Ordering::Relaxed);
         self.moved_media_message = "Scanning library folders for moved media…".into();
         let busy = self.moved_media_busy.clone();
         let result = self.moved_media_result.clone();
         let cfg = self.cfg.clone();
         thread::spawn(move || {
-            let outcome = (|| -> R<serde_json::Value> {
-                let mut store = crate::moved_media::RecoveryStore::open(
-                    &crate::moved_media::RecoveryStore::default_path(),
-                )?;
-                let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
-                let report = crate::moved_media::scan(&mut store, &policy)?;
-                Ok(report.to_json())
-            })();
+            struct BusyGuard(Arc<AtomicBool>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = BusyGuard(busy);
+            let outcome = crate::moved_media::dispatch(
+                &cfg,
+                "moved_media_scan",
+                &serde_json::json!({}),
+            );
             if let Ok(mut guard) = result.lock() {
                 *guard = Some(outcome);
             }
-            busy.store(false, Ordering::Relaxed);
         });
     }
     /// Whether the moved-media record `id` tracks a folder (such as a repair
@@ -2041,6 +2047,17 @@ impl App {
                 Ok(())
             }
             other => {
+                if other.starts_with("relink:")
+                    || other.starts_with("retry:")
+                    || other.starts_with("skip:")
+                    || other.starts_with("remove:")
+                {
+                    if self.moved_media_busy.load(Ordering::Acquire) {
+                        let msg = "Wait for the recovery scan to finish before updating items.";
+                        self.moved_media_message = msg.into();
+                        return Err(msg.into());
+                    }
+                }
                 if let Some(id) = other.strip_prefix("relink:") {
                     let folder = self.moved_media_relink_folder(id);
                     let title = if folder {
@@ -2105,7 +2122,7 @@ impl App {
         c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
         c.txt(x, t + 18, span - 220, "Moved media recovery", 22, true, WHITE);
         self.btn(c, right - 92, t + 16, 92, 32, "mm:close", "Close", 0);
-        let busy = self.moved_media_busy.load(Ordering::Relaxed);
+        let busy = self.moved_media_busy.load(Ordering::Acquire);
         self.btn(
             c,
             right - 200,
@@ -2201,15 +2218,35 @@ impl App {
             }
             c.txt(x + 24, y + 28, text_w, &detail, 12, false, state_color);
             let bx = right - 168;
+            let relink_action = if busy {
+                String::new()
+            } else {
+                format!("mm:relink:{}", record.id)
+            };
+            let retry_action = if busy {
+                String::new()
+            } else {
+                format!("mm:retry:{}", record.id)
+            };
+            let skip_action = if busy {
+                String::new()
+            } else {
+                format!("mm:skip:{}", record.id)
+            };
+            let remove_action = if busy {
+                String::new()
+            } else {
+                format!("mm:remove:{}", record.id)
+            };
             self.btn(
                 c,
                 bx,
                 y + 8,
                 80,
                 22,
-                &format!("mm:relink:{}", record.id),
+                &relink_action,
                 "Relink",
-                2,
+                if busy { 3 } else { 2 },
             );
             self.btn(
                 c,
@@ -2217,9 +2254,9 @@ impl App {
                 y + 8,
                 64,
                 22,
-                &format!("mm:retry:{}", record.id),
+                &retry_action,
                 "Retry",
-                0,
+                if busy { 3 } else { 0 },
             );
             self.btn(
                 c,
@@ -2227,9 +2264,9 @@ impl App {
                 y + 32,
                 80,
                 22,
-                &format!("mm:skip:{}", record.id),
+                &skip_action,
                 "Skip",
-                0,
+                if busy { 3 } else { 0 },
             );
             self.btn(
                 c,
@@ -2237,9 +2274,9 @@ impl App {
                 y + 32,
                 64,
                 22,
-                &format!("mm:remove:{}", record.id),
+                &remove_action,
                 "Remove",
-                4,
+                if busy { 3 } else { 4 },
             );
         }
     }

@@ -264,6 +264,52 @@ impl App {
             &extra.denoise_grain_mode,
             "off",
         );
+        sync_text(
+            &mut self.studio_settings,
+            "media_recovery.folders",
+            &extra.recovery_folders,
+            "",
+        );
+        if extra.recovery_search_depth == crate::moved_media::DEFAULT_SEARCH_DEPTH {
+            self.studio_settings
+                .clear_user_override("media_recovery.search_depth");
+        } else if let Ok(v) = i128::try_from(extra.recovery_search_depth) {
+            let _ = self
+                .studio_settings
+                .set_user("media_recovery.search_depth", SettingValue::Int(v));
+        }
+        if extra.recovery_verify_digest {
+            self.studio_settings
+                .clear_user_override("media_recovery.verify_digest");
+        } else {
+            let _ = self
+                .studio_settings
+                .set_user("media_recovery.verify_digest", SettingValue::Bool(false));
+        }
+        if extra.recovery_max_matches == crate::moved_media::DEFAULT_MAX_MATCHES {
+            self.studio_settings
+                .clear_user_override("media_recovery.max_matches");
+        } else if let Ok(v) = i128::try_from(extra.recovery_max_matches) {
+            let _ = self
+                .studio_settings
+                .set_user("media_recovery.max_matches", SettingValue::Int(v));
+        }
+        if extra.recovery_workers == 0 {
+            self.studio_settings
+                .clear_user_override("media_recovery.workers");
+        } else {
+            let _ = self.studio_settings.set_user(
+                "media_recovery.workers",
+                SettingValue::Int(i128::from(extra.recovery_workers)),
+            );
+        }
+        for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+            target.recovery_folders = extra.recovery_folders.clone();
+            target.recovery_search_depth = extra.recovery_search_depth;
+            target.recovery_verify_digest = extra.recovery_verify_digest;
+            target.recovery_max_matches = extra.recovery_max_matches;
+            target.recovery_workers = extra.recovery_workers;
+        }
         self.studio_settings
             .clear_layer(Origin::CliOrServeSession, "accelerator");
         if let Some((_, cli_val)) = crate::overrides::get_cli_override("accelerator") {
@@ -296,6 +342,20 @@ impl App {
             target.accelerator_halo = persisted.accelerator_halo;
             target.accelerator_budget_ms = persisted.accelerator_budget_ms;
             target.clear_invalid_policy_row(&adv_key);
+        }
+        Ok(())
+    }
+
+    fn persist_and_apply_unified_recovery_setting(&mut self, key: &str, value: &str) -> R<()> {
+        let adv_key = format!("adv.{}", key.replace('.', "_"));
+        crate::overrides::save_accelerator_setting(&adv_key, value)?;
+        let persisted = crate::overrides::load_extra_settings();
+        for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+            target.recovery_folders = persisted.recovery_folders.clone();
+            target.recovery_search_depth = persisted.recovery_search_depth;
+            target.recovery_verify_digest = persisted.recovery_verify_digest;
+            target.recovery_max_matches = persisted.recovery_max_matches;
+            target.recovery_workers = persisted.recovery_workers;
         }
         Ok(())
     }
@@ -357,6 +417,29 @@ impl App {
                 target.denoise_grain_mode = mode.to_owned();
                 target.clear_invalid_policy_row("adv.denoise_grain_mode");
             }
+            self.studio_settings = probe;
+            self.sync_unified_picture_settings();
+            self.refresh_settings_validation();
+            self.status = format!("Setting updated: {key} = {raw}");
+            return Ok(());
+        }
+        if matches!(
+            key,
+            "media_recovery.folders"
+                | "media_recovery.search_depth"
+                | "media_recovery.verify_digest"
+                | "media_recovery.max_matches"
+                | "media_recovery.workers"
+        ) {
+            let mut probe = self.studio_settings.clone();
+            probe.set_user(key, parsed.clone()).map_err(|e| e.to_string())?;
+            let text_val = match &parsed {
+                crate::settings_registry::SettingValue::Text(s) => s.trim().to_owned(),
+                crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                crate::settings_registry::SettingValue::Float(f) => f.to_string(),
+                crate::settings_registry::SettingValue::Bool(b) => b.to_string(),
+            };
+            self.persist_and_apply_unified_recovery_setting(key, &text_val)?;
             self.studio_settings = probe;
             self.sync_unified_picture_settings();
             self.refresh_settings_validation();
@@ -1932,6 +2015,20 @@ impl App {
                 );
                 let _ = crate::overrides::save_accelerator_options("auto", 256, 16, 16.667);
                 let _ = crate::overrides::save_grain_mode("off");
+                let _ = crate::overrides::save_accelerator_setting("adv.media_recovery_folders", "");
+                let _ = crate::overrides::save_accelerator_setting(
+                    "adv.media_recovery_search_depth",
+                    &crate::moved_media::DEFAULT_SEARCH_DEPTH.to_string(),
+                );
+                let _ = crate::overrides::save_accelerator_setting(
+                    "adv.media_recovery_verify_digest",
+                    "true",
+                );
+                let _ = crate::overrides::save_accelerator_setting(
+                    "adv.media_recovery_max_matches",
+                    &crate::moved_media::DEFAULT_MAX_MATCHES.to_string(),
+                );
+                let _ = crate::overrides::save_accelerator_setting("adv.media_recovery_workers", "0");
                 let _ = crate::accelerator::configure_from_settings("auto", 256, 16, 16.667);
                 for target in [&mut self.edit.extra, &mut self.cfg.extra] {
                     target.accelerator = "auto".into();
@@ -1939,6 +2036,11 @@ impl App {
                     target.accelerator_halo = 16;
                     target.accelerator_budget_ms = 16.667;
                     target.denoise_grain_mode = "off".into();
+                    target.recovery_folders.clear();
+                    target.recovery_search_depth = crate::moved_media::DEFAULT_SEARCH_DEPTH;
+                    target.recovery_verify_digest = true;
+                    target.recovery_max_matches = crate::moved_media::DEFAULT_MAX_MATCHES;
+                    target.recovery_workers = 0;
                 }
                 for cap_key in [
                     crate::capture_select::SOURCE_KEY,
@@ -2284,6 +2386,31 @@ impl App {
                 for target in [&mut self.edit.extra, &mut self.cfg.extra] {
                     target.denoise_grain_mode = "off".into();
                     target.clear_invalid_policy_row("adv.denoise_grain_mode");
+                }
+                self.sync_unified_picture_settings();
+                self.refresh_settings_validation();
+                self.status = format!("Restored {setting_key} to mode preset / default.");
+                return Some(Ok(()));
+            }
+            if matches!(
+                setting_key,
+                "media_recovery.folders"
+                    | "media_recovery.search_depth"
+                    | "media_recovery.verify_digest"
+                    | "media_recovery.max_matches"
+                    | "media_recovery.workers"
+            ) {
+                let default_val = match self.studio_settings.get(setting_key) {
+                    Ok(crate::settings_registry::SettingValue::Text(s)) => s,
+                    Ok(crate::settings_registry::SettingValue::Int(n)) => n.to_string(),
+                    Ok(crate::settings_registry::SettingValue::Float(f)) => f.to_string(),
+                    Ok(crate::settings_registry::SettingValue::Bool(b)) => b.to_string(),
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                if let Err(e) =
+                    self.persist_and_apply_unified_recovery_setting(setting_key, &default_val)
+                {
+                    return Some(Err(e));
                 }
                 self.sync_unified_picture_settings();
                 self.refresh_settings_validation();

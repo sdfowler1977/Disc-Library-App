@@ -9803,6 +9803,268 @@ audio_mute track=3 mute=true
             .expect("relinked donor remains visible in the recovery panel");
         assert_eq!(panel_donor.state, crate::moved_media::RecoveryState::Linked);
     }
+
+    #[test]
+    fn moved_media_gui_recovery_settings_wire_to_effective_scanner_store() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-settings");
+        let incoming = data.path.join("incoming");
+        let extra_archive = data.path.join("extra_archive");
+        let deep_dir = extra_archive.join("d1/d2/d3/d4/d5/d6");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 105,
+        });
+        let original = incoming.join("deep_clip.mpg");
+        fs::write(&original, &media_bytes).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Deep Clip", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        // Initial scan observes the present clip before it is moved.
+        let mut init_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let init_policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(
+            crate::moved_media::scan(&mut init_store, &init_policy)
+                .unwrap()
+                .present,
+            1
+        );
+
+        // Move clip 6 levels deep inside an extra recovery folder (outside dest/watch/ai).
+        let moved = deep_dir.join("deep_clip.mpg");
+        fs::rename(&original, &moved).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(&format!(
+            "cfg:set:media_recovery.folders:{}",
+            extra_archive.display()
+        ))
+        .unwrap();
+        app.action("cfg:set:media_recovery.search_depth:7").unwrap();
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            false
+        );
+        assert!(!Config::load().extra.recovery_verify_digest);
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        app.action("cfg:set:media_recovery.max_matches:24").unwrap();
+        app.action("cfg:set:media_recovery.workers:3").unwrap();
+
+        // Scoped failure: invalid depth 0 is refused and leaves valid settings intact.
+        assert!(app.action("cfg:set:media_recovery.search_depth:0").is_err());
+
+        // Effective persisted config read by the scanner must match all 5 GUI settings.
+        let persisted = Config::load();
+        assert_eq!(
+            persisted.extra.recovery_folders,
+            extra_archive.display().to_string()
+        );
+        assert_eq!(persisted.extra.recovery_search_depth, 7);
+        assert!(persisted.extra.recovery_verify_digest);
+        assert_eq!(persisted.extra.recovery_max_matches, 24);
+        assert_eq!(persisted.extra.recovery_workers, 3);
+        assert_eq!(app.cfg.extra.recovery_folders, persisted.extra.recovery_folders);
+        assert_eq!(app.cfg.extra.recovery_search_depth, 7);
+
+        // Trigger the GUI background scan and wait for completion.
+        app.action("mm:open").unwrap();
+        app.action("mm:scan").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.moved_media_busy.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GUI recovery scan did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.moved_media_poll();
+
+        // The scan must have used the GUI-configured folder and depth 7 to find the clip.
+        let store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let rec = store.record(&record_id).unwrap();
+        assert_eq!(rec.state, crate::moved_media::RecoveryState::Missing);
+        assert!(
+            rec.matches.iter().any(|m| {
+                m.path.canonicalize().ok() == moved.canonicalize().ok()
+                    && m.grade == crate::moved_media::MatchGrade::Identical
+            }),
+            "GUI recovery scan must find deeply nested moved clip using GUI settings: {rec:?}"
+        );
+
+        // A freshly created App (simulating restart) must load all 5 effective values.
+        let mut restarted = App::new(start(true));
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_text("media_recovery.folders")
+                .unwrap(),
+            extra_archive.display().to_string()
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.max_matches")
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.workers")
+                .unwrap(),
+            3
+        );
+
+        // Clearing one recovery setting restores its default in both GUI and effective store.
+        restarted.action("cfg:clear:media_recovery.search_depth").unwrap();
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            crate::moved_media::DEFAULT_SEARCH_DEPTH as i64
+        );
+        assert_eq!(
+            Config::load().extra.recovery_search_depth,
+            crate::moved_media::DEFAULT_SEARCH_DEPTH
+        );
+    }
+
+    #[test]
+    fn moved_media_gui_blocks_item_actions_while_scan_is_busy() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-busy-guard");
+        let incoming = data.path.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        let clip_path = incoming.join("busy.mpg");
+        fs::write(
+            &clip_path,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 320,
+                height: 240,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 6,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 95,
+            }),
+        )
+        .unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Busy Clip", &clip_path).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().present, 1);
+        fs::remove_file(&clip_path).unwrap();
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().missing, 1);
+
+        let mut app = App::new(start(true));
+        app.action("mm:open").unwrap();
+        app.moved_media_busy.store(true, Ordering::Release);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        for blocked in [
+            "mm:scan".to_owned(),
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == blocked),
+                "button {blocked} must be disabled while recovery scan is running"
+            );
+        }
+
+        for cmd in [
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            let err = app.action(&cmd).unwrap_err();
+            assert!(
+                err.contains("Wait for the recovery scan to finish"),
+                "busy guard error for {cmd}: {err}"
+            );
+        }
+
+        // Record stays Missing while blocked.
+        let still_missing = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_missing.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Missing
+        );
+
+        // Once the scan finishes, item controls re-enable and execute normally.
+        app.moved_media_busy.store(false, Ordering::Release);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        assert!(app.hits.iter().any(|h| h.action == format!("mm:skip:{record_id}")));
+        app.action(&format!("mm:skip:{record_id}")).unwrap();
+        let skipped = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Skipped
+        );
+    }
 }
 
 include!("conversion_controls.rs");

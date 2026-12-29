@@ -896,3 +896,129 @@ fn served_mcp_rpc_scans_relinks_and_isolates_scoped_failure() {
     let (queue_text, queue_err) = server.call_tool("movie_queue", json!({}));
     assert!(!queue_err, "unrelated movie_queue failed: {queue_text}");
 }
+
+/// Served MCP `settings_set`/`settings_get` for `media_recovery.*` drives the
+/// effective scanner store, and concurrent CLI scan + relink/skip processes
+/// serialize cleanly over the shared ledger lock without losing updates.
+#[test]
+fn served_mcp_recovery_settings_and_concurrent_cli_serialize() {
+    let env = Env::new("mcp-settings-concurrent");
+    let incoming = env.work.join("incoming");
+    let extra_archive = env.work.join("extra_archive");
+    let deep_dir = extra_archive.join("a/b/c/d/e/f");
+    fs::create_dir_all(&incoming).unwrap();
+    fs::create_dir_all(&deep_dir).unwrap();
+
+    let clip_one = incoming.join("deep_one.mpg");
+    let clip_two = incoming.join("deep_two.mpg");
+    clip_with_luma(&clip_one, 8, 90);
+    clip_with_luma(&clip_two, 10, 140);
+    write_batch_queue(
+        &env,
+        &[
+            ("1700000000009-1", "Deep One", &clip_one, 4),
+            ("1700000000009-2", "Deep Two", &clip_two, 5),
+        ],
+    );
+
+    // Record initial identities while present.
+    assert_eq!(env.scan()["present"], 2);
+
+    // Move clip_one 6 levels deep inside extra_archive (outside env.library)
+    // and remove clip_two so both are missing.
+    let moved_one = deep_dir.join("deep_one.mpg");
+    fs::rename(&clip_one, &moved_one).unwrap();
+    fs::remove_file(&clip_two).unwrap();
+
+    let server = ServedMcp::start(&env);
+    let _ = server.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "moved-media-settings-e2e", "version": "1.0" }
+        }),
+    );
+
+    // Update recovery folder and depth via MCP settings_set tool and verify readback.
+    let (set_folder_text, set_folder_err) = server.call_tool(
+        "settings_set",
+        json!({
+            "key": "media_recovery.folders",
+            "value": extra_archive.display().to_string(),
+        }),
+    );
+    assert!(!set_folder_err, "settings_set folders failed: {set_folder_text}");
+    let (set_depth_text, set_depth_err) = server.call_tool(
+        "settings_set",
+        json!({
+            "key": "media_recovery.search_depth",
+            "value": 7,
+        }),
+    );
+    assert!(!set_depth_err, "settings_set depth failed: {set_depth_text}");
+
+    let (get_depth_text, get_depth_err) =
+        server.call_tool("settings_get", json!({ "key": "media_recovery.search_depth" }));
+    assert!(!get_depth_err, "settings_get depth failed: {get_depth_text}");
+    let get_depth_val: Value = serde_json::from_str(&get_depth_text).unwrap();
+    assert_eq!(get_depth_val["value"], 7);
+
+    // Scan via MCP now discovers the deeply nested moved clip in extra_archive.
+    let (scan_text, scan_err) = server.call_tool("moved_media_scan", json!({}));
+    assert!(!scan_err, "scan failed: {scan_text}");
+    let rec_one = env.record("batch:1700000000009-1");
+    assert!(
+        rec_one["matches"].as_array().unwrap().iter().any(|m| {
+            m["path"].as_str().is_some_and(|p| {
+                Path::new(p).canonicalize().ok() == moved_one.canonicalize().ok()
+            }) && m["grade"] == "identical"
+        }),
+        "MCP scan must discover deeply nested clip via settings_set: {rec_one}"
+    );
+    drop(server);
+
+    // Launch concurrent real CLI processes: scan + relink(one) + skip(two).
+    let spawn_cli = |args: Vec<String>| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &env.data)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let p_scan_1 = spawn_cli(vec!["--moved-media-scan".into()]);
+    let p_relink = spawn_cli(vec![
+        "--moved-media-relink".into(),
+        "batch:1700000000009-1".into(),
+        moved_one.display().to_string(),
+    ]);
+    let p_skip = spawn_cli(vec![
+        "--moved-media-skip".into(),
+        "batch:1700000000009-2".into(),
+    ]);
+    let p_scan_2 = spawn_cli(vec!["--moved-media-scan".into()]);
+
+    for (label, child) in [
+        ("scan1", p_scan_1),
+        ("relink", p_relink),
+        ("skip", p_skip),
+        ("scan2", p_scan_2),
+    ] {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent CLI {label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Both mutations must survive concurrent scans without stale overwrites.
+    assert_eq!(env.record("batch:1700000000009-1")["state"], "linked");
+    assert_eq!(env.record("batch:1700000000009-2")["state"], "skipped");
+    let final_status = env.status();
+    assert_eq!(final_status["counts"]["linked"], 1);
+    assert_eq!(final_status["counts"]["skipped"], 1);
+    assert_eq!(final_status["counts"]["missing"], 0);
+}

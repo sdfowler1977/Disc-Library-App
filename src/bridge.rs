@@ -11413,6 +11413,11 @@ impl App for Desktop {
                         | "accelerator_halo"
                         | "accelerator_budget_ms"
                         | "denoise_grain.mode"
+                        | "media_recovery.folders"
+                        | "media_recovery.search_depth"
+                        | "media_recovery.verify_digest"
+                        | "media_recovery.max_matches"
+                        | "media_recovery.workers"
                 ) {
                     crate::engine_cli::picture_settings(&mut reg, Some(key))?;
                 }
@@ -11633,6 +11638,41 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.extra.denoise_grain_mode = mode.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                    return Ok(json!({
+                        "key": key,
+                        "value": applied.to_json(),
+                        "origin": "UserOverride",
+                        "mode": reg.mode().key(),
+                    }));
+                }
+                if matches!(
+                    key,
+                    "media_recovery.folders"
+                        | "media_recovery.search_depth"
+                        | "media_recovery.verify_digest"
+                        | "media_recovery.max_matches"
+                        | "media_recovery.workers"
+                ) {
+                    let text_val = match &applied {
+                        crate::settings_registry::SettingValue::Text(s) => s.trim().to_owned(),
+                        crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                        crate::settings_registry::SettingValue::Float(f) => f.to_string(),
+                        crate::settings_registry::SettingValue::Bool(b) => b.to_string(),
+                    };
+                    crate::overrides::save_accelerator_setting(
+                        &format!("adv.{}", key.replace('.', "_")),
+                        &text_val,
+                    )?;
+                    let persisted = crate::overrides::load_extra_settings();
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.extra.recovery_folders = persisted.recovery_folders.clone();
+                        cfg.extra.recovery_search_depth = persisted.recovery_search_depth;
+                        cfg.extra.recovery_verify_digest = persisted.recovery_verify_digest;
+                        cfg.extra.recovery_max_matches = persisted.recovery_max_matches;
+                        cfg.extra.recovery_workers = persisted.recovery_workers;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                     return Ok(json!({
