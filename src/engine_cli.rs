@@ -8067,6 +8067,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "rolling_shutter" {
+        crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8941,6 +8944,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "rolling_shutter"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10360,6 +10364,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "rolling_shutter" => {
+            sync_memory_budget_settings()?;
+            crate::rolling_shutter::operation(&x)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;

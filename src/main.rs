@@ -80,6 +80,7 @@ mod recorded_break;
 mod scene_cut;
 mod scene_qc;
 mod smart_crop;
+mod rolling_shutter;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;
