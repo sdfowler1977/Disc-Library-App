@@ -884,6 +884,32 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
 /// Execute a file-backed audio workflow across any supported audio or media
 /// container format; transitions and synchronization also take `second`.
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
+    if matches!(
+        name,
+        "audio_loudness" | "audio_mastering" | "audio_route" | "audio_restoration"
+    ) {
+        let sources = std::iter::once(x).chain(x["sources"].as_array().into_iter().flatten());
+        let (bytes, working) = sources
+            .filter_map(|s| s["source"].as_str())
+            .map(|p| crate::conversion_resources::audio_footprint(Path::new(p)))
+            .fold((0u64, 0u64), |(bytes, fixed), (input, footprint)| {
+                (bytes.saturating_add(input), fixed.saturating_add(footprint))
+            });
+        let profile =
+            crate::conversion_resources::Profile::current(crate::memory_budget::shared_config());
+        let job = profile.admit(working, usize::MAX, bytes)?;
+        let mut result = job.schedule.run(|| operation_inner(name, x))?;
+        // Keep operation responses reproducible between local and served
+        // execution. The live free-memory sample belongs to budget status.
+        let mut budget = job.receipt();
+        budget.as_object_mut().unwrap().remove("headroom_bytes");
+        result["resource_budget"] = budget;
+        return Ok(result);
+    }
+    operation_inner(name, x)
+}
+
+fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
     // The loudness, mastering and routing workflows carry their own sources
     // and outputs; they never enter the media-operation gate.
     match name {

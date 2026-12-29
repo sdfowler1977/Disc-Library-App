@@ -285,7 +285,9 @@ impl MkvWriter {
         let mut writer = if direct_blocks {
             BufWriter::new(file)
         } else {
-            BufWriter::with_capacity(BUFFER_SIZE, file)
+            let chunk = super::compute::ConversionSchedule::current()
+                .map_or(BUFFER_SIZE, |s| s.io_bytes);
+            BufWriter::with_capacity(chunk, file)
         };
 
         // 1. EBML Header (0x1A45DFA3)
@@ -1136,8 +1138,11 @@ pub fn remux_transport_to_mkv_with_chapters(
     let mut mkv = MkvWriter::create(output, title, &specs)?;
 
     // Pass 2 (streaming 4 MB chunks): copy every video, audio, and PGS Display Set cleanly.
-    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(source).map_err(|e| e.to_string())?);
-    let mut chunk = vec![0u8; pkt_size * 20_000]; // ~3.84 MB exact packet multiple
+    let schedule = super::compute::ConversionSchedule::current();
+    let chunk = schedule.as_ref().map_or(4 * 1024 * 1024, |s| s.io_bytes);
+    let mut reader = BufReader::with_capacity(chunk, File::open(source).map_err(|e| e.to_string())?);
+    let packets = schedule.as_ref().map_or(20_000, |s| (s.io_bytes / pkt_size).max(1));
+    let mut chunk = vec![0u8; pkt_size * packets];
     let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut pgs_assemblers: BTreeMap<u16, crate::pgs_subtitles::PgsAssembler> = BTreeMap::new();
     let mut last_pts_ms: BTreeMap<u16, u64> = BTreeMap::new();
@@ -1351,7 +1356,6 @@ pub fn remux_mp4_to_mkv(
         }
     }
     let mut mkv = MkvWriter::create(output, title, &specs)?;
-    let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
     let total_samples: usize = track_map
         .iter()
         .map(|&(idx, _)| tracks[idx].sizes.len())
@@ -1369,13 +1373,16 @@ pub fn remux_mp4_to_mkv(
         let to_ms = |ticks: u64| -> R<u64> {
             u64::try_from(u128::from(ticks.saturating_sub(tr.media_start)) * 1000 / u128::from(ts_scale))
                 .map_err(|_| "Matroska timestamp overflow")?
-                .checked_add(tr.start_delay_ms).ok_or_else(|| "Matroska start delay overflow".into())
+                .checked_add(tr.start_delay_ms)
+                .ok_or_else(|| "Matroska start delay overflow".into())
         };
         for sample in timeline.samples {
             let s = sample.decode_index;
             let dts_ms = to_ms(decode_ticks)?;
             let delta = tr.sample_durations.get(s).copied().unwrap_or(tr.sample_delta);
-            decode_ticks = decode_ticks.checked_add(u64::from(delta)).ok_or("Decode time overflow")?;
+            decode_ticks = decode_ticks
+                .checked_add(u64::from(delta))
+                .ok_or("Decode time overflow")?;
             if sample.pts.saturating_add(sample.duration) <= tr.media_start {
                 continue;
             }
@@ -1387,14 +1394,17 @@ pub fn remux_mp4_to_mkv(
         }
     }
     events.sort_by_key(|e| (e.0, e.2));
-    for (_, idx, tnum, s, key, pts_ms) in events {
-        let bytes = mp4::read_sample(&mut file, &tracks[idx], s)?;
+    let sample_stream = events
+        .into_iter()
+        .map(|(_, idx, tnum, s, key, pts_ms)| (&tracks[idx], s, (pts_ms, tnum, key)));
+    mp4::visit_samples(source, sample_stream, |(pts_ms, tnum, key), bytes| {
         mkv.write_block(tnum, pts_ms, key, &bytes)?;
         done += 1;
         if done % 512 == 0 && total_samples > 0 {
             progress(done as f32 / total_samples as f32)?;
         }
-    }
+        Ok(())
+    })?;
     let frames = video.sizes.len() as u64;
     let dur_ms = mkv.max_ts_ms.saturating_add(default_dur_ns / 1_000_000);
     let chapters = mp4::read_chapters(source).unwrap_or_default();
