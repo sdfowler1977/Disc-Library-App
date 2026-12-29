@@ -220,6 +220,13 @@ pub fn plan_request(fields: &Map<String, Value>) -> Result<Map<String, Value>, S
         "scene_cut_threshold".into(),
         json!(scene_cut_threshold(fields)),
     );
+    // A zero radius means the picture decides the window and the range, so
+    // the engine keeps the settings it derives from the frame itself.
+    for key in ["search_radius", "window_radius"] {
+        if remap.get(key).and_then(Value::as_u64) == Some(0) {
+            remap.remove(key);
+        }
+    }
     Ok(remap)
 }
 
@@ -262,6 +269,29 @@ mod tests {
         assert_eq!(planned["cfr"], json!(true));
         assert_eq!(planned["scene_cut_threshold"], json!(0.2));
         assert!(planned.get("source_path").is_none());
+    }
+
+    #[test]
+    fn a_zero_motion_radius_leaves_the_picture_to_decide() {
+        let fields = serde_json::from_value::<Map<String, Value>>(json!({
+            "source": "movie.mp4",
+            "output": "smooth.mp4",
+            "search_radius": 0,
+            "window_radius": 0,
+        }))
+        .unwrap();
+        let planned = plan_request(&fields).unwrap();
+        assert!(planned.get("search_radius").is_none());
+        assert!(planned.get("window_radius").is_none());
+
+        let asked = serde_json::from_value::<Map<String, Value>>(json!({
+            "source": "movie.mp4",
+            "output": "smooth.mp4",
+            "search_radius": 12,
+        }))
+        .unwrap();
+        let planned = plan_request(&asked).unwrap();
+        assert_eq!(planned["search_radius"], json!(12));
     }
 
     #[test]

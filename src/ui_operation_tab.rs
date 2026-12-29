@@ -9716,11 +9716,11 @@ fn operation_result_lines(
             if let Some(frames) = resp["video_frames"].as_u64() {
                 lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
             }
-            if let Some(source_frames) = resp["source_frames"].as_u64() {
-                let generated = resp["generated_frames"].as_u64().unwrap_or_default();
-                lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
-            }
-            if let Some(detail) = resp["frame_interpolation"].as_object() {
+            if let Some(detail) = resp["execution"]["frame_interpolation"].as_object() {
+                if let Some(source_frames) = detail["source_frames"].as_u64() {
+                    let generated = detail["generated_frames"].as_u64().unwrap_or_default();
+                    lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
+                }
                 let numerator = detail["target_fps_num"].as_u64().unwrap_or_default();
                 let denominator = detail["target_fps_den"].as_u64().unwrap_or(1).max(1);
                 if numerator > 0 {
