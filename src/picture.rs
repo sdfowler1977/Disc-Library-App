@@ -1422,6 +1422,20 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
         _ => None,
     };
+    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
+        let header = reader.header();
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            return halftone_high_depth_video(
+                reader,
+                output,
+                container,
+                bitrate_kbps,
+                &settings,
+                &policy,
+                compressed_audio.as_deref(),
+            );
+        }
+    }
     let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
@@ -1480,12 +1494,489 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         "format": "video",
         "container": container,
         "codec": codec,
+        "bit_depth": 8,
         "alpha": alpha,
         "audio_preserved": audio_preserved,
         "bitrate_kbps": bitrate_kbps,
     });
     if let Some(report) = &halftone_report {
         result["halftone"] = report.to_json(&settings);
+    }
+    Ok(result)
+}
+
+/// Screen a high-depth (10/12/16-bit) or HDR video clip frame-by-frame at full
+/// 16-bit precision without 8-bit truncation, writing a matching high-depth
+/// MOV, MKV, or MP4 container with staged atomic publication.
+fn halftone_high_depth_video(
+    mut reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::halftone_print::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    use crate::container_recording::{
+        ContainerEncodeOptions, PrecisionMatroskaSink, RecordingAudioCodec, RecordingContainer,
+        TimedPacket,
+    };
+    use crate::footage::{pack_b64a, pack_v210, pack_yuv16, yuv16_fourcc, PrecisionFrame};
+    use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
+    use crate::media_pipeline::{
+        aac::AacEncoder,
+        mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
+        types::MediaTags,
+    };
+    use disc_library::time_remap::{ChromaSubsampling, Colour, Picture, YuvPicture};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HighDepthCodec {
+        Rgba16,
+        Yuv16,
+        V210,
+        HevcIntra,
+    }
+
+    struct StagedOutput(std::path::PathBuf);
+    impl Drop for StagedOutput {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let header = reader.header().clone();
+    if header.width == 0 || header.height == 0 || header.frame_count == 0 {
+        return Err("Source has no video frames".into());
+    }
+    if header.fps.0 == 0 || header.fps.1 == 0 {
+        return Err("Source has an invalid picture rate".into());
+    }
+    let width = header.width;
+    let height = header.height;
+    let width_u32 = u32::try_from(width).map_err(|_| "Video width exceeds renderer range")?;
+    let height_u32 = u32::try_from(height).map_err(|_| "Video height exceeds renderer range")?;
+    let frame_count = header.frame_count;
+    let fps = header.fps;
+    let color = header.color;
+
+    let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
+        let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv420 => (2usize, 2usize),
+            ChromaSubsampling::Yuv422 => (2usize, 1usize),
+            ChromaSubsampling::Yuv444 => (1usize, 1usize),
+        };
+        width >= 2 && height >= 2 && width % sw == 0 && height % sh == 0
+    };
+
+    let (codec_kind, target_depth, target_chroma, out_alpha) = if header.has_alpha {
+        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+    } else if header.bit_depth >= 16 {
+        if header.is_native_yuv {
+            (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
+        } else {
+            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        }
+    } else if header.bit_depth == 10
+        && header.chroma == ChromaSubsampling::Yuv422
+        && width % 2 == 0
+        && container != "mp4"
+    {
+        (HighDepthCodec::V210, 10u8, ChromaSubsampling::Yuv422, false)
+    } else if hevc_aligned(header.chroma) {
+        (
+            HighDepthCodec::HevcIntra,
+            header.bit_depth.clamp(8, 12),
+            header.chroma,
+            false,
+        )
+    } else {
+        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+    };
+
+    let codec_label = match codec_kind {
+        HighDepthCodec::Rgba16 => "b64a",
+        HighDepthCodec::Yuv16 => "yuv16",
+        HighDepthCodec::V210 => "v210",
+        HighDepthCodec::HevcIntra => "hevc_intra",
+    };
+
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or("Video frame dimensions overflow")?;
+    let sample_frame_bytes = u64::try_from(
+        pixel_count
+            .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+            .ok_or("16-bit video frame byte size overflows")?,
+    )
+    .map_err(|_| "16-bit video frame byte size overflows")?;
+    let _frame_lease = reserve_picture_memory(
+        "Halftone",
+        policy,
+        sample_frame_bytes,
+        "16-bit high-depth video working frame",
+    )?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Halftone could not allocate 16-bit video frame: {e}"))?;
+
+    let use_compressed_audio = container != "mkv"
+        && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
+    let decoded_audio = if !use_compressed_audio && header.audio_tracks > 0 {
+        reader.read_audio_tracks()?
+    } else {
+        Vec::new()
+    };
+    let audio_preserved = use_compressed_audio || !decoded_audio.is_empty();
+
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("halftone");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged_path = parent.join(format!(
+        ".{file_name}.halftone-stage-{}-{nanos}.{container}",
+        std::process::id()
+    ));
+    let _staged_guard = StagedOutput(staged_path.clone());
+
+    let fps_rounded = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1))
+        .max(1) as u32;
+    let frame_dur_ns =
+        (u128::from(fps.1) * 1_000_000_000 / u128::from(fps.0.max(1))) as u64;
+
+    enum HighDepthSink {
+        Mp4 {
+            writer: Mp4Writer,
+            hevc: Option<HevcPrecisionIntraEncoder>,
+            audio_encoders: Vec<(usize, AacEncoder)>,
+        },
+        Mkv {
+            sink: PrecisionMatroskaSink,
+            hevc: Option<HevcPrecisionIntraEncoder>,
+        },
+    }
+
+    let mut active_sink = if container == "mkv" {
+        let mut enc_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            decoded_audio.first().map(|a| (a.sample_rate, a.channels)),
+        );
+        enc_opts.video_bit_depth = target_depth;
+        enc_opts.color_primaries = color.primaries;
+        enc_opts.transfer_characteristics = color.transfer_characteristics;
+        enc_opts.matrix_coefficients = color.matrix_coefficients;
+        enc_opts.full_range = color.full_range;
+        enc_opts.write_colr_nclx = true;
+        enc_opts.audio_codec = RecordingAudioCodec::Aac;
+        enc_opts.audio_bitrate_kbps = (bitrate_kbps / 8).max(64);
+        let audio_meta: Vec<(u32, usize, [u8; 3], String)> = decoded_audio
+            .iter()
+            .map(|s| (s.sample_rate, s.channels, s.language, s.name.clone()))
+            .collect();
+        let mut hevc = None;
+        let (fourcc, cfg): ([u8; 4], Vec<u8>) = match codec_kind {
+            HighDepthCodec::Rgba16 => (*b"b64a", Vec::new()),
+            HighDepthCodec::Yuv16 => (yuv16_fourcc(target_chroma), Vec::new()),
+            HighDepthCodec::V210 => (*b"v210", Vec::new()),
+            HighDepthCodec::HevcIntra => {
+                let enc = HevcPrecisionIntraEncoder::new(
+                    width,
+                    height,
+                    fps,
+                    target_depth,
+                    target_chroma,
+                    color,
+                )?;
+                let hvcc = enc.hvcc();
+                hevc = Some(enc);
+                (*b"hvc1", hvcc)
+            }
+        };
+        let sink = PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
+        HighDepthSink::Mkv { sink, hevc }
+    } else {
+        let mut writer = Mp4Writer::create_exclusive(
+            &staged_path,
+            width_u32,
+            height_u32,
+            fps_rounded,
+            &MediaTags::default(),
+            &[],
+        )?;
+        writer.set_yolo(policy.mode.is_yolo())?;
+        writer.set_brand(if container == "mov" {
+            Mp4Brand::QuickTime
+        } else {
+            Mp4Brand::Isom
+        });
+        writer.set_picture_rate(fps.0, fps.1)?;
+        writer.set_color_info(
+            color.primaries,
+            color.transfer_characteristics,
+            color.matrix_coefficients,
+            color.full_range,
+        );
+        let mut hevc = None;
+        match codec_kind {
+            HighDepthCodec::Rgba16 => {
+                writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+                writer.set_video_sample_depth(0x0040);
+            }
+            HighDepthCodec::Yuv16 => {
+                writer.set_video_codec(yuv16_fourcc(target_chroma), [0; 4], Vec::new());
+            }
+            HighDepthCodec::V210 => {
+                writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+            }
+            HighDepthCodec::HevcIntra => {
+                let enc = HevcPrecisionIntraEncoder::new(
+                    width,
+                    height,
+                    fps,
+                    target_depth,
+                    target_chroma,
+                    color,
+                )?;
+                writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+                hevc = Some(enc);
+            }
+        }
+        let mut audio_encoders = Vec::new();
+        if use_compressed_audio {
+            if let Some(tracks) = compressed_audio {
+                if let Some(first) = tracks.first() {
+                    writer.set_video_delay_ms(first.video_delay_ms)?;
+                }
+                for track in tracks {
+                    let index = writer.add_audio(track.spec.clone());
+                    writer.set_audio_media_start(index, track.media_start)?;
+                }
+            }
+        } else {
+            for track in &decoded_audio {
+                let rate = if matches!(
+                    track.sample_rate,
+                    32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+                ) {
+                    track.sample_rate
+                } else {
+                    48_000
+                };
+                let enc = AacEncoder::new(rate, track.channels as u16, (bitrate_kbps / 8).max(64));
+                let index = writer.add_audio(AudioTrackSpec::aac(
+                    &track.name,
+                    track.language,
+                    enc.sample_rate,
+                    enc.channels,
+                    enc.audio_specific_config(),
+                ));
+                audio_encoders.push((index, enc));
+            }
+        }
+        HighDepthSink::Mp4 {
+            writer,
+            hevc,
+            audio_encoders,
+        }
+    };
+
+    let mut halftone_report: Option<crate::halftone_print::Report> = None;
+    for frame_index in 0..frame_count {
+        let pframe = reader.load_frame(frame_index)?;
+        let pic_in = match pframe {
+            PrecisionFrame::Rgb16(pic) => pic,
+            PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
+        };
+        samples.clear();
+        let src_rgb = pic_in.pixels();
+        let src_alpha = pic_in.alpha();
+        for i in 0..pixel_count {
+            let c = src_rgb[i];
+            samples.push(crate::video_filters::Sample16 {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: src_alpha.map_or(65535, |plane| plane[i]),
+            });
+        }
+        drop(pic_in);
+
+        let measured = crate::halftone_print::screen_samples(
+            &mut samples,
+            width,
+            height,
+            settings,
+            frame_index as u64,
+            policy,
+        )?;
+        halftone_report = Some(match halftone_report {
+            Some(mut into) => {
+                into.merge(&measured);
+                into
+            }
+            None => measured,
+        });
+
+        let mut rgb_out = Vec::with_capacity(pixel_count);
+        let mut alpha_out = if out_alpha {
+            Some(Vec::with_capacity(pixel_count))
+        } else {
+            None
+        };
+        for s in &samples {
+            rgb_out.push(Colour::new(s.r, s.g, s.b));
+            if let Some(ref mut a) = alpha_out {
+                a.push(s.a);
+            }
+        }
+        let pic_out = Picture::with_alpha(width_u32, height_u32, rgb_out, alpha_out)
+            .map_err(|e| e.to_string())?;
+        let pts_ns = (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
+            / u128::from(fps.0.max(1))) as u64;
+
+        match &mut active_sink {
+            HighDepthSink::Mp4 { writer, hevc, .. } => match codec_kind {
+                HighDepthCodec::Rgba16 => {
+                    let packed = pack_b64a(&pic_out);
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::Yuv16 => {
+                    let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
+                    let (_, packed) = pack_yuv16(&yuv)?;
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::V210 => {
+                    let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                    let packed = pack_v210(&yuv)?;
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::HevcIntra => {
+                    let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                    let sample = hevc
+                        .as_ref()
+                        .expect("HEVC intra encoder")
+                        .encode_idr_hvcc(&yuv)?;
+                    writer.write_video_sample(&sample, true)?;
+                }
+            },
+            HighDepthSink::Mkv { sink, hevc } => {
+                let packet = match codec_kind {
+                    HighDepthCodec::Rgba16 => pack_b64a(&pic_out),
+                    HighDepthCodec::Yuv16 => {
+                        let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
+                        let (_, packed) = pack_yuv16(&yuv)?;
+                        packed
+                    }
+                    HighDepthCodec::V210 => {
+                        let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                        pack_v210(&yuv)?
+                    }
+                    HighDepthCodec::HevcIntra => {
+                        let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                        hevc.as_ref()
+                            .expect("HEVC intra encoder")
+                            .encode_idr_hvcc(&yuv)?
+                    }
+                };
+                sink.write_video_packet(TimedPacket {
+                    data: &packet,
+                    pts_ns,
+                    duration_ns: frame_dur_ns,
+                    keyframe: true,
+                })?;
+            }
+        }
+    }
+
+    match active_sink {
+        HighDepthSink::Mp4 {
+            mut writer,
+            audio_encoders,
+            ..
+        } => {
+            if use_compressed_audio {
+                if let Some(tracks) = compressed_audio {
+                    for (index, track) in tracks.iter().enumerate() {
+                        for (sample, duration) in track.samples.iter().zip(&track.durations) {
+                            let mut sample = sample.clone();
+                            mp4::clean_aac_sample(&mut sample)?;
+                            writer.write_audio_sample_with_duration(index, &sample, *duration)?;
+                        }
+                    }
+                }
+            } else {
+                for ((track, enc), sound) in audio_encoders.iter().zip(&decoded_audio) {
+                    let mut pcm: Vec<i16> = sound
+                        .samples
+                        .iter()
+                        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                        .collect();
+                    if enc.sample_rate != sound.sample_rate {
+                        pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                            &pcm,
+                            sound.channels,
+                            sound.sample_rate,
+                            enc.sample_rate,
+                        );
+                    }
+                    let frame_len = 1024 * sound.channels;
+                    if pcm.len() % frame_len != 0 {
+                        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+                    }
+                    for sample in enc.encode_pcm(&pcm, 0) {
+                        writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
+                        writer.write_audio_sample(*track, &sample.data)?;
+                    }
+                }
+            }
+            writer.finish()?;
+        }
+        HighDepthSink::Mkv { mut sink, .. } => {
+            if !decoded_audio.is_empty() {
+                let pcm_tracks: Vec<disc_library::audio_codecs::PcmTrack> = decoded_audio
+                    .into_iter()
+                    .map(|s| disc_library::audio_codecs::PcmTrack {
+                        sample_rate: s.sample_rate,
+                        channels: s.channels,
+                        samples: s.samples,
+                        language: s.language,
+                        name: s.name,
+                    })
+                    .collect();
+                sink.write_audio_tracks(&pcm_tracks)?;
+            }
+            sink.finish()?;
+        }
+    }
+
+    crate::queue::publish(&staged_path, output)
+        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+
+    let mut result = json!({
+        "output": output,
+        "width": width_u32,
+        "height": height_u32,
+        "frames": frame_count,
+        "format": "video",
+        "container": container,
+        "codec": codec_label,
+        "bit_depth": target_depth,
+        "alpha": out_alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    if let Some(report) = &halftone_report {
+        result["halftone"] = report.to_json(settings);
     }
     Ok(result)
 }

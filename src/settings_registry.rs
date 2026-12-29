@@ -6098,7 +6098,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "halftone_print",
-        "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, bitrate_kbps)",
+        "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),

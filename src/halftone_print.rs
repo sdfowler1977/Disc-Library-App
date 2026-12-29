@@ -29,6 +29,9 @@ pub const COLOR_MODES: &[&str] = &["monochrome", "cmyk"];
 /// The dithering a screen can carry.
 pub const DITHER_MODES: &[&str] = &["none", "ordered", "error_diffusion"];
 
+/// The compute accelerator preferences a screen can carry.
+pub const ACCELERATOR_MODES: &[&str] = &["auto", "gpu", "npu", "simd", "cpu"];
+
 /// The fields one halftone request carries.
 pub const REQUEST_FIELDS: &[&str] = &[
     "source",
@@ -45,6 +48,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "paper",
     "black_generation",
     "workers",
+    "accelerator",
     "bitrate_kbps",
 ];
 
@@ -222,6 +226,48 @@ impl DitherMode {
     }
 }
 
+/// The compute accelerator preference a screen request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratorMode {
+    /// Use any eligible discovered GPU/NPU or CPU vector SIMD unit with
+    /// deterministic multicore CPU fallback.
+    Auto,
+    /// Prefer an eligible GPU with deterministic multicore CPU SIMD fallback.
+    Gpu,
+    /// Prefer an eligible NPU with deterministic multicore CPU SIMD fallback.
+    Npu,
+    /// Run directly on runtime-dispatched multicore CPU SIMD vector kernels.
+    Simd,
+    /// Disable GPU/NPU and SIMD vector kernels and run deterministic multicore
+    /// scalar CPU code.
+    Cpu,
+}
+
+impl AcceleratorMode {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            AcceleratorMode::Auto => "auto",
+            AcceleratorMode::Gpu => "gpu",
+            AcceleratorMode::Npu => "npu",
+            AcceleratorMode::Simd => "simd",
+            AcceleratorMode::Cpu => "cpu",
+        }
+    }
+
+    /// Read an accelerator preference from the name the operation surface uses.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AcceleratorMode::Auto),
+            "gpu" => Ok(AcceleratorMode::Gpu),
+            "npu" => Ok(AcceleratorMode::Npu),
+            "simd" => Ok(AcceleratorMode::Simd),
+            "cpu" => Ok(AcceleratorMode::Cpu),
+            other => Err(format!("Unknown accelerator {other}")),
+        }
+    }
+}
+
 /// The control set one halftone request carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -252,6 +298,8 @@ pub struct Settings {
     /// The workers the screen runs on. Zero lets the active resource policy
     /// choose the count.
     pub workers: usize,
+    /// The compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub accelerator: AcceleratorMode,
 }
 
 impl Default for Settings {
@@ -269,6 +317,7 @@ impl Default for Settings {
             paper: [255, 255, 255],
             black_generation: 1.0,
             workers: 0,
+            accelerator: AcceleratorMode::Auto,
         }
     }
 }
@@ -317,6 +366,12 @@ impl Settings {
                 .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
             settings.workers = usize::try_from(number)
                 .map_err(|_| format!("workers carries {number}, which is out of range"))?;
+        }
+        if let Some(value) = request.get("accelerator") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("accelerator must be text, got {value}"))?;
+            settings.accelerator = AcceleratorMode::parse(text)?;
         }
         if let Some(value) = request.get("ink") {
             let text = value
@@ -483,8 +538,81 @@ pub trait ScreenPlane: Sized + Send {
     fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64);
 }
 
+/// Measured compute execution receipt for R4/R16/R20 transparency.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExecutionReceipt {
+    /// Requested accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub requested: String,
+    /// Actual compute backend executed (e.g. `cpu_avx2`, `cpu_neon`, `cpu_scalar`, `gpu`, `npu`).
+    pub selected: String,
+    /// Human-readable device identity that executed the kernel.
+    pub device_name: String,
+    /// Device class (`gpu`, `npu`, `cpu_vector`, or `cpu`).
+    pub device_class: String,
+    /// CPU vector/matrix ISA features detected on the host.
+    pub cpu_isa: Vec<String>,
+    /// Number of CPU worker threads used for band execution.
+    pub workers: usize,
+    /// Whether physical memory backing is coherent/unified.
+    pub unified_memory: bool,
+    /// Measured resident working bytes for the screen execution.
+    pub resident_bytes: u64,
+    /// Measured host-to-device and device-to-host transfer bytes (`0` on CPU/unified zero-copy).
+    pub transfer_bytes: u64,
+    /// Active R16 resource mode (`standard`, `performance`, or `yolo`).
+    pub memory_mode: String,
+    /// Sample precision executed (`rgba16_f64` or `rgba8_f64`).
+    pub precision: String,
+    /// Measured execution duration in microseconds.
+    pub elapsed_us: u64,
+    /// Truthful fallback detail when a requested/higher tier could not execute.
+    pub fallback: Option<(String, String)>,
+    /// Discovered hardware accelerators on this host.
+    pub discovered_accelerators: Vec<Value>,
+}
+
+impl ExecutionReceipt {
+    /// Merge frame-level receipts across a video clip.
+    pub fn merge(&mut self, other: &ExecutionReceipt) {
+        if self.selected.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        self.workers = self.workers.max(other.workers);
+        self.resident_bytes = self.resident_bytes.max(other.resident_bytes);
+        self.transfer_bytes = self.transfer_bytes.saturating_add(other.transfer_bytes);
+        self.elapsed_us = self.elapsed_us.saturating_add(other.elapsed_us);
+        if self.fallback.is_none() && other.fallback.is_some() {
+            self.fallback = other.fallback.clone();
+        }
+    }
+
+    /// Serialize the measured execution receipt for CLI/RPC/GUI surfaces.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "requested": self.requested,
+            "selected": self.selected,
+            "device_name": self.device_name,
+            "device_class": self.device_class,
+            "cpu_isa": self.cpu_isa,
+            "workers": self.workers,
+            "unified_memory": self.unified_memory,
+            "resident_bytes": self.resident_bytes,
+            "transfer_bytes": self.transfer_bytes,
+            "memory_mode": self.memory_mode,
+            "precision": self.precision,
+            "elapsed_us": self.elapsed_us,
+            "fallback": self.fallback.as_ref().map(|(from, reason)| json!({
+                "from": from,
+                "reason": reason,
+            })),
+            "discovered_accelerators": self.discovered_accelerators,
+        })
+    }
+}
+
 /// What one screen run measured.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     /// The pixels the screen covered.
     pub pixels: u64,
@@ -498,10 +626,12 @@ pub struct Report {
     pub workers: usize,
     /// How long the screen took, in milliseconds.
     pub elapsed_ms: u128,
+    /// Measured compute backend, ISA, residency, transfers, and fallback receipt.
+    pub execution: ExecutionReceipt,
 }
 
 impl Report {
-    /// Fold the measurement of one band of the picture into the whole.
+    /// Fold the measurement of one band or frame of the picture into the whole.
     pub fn merge(&mut self, other: &Report) {
         self.pixels += other.pixels;
         self.ink_pixels += other.ink_pixels;
@@ -510,6 +640,8 @@ impl Report {
         }
         self.inks = self.inks.max(other.inks);
         self.workers = self.workers.max(other.workers);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+        self.execution.merge(&other.execution);
     }
 
     /// The measurement as the operation receipt carries it.
@@ -528,6 +660,7 @@ impl Report {
             "mode": settings.mode.key(),
             "shape": settings.shape.key(),
             "dither": settings.dither.key(),
+            "accelerator": settings.accelerator.key(),
             "cell_size": settings.cell_size,
             "frequency": 1.0 / f64::from(settings.cell_size),
             "angle": settings.angle,
@@ -542,6 +675,7 @@ impl Report {
             "inks": inks,
             "workers": self.workers,
             "elapsed_ms": self.elapsed_ms,
+            "execution": self.execution.to_json(),
         })
     }
 }
@@ -892,14 +1026,36 @@ pub fn screen<P: ScreenPlane>(plane: &mut P, settings: &Settings, frame: u64) ->
         inks: inks.len(),
         ..Report::default()
     };
+    let policy = crate::memory_budget::shared_system_policy();
     if plane.width() == 0 || plane.height() == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(
+            settings,
+            0,
+            0,
+            "generic_f64",
+            elapsed_us,
+            false,
+            None,
+            &policy,
+        );
         return Ok(report);
     }
     report.workers = 1;
-    let policy = crate::memory_budget::shared_system_policy();
     screen_band(plane, settings, &inks, &lattices, &mut report, &policy)?;
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
+    report.execution = build_cpu_receipt(
+        settings,
+        report.workers,
+        0,
+        "generic_f64",
+        elapsed_us,
+        false,
+        None,
+        &policy,
+    );
     Ok(report)
 }
 
@@ -1075,6 +1231,315 @@ impl ScreenPlane for Bytes<'_> {
     }
 }
 
+/// Build kernel parameters for the runtime-dispatched SIMD halftone kernels.
+fn build_kernel_params(
+    settings: &Settings,
+    inks: &[Ink],
+    lattices: &[Lattice],
+) -> disc_os_ffi::simd_kernels::HalftoneKernelParams {
+    let shape = match settings.shape {
+        DotShape::Circle => 0,
+        DotShape::Square => 1,
+        DotShape::Diamond => 2,
+        DotShape::Line => 3,
+        DotShape::Cross => 4,
+    };
+    let mut ink_reflectance = [[0.0f64; 3]; 4];
+    let mut cosines = [0.0f64; 4];
+    let mut sines = [0.0f64; 4];
+    for (idx, (ink, lattice)) in inks.iter().zip(lattices.iter()).enumerate().take(4) {
+        ink_reflectance[idx] = ink.reflectance;
+        cosines[idx] = lattice.cosine;
+        sines[idx] = lattice.sine;
+    }
+    disc_os_ffi::simd_kernels::HalftoneKernelParams {
+        shape,
+        is_cmyk: settings.mode == ColorMode::Cmyk,
+        ordered_dither: settings.dither == DitherMode::Ordered,
+        dither_strength: settings.dither_strength,
+        intensity: settings.intensity,
+        black_generation: settings.black_generation,
+        paper: [
+            f64::from(settings.paper[0]) / 255.0,
+            f64::from(settings.paper[1]) / 255.0,
+            f64::from(settings.paper[2]) / 255.0,
+        ],
+        ink_count: inks.len().min(4),
+        ink_reflectance,
+        cosines,
+        sines,
+        cell_size: f64::from(settings.cell_size),
+    }
+}
+
+/// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
+fn gpu_masked_by_env() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|value| value.is_empty() || value == "-1")
+}
+
+/// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
+fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
+    if gpu_masked_by_env() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut found = disc_os_ffi::accel::accelerators();
+    found.sort_by(|a, b| {
+        (a.device.kind.label(), &a.device.name, &a.device.path)
+            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+    });
+    let json_list = found
+        .iter()
+        .map(|a| {
+            json!({
+                "kind": a.device.kind.label().to_ascii_lowercase(),
+                "name": a.device.name,
+                "path": a.device.path,
+                "unified": a.unified,
+                "compute": a.compute,
+                "device_bytes": a.device_bytes,
+                "shared_bytes": a.shared_bytes,
+            })
+        })
+        .collect();
+    (found, json_list)
+}
+
+fn memory_mode_label(policy: &BudgetPolicy) -> String {
+    match policy.mode {
+        crate::memory_budget::ResourceMode::Yolo => "yolo".to_owned(),
+        crate::memory_budget::ResourceMode::Performance => "performance".to_owned(),
+        crate::memory_budget::ResourceMode::Standard => "standard".to_owned(),
+    }
+}
+
+/// Build a truthful CPU or CPU-vector SIMD execution receipt.
+fn build_cpu_receipt(
+    settings: &Settings,
+    workers: usize,
+    resident_bytes: u64,
+    precision: &str,
+    elapsed_us: u64,
+    simd_executed: bool,
+    fallback: Option<(String, String)>,
+    policy: &BudgetPolicy,
+) -> ExecutionReceipt {
+    let (accels, discovered) = discover_accelerators_snapshot();
+    let selected = if simd_executed {
+        disc_os_ffi::simd_kernels::halftone_vector_backend(true)
+    } else {
+        "cpu_scalar"
+    };
+    let device_class = if selected == "cpu_scalar" {
+        "cpu"
+    } else {
+        "cpu_vector"
+    };
+    let unified = policy.capacity.unified
+        || cfg!(target_arch = "aarch64")
+        || accels.iter().any(|a| a.unified);
+    ExecutionReceipt {
+        requested: settings.accelerator.key().to_owned(),
+        selected: selected.to_owned(),
+        device_name: format!("Host CPU ({workers} threads, {selected})"),
+        device_class: device_class.to_owned(),
+        cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        workers,
+        unified_memory: unified,
+        resident_bytes,
+        transfer_bytes: 0,
+        memory_mode: memory_mode_label(policy),
+        precision: precision.to_owned(),
+        elapsed_us,
+        fallback,
+        discovered_accelerators: discovered,
+    }
+}
+
+/// Result of attempting optional GPU/NPU luminance tone separation for eligible
+/// monochrome frames.
+struct DeviceLumaResult {
+    luma: Vec<f32>,
+    _lease: DispatchLease,
+    backend: String,
+    device_name: String,
+    unified: bool,
+    resident_bytes: u64,
+    transfer_bytes: u64,
+}
+
+/// Attempt optional GPU/NPU 1x1 Rec. 709 luminance convolution for eligible
+/// monochrome non-diffusion work, validating readback accuracy against the
+/// deterministic reference before accepting the result. Returns `Err(reason)`
+/// for truthful fallback to multicore CPU SIMD whenever hardware is disabled,
+/// masked, absent, over budget, or numerically mismatched.
+fn try_gpu_npu_luma(
+    settings: &Settings,
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+    fill_planar_rgb: impl FnOnce(&mut [f32]),
+    sample_ref_luma: impl Fn(usize) -> f32,
+) -> Result<DeviceLumaResult, String> {
+    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        return Err("CPU/SIMD accelerator selected".into());
+    }
+    if settings.mode != ColorMode::Monochrome {
+        return Err("CMYK nonlinear under-color removal runs on multicore CPU SIMD".into());
+    }
+    if gpu_masked_by_env() {
+        return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
+    }
+    if width < 16 || height < 16 {
+        return Err("picture dimensions below GPU/NPU tile threshold".into());
+    }
+    let report = match settings.accelerator {
+        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+        AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
+    };
+    let plane = width
+        .checked_mul(height)
+        .ok_or_else(|| "picture dimensions overflow".to_owned())?;
+    let input_len = plane
+        .checked_mul(3)
+        .ok_or_else(|| "accelerator input tensor overflows".to_owned())?;
+    let output_len = plane;
+    let transfer_bytes = (input_len.saturating_add(output_len))
+        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let resident_bytes = transfer_bytes.saturating_add(27 * 4);
+
+    let want_backend = match settings.accelerator {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let Some(device) = report.devices.iter().find(|d| {
+        let ok = match d.backend.as_str() {
+            "gpu" => report.gpu.is_ok(),
+            "npu" => report.npu.is_ok(),
+            _ => false,
+        };
+        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+            return false;
+        }
+        let mut dev_policy = policy.clone();
+        dev_policy.capacity.accelerator_total = d
+            .dedicated_bytes
+            .filter(|v| *v != 0)
+            .or(d.shared_bytes)
+            .unwrap_or(0);
+        dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= resident_bytes
+    }) else {
+        return Err("no verified compatible GPU/NPU device within memory budget".into());
+    };
+
+    let mut input = ScreenBuffer::<f32>::allocate(input_len, policy, "accelerator luma input")?;
+    input.data.resize(input_len, 0.0);
+    fill_planar_rgb(&mut input.data);
+
+    // 3x3 convolution kernel with only center tap [4] populated = exact 1x1 Rec. 709 luma.
+    let mut weights = [0.0f32; 27];
+    weights[4] = 0.2126;
+    weights[9 + 4] = 0.7152;
+    weights[18 + 4] = 0.0722;
+
+    let id = format!("{}:{}", device.backend, device.id);
+    struct RestoreDevice(Option<String>);
+    impl Drop for RestoreDevice {
+        fn drop(&mut self) {
+            disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
+        }
+    }
+    let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+    let output = disc_os_ffi::compute::convolve(
+        device.backend == "npu",
+        &input.data,
+        width,
+        height,
+        3,
+        1,
+        &weights,
+    )?;
+    drop(input);
+    if output.len() != output_len || output.iter().any(|v| !v.is_finite()) {
+        return Err("accelerator returned non-finite or short luma readback".into());
+    }
+    // Verify numerical equivalence against deterministic reference on sampled pixels.
+    let step = (plane / 64).max(1);
+    for idx in (0..plane).step_by(step) {
+        if (output[idx] - sample_ref_luma(idx)).abs() > 1e-4 {
+            return Err("accelerator readback diverged from deterministic reference".into());
+        }
+    }
+    let out_bytes = (output_len * std::mem::size_of::<f32>()) as u64;
+    let lease = reserve_dispatch(policy, out_bytes, None)
+        .map_err(|err| format!("accelerator luma readback ({out_bytes} bytes): {err}"))?;
+    let unified = device.dedicated_bytes.unwrap_or(0) == 0;
+    Ok(DeviceLumaResult {
+        luma: output,
+        _lease: lease,
+        backend: device.backend.clone(),
+        device_name: format!("{} ({})", device.name, id),
+        unified,
+        resident_bytes,
+        transfer_bytes: if unified { 0 } else { transfer_bytes },
+    })
+}
+
+/// Screen a horizontal band of `Sample16` pixels using the runtime-dispatched
+/// SIMD halftone kernel in stack-allocated 64-pixel tiles (zero heap allocation).
+fn screen_samples_band_simd(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    row_offset: usize,
+    params: &disc_os_ffi::simd_kernels::HalftoneKernelParams,
+    precomputed_luma: Option<&[f32]>,
+    allow_simd: bool,
+) -> (disc_os_ffi::simd_kernels::HalftoneBandStats, &'static str) {
+    const TILE: usize = 64;
+    let mut tile = [[0u16; 4]; TILE];
+    let mut stats = disc_os_ffi::simd_kernels::HalftoneBandStats::default();
+    let mut backend = disc_os_ffi::simd_kernels::halftone_vector_backend(allow_simd);
+    for y in 0..height {
+        let row = row_offset + y;
+        let row_base = y * width;
+        let mut x = 0usize;
+        while x < width {
+            let len = (width - x).min(TILE);
+            for i in 0..len {
+                let s = samples[row_base + x + i];
+                tile[i] = [s.r, s.g, s.b, s.a];
+            }
+            let luma_slice = precomputed_luma.map(|slice| &slice[row_base + x..row_base + x + len]);
+            let (tile_stats, tile_backend) = disc_os_ffi::simd_kernels::halftone_screen_span_rgba16(
+                &mut tile[..len],
+                x,
+                row,
+                params,
+                luma_slice,
+                allow_simd,
+            );
+            stats.merge(&tile_stats);
+            backend = tile_backend;
+            for i in 0..len {
+                let px = tile[i];
+                let dst = &mut samples[row_base + x + i];
+                dst.r = px[0];
+                dst.g = px[1];
+                dst.b = px[2];
+                dst.a = px[3];
+            }
+            x += len;
+        }
+    }
+    (stats, backend)
+}
+
 /// Screen a picture of eight bit pixels, held as red, green, blue and alpha
 /// bytes, and report what the screen measured.
 pub fn screen_bytes(
@@ -1092,7 +1557,18 @@ pub fn screen_bytes(
         ..Report::default()
     };
     if width == 0 || height == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(
+            settings,
+            0,
+            0,
+            "rgba8_f64",
+            elapsed_us,
+            false,
+            None,
+            policy,
+        );
         return Ok(report);
     }
     let expected_pixels = width
@@ -1119,38 +1595,181 @@ pub fn screen_bytes(
             top: 0,
         };
         screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
-    } else {
-        let plan = band_plan(height, settings.workers, policy);
-        if plan.len() == 1 {
-            report.workers = 1;
-            let mut plane = Bytes {
-                data: rgba,
-                width,
-                height,
-                top: 0,
-            };
-            screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = started.elapsed().as_millis();
+        let fallback = if settings.accelerator != AcceleratorMode::Cpu {
+            Some((
+                settings.accelerator.key().to_owned(),
+                "Floyd-Steinberg error diffusion is inherently sequential across pixel rows; running deterministic CPU scalar path".to_owned(),
+            ))
         } else {
-            let row_stride = width * 4;
-            let mut rest = rgba;
-            let mut top = 0;
-            let mut planes = Vec::with_capacity(plan.len());
-            for band_rows in plan {
-                let (data, tail) = rest.split_at_mut(band_rows * row_stride);
-                rest = tail;
-                planes.push(Bytes {
-                    width,
-                    height: band_rows,
-                    top,
-                    data,
-                });
-                top += band_rows;
+            None
+        };
+        let diffusion_bytes = (width.saturating_mul(inks.len()).saturating_mul(16)) as u64;
+        report.execution = build_cpu_receipt(
+            settings,
+            1,
+            (expected_bytes as u64).saturating_add(diffusion_bytes),
+            "rgba8_f64",
+            elapsed_us,
+            false,
+            fallback,
+            policy,
+        );
+        return Ok(report);
+    }
+
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let params = build_kernel_params(settings, &inks, &lattices);
+    let mut device_luma: Option<DeviceLumaResult> = None;
+    let mut fallback: Option<(String, String)> = None;
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+    ) {
+        match try_gpu_npu_luma(
+            settings,
+            width,
+            height,
+            policy,
+            |buf| {
+                for ch in 0..3 {
+                    let base = ch * expected_pixels;
+                    for px in 0..expected_pixels {
+                        buf[base + px] = f32::from(rgba[px * 4 + ch]) / 255.0;
+                    }
+                }
+            },
+            |idx| {
+                let off = idx * 4;
+                0.2126 * (f32::from(rgba[off]) / 255.0)
+                    + 0.7152 * (f32::from(rgba[off + 1]) / 255.0)
+                    + 0.0722 * (f32::from(rgba[off + 2]) / 255.0)
+            },
+        ) {
+            Ok(res) => device_luma = Some(res),
+            Err(reason) => {
+                if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                    fallback = Some((settings.accelerator.key().to_owned(), reason));
+                }
             }
-            let band_report = screen_planes(planes, settings, &inks, &lattices, policy)?;
-            report.merge(&band_report);
         }
     }
+
+    let luma_ref = device_luma.as_ref().map(|d| d.luma.as_slice());
+    let plan = band_plan(height, settings.workers, policy);
+    if plan.len() == 1 {
+        report.workers = 1;
+        let (stats, _) = disc_os_ffi::simd_kernels::halftone_screen_band_rgba8(
+            rgba, width, height, 0, &params, luma_ref, allow_simd,
+        );
+        report.pixels = stats.pixels;
+        report.ink_pixels = stats.ink_pixels;
+        report.coverage = stats.coverage;
+    } else {
+        let row_stride = width * 4;
+        let mut rest = rgba;
+        let mut top = 0usize;
+        let mut bands = Vec::with_capacity(plan.len());
+        for band_rows in plan {
+            let (data, tail) = rest.split_at_mut(band_rows * row_stride);
+            rest = tail;
+            let band_luma = luma_ref.map(|s| &s[top * width..(top + band_rows) * width]);
+            bands.push((data, band_rows, top, band_luma));
+            top += band_rows;
+        }
+        let mut worker_error: Option<String> = None;
+        let mut spawned_workers: usize = 0;
+        let mut total_stats = disc_os_ffi::simd_kernels::HalftoneBandStats::default();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(bands.len());
+            for (band_index, (data, band_rows, band_top, band_luma)) in bands.into_iter().enumerate()
+            {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    disc_os_ffi::simd_kernels::halftone_screen_band_rgba8(
+                        data, width, band_rows, band_top, &params, band_luma, allow_simd,
+                    )
+                }) {
+                    Ok(handle) => {
+                        spawned_workers += 1;
+                        handles.push((band_index, handle));
+                    }
+                    Err(err) => {
+                        if worker_error.is_none() {
+                            worker_error = Some(format!(
+                                "Halftone screen worker band {} could not start: {err}",
+                                band_index + 1,
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            for (band_index, handle) in handles {
+                match handle.join() {
+                    Ok((band_stats, _)) => total_stats.merge(&band_stats),
+                    Err(payload) => {
+                        if worker_error.is_none() {
+                            worker_error = Some(format!(
+                                "Halftone screen worker band {} panicked: {}",
+                                band_index + 1,
+                                panic_message(payload.as_ref()),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = worker_error {
+            return Err(err);
+        }
+        if total_stats.pixels != expected_pixels as u64 {
+            return Err(format!(
+                "Halftone screen covered {} of {} pixels; refusing partial output",
+                total_stats.pixels, expected_pixels
+            ));
+        }
+        report.pixels = total_stats.pixels;
+        report.ink_pixels = total_stats.ink_pixels;
+        report.coverage = total_stats.coverage;
+        report.workers = spawned_workers.max(1);
+    }
+
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
+    if let Some(dev) = device_luma {
+        let (_, discovered) = discover_accelerators_snapshot();
+        report.execution = ExecutionReceipt {
+            requested: settings.accelerator.key().to_owned(),
+            selected: dev.backend.clone(),
+            device_name: dev.device_name,
+            device_class: dev.backend,
+            cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            workers: report.workers,
+            unified_memory: dev.unified,
+            resident_bytes: (expected_bytes as u64).saturating_add(dev.resident_bytes),
+            transfer_bytes: dev.transfer_bytes,
+            memory_mode: memory_mode_label(policy),
+            precision: "rgba8_f64".to_owned(),
+            elapsed_us,
+            fallback: None,
+            discovered_accelerators: discovered,
+        };
+    } else {
+        report.execution = build_cpu_receipt(
+            settings,
+            report.workers,
+            expected_bytes as u64,
+            "rgba8_f64",
+            elapsed_us,
+            allow_simd,
+            fallback,
+            policy,
+        );
+    }
     Ok(report)
 }
 
@@ -1217,7 +1836,18 @@ pub fn screen_samples(
         ..Report::default()
     };
     if width == 0 || height == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(
+            settings,
+            0,
+            0,
+            "rgba16_f64",
+            elapsed_us,
+            false,
+            None,
+            policy,
+        );
         return Ok(report);
     }
     let expected_pixels = width
@@ -1230,6 +1860,9 @@ pub fn screen_samples(
         ));
     }
     let samples = &mut samples[..expected_pixels];
+    let sample_bytes = (expected_pixels
+        .saturating_mul(std::mem::size_of::<crate::video_filters::Sample16>()))
+        as u64;
     if settings.dither == DitherMode::ErrorDiffusion {
         report.workers = 1;
         let mut plane = Samples {
@@ -1239,37 +1872,180 @@ pub fn screen_samples(
             top: 0,
         };
         screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
-    } else {
-        let plan = band_plan(height, settings.workers, policy);
-        if plan.len() == 1 {
-            report.workers = 1;
-            let mut plane = Samples {
-                data: samples,
-                width,
-                height,
-                top: 0,
-            };
-            screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = started.elapsed().as_millis();
+        let fallback = if settings.accelerator != AcceleratorMode::Cpu {
+            Some((
+                settings.accelerator.key().to_owned(),
+                "Floyd-Steinberg error diffusion is inherently sequential across pixel rows; running deterministic CPU scalar path".to_owned(),
+            ))
         } else {
-            let mut rest = samples;
-            let mut top = 0;
-            let mut planes = Vec::with_capacity(plan.len());
-            for band_rows in plan {
-                let (data, tail) = rest.split_at_mut(band_rows * width);
-                rest = tail;
-                planes.push(Samples {
-                    width,
-                    height: band_rows,
-                    top,
-                    data,
-                });
-                top += band_rows;
+            None
+        };
+        let diffusion_bytes = (width.saturating_mul(inks.len()).saturating_mul(16)) as u64;
+        report.execution = build_cpu_receipt(
+            settings,
+            1,
+            sample_bytes.saturating_add(diffusion_bytes),
+            "rgba16_f64",
+            elapsed_us,
+            false,
+            fallback,
+            policy,
+        );
+        return Ok(report);
+    }
+
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let params = build_kernel_params(settings, &inks, &lattices);
+    let mut device_luma: Option<DeviceLumaResult> = None;
+    let mut fallback: Option<(String, String)> = None;
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+    ) {
+        match try_gpu_npu_luma(
+            settings,
+            width,
+            height,
+            policy,
+            |buf| {
+                for px in 0..expected_pixels {
+                    let s = samples[px];
+                    buf[px] = f32::from(s.r) / 65535.0;
+                    buf[expected_pixels + px] = f32::from(s.g) / 65535.0;
+                    buf[expected_pixels * 2 + px] = f32::from(s.b) / 65535.0;
+                }
+            },
+            |idx| {
+                let s = samples[idx];
+                0.2126 * (f32::from(s.r) / 65535.0)
+                    + 0.7152 * (f32::from(s.g) / 65535.0)
+                    + 0.0722 * (f32::from(s.b) / 65535.0)
+            },
+        ) {
+            Ok(res) => device_luma = Some(res),
+            Err(reason) => {
+                if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                    fallback = Some((settings.accelerator.key().to_owned(), reason));
+                }
             }
-            let band_report = screen_planes(planes, settings, &inks, &lattices, policy)?;
-            report.merge(&band_report);
         }
     }
+
+    let luma_ref = device_luma.as_ref().map(|d| d.luma.as_slice());
+    let plan = band_plan(height, settings.workers, policy);
+    if plan.len() == 1 {
+        report.workers = 1;
+        let (stats, _) = screen_samples_band_simd(
+            samples, width, height, 0, &params, luma_ref, allow_simd,
+        );
+        report.pixels = stats.pixels;
+        report.ink_pixels = stats.ink_pixels;
+        report.coverage = stats.coverage;
+    } else {
+        let mut rest = samples;
+        let mut top = 0usize;
+        let mut bands = Vec::with_capacity(plan.len());
+        for band_rows in plan {
+            let (data, tail) = rest.split_at_mut(band_rows * width);
+            rest = tail;
+            let band_luma = luma_ref.map(|s| &s[top * width..(top + band_rows) * width]);
+            bands.push((data, band_rows, top, band_luma));
+            top += band_rows;
+        }
+        let mut worker_error: Option<String> = None;
+        let mut spawned_workers: usize = 0;
+        let mut total_stats = disc_os_ffi::simd_kernels::HalftoneBandStats::default();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(bands.len());
+            for (band_index, (data, band_rows, band_top, band_luma)) in bands.into_iter().enumerate()
+            {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    screen_samples_band_simd(
+                        data, width, band_rows, band_top, &params, band_luma, allow_simd,
+                    )
+                }) {
+                    Ok(handle) => {
+                        spawned_workers += 1;
+                        handles.push((band_index, handle));
+                    }
+                    Err(err) => {
+                        if worker_error.is_none() {
+                            worker_error = Some(format!(
+                                "Halftone screen worker band {} could not start: {err}",
+                                band_index + 1,
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            for (band_index, handle) in handles {
+                match handle.join() {
+                    Ok((band_stats, _)) => total_stats.merge(&band_stats),
+                    Err(payload) => {
+                        if worker_error.is_none() {
+                            worker_error = Some(format!(
+                                "Halftone screen worker band {} panicked: {}",
+                                band_index + 1,
+                                panic_message(payload.as_ref()),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = worker_error {
+            return Err(err);
+        }
+        if total_stats.pixels != expected_pixels as u64 {
+            return Err(format!(
+                "Halftone screen covered {} of {} pixels; refusing partial output",
+                total_stats.pixels, expected_pixels
+            ));
+        }
+        report.pixels = total_stats.pixels;
+        report.ink_pixels = total_stats.ink_pixels;
+        report.coverage = total_stats.coverage;
+        report.workers = spawned_workers.max(1);
+    }
+
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
+    if let Some(dev) = device_luma {
+        let (_, discovered) = discover_accelerators_snapshot();
+        report.execution = ExecutionReceipt {
+            requested: settings.accelerator.key().to_owned(),
+            selected: dev.backend.clone(),
+            device_name: dev.device_name,
+            device_class: dev.backend,
+            cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            workers: report.workers,
+            unified_memory: dev.unified,
+            resident_bytes: sample_bytes.saturating_add(dev.resident_bytes),
+            transfer_bytes: dev.transfer_bytes,
+            memory_mode: memory_mode_label(policy),
+            precision: "rgba16_f64".to_owned(),
+            elapsed_us,
+            fallback: None,
+            discovered_accelerators: discovered,
+        };
+    } else {
+        report.execution = build_cpu_receipt(
+            settings,
+            report.workers,
+            sample_bytes,
+            "rgba16_f64",
+            elapsed_us,
+            allow_simd,
+            fallback,
+            policy,
+        );
+    }
     Ok(report)
 }
 
@@ -1827,6 +2603,132 @@ mod tests {
         let error =
             validate_defaults(&json!({"output": "/tmp/out.png"})).expect_err("the saved output was accepted");
         assert!(error.contains("output"), "{error}");
-        validate_defaults(&json!({"cell_size": 8, "shape": "square"})).expect("the defaults");
+        validate_defaults(&json!({"cell_size": 8, "shape": "square", "accelerator": "simd"}))
+            .expect("the defaults");
+        let error = Settings::from_json(&json!({"accelerator": "quantum"}))
+            .expect_err("unknown accelerator must be refused");
+        assert!(error.contains("quantum"), "{error}");
+    }
+
+    #[test]
+    fn simd_and_scalar_dispatch_match_bit_for_bit_and_report_truthful_receipts() {
+        let active = policy();
+        let expected_simd_backend = disc_os_ffi::simd_kernels::halftone_vector_backend(true);
+        for mode in COLOR_MODES {
+            for shape in DOT_SHAPES {
+                for dither in ["none", "ordered"] {
+                    let simd_settings = Settings::from_json(&json!({
+                        "cell_size": 7,
+                        "angle": 27.5,
+                        "shape": shape,
+                        "mode": mode,
+                        "dither": dither,
+                        "dither_strength": 0.8,
+                        "intensity": 1.1,
+                        "ink": "#804020",
+                        "paper": "#c0a080",
+                        "black_generation": 0.65,
+                        "workers": 4,
+                        "accelerator": "simd",
+                    }))
+                    .expect("simd settings");
+                    let mut cpu_settings = simd_settings;
+                    cpu_settings.accelerator = AcceleratorMode::Cpu;
+
+                    let width = 37usize;
+                    let height = 19usize;
+                    let mut rgba_simd = Vec::with_capacity(width * height * 4);
+                    for i in 0..(width * height) {
+                        rgba_simd.extend_from_slice(&[
+                            ((i * 53 + 11) % 256) as u8,
+                            ((i * 97 + 29) % 256) as u8,
+                            ((i * 131 + 61) % 256) as u8,
+                            200u8,
+                        ]);
+                    }
+                    let mut rgba_cpu = rgba_simd.clone();
+                    let r_simd =
+                        screen_bytes(&mut rgba_simd, width, height, &simd_settings, 2, &active)
+                            .expect("simd rgba8");
+                    let r_cpu =
+                        screen_bytes(&mut rgba_cpu, width, height, &cpu_settings, 2, &active)
+                            .expect("cpu rgba8");
+                    assert_eq!(rgba_simd, rgba_cpu);
+                    assert_eq!(r_simd.ink_pixels, r_cpu.ink_pixels);
+                    assert_eq!(r_simd.execution.selected, expected_simd_backend);
+                    assert_eq!(r_cpu.execution.selected, "cpu_scalar");
+                    assert_eq!(r_cpu.execution.device_class, "cpu");
+                    assert_eq!(r_simd.execution.precision, "rgba8_f64");
+                    if expected_simd_backend != "cpu_scalar" {
+                        assert_eq!(r_simd.execution.device_class, "cpu_vector");
+                    }
+
+                    let mut s16_simd: Vec<crate::video_filters::Sample16> = (0..(width * height))
+                        .map(|i| crate::video_filters::Sample16 {
+                            r: ((i * 1021 + 137) % 65536) as u16,
+                            g: ((i * 2039 + 523) % 65536) as u16,
+                            b: ((i * 3067 + 911) % 65536) as u16,
+                            a: 40123u16,
+                        })
+                        .collect();
+                    let mut s16_cpu = s16_simd.clone();
+                    let rs_simd =
+                        screen_samples(&mut s16_simd, width, height, &simd_settings, 2, &active)
+                            .expect("simd s16");
+                    let rs_cpu =
+                        screen_samples(&mut s16_cpu, width, height, &cpu_settings, 2, &active)
+                            .expect("cpu s16");
+                    assert_eq!(s16_simd, s16_cpu);
+                    assert_eq!(rs_simd.ink_pixels, rs_cpu.ink_pixels);
+                    assert_eq!(rs_simd.execution.selected, expected_simd_backend);
+                    assert_eq!(rs_simd.execution.precision, "rgba16_f64");
+                    assert_eq!(rs_cpu.execution.selected, "cpu_scalar");
+                    assert!(s16_simd.iter().all(|s| s.a == 40123));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_and_diffusion_fallbacks_are_truthfully_reported() {
+        let active = policy();
+        let gpu_settings = Settings::from_json(&json!({
+            "cell_size": 4,
+            "mode": "cmyk",
+            "dither": "none",
+            "workers": 2,
+            "accelerator": "gpu",
+        }))
+        .expect("gpu settings");
+        let mut rgba = flat_picture(24, 16, 128);
+        let report = screen_bytes(&mut rgba, 24, 16, &gpu_settings, 0, &active).expect("screen");
+        assert_eq!(report.execution.requested, "gpu");
+        assert!(
+            report.execution.fallback.is_some(),
+            "CMYK GPU request must record truthful fallback to CPU SIMD"
+        );
+        let receipt = report.to_json(&gpu_settings);
+        assert_eq!(receipt["accelerator"], json!("gpu"));
+        assert_eq!(receipt["execution"]["requested"], json!("gpu"));
+        assert!(receipt["execution"]["cpu_isa"].is_array());
+        assert!(receipt["execution"]["fallback"]["reason"].is_string());
+
+        let diff_settings = Settings::from_json(&json!({
+            "cell_size": 4,
+            "dither": "error_diffusion",
+            "accelerator": "simd",
+        }))
+        .expect("diff settings");
+        let mut rgba2 = flat_picture(16, 16, 128);
+        let diff_report =
+            screen_bytes(&mut rgba2, 16, 16, &diff_settings, 0, &active).expect("diff screen");
+        assert_eq!(diff_report.workers, 1);
+        assert_eq!(diff_report.execution.selected, "cpu_scalar");
+        assert_eq!(diff_report.execution.device_class, "cpu");
+        assert!(diff_report
+            .execution
+            .fallback
+            .as_ref()
+            .is_some_and(|(from, reason)| from == "simd" && reason.contains("sequential")));
     }
 }

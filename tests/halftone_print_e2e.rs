@@ -878,6 +878,7 @@ fn the_served_surface_screens_the_same_picture() {
         "paper",
         "black_generation",
         "workers",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(
@@ -1582,4 +1583,639 @@ fn cell_size_and_workers_above_64_work_over_cli_and_rpc() {
     }
     let (_, _, yolo_written) = read_ppm(&yolo_output);
     assert_eq!(yolo_written, tall_expected);
+}
+
+// ---------------------------------------------------------------------------
+// High-depth video (16-bit b64a & 10-bit v210) fixture builders & readers
+// ---------------------------------------------------------------------------
+
+fn mp4_atom(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Build a valid QuickTime `.mov` carrying raw video frames with the given
+/// 4CC (`b"b64a"` or `b"v210"`), BT.709 `colr/nclx`, and exact sample table.
+fn build_quicktime_raw_mov(
+    width: usize,
+    height: usize,
+    fourcc: [u8; 4],
+    depth_field: u16,
+    frames: &[Vec<u8>],
+) -> Vec<u8> {
+    assert!(!frames.is_empty());
+    let count = frames.len() as u32;
+    let frame_dur = 40u32;
+    let total_dur = frame_dur * count;
+    let ftyp = mp4_atom(b"ftyp", b"qt  \x00\x00\x02\x00qt  ");
+    let mdat_data_start = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::new();
+    let mut offsets = Vec::with_capacity(frames.len());
+    for frame in frames {
+        offsets.push(mdat_data_start + mdat_body.len() as u32);
+        mdat_body.extend_from_slice(frame);
+    }
+    let mdat = mp4_atom(b"mdat", &mdat_body);
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&total_dur.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&total_dur.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&total_dur.to_be_bytes());
+
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut entry = vec![0u8; 78];
+    entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+    entry[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    entry[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    entry[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry[40..42].copy_from_slice(&1u16.to_be_bytes());
+    entry[74..76].copy_from_slice(&depth_field.to_be_bytes());
+    entry[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    // BT.709 limited-range nclx colr box.
+    let mut colr = Vec::with_capacity(11);
+    colr.extend_from_slice(b"nclx");
+    colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 primaries
+    colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 transfer
+    colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 matrix
+    colr.push(0x00); // video range
+    entry.extend(mp4_atom(b"colr", &colr));
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_atom(&fourcc, &entry));
+
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&frame_dur.to_be_bytes());
+
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&1u32.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz = vec![0u8; 12];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for frame in frames {
+        stsz.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    }
+
+    let mut stco = vec![0u8; 8];
+    stco[4..8].copy_from_slice(&count.to_be_bytes());
+    for off in offsets {
+        stco.extend_from_slice(&off.to_be_bytes());
+    }
+
+    let mut stss = vec![0u8; 8];
+    stss[4..8].copy_from_slice(&count.to_be_bytes());
+    for idx in 1..=count {
+        stss.extend_from_slice(&idx.to_be_bytes());
+    }
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_atom(b"stsd", &stsd));
+    stbl.extend(mp4_atom(b"stts", &stts));
+    stbl.extend(mp4_atom(b"stsc", &stsc));
+    stbl.extend(mp4_atom(b"stsz", &stsz));
+    stbl.extend(mp4_atom(b"stco", &stco));
+    stbl.extend(mp4_atom(b"stss", &stss));
+
+    let mut minf = Vec::new();
+    minf.extend(mp4_atom(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_atom(b"stbl", &stbl));
+
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_atom(b"mdhd", &mdhd));
+    mdia.extend(mp4_atom(b"hdlr", &hdlr));
+    mdia.extend(mp4_atom(b"minf", &minf));
+
+    let mut trak = Vec::new();
+    trak.extend(mp4_atom(b"tkhd", &tkhd));
+    trak.extend(mp4_atom(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend(mp4_atom(b"mvhd", &mvhd));
+    moov.extend(mp4_atom(b"trak", &trak));
+
+    let mut out = Vec::new();
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_atom(b"moov", &moov));
+    out
+}
+
+fn pack_b64a_frame(pixels: &[[u16; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 8);
+    for &[r, g, b, a] in pixels {
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&r.to_be_bytes());
+        out.extend_from_slice(&g.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+    }
+    out
+}
+
+fn unpack_b64a_frame(data: &[u8]) -> Vec<[u16; 4]> {
+    data.chunks_exact(8)
+        .map(|px| {
+            let a = u16::from_be_bytes([px[0], px[1]]);
+            let r = u16::from_be_bytes([px[2], px[3]]);
+            let g = u16::from_be_bytes([px[4], px[5]]);
+            let b = u16::from_be_bytes([px[6], px[7]]);
+            [r, g, b, a]
+        })
+        .collect()
+}
+
+/// Pack a 10-bit 4:2:2 YCbCr frame into QuickTime `v210` format.
+fn pack_v210_frame(width: usize, height: usize, y: &[u16], cb: &[u16], cr: &[u16]) -> Vec<u8> {
+    assert_eq!(width % 2, 0);
+    let cw = width / 2;
+    let row_bytes = width.div_ceil(48) * 128;
+    let groups = width.div_ceil(6);
+    let mut out = vec![0u8; row_bytes * height];
+    for row in 0..height {
+        let y_row = &y[row * width..(row + 1) * width];
+        let cb_row = &cb[row * cw..(row + 1) * cw];
+        let cr_row = &cr[row * cw..(row + 1) * cw];
+        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
+        for g in 0..groups {
+            let x = g * 6;
+            let cx = g * 3;
+            let ya = |i: usize| u32::from(y_row[i.min(width - 1)] & 0x3FF);
+            let cba = |i: usize| u32::from(cb_row[i.min(cw - 1)] & 0x3FF);
+            let cra = |i: usize| u32::from(cr_row[i.min(cw - 1)] & 0x3FF);
+            let w0 = cba(cx) | (ya(x) << 10) | (cra(cx) << 20);
+            let w1 = ya(x + 1) | (cba(cx + 1) << 10) | (ya(x + 2) << 20);
+            let w2 = cra(cx + 1) | (ya(x + 3) << 10) | (cba(cx + 2) << 20);
+            let w3 = ya(x + 4) | (cra(cx + 2) << 10) | (ya(x + 5) << 20);
+            let off = g * 16;
+            dst[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            dst[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+            dst[off + 8..off + 12].copy_from_slice(&w2.to_le_bytes());
+            dst[off + 12..off + 16].copy_from_slice(&w3.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Extract the video sample entry FourCC, optional `hvcC` payload, and raw
+/// video sample byte slices from an ISOBMFF/QuickTime container.
+fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Option<Vec<u8>>, Vec<Vec<u8>>) {
+    fn find_box<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            if size < 8 || pos + size > data.len() {
+                break;
+            }
+            if &data[pos + 4..pos + 8] == tag {
+                return Some(&data[pos + 8..pos + size]);
+            }
+            pos += size;
+        }
+        None
+    }
+    let moov = find_box(bytes, b"moov").expect("moov");
+    let trak = find_box(moov, b"trak").expect("trak");
+    let mdia = find_box(trak, b"mdia").expect("mdia");
+    let minf = find_box(mdia, b"minf").expect("minf");
+    let stbl = find_box(minf, b"stbl").expect("stbl");
+    let stsd = find_box(stbl, b"stsd").expect("stsd");
+    let entry_size = u32::from_be_bytes([stsd[8], stsd[9], stsd[10], stsd[11]]) as usize;
+    let fourcc = [stsd[12], stsd[13], stsd[14], stsd[15]];
+    let entry_body = &stsd[16..8 + entry_size];
+    let hvcc = if entry_body.len() > 78 {
+        find_box(&entry_body[78..], b"hvcC").map(|s| s.to_vec())
+    } else {
+        None
+    };
+    let stsz = find_box(stbl, b"stsz").expect("stsz");
+    let uniform = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]) as usize;
+    let count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        if uniform != 0 {
+            sizes.push(uniform);
+        } else {
+            let o = 12 + i * 4;
+            sizes.push(u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize);
+        }
+    }
+    let mut chunk_offsets = Vec::new();
+    if let Some(stco) = find_box(stbl, b"stco") {
+        let n = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+        for i in 0..n {
+            let o = 8 + i * 4;
+            chunk_offsets.push(u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize);
+        }
+    } else if let Some(co64) = find_box(stbl, b"co64") {
+        let n = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+        for i in 0..n {
+            let o = 8 + i * 8;
+            chunk_offsets.push(u64::from_be_bytes([
+                co64[o], co64[o + 1], co64[o + 2], co64[o + 3],
+                co64[o + 4], co64[o + 5], co64[o + 6], co64[o + 7],
+            ]) as usize);
+        }
+    }
+    let mut samples = Vec::with_capacity(count);
+    if chunk_offsets.len() == count {
+        for (off, sz) in chunk_offsets.into_iter().zip(sizes) {
+            samples.push(bytes[off..off + sz].to_vec());
+        }
+    } else if let Some(&base) = chunk_offsets.first() {
+        let mut cursor = base;
+        for sz in sizes {
+            samples.push(bytes[cursor..cursor + sz].to_vec());
+            cursor += sz;
+        }
+    }
+    (fourcc, hvcc, samples)
+}
+
+/// High-depth 16-bit RGBA `b64a` video retains exact 16-bit RGB and verbatim
+/// 16-bit straight alpha end-to-end across MOV and MKV outputs (and across
+/// CLI and served MCP RPC), with zero 8-bit truncation.
+#[test]
+fn sixteen_bit_video_preserves_sixteen_bit_precision_and_alpha_end_to_end() {
+    let home = ScratchDir::new("video16");
+    let width = 16usize;
+    let height = 8usize;
+    let alpha16: u16 = 40123;
+    assert_ne!(alpha16 % 257, 0);
+
+    let mut frame_pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            let level: u16 = match y % 4 {
+                0 => 0,
+                1 => 24000,
+                2 => 48000,
+                _ => 65535,
+            };
+            let tweak = ((x as u16) * 173).min(65535 - level);
+            frame_pixels.push([level + tweak, level, level, alpha16]);
+        }
+    }
+    let raw_frame = pack_b64a_frame(&frame_pixels);
+    let source = home.join("source-16bit.mov");
+    fs::write(
+        &source,
+        build_quicktime_raw_mov(width, height, *b"b64a", 0x0040, &[raw_frame.clone(), raw_frame]),
+    )
+    .unwrap();
+
+    // 1. Screen 16-bit MOV -> 16-bit MOV with custom ink/paper yielding
+    // non-8-bit-quantized 16-bit RGB samples (24769, 10320, 4128) and
+    // rotating screen angle per frame (`angle_step = 15.0`).
+    let out_mov = home.join("screened-16bit.mov");
+    let res_mov = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_mov,
+            "cell_size": 4,
+            "angle": 0.0,
+            "angle_step": 15.0,
+            "shape": "circle",
+            "mode": "monochrome",
+            "dither": "none",
+            "ink": "#804020",
+            "paper": "#c0a080",
+        }),
+    );
+    assert_eq!(res_mov["format"], json!("video"));
+    assert_eq!(res_mov["container"], json!("mov"));
+    assert_eq!(res_mov["codec"], json!("b64a"));
+    assert_eq!(res_mov["bit_depth"], json!(16));
+    assert_eq!(res_mov["alpha"], json!(true));
+    assert_eq!(res_mov["frames"], json!(2));
+    assert_eq!(res_mov["halftone"]["pixels"], json!((width * height * 2) as u64));
+
+    let mov_bytes = fs::read(&out_mov).expect("read screened 16-bit MOV");
+    let (fourcc, _, mov_samples) = inspect_isobmff_video_samples(&mov_bytes);
+    assert_eq!(&fourcc, b"b64a", "16-bit MOV output must carry b64a sample entry");
+    assert_eq!(mov_samples.len(), 2);
+
+    let frame0 = unpack_b64a_frame(&mov_samples[0]);
+    let frame1 = unpack_b64a_frame(&mov_samples[1]);
+    assert_ne!(frame0, frame1, "angle_step=15 must rotate frame 1 relative to frame 0");
+
+    let mut saw_non_8bit_ink = false;
+    for (frame_idx, decoded_frame) in [frame0, frame1].iter().enumerate() {
+        let angle = 15.0 * frame_idx as f64;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                let expected = reference_monochrome_16(
+                    frame_pixels[idx],
+                    x,
+                    y,
+                    "circle",
+                    angle,
+                    4.0,
+                    [0x80, 0x40, 0x20],
+                    [0xc0, 0xa0, 0x80],
+                );
+                let actual = decoded_frame[idx];
+                assert_eq!(
+                    actual, expected,
+                    "16-bit video sample mismatch frame={frame_idx} ({x}, {y})"
+                );
+                assert_eq!(actual[3], alpha16, "16-bit video alpha must be verbatim");
+                if actual[0] == 24769 && actual[1] == 10320 && actual[2] == 4128 {
+                    assert_ne!(actual[0] % 257, 0);
+                    assert_ne!(actual[1] % 257, 0);
+                    assert_ne!(actual[2] % 257, 0);
+                    saw_non_8bit_ink = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_non_8bit_ink,
+        "16-bit video test must verify non-8-bit-quantized 16-bit inked RGB samples"
+    );
+
+    // 2. Screen 16-bit MOV -> 16-bit MKV over served MCP RPC and verify round-trip.
+    let server = ServeHarness::start(&home);
+    let out_mkv = home.join("screened-16bit.mkv");
+    let res_mkv = server.call_ok(json!({
+        "source": source,
+        "output": out_mkv,
+        "cell_size": 4,
+        "angle": 0.0,
+        "angle_step": 15.0,
+        "shape": "circle",
+        "mode": "monochrome",
+        "dither": "none",
+        "ink": "#804020",
+        "paper": "#c0a080",
+    }));
+    assert_eq!(res_mkv["container"], json!("mkv"));
+    assert_eq!(res_mkv["codec"], json!("b64a"));
+    assert_eq!(res_mkv["bit_depth"], json!(16));
+    assert_eq!(res_mkv["alpha"], json!(true));
+    let mkv_bytes = fs::read(&out_mkv).expect("read screened 16-bit MKV");
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(mkv_bytes.windows(14).any(|w| w == b"V_UNCOMPRESSED"));
+    assert!(mkv_bytes.windows(4).any(|w| w == b"b64a"));
+
+    // Feed the screened 16-bit MKV back into halftone_print -> MOV to verify
+    // MKV 16-bit input also retains 16-bit precision end to end.
+    let roundtrip_mov = home.join("roundtrip-16bit.mov");
+    let res_rt = server.call_ok(json!({
+        "source": out_mkv,
+        "output": roundtrip_mov,
+        "cell_size": 4,
+        "angle": 0.0,
+    }));
+    assert_eq!(res_rt["bit_depth"], json!(16));
+    assert_eq!(res_rt["codec"], json!("b64a"));
+    assert_eq!(res_rt["alpha"], json!(true));
+    let (_, _, rt_samples) = inspect_isobmff_video_samples(&fs::read(&roundtrip_mov).unwrap());
+    let rt_frame0 = unpack_b64a_frame(&rt_samples[0]);
+    assert!(
+        rt_frame0.iter().all(|px| px[3] == alpha16),
+        "16-bit alpha must survive MKV -> MOV round-trip verbatim"
+    );
+
+    // 3. Scoped memory refusal on high-depth video leaves no output or stage
+    // file and keeps the served RPC server healthy.
+    let tight = bin_cmd(&home)
+        .args(["--settings-set", "memory_budget.ceiling_bytes=128"])
+        .output()
+        .unwrap();
+    assert!(tight.status.success());
+    let refused_out = home.join("refused-16bit.mov");
+    let err = server.call_err(json!({
+        "source": source,
+        "output": refused_out,
+        "mode": "cmyk",
+        "dither": "error_diffusion",
+    }));
+    assert!(err.contains("ceiling") || err.contains("Halftone"), "{err}");
+    assert!(!refused_out.exists(), "scoped refusal must not publish output");
+    let leftover_stage = fs::read_dir(&*home)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".halftone-stage-"));
+    assert!(!leftover_stage, "scoped refusal must clean up staged temp files");
+}
+
+/// High-depth 10-bit 4:2:2 `v210` video preserves 10-bit precision into MOV
+/// (`v210`), MP4 (10-bit lossless HEVC `hvc1`), and MKV (`hvc1` 10-bit) without
+/// any 8-bit truncation.
+#[test]
+fn ten_bit_v210_and_hevc_video_preserve_ten_bit_precision_across_containers() {
+    let home = ScratchDir::new("video10");
+    let width = 16usize;
+    let height = 8usize;
+    let mut y_plane = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            let v: u16 = if y < 4 {
+                64 + ((x as u16) * 23)
+            } else {
+                513 + ((x as u16) * 25)
+            };
+            y_plane.push(v.min(940));
+        }
+    }
+    let cb = vec![512u16; (width / 2) * height];
+    let cr = vec![512u16; (width / 2) * height];
+    let v210_frame = pack_v210_frame(width, height, &y_plane, &cb, &cr);
+    let src_v210 = home.join("source-10bit-v210.mov");
+    fs::write(
+        &src_v210,
+        build_quicktime_raw_mov(width, height, *b"v210", 24, &[v210_frame]),
+    )
+    .unwrap();
+
+    // 1. 10-bit v210 MOV -> 10-bit v210 MOV.
+    let out_v210 = home.join("screened-10bit.mov");
+    let res_v210 = cli_ok(
+        &home,
+        &json!({
+            "source": src_v210,
+            "output": out_v210,
+            "cell_size": 4,
+            "angle": 30.0,
+            "shape": "circle",
+            "mode": "monochrome",
+        }),
+    );
+    assert_eq!(res_v210["bit_depth"], json!(10));
+    assert_eq!(res_v210["codec"], json!("v210"));
+    assert_eq!(res_v210["alpha"], json!(false));
+    assert!(res_v210["halftone"]["ink_pixels"].as_u64().unwrap() > 0);
+    let (fourcc, _, samples) = inspect_isobmff_video_samples(&fs::read(&out_v210).unwrap());
+    assert_eq!(&fourcc, b"v210");
+    assert_eq!(samples.len(), 1);
+
+    // 2. 10-bit v210 MOV -> 10-bit HEVC MP4 (`hvc1` with `bitDepthLumaMinus8 == 2`).
+    let out_mp4 = home.join("screened-10bit.mp4");
+    let res_mp4 = cli_ok(
+        &home,
+        &json!({
+            "source": src_v210,
+            "output": out_mp4,
+            "cell_size": 4,
+            "angle": 30.0,
+            "shape": "circle",
+            "mode": "monochrome",
+        }),
+    );
+    assert_eq!(res_mp4["container"], json!("mp4"));
+    assert_eq!(res_mp4["bit_depth"], json!(10));
+    assert_eq!(res_mp4["codec"], json!("hevc_intra"));
+    let (mp4_fourcc, hvcc, mp4_samples) = inspect_isobmff_video_samples(&fs::read(&out_mp4).unwrap());
+    assert_eq!(&mp4_fourcc, b"hvc1");
+    assert_eq!(mp4_samples.len(), 1);
+    let hvcc = hvcc.expect("10-bit MP4 must carry hvcC box");
+    assert!(hvcc.len() >= 19, "hvcC too short: {}", hvcc.len());
+    // Byte 17 low 3 bits = bitDepthLumaMinus8 (2 => 10-bit).
+    assert_eq!(hvcc[17] & 0x07, 2, "hvcC bitDepthLumaMinus8 must be 2 (10-bit)");
+
+    // 3. 10-bit HEVC MP4 -> 10-bit MKV preserves 10-bit depth end to end.
+    let out_mkv = home.join("screened-10bit.mkv");
+    let res_mkv = cli_ok(
+        &home,
+        &json!({
+            "source": out_mp4,
+            "output": out_mkv,
+            "cell_size": 4,
+            "angle": 45.0,
+        }),
+    );
+    assert_eq!(res_mkv["container"], json!("mkv"));
+    assert_eq!(res_mkv["bit_depth"], json!(10));
+    assert!(out_mkv.is_file());
+}
+
+/// SIMD and accelerator dispatch modes (`auto`, `simd`, `cpu`, `gpu` fallback)
+/// produce bit-identical output files over CLI and served MCP RPC, publish
+/// truthful measured execution receipts, and refuse unknown accelerators.
+#[test]
+fn simd_and_accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
+    let home = ScratchDir::new("accel");
+    let source = home.join("gradient.ppm");
+    let rows: Vec<Vec<[u8; 3]>> = (0..16)
+        .map(|y| {
+            (0..32)
+                .map(|x| {
+                    let v = (((x * 7 + y * 13) % 256) as u8).clamp(8, 248);
+                    [v, 255 - v, ((v as u16 + 64) % 256) as u8]
+                })
+                .collect()
+        })
+        .collect();
+    write_ppm_rows(&source, &rows);
+
+    let out_cpu = home.join("cpu.ppm");
+    let out_simd = home.join("simd.ppm");
+    let out_auto = home.join("auto.ppm");
+    let out_gpu = home.join("gpu.ppm");
+
+    let base_req = |output: &Path, accel: &str| {
+        json!({
+            "source": source,
+            "output": output,
+            "cell_size": 5,
+            "angle": 22.5,
+            "shape": "diamond",
+            "mode": "cmyk",
+            "dither": "ordered",
+            "workers": 4,
+            "accelerator": accel,
+        })
+    };
+
+    let res_cpu = cli_ok(&home, &base_req(&out_cpu, "cpu"));
+    let res_simd = cli_ok(&home, &base_req(&out_simd, "simd"));
+    let res_auto = cli_ok(&home, &base_req(&out_auto, "auto"));
+    let res_gpu = cli_ok(&home, &base_req(&out_gpu, "gpu"));
+
+    let bytes_cpu = fs::read(&out_cpu).unwrap();
+    assert_eq!(bytes_cpu, fs::read(&out_simd).unwrap());
+    assert_eq!(bytes_cpu, fs::read(&out_auto).unwrap());
+    assert_eq!(bytes_cpu, fs::read(&out_gpu).unwrap());
+
+    assert_eq!(res_cpu["halftone"]["execution"]["selected"], json!("cpu_scalar"));
+    assert_eq!(res_cpu["halftone"]["execution"]["device_class"], json!("cpu"));
+    assert_eq!(res_cpu["halftone"]["execution"]["workers"], json!(4));
+
+    let simd_selected = res_simd["halftone"]["execution"]["selected"]
+        .as_str()
+        .expect("selected backend");
+    let simd_class = res_simd["halftone"]["execution"]["device_class"]
+        .as_str()
+        .expect("device_class");
+    assert_eq!(
+        simd_selected,
+        disc_os_ffi::simd_kernels::halftone_vector_backend(true)
+    );
+    if simd_selected != "cpu_scalar" {
+        assert_eq!(simd_class, "cpu_vector");
+    }
+    assert!(
+        res_simd["halftone"]["execution"]["cpu_isa"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "execution receipt must report detected cpu_isa"
+    );
+    assert!(
+        res_gpu["halftone"]["execution"]["fallback"]["reason"].is_string(),
+        "CMYK GPU request must record truthful fallback reason: {}",
+        res_gpu["halftone"]["execution"]
+    );
+
+    // Verify served MCP schema publishes `accelerator` enum and executes identically.
+    let server = ServeHarness::start(&home);
+    let tool = server.tool("halftone_print");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"])
+    );
+    let out_rpc = home.join("rpc-simd.ppm");
+    let res_rpc = server.call_ok(base_req(&out_rpc, "simd"));
+    assert_eq!(bytes_cpu, fs::read(&out_rpc).unwrap());
+    assert_eq!(
+        res_rpc["halftone"]["execution"]["selected"],
+        json!(simd_selected)
+    );
+
+    // Invalid accelerator is refused cleanly without producing an output file.
+    let bad_out = home.join("bad-accel.ppm");
+    let err = server.call_err(base_req(&bad_out, "quantum"));
+    assert!(err.contains("quantum"), "{err}");
+    assert!(!bad_out.exists());
 }

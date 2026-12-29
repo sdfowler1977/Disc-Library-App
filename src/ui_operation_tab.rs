@@ -6389,6 +6389,25 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     let workers = report["workers"].as_u64().unwrap_or(0);
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
     push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
     if let Some(output) = response["output"].as_str() {
         push_wrapped(&mut lines, format!("Output: {output}"));
     }
@@ -29836,11 +29855,17 @@ mod operation_tests {
             "op:choice:shape:circle",
             "op:choice:mode:cmyk",
             "op:choice:dither:ordered",
+            "op:choice:accelerator:auto",
         ] {
             assert!(
                 controls.iter().any(|hit| *hit == action),
                 "the panel does not carry {action}"
             );
+        }
+        // Cycling the 5-option accelerator control reaches every mode and returns to auto.
+        for choice in ["auto", "gpu", "npu", "simd", "cpu", "auto"] {
+            app.action(&format!("op:choice:accelerator:{choice}")).unwrap();
+            assert_eq!(app.operation.field("accelerator"), choice);
         }
 
         // A source puts the live preview on show before the operation runs.
@@ -29930,6 +29955,7 @@ mod operation_tests {
         )
         .expect("the halftone receipt formats readable lines");
         assert!(lines[0].starts_with("Halftone"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
