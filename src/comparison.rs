@@ -1334,7 +1334,7 @@ pub(crate) fn quality_report(
             if samples == 1 {
                 total / 2
             } else {
-                (k * (total - 1)) / (samples - 1)
+                ((k as u128 * (total - 1) as u128) / (samples - 1) as u128) as usize
             }
         })
         .collect();

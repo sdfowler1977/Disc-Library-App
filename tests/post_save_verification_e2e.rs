@@ -586,3 +586,82 @@ fn the_cli_refuses_malformed_verification_requests() {
     let error = String::from_utf8_lossy(&out.stderr).to_lowercase();
     assert!(error.contains("bogus"), "the refusal names the field: {error}");
 }
+
+/// Values above the old fixed tolerance, quality-sample, and worker ceilings
+/// are accepted across settings persistence, the CLI operation, and served RPC.
+#[test]
+fn uncapped_tolerances_samples_and_workers_run_across_settings_cli_and_rpc() {
+    let scratch = Scratch::new("uncapped");
+    let data = scratch.0.clone();
+    let source = data.join("movie.mp4");
+    movie(&source, 3, true, 8);
+    let saved = data.join("saved.mp4");
+    fs::copy(&source, &saved).expect("the saved copy is made");
+
+    scratch.settings_set("post_save_verification.runtime_tolerance_ms=10000000");
+    scratch.settings_set("post_save_verification.chapter_tolerance=5000");
+    scratch.settings_set("post_save_verification.timing_tolerance_ms=300000");
+    scratch.settings_set("post_save_verification.quality_samples=1000");
+    scratch.settings_set("post_save_verification.workers=4096");
+
+    let receipt = scratch.verify(json!({
+        "action": "verify",
+        "source": source,
+        "output": saved,
+        "job": "uncapped-cli",
+    }));
+    assert_eq!(receipt["status"], "passed", "{receipt}");
+    assert_eq!(receipt["settings"]["runtime_tolerance_ms"], 10_000_000);
+    assert_eq!(receipt["settings"]["chapter_tolerance"], 5_000);
+    assert_eq!(receipt["settings"]["timing_tolerance_ms"], 300_000);
+    assert_eq!(receipt["settings"]["quality_samples"], 1_000);
+    assert_eq!(receipt["settings"]["workers"], 4_096);
+
+    let server = Serve::start(&data);
+    let tool = server
+        .tools()
+        .as_array()
+        .expect("the tool catalog is an array")
+        .iter()
+        .find(|tool| tool["name"] == "post_save_verification")
+        .cloned()
+        .expect("the operation is advertised over RPC");
+    for field in [
+        "runtime_tolerance_ms",
+        "chapter_tolerance",
+        "timing_tolerance_ms",
+        "quality_samples",
+        "workers",
+    ] {
+        assert!(
+            tool["inputSchema"]["properties"][field]
+                .get("maximum")
+                .is_none(),
+            "{field} RPC schema must not carry an artificial maximum: {}",
+            tool["inputSchema"]["properties"][field]
+        );
+    }
+
+    let result = server.call(
+        "post_save_verification",
+        json!({
+            "action": "verify",
+            "source": source,
+            "output": saved,
+            "job": "uncapped-rpc",
+            "runtime_tolerance_ms": 12_000_000,
+            "chapter_tolerance": 6_000,
+            "timing_tolerance_ms": 400_000,
+            "quality_samples": 2_048,
+            "workers": 8_192,
+        }),
+    );
+    assert_eq!(result["isError"], Value::Bool(false), "{result}");
+    let rpc_receipt = &result["structuredContent"];
+    assert_eq!(rpc_receipt["status"], "passed", "{rpc_receipt}");
+    assert_eq!(rpc_receipt["settings"]["runtime_tolerance_ms"], 12_000_000);
+    assert_eq!(rpc_receipt["settings"]["chapter_tolerance"], 6_000);
+    assert_eq!(rpc_receipt["settings"]["timing_tolerance_ms"], 400_000);
+    assert_eq!(rpc_receipt["settings"]["quality_samples"], 2_048);
+    assert_eq!(rpc_receipt["settings"]["workers"], 8_192);
+}

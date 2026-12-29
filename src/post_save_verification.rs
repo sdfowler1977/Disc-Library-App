@@ -142,35 +142,24 @@ impl Checks {
     /// built-in default for each key the request does not name.
     fn from_fields(fields: &Map<String, Value>) -> R<Checks> {
         let defaults = Checks::default();
-        let bounded = |key: &str, value: u64, max: u64| -> R<u64> {
-            if value > max {
-                return Err(format!("{key} must not exceed {max}"));
-            }
-            Ok(value)
+        let as_usize = |key: &str, value: u64| -> R<usize> {
+            usize::try_from(value)
+                .map_err(|_| format!("{key} exceeds the platform address range"))
         };
         Ok(Checks {
-            runtime_tolerance_ms: bounded(
-                "runtime_tolerance_ms",
-                opt_u64(fields, "runtime_tolerance_ms")?.unwrap_or(defaults.runtime_tolerance_ms),
-                3_600_000,
-            )?,
-            chapter_tolerance: bounded(
-                "chapter_tolerance",
-                opt_u64(fields, "chapter_tolerance")?.unwrap_or(defaults.chapter_tolerance),
-                1_000,
-            )?,
-            timing_tolerance_ms: bounded(
-                "timing_tolerance_ms",
-                opt_u64(fields, "timing_tolerance_ms")?.unwrap_or(defaults.timing_tolerance_ms),
-                60_000,
-            )?,
+            runtime_tolerance_ms: opt_u64(fields, "runtime_tolerance_ms")?
+                .unwrap_or(defaults.runtime_tolerance_ms),
+            chapter_tolerance: opt_u64(fields, "chapter_tolerance")?
+                .unwrap_or(defaults.chapter_tolerance),
+            timing_tolerance_ms: opt_u64(fields, "timing_tolerance_ms")?
+                .unwrap_or(defaults.timing_tolerance_ms),
             quality_samples: {
                 let value =
                     opt_u64(fields, "quality_samples")?.unwrap_or(defaults.quality_samples as u64);
-                if value < 1 || value > 256 {
-                    return Err("quality_samples must be between 1 and 256".into());
+                if value < 1 {
+                    return Err("quality_samples must be at least 1".into());
                 }
-                value as usize
+                as_usize("quality_samples", value)?
             },
             psnr_floor_db: finite("psnr_floor_db", opt_f64(fields, "psnr_floor_db")?)?
                 .unwrap_or(defaults.psnr_floor_db),
@@ -180,11 +169,10 @@ impl Checks {
                 .unwrap_or(defaults.identify_languages),
             measure_quality: opt_bool(fields, "measure_quality")?.unwrap_or(defaults.measure_quality),
             auto_verify: opt_bool(fields, "auto_verify")?.unwrap_or(defaults.auto_verify),
-            workers: bounded(
+            workers: as_usize(
                 "workers",
                 opt_u64(fields, "workers")?.unwrap_or(defaults.workers as u64),
-                1_024,
-            )? as usize,
+            )?,
             queue_dir: opt_text(fields, "queue_dir")?.unwrap_or(defaults.queue_dir.clone()),
             check_chapters: opt_bool(fields, "check_chapters")?.unwrap_or(defaults.check_chapters),
             check_runtime: opt_bool(fields, "check_runtime")?.unwrap_or(defaults.check_runtime),
@@ -1534,18 +1522,16 @@ pub(crate) fn properties() -> Value {
     ] {
         let numeric = matches!(key, "psnr_floor_db" | "ssim_floor");
         let mut schema = json!({"type": if numeric { "number" } else { "integer" }, "minimum": 0, "description": description});
-        if numeric {
-            schema["minimum"] = json!(if key == "psnr_floor_db" { -120 } else { 0 });
-            if key == "ssim_floor" {
-                schema["maximum"] = json!(1);
+        if key == "psnr_floor_db" {
+            if let Some(obj) = schema.as_object_mut() {
+                obj.remove("minimum");
             }
+        } else if key == "ssim_floor" {
+            schema["minimum"] = json!(0);
+            schema["maximum"] = json!(1);
         }
         if key == "quality_samples" {
             schema["minimum"] = json!(1);
-            schema["maximum"] = json!(256);
-        }
-        if key == "workers" {
-            schema["maximum"] = json!(1024);
         }
         fields.insert(key.into(), schema);
     }
@@ -1916,5 +1902,65 @@ mod tests {
 
         // Missing files never fabricate a record.
         assert!(verify_after_save(&data.path.join("absent.mp4"), Some(&source), "job").is_none());
+    }
+
+    #[test]
+    fn tolerances_quality_samples_and_workers_have_no_fixed_ceilings() {
+        let mut large = Map::new();
+        large.insert("runtime_tolerance_ms".into(), json!(10_000_000));
+        large.insert("chapter_tolerance".into(), json!(5_000));
+        large.insert("timing_tolerance_ms".into(), json!(300_000));
+        large.insert("quality_samples".into(), json!(1_000));
+        large.insert("workers".into(), json!(4_096));
+
+        let checks = Checks::from_fields(&large).expect("values above old ceilings are accepted");
+        assert_eq!(checks.runtime_tolerance_ms, 10_000_000);
+        assert_eq!(checks.chapter_tolerance, 5_000);
+        assert_eq!(checks.timing_tolerance_ms, 300_000);
+        assert_eq!(checks.quality_samples, 1_000);
+        assert_eq!(checks.workers, 4_096);
+        validate_defaults(&large).expect("saved defaults accept uncapped knobs");
+
+        let props = properties();
+        for key in [
+            "runtime_tolerance_ms",
+            "chapter_tolerance",
+            "timing_tolerance_ms",
+            "quality_samples",
+            "workers",
+        ] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "{key} schema must not advertise an artificial maximum: {}",
+                props[key]
+            );
+        }
+        assert_eq!(props["quality_samples"]["minimum"], json!(1));
+
+        let dir = scratch("uncapped");
+        let queue = dir.join("queue");
+        let source = dir.join("source.mp4");
+        fixture(&source, 3, true);
+        let copy = dir.join("copy.mp4");
+        std::fs::copy(&source, &copy).expect("the copy is made");
+
+        let record = operation(&json!({
+            "action": "verify",
+            "source": source,
+            "output": copy,
+            "queue_dir": queue,
+            "runtime_tolerance_ms": 10_000_000,
+            "chapter_tolerance": 5_000,
+            "timing_tolerance_ms": 300_000,
+            "quality_samples": 1_000,
+            "workers": 4_096,
+        }))
+        .expect("verification accepts uncapped tolerances, quality samples, and workers");
+        assert_eq!(record["status"], "passed", "{record}");
+        assert_eq!(record["settings"]["runtime_tolerance_ms"], json!(10_000_000));
+        assert_eq!(record["settings"]["chapter_tolerance"], json!(5_000));
+        assert_eq!(record["settings"]["timing_tolerance_ms"], json!(300_000));
+        assert_eq!(record["settings"]["quality_samples"], json!(1_000));
+        assert_eq!(record["settings"]["workers"], json!(4_096));
     }
 }
