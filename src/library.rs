@@ -1024,14 +1024,22 @@ fn resolve_collection_item(root: &Path, input: &str) -> R<(String, PathBuf)> {
     } else {
         root.join(requested)
     };
-    let metadata = fs::symlink_metadata(&path).msg()?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("Collection item not found: {} ({error})", path.display())
+        } else {
+            format!("Cannot read collection item {}: {error}", path.display())
+        }
+    })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(format!(
             "Collection items must be regular media files: {}",
             path.display()
         ));
     }
-    let canonical = fs::canonicalize(&path).msg()?;
+    let canonical = fs::canonicalize(&path).map_err(|error| {
+        format!("Cannot resolve collection item {}: {error}", path.display())
+    })?;
     if !canonical.starts_with(root) || !media(&canonical) {
         return Err(format!(
             "The item is outside the library or is not configured media: {}",
@@ -2051,6 +2059,47 @@ mod collection_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn missing_collection_item_errors_include_requested_path() {
+        let _lock = crate::overrides::test_env_lock();
+        let (_data, root) = library("library-collections-missing-item-path");
+        let existing = media_file(&root, "Held Movie.mp4", b"held playable bytes");
+        run(&root, "create_collection", json!({"name":"Held"})).unwrap();
+        run(
+            &root,
+            "assign_items",
+            json!({"collection":"Held","items":[existing]}),
+        )
+        .unwrap();
+        let state_path = collection_state_path(&root);
+        let state_before = fs::read(&state_path).unwrap();
+
+        let relative_missing = "Subfolder/missing sequel.mkv";
+        let rel_error = run(
+            &root,
+            "assign_items",
+            json!({"collection":"Held","items":[relative_missing]}),
+        )
+        .unwrap_err();
+        assert!(
+            rel_error.contains("missing sequel.mkv"),
+            "relative missing-item error should include requested path: {rel_error}"
+        );
+
+        let absolute_missing = root.join("absent title.mp4");
+        let abs_error = run(
+            &root,
+            "order_items",
+            json!({"collection":"Held","items":[absolute_missing]}),
+        )
+        .unwrap_err();
+        assert!(
+            abs_error.contains(&absolute_missing.display().to_string()),
+            "absolute missing-item error should include requested path: {abs_error}"
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), state_before);
     }
 }
 
