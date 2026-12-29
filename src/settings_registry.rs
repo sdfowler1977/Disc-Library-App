@@ -1095,6 +1095,11 @@ pub enum Rule {
         /// The largest value the setting accepts.
         max: i64,
     },
+    /// A whole number with a lower floor and no upper ceiling.
+    MinInt {
+        /// The smallest value the setting accepts.
+        min: i64,
+    },
     /// A display the host reports, named by its index.
     MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
@@ -1161,6 +1166,10 @@ pub enum Rule {
     RenderDelaySourcesJson,
     /// Optional JSON object or array mapping Cineon timeline reel names to media paths.
     CineonSourcesJson,
+    /// Optional JSON object mapping SGI timeline reel names to media paths.
+    SgiSourcesJson,
+    /// Single-file SGI output name pattern (no path separators or directory traversal).
+    SgiNamePattern,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
     /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
@@ -1275,6 +1284,12 @@ impl Rule {
                 )),
                 SettingValue::Int(v) if *v > i128::from(*max) => Err(format!(
                     "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::MinInt { min } => match value {
+                SettingValue::Int(v) if *v < i128::from(*min) => Err(format!(
+                    "the value must be at least {min}"
                 )),
                 _ => Ok(()),
             },
@@ -1500,6 +1515,14 @@ impl Rule {
                 Some(text) => validate_cineon_sources_json(text),
                 None => Err("cineon_sequence_export.sources must be JSON text".to_owned()),
             },
+            Rule::SgiSourcesJson => match value.as_text() {
+                Some(text) => validate_sgi_sources_json(text),
+                None => Err("sgi_rgb_sequence.sources must be JSON text".to_owned()),
+            },
+            Rule::SgiNamePattern => match value.as_text() {
+                Some(text) => validate_sgi_name_pattern(text),
+                None => Err("sgi_rgb_sequence.name_pattern must be text".to_owned()),
+            },
             Rule::AudioTrackLanguages => match value.as_text() {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
                 None => Err("output.audio_track_languages must be text".to_owned()),
@@ -1594,6 +1617,56 @@ fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
                 .into(),
         ),
     }
+}
+
+fn validate_sgi_sources_json(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("sgi_rgb_sequence.sources must be valid JSON: {e}"))?;
+    match parsed {
+        Value::Object(map) => {
+            for (reel, path) in map {
+                if reel.trim().is_empty() {
+                    return Err("sgi_rgb_sequence.sources contains an empty reel name".into());
+                }
+                if path.as_str().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(format!(
+                        "sgi_rgb_sequence.sources reel '{reel}' must name a non-empty path"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(
+            "sgi_rgb_sequence.sources must be a JSON object mapping reel names to paths".into(),
+        ),
+    }
+}
+
+fn validate_sgi_name_pattern(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("sgi_rgb_sequence.name_pattern must not be empty".into());
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(
+            "sgi_rgb_sequence.name_pattern must stay inside output_dir without path separators"
+                .into(),
+        );
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(
+            "sgi_rgb_sequence.name_pattern must not reference the current or parent directory"
+                .into(),
+        );
+    }
+    if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
+        return Err("sgi_rgb_sequence.name_pattern must not carry a drive prefix".into());
+    }
+    Ok(())
 }
 
 fn validate_rational_frame_rate(raw: &str) -> Result<(), String> {
@@ -4893,6 +4966,27 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if descriptor.key == "dds_sequence.prefix" {
+            let prefix = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "dds_sequence.prefix must be text".to_owned(),
+            })?;
+            if prefix.contains('/')
+                || prefix.contains('\\')
+                || prefix.contains(':')
+                || prefix.contains('\0')
+                || prefix.chars().any(char::is_control)
+                || prefix.contains("..")
+                || prefix == "."
+            {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: format!(
+                        "dds_sequence.prefix must be a plain file name prefix without path separators, drive prefixes, control characters, or '..' traversal, found {prefix:?}"
+                    ),
+                });
+            }
+        }
         if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
             crate::premiere_ingest::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -4909,6 +5003,32 @@ impl SettingsRegistry {
                         reason,
                     }
                 })?;
+            }
+            if descriptor.key == "audio_visualization.fft_size" {
+                let n = u64::try_from(value.as_int().unwrap_or(0)).unwrap_or(0);
+                let policy = memory_budget_policy(self);
+                if policy.mode != crate::memory_budget::ResourceMode::Yolo {
+                    let mode_label = match policy.mode {
+                        crate::memory_budget::ResourceMode::Standard => "Standard",
+                        crate::memory_budget::ResourceMode::Performance => "Performance",
+                        crate::memory_budget::ResourceMode::Yolo => "YOLO",
+                    };
+                    let ceiling = policy.system_ceiling();
+                    let required = n.checked_mul(28).ok_or_else(|| RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "FFT size {n} working memory overflows active {mode_label} memory budget ceiling ({ceiling} bytes)"
+                        ),
+                    })?;
+                    if required > ceiling {
+                        return Err(RegistryError::Refused {
+                            key: descriptor.key.to_owned(),
+                            reason: format!(
+                                "FFT size {n} requires {required} bytes, exceeding active {mode_label} memory budget ceiling of {ceiling} bytes"
+                            ),
+                        });
+                    }
+                }
             }
         }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
@@ -5783,6 +5903,12 @@ pub fn validate_descriptor_value(
         let raw = value.as_text().ok_or("Expected an SDI audio channel selection")?;
         disc_library::sdi_config::SdiAudioChannelSelection::parse(raw)?;
     }
+    if descriptor.key == "audio_visualization.fft_size" {
+        let n = value.as_int().ok_or("Expected an FFT size")?;
+        if n < 64 || !(n as u64).is_power_of_two() {
+            return Err("Choose an FFT size that is a power of two of at least 64".into());
+        }
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -5793,6 +5919,21 @@ pub fn validate_descriptor_value(
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
             return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
+        }
+    }
+    if descriptor.key == "dds_sequence.prefix" {
+        let prefix = value.as_text().ok_or("dds_sequence.prefix must be text")?;
+        if prefix.contains('/')
+            || prefix.contains('\\')
+            || prefix.contains(':')
+            || prefix.contains('\0')
+            || prefix.chars().any(char::is_control)
+            || prefix.contains("..")
+            || prefix == "."
+        {
+            return Err(format!(
+                "dds_sequence.prefix must be a plain file name prefix without path separators, drive prefixes, control characters, or '..' traversal, found {prefix:?}"
+            ));
         }
     }
     if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
@@ -6068,9 +6209,19 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "ad_breaks",
+        "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
+        "{}",
+    ),
+    (
         "photo_slideshow",
         "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
         "{}",
+    ),
+    (
+        "audio_visualization",
+        "Audio visualization movie from a single- or multi-track sound source: waveform, spectrum bars, circular spectrum and scrolling spectrogram (source, output, optional background, title, show_title, colors, width, height, fps, denominator, fft_size, smoothing, frequency_scale, codec, container, rdd36_profile, h264_rate_control, h264_crf, h264_bitrate_kbps, audio_track_mode, audio_track, workers)",
+        r#"{"width":0,"height":0,"fps":30,"denominator":1,"fft_size":2048,"smoothing":0.6,"frequency_scale":"log","colors":"default","show_title":true,"title":"","codec":"auto","container":"auto","rdd36_profile":"hq","h264_rate_control":"crf","h264_crf":18,"h264_bitrate_kbps":0,"audio_track_mode":"select","audio_track":1,"workers":0}"#,
     ),
     (
         "animated_gif",
@@ -6212,6 +6363,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
     ),
     (
+        "farbfeld_sequence",
+        "Farbfeld image sequence export and import (source, timeline, sources, output, encoding, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, queue_depth, memory_budget_mb, yolo)",
+        "{}",
+    ),
+    (
+        "dds_sequence",
+        "DDS texture sequence import and export (source, folder, output, compression, header, mipmaps, alpha, import_codec, bitrate_kbps, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, read_cache_frames, memory_budget_mb, workers, yolo)",
+        r#"{"compression":"uncompressed_rgba","header":"classic","mipmaps":false,"alpha":"source","import_codec":"auto","bitrate_kbps":8000,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"memory_budget_mb":0,"workers":0,"yolo":false}"#,
+    ),
+    (
+        "sgi_rgb_sequence",
+        "SGI RGB image sequence export (source, output_dir, timeline, sources, bit_depth, channels, compression, orientation, name_pattern, frame_digits, start_number, frame range, fps, denominator, image_name, overwrite, workers, resource_mode, memory_budget_bytes, yolo, probe)",
+        r#"{"bit_depth":"8","channels":"3","compression":"verbatim","orientation":"left_to_right_bottom_to_top"}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -6321,6 +6487,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
+        "surround_upmix",
+        "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
+        r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "audio_mastering",
@@ -6613,9 +6784,19 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
+        "library_search",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
         "midi_control",
         "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
         "{}",
+    ),
+    (
+        "rolling_shutter",
+        "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
+        r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,
     ),
     (
         "timecode_slate",
@@ -6639,9 +6820,101 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Key, description, unit, default, inclusive lower bound, and optional
+/// inclusive upper bound (`None` = uncapped). The same bounds drive the
+/// operation, settings editor and remote parameter schema.
+pub const AD_THRESHOLDS: &[(&str, &str, Unit, i64, i64, Option<i64>)] = &[
+    ("ad_breaks.silence_db", "Silence ceiling (dBFS)", Unit::Decibels, -45, -120, Some(0)),
+    ("ad_breaks.silence_ms", "Minimum quiet interval", Unit::Milliseconds, 600, 100, None),
+    ("ad_breaks.black_luma", "Black luma ceiling", Unit::Level, 24, 0, Some(255)),
+    ("ad_breaks.black_spread", "Black luma spread", Unit::Level, 18, 0, Some(255)),
+    ("ad_breaks.black_chroma", "Black chroma deviation", Unit::Level, 12, 0, Some(128)),
+    ("ad_breaks.black_ms", "Minimum black interval", Unit::Milliseconds, 300, 100, None),
+    ("ad_breaks.chapter_ms", "Minimum automatic chapter spacing", Unit::Milliseconds, 2000, 0, None),
+    ("ad_breaks.scene_percent", "Scene change distance (%)", Unit::Level, 55, 1, Some(100)),
+    ("ad_breaks.logo_percent", "Corner detail loss (%)", Unit::Level, 60, 1, Some(100)),
+    ("ad_breaks.level_db", "Audio level change", Unit::Decibels, 5, 1, Some(80)),
+    ("ad_breaks.spectrum_percent", "Audio band change (%)", Unit::Level, 30, 1, Some(100)),
+    ("ad_breaks.repeat_ms", "Repeated sequence length", Unit::Milliseconds, 2500, 500, None),
+    ("ad_breaks.min_ad_ms", "Shortest commercial break", Unit::Milliseconds, 8000, 1000, None),
+    ("ad_breaks.max_ad_ms", "Longest commercial break (0 for unlimited)", Unit::Milliseconds, 0, 0, None),
+    ("ad_breaks.score", "Minimum evidence score", Unit::Level, 65, 1, Some(100)),
+    ("ad_breaks.snap_ms", "Maximum sync sample adjustment", Unit::Milliseconds, 2000, 0, None),
+    ("ad_breaks.stream_chunk_bytes", "Streaming chunk size (0 for automatic)", Unit::Bytes, 0, 0, None),
+    ("ad_breaks.audio_working_bytes", "Audio working reservation (0 for automatic)", Unit::Bytes, 0, 0, None),
+];
+
+/// Live capture frame-classifier and commercial-skip thresholds.
+/// Key, description, unit, default, inclusive lower bound, and inclusive upper bound.
+/// Every threshold is runtime-configurable through settings, CLI flags, RPC, and UI.
+pub const LIVE_AD_SKIP_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
+    ("capture.ad_skip_chroma_min", "Bright commercial chroma saturation floor", Unit::Level, 125, 0, 255),
+    ("capture.ad_skip_luma_min", "Bright commercial mean luma floor", Unit::Level, 90, 0, 255),
+    ("capture.ad_skip_motion_min", "Commercial motion energy floor", Unit::Level, 8, 0, 765),
+    ("capture.ad_skip_black_luma_max", "Black frame mean luma ceiling", Unit::Level, 12, 0, 255),
+    ("capture.ad_skip_dark_luma_max", "Dark pixel luma ceiling", Unit::Level, 24, 0, 255),
+    ("capture.ad_skip_bright_luma_min", "Bright pixel luma floor", Unit::Level, 180, 0, 255),
+    ("capture.ad_skip_dark_scene_luma_max", "Dark commercial scene mean luma ceiling", Unit::Level, 72, 0, 255),
+    ("capture.ad_skip_dark_pct_min", "Dark commercial pixel coverage floor (%)", Unit::Level, 60, 0, 100),
+    ("capture.ad_skip_grayscale_chroma_max", "Grayscale commercial chroma ceiling", Unit::Level, 12, 0, 255),
+    ("capture.ad_skip_low_sat_chroma_max", "Low-saturation commercial chroma ceiling", Unit::Level, 48, 0, 255),
+    ("capture.ad_skip_static_motion_max", "Static commercial slate motion ceiling", Unit::Level, 2, 0, 765),
+    ("capture.ad_skip_audio_gate_dbfs_tenths", "Active audio gate threshold (tenths of dBFS)", Unit::Decibels, -480, -2000, 0),
+    ("capture.ad_skip_audio_loud_dbfs_tenths", "Loud commercial audio floor (tenths of dBFS)", Unit::Decibels, -100, -2000, 0),
+    ("capture.ad_skip_credits_dark_pct_min", "Scrolling credits minimum dark coverage (%)", Unit::Level, 65, 0, 100),
+    ("capture.ad_skip_credits_bright_pct_min", "Scrolling credits minimum bright coverage (%)", Unit::Level, 2, 0, 100),
+    ("capture.ad_skip_credits_bright_pct_max", "Scrolling credits maximum bright coverage (%)", Unit::Level, 28, 0, 100),
+    ("capture.ad_skip_credits_chroma_max", "Scrolling credits maximum chroma saturation", Unit::Level, 18, 0, 255),
+    ("capture.ad_skip_credits_motion_min", "Scrolling credits minimum motion energy", Unit::Level, 2, 0, 765),
+];
+
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    for &(key, label, unit, default, min, max) in AD_THRESHOLDS {
+        let rule = match (min, max) {
+            (_, Some(max)) => Rule::BoundedInt { min, max },
+            (0, None) => Rule::NonNegative,
+            (min, None) => Rule::MinInt { min },
+        };
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(i128::from(default)),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, value, unit, rule) in &[
+        ("capture.ad_skip_enter_frames", "Commercial frames before ad skip starts", 6, Unit::Count, Rule::Positive),
+        ("capture.ad_skip_resume_frames", "Active video frames before ad skip resumes", 4, Unit::Count, Rule::Positive),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, unit, default, min, max) in LIVE_AD_SKIP_THRESHOLDS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(i128::from(default)),
+            Rule::BoundedInt { min, max },
+            BOTH_MODES,
+            2,
+        ));
+    }
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, SettingValue::Text("side_by_side".into()), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, SettingValue::Text("first".into()), Rule::Choice(&["first", "second"]), BOTH_MODES, 2));
@@ -7800,6 +8073,276 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("raw".into()),
+        Rule::Choice(&["raw", "gzip", "zlib"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.compression", "DEFLATE compression level when farbfeld_sequence.encoding is gzip or zlib (zero stores the bytes, 1 to 9 compresses)", ValueType::Int, Unit::None,
+        SettingValue::Int(6), Rule::BoundedInt { min: 0, max: 9 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.bit_depth", "Sample depth each written farbfeld picture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.conversion", "How a sample is moved between the depths the sequence carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("scale".into()),
+        Rule::Choice(&["scale", "shift"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.alpha", "Where the alpha of a written farbfeld picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque", "unpremultiply"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.queue_depth", "In-flight frame queue depth for farbfeld sequence export (zero chooses automatically; uncapped in YOLO mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.memory_budget_mb", "Resident system-memory budget in MiB for farbfeld sequence runs (zero follows active R16 memory budget; ignored in YOLO mode)", ValueType::Int, Unit::Megabytes,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("uncompressed_rgba".into()),
+        Rule::Choice(&[
+            "uncompressed_rgba",
+            "uncompressed_rgba16",
+            "uncompressed_rgba16f",
+            "bc1",
+            "bc2",
+            "bc3",
+            "bc4",
+            "bc5",
+            "bc6",
+            "bc7",
+        ]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.header", "Header layout every written texture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("classic".into()),
+        Rule::Choice(&["classic", "dx10"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.mipmaps", "Whether a whole mipmap chain is written beside each texture", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.alpha", "Where the alpha of a written texture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.workers", "Threads that process frames of the sequence (0 = automatic multicore)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.yolo", "Lift software memory, cache, and queue budget caps for DDS processing", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.import_codec", "Video codec used when importing a DDS sequence into a movie", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "uncompressed_rgba", "prores_4444", "prores_4444_xq", "h264"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.bitrate_kbps", "Target H.264 import bitrate in kbps (0 = automatic)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(8000), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.read_cache_frames", "Reader frame cache capacity for DDS export (0 = automatic per resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.memory_budget_mb", "Optional resident memory budget cap in MiB (0 = active mode default; ignored in YOLO)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.bit_depth", "Bits one SGI sample carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("8".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.channels", "Channels one SGI pixel carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("3".into()),
+        Rule::Choice(&["1", "2", "3", "4"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.compression", "How the samples of an SGI file are stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("verbatim".into()),
+        Rule::Choice(&["verbatim", "rle"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.orientation", "Order the samples of an SGI file are stored in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("left_to_right_bottom_to_top".into()),
+        Rule::Choice(&[
+            "left_to_right_top_to_bottom",
+            "right_to_left_top_to_bottom",
+            "left_to_right_bottom_to_top",
+            "right_to_left_bottom_to_top",
+            "left_to_right_top_to_bottom_column_plane_interleave",
+            "right_to_left_top_to_bottom_column_plane_interleave",
+            "left_to_right_bottom_to_top_column_plane_interleave",
+            "right_to_left_bottom_to_top_column_plane_interleave",
+        ]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.name_pattern", "Name pattern of a written SGI file", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_{frame}.sgi".into()), Rule::SgiNamePattern, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_step", "Frames the written sequence skips between two files", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.image_name", "Name the written files carry, taken from the source when empty", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.overwrite", "Whether an SGI file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.resource_mode", "Resource mode for SGI sequence export and probe memory budget (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.memory_budget_bytes", "Working memory budget in bytes for SGI sequence export and probe (zero follows the active resource mode)", ValueType::Int, Unit::Bytes,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.yolo", "Lift the software budget ceilings during SGI sequence export and probe", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.sample_limit", "Maximum decoded samples returned by an SGI probe (zero returns every sample)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.sources", "Reel names and the media each reel of a timeline draws from", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::SgiSourcesJson, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.timeline_text", "Timeline an SGI sequence is cut from", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -11837,6 +12380,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("capture.auto_levels", "Balance microphone and desktop sound", false),
         ("capture.auto_calculate", "Calculate recording quality from picture size and speed", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
+        ("capture.clean_copy", "Save a separate copy without detected ads when recording stops", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("capture.auto_split_tracks", "Automatically segment and tag captured audio tracks", false),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
@@ -12221,6 +12765,47 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.push(descriptor(
+        "library.search.default_sort",
+        "Default sort field for library searches",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("title".to_owned()),
+        Rule::Choice(&[
+            "title",
+            "year",
+            "size",
+            "duration",
+            "path",
+            "modified",
+            "format",
+            "resolution",
+            "genre",
+            "collection",
+        ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.saved_path",
+        "Library search saved-searches folder or file (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.workers",
+        "Parallel container-probe workers for library search indexing (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
         "web_page.transparent",
         "Draw the web page source over a transparent background",
         ValueType::Bool,
@@ -12241,6 +12826,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(audio_visualization_settings());
     entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
@@ -12585,6 +13171,10 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("qoi_sequence.")
         || key == "bmp_sequence"
         || key.starts_with("bmp_sequence.")
+        || key == "farbfeld_sequence"
+        || key.starts_with("farbfeld_sequence.")
+        || key == "dds_sequence"
+        || key.starts_with("dds_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
@@ -12649,6 +13239,130 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// Shared defaults, units and ranges for audio visualization movies.
+pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    let boolean = |key, label, default| descriptor(
+        key, label, ValueType::Bool, Unit::None, SettingValue::Bool(default),
+        Rule::Boolean, BOTH_MODES, 1,
+    );
+    vec![
+        number("audio_visualization.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("audio_visualization.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        descriptor(
+            "audio_visualization.fps",
+            "Frame rate numerator",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.denominator",
+            "Frame rate denominator",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.fft_size",
+            "FFT size (power of two, >= 64)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(2048),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.smoothing",
+            "Spectrum smoothing",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(0.6),
+            Rule::Fraction,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.frequency_scale", "Frequency scale", "log", &["linear", "log"]),
+        choice("audio_visualization.colors", "Color scheme", "default", &["default", "ember", "ocean", "mono"]),
+        boolean("audio_visualization.show_title", "Show title", true),
+        descriptor(
+            "audio_visualization.title",
+            "Title text",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.codec", "Movie encoding", "auto", &["auto", "h264", "rdd36"]),
+        choice("audio_visualization.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+        choice(
+            "audio_visualization.rdd36_profile",
+            "RDD 36 profile",
+            "hq",
+            &["proxy", "lt", "standard", "hq", "4444", "4444_xq"],
+        ),
+        choice(
+            "audio_visualization.h264_rate_control",
+            "H.264 rate control",
+            "crf",
+            &["crf", "cqp", "vbr", "cbr", "lossless"],
+        ),
+        number("audio_visualization.h264_crf", "H.264 CRF / QP", Unit::None, 18, 0, 51),
+        descriptor(
+            "audio_visualization.h264_bitrate_kbps",
+            "H.264 target bitrate in kbps (0 for Auto)",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        choice(
+            "audio_visualization.audio_track_mode",
+            "Multi-track audio handling",
+            "select",
+            &["select", "mix"],
+        ),
+        descriptor(
+            "audio_visualization.audio_track",
+            "Selected audio track (1-based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.workers",
+            "Worker threads (0 for Auto)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 

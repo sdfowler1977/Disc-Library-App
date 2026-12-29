@@ -444,6 +444,52 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     decode_mpeg_video(&video, info.fps, soundtracks)
 }
 
+pub(crate) fn program_tracks(
+    path: &Path,
+    mut video: Option<&mut Vec<u8>>,
+) -> Result<Vec<Soundtrack>, String> {
+    let audio = {
+        let mut demux = PsDemuxer::open(path)?.all_audio();
+        let mut audio = Vec::<(u8, Vec<u8>)>::new();
+        while let Some(chunk) = demux.next_chunk()? {
+            match chunk.kind {
+                EsKind::Video => {
+                    if let Some(data) = &mut video {
+                        data.extend_from_slice(&chunk.data);
+                    }
+                }
+                EsKind::Audio => {
+                    let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                    if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = audio.iter_mut().find(|(track, _)| *track == id) {
+                        bytes.extend_from_slice(&chunk.data);
+                    } else {
+                        audio.push((id, chunk.data));
+                    }
+                }
+            }
+        }
+        audio
+    };
+    let mut soundtracks = audio
+        .into_iter()
+        .map(|(id, bytes)| {
+            let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
+                (pcm_from_mp2(&bytes)?, id - 0xC0 + 1)
+            } else {
+                (pcm_from_ac3(&bytes)?, id - 0x80 + 1)
+            };
+            track.name = format!("Sound {number}");
+            track.language = dvd_language(path, id).unwrap_or(*b"und");
+            Ok(track)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+    Ok(soundtracks)
+}
+
 pub(crate) fn mpeg_streams(path: &Path, program: bool) -> Result<(Vec<u8>, Vec<Soundtrack>), String> {
     let (video, audio) = if program {
         let mut demux = PsDemuxer::open(path)?.all_audio();
@@ -795,13 +841,16 @@ fn read_mp4_inner(
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
                 }
                 (pictures, None)
-            } else if matches!(video.codec.as_str(), "apco" | "apcs" | "apcn" | "apch") {
+            } else if matches!(
+                video.codec.as_str(),
+                "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
+            ) {
                 let mut pictures = Vec::with_capacity(video.sizes.len());
                 for index in 0..video.sizes.len() {
                     let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                    let frame = crate::media_pipeline::rdd36::decode_rdd36_frame(&sample)?;
                     if frame.width != video.width as usize || frame.height != video.height as usize {
-                        return Err("ProRes picture dimensions differ from the track".into());
+                        return Err("SMPTE RDD 36 picture dimensions differ from the track".into());
                     }
                     let (y, u, v) = frame.to_yuv420p_8bit();
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
@@ -926,6 +975,25 @@ fn read_mp4_inner(
         if !frames.is_empty() && track.sizes.is_empty() && track.sample_durations.is_empty() {
             continue;
         }
+        audio.push(mp4_sound(&mut file, track)?);
+    }
+    }
+    if frames.is_empty() && audio.is_empty() {
+        return Err("The file has no decodable picture or sound track".into());
+    }
+    Ok((
+        Clip {
+            width,
+            height,
+            fps,
+            frames,
+            audio,
+        },
+        rgba_frames,
+    ))
+}
+
+pub(crate) fn mp4_sound(mut file: &mut std::fs::File, track: &mp4::Mp4Track) -> Result<Soundtrack, String> {
         let mut sound = if track.is_ac3 {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
@@ -973,11 +1041,12 @@ fn read_mp4_inner(
             sound
         } else if matches!(
             track.codec.as_str(),
-            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+            "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
         ) {
             let raw = read_mp4_track_contiguous(&mut file, track)?;
             let ch = usize::from(track.channels.max(1));
             let rate = track.sample_rate.max(1);
+            let mut f64_samples: Option<Vec<f64>> = None;
             let pcm: Vec<f32> = match track.codec.as_str() {
                 "sowt" => raw
                     .chunks_exact(2)
@@ -1001,15 +1070,39 @@ fn read_mp4_inner(
                     .chunks_exact(4)
                     .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
                     .collect(),
+                "fl64" => {
+                    let exact: Vec<f64> = raw
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            if track.pcm_little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            }
+                        })
+                        .collect();
+                    let narrowed = exact.iter().map(|&v| v as f32).collect();
+                    f64_samples = Some(exact);
+                    narrowed
+                }
                 _ => raw
                     .chunks_exact(4)
-                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .map(|c| {
+                        if track.pcm_little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }
+                    })
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
             sound.source_pcm_bits = Some(match track.codec.as_str() {
-                "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+                "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
             });
+            sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+            sound.source_f64_samples = f64_samples;
             sound
         } else {
             return Err(format!(
@@ -1019,22 +1112,7 @@ fn read_mp4_inner(
         };
         sound.language = track.language;
         sound.name = track.name.clone();
-        audio.push(sound);
-    }
-    }
-    if frames.is_empty() && audio.is_empty() {
-        return Err("The file has no decodable picture or sound track".into());
-    }
-    Ok((
-        Clip {
-            width,
-            height,
-            fps,
-            frames,
-            audio,
-        },
-        rgba_frames,
-    ))
+        Ok(sound)
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
@@ -1568,17 +1646,20 @@ pub(crate) fn read_mp4_audio_track(
         sound
     } else if matches!(
         track.codec.as_str(),
-        "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+        "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
     ) {
         let ch = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
         let sample_width = match track.codec.as_str() {
             "sowt" | "twos" | "lpcm" => 2usize,
             "in24" => 3usize,
+            "fl64" => 8usize,
             _ => 4usize,
         };
         let mut pcm: Vec<f32> = Vec::new();
+        let mut f64_samples: Option<Vec<f64>> = (track.codec == "fl64").then(Vec::new);
         let codec_name = track.codec.as_str();
+        let little_endian = track.pcm_little_endian;
         let read_b = stream_mp4_track_chunks(&mut file, track, 64 * 1024, sample_width, |raw| {
             match codec_name {
                 "sowt" => {
@@ -1611,15 +1692,40 @@ pub(crate) fn read_mp4_audio_track(
                         );
                     }
                 }
+                "fl64" => {
+                    pcm.reserve(raw.len() / 8);
+                    if let Some(buf) = f64_samples.as_mut() {
+                        buf.reserve(raw.len() / 8);
+                        for c in raw.chunks_exact(8) {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            let v = if little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            };
+                            buf.push(v);
+                            pcm.push(v as f32);
+                        }
+                    }
+                }
                 _ => {
                     pcm.reserve(raw.len() / 4);
                     for c in raw.chunks_exact(4) {
-                        pcm.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                        let v = if little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        };
+                        pcm.push(v);
                     }
                 }
             }
             let live = (pcm.len() as u64)
                 .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(
+                    f64_samples.as_ref().map_or(0, |b| b.len() as u64)
+                        .saturating_mul(std::mem::size_of::<f64>() as u64),
+                )
                 .saturating_add(raw.len() as u64);
             decode_peak_bytes = decode_peak_bytes.max(live);
             if let Some(limit) = budget_bytes {
@@ -1634,8 +1740,10 @@ pub(crate) fn read_mp4_audio_track(
         bytes_read = bytes_read.saturating_add(read_b);
         let mut sound = Soundtrack::new(rate, ch, pcm);
         sound.source_pcm_bits = Some(match track.codec.as_str() {
-            "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+            "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
         });
+        sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+        sound.source_f64_samples = f64_samples;
         sound
     } else {
         return Err(format!(
@@ -2944,12 +3052,530 @@ pub(crate) fn precision_frame_bytes(frame: &PrecisionFrame) -> u64 {
     }
 }
 
+/// Progress snapshot reported to a caller-supplied budget guard BEFORE
+/// allocating the next decoded picture or buffer during fallback decode.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeBudgetProgress {
+    pub width: usize,
+    pub height: usize,
+    pub frame_count: usize,
+    pub is_native_yuv: bool,
+    pub audio_bytes: u64,
+    pub live_bytes: u64,
+}
+
+fn soundtracks_resident_bytes(audio: &[Soundtrack]) -> Result<u64, String> {
+    let mut total = 0u64;
+    for sound in audio {
+        let track = u64::try_from(sound.samples.len())
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+            .ok_or("Decoded audio track size overflows memory accounting")?;
+        total = total
+            .checked_add(track)
+            .ok_or("Decoded audio footprint overflows memory accounting")?;
+    }
+    Ok(total)
+}
+
+fn drain_mpeg2_precision_pictures(
+    decoder: &mut Mpeg2Reader,
+    frames: &mut Vec<PrecisionFrame>,
+    width: &mut usize,
+    height: &mut usize,
+    audio_bytes: u64,
+    extra_live_bytes: u64,
+    admit: &mut dyn FnMut(DecodeBudgetProgress) -> Result<(), String>,
+) -> Result<(), String> {
+    loop {
+        let pictures = decoder.next_pictures_admitted(|_, _| Ok(()))?;
+        if pictures.is_empty() {
+            break;
+        }
+        for picture in pictures {
+            if *width != 0 && (picture.width, picture.height) != (*width, *height) {
+                return Err("Picture dimensions change within the source".into());
+            }
+            *width = picture.width;
+            *height = picture.height;
+            let pixels = u64::try_from(*width)
+                .ok()
+                .and_then(|w| w.checked_mul(u64::try_from(*height).ok()?))
+                .ok_or("MPEG picture dimensions overflow memory accounting")?;
+            let rgb16_bytes = pixels
+                .checked_mul(6)
+                .ok_or("MPEG RGB16 frame size overflows memory accounting")?;
+            let rgb24_scratch = pixels
+                .checked_mul(3)
+                .ok_or("MPEG RGB24 scratch overflows memory accounting")?;
+            let next_count = frames
+                .len()
+                .checked_add(1)
+                .ok_or("MPEG frame count overflows memory accounting")?;
+            let next_frames_bytes = rgb16_bytes
+                .checked_mul(
+                    u64::try_from(next_count)
+                        .map_err(|_| "MPEG frame count overflows memory accounting")?,
+                )
+                .ok_or("MPEG video memory footprint overflows memory accounting")?;
+            let input_bytes = u64::try_from(decoder.input_bytes()).unwrap_or(u64::MAX);
+            let live_bytes = next_frames_bytes
+                .checked_add(rgb24_scratch)
+                .and_then(|b| b.checked_add(input_bytes))
+                .and_then(|b| b.checked_add(audio_bytes))
+                .and_then(|b| b.checked_add(extra_live_bytes))
+                .ok_or("MPEG decode working set overflows memory accounting")?;
+            admit(DecodeBudgetProgress {
+                width: *width,
+                height: *height,
+                frame_count: next_count,
+                is_native_yuv: false,
+                audio_bytes,
+                live_bytes,
+            })?;
+            let rgb = color::yuv420p_to_rgb24(
+                &picture.y,
+                &picture.cb,
+                &picture.cr,
+                *width,
+                *height,
+            )?;
+            let pic = disc_library::time_remap::Picture::from_rgb24(*width, *height, &rgb)
+                .map_err(|e| e.to_string())?;
+            drop(rgb);
+            frames.push(PrecisionFrame::Rgb16(pic));
+        }
+    }
+    Ok(())
+}
+
+fn read_mpeg_precision_budgeted(
+    path: &Path,
+    program: bool,
+    admit: &mut dyn FnMut(DecodeBudgetProgress) -> Result<(), String>,
+) -> Result<PrecisionClip, String> {
+    let info = source::probe(path)?;
+    let mut decoder = Mpeg2Reader::new();
+    let mut frames = Vec::new();
+    let mut raw_audio: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut raw_audio_bytes = 0u64;
+    let (mut width, mut height) = (0usize, 0usize);
+
+    if program {
+        let mut demux = PsDemuxer::open(path)?.all_audio();
+        while let Some(chunk) = demux.next_chunk()? {
+            match chunk.kind {
+                EsKind::Video => {
+                    let current_frames_bytes = u64::try_from(width)
+                        .ok()
+                        .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+                        .and_then(|p| p.checked_mul(6))
+                        .and_then(|b| b.checked_mul(u64::try_from(frames.len()).ok()?))
+                        .unwrap_or(0);
+                    let next_input = u64::try_from(decoder.input_bytes())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX));
+                    let live_bytes = current_frames_bytes
+                        .checked_add(next_input)
+                        .and_then(|b| b.checked_add(raw_audio_bytes))
+                        .ok_or("MPEG program stream buffer overflows memory accounting")?;
+                    admit(DecodeBudgetProgress {
+                        width,
+                        height,
+                        frame_count: frames.len(),
+                        is_native_yuv: false,
+                        audio_bytes: raw_audio_bytes,
+                        live_bytes,
+                    })?;
+                    decoder.push(&chunk.data);
+                    drain_mpeg2_precision_pictures(
+                        &mut decoder,
+                        &mut frames,
+                        &mut width,
+                        &mut height,
+                        raw_audio_bytes,
+                        0,
+                        admit,
+                    )?;
+                }
+                EsKind::Audio => {
+                    let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                    if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                        continue;
+                    }
+                    let next_audio = raw_audio_bytes
+                        .checked_add(u64::try_from(chunk.data.len()).unwrap_or(u64::MAX))
+                        .ok_or("MPEG audio stream buffer overflows memory accounting")?;
+                    let current_frames_bytes = u64::try_from(width)
+                        .ok()
+                        .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+                        .and_then(|p| p.checked_mul(6))
+                        .and_then(|b| b.checked_mul(u64::try_from(frames.len()).ok()?))
+                        .unwrap_or(0);
+                    let live_bytes = current_frames_bytes
+                        .checked_add(u64::try_from(decoder.input_bytes()).unwrap_or(u64::MAX))
+                        .and_then(|b| b.checked_add(next_audio))
+                        .ok_or("MPEG program stream buffer overflows memory accounting")?;
+                    admit(DecodeBudgetProgress {
+                        width,
+                        height,
+                        frame_count: frames.len(),
+                        is_native_yuv: false,
+                        audio_bytes: next_audio,
+                        live_bytes,
+                    })?;
+                    raw_audio_bytes = next_audio;
+                    if let Some((_, bytes)) = raw_audio.iter_mut().find(|(track, _)| *track == id) {
+                        bytes.extend_from_slice(&chunk.data);
+                    } else {
+                        raw_audio.push((id, chunk.data));
+                    }
+                }
+            }
+        }
+    } else {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let current_frames_bytes = u64::try_from(width)
+                .ok()
+                .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+                .and_then(|p| p.checked_mul(6))
+                .and_then(|b| b.checked_mul(u64::try_from(frames.len()).ok()?))
+                .unwrap_or(0);
+            let next_input = u64::try_from(decoder.input_bytes())
+                .unwrap_or(u64::MAX)
+                .saturating_add(n as u64);
+            let live_bytes = current_frames_bytes
+                .checked_add(next_input)
+                .ok_or("MPEG elementary stream buffer overflows memory accounting")?;
+            admit(DecodeBudgetProgress {
+                width,
+                height,
+                frame_count: frames.len(),
+                is_native_yuv: false,
+                audio_bytes: 0,
+                live_bytes,
+            })?;
+            decoder.push(&buf[..n]);
+            drain_mpeg2_precision_pictures(
+                &mut decoder,
+                &mut frames,
+                &mut width,
+                &mut height,
+                0,
+                0,
+                admit,
+            )?;
+        }
+    }
+
+    decoder.finish();
+    drain_mpeg2_precision_pictures(
+        &mut decoder,
+        &mut frames,
+        &mut width,
+        &mut height,
+        raw_audio_bytes,
+        0,
+        admit,
+    )?;
+    drop(decoder);
+
+    let frames_bytes = u64::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+        .and_then(|p| p.checked_mul(6))
+        .and_then(|b| b.checked_mul(u64::try_from(frames.len()).ok()?))
+        .unwrap_or(0);
+    let mut soundtracks = Vec::with_capacity(raw_audio.len());
+    let mut decoded_audio_bytes = 0u64;
+    for (id, bytes) in raw_audio {
+        let compressed_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
+            (pcm_from_mp2(&bytes)?, id - 0xC0 + 1)
+        } else {
+            (pcm_from_ac3(&bytes)?, id - 0x80 + 1)
+        };
+        drop(bytes);
+        raw_audio_bytes = raw_audio_bytes.saturating_sub(compressed_len);
+        let track_bytes = u64::try_from(track.samples.len())
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+            .ok_or("Decoded MPEG audio size overflows memory accounting")?;
+        decoded_audio_bytes = decoded_audio_bytes
+            .checked_add(track_bytes)
+            .ok_or("Decoded MPEG audio footprint overflows memory accounting")?;
+        let live_bytes = frames_bytes
+            .checked_add(decoded_audio_bytes)
+            .and_then(|b| b.checked_add(raw_audio_bytes))
+            .ok_or("MPEG audio working set overflows memory accounting")?;
+        admit(DecodeBudgetProgress {
+            width,
+            height,
+            frame_count: frames.len(),
+            is_native_yuv: false,
+            audio_bytes: decoded_audio_bytes,
+            live_bytes,
+        })?;
+        track.name = format!("Sound {number}");
+        track.language = dvd_language(path, id).unwrap_or(*b"und");
+        soundtracks.push(track);
+    }
+    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+
+    if frames.is_empty() {
+        if !soundtracks.is_empty() {
+            return Ok(PrecisionClip {
+                width: 0,
+                height: 0,
+                fps: (0, 1),
+                bit_depth: 8,
+                chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+                has_alpha: false,
+                color: disc_library::time_remap::ColorMetadata::bt709(),
+                frames: Vec::new(),
+                audio: soundtracks,
+            });
+        }
+        return Err("The source contains no decodable pictures".into());
+    }
+
+    Ok(PrecisionClip {
+        width,
+        height,
+        fps: info.fps,
+        bit_depth: 8,
+        chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+        has_alpha: false,
+        color: disc_library::time_remap::ColorMetadata::bt709(),
+        frames,
+        audio: soundtracks,
+    })
+}
+
+fn read_transport_precision_budgeted(
+    path: &Path,
+    admit: &mut dyn FnMut(DecodeBudgetProgress) -> Result<(), String>,
+) -> Result<PrecisionClip, String> {
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    admit(DecodeBudgetProgress {
+        width: 0,
+        height: 0,
+        frame_count: 0,
+        is_native_yuv: false,
+        audio_bytes: 0,
+        live_bytes: file_len,
+    })?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let tracks = transport::demux(&bytes)?;
+    drop(bytes);
+
+    let mut video: Option<(transport::Codec, Vec<u8>)> = None;
+    let mut audio = Vec::new();
+    let mut audio_bytes = 0u64;
+    for track in tracks {
+        match track.codec {
+            transport::Codec::Video | transport::Codec::H264 => {
+                if video.is_none() {
+                    video = Some((track.codec, track.bytes));
+                }
+            }
+            transport::Codec::Pgs => {}
+            transport::Codec::Hevc | transport::Codec::Vc1 => {
+                return Err(
+                    "This transport video codec is only supported in lossless preservation mode"
+                        .into(),
+                );
+            }
+            codec => {
+                let mut sound = match codec {
+                    transport::Codec::Ac3 => pcm_from_ac3(&track.bytes)?,
+                    transport::Codec::MpegAudio => pcm_from_mp2(&track.bytes)?,
+                    transport::Codec::Aac => decode_adts(&track.bytes)?,
+                    transport::Codec::Eac3
+                    | transport::Codec::Dts
+                    | transport::Codec::TrueHd
+                    | transport::Codec::Lpcm => {
+                        return Err(format!(
+                            "Unsupported transport audio codec {codec:?} on PID {}",
+                            track.pid
+                        ));
+                    }
+                    transport::Codec::Video
+                    | transport::Codec::H264
+                    | transport::Codec::Hevc
+                    | transport::Codec::Vc1
+                    | transport::Codec::Pgs => unreachable!(),
+                };
+                let track_bytes = u64::try_from(sound.samples.len())
+                    .ok()
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+                    .ok_or("Transport audio size overflows memory accounting")?;
+                audio_bytes = audio_bytes
+                    .checked_add(track_bytes)
+                    .ok_or("Transport audio footprint overflows memory accounting")?;
+                admit(DecodeBudgetProgress {
+                    width: 0,
+                    height: 0,
+                    frame_count: 0,
+                    is_native_yuv: false,
+                    audio_bytes,
+                    live_bytes: audio_bytes.saturating_add(
+                        video
+                            .as_ref()
+                            .map_or(0, |(_, v)| u64::try_from(v.len()).unwrap_or(u64::MAX)),
+                    ),
+                })?;
+                sound.language = track.language;
+                sound.name = format!("Sound {}", track.pid);
+                audio.push(sound);
+            }
+        }
+    }
+    audio.sort_by_key(|track| if track.language.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
+
+    match video {
+        Some((transport::Codec::Video, video_bytes)) => {
+            let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video_bytes)
+                .ok_or("Transport stream has no MPEG-2 sequence header")?;
+            let fps = (sequence.frame_rate_num, sequence.frame_rate_den);
+            let mut decoder = Mpeg2Reader::new();
+            let mut frames = Vec::new();
+            let (mut width, mut height) = (0usize, 0usize);
+            for chunk in video_bytes.chunks(64 * 1024) {
+                decoder.push(chunk);
+                drain_mpeg2_precision_pictures(
+                    &mut decoder,
+                    &mut frames,
+                    &mut width,
+                    &mut height,
+                    audio_bytes,
+                    u64::try_from(video_bytes.len()).unwrap_or(u64::MAX),
+                    admit,
+                )?;
+            }
+            drop(video_bytes);
+            decoder.finish();
+            drain_mpeg2_precision_pictures(
+                &mut decoder,
+                &mut frames,
+                &mut width,
+                &mut height,
+                audio_bytes,
+                0,
+                admit,
+            )?;
+            if frames.is_empty() {
+                return Err("The source contains no decodable pictures".into());
+            }
+            Ok(PrecisionClip {
+                width,
+                height,
+                fps,
+                bit_depth: 8,
+                chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+                has_alpha: false,
+                color: disc_library::time_remap::ColorMetadata::bt709(),
+                frames,
+                audio,
+            })
+        }
+        Some((transport::Codec::H264, video_bytes)) => {
+            let mut decoder =
+                crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(&video_bytes)?;
+            let yuv_frames = decoder.decode_annexb_stream(&video_bytes)?;
+            drop(video_bytes);
+            if yuv_frames.is_empty() {
+                return Err("Transport stream contains no decodable H.264 pictures".into());
+            }
+            let width = yuv_frames[0].width;
+            let height = yuv_frames[0].height;
+            let total = yuv_frames.len();
+            let pixels = u64::try_from(width)
+                .ok()
+                .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+                .ok_or("Transport H.264 dimensions overflow memory accounting")?;
+            let rgb16_bytes = pixels
+                .checked_mul(6)
+                .ok_or("Transport H.264 RGB16 size overflows memory accounting")?;
+            let rgb24_scratch = pixels
+                .checked_mul(3)
+                .ok_or("Transport H.264 scratch overflows memory accounting")?;
+            let mut frames = Vec::with_capacity(total);
+            for (idx, picture) in yuv_frames.into_iter().enumerate() {
+                if (picture.width, picture.height) != (width, height) {
+                    return Err("Picture dimensions change within the source".into());
+                }
+                let converted_bytes = rgb16_bytes
+                    .checked_mul(u64::try_from(idx + 1).map_err(|_| "Frame count overflow")?)
+                    .ok_or("Transport H.264 video size overflows memory accounting")?;
+                let live_bytes = converted_bytes
+                    .checked_add(rgb24_scratch)
+                    .and_then(|b| b.checked_add(audio_bytes))
+                    .ok_or("Transport H.264 working set overflows memory accounting")?;
+                admit(DecodeBudgetProgress {
+                    width,
+                    height,
+                    frame_count: total,
+                    is_native_yuv: false,
+                    audio_bytes,
+                    live_bytes,
+                })?;
+                let rgb = color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?;
+                let pic = disc_library::time_remap::Picture::from_rgb24(width, height, &rgb)
+                    .map_err(|e| e.to_string())?;
+                drop(rgb);
+                frames.push(PrecisionFrame::Rgb16(pic));
+            }
+            Ok(PrecisionClip {
+                width,
+                height,
+                fps: (25, 1),
+                bit_depth: 8,
+                chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+                has_alpha: false,
+                color: disc_library::time_remap::ColorMetadata::bt709(),
+                frames,
+                audio,
+            })
+        }
+        None if !audio.is_empty() => Ok(PrecisionClip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            bit_depth: 8,
+            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+            has_alpha: false,
+            color: disc_library::time_remap::ColorMetadata::bt709(),
+            frames: Vec::new(),
+            audio,
+        }),
+        _ => Err("Transport stream has no media tracks".into()),
+    }
+}
+
 /// Read a media file while preserving native planar bit depth (8/10/12/16-bit),
 /// chroma subsampling (4:2:0 / 4:2:2 / 4:4:4), alpha, and colourimetry when
 /// carried by the source container (MP4, MOV, MKV, AVI), and falling back
 /// cleanly across all legacy formats (MPEG-2, TS, FLV, DV, Bink, Smacker, ASF,
 /// audio-only).
 pub fn read_precision(path: &Path) -> Result<PrecisionClip, String> {
+    read_precision_budgeted(path, |_| Ok(()))
+}
+
+/// Like [`read_precision`], while invoking `admit` BEFORE allocating fallback
+/// decode buffers and frames so callers can enforce an active R16 memory
+/// budget before over-allocation occurs.
+pub fn read_precision_budgeted(
+    path: &Path,
+    mut admit: impl FnMut(DecodeBudgetProgress) -> Result<(), String>,
+) -> Result<PrecisionClip, String> {
     if path.extension().is_some_and(|ext| {
         ["mov", "m4v", "m4a", "m4b", "alac", "3gp", "3g2"]
             .iter()
@@ -2962,28 +3588,86 @@ pub fn read_precision(path: &Path) -> Result<PrecisionClip, String> {
         match kind {
             SourceKind::Mp4 => return read_mp4_precision(path),
             SourceKind::Matroska => return crate::legacy_footage::read_matroska_precision(path),
-            SourceKind::Avi => return crate::legacy_footage::read_avi_precision(path),
+            SourceKind::Avi => {
+                return crate::legacy_footage::read_avi_precision_budgeted(path, &mut admit)
+            }
+            SourceKind::ProgramStream => {
+                return read_mpeg_precision_budgeted(path, true, &mut admit)
+            }
+            SourceKind::Mpeg2Elementary => {
+                return read_mpeg_precision_budgeted(path, false, &mut admit)
+            }
+            SourceKind::TransportStream => {
+                return read_transport_precision_budgeted(path, &mut admit)
+            }
             _ => {}
         }
     }
-    let clip = read(path)?;
-    let mut frames = Vec::with_capacity(clip.frames.len());
-    for rgb in &clip.frames {
-        frames.push(PrecisionFrame::Rgb16(
-            disc_library::time_remap::Picture::from_rgb24(clip.width, clip.height, rgb)
-                .map_err(|e| e.to_string())?,
-        ));
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    admit(DecodeBudgetProgress {
+        width: 0,
+        height: 0,
+        frame_count: 0,
+        is_native_yuv: false,
+        audio_bytes: 0,
+        live_bytes: file_len,
+    })?;
+    let Clip {
+        width,
+        height,
+        fps,
+        frames: rgb_frames,
+        audio,
+    } = read(path)?;
+    let audio_bytes = soundtracks_resident_bytes(&audio)?;
+    let total = rgb_frames.len();
+    let pixels = u64::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(u64::try_from(height).ok()?))
+        .ok_or("Clip picture dimensions overflow memory accounting")?;
+    let rgb24_frame = pixels
+        .checked_mul(3)
+        .ok_or("RGB24 frame size overflows memory accounting")?;
+    let rgb16_frame = pixels
+        .checked_mul(6)
+        .ok_or("RGB16 frame size overflows memory accounting")?;
+    let mut frames = Vec::with_capacity(total);
+    for (idx, rgb) in rgb_frames.into_iter().enumerate() {
+        let converted = rgb16_frame
+            .checked_mul(u64::try_from(idx + 1).map_err(|_| "Frame index overflow")?)
+            .ok_or("RGB16 conversion size overflows memory accounting")?;
+        let remaining = rgb24_frame
+            .checked_mul(
+                u64::try_from(total.saturating_sub(idx)).map_err(|_| "Frame count overflow")?,
+            )
+            .ok_or("RGB24 remaining buffer size overflows memory accounting")?;
+        let live_bytes = converted
+            .checked_add(remaining)
+            .and_then(|b| b.checked_add(audio_bytes))
+            .ok_or("Sequential fallback working set overflows memory accounting")?;
+        admit(DecodeBudgetProgress {
+            width,
+            height,
+            frame_count: total,
+            is_native_yuv: false,
+            audio_bytes,
+            live_bytes,
+        })?;
+        let pic = disc_library::time_remap::Picture::from_rgb24(width, height, &rgb)
+            .map_err(|e| e.to_string())?;
+        drop(rgb);
+        frames.push(PrecisionFrame::Rgb16(pic));
     }
     Ok(PrecisionClip {
-        width: clip.width,
-        height: clip.height,
-        fps: clip.fps,
+        width,
+        height,
+        fps,
         bit_depth: 8,
         chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
         has_alpha: false,
         color: disc_library::time_remap::ColorMetadata::bt709(),
         frames,
-        audio: clip.audio,
+        audio,
     })
 }
 
@@ -4469,10 +5153,10 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Alac { magic_cookie } => ("A_ALAC", magic_cookie.clone()),
                 mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
                 mp4::AudioCodec::Pcm { depth } => (
-                    if *depth == mp4::PcmDepth::Bits24 {
-                        "A_PCM/INT/BIG"
-                    } else {
-                        "A_PCM/INT/LIT"
+                    match depth {
+                        mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
+                        mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64 => "A_PCM/FLOAT/IEEE",
+                        mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },
                     Vec::new(),
                 ),

@@ -1796,6 +1796,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "stream.podcast_auto_sync",
         "stream.wishlist_auto_match",
         "capture.auto_skip_ads",
+        "capture.ad_skip_enter_frames",
+        "capture.ad_skip_resume_frames",
         "capture.auto_chapter_markers",
         // Optical & legacy tape preservation floor
         "disc.multi_language_audio",
@@ -1937,6 +1939,57 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+    assert_eq!(reg.get_int("capture.ad_skip_resume_frames").unwrap(), 4);
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_enter_frames"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_resume_frames"),
+        "broadcast_output"
+    );
+    for key in ["capture.ad_skip_enter_frames", "capture.ad_skip_resume_frames"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err());
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err());
+        reg.set_user(key, SettingValue::Int(1)).unwrap();
+        reg.set_user(key, SettingValue::Int(1_000_000)).unwrap();
+        reg.set_user(key, SettingValue::Int(i128::from(i64::MAX))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), i64::MAX);
+    }
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn live_ad_skip_classifier_thresholds_are_registered_bounded_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    for &(key, _, _, default, min, max) in settings_registry::LIVE_AD_SKIP_THRESHOLDS {
+        assert_eq!(reg.get_int(key).unwrap(), default, "{key} default");
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "broadcast_output",
+            "{key} category"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(min) - 1)).is_err(),
+            "{key} must reject below min {min}"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(max) + 1)).is_err(),
+            "{key} must reject above max {max}"
+        );
+        reg.set_user(key, SettingValue::Int(i128::from(min))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), min);
+        reg.set_user(key, SettingValue::Int(i128::from(max))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), max);
+        reg.set_user(key, SettingValue::Int(i128::from(default))).unwrap();
+    }
+    assert!(reg.audit().is_empty());
 }
 
 #[test]
@@ -2287,6 +2340,52 @@ fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
 }
 
 #[test]
+fn ad_breaks_snap_ms_is_uncapped_and_capture_ad_features_remain_opt_in() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), 2000);
+    assert_eq!(reg.get_bool("capture.auto_skip_ads").unwrap(), false);
+    assert_eq!(reg.get_bool("capture.clean_copy").unwrap(), false);
+
+    let snap_desc = reg
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.snap_ms")
+        .expect("ad_breaks.snap_ms descriptor");
+    assert_eq!(snap_desc.rule, Rule::NonNegative);
+
+    for accepted in [0i64, 30_000, 30_001, 45_000, 1_000_000] {
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.snap_ms must accept {accepted}: {e}"));
+        assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), accepted);
+    }
+    assert!(
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(-1))
+            .is_err(),
+        "ad_breaks.snap_ms must reject negative values"
+    );
+    for key in ["ad_breaks.stream_chunk_bytes", "ad_breaks.audio_working_bytes"] {
+        assert_eq!(reg.get_int(key).unwrap(), 0, "{key} default must be 0 (auto)");
+        let desc = reg
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor missing"));
+        assert_eq!(desc.unit, Unit::Bytes);
+        assert_eq!(desc.rule, Rule::NonNegative);
+        for accepted in [0i64, 65_536, 2 * 1024 * 1024, 16 * 1024 * 1024, 256 * 1024 * 1024] {
+            reg.set_user(key, SettingValue::Int(i128::from(accepted)))
+                .unwrap_or_else(|e| panic!("{key} must accept {accepted}: {e}"));
+            assert_eq!(reg.get_int(key).unwrap(), accepted);
+        }
+        assert!(
+            reg.set_user(key, SettingValue::Int(-1)).is_err(),
+            "{key} must reject negative values"
+        );
+    }
+    assert!(reg.audit().is_empty(), "{:?}", reg.audit());
+}
+
+#[test]
 fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
     let mut reg = SettingsRegistry::new();
 
@@ -2615,4 +2714,227 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
             assert!(!label.contains("shoutcast"), "{}", desc.label);
         }
     }
+}
+
+#[test]
+fn audio_visualization_fft_size_respects_memory_budget_and_yolo_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    // No fixed 65,536 ceiling: 131,072 is accepted under ordinary host RAM.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("131072-point FFT should be accepted without a fixed 65536 ceiling");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Non-power-of-two and below-64 values remain refused.
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(100_000))
+        .is_err());
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(32))
+        .is_err());
+
+    // Under a tight 2 MiB Standard ceiling, 131,072 (~3.67 MiB) is refused
+    // because it exceeds the active Standard budget.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(2048))
+        .unwrap();
+    registry
+        .set_user(
+            "memory_budget.ceiling_bytes",
+            SettingValue::Int(2 * 1024 * 1024),
+        )
+        .unwrap();
+    let refused = registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect_err("over-budget FFT size must be refused in Standard mode");
+    assert!(
+        refused.to_string().contains("Standard"),
+        "refusal should name Standard budget: {refused}"
+    );
+
+    // Switching to YOLO lifts software memory budget caps.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("YOLO mode lifts software FFT memory cap");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Profile, H.264 rate control, multi-track, and worker settings are registered.
+    for (key, value) in [
+        ("audio_visualization.rdd36_profile", SettingValue::Text("4444".into())),
+        ("audio_visualization.h264_rate_control", SettingValue::Text("cqp".into())),
+        ("audio_visualization.h264_crf", SettingValue::Int(14)),
+        ("audio_visualization.h264_bitrate_kbps", SettingValue::Int(6000)),
+        ("audio_visualization.audio_track_mode", SettingValue::Text("mix".into())),
+        ("audio_visualization.audio_track", SettingValue::Int(2)),
+        ("audio_visualization.workers", SettingValue::Int(16)),
+    ] {
+        registry
+            .set_user(key, value)
+            .unwrap_or_else(|e| panic!("failed setting {key}: {e}"));
+    }
+}
+
+#[test]
+fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
+    let mut registry = SettingsRegistry::new();
+
+    // Values wider than 12 up to u32::MAX are accepted cleanly.
+    for valid in [1i64, 13, 24, i64::from(u32::MAX)] {
+        registry
+            .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(i128::from(valid)))
+            .unwrap_or_else(|e| panic!("frame_digits={valid} must be accepted: {e}"));
+        assert_eq!(
+            registry.get_int("sgi_rgb_sequence.frame_digits").unwrap(),
+            valid
+        );
+    }
+
+    // Zero, negative, and out-of-range (> u32::MAX) values are rejected.
+    for invalid in [0i128, -1, i128::from(u32::MAX) + 1, i128::from(u32::MAX) + 2] {
+        assert!(
+            registry
+                .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(invalid))
+                .is_err(),
+            "frame_digits={invalid} must be rejected"
+        );
+    }
+
+    // Descriptor upper bound reflects the 32-bit unsigned count, never an artificial cap of 12.
+    let desc = built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "sgi_rgb_sequence.frame_digits")
+        .expect("sgi_rgb_sequence.frame_digits descriptor exists");
+    assert_eq!(
+        desc.upper_bound,
+        UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
+        }
+    );
+}
+
+#[test]
+fn library_search_settings_validate_the_default_sort_and_saved_path() {
+    let mut reg = SettingsRegistry::new();
+
+    // The built-in defaults hold the catalog's own order and the product data
+    // folder, so a fresh install searches by title and stores saved searches
+    // beside the rest of the library state.
+    assert_eq!(reg.get_text("library.search.default_sort").unwrap(), "title");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+
+    // The default sort is a closed choice over the indexable fields; every
+    // field the search engine knows is accepted and anything else is refused.
+    for field in [
+        "title",
+        "year",
+        "size",
+        "duration",
+        "path",
+        "modified",
+        "format",
+        "resolution",
+        "genre",
+        "collection",
+    ] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into()))
+            .unwrap_or_else(|e| panic!("library.search.default_sort={field} must be accepted: {e}"));
+        assert_eq!(reg.get_text("library.search.default_sort").unwrap(), field);
+    }
+    for bad in ["bogus", "sideways", "TITLE", "year asc", ""] {
+        assert!(
+            reg.set_user(
+                "library.search.default_sort",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "library.search.default_sort must reject {bad:?}"
+        );
+    }
+    // A non-text value never reaches the choice rule.
+    assert!(
+        reg.set_user("library.search.default_sort", SettingValue::Int(7))
+            .is_err(),
+        "library.search.default_sort must reject a whole number"
+    );
+
+    // The saved path is free text: a folder, a full .json file, or empty to
+    // fall back to the product data folder.
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved-searches".into()),
+    )
+    .expect("a folder path is accepted");
+    assert_eq!(
+        reg.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved-searches"
+    );
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/tmp/custom.json".into()),
+    )
+    .expect("a .json file path is accepted");
+    reg.set_user("library.search.saved_path", SettingValue::Text(String::new()))
+        .expect("empty falls back to the default folder");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+    assert!(
+        reg.set_user("library.search.saved_path", SettingValue::Bool(true))
+            .is_err(),
+        "library.search.saved_path must reject a boolean"
+    );
+
+    // Both custom values survive a save and reload untouched, and a persisted
+    // document carrying an unknown sort field is refused on load.
+    reg.set_user("library.search.default_sort", SettingValue::Text("year".into()))
+        .unwrap();
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved".into()),
+    )
+    .unwrap();
+    assert!(reg.audit().is_empty(), "valid library search values audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("library.search.default_sort").unwrap(), "year");
+    assert_eq!(
+        reloaded.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved"
+    );
+    assert!(
+        SettingsRegistry::from_json(
+            r#"{"overrides":{"library.search.default_sort":"sideways"}}"#
+        )
+        .is_err(),
+        "a persisted document must refuse an unknown default sort"
+    );
+
+    // The parallel container-probe worker setting defaults to 0 (automatic
+    // multicore topology), accepts any non-negative worker count without an
+    // artificial upper cap, and refuses negative or non-integer values.
+    assert_eq!(reg.get_int("library.search.workers").unwrap(), 0);
+    for count in [0i64, 1, 8, 64, 1024] {
+        reg.set_user("library.search.workers", SettingValue::Int(i128::from(count)))
+            .unwrap_or_else(|e| panic!("library.search.workers={count} must be accepted: {e}"));
+        assert_eq!(reg.get_int("library.search.workers").unwrap(), count);
+    }
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Text("4".into()))
+        .is_err());
+    let reloaded_workers = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded_workers.get_int("library.search.workers").unwrap(),
+        1024
+    );
 }

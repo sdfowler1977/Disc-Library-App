@@ -32,16 +32,20 @@ pub enum Mp4Brand {
     QuickTime,
 }
 
-/// The depth of uncompressed integer sound.
+/// The depth of uncompressed PCM sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // The test harnesses that compile this module on their own do not write
 // uncompressed sound, so the depth is unused in a test build.
 #[cfg_attr(test, allow(dead_code))]
 pub enum PcmDepth {
-    /// Sixteen bit samples, written as `sowt`.
+    /// Sixteen bit signed integer samples, written as `sowt`.
     Bits16,
-    /// Twenty four bit samples, written as `in24`.
+    /// Twenty four bit signed integer samples, written as `in24`.
     Bits24,
+    /// Thirty two bit IEEE 754 floating-point samples, written as `fl32`.
+    Float32,
+    /// Sixty four bit IEEE 754 floating-point samples, written as `fl64`.
+    Float64,
 }
 
 impl PcmDepth {
@@ -51,6 +55,8 @@ impl PcmDepth {
         match self {
             Self::Bits16 => 16,
             Self::Bits24 => 24,
+            Self::Float32 => 32,
+            Self::Float64 => 64,
         }
     }
 }
@@ -86,6 +92,16 @@ const PCM_FORMATS: &[PcmFormat] = &[
         depth: PcmDepth::Bits24,
         order: PcmOrder::Big,
     },
+    PcmFormat {
+        entry: b"fl32",
+        depth: PcmDepth::Float32,
+        order: PcmOrder::Big,
+    },
+    PcmFormat {
+        entry: b"fl64",
+        depth: PcmDepth::Float64,
+        order: PcmOrder::Big,
+    },
 ];
 
 impl PcmFormat {
@@ -98,7 +114,10 @@ impl PcmFormat {
 
     fn from_entry(code: &[u8; 4], children: &[u8]) -> Option<Self> {
         let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
-        if fmt.depth == PcmDepth::Bits24 {
+        if matches!(
+            fmt.depth,
+            PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+        ) {
             // QuickTime stores enda either directly or under wave.
             let enda = find_box(children, b"enda")
                 .or_else(|| find_box(children, b"wave").and_then(|wave| find_box(wave, b"enda")));
@@ -133,6 +152,52 @@ impl PcmFormat {
                 (PcmDepth::Bits24, PcmOrder::Big) => {
                     (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as f32 / 8388608.0
                 }
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => f32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+                }
+                (PcmDepth::Float64, PcmOrder::Big) => {
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    pub fn decode_f64(self, raw: &[u8], channels: usize, samples: &mut Vec<f64>) -> R<()> {
+        let width = usize::from(self.depth.bits() / 8);
+        if channels == 0 || raw.len() % (channels * width) != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        samples.extend(raw.chunks_exact(width).map(|b| {
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => {
+                    f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits16, PcmOrder::Big) => {
+                    f64::from(i16::from_be_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    f64::from(i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) / 8388608.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => {
+                    f64::from(i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) / 8388608.0
+                }
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => {
+                    f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                }
+                (PcmDepth::Float64, PcmOrder::Big) => {
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                }
             }
         }));
         Ok(())
@@ -140,14 +205,58 @@ impl PcmFormat {
 
     fn encode(self, samples: &[f32], bytes: &mut Vec<u8>) {
         for &sample in samples {
-            let n = self.depth.quantize(sample);
             match (self.depth, self.order) {
-                (PcmDepth::Bits16, PcmOrder::Little) => bytes.extend((n as i16).to_le_bytes()),
-                (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
-                (PcmDepth::Bits24, PcmOrder::Little) => {
-                    bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                (PcmDepth::Float32, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
+                (PcmDepth::Float32, PcmOrder::Big) => bytes.extend(sample.to_be_bytes()),
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    bytes.extend(f64::from(sample).to_le_bytes())
                 }
-                (PcmDepth::Bits24, PcmOrder::Big) => bytes.extend_from_slice(&n.to_be_bytes()[1..]),
+                (PcmDepth::Float64, PcmOrder::Big) => bytes.extend(f64::from(sample).to_be_bytes()),
+                _ => {
+                    let n = self.depth.quantize(sample);
+                    match (self.depth, self.order) {
+                        (PcmDepth::Bits16, PcmOrder::Little) => {
+                            bytes.extend((n as i16).to_le_bytes())
+                        }
+                        (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                        (PcmDepth::Bits24, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                        }
+                        (PcmDepth::Bits24, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes()[1..])
+                        }
+                        (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
+        for &sample in samples {
+            match (self.depth, self.order) {
+                (PcmDepth::Float64, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
+                (PcmDepth::Float64, PcmOrder::Big) => bytes.extend(sample.to_be_bytes()),
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    bytes.extend((sample as f32).to_le_bytes())
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => bytes.extend((sample as f32).to_be_bytes()),
+                _ => {
+                    let n = self.depth.quantize(sample as f32);
+                    match (self.depth, self.order) {
+                        (PcmDepth::Bits16, PcmOrder::Little) => {
+                            bytes.extend((n as i16).to_le_bytes())
+                        }
+                        (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                        (PcmDepth::Bits24, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                        }
+                        (PcmDepth::Bits24, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes()[1..])
+                        }
+                        (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
+                    }
+                }
             }
         }
     }
@@ -156,8 +265,12 @@ impl PcmFormat {
 impl PcmDepth {
     /// Full-scale powers of two make every signed 16/24-bit sample round-trip.
     pub fn quantize(self, sample: f32) -> i32 {
-        let scale = 1i32 << (self.bits() - 1);
-        ((sample * scale as f32).round() as i32).clamp(-scale, scale - 1)
+        match self {
+            Self::Bits16 => ((sample * 32768.0).round() as i32).clamp(-32768, 32767),
+            Self::Bits24 => ((sample * 8388608.0).round() as i32).clamp(-8388608, 8388607),
+            Self::Float32 | Self::Float64 => ((f64::from(sample) * 2147483648.0).round() as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        }
     }
 }
 
@@ -802,6 +915,26 @@ impl Mp4Writer {
         for chunk in samples.chunks(4096 * channels) {
             bytes.clear();
             format.encode(chunk, &mut bytes);
+            self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
+        }
+        Ok(())
+    }
+
+    /// Write 64-bit IEEE floating-point interleaved PCM with the same descriptor used by stsd.
+    pub fn write_pcm_samples_f64(&mut self, track: usize, samples: &[f64]) -> R<()> {
+        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
+        let AudioCodec::Pcm { depth } = spec.codec else {
+            return Err("Expected a PCM track".into());
+        };
+        let channels = usize::from(spec.channels);
+        if channels == 0 || samples.len() % channels != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        let format = PcmFormat::output(depth);
+        let mut bytes = Vec::new();
+        for chunk in samples.chunks(4096 * channels) {
+            bytes.clear();
+            format.encode_f64(chunk, &mut bytes);
             self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
         }
         Ok(())
@@ -1660,7 +1793,10 @@ impl Mp4Writer {
             }
             AudioCodec::Pcm { depth } => {
                 let fmt = PcmFormat::output(*depth);
-                let cfg = if fmt.depth == PcmDepth::Bits24 {
+                let cfg = if matches!(
+                    fmt.depth,
+                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+                ) {
                     let flag = u16::from(fmt.order == PcmOrder::Little);
                     box_wrap(b"enda", &flag.to_be_bytes())
                 } else {
@@ -2049,6 +2185,26 @@ pub fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)>
     Err("Cannot allocate a unique scratch file".into())
 }
 
+/// Encode one standard UTF-8 `ilst` metadata item (e.g. `©nam`, `©gen`, `©ART`, `©alb`, `©grp`, `©day`, `©dir`, `©wrt`).
+pub fn encode_ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
+    ilst_text(fourcc, text)
+}
+
+/// Encode one freeform iTunes `----` `ilst` metadata item (`mean` + `name` + UTF-8 `data`).
+pub fn encode_ilst_freeform(mean: &str, name: &str, text: &str) -> Vec<u8> {
+    let mean_box = full_box(b"mean", 0, 0, mean.as_bytes());
+    let name_box = full_box(b"name", 0, 0, name.as_bytes());
+    let mut data_body = Vec::with_capacity(4 + text.len());
+    data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(text.as_bytes());
+    let data_box = full_box(b"data", 0, 1, &data_body);
+    let mut body = Vec::with_capacity(mean_box.len() + name_box.len() + data_box.len());
+    body.extend_from_slice(&mean_box);
+    body.extend_from_slice(&name_box);
+    body.extend_from_slice(&data_box);
+    box_wrap(b"----", &body)
+}
+
 fn ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
     let mut data_body = Vec::with_capacity(4 + text.len());
     data_body.extend_from_slice(&0u32.to_be_bytes());
@@ -2116,6 +2272,19 @@ fn pack_iso639_2(code: &[u8; 3]) -> u16 {
         }
     };
     ((norm(code[0]) & 0x1F) << 10) | ((norm(code[1]) & 0x1F) << 5) | (norm(code[2]) & 0x1F)
+}
+
+/// Unpack the 15-bit ISO/IEC 14496-12 `mdhd` language field into three lowercase ASCII letters.
+/// Returns `[0, 0, 0]` when the field is unset or invalid.
+fn unpack_iso639_2(packed: u16) -> [u8; 3] {
+    let c0 = ((packed >> 10) & 0x1F) as u8;
+    let c1 = ((packed >> 5) & 0x1F) as u8;
+    let c2 = (packed & 0x1F) as u8;
+    if (1..=26).contains(&c0) && (1..=26).contains(&c1) && (1..=26).contains(&c2) {
+        [c0 + 0x60, c1 + 0x60, c2 + 0x60]
+    } else {
+        [0, 0, 0]
+    }
 }
 
 /// Normalize ISO 639-2/B bibliographic codes to the terminologic codes that
@@ -2490,6 +2659,18 @@ impl Mp4Track {
         Ok(samples)
     }
 
+    /// Decode complete PCM frames directly from their packets into 64-bit floats.
+    pub fn read_pcm_samples_f64(&self, file: &mut File) -> R<Vec<f64>> {
+        let format = self.pcm.ok_or("Missing or invalid PCM descriptor")?;
+        let mut samples = Vec::new();
+        let mut packet = Vec::new();
+        for index in 0..self.sizes.len() {
+            read_sample_into(file, self, index, &mut packet)?;
+            format.decode_f64(&packet, usize::from(self.channels), &mut samples)?;
+        }
+        Ok(samples)
+    }
+
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
@@ -2530,55 +2711,93 @@ impl Mp4Track {
     }
 }
 
-/// The boxes inside a byte range, as a four character code and a payload range.
-fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 8 <= data.len() {
-        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+/// Zero-allocation iterator over the boxes inside a byte range, yielding
+/// each box's four-character code and payload `(start, end)` range.
+struct BoxIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for BoxIter<'a> {
+    type Item = ([u8; 4], (usize, usize));
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.pos + 8 > self.data.len() {
+            return None;
+        }
+        let pos = self.pos;
+        let size = u32::from_be_bytes([
+            self.data[pos],
+            self.data[pos + 1],
+            self.data[pos + 2],
+            self.data[pos + 3],
+        ]) as usize;
         let mut fourcc = [0u8; 4];
-        fourcc.copy_from_slice(&data[pos + 4..pos + 8]);
+        fourcc.copy_from_slice(&self.data[pos + 4..pos + 8]);
         let (start, end) = if size == 1 {
-            if pos + 16 > data.len() {
-                break;
+            if pos + 16 > self.data.len() {
+                self.done = true;
+                return None;
             }
             let large = u64::from_be_bytes([
-                data[pos + 8],
-                data[pos + 9],
-                data[pos + 10],
-                data[pos + 11],
-                data[pos + 12],
-                data[pos + 13],
-                data[pos + 14],
-                data[pos + 15],
+                self.data[pos + 8],
+                self.data[pos + 9],
+                self.data[pos + 10],
+                self.data[pos + 11],
+                self.data[pos + 12],
+                self.data[pos + 13],
+                self.data[pos + 14],
+                self.data[pos + 15],
             ]);
-            let Some(end) = usize::try_from(large).ok().and_then(|len| pos.checked_add(len)) else {
-                break;
+            let Some(end) = usize::try_from(large)
+                .ok()
+                .and_then(|len| pos.checked_add(len))
+            else {
+                self.done = true;
+                return None;
             };
             (pos + 16, end)
         } else if size == 0 {
-            (pos + 8, data.len())
+            (pos + 8, self.data.len())
         } else {
-            let Some(end) = pos.checked_add(size) else { break };
+            let Some(end) = pos.checked_add(size) else {
+                self.done = true;
+                return None;
+            };
             (pos + 8, end)
         };
         // An empty padding box is valid, including between ftyp and mdat.
-        if end < start || end > data.len() {
-            break;
+        if end < start || end > self.data.len() {
+            self.done = true;
+            return None;
         }
-        out.push((fourcc, (start, end)));
         if size == 0 {
-            break;
+            self.done = true;
+        } else {
+            self.pos = end;
         }
-        pos = end;
+        Some((fourcc, (start, end)))
     }
-    out
+}
+
+fn iter_boxes(data: &[u8]) -> BoxIter<'_> {
+    BoxIter {
+        data,
+        pos: 0,
+        done: false,
+    }
+}
+
+/// The boxes inside a byte range, as a four character code and a payload range.
+/// Kept for callers added on master after this lane replaced the collector with iter_boxes.
+fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
+    iter_boxes(data).collect()
 }
 
 /// Find one box among the children of another box.
 pub fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
-    boxes(data)
-        .into_iter()
+    iter_boxes(data)
         .find(|(code, _)| code == fourcc)
         .map(|(_, (start, end))| &data[start..end])
 }
@@ -2591,8 +2810,7 @@ pub fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
 /// entry.
 fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     let rest = body.get(offset..)?;
-    boxes(rest)
-        .into_iter()
+    iter_boxes(rest)
         .find(|(code, _)| code == fourcc)
         .map(|(_, (start, end))| &rest[start..end])
 }
@@ -2811,12 +3029,12 @@ fn rebuild_udta_with_title(
     let mut other_udta_children: Vec<Vec<u8>> = Vec::new();
     let mut preserved_ilst_items: Vec<Vec<u8>> = Vec::new();
     if let Some(udta_body) = existing_udta_body {
-        for (code, (start, end)) in boxes(udta_body) {
+        for (code, (start, end)) in iter_boxes(udta_body) {
             if &code == b"meta" {
                 let meta_body = &udta_body[start..end];
                 if meta_body.len() >= 4 {
                     if let Some(ilst) = find_box(&meta_body[4..], b"ilst") {
-                        for (item_code, (is, ie)) in boxes(ilst) {
+                        for (item_code, (is, ie)) in iter_boxes(ilst) {
                             if &item_code == b"\xa9nam"
                                 || super::metadata::FORBIDDEN_MP4_BOXES.contains(&&item_code)
                             {
@@ -2871,7 +3089,7 @@ fn rebuild_udta_with_title(
 fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(moov_body.len() + new_udta.len());
     let mut replaced = false;
-    for (code, (start, end)) in boxes(moov_body) {
+    for (code, (start, end)) in iter_boxes(moov_body) {
         if &code == b"udta" {
             if !replaced {
                 out.extend_from_slice(new_udta);
@@ -2895,7 +3113,7 @@ fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
 fn patch_xmp_item_offset(moov_box: &mut [u8], xmp_offset: u64) -> R<()> {
     let mut body = moov_box;
     for code in [b"moov", b"udta", b"meta", b"iloc"] {
-        let (_, (start, end)) = boxes(body).into_iter().find(|(tag, _)| tag == code)
+        let (_, (start, end)) = iter_boxes(body).find(|(tag, _)| tag == code)
             .ok_or("The movie header carries no XMP item location")?;
         body = &mut body[start..end];
         if code == b"meta" {
@@ -3181,6 +3399,7 @@ impl std::ops::Deref for BudgetedMp4Tracks {
 pub struct Mp4TrackSummary {
     pub handler: [u8; 4],
     pub codec: String,
+    pub language: [u8; 3],
     pub width: u32,
     pub height: u32,
     pub timescale: u32,
@@ -3201,6 +3420,407 @@ impl Mp4TrackSummary {
     pub fn is_audio(&self) -> bool {
         &self.handler == b"soun"
     }
+
+    /// True when the track holds a subtitle or timed-text stream.
+    pub fn is_subtitle(&self) -> bool {
+        matches!(&self.handler, b"sbtl" | b"text" | b"subp" | b"subt")
+    }
+}
+
+/// Container-level descriptive metadata read from an MP4/M4V/M4A/MOV file's
+/// `moov/udta/meta/ilst` and `moov/meta` boxes in bounded streaming reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mp4Metadata {
+    pub title: Option<String>,
+    pub genre: Option<String>,
+    pub collection: Option<String>,
+    pub year: Option<i64>,
+    pub people: Vec<String>,
+    pub tags: Vec<(String, String)>,
+}
+
+const ID3V1_GENRES: &[&str] = &[
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz",
+    "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno",
+    "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno",
+    "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance", "Classical", "Instrumental",
+    "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "AlternRock", "Bass", "Soul",
+    "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic",
+    "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream",
+    "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle",
+    "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer",
+    "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll",
+    "Hard Rock",
+];
+
+fn decode_ilst_data_text(data: &[u8]) -> Option<String> {
+    // Apple/ISO BMFF `data` payload: 4 bytes type/flags + 4 bytes locale + value bytes.
+    if data.len() < 8 {
+        return None;
+    }
+    let data_type = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) & 0x00FF_FFFF;
+    let payload = &data[8..];
+    match data_type {
+        // UTF-8 (1) or unspecified text with printable UTF-8 payload
+        1 => {
+            let text = String::from_utf8_lossy(payload)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        // UTF-16BE (2)
+        2 => {
+            let units: Vec<u16> = payload
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+fn decode_ilst_gnre(data: &[u8]) -> Option<String> {
+    if data.len() < 10 {
+        return None;
+    }
+    let index = usize::from(u16::from_be_bytes([data[8], data[9]]));
+    index
+        .checked_sub(1)
+        .and_then(|i| ID3V1_GENRES.get(i))
+        .map(|name| (*name).to_owned())
+}
+
+fn parse_year_prefix(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.len() >= 4 && trimmed.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        let year = trimmed[..4].parse::<i64>().ok()?;
+        if (1800..=3000).contains(&year) {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn extract_plist_people(xml: &str, people: &mut Vec<String>) {
+    for section in ["cast", "directors", "screenwriters", "producers"] {
+        let needle = format!("<key>{section}</key>");
+        let Some(pos) = xml.find(&needle) else {
+            continue;
+        };
+        let rest = &xml[pos + needle.len()..];
+        let Some(array_start) = rest.find("<array>") else {
+            continue;
+        };
+        let after_start = &rest[array_start + 7..];
+        let Some(array_end) = after_start.find("</array>") else {
+            continue;
+        };
+        let mut slice = &after_start[..array_end];
+        while let Some(s) = slice.find("<string>") {
+            let after = &slice[s + 8..];
+            let Some(e) = after.find("</string>") else {
+                break;
+            };
+            let name = after[..e].trim();
+            if !name.is_empty() && !people.iter().any(|existing| existing == name) {
+                people.push(name.to_owned());
+            }
+            slice = &after[e + 9..];
+        }
+    }
+}
+
+fn push_unique_person(target: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !target.iter().any(|existing| existing == trimmed) {
+        target.push(trimmed.to_owned());
+    }
+}
+
+fn apply_named_mp4_tag(
+    meta: &mut Mp4Metadata,
+    explicit_collection: &mut bool,
+    raw_name: &str,
+    value: &str,
+) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    meta.tags.push((raw_name.to_owned(), value.to_owned()));
+    let key = raw_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_name)
+        .replace(['_', ' ', '-'], "")
+        .to_ascii_uppercase();
+    match key.as_str() {
+        "TITLE" | "NAME" => {
+            if meta.title.is_none() {
+                meta.title = Some(value.to_owned());
+            }
+        }
+        "GENRE" => {
+            if meta.genre.is_none() {
+                meta.genre = Some(value.to_owned());
+            }
+        }
+        "PARTOFSET" | "COLLECTION" | "SET" | "GROUPING" | "SERIES" => {
+            meta.collection = Some(value.to_owned());
+            *explicit_collection = true;
+        }
+        "ALBUM" | "SHOW" => {
+            if !*explicit_collection && meta.collection.is_none() {
+                meta.collection = Some(value.to_owned());
+            }
+        }
+        "DATE" | "YEAR" | "CREATIONDATE" => {
+            if meta.year.is_none() {
+                meta.year = parse_year_prefix(value);
+            }
+        }
+        "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "ARTIST" | "ARTISTS"
+        | "ALBUMARTIST" | "PERFORMER" | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY"
+        | "AUTHOR" | "COMPOSER" | "PRODUCER" | "PRODUCERS" | "CONDUCTOR" | "CREATEDBY" => {
+            push_unique_person(&mut meta.people, value);
+        }
+        "ITUNMOVI" => {
+            extract_plist_people(value, &mut meta.people);
+        }
+        _ => {}
+    }
+}
+
+fn parse_meta_box_into(meta_payload: &[u8], out: &mut Mp4Metadata, explicit_collection: &mut bool) {
+    // ISO BMFF `meta` is a FullBox (4-byte version/flags prefix); legacy QuickTime
+    // `meta` may omit those 4 bytes. Detect cleanly by checking child box alignment.
+    let children_slice = if meta_payload.len() >= 12 {
+        let maybe_tag = &meta_payload[4..8];
+        if matches!(maybe_tag, b"hdlr" | b"ilst" | b"keys" | b"free" | b"iloc" | b"iinf") {
+            meta_payload
+        } else {
+            &meta_payload[4..]
+        }
+    } else if meta_payload.len() >= 4 {
+        &meta_payload[4..]
+    } else {
+        return;
+    };
+
+    // QuickTime `keys` table (1-based index -> key name).
+    let mut qt_keys: Vec<String> = Vec::new();
+    if let Some(keys_box) = find_box(children_slice, b"keys") {
+        if keys_box.len() >= 8 {
+            let count = u32::from_be_bytes([keys_box[4], keys_box[5], keys_box[6], keys_box[7]])
+                as usize;
+            let mut pos = 8usize;
+            for _ in 0..count {
+                if pos + 8 > keys_box.len() {
+                    break;
+                }
+                let size = u32::from_be_bytes([
+                    keys_box[pos],
+                    keys_box[pos + 1],
+                    keys_box[pos + 2],
+                    keys_box[pos + 3],
+                ]) as usize;
+                if size < 8 || pos + size > keys_box.len() {
+                    break;
+                }
+                let key_name = String::from_utf8_lossy(&keys_box[pos + 8..pos + size])
+                    .trim_matches('\0')
+                    .to_owned();
+                qt_keys.push(key_name);
+                pos += size;
+            }
+        }
+    }
+
+    let Some(ilst) = find_box(children_slice, b"ilst") else {
+        return;
+    };
+
+    for (item_code, (is, ie)) in boxes(ilst) {
+        let item_body = &ilst[is..ie];
+        if &item_code == b"----" {
+            let mut tag_name = String::new();
+            let mut values = Vec::new();
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                let sub = &item_body[ss..se];
+                if &sub_code == b"name" && sub.len() > 4 {
+                    tag_name = String::from_utf8_lossy(&sub[4..]).trim().to_owned();
+                } else if &sub_code == b"data" {
+                    if let Some(text) = decode_ilst_data_text(sub) {
+                        values.push(text);
+                    }
+                }
+            }
+            if !tag_name.is_empty() {
+                for value in values {
+                    apply_named_mp4_tag(out, explicit_collection, &tag_name, &value);
+                }
+            }
+            continue;
+        }
+
+        // QuickTime indexed key item: fourcc is a 1-based big-endian key index.
+        let key_idx = u32::from_be_bytes(item_code) as usize;
+        if key_idx >= 1 && key_idx <= qt_keys.len() {
+            let key_name = &qt_keys[key_idx - 1];
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                if &sub_code == b"data" {
+                    if let Some(text) = decode_ilst_data_text(&item_body[ss..se]) {
+                        apply_named_mp4_tag(out, explicit_collection, key_name, &text);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if &item_code == b"gnre" {
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                if &sub_code == b"data" {
+                    if let Some(genre) = decode_ilst_gnre(&item_body[ss..se]) {
+                        apply_named_mp4_tag(out, explicit_collection, "genre", &genre);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut texts = Vec::new();
+        for (sub_code, (ss, se)) in boxes(item_body) {
+            if &sub_code == b"data" {
+                if let Some(text) = decode_ilst_data_text(&item_body[ss..se]) {
+                    texts.push(text);
+                }
+            }
+        }
+        if texts.is_empty() {
+            continue;
+        }
+        match &item_code {
+            b"\xa9nam" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "title", &text);
+                }
+            }
+            b"\xa9gen" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "genre", &text);
+                }
+            }
+            b"\xa9grp" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "grouping", &text);
+                }
+            }
+            b"\xa9alb" | b"soal" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "album", &text);
+                }
+            }
+            b"tvsh" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "show", &text);
+                }
+            }
+            b"\xa9day" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "date", &text);
+                }
+            }
+            b"\xa9ART" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "artist", &text);
+                }
+            }
+            b"aART" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "album_artist", &text);
+                }
+            }
+            b"\xa9wrt" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "writer", &text);
+                }
+            }
+            b"\xa9dir" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "director", &text);
+                }
+            }
+            b"\xa9prf" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "performer", &text);
+                }
+            }
+            b"\xa9aut" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "author", &text);
+                }
+            }
+            b"\xa9con" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "conductor", &text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read descriptive metadata (`title`, `genre`, `collection`, `year`, `people`,
+/// and raw tags) from an MP4/M4V/M4A/MOV container without expanding sample tables.
+pub fn read_mp4_metadata(path: &Path) -> R<Mp4Metadata> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let Some((moov_start, moov_end)) = find_child_box_range(&mut file, 0, file_len, b"moov")?
+    else {
+        return Err("Not an MP4 file".into());
+    };
+    let mut meta_out = Mp4Metadata::default();
+    let mut explicit_collection = false;
+
+    // 1. Standard ISO BMFF / iTunes / FFmpeg location: moov -> udta -> meta -> ilst
+    if let Some((udta_start, udta_end)) =
+        find_child_box_range(&mut file, moov_start, moov_end, b"udta")?
+    {
+        if let Some((meta_start, meta_end)) =
+            find_child_box_range(&mut file, udta_start, udta_end, b"meta")?
+        {
+            let payload = read_box_payload_vec(&mut file, meta_start, meta_end)?;
+            parse_meta_box_into(&payload, &mut meta_out, &mut explicit_collection);
+        }
+    }
+
+    // 2. QuickTime / ISO BMFF direct movie metadata: moov -> meta -> keys/ilst
+    if let Some((meta_start, meta_end)) =
+        find_child_box_range(&mut file, moov_start, moov_end, b"meta")?
+    {
+        let payload = read_box_payload_vec(&mut file, meta_start, meta_end)?;
+        parse_meta_box_into(&payload, &mut meta_out, &mut explicit_collection);
+    }
+
+    Ok(meta_out)
+}
+
+fn read_box_payload_vec(file: &mut File, start: u64, end: u64) -> R<Vec<u8>> {
+    let len = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| "MP4 metadata box exceeds address space".to_string())?;
+    let mut buf = vec![0u8; len];
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Cannot seek MP4 metadata payload: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("Cannot read MP4 metadata payload: {e}"))?;
+    Ok(buf)
 }
 
 /// Read the header of one ISO BMFF box starting at `pos` within `[pos, limit)`.
@@ -3336,9 +3956,29 @@ fn inspect_single_track_streaming(
         return Ok(None);
     };
     let mdhd = read_small_box(file, mdhd_start, mdhd_end, 64)?;
-    let timescale = match mdhd.first().copied() {
-        Some(1) if mdhd.len() >= 24 => u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
-        Some(_) if mdhd.len() >= 16 => u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+    let (timescale, mdhd_duration, language) = match mdhd.first().copied() {
+        Some(1) if mdhd.len() >= 34 => (
+            u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
+            u64::from_be_bytes([
+                mdhd[24], mdhd[25], mdhd[26], mdhd[27], mdhd[28], mdhd[29], mdhd[30], mdhd[31],
+            ]),
+            unpack_iso639_2(u16::from_be_bytes([mdhd[32], mdhd[33]])),
+        ),
+        Some(1) if mdhd.len() >= 24 => (
+            u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
+            0,
+            [0, 0, 0],
+        ),
+        Some(_) if mdhd.len() >= 22 => (
+            u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+            u64::from(u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]])),
+            unpack_iso639_2(u16::from_be_bytes([mdhd[20], mdhd[21]])),
+        ),
+        Some(_) if mdhd.len() >= 16 => (
+            u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+            0,
+            [0, 0, 0],
+        ),
         _ => return Ok(None),
     };
 
@@ -3477,9 +4117,16 @@ fn inspect_single_track_streaming(
         }
     }
 
+    let duration_ticks = if duration_ticks > 0 {
+        duration_ticks
+    } else {
+        mdhd_duration
+    };
+
     Ok(Some(Mp4TrackSummary {
         handler,
         codec,
+        language,
         width,
         height,
         timescale,
@@ -3511,7 +4158,7 @@ pub fn tracks_from_header_budgeted(moov: &[u8], yolo: bool) -> R<BudgetedMp4Trac
     });
     let mut tracks = Vec::new();
     let mut leases = Vec::new();
-    for (code, (start, end)) in boxes(moov) {
+    for (code, (start, end)) in iter_boxes(moov) {
         if &code != b"trak" {
             continue;
         }
@@ -3562,6 +4209,37 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     Ok(read_tracks_budgeted(path, true)?.tracks)
 }
 
+/// Read the movie timescale (`mvhd`) and each track's raw `(media_start, delay)`
+/// from its `edts`/`elst` box (in track ticks and movie ticks respectively),
+/// matching the exact track order returned by [`read_tracks`].
+pub fn read_track_edits(path: &Path) -> R<(u64, Vec<(u64, u64)>)> {
+    let moov_data = top_level_box(path, b"moov")?;
+    let moov = moov_data.as_slice();
+    let movie_clock = find_box(moov, b"mvhd")
+        .and_then(|header| {
+            let at = if *header.first()? == 1 { 20 } else { 12 };
+            Some(u64::from(u32::from_be_bytes(
+                header.get(at..at + 4)?.try_into().ok()?,
+            )))
+        })
+        .filter(|&n| n > 0)
+        .ok_or("Missing movie timescale")?;
+    let mut edits = Vec::new();
+    for (code, (start, end)) in boxes(moov) {
+        if &code != b"trak" {
+            continue;
+        }
+        let trak = &moov[start..end];
+        if read_track_budgeted(trak, true)?.is_some() {
+            edits.push(edit_start(trak).unwrap_or((0, 0)));
+        }
+    }
+    if edits.is_empty() {
+        return Err("The MP4 file has no tracks".into());
+    }
+    Ok((movie_clock, edits))
+}
+
 fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {
     let list = find_box(find_box(trak, b"edts")?, b"elst")?;
     let count = u32::from_be_bytes(list.get(4..8)?.try_into().ok()?) as usize;
@@ -3592,21 +4270,132 @@ pub fn is_generic_mp4_handler_name(s: &str) -> bool {
         || lower.ends_with("media video")
 }
 
-fn decode_hdlr_track_name(trak: &[u8], hdlr: &[u8]) -> String {
+fn visit_cleaned_utf8_chars(raw: &[u8], mut visit: impl FnMut(char)) {
+    let mut trimmed_nul = raw;
+    while let Some((&0, rest)) = trimmed_nul.split_last() {
+        trimmed_nul = rest;
+    }
+    for chunk in trimmed_nul.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if !ch.is_control() {
+                visit(ch);
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            visit(char::REPLACEMENT_CHARACTER);
+        }
+    }
+}
+
+fn push_tail_char(tail: &mut [char; 11], len: &mut usize, ch: char) {
+    if *len < tail.len() {
+        tail[*len] = ch;
+        *len += 1;
+    } else {
+        tail.copy_within(1.., 0);
+        tail[tail.len() - 1] = ch;
+    }
+}
+
+fn tail_ends_with_ascii_ci(tail: &[char], suffix: &str) -> bool {
+    let suffix_len = suffix.len();
+    if tail.len() < suffix_len {
+        return false;
+    }
+    tail[tail.len() - suffix_len..]
+        .iter()
+        .zip(suffix.bytes())
+        .all(|(&ch, b)| ch.is_ascii() && (ch as u8).to_ascii_lowercase() == b)
+}
+
+/// Measure and validate a cleaned, trimmed track name slice without heap
+/// allocation, then reserve its exact UTF-8 byte length against the R16 budget
+/// BEFORE allocating and copying it into an owned `String`.
+fn decode_clean_trimmed_slice_budgeted(
+    raw: &[u8],
+    yolo: bool,
+) -> R<Option<(String, BudgetLease)>> {
+    let mut started = false;
+    let mut total_bytes = 0usize;
+    let mut trimmed_bytes = 0usize;
+    let mut tail = ['\0'; 11];
+    let mut tail_len = 0usize;
+    let mut saved_tail = ['\0'; 11];
+    let mut saved_tail_len = 0usize;
+
+    visit_cleaned_utf8_chars(raw, |ch| {
+        if !started {
+            if ch.is_whitespace() {
+                return;
+            }
+            started = true;
+        }
+        total_bytes = total_bytes.saturating_add(ch.len_utf8());
+        push_tail_char(&mut tail, &mut tail_len, ch);
+        if !ch.is_whitespace() {
+            trimmed_bytes = total_bytes;
+            saved_tail = tail;
+            saved_tail_len = tail_len;
+        }
+    });
+
+    if trimmed_bytes == 0 {
+        return Ok(None);
+    }
+    let trimmed_tail = &saved_tail[..saved_tail_len];
+    if tail_ends_with_ascii_ci(trimmed_tail, "handler")
+        || tail_ends_with_ascii_ci(trimmed_tail, "media audio")
+        || tail_ends_with_ascii_ci(trimmed_tail, "media video")
+    {
+        return Ok(None);
+    }
+
+    let mut buf = AccountedVec::try_with_exact_capacity(
+        trimmed_bytes,
+        "mp4_reader:track_name",
+        "MP4 track name",
+        yolo,
+    )?;
+    let mut copy_started = false;
+    let mut copy_err: Option<String> = None;
+    visit_cleaned_utf8_chars(raw, |ch| {
+        if copy_err.is_some() || buf.len() >= trimmed_bytes {
+            return;
+        }
+        if !copy_started {
+            if ch.is_whitespace() {
+                return;
+            }
+            copy_started = true;
+        }
+        let mut utf8 = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut utf8);
+        if let Err(err) = buf.extend_from_slice(encoded.as_bytes()) {
+            copy_err = Some(err);
+        }
+    });
+    if let Some(err) = copy_err {
+        return Err(err);
+    }
+    let (bytes, lease) = buf.into_parts();
+    let owned = String::from_utf8(bytes)
+        .map_err(|_| "MP4 track name is not valid UTF-8".to_owned())?;
+    Ok(Some((owned, lease)))
+}
+
+fn decode_hdlr_track_name_budgeted(
+    trak: &[u8],
+    hdlr: &[u8],
+    yolo: bool,
+) -> R<(String, BudgetLease)> {
     if let Some(raw_udta_name) = find_box(trak, b"udta").and_then(|u| find_box(u, b"name")) {
-        let s: String = String::from_utf8_lossy(raw_udta_name)
-            .trim_end_matches('\0')
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let trimmed = s.trim();
-        if !trimmed.is_empty() && !is_generic_mp4_handler_name(trimmed) {
-            return trimmed.to_owned();
+        if let Some(decoded) = decode_clean_trimmed_slice_budgeted(raw_udta_name, yolo)? {
+            return Ok(decoded);
         }
     }
     let raw = hdlr.get(24..).unwrap_or_default();
     if raw.is_empty() {
-        return String::new();
+        return Ok((String::new(), BudgetLease::empty()));
     }
     // QuickTime `.mov` stores `hdlr` component name as a 1-byte length-prefixed
     // Pascal string (optionally followed by a trailing NUL), whereas ISO BMFF
@@ -3621,17 +4410,65 @@ fn decode_hdlr_track_name(trak: &[u8], hdlr: &[u8]) -> String {
     } else {
         raw
     };
-    let cleaned: String = String::from_utf8_lossy(slice)
-        .trim_end_matches('\0')
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let trimmed = cleaned.trim();
-    if is_generic_mp4_handler_name(trimmed) {
-        String::new()
-    } else {
-        trimmed.to_owned()
+    Ok(decode_clean_trimmed_slice_budgeted(slice, yolo)?
+        .unwrap_or_else(|| (String::new(), BudgetLease::empty())))
+}
+
+fn copy_slice_budgeted(
+    slice: &[u8],
+    scope: &'static str,
+    what: &str,
+    yolo: bool,
+) -> R<(Vec<u8>, BudgetLease)> {
+    if slice.is_empty() {
+        return Ok((Vec::new(), BudgetLease::empty()));
     }
+    let mut buf = AccountedVec::try_with_exact_capacity(slice.len(), scope, what, yolo)?;
+    buf.extend_from_slice(slice)?;
+    Ok(buf.into_parts())
+}
+
+fn copy_codec_string_budgeted(
+    code: [u8; 4],
+    override_str: Option<&'static str>,
+    yolo: bool,
+) -> R<(String, BudgetLease)> {
+    if let Some(s) = override_str {
+        let (bytes, lease) = copy_slice_budgeted(
+            s.as_bytes(),
+            "mp4_reader:track_codec",
+            "MP4 track codec",
+            yolo,
+        )?;
+        let owned = String::from_utf8(bytes)
+            .map_err(|_| "MP4 track codec is not valid UTF-8".to_owned())?;
+        return Ok((owned, lease));
+    }
+    let mut exact_len = 0usize;
+    for chunk in code.utf8_chunks() {
+        exact_len = exact_len.saturating_add(chunk.valid().len());
+        if !chunk.invalid().is_empty() {
+            exact_len = exact_len.saturating_add(char::REPLACEMENT_CHARACTER.len_utf8());
+        }
+    }
+    let mut buf = AccountedVec::try_with_exact_capacity(
+        exact_len,
+        "mp4_reader:track_codec",
+        "MP4 track codec",
+        yolo,
+    )?;
+    for chunk in code.utf8_chunks() {
+        buf.extend_from_slice(chunk.valid().as_bytes())?;
+        if !chunk.invalid().is_empty() {
+            let mut utf8 = [0u8; 4];
+            let encoded = char::REPLACEMENT_CHARACTER.encode_utf8(&mut utf8);
+            buf.extend_from_slice(encoded.as_bytes())?;
+        }
+    }
+    let (bytes, lease) = buf.into_parts();
+    let owned = String::from_utf8(bytes)
+        .map_err(|_| "MP4 track codec is not valid UTF-8".to_owned())?;
+    Ok((owned, lease))
 }
 
 fn unpack_mdhd_language(packed: u16) -> [u8; 3] {
@@ -3733,7 +4570,6 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         return Ok(None);
     };
     handler.copy_from_slice(handler_bytes);
-    let name = decode_hdlr_track_name(trak, hdlr);
     let Some(mdhd) = find_box(mdia, b"mdhd") else {
         return Ok(None);
     };
@@ -3797,45 +4633,75 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     let Some(stsd) = find_box(stbl, b"stsd") else {
         return Ok(None);
     };
-    let Some((
-        codec,
-        width,
-        height,
-        avcc_record,
-        field_order,
-        color_nclx,
-        color_description,
-        audio_specific_config,
-        audio_specific_config_raw,
-        alac_cookie,
-        pcm_frame_bytes,
-        pcm,
-        is_ac3,
-        channels,
-        sample_rate,
-    )) = read_stsd(stsd, &handler == b"vide")
-    else {
+    let Some(parsed) = parse_stsd(stsd, &handler == b"vide") else {
         return Ok(None);
     };
     // The byte order belongs to the sound sample entry, so it is read from
     // the format description rather than from a second scan of the boxes.
-    let pcm_little_endian = pcm.is_some_and(|fmt| fmt.order == PcmOrder::Little);
+    let pcm_little_endian = parsed.pcm.is_some_and(|fmt| fmt.order == PcmOrder::Little);
     // ISO BMFF / QuickTime stsd AudioSampleEntry v0/v1 stores sample rate as
     // 16.16 fixed-point, which wraps modulo 65536 above 65535 Hz; mdhd.timescale
     // holds the exact 32-bit sample rate in those cases.
     let sample_rate = if &handler == b"soun"
         && timescale > u32::from(u16::MAX)
-        && (sample_rate == 0 || sample_rate == (timescale & 0xFFFF))
+        && (parsed.sample_rate == 0 || parsed.sample_rate == (timescale & 0xFFFF))
     {
         timescale
     } else {
-        sample_rate
+        parsed.sample_rate
     };
+    let width = parsed.width;
+    let height = parsed.height;
+    let field_order = parsed.field_order;
+    let color_nclx = parsed.color_nclx;
+    let color_description = parsed.color_description;
+    let audio_specific_config = parsed.audio_specific_config;
+    let pcm_frame_bytes = parsed.pcm_frame_bytes;
+    let pcm = parsed.pcm;
+    let is_ac3 = parsed.is_ac3;
+    let channels = parsed.channels;
 
-    let config_bytes = (avcc_record.capacity()
-        + audio_specific_config_raw.capacity()
-        + alac_cookie.capacity()) as u64;
-    let config_lease = BudgetLease::reserve("mp4_reader:track_config", config_bytes, yolo)?;
+    // Reserve R16 memory budget BEFORE allocating/copying any variable-sized
+    // MP4 track metadata (track name, codec label, codec configuration boxes,
+    // AudioSpecificConfig, and ALAC cookie) while `moov` is still resident.
+    let (name, name_lease) = decode_hdlr_track_name_budgeted(trak, hdlr, yolo)?;
+    let (codec, codec_lease) =
+        copy_codec_string_budgeted(parsed.codec_code, parsed.codec_override, yolo)?;
+    let (avcc_record, avcc_lease) = match parsed.avcc {
+        AvccSlice::Empty => (Vec::new(), BudgetLease::empty()),
+        AvccSlice::Raw(slice) => copy_slice_budgeted(
+            slice,
+            "mp4_reader:track_config",
+            "MP4 track codec config",
+            yolo,
+        )?,
+        AvccSlice::FlacBlocks(blocks) => {
+            let total = 4usize
+                .checked_add(blocks.len())
+                .ok_or("MP4 FLAC metadata size overflows address space")?;
+            let mut buf = AccountedVec::try_with_exact_capacity(
+                total,
+                "mp4_reader:track_config",
+                "MP4 FLAC codec config",
+                yolo,
+            )?;
+            buf.extend_from_slice(b"fLaC")?;
+            buf.extend_from_slice(blocks)?;
+            buf.into_parts()
+        }
+    };
+    let (audio_specific_config_raw, asc_lease) = copy_slice_budgeted(
+        parsed.audio_specific_config_raw,
+        "mp4_reader:track_config",
+        "MP4 audio specific config",
+        yolo,
+    )?;
+    let (alac_cookie, alac_lease) = copy_slice_budgeted(
+        parsed.alac_cookie,
+        "mp4_reader:track_config",
+        "MP4 ALAC cookie",
+        yolo,
+    )?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -4085,7 +4951,11 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     Ok(Some((
         track,
         vec![
-            config_lease,
+            name_lease,
+            codec_lease,
+            avcc_lease,
+            asc_lease,
+            alac_lease,
             durations_lease,
             sizes_lease,
             offsets_lease,
@@ -4137,41 +5007,50 @@ fn sample_offsets_budgeted(
     Ok(offsets)
 }
 
-/// Read the sample description of a track.
-type StsdInfo = (
-    String,
-    u32,
-    u32,
-    Vec<u8>,
-    Option<(u8, u8)>,
-    Option<(u16, u16, u16, bool)>,
-    Option<(u16, u16, u16, Option<bool>)>,
-    [u8; 2],
-    Vec<u8>,
-    Vec<u8>,
-    u32,
-    Option<PcmFormat>,
-    bool,
-    u16,
-    u32,
-);
+/// Borrowed codec configuration payload inside an `stsd` sample entry.
+enum AvccSlice<'a> {
+    Empty,
+    Raw(&'a [u8]),
+    FlacBlocks(&'a [u8]),
+}
 
-fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
-    let entry = boxes(stsd.get(8..)?).into_iter().next()?;
-    let (code, (start, end)) = entry;
+/// Zero-allocation parsed view of an `stsd` sample entry, borrowing all
+/// variable-sized configuration slices directly from the live `moov` buffer so
+/// callers can reserve R16 memory budget BEFORE copying any metadata bytes.
+struct ParsedStsd<'a> {
+    codec_code: [u8; 4],
+    codec_override: Option<&'static str>,
+    width: u32,
+    height: u32,
+    avcc: AvccSlice<'a>,
+    field_order: Option<(u8, u8)>,
+    color_nclx: Option<(u16, u16, u16, bool)>,
+    color_description: Option<(u16, u16, u16, Option<bool>)>,
+    audio_specific_config: [u8; 2],
+    audio_specific_config_raw: &'a [u8],
+    alac_cookie: &'a [u8],
+    pcm_frame_bytes: u32,
+    pcm: Option<PcmFormat>,
+    is_ac3: bool,
+    channels: u16,
+    sample_rate: u32,
+}
+
+fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
+    let (code, (start, end)) = iter_boxes(stsd.get(8..)?).next()?;
     // The entry sits behind the version, the flags and the entry count, so
     // its own range is offset by those eight bytes.
     let body = stsd.get(8 + start..8 + end)?;
-    let mut codec = String::from_utf8_lossy(&code).into_owned();
+    let mut codec_override: Option<&'static str> = None;
     let mut width = 0u32;
     let mut height = 0u32;
-    let mut avcc_record = Vec::new();
+    let mut avcc = AvccSlice::Empty;
     let mut field_order = None;
     let mut color_nclx = None;
     let mut color_description = None;
     let mut audio_specific_config = [0u8; 2];
-    let mut audio_specific_config_raw = Vec::new();
-    let mut alac_cookie = Vec::new();
+    let mut audio_specific_config_raw: &'a [u8] = &[];
+    let mut alac_cookie: &'a [u8] = &[];
     let mut pcm = None;
     let mut pcm_frame_bytes = 0u32;
     let mut is_ac3 = false;
@@ -4225,11 +5104,13 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         };
         if let Some(cfg_tag) = config_box {
             if let Some(config) = find_child_box(body, 78, cfg_tag) {
-                avcc_record = config.to_vec();
+                avcc = AvccSlice::Raw(config);
             }
         }
         if &code == b"FFV1" {
-            avcc_record = find_child_box(body, 78, b"glbl").unwrap_or_default().to_vec();
+            if let Some(glbl) = find_child_box(body, 78, b"glbl") {
+                avcc = AvccSlice::Raw(glbl);
+            }
         }
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
@@ -4262,6 +5143,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"sowt"
             | b"twos"
             | b"fl32"
+            | b"fl64"
             | b"in24"
             | b"in32"
     ) {
@@ -4295,8 +5177,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         pcm = PcmFormat::from_entry(&code, &body[child_offset..]);
         if let Some(fmt) = pcm {
             pcm_frame_bytes = u32::from(fmt.depth.bits() / 8) * u32::from(channels);
-        } else if matches!(&code, b"lpcm" | b"fl32" | b"in32") && pcm_frame_bytes == 0 {
+        } else if matches!(&code, b"lpcm" | b"fl32" | b"fl64" | b"in32") && pcm_frame_bytes == 0 {
             let bps = match &code {
+                b"fl64" => 8,
                 b"in32" | b"fl32" => 4,
                 _ => u32::from(sample_bits.max(16) / 8),
             };
@@ -4307,11 +5190,10 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
                 .or_else(|| find_child_box(body, 28, b"dfLa"));
             if let Some(raw) = found {
                 let blocks = if raw.len() > 4 { &raw[4..] } else { raw };
-                avcc_record = Vec::with_capacity(4 + blocks.len());
-                avcc_record.extend_from_slice(b"fLaC");
-                avcc_record.extend_from_slice(blocks);
+                avcc = AvccSlice::FlacBlocks(blocks);
                 if blocks.len() >= 22 {
-                    let sr_ch_bps = u32::from_be_bytes([blocks[14], blocks[15], blocks[16], blocks[17]]);
+                    let sr_ch_bps =
+                        u32::from_be_bytes([blocks[14], blocks[15], blocks[16], blocks[17]]);
                     let flac_sr = sr_ch_bps >> 12;
                     let flac_ch = ((sr_ch_bps >> 9) & 0x7) + 1;
                     if flac_sr > 0 {
@@ -4331,7 +5213,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
                 .or_else(|| find_child_box(body, 28, b"alac"));
             if let Some(raw) = found {
                 let cookie = if raw.len() >= 28 { &raw[4..28] } else { raw };
-                alac_cookie = cookie.to_vec();
+                alac_cookie = cookie;
                 if cookie.len() >= 24 {
                     channels = u16::from(cookie[9]);
                     let rate = u32::from_be_bytes([cookie[20], cookie[21], cookie[22], cookie[23]]);
@@ -4350,10 +5232,11 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             if let Some(esds) = esds {
                 if let Some(oti) = find_esds_object_type(esds) {
                     if matches!(oti, 0x69 | 0x6B) {
-                        codec = ".mp2".into();
+                        codec_override = Some(".mp2");
                     }
                 }
-                if let Some((asc, asc_raw, asc_rate, asc_channels)) = parse_esds_audio_config(esds) {
+                if let Some((asc, asc_raw, asc_rate, asc_channels)) = parse_esds_audio_config(esds)
+                {
                     audio_specific_config = asc;
                     audio_specific_config_raw = asc_raw;
                     if asc_rate > 0 {
@@ -4370,7 +5253,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             // Preserve the 64-byte VobSub YUV CLUT from DecSpecificInfoTag (0x05).
             if let Some(pos) = esds.windows(2).position(|w| w == [0x05, 64]) {
                 if pos + 2 + 64 <= esds.len() {
-                    audio_specific_config_raw = esds[pos + 2..pos + 2 + 64].to_vec();
+                    audio_specific_config_raw = &esds[pos + 2..pos + 2 + 64];
                 }
             }
         }
@@ -4382,11 +5265,12 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
     }
-    Some((
-        codec,
+    Some(ParsedStsd {
+        codec_code: code,
+        codec_override,
         width,
         height,
-        avcc_record,
+        avcc,
         field_order,
         color_nclx,
         color_description,
@@ -4398,7 +5282,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         is_ac3,
         channels,
         sample_rate,
-    ))
+    })
 }
 
 /// Read a descriptor's expandable length within its enclosing descriptor.
@@ -4474,7 +5358,7 @@ fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
     parse_esds_audio_config(esds).map(|(asc, _, _, _)| asc)
 }
 
-fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], Vec<u8>, u32, u16)> {
+fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], &[u8], u32, u16)> {
     const AAC_RATES: [u32; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
@@ -4530,7 +5414,7 @@ fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], Vec<u8>, u32, u16)> 
         // Preserve the true AudioSpecificConfig object type (never rewrite SBR AOT 5 or PS AOT 29 to AAC-LC).
         raw_asc
     };
-    Some((asc, dsi.to_vec(), rate, channels))
+    Some((asc, dsi, rate, channels))
 }
 
 /// Blank ancillary padding in leading AAC fill elements without shifting any
@@ -4618,6 +5502,9 @@ pub fn read_sample_into(
     Ok(())
 }
 
+#[path = "sample_edits.rs"]
+pub mod sample_edits;
+
 /// Read one sample of a track out of an open file.
 pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
     let mut buffer = Vec::new();
@@ -4681,6 +5568,30 @@ mod tests {
             format.encode(&samples, &mut encoded);
             assert_eq!(encoded, bytes);
         }
+
+        let f64_vals = [-0.0f64, 1.25f64, -1.125f64, 0.12345678901234566f64, 1.0e-12f64];
+        let f64_be: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let f64_le: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (children, bytes) in [
+            (Vec::new(), f64_be.as_slice()),
+            (box_wrap(b"enda", &[0, 0]), f64_be.as_slice()),
+            (box_wrap(b"enda", &[0, 1]), f64_le.as_slice()),
+            (
+                box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])),
+                f64_le.as_slice(),
+            ),
+        ] {
+            let format = PcmFormat::from_entry(b"fl64", &children).unwrap();
+            let mut decoded = Vec::new();
+            format.decode_f64(bytes, 1, &mut decoded).unwrap();
+            assert_eq!(decoded.len(), f64_vals.len());
+            for (got, want) in decoded.iter().zip(&f64_vals) {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+            let mut encoded = vec![];
+            format.encode_f64(&decoded, &mut encoded);
+            assert_eq!(encoded, bytes);
+        }
     }
 
     #[test]
@@ -4726,19 +5637,19 @@ mod tests {
         let sbr_esds = wrap_dsi(&[0x2b, 0x92, 0x08, 0x00]);
         let (asc, raw, _, _) = parse_esds_audio_config(&sbr_esds).expect("parse AOT 5");
         assert_eq!(asc[0] >> 3, 5);
-        assert_eq!(raw, vec![0x2b, 0x92, 0x08, 0x00]);
+        assert_eq!(raw, &[0x2b, 0x92, 0x08, 0x00]);
 
         // AOT 29 (PS) must NOT be rewritten to AOT 2.
         let ps_esds = wrap_dsi(&[0xeb, 0x8a, 0x08, 0x00]);
         let (asc, raw, _, _) = parse_esds_audio_config(&ps_esds).expect("parse AOT 29");
         assert_eq!(asc[0] >> 3, 29);
-        assert_eq!(raw, vec![0xeb, 0x8a, 0x08, 0x00]);
+        assert_eq!(raw, &[0xeb, 0x8a, 0x08, 0x00]);
 
         // Explicit backward-compatible SBR extension bytes must be retained verbatim.
         let bc_esds = wrap_dsi(&[0x13, 0x90, 0x56, 0xe5, 0xa0]);
         let (asc, raw, _, _) = parse_esds_audio_config(&bc_esds).expect("parse backcompat");
         assert_eq!(asc, [0x13, 0x90]);
-        assert_eq!(raw, vec![0x13, 0x90, 0x56, 0xe5, 0xa0]);
+        assert_eq!(raw, &[0x13, 0x90, 0x56, 0xe5, 0xa0]);
     }
 
     #[test]
@@ -4763,6 +5674,7 @@ mod tests {
 
     #[test]
     fn a_written_file_is_faststart_and_carries_no_provenance() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("faststart");
         let target = dir.join("out.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -4838,6 +5750,7 @@ mod tests {
 
     #[test]
     fn the_scratch_file_does_not_survive_the_write() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("scratch");
         let target = dir.join("out.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -4867,6 +5780,7 @@ mod tests {
 
     #[test]
     fn a_reordered_track_records_when_each_picture_is_shown() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("ctts");
         let target = dir.join("out.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -4929,6 +5843,7 @@ mod tests {
 
     #[test]
     fn a_track_that_is_not_reordered_carries_no_composition_offset_box() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("no-ctts");
         let target = dir.join("out.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -4962,6 +5877,7 @@ mod tests {
 
     #[test]
     fn declared_audio_order_is_the_delivered_default_order() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("audio-order");
         let target = dir.join("out.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -5007,6 +5923,7 @@ mod tests {
 
     #[test]
     fn set_mp4_title_updates_faststart_and_trailing_moov_losslessly_and_strips_provenance() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("set-title");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let (w, h) = (64usize, 48usize);
@@ -5097,6 +6014,7 @@ mod tests {
 
     #[test]
     fn mp4_writer_create_with_file_writes_directly_without_reopening_target() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = crate::media_pipeline::scratch_dir("mp4-exclusive", "direct");
         let target = dir.join("exclusive.mp4");
         let file = OpenOptions::new()
@@ -5141,6 +6059,7 @@ mod tests {
 
     #[test]
     fn mov_extension_writes_quicktime_qt_major_brand() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("mov-qt-brand");
         let mov_target = dir.join("clip.mov");
         let mp4_target = dir.join("clip.mp4");
@@ -5168,6 +6087,7 @@ mod tests {
 
     #[test]
     fn audio_lead_writes_elst_empty_edit_and_keeps_stts_uniform() {
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = scratch_dir("audio-lead-elst");
         let target = dir.join("lead.mp4");
         let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -5206,6 +6126,196 @@ mod tests {
             "every AC-3 sample must keep exact 1536-tick duration in stts"
         );
         assert_eq!(audio.duration_ticks, 10 * 1536);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tracks_budgeted_reserves_codec_config_and_track_name_before_copy_and_retains_leases() {
+        use disc_library::memory_budget::{
+            enter_local_config, shared_budget_test_lock, shared_ledger, shared_status,
+            BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        let _budget_lock = shared_budget_test_lock();
+        let dir = scratch_dir("mp4-metadata-pre-reserve");
+        let target = dir.join("large_metadata.mp4");
+
+        // Build a real MP4 container carrying a 256 KiB avcC codec config and
+        // a 128 KiB non-generic audio track name.
+        let large_avcc: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let long_name = format!("  Director Commentary {}  ", "A".repeat(128 * 1024));
+        let expected_name = long_name.trim().to_owned();
+
+        let mut writer =
+            Mp4Writer::create(&target, 64, 48, 25, &MediaTags::default(), &[]).expect("writer");
+        writer.set_video_codec(*b"avc1", *b"avcC", large_avcc.clone());
+        writer.write_video_sample(&[0x00, 0x00, 0x00, 0x02, 0x65, 0x88], true).unwrap();
+        let audio_idx = writer.add_audio(AudioTrackSpec::ac3(&long_name, *b"eng", 48_000, 2));
+        writer.set_audio_frame_samples(audio_idx, 1536);
+        let ac3_stream = crate::media_pipeline::ac3::generate_ac3_stream(
+            2,
+            crate::media_pipeline::ac3::Ac3Role::Main,
+        );
+        let split = crate::media_pipeline::ac3::split_syncframes(&ac3_stream);
+        for frame in &split.frames {
+            writer.write_audio_sample(audio_idx, frame).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let moov = top_level_box(&target, b"moov").expect("read raw moov");
+        let moov_len = moov.len() as u64;
+        let avcc_len = large_avcc.len() as u64;
+        let name_len = expected_name.len() as u64;
+
+        let mp4_ledger_bytes = |prefix: &str| -> u64 {
+            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger
+                .resident_modules()
+                .into_iter()
+                .filter(|m| m.name.starts_with(prefix))
+                .map(|m| m.system_bytes)
+                .sum()
+        };
+
+        let baseline = shared_status().resident_system;
+
+        // 1. While `moov` is still resident during `read_tracks_budgeted`, a
+        //    Standard ceiling that fits `moov` + half of `avcC` must refuse
+        //    BEFORE copying `avcC`, naming `mp4_reader:track_config` and
+        //    leaving zero lingering reservations.
+        {
+            let _tight = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len / 2),
+                reserve: Some(0),
+            });
+            let err = read_tracks_budgeted(&target, false)
+                .err()
+                .expect("tight ceiling while moov is live must refuse before copying avcC");
+            assert!(
+                err.contains("mp4_reader:track_config"),
+                "refusal must occur at track_config pre-reservation: {err}"
+            );
+            assert_eq!(
+                mp4_ledger_bytes("mp4_reader:"),
+                0,
+                "refused read_tracks_budgeted must leave zero mp4_reader reservations"
+            );
+        }
+
+        // 2. Direct header parsing (`tracks_from_header_budgeted`) with a
+        //    ceiling that fits `avcC` + video tables + half of `name_len` must
+        //    refuse BEFORE copying the large audio track name at
+        //    `mp4_reader:track_name`, releasing all prior video track leases.
+        {
+            let _tight_name = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + avcc_len + name_len / 2),
+                reserve: Some(0),
+            });
+            let err = tracks_from_header_budgeted(&moov, false)
+                .err()
+                .expect("tight ceiling must refuse before copying large track name");
+            assert!(
+                err.contains("mp4_reader:track_name"),
+                "refusal must occur at track_name pre-reservation: {err}"
+            );
+            assert_eq!(
+                mp4_ledger_bytes("mp4_reader:"),
+                0,
+                "refused tracks_from_header_budgeted must leave zero mp4_reader reservations"
+            );
+        }
+
+        // 3. A ceiling that fits `moov` + track config + track name + tables
+        //    succeeds, retains both `track_config` and `track_name` leases for
+        //    the lifetime of `BudgetedMp4Tracks`, and releases everything on drop.
+        {
+            let _fit = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len + name_len + 64 * 1024),
+                reserve: Some(0),
+            });
+            let budgeted =
+                read_tracks_budgeted(&target, false).expect("sufficient ceiling succeeds");
+            assert_eq!(budgeted.tracks.len(), 2);
+            let video = budgeted.tracks.iter().find(|t| t.is_video()).unwrap();
+            let audio = budgeted.tracks.iter().find(|t| t.is_audio()).unwrap();
+            assert_eq!(video.avcc_record, large_avcc);
+            assert_eq!(audio.name, expected_name);
+            assert_eq!(
+                mp4_ledger_bytes("mp4_reader:moov:"),
+                0,
+                "raw moov lease must drop before read_tracks_budgeted returns"
+            );
+            assert!(
+                mp4_ledger_bytes("mp4_reader:track_config:") >= avcc_len,
+                "track_config lease must cover live avcc_record bytes"
+            );
+            assert!(
+                mp4_ledger_bytes("mp4_reader:track_name:") >= name_len,
+                "track_name lease must cover live decoded track name bytes"
+            );
+            assert!(
+                budgeted.reserved_bytes() >= avcc_len + name_len,
+                "BudgetedMp4Tracks::reserved_bytes must include config and track name leases"
+            );
+            drop(budgeted);
+            assert_eq!(
+                mp4_ledger_bytes("mp4_reader:"),
+                0,
+                "dropping BudgetedMp4Tracks must release all track metadata leases"
+            );
+        }
+
+        // 4. Generic handler names and control characters / whitespace in
+        //    `udta/name` preserve exact semantics without charging leases when
+        //    discarded.
+        {
+            let udta_box = box_wrap(
+                b"udta",
+                &box_wrap(b"name", b"  \x01Custom \x07Track\0\0  "),
+            );
+            let hdlr_generic = full_box(
+                b"hdlr",
+                0,
+                0,
+                &[&[0u8; 4], b"soun".as_slice(), &[0u8; 12], b"Sound Media Handler\0"].concat(),
+            );
+            let (decoded, lease) =
+                decode_hdlr_track_name_budgeted(&udta_box, &hdlr_generic[8..], false)
+                    .expect("udta/name decodes cleanly");
+            assert_eq!(decoded, "Custom Track");
+            assert!(lease.reserved_bytes() >= decoded.len() as u64);
+            drop(lease);
+
+            let (generic, generic_lease) =
+                decode_hdlr_track_name_budgeted(&[], &hdlr_generic[8..], false)
+                    .expect("generic handler name returns empty");
+            assert!(generic.is_empty());
+            assert_eq!(generic_lease.reserved_bytes(), 0);
+        }
+
+        // 5. YOLO lifts software caps under the same tiny ceiling.
+        {
+            let _tiny_yolo = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + 1024),
+                reserve: Some(0),
+            });
+            let yolo_tracks =
+                read_tracks_budgeted(&target, true).expect("YOLO lifts software ceiling");
+            assert_eq!(yolo_tracks.reserved_bytes(), 0);
+            assert_eq!(
+                yolo_tracks.tracks.iter().find(|t| t.is_video()).unwrap().avcc_record,
+                large_avcc
+            );
+            assert_eq!(
+                yolo_tracks.tracks.iter().find(|t| t.is_audio()).unwrap().name,
+                expected_name
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
