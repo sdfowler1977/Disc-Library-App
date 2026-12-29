@@ -1031,7 +1031,7 @@ impl App {
         let iw = w - 16;
 
         let foot_h = 30;
-        let row_h = 44;
+        let row_h = 70;
         let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
         let pages = tracks.len().div_ceil(visible_rows).max(1);
         self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
@@ -1052,6 +1052,7 @@ impl App {
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
         let labels = self.mcp.studio_audio_labels();
+        let balance_map = self.mcp.studio_audio_balance_snapshot();
 
         for (slot, &(track_id, muted, gain_db)) in tracks
             .iter()
@@ -1077,6 +1078,7 @@ impl App {
                 4 => "Monitoring Bus",
                 _ => "Aux Channel",
             });
+            let bal_cfg = balance_map.get(&track_id).copied().unwrap_or_default();
             let db_label = format!("{:+.1} dB", gain_db);
             c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
             c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
@@ -1102,6 +1104,71 @@ impl App {
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
             self.btn(c, bx + 86, ry + 14, 26, 24, &format!("pro:solo:{track_id}"), "S", if solo { 2 } else { 0 });
+
+            // Per-source balance/pan, pan law, mono downmix, and sync offset strip (>= 24px tall)
+            let cy = ry + 42;
+            let bal_pct = (bal_cfg.balance * 100.0).round() as i32;
+            let bal_lbl = if bal_pct == 0 {
+                "C".to_owned()
+            } else if bal_pct < 0 {
+                format!("L{}", -bal_pct)
+            } else {
+                format!("R{bal_pct}")
+            };
+            let law_lbl = match bal_cfg.pan_law {
+                disc_library::studio_audio_mixer::PanLaw::Balance => "BAL",
+                disc_library::studio_audio_mixer::PanLaw::ConstantPower => "PWR",
+                disc_library::studio_audio_mixer::PanLaw::EqualPowerBalance => "COS",
+            };
+            let sync_lbl = if bal_cfg.sync_offset_ms.abs() < 0.05 {
+                "0ms".to_owned()
+            } else {
+                format!("{:+.0}ms", bal_cfg.sync_offset_ms)
+            };
+            let mut cx = ix;
+            self.btn(c, cx, cy, 24, 24, &format!("pro:bal_l:{track_id}"), "<", 0);
+            cx += 26;
+            self.btn(c, cx, cy, 32, 24, &format!("pro:bal_c:{track_id}"), &bal_lbl, if bal_pct != 0 { 2 } else { 0 });
+            cx += 34;
+            self.btn(c, cx, cy, 24, 24, &format!("pro:bal_r:{track_id}"), ">", 0);
+            cx += 28;
+            self.btn(
+                c,
+                cx,
+                cy,
+                34,
+                24,
+                &format!("pro:pan_law:{track_id}"),
+                law_lbl,
+                if bal_cfg.pan_law != disc_library::studio_audio_mixer::PanLaw::Balance { 2 } else { 0 },
+            );
+            cx += 38;
+            self.btn(
+                c,
+                cx,
+                cy,
+                40,
+                24,
+                &format!("pro:mono:{track_id}"),
+                "MONO",
+                if bal_cfg.mono_downmix { 2 } else { 0 },
+            );
+            cx += 44;
+            let sync_badge_w = (ix + iw - cx - 60).max(38);
+            self.btn(c, cx, cy, 28, 24, &format!("pro:sync_dn:{track_id}"), "-ms", 0);
+            cx += 30;
+            self.btn(
+                c,
+                cx,
+                cy,
+                sync_badge_w,
+                24,
+                &format!("pro:sync_zero:{track_id}"),
+                &sync_lbl,
+                if bal_cfg.sync_offset_ms.abs() >= 0.05 { 2 } else { 0 },
+            );
+            cx += sync_badge_w + 2;
+            self.btn(c, cx, cy, 28, 24, &format!("pro:sync_up:{track_id}"), "+ms", 0);
         }
 
         let fy = y + h - foot_h + 2;
@@ -1754,6 +1821,111 @@ impl App {
                 }));
             }
         }
+        if let Some(track_str) = key.strip_prefix("pro:bal_l:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.balance)
+                    .unwrap_or(0.0);
+                let next = ((cur - 0.1) * 100.0).round() / 100.0;
+                let next = next.clamp(-1.0, 1.0);
+                return Some(self.mcp.studio_audio_balance(track, next, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance {:+.2}.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:bal_r:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.balance)
+                    .unwrap_or(0.0);
+                let next = ((cur + 0.1) * 100.0).round() / 100.0;
+                let next = next.clamp(-1.0, 1.0);
+                return Some(self.mcp.studio_audio_balance(track, next, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance {:+.2}.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:bal_c:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_balance(track, 0.0, None, None).map(|_| {
+                    self.status = format!("Audio track {track} balance centered.");
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:pan_law:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .copied()
+                    .unwrap_or_default();
+                let next_law = match cur.pan_law {
+                    disc_library::studio_audio_mixer::PanLaw::Balance => "constant_power",
+                    disc_library::studio_audio_mixer::PanLaw::ConstantPower => "equal_power_balance",
+                    disc_library::studio_audio_mixer::PanLaw::EqualPowerBalance => "balance",
+                };
+                return Some(
+                    self.mcp
+                        .studio_audio_balance(track, cur.balance, Some(next_law), None)
+                        .map(|_| {
+                            self.status = format!("Audio track {track} pan law: {next_law}.");
+                        }),
+                );
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:mono:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_mono_downmix(track, None, None).map(|v| {
+                    let on = v["mono_downmix"].as_bool().unwrap_or(false);
+                    self.status = format!(
+                        "Audio track {track} mono downmix {}.",
+                        if on { "enabled" } else { "disabled" }
+                    );
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_dn:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.sync_offset_ms)
+                    .unwrap_or(0.0);
+                let next = cur - 10.0;
+                return Some(self.mcp.studio_audio_sync_offset(track, next, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset {:+.0} ms.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_up:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_balance_snapshot()
+                    .get(&track)
+                    .map(|c| c.sync_offset_ms)
+                    .unwrap_or(0.0);
+                let next = cur + 10.0;
+                return Some(self.mcp.studio_audio_sync_offset(track, next, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset {:+.0} ms.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:sync_zero:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_sync_offset(track, 0.0, None).map(|_| {
+                    self.status = format!("Audio track {track} sync offset reset to 0 ms.");
+                }));
+            }
+        }
         match key {
             "pro:studio_mode" => {
                 let next = !self.pro_studio_mode_enabled();
@@ -2152,5 +2324,48 @@ mod pro_workspace_tests {
             devices,
             "Operations tab scene_collections reload must preserve live compute_devices"
         );
+    }
+
+    #[test]
+    fn pro_audio_mixer_dock_wires_balance_pan_law_mono_and_sync_offset_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("pro-mixer-balance-sync-gui");
+        external_settings_set(&[("capture.mode", "professional")]);
+        let mut app = App::new(start(true));
+        app.poll();
+        app.tab = 1;
+        let mut canvas = Canvas::new(1280, 760);
+        app.draw(&mut canvas);
+
+        // Verify the mixer dock controls render and dispatch cleanly into the real Bridge backend.
+        app.action("pro:bal_r:1").unwrap();
+        app.action("pro:bal_r:1").unwrap();
+        app.action("pro:pan_law:1").unwrap();
+        app.action("pro:mono:1").unwrap();
+        app.action("pro:sync_up:1").unwrap();
+        app.action("pro:sync_up:1").unwrap();
+        let snap = app.mcp.studio_audio_balance_snapshot();
+        let t1 = snap.get(&1).expect("track 1 state present");
+        assert!((t1.balance - 0.2).abs() < 1e-6, "balance={}", t1.balance);
+        assert_eq!(
+            t1.pan_law,
+            disc_library::studio_audio_mixer::PanLaw::ConstantPower
+        );
+        assert!(t1.mono_downmix);
+        assert!((t1.sync_offset_ms - 20.0).abs() < 1e-6);
+
+        // Negative sync offset and recenter controls work cleanly.
+        app.action("pro:sync_zero:1").unwrap();
+        app.action("pro:sync_dn:1").unwrap();
+        app.action("pro:bal_c:1").unwrap();
+        app.action("pro:mono:1").unwrap();
+        let snap2 = app.mcp.studio_audio_balance_snapshot();
+        let t1_after = snap2.get(&1).expect("track 1 state present");
+        assert!((t1_after.balance - 0.0).abs() < 1e-6);
+        assert!(!t1_after.mono_downmix);
+        assert!((t1_after.sync_offset_ms - (-10.0)).abs() < 1e-6);
+
+        // Redrawing after runtime mutations stays clean without panics or overflow.
+        app.draw(&mut canvas);
     }
 }
