@@ -382,6 +382,7 @@ fn configure_inner(
         crate::overrides::remove_cli_override("accelerator");
     }
     guard.options = resolved;
+    disc_library::media_pipeline::hw_decode::set_session_accelerator(Some(accelerator));
     guard.configuration_error = None;
     guard.registry = next;
     guard.npu_ms.clear();
@@ -562,6 +563,178 @@ pub fn status() -> Value {
     result
 }
 
+/// The hardware video decoders the operating system offers, the decoder the
+/// product picks for each codec under `requested_policy`, and measured video
+/// decode execution telemetry (distinguishing advertised capability from actual
+/// execution per R20).
+fn video_decoders(requested_policy: &str) -> Value {
+    use disc_library::media_pipeline::hw_decode::{self, DecoderChoice};
+    use disc_os_ffi::video_decode::{self, BitDepth, VideoCodec};
+
+    let telemetry = hw_decode::execution_telemetry();
+    let measured_execution = json!({
+        "sessions_hardware": telemetry.sessions_hardware,
+        "sessions_software": telemetry.sessions_software,
+        "total_hardware_frames": telemetry.total_hardware_frames,
+        "total_software_frames": telemetry.total_software_frames,
+        "total_bytes_read_back": telemetry.total_bytes_read_back,
+        "last_fallback_reason": telemetry.last_fallback_reason,
+        "last": telemetry.last.as_ref().map(|r| json!({
+            "codec": r.codec,
+            "planned_decoder": r.planned_decoder,
+            "actual_decoder": r.actual_decoder,
+            "adapter": r.adapter,
+            "adapter_luid": r.adapter_luid,
+            "frames_decoded": r.frames_decoded,
+            "bytes_read_back": r.bytes_read_back,
+            "host_transfers": r.host_transfers,
+            "transfer_mode": r.transfer_mode,
+            "surface_pool_bytes": r.surface_pool_bytes,
+            "measured_residency_bytes": r.measured_residency_bytes,
+            "process_video_memory_usage_bytes": r.process_video_memory_usage_bytes,
+            "os_video_memory_budget_bytes": r.os_video_memory_budget_bytes,
+            "unified_memory": r.unified_memory,
+            "elapsed_ms": r.elapsed_ms,
+            "fallback_reason": r.fallback_reason,
+        })),
+    });
+
+    if let Some(disabled_reason) = hw_decode::disabled_reason_for(requested_policy) {
+        let mut codecs = serde_json::Map::new();
+        for label in ["h264", "hevc", "av1"] {
+            codecs.insert(
+                label.to_owned(),
+                json!({
+                    "decoder": "software",
+                    "reason": disabled_reason,
+                }),
+            );
+        }
+        return json!({
+            "available": false,
+            "disabled": true,
+            "reason": disabled_reason,
+            "adapter": "",
+            "adapter_luid": "",
+            "feature_level": 0,
+            "max_texture_dimension": 0,
+            "max_texture_array_size": 0,
+            "unified_memory": false,
+            "adapters": [],
+            "profiles": [],
+            "codecs": codecs,
+            "measured_execution": measured_execution,
+        });
+    }
+
+    let pinned_luid = hw_decode::pinned_gpu_luid_for(requested_policy);
+    let caps = hw_decode::capabilities_for(pinned_luid.as_deref());
+    let adapter_list: Vec<video_decode::Capabilities> = if pinned_luid.is_some() {
+        vec![caps.clone()]
+    } else {
+        let all = hw_decode::all_capabilities();
+        if all.is_empty() {
+            vec![caps.clone()]
+        } else {
+            all.to_vec()
+        }
+    };
+    let live_primary_mem = {
+        let luid = (!caps.adapter_luid.is_empty()).then_some(caps.adapter_luid.as_str());
+        video_decode::query_adapter_memory(luid).unwrap_or(caps.video_memory)
+    };
+    let adapters_json: Vec<Value> = adapter_list
+        .iter()
+        .map(|a| {
+            let luid = (!a.adapter_luid.is_empty()).then_some(a.adapter_luid.as_str());
+            let live_mem = video_decode::query_adapter_memory(luid).unwrap_or(a.video_memory);
+            json!({
+                "available": a.available,
+                "adapter": a.adapter,
+                "adapter_luid": a.adapter_luid,
+                "feature_level": a.feature_level,
+                "max_texture_dimension": a.max_texture_dimension,
+                "max_texture_array_size": a.max_texture_array_size,
+                "dedicated_video_memory": a.dedicated_video_memory,
+                "shared_system_memory": a.shared_system_memory,
+                "unified_memory": a.unified_memory,
+                "os_video_memory_budget_bytes": live_mem.os_budget_bytes,
+                "process_video_memory_usage_bytes": live_mem.current_usage_bytes,
+                "video_memory_available_bytes": live_mem.available_bytes,
+                "live_os_budget": live_mem.live_os_budget,
+                "profile_count": a.profiles.len(),
+            })
+        })
+        .collect();
+
+    let profiles: Vec<Value> = caps
+        .profiles
+        .iter()
+        .map(|profile| {
+            json!({
+                "codec": profile.profile.codec.label(),
+                "bit_depth": profile.profile.bit_depth.bits(),
+                "supports_8bit": profile.profile.supports_8bit,
+                "supports_10bit": profile.profile.supports_10bit,
+                "profile": profile.profile.label,
+                "nv12": profile.nv12,
+                "p010": profile.p010,
+            })
+        })
+        .collect();
+    let mut codecs = serde_json::Map::new();
+    for (label, codec) in [
+        ("h264", VideoCodec::H264),
+        ("hevc", VideoCodec::Hevc),
+        ("av1", VideoCodec::Av1),
+    ] {
+        let plan8 = hw_decode::plan_for_policy(codec, BitDepth::Eight, requested_policy);
+        let plan10 = hw_decode::plan_for_policy(codec, BitDepth::Ten, requested_policy);
+        let adapter_profile_present = adapter_list.iter().any(|a| {
+            a.profiles
+                .iter()
+                .any(|p| p.carries(codec, BitDepth::Eight) || p.carries(codec, BitDepth::Ten))
+        });
+        codecs.insert(
+            label.to_owned(),
+            json!({
+                "decoder": match plan8.choice {
+                    DecoderChoice::Hardware => "hardware",
+                    DecoderChoice::Software => "software",
+                },
+                "decoder_10bit": match plan10.choice {
+                    DecoderChoice::Hardware => "hardware",
+                    DecoderChoice::Software => "software",
+                },
+                "adapter_profile_present": adapter_profile_present,
+                "reason": plan8.reason,
+                "reason_10bit": plan10.reason,
+            }),
+        );
+    }
+    json!({
+        "available": adapter_list.iter().any(|a| a.available),
+        "disabled": false,
+        "reason": caps.reason,
+        "adapter": caps.adapter,
+        "adapter_luid": caps.adapter_luid,
+        "feature_level": caps.feature_level,
+        "max_texture_dimension": caps.max_texture_dimension,
+        "max_texture_array_size": caps.max_texture_array_size,
+        "dedicated_video_memory": caps.dedicated_video_memory,
+        "shared_system_memory": caps.shared_system_memory,
+        "os_video_memory_budget_bytes": live_primary_mem.os_budget_bytes,
+        "process_video_memory_usage_bytes": live_primary_mem.current_usage_bytes,
+        "video_memory_available_bytes": live_primary_mem.available_bytes,
+        "live_os_budget": live_primary_mem.live_os_budget,
+        "unified_memory": caps.unified_memory,
+        "adapters": adapters_json,
+        "profiles": profiles,
+        "codecs": codecs,
+        "measured_execution": measured_execution,
+    })
+}
+
 fn report(
     c: Option<&disc_os_ffi::compute::Report>,
     s: Option<&disc_os_ffi::signal::Report>,
@@ -603,6 +776,7 @@ fn report(
     json!({"requested":options.accelerator,"selected":selected,"reason":reason,
         "configuration_error":guard.configuration_error,
         "devices":inventory(c,s),"device_operators":guard.last_operators,
+        "video_decode":video_decoders(&options.accelerator),
         "npu_tiles":guard.last_backend_tiles.0,"gpu_tiles":guard.last_backend_tiles.1,
         "dsp_tiles":guard.last_backend_tiles.2,"cpu_tiles":guard.last_backend_tiles.3,
         "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| {

@@ -1360,6 +1360,7 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
         "accelerator.probe"
         | "accelerator.select"
         | "accelerator.bench"
+        | "accelerator.decode"
         | "denoise_grain.process"
         | "settings.get"
         | "settings.set"
