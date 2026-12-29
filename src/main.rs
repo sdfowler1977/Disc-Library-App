@@ -14,6 +14,7 @@ mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;
+mod bonus_extras;
 mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
@@ -118,6 +119,7 @@ mod hevc_av1;
 use disc_library::hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
+mod hdr_passthrough;
 mod hw_encoder_tuning;
 mod hw_matrix;
 mod reliability;

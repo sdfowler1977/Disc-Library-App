@@ -1945,6 +1945,77 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
 }
 
 #[test]
+fn audio_balance_pan_law_mono_and_source_balance_sync_settings_validate_and_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_float("audio.balance").unwrap(), 0.0);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "balance");
+    assert!(!reg.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(reg.get_float("audio.transition_smoothing_ms").unwrap(), 10.0);
+    assert_eq!(reg.get_text("audio.source_balance_sync_json").unwrap(), "");
+    assert_eq!(settings_registry::setting_category("audio.balance"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.pan_law"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.mono_downmix"), "audio_video");
+    assert_eq!(
+        settings_registry::setting_category("audio.source_balance_sync_json"),
+        "audio_video"
+    );
+
+    // Valid updates including uncapped positive/negative sync offsets.
+    reg.set_user("audio.balance", SettingValue::Float(-0.65)).unwrap();
+    reg.set_user("audio.pan_law", SettingValue::Text("constant_power".into()))
+        .unwrap();
+    reg.set_user("audio.mono_downmix", SettingValue::Bool(true)).unwrap();
+    reg.set_user("audio.transition_smoothing_ms", SettingValue::Float(15.0))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(-75_000))
+        .unwrap();
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(
+            r#"{"desktop":{"balance":0.5,"pan_law":"constant_power","mono_downmix":true,"sync_offset_ms":125.5,"smoothing_ms":12.0},"mic":{"balance":-0.25,"sync_offset_ms":-45000.0}}"#
+                .into(),
+        ),
+    )
+    .unwrap();
+
+    let saved = reg.to_json();
+    let loaded = SettingsRegistry::from_json_value(&saved).unwrap();
+    assert_eq!(loaded.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(loaded.get_text("audio.pan_law").unwrap(), "constant_power");
+    assert!(loaded.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(loaded.get_float("audio.transition_smoothing_ms").unwrap(), 15.0);
+    assert_eq!(loaded.get_int("audio.sync_offset_ms").unwrap(), -75_000);
+
+    // Invalid values are refused without disturbing valid settings.
+    assert!(reg.set_user("audio.balance", SettingValue::Float(1.5)).is_err());
+    assert!(reg.set_user("audio.balance", SettingValue::Float(-1.1)).is_err());
+    assert!(reg
+        .set_user("audio.pan_law", SettingValue::Text("bogus".into()))
+        .is_err());
+    assert!(reg
+        .set_user("audio.transition_smoothing_ms", SettingValue::Float(-1.0))
+        .is_err());
+    for bad in [
+        "not json",
+        "[]",
+        r#"{"":{"balance":0.0}}"#,
+        r#"{"mic":{"balance":2.0}}"#,
+        r#"{"mic":{"pan_law":"invalid"}}"#,
+        r#"{"mic":{"mono_downmix":"yes"}}"#,
+        r#"{"mic":{"smoothing_ms":-2.0}}"#,
+        r#"{"mic":{"unknown_key":1}}"#,
+    ] {
+        assert!(
+            reg.set_user("audio.source_balance_sync_json", SettingValue::Text(bad.into()))
+                .is_err(),
+            "audio.source_balance_sync_json must reject {bad}"
+        );
+    }
+    assert_eq!(reg.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "constant_power");
+}
+
+#[test]
 fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
@@ -3259,6 +3330,87 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
             "frame_interpolation.crf must reject {rejected}"
         );
     }
+}
+
+#[test]
+fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
+    let mut reg = SettingsRegistry::new();
+    reg.set_user("memory_budget.mode", SettingValue::Text("standard".into()))
+        .unwrap();
+    reg.set_user(
+        "memory_budget.ceiling_bytes",
+        SettingValue::Int(16 * 1024 * 1024),
+    )
+    .unwrap();
+    reg.set_user("audio.sample_rate_hz", SettingValue::Int(48_000))
+        .unwrap();
+    reg.set_user("audio.channels", SettingValue::Text("stereo".into()))
+        .unwrap();
+
+    // Small positive and negative offsets fit within 16 MiB.
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(250))
+        .expect("250 ms master sync fits");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":-150.0},"desktop":{"sync_offset_ms":100.0}}"#.into()),
+    )
+    .expect("small per-source sync offsets fit");
+
+    // 1 hour positive master offset (~691 MiB i16 prepend) exceeds 16 MiB Standard ceiling.
+    let err_master = reg
+        .set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect_err("1 hour master sync offset must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_master.to_string().contains("memory budget"),
+        "{err_master}"
+    );
+    assert_eq!(
+        reg.get_int("audio.sync_offset_ms").unwrap(),
+        250,
+        "refused write must leave previous audio.sync_offset_ms intact"
+    );
+
+    // Per-source 60 s delay (~46 MiB f64 history) or negative -60 s peer delay exceeds 16 MiB.
+    for payload in [
+        r#"{"mic":{"sync_offset_ms":60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":-60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":15000.0},"desktop":{"sync_offset_ms":15000.0}}"#,
+    ] {
+        let err = reg
+            .set_user(
+                "audio.source_balance_sync_json",
+                SettingValue::Text(payload.into()),
+            )
+            .expect_err("over-budget per-source sync JSON must be refused");
+        assert!(err.to_string().contains("memory budget"), "{payload}: {err}");
+    }
+
+    // Switching to YOLO lifts the software ceiling so the same large offset is accepted
+    // without any arbitrary fixed millisecond cap.
+    reg.set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect("YOLO mode must accept 1 hour master sync offset without artificial fixed cap");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":60000.0}}"#.into()),
+    )
+    .expect("YOLO mode must accept 60 s per-source sync offset");
+
+    // Address-space overflow values are still refused cleanly even in YOLO mode.
+    assert!(
+        reg.set_user("audio.sync_offset_ms", SettingValue::Int(i128::from(i64::MAX)))
+            .is_err(),
+        "overflowing master sync_offset_ms must be refused even in YOLO mode"
+    );
+    assert!(
+        reg.set_user(
+            "audio.source_balance_sync_json",
+            SettingValue::Text(r#"{"mic":{"sync_offset_ms":1e18}}"#.into()),
+        )
+        .is_err(),
+        "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
+    );
 }
 
 #[test]
