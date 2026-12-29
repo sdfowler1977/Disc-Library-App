@@ -161,7 +161,7 @@ pub fn cli(a: &[String]) -> R<String> {
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
         }
-        if name == "tiff_sequence_export" {
+        if name == "tiff_sequence_export" || name == "tga_sequence_export" {
             disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);

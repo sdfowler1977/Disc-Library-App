@@ -1,9 +1,9 @@
 use super::compute::ComputeTopology;
 use super::types::MemoryPolicy;
 
-/// The active media-pipeline memory policy matching the shared resource mode.
+/// The active media-pipeline memory policy matching the effective resource mode.
 pub fn active_memory_policy() -> MemoryPolicy {
-    memory_policy(crate::memory_budget::shared_config().mode)
+    memory_policy(crate::memory_budget::effective_config().mode)
 }
 
 fn memory_policy(mode: crate::memory_budget::ResourceMode) -> MemoryPolicy {
@@ -17,7 +17,7 @@ fn memory_policy(mode: crate::memory_budget::ResourceMode) -> MemoryPolicy {
 /// Discover compute topology under the active mode and measured host budget.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
     let shared =
-        crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached());
+        crate::memory_budget::effective_config().to_policy(crate::memory_budget::measure_cached());
     let policy = memory_policy(shared.mode);
     let ceiling_override = if policy == MemoryPolicy::Yolo {
         None
