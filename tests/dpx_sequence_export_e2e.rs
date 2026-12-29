@@ -16,6 +16,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use disc_library::dpx_codec::{
+    self, Colorimetric, Descriptor, DpxHeader, DpxImage, DpxVersion, Endianness, HdrExtended,
+    HdrMetadata, Raster, SampleFormat, Transfer,
+};
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use disc_library::media_pipeline::types::MediaTags;
 use disc_library::mezzanine_codecs::{ProResProfile, encode_prores_rgba16};
@@ -1214,7 +1218,15 @@ fn the_served_surface_lists_and_exports_the_operation() {
         "bit_depth",
         "endianness",
         "descriptor",
+        "version",
+        "sample_format",
         "transfer",
+        "colorimetric",
+        "hdr_metadata",
+        "mastering_primaries",
+        "mastering_luminance",
+        "max_content_light_level",
+        "max_frame_average_light_level",
         "name_template",
         "name_start",
         "resource_mode",
@@ -1240,7 +1252,23 @@ fn the_served_surface_lists_and_exports_the_operation() {
     );
     assert_eq!(
         properties["transfer"]["enum"],
-        json!(["linear", "bt709"])
+        json!(["inherit", "linear", "bt709", "pq", "hlg"])
+    );
+    assert_eq!(
+        properties["colorimetric"]["enum"],
+        json!(["inherit", "bt709", "bt2020"])
+    );
+    assert_eq!(
+        properties["version"]["enum"],
+        json!(["v1", "v2"])
+    );
+    assert_eq!(
+        properties["sample_format"]["enum"],
+        json!(["integer", "bit1", "float16", "float32", "float64"])
+    );
+    assert_eq!(
+        properties["hdr_metadata"]["enum"],
+        json!(["preserve", "replace"])
     );
     assert_eq!(
         properties["resource_mode"]["enum"],
@@ -2770,4 +2798,434 @@ fn concurrent_rpc_requests_isolate_per_request_resource_mode_and_memory_override
             });
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The extended DPX formats: one-bit, the floating-point families and the
+// V2.0 HDR metadata.
+// ---------------------------------------------------------------------------
+
+/// Write a DPX still with the product's own in-house codec.
+///
+/// The picture carries the well separated fixture pattern so a swapped
+/// channel or a lost sample shows up as a large difference.
+fn write_dpx_still(path: &Path, header: DpxHeader, raster: Raster) {
+    let image = DpxImage { header, raster };
+    let bytes = dpx_codec::write(&image).expect("the in-house codec writes the DPX file");
+    fs::write(path, bytes).expect("the DPX still is written");
+}
+
+/// The RGBA fixture pattern as floating-point values.
+fn fixture_rgba_f32(frame: u32) -> Vec<f32> {
+    fixture_rgba(frame)
+        .iter()
+        .map(|sample| f32::from(*sample) / 65_535.0)
+        .collect()
+}
+
+#[test]
+fn every_sample_format_family_round_trips_through_the_export() {
+    let scratch = Scratch::new("sample-formats");
+    let source = scratch.data().join("source.png");
+    write_png_still(&source);
+
+    // The one-bit layout writes a bilevel picture and the floating-point
+    // layouts keep the sample values.
+    for (layout, bit_size, data_sign) in [
+        ("integer", 16u8, 0u32),
+        ("bit1", 1, 0),
+        ("float16", 16, 2),
+        ("float32", 32, 2),
+        ("float64", 64, 2),
+    ] {
+        let out = scratch.data().join(format!("out-{layout}"));
+        let report = export(
+            scratch.data(),
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "sample_format": layout,
+                "descriptor": "rgba",
+            }),
+        );
+        assert_eq!(report["sample_layout"], json!(layout), "{layout}: the layout is reported");
+
+        let path = out.with_file_name(format!("out-{layout}_0000.dpx"));
+        let bytes = fs::read(&path).expect("the exported file reads");
+        assert_eq!(
+            &bytes[0..4],
+            b"SDPX",
+            "{layout}: the file opens with the DPX magic"
+        );
+        assert_eq!(
+            bytes[803], bit_size,
+            "{layout}: the header declares the sample size"
+        );
+        assert_eq!(
+            u32::from_be_bytes([bytes[780], bytes[781], bytes[782], bytes[783]]),
+            data_sign,
+            "{layout}: the header declares the data sign"
+        );
+
+        // The in-house codec reads the file back and keeps the picture.
+        let image = dpx_codec::read(&bytes).expect("the in-house codec reads the file back");
+        assert_eq!(image.header.width, WIDTH, "{layout}: the width survives");
+        assert_eq!(image.header.height, HEIGHT, "{layout}: the height survives");
+        assert_eq!(
+            image.header.format.bit_size(),
+            bit_size,
+            "{layout}: the format survives"
+        );
+
+        // The product's own decoder reads the file back too.
+        let decoded = decode_dpx(&path);
+        assert_eq!(decoded.width, WIDTH, "{layout}: the decoder sees the width");
+        assert_eq!(decoded.height, HEIGHT, "{layout}: the decoder sees the height");
+    }
+
+    // A floating-point export keeps the sample values to the precision the
+    // format carries.
+    for (layout, tolerance) in [("float16", 0.002_f32), ("float32", 0.0001_f32)] {
+        let out = scratch.data().join(format!("values-{layout}"));
+        export(
+            scratch.data(),
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "sample_format": layout,
+                "descriptor": "rgba",
+            }),
+        );
+        let path = out.with_file_name(format!("values-{layout}_0000.dpx"));
+        let bytes = fs::read(&path).expect("the exported file reads");
+        let image = dpx_codec::read(&bytes).expect("the in-house codec reads the file back");
+        let want = fixture_rgba_f32(0);
+        for index in 0..want.len() {
+            let got = image
+                .raster
+                .normalised(index, image.header.format)
+                .unwrap_or(0.0) as f32;
+            assert!(
+                (got - want[index]).abs() <= tolerance,
+                "{layout}: sample {index} is {got} against {}",
+                want[index]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_one_bit_export_writes_a_bilevel_raster() {
+    let scratch = Scratch::new("one-bit");
+    let source = scratch.data().join("source.png");
+    write_png_still(&source);
+
+    let out = scratch.data().join("out");
+    export(
+        scratch.data(),
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "sample_format": "bit1",
+            "descriptor": "rgba",
+        }),
+    );
+    let path = out.with_file_name("out_0000.dpx");
+    let bytes = fs::read(&path).expect("the exported file reads");
+
+    // Eight datums share a byte and the raster holds one byte per eight
+    // component datums, rounded up to a four byte boundary.
+    let datums_per_line = WIDTH as usize * 4;
+    let line_bytes = datums_per_line.div_ceil(8).div_ceil(4) * 4;
+    assert_eq!(
+        bytes.len(),
+        DPX_HEADER_SIZE + HEIGHT as usize * line_bytes,
+        "the one-bit raster holds eight datums to a byte"
+    );
+
+    let image = dpx_codec::read(&bytes).expect("the in-house codec reads the file back");
+    for pixel in 0..PIXELS {
+        for channel in 0..4 {
+            let value = image
+                .raster
+                .normalised(pixel * 4 + channel, image.header.format)
+                .unwrap_or(0.0);
+            assert!(
+                (0.0..=1.0).contains(&value),
+                "the one-bit sample {value} is inside the binary range"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_dpx_version_is_chosen_at_runtime() {
+    let scratch = Scratch::new("versions");
+    let source = scratch.data().join("source.png");
+    write_png_still(&source);
+
+    // A V1.0 file carries the 1664-byte generic header and no user-defined
+    // header.
+    let v1_out = scratch.data().join("v1");
+    let report = export(
+        scratch.data(),
+        json!({
+            "source": source.to_string_lossy(),
+            "output": v1_out.to_string_lossy(),
+            "version": "v1",
+        }),
+    );
+    assert_eq!(report["version"], json!("v1"));
+    let v1_bytes = fs::read(v1_out.with_file_name("v1_0000.dpx")).expect("the V1 file reads");
+    assert_eq!(&v1_bytes[8..16], b"V1.0\0\0\0\0", "the V1 file names its revision");
+    assert_eq!(v1_bytes.len(), DPX_HEADER_SIZE + 24 * 32 * 4 * 2);
+
+    // A V2.0 file without the extended block keeps the same 1664-byte
+    // header, so the default export stays byte-for-byte what it was.
+    let v2_out = scratch.data().join("v2");
+    let report = export(
+        scratch.data(),
+        json!({
+            "source": source.to_string_lossy(),
+            "output": v2_out.to_string_lossy(),
+            "version": "v2",
+        }),
+    );
+    assert_eq!(report["version"], json!("v2"));
+    let v2_bytes = fs::read(v2_out.with_file_name("v2_0000.dpx")).expect("the V2 file reads");
+    assert_eq!(&v2_bytes[8..16], b"V2.0\0\0\0\0", "the V2 file names its revision");
+    assert_eq!(v2_bytes.len(), v1_bytes.len() - 0, "the plain V2 file keeps the generic header");
+}
+
+#[test]
+fn hdr_metadata_survives_a_conversion_and_can_be_edited_at_runtime() {
+    let scratch = Scratch::new("hdr-metadata");
+    let source = scratch.data().join("hdr-source.dpx");
+    let header = DpxHeader {
+        version: DpxVersion::V2,
+        endianness: Endianness::Big,
+        width: WIDTH,
+        height: HEIGHT,
+        descriptor: Descriptor::Rgba,
+        format: SampleFormat::Float32,
+        hdr: HdrMetadata {
+            transfer: Transfer::St2084,
+            colorimetric: Colorimetric::Bt2020,
+            reference_high_quantity: 100.0,
+            extended: Some(HdrExtended {
+                mastering_luminance: 4000.0,
+                max_content_light_level: 4000,
+                max_frame_average_light_level: 800,
+                ..HdrExtended::default()
+            }),
+            ..HdrMetadata::default()
+        },
+    };
+    let raster = Raster::Singles(fixture_rgba_f32(0));
+    write_dpx_still(&source, header, raster);
+
+    // Preserve mode carries the source metadata into the converted file.
+    let preserved_out = scratch.data().join("preserved");
+    let report = export(
+        scratch.data(),
+        json!({
+            "source": source.to_string_lossy(),
+            "output": preserved_out.to_string_lossy(),
+            "sample_format": "float32",
+            "hdr_metadata": "preserve",
+        }),
+    );
+    assert_eq!(report["transfer"], json!("pq"));
+    assert_eq!(report["colorimetric"], json!("bt2020"));
+    assert_eq!(report["hdr_metadata"], json!("preserve"));
+    assert_eq!(report["hdr_extended"], json!(true));
+    assert_eq!(report["max_content_light_level"], json!(4000));
+    assert_eq!(report["max_frame_average_light_level"], json!(800));
+
+    let preserved = fs::read(preserved_out.with_file_name("preserved_0000.dpx"))
+        .expect("the preserved file reads");
+    let image = dpx_codec::read(&preserved).expect("the in-house codec reads the file back");
+    assert_eq!(image.header.hdr.transfer, Transfer::St2084);
+    assert_eq!(image.header.hdr.colorimetric, Colorimetric::Bt2020);
+    let extended = image
+        .header
+        .hdr
+        .extended
+        .expect("the extended block survives the conversion");
+    assert_eq!(extended.max_content_light_level, 4000);
+    assert_eq!(extended.max_frame_average_light_level, 800);
+    assert_eq!(extended.mastering_luminance, 4000.0);
+    assert_eq!(
+        image.header.hdr.reference_high_quantity, 100.0,
+        "the floating-point output keeps the source light range"
+    );
+
+    // Replace mode drops the source metadata and writes the request's values.
+    let replaced_out = scratch.data().join("replaced");
+    let report = export(
+        scratch.data(),
+        json!({
+            "source": source.to_string_lossy(),
+            "output": replaced_out.to_string_lossy(),
+            "sample_format": "float32",
+            "hdr_metadata": "replace",
+            "transfer": "hlg",
+            "colorimetric": "bt709",
+            "max_content_light_level": 1000,
+            "max_frame_average_light_level": 400,
+            "mastering_luminance": 1000.0,
+        }),
+    );
+    assert_eq!(report["transfer"], json!("hlg"));
+    assert_eq!(report["colorimetric"], json!("bt709"));
+    assert_eq!(report["max_content_light_level"], json!(1000));
+    assert_eq!(report["max_frame_average_light_level"], json!(400));
+
+    let replaced =
+        fs::read(replaced_out.with_file_name("replaced_0000.dpx")).expect("the file reads");
+    let image = dpx_codec::read(&replaced).expect("the in-house codec reads the file back");
+    assert_eq!(image.header.hdr.transfer, Transfer::Bt2100);
+    assert_eq!(image.header.hdr.colorimetric, Colorimetric::Bt709);
+    let extended = image
+        .header
+        .hdr
+        .extended
+        .expect("the extended block the request names is written");
+    assert_eq!(extended.max_content_light_level, 1000);
+    assert_eq!(extended.max_frame_average_light_level, 400);
+    assert_eq!(extended.mastering_luminance, 1000.0);
+}
+
+#[test]
+fn a_v1_export_refuses_the_extended_hdr_metadata_it_cannot_hold() {
+    let scratch = Scratch::new("v1-hdr");
+    let source = scratch.data().join("source.png");
+    write_png_still(&source);
+
+    let out = scratch.data().join("out");
+    let error = cli_fails(
+        scratch.data(),
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "version": "v1",
+                "hdr_metadata": "replace",
+                "max_content_light_level": 4000,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("V1.0") && error.contains("v2 version"),
+        "the refusal names the revision that cannot hold the block: {error}"
+    );
+    assert!(
+        !out.with_file_name("out_0000.dpx").exists(),
+        "the refused export writes no file"
+    );
+}
+
+#[test]
+fn a_malformed_dpx_source_is_refused_with_a_clear_error() {
+    let scratch = Scratch::new("malformed");
+    let source = scratch.data().join("broken.dpx");
+
+    // A file that opens with the DPX magic but carries no header.
+    let mut bytes = b"SDPX".to_vec();
+    bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(&source, bytes).expect("the broken file is written");
+
+    let out = scratch.data().join("out");
+    let error = cli_fails(
+        scratch.data(),
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("truncated") || error.contains("cannot read"),
+        "the refusal explains what is wrong with the file: {error}"
+    );
+    assert!(
+        !out.with_file_name("out_0000.dpx").exists(),
+        "the refused export writes no file"
+    );
+
+    // A file whose magic is right but whose header lies about the picture.
+    let mut header = vec![0u8; DPX_HEADER_SIZE];
+    header[0..4].copy_from_slice(b"SDPX");
+    header[772..776].copy_from_slice(&0u32.to_be_bytes());
+    fs::write(&source, header).expect("the broken file is written");
+    let error = cli_fails(
+        scratch.data(),
+        &[
+            "--dpx-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("dimensions") || error.contains("cannot read"),
+        "the refusal explains what is wrong with the file: {error}"
+    );
+}
+
+#[test]
+fn the_served_surface_accepts_the_extended_dpx_choices() {
+    let scratch = Scratch::new("served-extended");
+    let source = scratch.data().join("source.png");
+    write_png_still(&source);
+    let server = Server::start(scratch.data());
+
+    let out = scratch.data().join("served");
+    let res = server.call(
+        "dpx_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "version": "v2",
+            "sample_format": "float32",
+            "transfer": "pq",
+            "colorimetric": "bt2020",
+            "hdr_metadata": "replace",
+            "max_content_light_level": 4000,
+            "max_frame_average_light_level": 800,
+            "mastering_luminance": 4000.0,
+        }),
+    );
+    assert_ne!(res["isError"], json!(true), "{res}");
+    let report: Value =
+        serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).expect("the report parses");
+    assert_eq!(report["version"], json!("v2"));
+    assert_eq!(report["sample_format"], json!("float32"));
+    assert_eq!(report["sample_layout"], json!("float32"));
+    assert_eq!(report["transfer"], json!("pq"));
+    assert_eq!(report["colorimetric"], json!("bt2020"));
+    assert_eq!(report["hdr_extended"], json!(true));
+    assert_eq!(report["max_content_light_level"], json!(4000));
+
+    let written = fs::read(out.with_file_name("served_0000.dpx")).expect("the file reads");
+    let image = dpx_codec::read(&written).expect("the in-house codec reads the file back");
+    assert_eq!(image.header.format, SampleFormat::Float32);
+    assert_eq!(image.header.hdr.transfer, Transfer::St2084);
+    assert_eq!(image.header.hdr.colorimetric, Colorimetric::Bt2020);
+    assert_eq!(
+        image
+            .header
+            .hdr
+            .extended
+            .expect("the extended block is written")
+            .max_content_light_level,
+        4000
+    );
 }

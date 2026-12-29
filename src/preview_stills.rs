@@ -1597,10 +1597,102 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
 }
 
 // ===========================================================================
-// DPX Decoder (SMPTE 268M 8/10/12/16-bit Film & Broadcast Mezzanine Stills)
+// DPX Decoder (SMPTE 268M 1/8/10/12/16-bit, Half, Single & Double Stills)
 // ===========================================================================
 
+/// Whether a DPX file uses one of the sample layouts the in-house codec owns.
+///
+/// The one-bit layout and the IEEE 754 floating-point layouts have no legacy
+/// decoder here; everything else keeps the long-standing integer path below.
+fn uses_codec_dpx_layout(data: &[u8]) -> bool {
+    if data.len() < 1664 {
+        return false;
+    }
+    let big = match &data[0..4] {
+        b"SDPX" => true,
+        b"XPDS" => false,
+        _ => return false,
+    };
+    let data_sign = if big {
+        u32::from_be_bytes([data[780], data[781], data[782], data[783]])
+    } else {
+        u32::from_le_bytes([data[780], data[781], data[782], data[783]])
+    };
+    data_sign == 2 || data[803] == 1
+}
+
+/// Decode a DPX file that carries one-bit or floating-point samples.
+fn decode_dpx_codec_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let image = crate::dpx_codec::read(data)?;
+    let header = &image.header;
+    let channels = header.descriptor.channels();
+    let pixels = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .ok_or("the DPX dimensions overflow")?;
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    for pixel in 0..pixels {
+        let base = pixel * channels;
+        let mut datums = [0.0f64; 4];
+        for channel in 0..channels {
+            datums[channel] = image
+                .raster
+                .normalised(base + channel, header.format)
+                .unwrap_or(0.0);
+        }
+        let (red, green, blue, alpha) = match header.descriptor {
+            crate::dpx_codec::Descriptor::Luma => (datums[0], datums[0], datums[0], 1.0),
+            crate::dpx_codec::Descriptor::Rgb => (datums[0], datums[1], datums[2], 1.0),
+            crate::dpx_codec::Descriptor::Rgba => (datums[0], datums[1], datums[2], datums[3]),
+            crate::dpx_codec::Descriptor::Abgr => (datums[3], datums[2], datums[1], datums[0]),
+        };
+        rgba16[pixel * 4] = crate::dpx_codec::quantise(red);
+        rgba16[pixel * 4 + 1] = crate::dpx_codec::quantise(green);
+        rgba16[pixel * 4 + 2] = crate::dpx_codec::quantise(blue);
+        rgba16[pixel * 4 + 3] = crate::dpx_codec::quantise(alpha);
+    }
+    let mut color = ColorMetadata::default();
+    match header.hdr.transfer {
+        crate::dpx_codec::Transfer::Linear => color.transfer = "linear".to_owned(),
+        crate::dpx_codec::Transfer::Bt709 => color.transfer = "bt709".to_owned(),
+        crate::dpx_codec::Transfer::St2084 => color.transfer = "pq".to_owned(),
+        crate::dpx_codec::Transfer::Bt2100 => color.transfer = "hlg".to_owned(),
+    }
+    match header.hdr.colorimetric {
+        crate::dpx_codec::Colorimetric::Bt709 => {
+            color.space = "bt709".to_owned();
+            color.primaries = "bt709".to_owned();
+        }
+        crate::dpx_codec::Colorimetric::Bt2020 => {
+            color.space = "bt2020".to_owned();
+            color.primaries = "bt2020".to_owned();
+        }
+    }
+    let has_alpha = header.descriptor.has_alpha();
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "dpx".to_owned(),
+        codec: format!("dpx_{}bit", header.format.bit_size()),
+        bit_depth: header.format.bit_size(),
+        channels: if has_alpha { 4 } else { 3 },
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        header.width,
+        header.height,
+        rgba16,
+        header.format.bit_size(),
+        has_alpha,
+        color,
+        media,
+        resident,
+    )
+}
+
 pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    if uses_codec_dpx_layout(data) {
+        return decode_dpx_codec_bytes(data, resident);
+    }
     if data.len() < 1664 {
         return Err("Truncated DPX header".into());
     }

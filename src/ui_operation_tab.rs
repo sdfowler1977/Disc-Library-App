@@ -5902,10 +5902,32 @@ fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let endianness = response["endianness"].as_str().unwrap_or("unknown");
     let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
     let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    let version = response["version"].as_str().unwrap_or("v2");
+    let sample_format = response["sample_format"].as_str().unwrap_or("unknown");
     lines.push(format!(
         "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
     ));
-    lines.push(format!("Transfer: {transfer}"));
+    lines.push(format!("Format: DPX {version} · {sample_format} samples"));
+    let colorimetric = response["colorimetric"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "Transfer: {transfer} · colorimetric {colorimetric}"
+    ));
+    if let Some(mode) = response["hdr_metadata"].as_str() {
+        let mut hdr = format!("HDR metadata: {mode}");
+        if response["hdr_extended"].as_bool() == Some(true) {
+            hdr.push_str(" · extended block written");
+            if let Some(max_cll) = response["max_content_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxCLL {max_cll} nits"));
+            }
+            if let Some(max_fall) = response["max_frame_average_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxFALL {max_fall} nits"));
+            }
+            if let Some(luminance) = response["mastering_luminance"].as_f64() {
+                hdr.push_str(&format!(" · mastering {luminance} nits"));
+            }
+        }
+        lines.push(hdr);
+    }
     let first = response["first"].as_u64().unwrap_or(0);
     let last = response["last"].as_u64().unwrap_or(0);
     let name_start = response["name_start"].as_i64().unwrap_or(0);
@@ -35650,6 +35672,42 @@ mod operation_tests {
             "the dpx sequence export panel exposes the bit depth choice"
         );
 
+        // The panel pages its fields, so every page is checked for the
+        // choices and fields the extended DPX formats added.
+        let mut choices = Vec::new();
+        let mut fields = Vec::new();
+        for page in 0..4 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    choices.push(rest.to_owned());
+                }
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    fields.push(rest.to_owned());
+                }
+            }
+        }
+        for choice in ["version", "sample_format", "transfer", "colorimetric", "hdr_metadata"] {
+            assert!(
+                choices.iter().any(|c| c.starts_with(&format!("{choice}:"))),
+                "the dpx sequence export panel exposes the {choice} choice"
+            );
+        }
+        for field in [
+            "mastering_primaries",
+            "mastering_luminance",
+            "max_content_light_level",
+            "max_frame_average_light_level",
+        ] {
+            assert!(
+                fields.iter().any(|f| f == field),
+                "the dpx sequence export panel exposes the {field} field"
+            );
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
         let output = data.path.join("gui-dpx");
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
@@ -35658,6 +35716,12 @@ mod operation_tests {
         app.action("op:choice:bit_depth:16").unwrap();
         app.action("op:choice:endianness:big").unwrap();
         app.action("op:choice:descriptor:rgb").unwrap();
+        app.action("op:choice:sample_format:float32").unwrap();
+        app.action("op:choice:transfer:pq").unwrap();
+        app.action("op:choice:colorimetric:bt2020").unwrap();
+        app.action("op:choice:hdr_metadata:replace").unwrap();
+        app.action("op:field:max_content_light_level").unwrap();
+        app.input("4000");
         execute(&mut app, &mut canvas);
         let first = output.with_file_name("gui-dpx_0000.dpx");
         assert!(
@@ -35677,6 +35741,12 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         assert_eq!(response["endianness"], "big");
         assert_eq!(response["descriptor"], "rgb");
+        assert_eq!(response["version"], "v2");
+        assert_eq!(response["sample_format"], "float32");
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["colorimetric"], "bt2020");
+        assert_eq!(response["hdr_extended"], true);
+        assert_eq!(response["max_content_light_level"], 4000);
         assert!(
             response["workers"].as_u64().unwrap_or(0) >= 1,
             "the GUI response reports resolved CPU workers: {response}"
@@ -35694,6 +35764,18 @@ mod operation_tests {
         assert!(
             lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
             "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("DPX v2") && l.contains("float32")),
+            "the details name the revision and the sample format: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("pq") && l.contains("bt2020")),
+            "the details name the transfer and the colorimetric: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("MaxCLL 4000 nits")),
+            "the details name the extended HDR metadata: {lines:?}"
         );
         assert!(
             lines.iter().any(|l| l.contains("Resources:")),
