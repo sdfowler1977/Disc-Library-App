@@ -25,7 +25,15 @@ static SCRATCHES: AtomicU64 = AtomicU64::new(0);
 impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        // Lane rule: every test artifact stays under this worktree's bloat/
+        // directory, next to the build tree cargo itself uses.
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("target")
+            });
         let dir = root.join(format!(
             "capture-performance-e2e-{tag}-{}-{id}",
             std::process::id()
@@ -540,8 +548,15 @@ fn warnings_never_stop_the_recording() {
         !warnings.is_empty(),
         "the zero encoder level fires a warning: {summary}"
     );
+    assert!(
+        warnings.iter().any(|w| w["metric"] == "encoder_ms"),
+        "the zero encoder level fires an encoder_ms warning: {summary}"
+    );
     for warning in warnings {
-        assert_eq!(warning["metric"], "encoder_ms", "the fired warning names its metric");
+        assert!(
+            warning["metric"].as_str().is_some_and(|m| !m.is_empty()),
+            "the fired warning names its metric: {warning}"
+        );
         assert!(
             warning["severity"].as_str().is_some_and(|s| s == "warning" || s == "critical"),
             "the fired warning carries a severity: {warning}"

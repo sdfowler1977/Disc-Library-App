@@ -2831,6 +2831,11 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .and_then(Value::as_str)
                 .ok_or("The capture_performance action must be text")?;
             crate::capture_performance::validate_request(action, fields)?;
+            if action == "thresholds" {
+                // The levels answer with the operation's own scoped refusal
+                // instead of the contract's generic out-of-range message.
+                crate::capture_performance::validate_threshold_levels(fields)?;
+            }
         }
         "jpeg2000" => {
             crate::operation_contract::check(
@@ -8464,8 +8469,12 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
-            validate_strict_operation_fields(name, fields),
+        "capture_performance"
+        | "captions"
+        | "streaming_outputs"
+        | "recording_pause"
+        | "ab_compare"
+        | "library_export" => validate_strict_operation_fields(name, fields),
         "library_search" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
@@ -8660,6 +8669,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "radio_podcast"
             | "chroma_key"
             | "broadcast_capture"
+            | "capture_performance"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -11305,7 +11315,6 @@ fn capture_performance_operation(input: &Value) -> R<Value> {
         KEY_ENABLED,
     };
     use crate::settings_registry::SettingValue;
-    use serde_json::Map;
 
     let object = input
         .as_object()
@@ -11327,15 +11336,7 @@ fn capture_performance_operation(input: &Value) -> R<Value> {
             // The threshold levels travel either as the nested thresholds
             // object or as the flat fields the settings panel binds; the
             // flat spellings win when a request carries both.
-            let mut patch = Map::new();
-            if let Some(Value::Object(nested)) = object.get("thresholds") {
-                patch.extend(nested.clone());
-            }
-            for key in PerformanceThresholds::FIELDS {
-                if let Some(value) = object.get(*key) {
-                    patch.insert((*key).to_owned(), value.clone());
-                }
-            }
+            let patch = crate::capture_performance::threshold_patch(object);
             if !patch.is_empty() {
                 crate::capture_performance::apply_threshold_patch(&mut thresholds, &patch)?;
             }

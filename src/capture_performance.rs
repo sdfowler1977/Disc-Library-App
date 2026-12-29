@@ -1408,6 +1408,30 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
     Ok(())
 }
 
+/// Collect the threshold levels a request carries: the nested `thresholds`
+/// object first, then the flat fields the settings panel binds, which win
+/// when a request carries both spellings.
+pub fn threshold_patch(fields: &Map<String, Value>) -> Map<String, Value> {
+    let mut patch = Map::new();
+    if let Some(Value::Object(nested)) = fields.get("thresholds") {
+        patch.extend(nested.clone());
+    }
+    for key in PerformanceThresholds::FIELDS {
+        if let Some(value) = fields.get(*key) {
+            patch.insert((*key).to_owned(), value.clone());
+        }
+    }
+    patch
+}
+
+/// Refuse a `thresholds` patch whose levels are not numbers or are negative
+/// before the request reaches the operation, so the operator sees this
+/// operation's own scoped refusal instead of the contract's generic one.
+pub fn validate_threshold_levels(fields: &Map<String, Value>) -> R<()> {
+    let mut thresholds = PerformanceThresholds::default();
+    apply_threshold_patch(&mut thresholds, &threshold_patch(fields))
+}
+
 /// Read the live or persisted view for `status` and `summary`. Returns
 /// `None` when neither the process nor the data directory holds a record.
 pub fn reported_view(action: &str) -> Option<Value> {
@@ -1656,6 +1680,9 @@ mod tests {
     #[test]
     fn the_summary_carries_measurements_and_nothing_identifying() {
         let mut monitor = monitor();
+        // The observation stays modest; the warning level drops with it so
+        // the summary carries a fired warning alongside the measurements.
+        monitor.thresholds.encoder_ms_warn = 10.0;
         for _ in 0..4 {
             monitor.observe(
                 FrameMetrics { encoder_ms: Some(12.0), ..FrameMetrics::default() },
