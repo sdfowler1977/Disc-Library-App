@@ -2245,7 +2245,7 @@ fn validate_strict_operation_fields(
             }
         }
         "smart_collections" => {
-            crate::smart_collections::validate_request_fields(fields)?;
+            crate::smart_collections::validate_request_fields(&Value::Object(fields.clone()))?;
         }
         "output_projector" => {
             crate::output_projector::validate_request_fields(fields)?;
@@ -7082,6 +7082,7 @@ pub fn help() -> String {
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
+         --smart-collections [status|list|describe|create|update|delete|refresh|members|convert|export] JSON    Rule-based collections over the catalog\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
@@ -8013,7 +8014,7 @@ fn operation_defaults_inner(
         crate::library_export::validate_defaults(&values)?;
     }
     if name == "smart_collections" {
-        crate::smart_collections::validate_defaults(&values)?;
+        crate::smart_collections::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
@@ -9042,7 +9043,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = action_allowed.or(library_export_allowed) {
+        if let Some(allowed) = action_allowed
+            .or(library_export_allowed)
+            .or(smart_collections_allowed)
+        {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {

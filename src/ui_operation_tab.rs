@@ -2926,6 +2926,187 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_smart_collections_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let member_line = |member: &OperationValue| {
+        let title = member["title"]
+            .as_str()
+            .and_then(|title| title.lines().next())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("Untitled");
+        let media_type = member["media_type"].as_str().unwrap_or("file");
+        let size = member["size"].as_u64().unwrap_or(0);
+        format!(
+            "{title}  ·  {media_type}  ·  {}",
+            format_byte_count(size)
+        )
+    };
+    let push_members = |out: &mut Vec<String>, members: &[OperationValue]| {
+        for member in members.iter().take(25) {
+            push_wrapped(out, member_line(member));
+        }
+        if members.len() > 25 {
+            out.push(format!("… and {} more", members.len() - 25));
+        }
+    };
+    match action {
+        "status" => {
+            let on = if response["auto_refresh"].as_bool().unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Smart collections: {}  ·  Frozen saved: {}  ·  Auto-refresh {on}",
+                    response["smart"].as_u64().unwrap_or(0),
+                    response["saved"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(dir) = response["store_dir"].as_str() {
+                push_wrapped(&mut lines, format!("Store: {dir}"));
+            }
+            if let Some(dir) = response["catalog_dir"].as_str() {
+                push_wrapped(&mut lines, format!("Catalog: {dir}"));
+            }
+        }
+        "list" => {
+            let collections = response["collections"].as_array();
+            match collections {
+                Some(collections) if !collections.is_empty() => {
+                    for collection in collections {
+                        let name = collection["name"].as_str().unwrap_or("Unnamed");
+                        let kind = collection["kind"].as_str().unwrap_or("smart");
+                        let members = collection["members"].as_u64().unwrap_or(0);
+                        let stale = if collection["stale"].as_bool().unwrap_or(false) {
+                            "  ·  stale"
+                        } else {
+                            ""
+                        };
+                        let summary =
+                            collection["rules_summary"].as_str().unwrap_or("frozen");
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "{name}  ·  {kind}  ·  {members} member(s){stale}  ·  {summary}"
+                            ),
+                        );
+                    }
+                    let refreshed: Vec<&str> = response["auto_refreshed"]
+                        .as_array()
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(|name| name.as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !refreshed.is_empty() {
+                        lines.push(format!(
+                            "Refreshed from the library: {}",
+                            refreshed.join(", ")
+                        ));
+                    }
+                }
+                _ => lines.push("The store holds no collections yet.".into()),
+            }
+        }
+        "describe" => {
+            let collection = &response["collection"];
+            let name = collection["name"].as_str().unwrap_or("Unnamed");
+            let kind = collection["kind"].as_str().unwrap_or("smart");
+            push_wrapped(&mut lines, format!("{name}  ·  {kind}"));
+            if collection["rules"].is_string() {
+                if let Some(rules) = collection["rules"].as_str() {
+                    push_wrapped(&mut lines, format!("Rules: {rules}"));
+                }
+            } else if !collection["rules"].is_null() {
+                push_wrapped(&mut lines, format!("Rules: {}", collection["rules"]));
+            }
+            if let Some(members) = collection["members"].as_array() {
+                push_members(&mut lines, members);
+            }
+        }
+        "members" => {
+            let name = response["name"].as_str().unwrap_or("Unnamed");
+            let members = response["members"].as_array();
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}: {} member(s)",
+                    members.map_or(0, Vec::len)
+                ),
+            );
+            if let Some(members) = members {
+                push_members(&mut lines, members);
+            }
+        }
+        "create" | "update" => {
+            let name = response["name"].as_str().unwrap_or("Unnamed");
+            let members = response["members"].as_u64().unwrap_or(0);
+            let summary = response["rules_summary"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}: {members} member(s){summary_suffix}",
+                    name,
+                    summary_suffix = if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  {summary}")
+                    },
+                ),
+            );
+            if let Some(member_list) = response["member_list"].as_array() {
+                push_members(&mut lines, member_list);
+            }
+        }
+        "convert" => {
+            let name = response["name"].as_str().unwrap_or("Unnamed");
+            let output = response["output"].as_str().unwrap_or(name);
+            let members = response["members"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Frozen '{name}' into the saved collection '{output}' with {members} member(s)"),
+            );
+            if let Some(member_list) = response["member_list"].as_array() {
+                push_members(&mut lines, member_list);
+            }
+        }
+        "delete" => {
+            let name = response["name"].as_str().unwrap_or("Unnamed");
+            lines.push(format!("Deleted '{name}'"));
+        }
+        "refresh" => {
+            let refreshed = response["refreshed"].as_u64().unwrap_or(0);
+            lines.push(format!("Refreshed {refreshed} collection(s)"));
+            if let Some(names) = response["names"].as_array() {
+                for name in names {
+                    if let Some(name) = name.as_str() {
+                        push_wrapped(&mut lines, name.to_owned());
+                    }
+                }
+            }
+        }
+        "export" => {
+            let name = response["name"].as_str().unwrap_or("Unnamed");
+            let path = response["path"].as_str().unwrap_or("");
+            let format = response["format"].as_str().unwrap_or("");
+            let entries = response["entries"].as_u64().unwrap_or(0);
+            let plural = if entries == 1 { "entry" } else { "entries" };
+            push_wrapped(
+                &mut lines,
+                format!("Exported {name}: {entries} {plural} as {format}"),
+            );
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10364,6 +10545,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "smart_collections" {
+            let lines = format_smart_collections_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "per_app_audio" {
             let lines = format_per_app_audio_lines(resp);
             if !lines.is_empty() {
@@ -11701,6 +11888,19 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "smart_collections" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list" => false,
+                    "describe" | "delete" | "refresh" | "members" => key == "name",
+                    "create" => matches!(key, "name" | "rules"),
+                    "update" => matches!(key, "name" | "new_name" | "rules"),
+                    "convert" => matches!(key, "name" | "output" | "overwrite"),
+                    "export" => matches!(key, "name" | "output" | "format" | "overwrite"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "game_capture" {
             if self.action != "capture" {
                 fields.retain(|field| {
@@ -12853,6 +13053,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
+                | "smart_collections"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
@@ -13168,6 +13369,13 @@ impl OperationPanel {
                             }
                             OperationValue::from(freq)
                         }
+                    } else if self.kind == "smart_collections" && key == "rules" {
+                        if raw.trim().is_empty() {
+                            continue;
+                        }
+                        serde_json::from_str::<OperationValue>(raw.trim()).map_err(|e| {
+                            format!("The rules field must hold one JSON rule tree: {e}")
+                        })?
                     } else {
                         OperationValue::String(raw.to_owned())
                     }
@@ -13210,6 +13418,20 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "smart_collections" {
+                let keep = match self.action {
+                    "status" | "list" => false,
+                    "describe" | "delete" | "refresh" | "members" => key == "name",
+                    "create" => matches!(key, "name" | "rules"),
+                    "update" => matches!(key, "name" | "new_name" | "rules"),
+                    "convert" => matches!(key, "name" | "output" | "overwrite"),
+                    "export" => matches!(key, "name" | "output" | "format" | "overwrite"),
                     _ => false,
                 };
                 if !keep {
@@ -14799,6 +15021,7 @@ impl App {
                     | "scene_collections"
                     | "conversion_profiles"
                     | "desktop_audio_loopback"
+                    | "smart_collections"
             ) {
                 "list"
             } else if value == "video_capture_device" {
@@ -17938,6 +18161,16 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
+                ("smart_collections", "status") => "Status",
+                ("smart_collections", "list") => "List",
+                ("smart_collections", "describe") => "Describe",
+                ("smart_collections", "create") => "Create",
+                ("smart_collections", "update") => "Update",
+                ("smart_collections", "delete") => "Delete",
+                ("smart_collections", "refresh") => "Refresh",
+                ("smart_collections", "members") => "Members",
+                ("smart_collections", "convert") => "Freeze",
+                ("smart_collections", "export") => "Export",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",

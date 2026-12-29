@@ -257,34 +257,23 @@ fn now_ms() -> u64 {
 
 /// The fields one action reads, in the order the request table publishes
 /// them. A field outside the list is refused for that action.
-pub fn allowed_fields_for_action(action: &str) -> R<Vec<String>> {
-    let mut allowed = vec!["action".to_owned()];
+const QUERY_FIELDS: &[&str] = &["action"];
+const NAMED_FIELDS: &[&str] = &["action", "name"];
+const CREATE_FIELDS: &[&str] = &["action", "name", "rules"];
+const UPDATE_FIELDS: &[&str] = &["action", "name", "new_name", "rules"];
+const CONVERT_FIELDS: &[&str] = &["action", "name", "output", "overwrite"];
+const EXPORT_FIELDS: &[&str] = &["action", "name", "output", "format", "overwrite"];
+
+pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
     match action {
-        "status" | "list" => {}
-        "describe" | "members" | "delete" | "refresh" => allowed.push("name".to_owned()),
-        "create" => {
-            allowed.push("name".to_owned());
-            allowed.push("rules".to_owned());
-        }
-        "update" => {
-            allowed.push("name".to_owned());
-            allowed.push("new_name".to_owned());
-            allowed.push("rules".to_owned());
-        }
-        "convert" => {
-            allowed.push("name".to_owned());
-            allowed.push("output".to_owned());
-            allowed.push("overwrite".to_owned());
-        }
-        "export" => {
-            allowed.push("name".to_owned());
-            allowed.push("output".to_owned());
-            allowed.push("format".to_owned());
-            allowed.push("overwrite".to_owned());
-        }
-        other => return Err(format!("Unknown smart collection action '{other}'")),
+        "status" | "list" => Ok(QUERY_FIELDS),
+        "describe" | "members" | "delete" | "refresh" => Ok(NAMED_FIELDS),
+        "create" => Ok(CREATE_FIELDS),
+        "update" => Ok(UPDATE_FIELDS),
+        "convert" => Ok(CONVERT_FIELDS),
+        "export" => Ok(EXPORT_FIELDS),
+        other => Err(format!("Unknown smart collection action '{other}'")),
     }
-    Ok(allowed)
 }
 
 /// Validates one rule tree against the field, operator and limit rules.
@@ -549,7 +538,7 @@ fn name(fields: &Value) -> R<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .ok_or("The request carries no collection name")
+        .ok_or_else(|| "The request carries no collection name".to_owned())
 }
 
 fn status(config: &Config) -> R<Value> {
@@ -714,19 +703,27 @@ fn update(collection_name: String, fields: &Value, config: &Config) -> R<Value> 
     let catalog = open_catalog(config)?;
     let stamp = catalog_stamp(&catalog);
     let now = now_ms();
-    let collection = &mut store.collections[index];
-    if let Some(candidate) = new_name {
-        collection.name = candidate;
+    {
+        let collection = &mut store.collections[index];
+        if let Some(candidate) = new_name {
+            collection.name = candidate;
+        }
+        if let Some(parsed) = parsed {
+            collection.rules = Some(parsed);
+            collection.kind = KIND_SMART.to_owned();
+        }
+        collection.updated_ms = now;
+        collection.catalog_stamp = stamp.clone();
+        refresh_membership(collection, &catalog, &stamp);
     }
-    if let Some(parsed) = parsed {
-        collection.rules = Some(parsed);
-        collection.kind = KIND_SMART.to_owned();
-    }
-    collection.updated_ms = now;
-    collection.catalog_stamp = stamp.clone();
-    refresh_membership(collection, &catalog, &stamp);
+    let final_name = store.collections[index].name.clone();
     sort_store(&mut store);
     save_store(&config.store_dir, &store)?;
+    let collection = store
+        .collections
+        .iter()
+        .find(|entry| entry.name == final_name)
+        .ok_or_else(|| format!("The updated collection '{final_name}' vanished from the store"))?;
     Ok(json!({
         "action": "update",
         "operation": OPERATION,
@@ -814,6 +811,7 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
         .collections
         .iter()
         .find(|collection| collection.name == collection_name)
+        .cloned()
         .ok_or_else(|| format!("No smart collection named '{collection_name}'"))?;
     if store.collections.iter().any(|c| c.name == target) {
         if !overwrite {
@@ -834,7 +832,7 @@ fn convert(collection_name: String, fields: &Value, config: &Config) -> R<Value>
         created_ms: now,
         updated_ms: now,
         refreshed_ms: now,
-        catalog_stamp: stamp,
+        catalog_stamp: stamp.clone(),
     };
     // The saved copy snapshots exactly what the source resolves to right
     // now, so refreshing it never moves its contents again.
@@ -1010,7 +1008,7 @@ fn nfo_tag(text: &str, tag: &str) -> Option<String> {
 /// Parses a duration stated as seconds, `MM:SS` or `HH:MM:SS`.
 fn parse_duration(value: &str) -> Option<f64> {
     let value = value.trim();
-    if let Ok(secs) = parse_number(value) {
+    if let Some(secs) = parse_number(value) {
         return (secs >= 0.0).then_some(secs);
     }
     let parts: Vec<&str> = value.split(':').collect();
@@ -1470,14 +1468,15 @@ mod tests {
         );
         for action in ACTIONS {
             let allowed = allowed_fields_for_action(action).expect("the action is published");
-            assert!(allowed.contains(&"action".to_owned()));
+            assert!(allowed.contains(&"action"));
         }
         assert!(allowed_fields_for_action("nonsense").is_err());
         let create = allowed_fields_for_action("create").unwrap();
-        assert!(create.contains(&"rules".to_owned()));
+        assert!(create.contains(&"rules"));
+        assert!(!create.contains(&"format"));
         let export = allowed_fields_for_action("export").unwrap();
-        assert!(export.contains(&"format".to_owned()));
-        assert!(!export.contains(&"rules".to_owned()));
+        assert!(export.contains(&"format"));
+        assert!(!export.contains(&"rules"));
     }
 
     #[test]
@@ -1614,7 +1613,7 @@ mod tests {
         let collection = SmartCollection {
             name: "probe".to_owned(),
             kind: KIND_SMART.to_owned(),
-            rules: Some(serde_json::from_value(rule("folder", "contains", "/lib")).into()),
+            rules: Some(serde_json::from_value(rule("folder", "contains", "/lib")).unwrap()),
             members: Vec::new(),
             created_ms: 0,
             updated_ms: 0,
@@ -1678,9 +1677,11 @@ mod tests {
 
     #[test]
     fn wav_headers_state_their_own_duration() {
-        // A 44.1 kHz mono 16-bit WAV holding one second of silence.
-        let byte_rate = 44_100u32;
-        let data = vec![0u8; byte_rate as usize * 2];
+        // A 44.1 kHz mono 16-bit WAV holding one second of silence: the
+        // average byte rate is 44.1k samples per second times two bytes
+        // per sample, and the data chunk holds exactly one second of it.
+        let byte_rate = 44_100u32 * 2;
+        let data = vec![0u8; byte_rate as usize];
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
         bytes.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
@@ -1852,7 +1853,7 @@ mod tests {
             &config,
         )
         .expect("the m3u export succeeds");
-        let text = fs::read_to_string(&m3u["path"]).unwrap();
+        let text = fs::read_to_string(m3u["path"].as_str().unwrap()).unwrap();
         assert!(text.starts_with("#EXTM3U\n"), "{text}");
         assert!(text.contains("/lib/Star Trek First.mp4"), "{text}");
 
@@ -1868,7 +1869,7 @@ mod tests {
             &config,
         )
         .expect("the pls export succeeds");
-        let text = fs::read_to_string(&pls["path"]).unwrap();
+        let text = fs::read_to_string(pls["path"].as_str().unwrap()).unwrap();
         assert!(text.starts_with("[playlist]\n"), "{text}");
         assert!(text.contains("NumberOfEntries=2"), "{text}");
 
@@ -1877,13 +1878,15 @@ mod tests {
             &config,
         )
         .expect("the json export succeeds");
-        let value: Value = serde_json::from_str(&fs::read_to_string(&exported["path"]).unwrap()).unwrap();
+        let value: Value =
+            serde_json::from_str(&fs::read_to_string(exported["path"].as_str().unwrap()).unwrap())
+                .unwrap();
         assert_eq!(value["entries"], json!(2));
 
         // The default export path comes from the runtime setting.
         let config = Config {
             export_format: "pls".to_owned(),
-            ..config(&temp)
+            ..config
         };
         let defaulted = operation(
             &json!({"action": "export", "name": "Trek saved", "overwrite": true}),
@@ -1940,7 +1943,7 @@ mod tests {
 
         let config = Config {
             auto_refresh: false,
-            ..config(&temp)
+            ..config
         };
         write_catalog(
             &temp,
