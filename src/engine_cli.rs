@@ -3052,6 +3052,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "surround_upmix" => {
+            let allowed = crate::surround_upmix::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown surround_upmix action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown surround_upmix field {key:?}"));
+                }
+            }
+        }
         "live_voice_chain" => {
             const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
             for (key, value) in fields {
@@ -7739,6 +7750,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "surround_upmix" {
+        crate::surround_upmix::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -8816,6 +8830,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8842,6 +8857,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
+                "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8869,6 +8885,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_reverb" {
                 crate::audio_reverb::validate_defaults(&saved_map)?;
+            }
+            if name == "surround_upmix" {
+                crate::surround_upmix::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -9949,6 +9968,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "surround_upmix" => {
+            sync_memory_budget_settings()?;
+            crate::surround_upmix::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;

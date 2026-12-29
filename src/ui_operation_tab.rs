@@ -4985,6 +4985,75 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the surround upmix panel shows after a run.
+fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let layout = response["layout"].as_str().unwrap_or("5.1");
+    let mode = response["mode"].as_str().unwrap_or("dpl");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Surround upmix: {layout} layout  ·  {mode} mode  ·  {processed} file(s)  ·  mode {resource_mode}"
+        ),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        let channels = report["channels"].as_u64().unwrap_or(0);
+        let order = report["channel_order"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        push_wrapped(
+            &mut lines,
+            format!("{name}  ·  {channels} channel(s)  ·  {order}"),
+        );
+        let correlation = report["measured_correlation"].as_f64().unwrap_or(0.0);
+        let centre = report["center_level_dbfs"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Centre dialogue {centre:.1} dBFS  ·  source correlation {correlation:.2}"),
+        );
+        let surround = report["measured_surround_correlation"].as_f64().unwrap_or(0.0);
+        let width = report["surround_width"].as_f64().unwrap_or(0.0);
+        let ambience = report["ambience"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Surround decorrelation {surround:.2}  ·  width {width:.2}  ·  ambience {ambience:.2}"),
+        );
+        let lfe = report["lfe_level_dbfs"].as_f64().unwrap_or(0.0);
+        let crossover = report["crossover_hz"].as_f64().unwrap_or(0.0);
+        let sub = report["sub_fundamental_hz"].as_f64();
+        push_wrapped(
+            &mut lines,
+            match sub {
+                Some(value) => format!(
+                    "Low frequency {lfe:.1} dBFS  ·  crossover {crossover:.0} Hz  ·  sub {value:.1} Hz"
+                ),
+                None => format!("Low frequency {lfe:.1} dBFS  ·  crossover {crossover:.0} Hz"),
+            },
+        );
+        let peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+        let ceiling = report["peak_ceiling_db"].as_f64().unwrap_or(0.0);
+        let reduction = report["limiter_reduction_db"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Output {peak:.1} dBFS  ·  ceiling {ceiling:.1} dBFS  ·  reduction {reduction:.1} dB"),
+        );
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10421,6 +10490,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "surround_upmix" {
+            let lines = format_surround_upmix_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -10810,6 +10885,7 @@ fn operation_result_lines(
                 | "speech_boost"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -13445,6 +13521,12 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "surround_upmix" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -15088,6 +15170,29 @@ impl App {
                     ("overwrite", false),
                     ("strip_metadata", true),
                     ("early_reflections", true),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "surround_upmix" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("bass_management", true),
+                    ("binaural", false),
+                    ("limiter", true),
+                    ("overwrite", false),
+                    ("strip_metadata", false),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
@@ -18176,6 +18281,76 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("surround_upmix", "layout") => "Target layout".into(),
+                        ("surround_upmix", "mode") => "Upmix mode".into(),
+                        ("surround_upmix", "center_extract") => "Centre extraction".into(),
+                        ("surround_upmix", "center_gain_db") => "Centre extract gain (dB)".into(),
+                        ("surround_upmix", "correlation_window_ms") => {
+                            "Correlation window (ms)".into()
+                        }
+                        ("surround_upmix", "correlation_smooth_ms") => {
+                            "Correlation smooth (ms)".into()
+                        }
+                        ("surround_upmix", "surround_level") => "Surround level".into(),
+                        ("surround_upmix", "surround_width") => "Surround width".into(),
+                        ("surround_upmix", "surround_delay_ms") => "Surround delay (ms)".into(),
+                        ("surround_upmix", "surround_side_gain") => "Surround side gain".into(),
+                        ("surround_upmix", "surround_crossfeed") => "Surround crossfeed".into(),
+                        ("surround_upmix", "ambience") => "Ambience".into(),
+                        ("surround_upmix", "modulation_depth_ms") => {
+                            "Modulation depth (ms)".into()
+                        }
+                        ("surround_upmix", "modulation_hz") => "Modulation rate (Hz)".into(),
+                        ("surround_upmix", "surround_side_offset_ms") => {
+                            "Surround side offset (ms)".into()
+                        }
+                        ("surround_upmix", "back_delay_ms") => "Back delay (ms)".into(),
+                        ("surround_upmix", "back_share") => "Back share".into(),
+                        ("surround_upmix", "height_delay_ms") => "Height delay (ms)".into(),
+                        ("surround_upmix", "height_corner_hz") => "Height corner (Hz)".into(),
+                        ("surround_upmix", "height_front_share") => "Height front share".into(),
+                        ("surround_upmix", "height_middle_share") => "Height middle share".into(),
+                        ("surround_upmix", "height_rear_share") => "Height rear share".into(),
+                        ("surround_upmix", "lfe_source") => "Low frequency source".into(),
+                        ("surround_upmix", "crossover_hz") => "Crossover (Hz)".into(),
+                        ("surround_upmix", "lfe_gain_db") => "Low frequency level (dB)".into(),
+                        ("surround_upmix", "sub_amount") => "Sub octave amount".into(),
+                        ("surround_upmix", "sub_fundamental_min_hz") => {
+                            "Sub search min (Hz)".into()
+                        }
+                        ("surround_upmix", "sub_fundamental_max_hz") => {
+                            "Sub search max (Hz)".into()
+                        }
+                        ("surround_upmix", "sub_envelope_ms") => "Sub envelope (ms)".into(),
+                        ("surround_upmix", "bass_management") => "Bass management".into(),
+                        ("surround_upmix", "bass_rolloff_hz") => "Bass rolloff (Hz)".into(),
+                        ("surround_upmix", "front_left_gain_db") => "Front left level (dB)".into(),
+                        ("surround_upmix", "front_right_gain_db") => {
+                            "Front right level (dB)".into()
+                        }
+                        ("surround_upmix", "front_center_gain_db") => {
+                            "Front centre level (dB)".into()
+                        }
+                        ("surround_upmix", "surround_left_gain_db") => {
+                            "Surround left level (dB)".into()
+                        }
+                        ("surround_upmix", "surround_right_gain_db") => {
+                            "Surround right level (dB)".into()
+                        }
+                        ("surround_upmix", "back_gain_db") => "Back level (dB)".into(),
+                        ("surround_upmix", "height_gain_db") => "Height level (dB)".into(),
+                        ("surround_upmix", "binaural") => "Binaural headphone render".into(),
+                        ("surround_upmix", "binaural_distance") => "Listener distance".into(),
+                        ("surround_upmix", "binaural_notch_depth") => {
+                            "Binaural notch depth".into()
+                        }
+                        ("surround_upmix", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
+                        ("surround_upmix", "limiter") => "Peak limiter".into(),
+                        ("surround_upmix", "limiter_lookahead_ms") => {
+                            "Limiter lookahead (ms)".into()
+                        }
+                        ("surround_upmix", "limiter_release_ms") => "Limiter release (ms)".into(),
+                        ("surround_upmix", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -30054,6 +30229,166 @@ mod operation_tests {
         assert!(
             app.operation.result.starts_with("Error:")
                 && app.operation.result.contains("diffusion"),
+            "{}",
+            app.operation.result
+        );
+    }
+
+    #[test]
+    fn the_surround_upmix_panel_upmixes_a_programme_and_shows_the_layout() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-surround-upmix");
+        let source = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &source,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:surround_upmix").unwrap();
+
+        // Every parameter the operation reads is offered by the panel, on
+        // whichever page of fields it sits.
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:center_extract",
+            "op:field:correlation_window_ms",
+            "op:field:correlation_smooth_ms",
+            "op:field:surround_level",
+            "op:field:surround_side_gain",
+            "op:field:modulation_depth_ms",
+            "op:field:modulation_hz",
+            "op:field:surround_side_offset_ms",
+            "op:field:back_delay_ms",
+            "op:field:back_share",
+            "op:field:height_delay_ms",
+            "op:field:height_corner_hz",
+            "op:field:height_front_share",
+            "op:field:height_middle_share",
+            "op:field:height_rear_share",
+            "op:field:crossover_hz",
+            "op:field:sub_fundamental_min_hz",
+            "op:field:sub_fundamental_max_hz",
+            "op:field:sub_envelope_ms",
+            "op:field:binaural_notch_depth",
+            "op:field:peak_ceiling_db",
+            "op:field:limiter_lookahead_ms",
+            "op:field:limiter_release_ms",
+            "op:toggle:bass_management",
+            "op:toggle:binaural",
+            "op:toggle:limiter",
+        ] {
+            assert!(reached.contains(action), "{action}");
+        }
+        assert!(
+            reached
+                .iter()
+                .any(|action| action.starts_with("op:choice:layout:")),
+            "the panel offers the layout choices"
+        );
+        assert!(
+            reached.contains("op:choice:mode:passthrough"),
+            "the panel offers passthrough mode"
+        );
+
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let out = data.path.join("surround.wav");
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.operation
+            .fields
+            .insert("modulation_depth_ms".into(), "7.5".into());
+        app.operation
+            .fields
+            .insert("limiter_lookahead_ms".into(), "12.0".into());
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let upmix: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(upmix["layout"], serde_json::json!("5.1"));
+        assert_eq!(
+            upmix["files"][0]["report"]["channels"],
+            serde_json::json!(6)
+        );
+        assert_eq!(
+            upmix["files"][0]["report"]["modulation_depth_ms"],
+            serde_json::json!(7.5)
+        );
+        assert_eq!(
+            upmix["files"][0]["report"]["limiter_lookahead_ms"],
+            serde_json::json!(12.0)
+        );
+        let (lines, _) = operation_result_lines(
+            "surround_upmix",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("surround_upmix formats human-readable lines");
+        assert!(lines[0].contains("Surround upmix:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("6 channel(s)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // Passthrough mode selected via the panel keeps audio in FL/FR and leaves
+        // FC/LFE/SL/SR silent.
+        let pt_out = data.path.join("passthrough.wav");
+        app.operation.output = pt_out.to_str().unwrap().to_owned();
+        app.action("op:choice:mode:passthrough").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(pt_out.is_file(), "{}", app.operation.result);
+        let pt_doc: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(pt_doc["mode"], serde_json::json!("passthrough"));
+        assert_eq!(
+            pt_doc["files"][0]["report"]["center_level_dbfs"],
+            serde_json::json!(-120.0)
+        );
+        app.action("op:choice:mode:dpl").unwrap();
+
+        // An out-of-range centre extraction is refused, names the field,
+        // and leaves no delivery behind.
+        let bad = data.path.join("bad.wav");
+        app.operation.output = bad.to_str().unwrap().to_owned();
+        app.operation.fields.insert("center_extract".into(), "1.5".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            !bad.exists(),
+            "an out-of-range centre extraction must not write a delivery"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("center_extract"),
             "{}",
             app.operation.result
         );
