@@ -11208,6 +11208,11 @@ fn decode_color_scopes_video(
 /// writes to.
 pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     let settings = runtime_settings().unwrap_or_default();
+    let mut extensions = crate::library::configured_extensions();
+    // Include photos in the default catalog without widening custom scan lists.
+    if extensions == crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS {
+        extensions.extend(crate::media_metadata::IMAGE_EXTENSIONS.iter().map(|ext| ext.to_string()));
+    }
     let catalog_dir = settings
         .get_text("library.catalog_dir")
         .ok()
@@ -11218,7 +11223,7 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     crate::library_catalog::Config {
         catalog_dir,
         scan: crate::library_catalog::ScanOptions {
-            extensions: crate::library::configured_extensions(),
+            extensions,
             probe_content: crate::library::configured_probe_content(),
         },
         digest_content: settings

@@ -25,9 +25,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The image extensions the library catalogues alongside the media files.
-pub const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp",
-];
+pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp"];
 
 /// The container kinds extraction recognizes, by the name the report carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +36,8 @@ pub enum Container {
     Matroska,
     /// An MPEG audio file: MP3, MP2.
     Mp3,
+    /// AAC in an audio data transport stream.
+    Aac,
     /// A native FLAC file.
     Flac,
     /// An Ogg container carrying Vorbis.
@@ -83,6 +83,7 @@ impl Container {
             Self::Mp4 => "mp4",
             Self::Matroska => "matroska",
             Self::Mp3 => "mp3",
+            Self::Aac => "aac",
             Self::Flac => "flac",
             Self::OggVorbis => "ogg_vorbis",
             Self::OggOpus => "ogg_opus",
@@ -220,7 +221,8 @@ mod base64_bytes {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(deserializer)?;
-        B64.decode(text.as_bytes()).map_err(serde::de::Error::custom)
+        B64.decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -359,7 +361,7 @@ pub struct CoverArt {
 }
 
 /// One stream of a container: a video, audio or subtitle track.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stream {
     /// The position of the stream within the container, from zero.
     pub index: usize,
@@ -451,11 +453,33 @@ impl ExtractedMetadata {
 /// Recognizes the container of one file from its leading bytes, falling back
 /// to the file extension when the magic says nothing.
 pub fn detect_container(path: &Path, head: &[u8]) -> Container {
+    if head.starts_with(b"ID3") {
+        return if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"))
+        {
+            Container::Aac
+        } else {
+            Container::Mp3
+        };
+    }
+    if head.starts_with(b"BM") {
+        return Container::Bmp;
+    }
+    if head.starts_with(b"#!AMR") {
+        return Container::Amr;
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Container::Png;
+    }
+    if head.starts_with(&[0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11]) {
+        return Container::Asf;
+    }
     if head.len() >= 4 {
         match &head[0..4] {
             b"fLaC" => return Container::Flac,
             b"OggS" => return ogg_container(head),
-            b"ID3" => return Container::Mp3,
+
             b"RIFF" => {
                 if head.len() >= 12 {
                     return match &head[8..12] {
@@ -472,10 +496,10 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
                 }
             }
             b"GIF8" => return Container::Gif,
-            b"BM" => return Container::Bmp,
+
             b"\x1a\x45\xdf\xa3" => return Container::Matroska,
             b"MAC " => return Container::Unknown,
-            b"#!AMR" => return Container::Amr,
+
             b"FLV\x01" => return Container::Flv,
             _ => {}
         }
@@ -492,12 +516,15 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         {
             return Container::Tiff;
         }
+        if head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
+            return Container::Aac;
+        }
         // An MPEG frame without an ID3 prefix is still MPEG audio.
         if head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0 {
             return Container::Mp3;
         }
         // An MPEG transport stream carries 0x47 every 188 bytes.
-        if head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47 {
+        if head.len() > 376 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47 {
             return Container::MpegTs;
         }
     }
@@ -512,6 +539,7 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         Some("mkv" | "mka" | "webm" | "mk3d") => Container::Matroska,
         Some("mp3" | "mp2" | "mp1" | "m2a") => Container::Mp3,
         Some("flac") => Container::Flac,
+        Some("aac") => Container::Aac,
         Some("ogg" | "oga" | "ogv") => Container::OggVorbis,
         Some("opus") => Container::OggOpus,
         Some("wav" | "wave") => Container::Wav,
@@ -695,16 +723,23 @@ fn apply_tag_key(descriptive: &mut Descriptive, raw_key: &str, value: &str) {
             descriptive.composer.get_or_insert_with(|| value.to_owned());
         }
         "publisher" => {
-            descriptive.publisher.get_or_insert_with(|| value.to_owned());
+            descriptive
+                .publisher
+                .get_or_insert_with(|| value.to_owned());
         }
         "collection" => {
-            descriptive.collection.get_or_insert_with(|| value.to_owned());
+            descriptive
+                .collection
+                .get_or_insert_with(|| value.to_owned());
         }
         "language" => {
             descriptive.language.get_or_insert_with(|| value.to_owned());
         }
         _ => {
-            descriptive.tags.entry(key).or_insert_with(|| value.to_owned());
+            descriptive
+                .tags
+                .entry(key)
+                .or_insert_with(|| value.to_owned());
         }
     }
 }
@@ -736,8 +771,8 @@ fn vorbis_comment_fields(block: &[u8]) -> Vec<(String, String)> {
         Some(pos) if pos + 4 <= block.len() => pos,
         _ => return fields,
     };
-    let count = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
-        as usize;
+    let count =
+        u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]) as usize;
     pos += 4;
     for _ in 0..count {
         if pos + 4 > block.len() {
@@ -746,7 +781,9 @@ fn vorbis_comment_fields(block: &[u8]) -> Vec<(String, String)> {
         let len = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]])
             as usize;
         pos += 4;
-        let Some(end) = pos.checked_add(len) else { break };
+        let Some(end) = pos.checked_add(len) else {
+            break;
+        };
         if end > block.len() {
             break;
         }
@@ -793,10 +830,18 @@ fn flac_picture_cover(body: &[u8]) -> Option<CoverArt> {
 /// The bitrate table of one MPEG audio layer, in kilobits per second.
 fn bitrate_table(mpeg1: bool, layer: u8) -> [u32; 16] {
     match (mpeg1, layer) {
-        (true, 1) => [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0],
-        (true, _) => [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],
-        (false, 3) => [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
-        (false, _) => [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0],
+        (true, 1) => [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+        ],
+        (true, _) => [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ],
+        (false, 3) => [
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ],
+        (false, _) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+        ],
     }
 }
 
@@ -897,11 +942,13 @@ fn mpeg_frame_walk(bytes: &[u8], start: usize) -> Option<(u32, u32, f64, usize, 
     let mut first: Option<MpegFrame> = None;
     let mut duration = 0.0f64;
     let mut frames = 0usize;
-    let mut misses = 0usize;
-    while pos + 4 <= bytes.len() && frames < 4_000_000 {
+    while pos + 4 <= bytes.len() {
         match parse_mpeg_frame(bytes, pos) {
             Some(frame) => {
                 let length = frame.length;
+                if length > bytes.len() - pos {
+                    break;
+                }
                 let samples_per_frame = frame.samples_per_frame;
                 let sample_rate = frame.sample_rate;
                 if first.is_none() {
@@ -909,12 +956,10 @@ fn mpeg_frame_walk(bytes: &[u8], start: usize) -> Option<(u32, u32, f64, usize, 
                 }
                 duration += f64::from(samples_per_frame) / f64::from(sample_rate);
                 frames += 1;
-                misses = 0;
                 pos += length;
             }
             None => {
-                misses += 1;
-                if misses >= 8 {
+                if frames > 0 {
                     break;
                 }
                 pos += 1;
@@ -933,7 +978,13 @@ fn mpeg_frame_walk(bytes: &[u8], start: usize) -> Option<(u32, u32, f64, usize, 
 }
 
 /// The frame offset an Xing, Info or VBRI header names, or scans for.
-fn xing_frame_offset(frame: &[u8], sample_rate: u32, version: u8, layer: u8, channels: u32) -> Option<(Vec<u8>, usize)> {
+fn xing_frame_offset(
+    frame: &[u8],
+    sample_rate: u32,
+    version: u8,
+    layer: u8,
+    channels: u32,
+) -> Option<(Vec<u8>, usize)> {
     // The side information of the first frame carries the header; its size
     // depends on the version, the layer and the channel mode.
     let side = match (version, layer, channels) {
@@ -1151,7 +1202,11 @@ fn read_id3v2(
         // The product's frame-flag convention: byte 9 of the frame header
         // carries the unsynchronisation (0x02) and data-length-indicator
         // (0x01) bits for v2.4 frames.
-        let frame_flags = if major >= 4 && body.len() >= pos + 10 { body[pos + 9] } else { 0 };
+        let frame_flags = if major >= 4 && body.len() >= pos + 10 {
+            body[pos + 9]
+        } else {
+            0
+        };
         let frame_unsynchronised;
         let payload = if frame_flags & 0x02 != 0 {
             frame_unsynchronised = id3_unsync(raw);
@@ -1174,7 +1229,7 @@ fn read_id3v2(
                 }
             }
             "CHAP" => {
-                if let Some(chapter) = chap_chapter(payload) {
+                if let Some(chapter) = chap_chapter(payload, major) {
                     chapters.push(chapter);
                 }
             }
@@ -1208,7 +1263,10 @@ fn read_id3v2(
             }
             "TLEN" | "TLE" => {
                 if let Some(text) = id3_text(payload) {
-                    descriptive.tags.entry("LENGTH_MS".to_owned()).or_insert(text);
+                    descriptive
+                        .tags
+                        .entry("LENGTH_MS".to_owned())
+                        .or_insert(text);
                 }
             }
             "TDAT" | "TYE" => {
@@ -1224,7 +1282,10 @@ fn read_id3v2(
             _ => {
                 if let Some(key) = id3_extra_key(&id) {
                     if let Some(text) = id3_text(payload) {
-                        descriptive.tags.entry(key.to_owned()).or_insert_with(|| text);
+                        descriptive
+                            .tags
+                            .entry(key.to_owned())
+                            .or_insert_with(|| text);
                     }
                 }
             }
@@ -1241,7 +1302,10 @@ fn read_id3v2(
 
 /// Folds one product tag record into the descriptive record without
 /// overwriting a value already read.
-fn fold_track_tags(tags: &crate::audio_track_splitter::tags::TrackTags, descriptive: &mut Descriptive) {
+fn fold_track_tags(
+    tags: &crate::audio_track_splitter::tags::TrackTags,
+    descriptive: &mut Descriptive,
+) {
     if let Some(value) = tags.title.clone().filter(|v| !v.is_empty()) {
         descriptive.title.get_or_insert(value);
     }
@@ -1371,55 +1435,36 @@ fn apic_cover(id: &str, payload: &[u8]) -> Option<CoverArt> {
     Some(cover_art_from_bytes(&mime, data))
 }
 
-/// Reads one CHAP chapter frame, returning the raw start/end values and
-/// title. Whether those values are CD-frame addresses, byte offsets, or
-/// milliseconds is resolved by the caller once the audio bitrate is known.
-fn chap_chapter(payload: &[u8]) -> Option<(u32, u32, Option<String>)> {
-    if payload.len() < 9 {
-        return None;
-    }
-    let end = payload.iter().position(|byte| *byte == 0).unwrap_or(payload.len());
-    let title = String::from_utf8_lossy(&payload[..end]).trim().to_owned();
-    let start = u32::from_be_bytes([payload[end + 1], payload[end + 2], payload[end + 3], payload[end + 4]]);
-    let stop = u32::from_be_bytes([
-        payload[end + 5],
-        payload[end + 6],
-        payload[end + 7],
-        payload[end + 8],
-    ]);
-    Some((start, stop, (!title.is_empty()).then_some(title)))
-}
-
-/// Converts one raw CHAP record into seconds using the standard three-way
-/// heuristic: CD-frame addresses first, then byte offsets (when they fit the
-/// file), then milliseconds.
-fn chap_seconds(raw: (u32, u32), file_size: usize, bitrate_bps: Option<u32>) -> Option<(f64, f64)> {
-    fn cd_frame(value: u32) -> Option<f64> {
-        let minutes = (value >> 24) & 0xff;
-        let seconds = (value >> 16) & 0xff;
-        let frames = (value >> 8) & 0xff;
-        if value & 0xff != 0 || minutes > 99 || seconds > 59 || frames > 59 {
-            None
+/// CHAP stores millisecond timestamps, followed by two independent byte offsets.
+/// Embedded TIT2 is the display name. Keep the element ID as a fallback.
+fn chap_chapter(payload: &[u8], major: u8) -> Option<(u32, u32, Option<String>)> {
+    let end = payload.iter().position(|byte| *byte == 0)?;
+    let body = payload.get(end + 1..)?;
+    let start = u32::from_be_bytes(body.get(..4)?.try_into().ok()?);
+    let stop = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+    let mut frames = body.get(16..).unwrap_or_default();
+    let mut title = None;
+    while frames.len() >= 10 {
+        let len = if major >= 4 {
+            synchsafe(&frames[4..8])
         } else {
-            Some(f64::from(minutes) * 60.0 + f64::from(seconds) + f64::from(frames) / 75.0)
+            u32::from_be_bytes(frames[4..8].try_into().ok()?)
+        } as usize;
+        let Some(data) = frames.get(10..10 + len) else {
+            break;
+        };
+        if &frames[..4] == b"TIT2" {
+            title = id3_text(data);
+            break;
         }
+        frames = &frames[10 + len..];
     }
-    let (start, stop) = raw;
-    let as_cd = cd_frame(start).zip(cd_frame(stop));
-    if let Some((start, stop)) = as_cd {
-        return Some((start, stop));
-    }
-    let as_offset = |value: u32| -> Option<f64> {
-        if usize::try_from(value).ok()? > file_size.saturating_add(64) {
-            return None;
-        }
-        let bitrate = bitrate_bps? as f64;
-        Some(f64::from(value) * 8.0 / bitrate)
-    };
-    if let (Some(start), Some(stop)) = (as_offset(start), as_offset(stop)) {
-        return Some((start, stop));
-    }
-    Some((f64::from(start) / 1000.0, f64::from(stop) / 1000.0))
+    let id = String::from_utf8_lossy(&payload[..end]).trim().to_owned();
+    Some((
+        start,
+        stop,
+        title.or_else(|| (!id.is_empty()).then_some(id)),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,7 +1482,7 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
     let mut max_granule: u64 = 0;
     let mut packets: Vec<Vec<u8>> = Vec::new();
     let mut payload: Vec<u8> = Vec::new();
-    const PACKET_CAP: usize = 16 * 1024 * 1024;
+
     while pos + 27 <= bytes.len() {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
@@ -1458,7 +1503,6 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
             bytes[pos + 16],
             bytes[pos + 17],
         ]);
-        let header_type = bytes[pos + 5];
         let segment_count = usize::from(bytes[pos + 26]);
         if pos + 27 + segment_count > bytes.len() {
             break;
@@ -1478,7 +1522,6 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
         if granule != u64::MAX && granule > max_granule {
             max_granule = granule;
         }
-        let _ = header_type;
         if packets.len() < 2 {
             let mut cursor = body_start;
             for &segment in table {
@@ -1487,9 +1530,6 @@ fn ogg_scan(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, u64)> {
                 cursor += take;
                 if segment < 255 {
                     packets.push(std::mem::take(&mut payload));
-                    if packets.last().map(|p| p.len()).unwrap_or(0) > PACKET_CAP {
-                        packets.truncate(2);
-                    }
                     if packets.len() >= 2 {
                         break;
                     }
@@ -1545,38 +1585,26 @@ fn read_ogg(
     } else if identification.starts_with(b"\x7fFLAC") {
         kind = "flac";
         technical.audio_codec = Some("flac".to_owned());
-        // The packed stream facts sit after the capture pattern and version
-        // bytes; accept whichever of the two candidate offsets carries a
-        // plausible sample rate so either packet layout reads correctly.
-        for offset in [8usize, 10usize] {
-            if identification.len() < offset + 8 {
-                continue;
-            }
-            let packed = u64::from_be_bytes(
-                identification[offset..offset + 8]
-                    .try_into()
-                    .unwrap_or([0; 8]),
-            );
-            let sample_rate = ((packed >> 44) & 0xfffff) as u32;
-            if (4000..=384000).contains(&sample_rate) {
-                technical.sample_rate_hz = Some(sample_rate);
-                technical.channels = Some(((((packed >> 41) & 0x7) + 1) as u32).max(1));
-                technical.bit_depth = Some((((packed >> 36) & 0x1f) + 1) as u32);
-                let total = packed & 0xffff_ffff_f;
-                if total > 0 {
-                    technical.duration_seconds = Some(total as f64 / f64::from(sample_rate));
-                }
-                break;
-            }
+        // Ogg mapping header, fLaC, block header, then STREAMINFO.
+        if identification.get(9..13) != Some(b"fLaC") || identification.len() < 51 {
+            return Err("Invalid Ogg FLAC mapping header".into());
         }
+        let packed = u64::from_be_bytes(identification[27..35].try_into().unwrap());
+        let rate = (packed >> 44) as u32;
+        if rate == 0 {
+            return Err("Invalid Ogg FLAC sample rate".into());
+        }
+        technical.sample_rate_hz = Some(rate);
+        technical.channels = Some(((packed >> 41) & 7) as u32 + 1);
+        technical.bit_depth = Some(((packed >> 36) & 31) as u32 + 1);
+        let total = packed & 0xf_ffff_ffff;
+        let samples = if total == 0 { max_granule } else { total };
+        technical.duration_seconds = (samples > 0).then(|| samples as f64 / f64::from(rate));
     } else {
         return Err("the Ogg identification header is not Vorbis, Opus or FLAC".to_owned());
     }
-    // The comment header carries the tags and any picture. For Ogg FLAC the
-    // packet is the VORBIS_COMMENT body directly; the other kinds carry a
-    // magic prefix that must be skipped.
-    let comment_block = if kind == "flac" {
-        comment
+    let comment_block = if kind == "flac" && comment.len() >= 4 && comment[0] & 0x7f == 4 {
+        &comment[4..]
     } else if comment.len() >= 8 && &comment[0..8] == b"OpusTags" {
         &comment[8..]
     } else if comment.len() >= 7 && comment[0] == 0x03 && &comment[1..7] == b"vorbis" {
@@ -1597,24 +1625,21 @@ fn read_ogg(
         }
         apply_tag_key(descriptive, &key, &value);
     }
-    if let Some(language) = descriptive.language.clone() {
-        let code = crate::library_search::normalize_language(&language);
-        if code.len() == 3 && code.chars().all(|c| c.is_ascii_lowercase()) {
-            streams.push(Stream {
-                index: 0,
-                kind: "audio".to_owned(),
-                codec: kind.to_owned(),
-                language: Some(code),
-                name: None,
-                width: None,
-                height: None,
-                sample_rate_hz: technical.sample_rate_hz,
-                channels: technical.channels,
-                bit_depth: technical.bit_depth,
-                duration_seconds: technical.duration_seconds,
-            });
-        }
-    }
+    let language = descriptive
+        .language
+        .as_deref()
+        .map(crate::library_search::normalize_language)
+        .filter(|code| code.len() == 3 && code.bytes().all(|c| c.is_ascii_lowercase()));
+    streams.push(Stream {
+        kind: "audio".to_owned(),
+        codec: kind.to_owned(),
+        language,
+        sample_rate_hz: technical.sample_rate_hz,
+        channels: technical.channels,
+        bit_depth: technical.bit_depth,
+        duration_seconds: technical.duration_seconds,
+        ..Stream::default()
+    });
     Ok(())
 }
 
@@ -1725,9 +1750,33 @@ fn wav_codec(format: u16) -> &'static str {
         0x0011 => "ima_adpcm",
         0x0002 | 0x0016 => "adpcm",
         0x0055 => "mpeg",
-        0x00ff => "extensible",
+        0x00ff => "aac",
+        0x0160 | 0x0161 => "wma",
+        0x0162 => "wma_pro",
+        0x0163 => "wma_lossless",
+        0x2000 => "ac3",
+        0x2001 => "dts",
         0xfffe => "extensible",
         _ => "unknown",
+    }
+}
+
+fn embedded_id3(
+    bytes: &[u8],
+    descriptive: &mut Descriptive,
+    chapters: &mut Vec<Chapter>,
+    cover: &mut Vec<CoverArt>,
+) {
+    let mut marks = Vec::new();
+    let mut picture = None;
+    read_id3v2(bytes, descriptive, &mut marks, &mut picture);
+    cover.extend(picture);
+    for (start, stop, title) in marks {
+        chapters.push(Chapter {
+            start_seconds: f64::from(start) / 1000.0,
+            end_seconds: (stop != u32::MAX && stop > start).then(|| f64::from(stop) / 1000.0),
+            title,
+        });
     }
 }
 
@@ -1737,6 +1786,8 @@ fn read_wav(
     descriptive: &mut Descriptive,
     technical: &mut Technical,
     streams: &mut Vec<Stream>,
+    chapters: &mut Vec<Chapter>,
+    cover: &mut Vec<CoverArt>,
 ) -> R<()> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a RIFF WAVE file".to_owned());
@@ -1749,6 +1800,8 @@ fn read_wav(
     let mut channels: Option<u32> = None;
     let mut bit_depth: Option<u32> = None;
     let mut info_tags: Vec<(String, String)> = Vec::new();
+    let mut cues = Vec::new();
+    let mut labels = BTreeMap::new();
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes([
@@ -1787,8 +1840,18 @@ fn read_wav(
                 }
             }
             b"data" => data_size = Some(size),
+            b"cue " if body.len() >= 4 => {
+                let count = u32::from_le_bytes(body[..4].try_into().unwrap());
+                for cue in body[4..].chunks_exact(24).take(count as usize) {
+                    if &cue[8..12] == b"data" {
+                        let id = u32::from_le_bytes(cue[..4].try_into().unwrap());
+                        let offset = u32::from_le_bytes(cue[20..24].try_into().unwrap());
+                        cues.push((id, offset));
+                    }
+                }
+            }
             b"LIST" => {
-                if body.len() >= 4 && &body[0..4] == b"INFO" {
+                if body.starts_with(b"INFO") || body.starts_with(b"adtl") {
                     let mut at = 4usize;
                     while at + 8 <= body.len() {
                         let tag_id = &body[at..at + 4];
@@ -1802,25 +1865,32 @@ fn read_wav(
                         if at + tag_size > body.len() {
                             break;
                         }
-                        let text = String::from_utf8_lossy(&body[at..at + tag_size])
+                        let raw = &body[at..at + tag_size];
+                        at += tag_size + (tag_size & 1);
+                        if body.starts_with(b"adtl") {
+                            if tag_id == b"labl" && raw.len() >= 4 {
+                                let id = u32::from_le_bytes(raw[..4].try_into().unwrap());
+                                labels.insert(
+                                    id,
+                                    String::from_utf8_lossy(&raw[4..])
+                                        .trim_matches('\0')
+                                        .trim()
+                                        .to_owned(),
+                                );
+                            }
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(raw)
                             .trim_matches('\0')
                             .trim()
                             .to_owned();
-                        at += tag_size + (tag_size & 1);
                         if !text.is_empty() {
-                            info_tags.push((
-                                String::from_utf8_lossy(tag_id).into_owned(),
-                                text,
-                            ));
+                            info_tags.push((String::from_utf8_lossy(tag_id).into_owned(), text));
                         }
                     }
                 }
             }
-            b"ID3 " => {
-                if let Some(tags) = crate::audio_track_splitter::tags::parse_id3v2(body) {
-                    fold_track_tags(&tags, descriptive);
-                }
-            }
+            b"ID3 " | b"id3 " => embedded_id3(body, descriptive, chapters, cover),
             _ => {}
         }
         pos = end + (usize::try_from(size).unwrap_or(0) & 1);
@@ -1832,7 +1902,7 @@ fn read_wav(
             "IPRD" => "ALBUM",
             "IGNR" => "GENRE",
             "ICRD" => "DATE",
-            "ICMS" => "COMMENT",
+            "ICMT" | "ICMS" => "COMMENT",
             "ICOP" => "COPYRIGHT",
             "ISFT" => "ENCODED_BY",
             "ITRK" => "TRACKNUMBER",
@@ -1842,6 +1912,16 @@ fn read_wav(
         apply_tag_key(descriptive, key, value);
     }
     let rate = sample_rate.unwrap_or(0);
+    if rate == 0 || channels.unwrap_or(0) == 0 {
+        return Err("Missing WAVE sample rate or channels".into());
+    }
+    for (id, offset) in cues {
+        chapters.push(Chapter {
+            start_seconds: f64::from(offset) / f64::from(rate),
+            end_seconds: None,
+            title: labels.remove(&id),
+        });
+    }
     let rate_bytes = byte_rate.unwrap_or_else(|| {
         channels
             .map(|ch| ch * rate * bit_depth.unwrap_or(16) / 8)
@@ -1857,7 +1937,10 @@ fn read_wav(
     streams.push(Stream {
         index: 0,
         kind: "audio".to_owned(),
-        codec: technical.audio_codec.clone().unwrap_or_else(|| "pcm".to_owned()),
+        codec: technical
+            .audio_codec
+            .clone()
+            .unwrap_or_else(|| "pcm".to_owned()),
         language: None,
         name: None,
         width: None,
@@ -1900,6 +1983,8 @@ fn read_aiff(
     descriptive: &mut Descriptive,
     technical: &mut Technical,
     streams: &mut Vec<Stream>,
+    chapters: &mut Vec<Chapter>,
+    cover: &mut Vec<CoverArt>,
 ) -> R<()> {
     if bytes.len() < 12 || &bytes[0..4] != b"FORM" {
         return Err("not an AIFF file".to_owned());
@@ -1950,11 +2035,7 @@ fn read_aiff(
                         .or_insert_with(|| value);
                 }
             }
-            b"ID3 " => {
-                if let Some(tags) = crate::audio_track_splitter::tags::parse_id3v2(body) {
-                    fold_track_tags(&tags, descriptive);
-                }
-            }
+            b"ID3 " | b"id3 " => embedded_id3(body, descriptive, chapters, cover),
             _ => {}
         }
         pos = end + (size & 1);
@@ -1983,15 +2064,7 @@ fn aiff_pascal(id: &[u8; 4], body: &[u8]) -> Option<(&'static str, String)> {
         b"ANNO" => "ANNOTATION",
         _ => "COMMENT",
     };
-    if body.is_empty() {
-        return None;
-    }
-    let len = usize::from(body[0]);
-    if body.len() < 1 + len {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&body[1..1 + len]).trim().to_owned();
-    (!value.is_empty()).then_some((key, value))
+    aiff_pascal_text(body).map(|value| (key, value))
 }
 
 /// Reads one AIFF pascal chunk's text.
@@ -2000,10 +2073,15 @@ fn aiff_pascal_text(body: &[u8]) -> Option<String> {
         return None;
     }
     let len = usize::from(body[0]);
-    if body.len() < 1 + len {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&body[1..1 + len]).trim().to_owned();
+    let text = if body.len() == 1 + len || (body.len() == 2 + len && body.last() == Some(&0)) {
+        &body[1..1 + len]
+    } else {
+        body
+    };
+    let value = String::from_utf8_lossy(text)
+        .trim_matches('\0')
+        .trim()
+        .to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -2014,21 +2092,14 @@ fn aiff_pascal_text(body: &[u8]) -> Option<String> {
 /// The codec identifier one AVI stream handler or format tag carries.
 fn avi_codec(handler: &[u8; 4], format_tag: Option<u16>) -> String {
     let text = String::from_utf8_lossy(handler)
-        .trim()
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
         .to_ascii_lowercase()
         .replace(' ', "");
     if !text.is_empty() && text != "vids" && text != "auds" && text != "midv" && text != "txts" {
         // A raw FourCC such as "avc1", "xvid" or "mp4a" names the codec.
         return text;
     }
-    match format_tag {
-        Some(0x0001) => "pcm".to_owned(),
-        Some(0x0002) => "adpcm".to_owned(),
-        Some(0x0006) => "aLaw".to_owned(),
-        Some(0x0007) => "uLaw".to_owned(),
-        Some(0x0055) => "mpeg".to_owned(),
-        _ => "unknown".to_owned(),
-    }
+    format_tag.map(wav_codec).unwrap_or("unknown").to_owned()
 }
 
 /// Reads one RIFF AVI file's stream headers and INFO tags.
@@ -2058,78 +2129,79 @@ fn read_avi(
     }
     let mut found: Vec<AvfStream> = Vec::new();
     let mut info_tags: Vec<(String, String)> = Vec::new();
-    fn walk(bytes: &[u8], at: usize, end: usize, found: &mut Vec<AvfStream>, info: &mut Vec<(String, String)>) {
-        let mut pos = at;
-        let mut pending: Option<([u8; 4], AvfStream)> = None;
-        while pos + 8 <= end {
-            let id = [
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ];
-            let size = u32::from_le_bytes([
-                bytes[pos + 4],
-                bytes[pos + 5],
-                bytes[pos + 6],
-                bytes[pos + 7],
-            ]) as usize;
-            pos += 8;
-            let body_end = match pos.checked_add(size) {
-                Some(body_end) if body_end <= end => body_end,
-                _ => break,
-            };
-            let body = &bytes[pos..body_end];
-            match &id {
-                b"LIST" if body.len() >= 4 => {
-                    let list_type = [body[0], body[1], body[2], body[3]];
-                    if matches!(&list_type, b"hdrl" | b"strl" | b"odml") {
-                        walk(bytes, pos + 4, body_end, found, info);
-                    } else if &list_type == b"INFO" {
-                        let mut at = 4usize;
-                        while at + 8 <= body.len() {
-                            let tag_id = [
-                                body[at],
-                                body[at + 1],
-                                body[at + 2],
-                                body[at + 3],
-                            ];
-                            let tag_size = u32::from_le_bytes([
-                                body[at + 4],
-                                body[at + 5],
-                                body[at + 6],
-                                body[at + 7],
-                            ]) as usize;
-                            at += 8;
-                            if at + tag_size > body.len() {
-                                break;
-                            }
-                            let text = String::from_utf8_lossy(&body[at..at + tag_size])
-                                .trim_matches('\0')
-                                .trim()
-                                .to_owned();
-                            at += tag_size + (tag_size & 1);
-                            if !text.is_empty() {
-                                info.push((String::from_utf8_lossy(&tag_id).into_owned(), text));
+    fn walk(
+        bytes: &[u8],
+        at: usize,
+        end: usize,
+        found: &mut Vec<AvfStream>,
+        info: &mut Vec<(String, String)>,
+    ) {
+        let mut lists = vec![(at, end)];
+        while let Some((mut pos, end)) = lists.pop() {
+            let mut pending: Option<AvfStream> = None;
+            while pos + 8 <= end {
+                let id = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+                let size = u32::from_le_bytes([
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]) as usize;
+                pos += 8;
+                let body_end = match pos.checked_add(size) {
+                    Some(body_end) if body_end <= end => body_end,
+                    _ => break,
+                };
+                let body = &bytes[pos..body_end];
+                match &id {
+                    b"LIST" if body.len() >= 4 => {
+                        let list_type = [body[0], body[1], body[2], body[3]];
+                        if matches!(&list_type, b"hdrl" | b"strl" | b"odml") {
+                            // Resume this list after its child without recursing on input data.
+                            lists.push((body_end + (size & 1), end));
+                            lists.push((pos + 4, body_end));
+                            break;
+                        } else if &list_type == b"INFO" {
+                            let mut at = 4usize;
+                            while at + 8 <= body.len() {
+                                let tag_id = [body[at], body[at + 1], body[at + 2], body[at + 3]];
+                                let tag_size = u32::from_le_bytes([
+                                    body[at + 4],
+                                    body[at + 5],
+                                    body[at + 6],
+                                    body[at + 7],
+                                ]) as usize;
+                                at += 8;
+                                if at + tag_size > body.len() {
+                                    break;
+                                }
+                                let text = String::from_utf8_lossy(&body[at..at + tag_size])
+                                    .trim_matches('\0')
+                                    .trim()
+                                    .to_owned();
+                                at += tag_size + (tag_size & 1);
+                                if !text.is_empty() {
+                                    info.push((
+                                        String::from_utf8_lossy(&tag_id).into_owned(),
+                                        text,
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-                b"strh" if body.len() >= 48 => {
-                    let mut handler = [0u8; 4];
-                    handler.copy_from_slice(&body[4..8]);
-                    let scale = u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
-                    let rate = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
-                    let length = u32::from_le_bytes([body[32], body[33], body[34], body[35]]);
-                    let kind = match &body[0..4] {
-                        b"vids" => "video",
-                        b"auds" => "audio",
-                        b"txts" => "subtitle",
-                        _ => "other",
-                    };
-                    pending = Some((
-                        handler,
-                        AvfStream {
+                    b"strh" if body.len() >= 48 => {
+                        let mut handler = [0u8; 4];
+                        handler.copy_from_slice(&body[4..8]);
+                        let scale = u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
+                        let rate = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+                        let length = u32::from_le_bytes([body[32], body[33], body[34], body[35]]);
+                        let kind = match &body[0..4] {
+                            b"vids" => "video",
+                            b"auds" => "audio",
+                            b"txts" => "subtitle",
+                            _ => "other",
+                        };
+                        pending = Some(AvfStream {
                             kind: kind.to_owned(),
                             handler,
                             scale,
@@ -2141,43 +2213,42 @@ fn read_avi(
                             sample_rate: None,
                             channels: None,
                             format_tag: None,
-                        },
-                    ));
-                }
-                b"strf" if body.len() >= 4 => {
-                    let format_tag = u16::from_le_bytes([body[0], body[1]]);
-                    let Some((handler, stream)) = pending.take() else {
-                        continue;
-                    };
-                    let mut stream = stream;
-                    if stream.kind == "video" && body.len() >= 16 {
-                        let width = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                        let height =
-                            u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
-                        stream.width = Some(width);
-                        stream.height = Some(height);
-                        if body.len() >= 16 {
-                            stream.bit_depth =
-                                Some(u32::from(u16::from_le_bytes([body[14], body[15]])));
-                        }
-                    } else if stream.kind == "audio" && body.len() >= 14 {
-                        stream.channels =
-                            Some(u32::from(u16::from_le_bytes([body[2], body[3]])));
-                        stream.sample_rate = Some(u32::from_le_bytes([
-                            body[4], body[5], body[6], body[7],
-                        ]));
-                        stream.bit_depth =
-                            Some(u32::from(u16::from_le_bytes([body[14], body[15]])));
-                        stream.format_tag = Some(format_tag);
-                    } else {
-                        stream.format_tag = Some(format_tag);
+                        });
                     }
-                    let _ = handler;
-                    found.push(stream);
+                    b"strf" if body.len() >= 4 => {
+                        let format_tag = u16::from_le_bytes([body[0], body[1]]);
+                        let Some(mut stream) = pending.take() else {
+                            pos = body_end + (size & 1);
+                            continue;
+                        };
+                        if stream.kind == "video" && body.len() >= 16 {
+                            let width = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                            let height = i32::from_le_bytes([body[8], body[9], body[10], body[11]])
+                                .unsigned_abs();
+                            stream.width = Some(width);
+                            stream.height = Some(height);
+                            if body.len() >= 16 {
+                                stream.bit_depth =
+                                    Some(u32::from(u16::from_le_bytes([body[14], body[15]])));
+                            }
+                        } else if stream.kind == "audio" && body.len() >= 14 {
+                            stream.channels =
+                                Some(u32::from(u16::from_le_bytes([body[2], body[3]])));
+                            stream.sample_rate =
+                                Some(u32::from_le_bytes([body[4], body[5], body[6], body[7]]));
+                            stream.bit_depth = body
+                                .get(14..16)
+                                .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])));
+                            stream.format_tag = Some(format_tag);
+                        } else {
+                            stream.format_tag = Some(format_tag);
+                        }
+                        found.push(stream);
+                    }
+                    _ => {}
                 }
-                _ => {}
+                pos = body_end + (size & 1);
             }
-            pos = body_end + (size & 1);
         }
     }
     walk(bytes, 12, bytes.len(), &mut found, &mut info_tags);
@@ -2187,7 +2258,7 @@ fn read_avi(
             "IART" => "ARTIST",
             "ICRD" => "DATE",
             "IGNR" => "GENRE",
-            "ICMS" => "COMMENT",
+            "ICMT" | "ICMS" => "COMMENT",
             "ICOP" => "COPYRIGHT",
             "ISFT" => "ENCODED_BY",
             other => other,
@@ -2200,7 +2271,11 @@ fn read_avi(
         let duration = if stream.rate > 0 && stream.length > 0 {
             let seconds =
                 f64::from(stream.length) * f64::from(stream.scale) / f64::from(stream.rate);
-            longest = Some(longest.map(|best: f64| best.max(seconds)).unwrap_or(seconds));
+            longest = Some(
+                longest
+                    .map(|best: f64| best.max(seconds))
+                    .unwrap_or(seconds),
+            );
             (seconds > 0.0).then_some(seconds)
         } else {
             None
@@ -2278,17 +2353,21 @@ fn read_asf(
     let mut pos = 30usize;
     let mut declared_packets: Option<u64> = None;
     let mut max_packet: Option<u32> = None;
-    let mut byte_rate_total: u32 = 0;
+    let mut byte_rate_total: u64 = 0;
     for _ in 0..count {
         if pos + 24 > header_end {
             break;
         }
-        let id: [u8; 16] = bytes[pos..pos + 16]
-            .try_into()
-            .unwrap_or([0u8; 16]);
+        let id: [u8; 16] = bytes[pos..pos + 16].try_into().unwrap_or([0u8; 16]);
         let size = u64::from_le_bytes([
-            bytes[pos + 16], bytes[pos + 17], bytes[pos + 18], bytes[pos + 19], bytes[pos + 20],
-            bytes[pos + 21], bytes[pos + 22], bytes[pos + 23],
+            bytes[pos + 16],
+            bytes[pos + 17],
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+            bytes[pos + 22],
+            bytes[pos + 23],
         ]) as usize;
         pos += 24;
         let body_end = match pos.checked_add(size.saturating_sub(24)) {
@@ -2301,10 +2380,15 @@ fn read_asf(
                 body[32], body[33], body[34], body[35], body[36], body[37], body[38], body[39],
             ]));
             max_packet = Some(u32::from_le_bytes([body[72], body[73], body[74], body[75]]));
+            let play_ticks = u64::from_le_bytes(body[40..48].try_into().unwrap());
+            let preroll_ms = u64::from_le_bytes(body[56..64].try_into().unwrap());
+            let ticks = play_ticks.saturating_sub(preroll_ms.saturating_mul(10_000));
+            if ticks > 0 {
+                technical.duration_seconds = Some(ticks as f64 / 10_000_000.0);
+            }
         } else if id == ASF_STREAM_PROPERTIES && body.len() >= 54 {
             let media = &body[0..16];
-            let format_len =
-                u32::from_le_bytes([body[40], body[41], body[42], body[43]]) as usize;
+            let format_len = u32::from_le_bytes([body[40], body[41], body[42], body[43]]) as usize;
             let format_end = 54usize.saturating_add(format_len).min(body.len());
             let format = &body[54..format_end];
             let kind = if media == ASF_AUDIO_MEDIA {
@@ -2320,35 +2404,22 @@ fn read_asf(
             let mut width = None;
             let mut height = None;
             let mut codec = String::new();
-            if kind == "audio" && format.len() >= 18 {
+            if kind == "audio" && format.len() >= 16 {
                 let tag = u16::from_le_bytes([format[0], format[1]]);
                 channels = Some(u32::from(u16::from_le_bytes([format[2], format[3]])));
                 sample_rate = Some(u32::from_le_bytes([
                     format[4], format[5], format[6], format[7],
                 ]));
-                byte_rate_total += u32::from_le_bytes([format[8], format[9], format[10], format[11]]);
+                byte_rate_total += u64::from(u32::from_le_bytes(format[8..12].try_into().unwrap()));
                 bit_depth = Some(u32::from(u16::from_le_bytes([format[14], format[15]])));
-                codec = match tag {
-                    0x0001 => "wma_lossless".to_owned(),
-                    0x0002 | 0x0111 => "adpcm".to_owned(),
-                    0x0055 => "mpeg".to_owned(),
-                    0x0161 => "wma_pro".to_owned(),
-                    0x0162 => "wma_pro".to_owned(),
-                    0x0163 => "wma_lossless".to_owned(),
-                    0x0164 => "wma_lossless".to_owned(),
-                    0x0165 => "wmapro".to_owned(),
-                    0x2000 => "wma".to_owned(),
-                    0x2001 => "wma".to_owned(),
-                    0x2002 => "wma".to_owned(),
-                    0x2003 => "wma".to_owned(),
-                    0x2004 => "wma".to_owned(),
-                    0x2005 => "wma".to_owned(),
-                    0x2980 => "wma".to_owned(),
-                    _ => "wma".to_owned(),
-                };
+                codec = wav_codec(tag).to_owned();
             } else if kind == "video" && format.len() >= 16 {
-                width = Some(u32::from_le_bytes([format[0], format[1], format[2], format[3]]));
-                height = Some(u32::from_le_bytes([format[4], format[5], format[6], format[7]]));
+                width = Some(u32::from_le_bytes([
+                    format[0], format[1], format[2], format[3],
+                ]));
+                height = Some(u32::from_le_bytes([
+                    format[4], format[5], format[6], format[7],
+                ]));
                 codec = "wmv".to_owned();
             }
             let index = streams.len();
@@ -2377,13 +2448,40 @@ fn read_asf(
                     duration_seconds: None,
                 });
             }
+        } else if id
+            == [
+                0x33, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce,
+                0x6c,
+            ]
+            && body.len() >= 10
+        {
+            let mut values = &body[10..];
+            for (key, length) in ["TITLE", "ARTIST", "COPYRIGHT", "COMMENT", "RATING"]
+                .into_iter()
+                .zip(body[..10].chunks_exact(2))
+            {
+                let len = u16::from_le_bytes([length[0], length[1]]) as usize;
+                let Some(data) = values.get(..len) else { break };
+                let utf16 = data
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect::<Vec<_>>();
+                apply_tag_key(
+                    descriptive,
+                    key,
+                    String::from_utf16_lossy(&utf16).trim_matches('\0'),
+                );
+                values = &values[len..];
+            }
         } else if id == ASF_CONTENT_DESCRIPTION {
             read_asf_content_description(body, descriptive);
         }
         pos = body_end;
     }
-    // The duration estimate: the declared packet count over the file's byte
-    // rate, which ASF states nowhere of its own.
+    // Estimate only when no presentation duration was declared.
+    if technical.duration_seconds.is_some() {
+        return Ok(());
+    }
     if let (Some(packets), Some(max_packet)) = (declared_packets, max_packet) {
         if byte_rate_total > 0 && packets > 0 && max_packet > 0 {
             let bytes = packets as f64 * f64::from(max_packet);
@@ -2454,124 +2552,172 @@ fn read_asf_content_description(body: &[u8], descriptive: &mut Descriptive) {
 // MPEG transport stream
 // ---------------------------------------------------------------------------
 
-/// The codec identifier one MPEG-TS stream type carries.
-fn ts_stream_codec(stream_type: u8) -> &'static str {
-    match stream_type {
-        0x01 | 0x02 => "mpeg2_video",
-        0x03 | 0x04 | 0x0f => "mp2",
-        0x10 | 0x11 => "aac",
-        0x1b => "h264",
-        0x23 => "hevc",
-        0x24 => "hevc",
-        0x06 => "pes_private",
-        _ => "unknown",
+/// Read transport packets through the same streaming demultiplexer as playback.
+fn read_mpeg_ts(path: &Path, technical: &mut Technical, streams: &mut Vec<Stream>) -> R<()> {
+    use crate::media_pipeline::transport::{Codec, TsDemuxer};
+    let mut demux = TsDemuxer::open(path)?;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(chunk) = demux.next_chunk()? {
+        if !seen.insert(chunk.pid) {
+            continue;
+        }
+        let (kind, codec) = match chunk.codec {
+            Codec::Video => ("video", "mpeg2_video"),
+            Codec::H264 => ("video", "h264"),
+            Codec::Hevc => ("video", "hevc"),
+            Codec::Vc1 => ("video", "vc1"),
+            Codec::Aac => ("audio", "aac"),
+            Codec::MpegAudio => ("audio", "mpeg_audio"),
+            Codec::Ac3 => ("audio", "ac3"),
+            Codec::Eac3 => ("audio", "eac3"),
+            Codec::Dts => ("audio", "dts"),
+            Codec::TrueHd => ("audio", "truehd"),
+            Codec::Lpcm => ("audio", "lpcm"),
+            Codec::Pgs => ("subtitle", "pgs"),
+        };
+        if kind == "video" {
+            technical.video_codec.get_or_insert(codec.into());
+        }
+        if kind == "audio" {
+            technical.audio_codec.get_or_insert(codec.into());
+        }
+        streams.push(Stream {
+            index: streams.len(),
+            kind: kind.into(),
+            codec: codec.into(),
+            language: chunk
+                .language
+                .iter()
+                .all(u8::is_ascii_alphabetic)
+                .then(|| String::from_utf8_lossy(&chunk.language).to_ascii_lowercase()),
+            ..Stream::default()
+        });
     }
+    if streams.is_empty() {
+        return Err("No transport streams found".into());
+    }
+    Ok(())
 }
 
-/// Reads one MPEG transport stream's program map for its streams.
-fn read_mpeg_ts(bytes: &[u8], streams: &mut Vec<Stream>) -> R<()> {
-    let packet = 192usize;
-    let mut pmt_pid: Option<u16> = None;
-    // The program association table names the program map's packet id.
-    for offset in (0..bytes.len().saturating_sub(packet)).step_by(packet) {
-        if bytes[offset] != 0x47 {
-            continue;
+/// Read sample counts from complete ADTS frames, including multiple raw data blocks.
+fn read_aac(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) -> R<()> {
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    let mut data = &bytes[id3_audio_start(bytes)..];
+    let mut seconds = 0.0;
+    while !data.is_empty() {
+        if data.len() < 7 || data[0] != 0xff || data[1] & 0xf6 != 0xf0 {
+            return Err("Invalid ADTS header".into());
         }
-        let pid = u16::from_be_bytes([bytes[offset + 1] & 0x1f, bytes[offset + 2]]);
-        if pid != 0 {
-            continue;
+        let rate = *RATES
+            .get(usize::from((data[2] >> 2) & 15))
+            .ok_or("Invalid AAC sample rate")?;
+        let channels = ((data[2] & 1) << 2) | (data[3] >> 6);
+        let length = (usize::from(data[3] & 3) << 11)
+            | (usize::from(data[4]) << 3)
+            | usize::from(data[5] >> 5);
+        if length <= (if data[1] & 1 == 0 { 9 } else { 7 }) || length > data.len() {
+            return Err("Invalid ADTS frame length".into());
         }
-        let adaptation = bytes[offset + 3] & 0x30;
-        let mut at = offset + 4;
-        if adaptation & 0x10 != 0 {
-            let length = usize::from(bytes[at]);
-            at += 1 + length;
+        technical.sample_rate_hz.get_or_insert(rate);
+        if channels != 0 {
+            technical.channels.get_or_insert(if channels == 7 {
+                8
+            } else {
+                u32::from(channels)
+            });
         }
-        if bytes[at] & 0x40 == 0 {
-            continue; // payload unit start not set
-        }
-        at += 1; // the pointer field
-        if at + 8 >= bytes.len() {
-            continue;
-        }
-        // Skip the table header to the program entries. The section length
-        // is a 12-bit field; the program entries start nine bytes in.
-        let section_length = ((usize::from(bytes[at + 1]) & 0x0f) << 8) | usize::from(bytes[at + 2]);
-        let mut cursor = at + 9;
-        let table_end = (at + 3 + section_length).min(bytes.len());
-        while cursor + 4 <= table_end {
-            let program = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
-            let map = u16::from_be_bytes([bytes[cursor + 2] & 0x1f, bytes[cursor + 3]]);
-            cursor += 4;
-            if program != 0 {
-                pmt_pid = Some(map);
-                break;
-            }
-        }
-        if pmt_pid.is_some() {
-            break;
-        }
+        seconds += 1024.0 * f64::from(1 + (data[6] & 3)) / f64::from(rate);
+        data = &data[length..];
     }
-    let Some(pmt_pid) = pmt_pid else {
-        return Ok(());
-    };
-    for offset in (0..bytes.len().saturating_sub(packet)).step_by(packet) {
-        if bytes[offset] != 0x47 {
-            continue;
+    if seconds == 0.0 {
+        return Err("Missing AAC frames".into());
+    }
+    technical.duration_seconds = Some(seconds);
+    technical.audio_codec = Some("aac".into());
+    streams.push(Stream {
+        kind: "audio".into(),
+        codec: "aac".into(),
+        sample_rate_hz: technical.sample_rate_hz,
+        channels: technical.channels,
+        duration_seconds: Some(seconds),
+        ..Stream::default()
+    });
+    Ok(())
+}
+
+/// Reuse the product's format surveys for legacy and elementary streams.
+fn survey(
+    path: &Path,
+    container: &mut String,
+    technical: &mut Technical,
+    streams: &mut Vec<Stream>,
+) -> R<()> {
+    if let Ok(info) = crate::legacy_intake::probe(path) {
+        *container = info.family.name().into();
+        technical.duration_seconds = info.duration_ms.map(|ms| ms as f64 / 1000.0);
+        if let Some(video) = info.video {
+            technical.video_codec = Some(video.codec.name().into());
+            technical.width = (video.width > 0).then_some(video.width);
+            technical.height = (video.height > 0).then_some(video.height);
+            streams.push(Stream {
+                kind: "video".into(),
+                codec: video.codec.name().into(),
+                width: technical.width,
+                height: technical.height,
+                ..Stream::default()
+            });
         }
-        let pid = u16::from_be_bytes([bytes[offset + 1] & 0x1f, bytes[offset + 2]]);
-        if pid != pmt_pid {
-            continue;
-        }
-        let adaptation = bytes[offset + 3] & 0x30;
-        let mut at = offset + 4;
-        if adaptation & 0x10 != 0 {
-            let length = usize::from(bytes[at]);
-            at += 1 + length;
-        }
-        if at >= bytes.len() || bytes[at] & 0x40 == 0 {
-            continue;
-        }
-        at += 1;
-        if at + 12 >= bytes.len() {
-            continue;
-        }
-        let section_length = ((usize::from(bytes[at + 1]) & 0x0f) << 8) | usize::from(bytes[at + 2]);
-        // After table id, section length, program number and the version
-        // byte comes the program info length, then its descriptors.
-        let program_info_length =
-            (usize::from(bytes[at + 6]) << 8) | usize::from(bytes[at + 7]);
-        let mut cursor = at + 8 + program_info_length;
-        let table_end = (at + 3 + section_length).min(bytes.len());
-        while cursor + 5 <= table_end {
-            let stream_type = bytes[cursor];
-            let elementary = u16::from_be_bytes([bytes[cursor + 1] & 0x1f, bytes[cursor + 2]]);
-            let es_info_length =
-                (usize::from(bytes[cursor + 3]) << 8) | usize::from(bytes[cursor + 4]);
-            cursor += 5 + es_info_length;
-            let codec = ts_stream_codec(stream_type);
-            let kind = match codec {
-                "h264" | "hevc" | "mpeg2_video" => "video",
-                "mp2" | "aac" => "audio",
-                _ => "other",
-            };
-            if kind != "other" {
-                streams.push(Stream {
-                    index: streams.len(),
-                    kind: kind.to_owned(),
-                    codec: codec.to_owned(),
-                    language: None,
-                    name: None,
-                    width: None,
-                    height: None,
-                    sample_rate_hz: None,
-                    channels: None,
-                    bit_depth: None,
-                    duration_seconds: None,
-                });
+        for audio in info.audio {
+            if technical.audio_codec.is_none() {
+                technical.audio_codec = Some(audio.codec.name().into());
+                technical.channels = audio.channels;
+                technical.sample_rate_hz = audio.sample_rate;
+                technical.bit_depth = audio.bits;
             }
-            let _ = elementary;
+            streams.push(Stream {
+                index: streams.len(),
+                kind: "audio".into(),
+                codec: audio.codec.name().into(),
+                channels: audio.channels,
+                sample_rate_hz: audio.sample_rate,
+                bit_depth: audio.bits,
+                ..Stream::default()
+            });
         }
+        return Ok(());
+    }
+    let info = crate::file_intake::probe(path)?;
+    if info.video.is_none() && info.audio.is_none() {
+        return Err("media_metadata: unsupported or unreadable media header".into());
+    }
+    *container = info.container.name().into();
+    technical.duration_seconds = info.duration_ms.map(|ms| ms as f64 / 1000.0);
+    if let Some(video) = info.video {
+        technical.video_codec = Some(video.codec.name().into());
+        technical.width = (video.width > 0).then_some(video.width);
+        technical.height = (video.height > 0).then_some(video.height);
+        streams.push(Stream {
+            kind: "video".into(),
+            codec: video.codec.name().into(),
+            width: technical.width,
+            height: technical.height,
+            ..Stream::default()
+        });
+    }
+    if let Some(audio) = info.audio {
+        technical.audio_codec = Some(audio.codec.name().into());
+        technical.channels = audio.channels;
+        technical.sample_rate_hz = audio.sample_rate;
+        streams.push(Stream {
+            index: streams.len(),
+            kind: "audio".into(),
+            codec: audio.codec.name().into(),
+            channels: audio.channels,
+            sample_rate_hz: audio.sample_rate,
+            ..Stream::default()
+        });
     }
     Ok(())
 }
@@ -2593,7 +2739,7 @@ fn read_flv(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) 
             | ((bytes[pos + 2] as usize) << 8)
             | usize::from(bytes[pos + 3]);
         let timestamp = (u32::from(bytes[pos + 4]) << 16)
-            | ((u32::from(bytes[pos + 5]) << 8))
+            | (u32::from(bytes[pos + 5]) << 8)
             | u32::from(bytes[pos + 6]);
         pos += 11;
         if pos + data_size > bytes.len() {
@@ -2615,7 +2761,9 @@ fn read_flv(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) 
                     7 => "h264",
                     _ => "unknown",
                 };
-                technical.video_codec.get_or_insert_with(|| codec.to_owned());
+                technical
+                    .video_codec
+                    .get_or_insert_with(|| codec.to_owned());
                 streams.push(Stream {
                     index: streams.len(),
                     kind: "video".to_owned(),
@@ -2643,7 +2791,9 @@ fn read_flv(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) 
                     14 => "mp3",
                     _ => "unknown",
                 };
-                technical.audio_codec.get_or_insert_with(|| codec.to_owned());
+                technical
+                    .audio_codec
+                    .get_or_insert_with(|| codec.to_owned());
             }
         }
         pos += data_size + 4; // the next tag's previous-tag size
@@ -2711,12 +2861,8 @@ fn read_amr(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) 
 fn mp4_boxes(bytes: &[u8], at: usize, end: usize, mut visit: impl FnMut([u8; 4], usize, usize)) {
     let mut pos = at;
     while pos + 8 <= end {
-        let size_field = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as u64;
+        let size_field =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as u64;
         let mut fourcc = [0u8; 4];
         fourcc.copy_from_slice(&bytes[pos + 4..pos + 8]);
         let (body_at, body_end) = if size_field == 1 {
@@ -2733,13 +2879,18 @@ fn mp4_boxes(bytes: &[u8], at: usize, end: usize, mut visit: impl FnMut([u8; 4],
                 bytes[pos + 14],
                 bytes[pos + 15],
             ]);
-            let total = usize::try_from(largesize).unwrap_or(0);
+            let Ok(total) = usize::try_from(largesize) else {
+                break;
+            };
+            if total < 16 || total > end - pos {
+                break;
+            }
             (pos + 16, (pos + total).min(end))
         } else if size_field == 0 {
             (pos + 8, end)
         } else {
             let total = usize::try_from(size_field).unwrap_or(0);
-            if total < 8 {
+            if total < 8 || total > end - pos {
                 break;
             }
             (pos + 8, (pos + total).min(end))
@@ -2848,13 +2999,8 @@ fn mp4_ilst_extras(
             b"gnre" => {
                 if data.len() >= 10 {
                     let index = usize::from(u16::from_be_bytes([data[8], data[9]]));
-                    if let Some(genre) = index
-                        .checked_sub(1)
-                        .and_then(|i| id3v1_genres.get(i))
-                    {
-                        descriptive
-                            .genre
-                            .get_or_insert_with(|| (*genre).to_owned());
+                    if let Some(genre) = index.checked_sub(1).and_then(|i| id3v1_genres.get(i)) {
+                        descriptive.genre.get_or_insert_with(|| (*genre).to_owned());
                     }
                 }
             }
@@ -2880,7 +3026,10 @@ fn mp4_ilst_extras(
                                     descriptive.comment.get_or_insert_with(|| text);
                                 }
                                 _ => {
-                                    descriptive.tags.entry(key.to_owned()).or_insert_with(|| text);
+                                    descriptive
+                                        .tags
+                                        .entry(key.to_owned())
+                                        .or_insert_with(|| text);
                                 }
                             }
                         }
@@ -2919,11 +3068,7 @@ fn decode_mp4_text(data_type: u32, payload: &[u8]) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Reads one JPEG's markers for its picture size and its EXIF tags.
-fn read_jpeg(
-    bytes: &[u8],
-    technical: &mut Technical,
-    descriptive: &mut Descriptive,
-) -> R<()> {
+fn read_jpeg(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descriptive) -> R<()> {
     if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
         return Err("not a JPEG file".to_owned());
     }
@@ -2965,7 +3110,7 @@ fn read_jpeg(
             }
             0xc4 | 0xc8 | 0xcc => {}
             0xda => break, // the compressed data follows
-            0xe0..=0xef => {
+            0xe0..=0xef | 0xfe => {
                 if marker == 0xe1 && body.len() >= 6 && &body[0..6] == b"Exif\0\0" {
                     // A malformed Exif directory does not invalidate the rest
                     // of the picture, so the failure stays local to this tag.
@@ -3029,8 +3174,7 @@ fn read_tiff(
             let field_type = read_u16(cursor + 2)?;
             let count_value = read_u32(cursor + 4)?;
             let value_at = cursor + 8;
-            let inline = count_value <= 1
-                && matches!(field_type, 1 | 2 | 3 | 4 | 6 | 8 | 13);
+            let inline = count_value <= 1 && matches!(field_type, 1 | 2 | 3 | 4 | 6 | 8 | 13);
             let value_at = if inline {
                 value_at
             } else {
@@ -3062,8 +3206,7 @@ fn read_tiff(
                         }
                     }
                 }
-                0x010e | 0x010f | 0x0110 | 0x0131 | 0x0132 | 0x013b | 0x8298 | 0x9003
-                | 0x9004 => {
+                0x010e | 0x010f | 0x0110 | 0x0131 | 0x0132 | 0x013b | 0x8298 | 0x9003 | 0x9004 => {
                     let key = match tag {
                         0x010e => "DESCRIPTION",
                         0x010f => "MAKE",
@@ -3097,7 +3240,10 @@ fn read_tiff(
                                         descriptive.year = year_from_date(&text);
                                     }
                                 } else {
-                                    descriptive.tags.entry(key.to_owned()).or_insert_with(|| text);
+                                    descriptive
+                                        .tags
+                                        .entry(key.to_owned())
+                                        .or_insert_with(|| text);
                                 }
                             }
                         }
@@ -3124,6 +3270,51 @@ fn read_tiff(
 }
 
 /// Reads one PNG's chunks for its picture size and its text chunks.
+fn png_text(kind: &[u8; 4], body: &[u8]) -> Option<(String, String)> {
+    let split = body.iter().position(|b| *b == 0)?;
+    let key: String = body[..split].iter().copied().map(char::from).collect();
+    let mut data = body.get(split + 1..)?;
+    let compressed = match kind {
+        b"iTXt" => {
+            let flag = *data.first()?;
+            if flag > 1 || data.get(1) != Some(&0) {
+                return None;
+            }
+            data = &data[2..];
+            for _ in 0..2 {
+                data = &data[data.iter().position(|b| *b == 0)? + 1..];
+            }
+            flag == 1
+        }
+        b"zTXt" => {
+            data = data.strip_prefix(&[0])?;
+            true
+        }
+        _ => false,
+    };
+    let mut inflated = Vec::new();
+    if compressed {
+        let available = crate::memory_budget::shared_ledger()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .headroom_system();
+        disc_library::preview_media_io::inflate_zlib_into_public(
+            data,
+            &mut inflated,
+            usize::try_from(available).unwrap_or(usize::MAX),
+        )
+        .ok()?;
+        data = &inflated;
+    }
+    let value = if kind == b"iTXt" {
+        std::str::from_utf8(data).ok()?.to_owned()
+    } else {
+        data.iter().copied().map(char::from).collect::<String>()
+    };
+    let (key, value) = (key.trim(), value.trim());
+    (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.to_owned()))
+}
+
 fn read_png(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descriptive) -> R<()> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if bytes.len() < 8 || bytes[0..8] != SIGNATURE {
@@ -3131,12 +3322,9 @@ fn read_png(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descripti
     }
     let mut pos = 8usize;
     while pos + 12 <= bytes.len() {
-        let length = u32::from_be_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]) as usize;
+        let length =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
         let mut kind = [0u8; 4];
         kind.copy_from_slice(&bytes[pos + 4..pos + 8]);
         pos += 8;
@@ -3147,75 +3335,28 @@ fn read_png(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descripti
         match &kind {
             b"IHDR" => {
                 if body.len() >= 10 {
-                    technical.width = Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
+                    technical.width =
+                        Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
                     technical.height =
                         Some(u32::from_be_bytes([body[4], body[5], body[6], body[7]]));
                     technical.bit_depth = Some(u32::from(body[8]));
                 }
             }
-            b"tEXt" => {
-                if let Some(separator) = body.iter().position(|byte| *byte == 0) {
-                    let key = String::from_utf8_lossy(&body[..separator])
-                        .trim()
-                        .to_owned();
-                    let value = String::from_utf8_lossy(&body[separator + 1..])
-                        .trim()
-                        .to_owned();
-                    if !key.is_empty() && !value.is_empty() {
-                        descriptive.tags.entry(key).or_insert_with(|| value);
-                    }
+            b"tEXt" | b"zTXt" | b"iTXt" => {
+                if let Some((key, value)) = png_text(&kind, body) {
+                    let field = match key.to_ascii_lowercase().as_str() {
+                        "author" => "ARTIST",
+                        "creation time" => "DATE",
+                        _ => &key,
+                    };
+                    apply_tag_key(descriptive, field, &value);
+                    descriptive.tags.entry(key).or_insert(value);
                 }
             }
-            b"iTXt" => {
-                if let Some(separator) = body.iter().position(|byte| *byte == 0) {
-                    let key = String::from_utf8_lossy(&body[..separator])
-                        .trim()
-                        .to_owned();
-                    let mut at = separator + 1;
-                    // The compression flag and method, then the language tag.
-                    if at + 2 <= body.len() {
-                        at += 2;
-                        if let Some(language_end) = body[at..].iter().position(|b| *b == 0) {
-                            at += language_end + 1;
-                            if let Some(text_end) = body[at..].iter().position(|b| *b == 0) {
-                                at += text_end + 1;
-                            }
-                            let value = String::from_utf8_lossy(&body[at..]).trim().to_owned();
-                            if !key.is_empty() && !value.is_empty() {
-                                descriptive.tags.entry(key).or_insert_with(|| value);
-                            }
-                        }
-                    }
-                }
+            b"eXIf" => {
+                let _ = read_tiff(body, technical, descriptive, true);
             }
-            b"zTXt" => {
-                if let Some(separator) = body.iter().position(|byte| *byte == 0) {
-                    let key = String::from_utf8_lossy(&body[..separator])
-                        .trim()
-                        .to_owned();
-                    let at = separator + 1;
-                    if at + 2 <= body.len() {
-                        let compressed = &body[at + 2..];
-                        let mut inflated: Vec<u8> = Vec::new();
-                        let result =
-                            disc_library::preview_media_io::inflate_zlib_into_public(
-                                compressed,
-                                &mut inflated,
-                                4 * 1024 * 1024,
-                            );
-                        if result.is_ok() {
-                            let value = String::from_utf8_lossy(&inflated).trim().to_owned();
-                            if !key.is_empty() && !value.is_empty() {
-                                descriptive
-                                    .tags
-                                    .entry(key)
-                                    .or_insert_with(|| value);
-                            }
-                        }
-                    }
-                }
-            }
-            b"IDAT" => break,
+            b"IEND" => break,
             _ => {}
         }
         pos += length + 4;
@@ -3240,6 +3381,9 @@ fn read_bmp(bytes: &[u8], technical: &mut Technical) -> R<()> {
     }
     let header_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
     if header_size >= 36 {
+        if bytes.len() < 30 {
+            return Err("Truncated bitmap header".into());
+        }
         let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
         let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
         technical.width = Some(width.unsigned_abs());
@@ -3264,8 +3408,12 @@ fn read_webp(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descript
     while pos + 8 <= bytes.len() {
         let mut kind = [0u8; 4];
         kind.copy_from_slice(&bytes[pos..pos + 4]);
-        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-            as usize;
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
         pos += 8;
         if pos + size > bytes.len() {
             break;
@@ -3274,8 +3422,10 @@ fn read_webp(bytes: &[u8], technical: &mut Technical, descriptive: &mut Descript
         match &kind {
             b"VP8X" => {
                 if body.len() >= 10 {
-                    let width = 1 + (u32::from_le_bytes([body[4], body[5], body[6], 0]) & 0xff_ffff);
-                    let height = 1 + (u32::from_le_bytes([body[7], body[8], body[9], 0]) & 0xff_ffff);
+                    let width =
+                        1 + (u32::from_le_bytes([body[4], body[5], body[6], 0]) & 0xff_ffff);
+                    let height =
+                        1 + (u32::from_le_bytes([body[7], body[8], body[9], 0]) & 0xff_ffff);
                     technical.width = Some(width);
                     technical.height = Some(height);
                 }
@@ -3333,7 +3483,7 @@ pub fn extract_file(path: &Path, selection: &FieldSelection) -> R<ExtractedMetad
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos() as i64);
-    let head = read_head(path, 64)?;
+    let head = read_head(path, 377)?;
     let container = detect_container(path, &head);
     let mut out = ExtractedMetadata {
         path: path.display().to_string(),
@@ -3371,7 +3521,10 @@ pub fn extract_file(path: &Path, selection: &FieldSelection) -> R<ExtractedMetad
             &mut cover,
             &mut streams,
         ),
+        Container::MpegTs => read_mpeg_ts(path, &mut technical, &mut streams),
+        Container::Unknown => survey(path, &mut out.container, &mut technical, &mut streams),
         other => {
+            let _lease = crate::memory_budget::reserve_host_memory(size_bytes, 0)?;
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("media_metadata: reading {}: {e}", path.display()))?;
             fill_bytes(
@@ -3389,6 +3542,37 @@ pub fn extract_file(path: &Path, selection: &FieldSelection) -> R<ExtractedMetad
     if let Err(error) = result {
         out.errors.push(error);
     }
+    if selection.chapters {
+        // Vorbis-style comment chapters pair CHAPTERnnn with CHAPTERnnnNAME.
+        for (key, value) in &descriptive.tags {
+            let Some(id) = key.strip_prefix("CHAPTER") else {
+                continue;
+            };
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let mut time = value.split(':');
+            let (Some(hours), Some(minutes), Some(seconds), None) =
+                (time.next(), time.next(), time.next(), time.next())
+            else {
+                continue;
+            };
+            let (Ok(h), Ok(m), Ok(s)) = (
+                hours.parse::<u32>(),
+                minutes.parse::<u32>(),
+                seconds.parse::<f64>(),
+            ) else {
+                continue;
+            };
+            if m < 60 && (0.0..60.0).contains(&s) {
+                chapters.push(Chapter {
+                    start_seconds: f64::from(h) * 3600.0 + f64::from(m) * 60.0 + s,
+                    end_seconds: None,
+                    title: descriptive.tags.get(&format!("{key}NAME")).cloned(),
+                });
+            }
+        }
+    }
     if selection.descriptive {
         out.descriptive = Some(descriptive);
     }
@@ -3398,8 +3582,9 @@ pub fn extract_file(path: &Path, selection: &FieldSelection) -> R<ExtractedMetad
             technical.bitrate_bps = Some(((size_bytes as f64) * 8.0 / duration).round() as u64);
         }
         if technical.duration_seconds.is_some() {
-            technical.duration_seconds =
-                technical.duration_seconds.map(|value| (value * 1000.0).round() / 1000.0);
+            technical.duration_seconds = technical
+                .duration_seconds
+                .map(|value| (value * 1000.0).round() / 1000.0);
         }
         out.technical = Some(technical);
     }
@@ -3436,27 +3621,46 @@ fn fill_mp4(
     cover: &mut Vec<CoverArt>,
     streams: &mut Vec<Stream>,
 ) -> R<()> {
-    // The product's own readers carry the container's facts; this module
-    // adds the item-list fields and the chapters they leave out.
+    use crate::media_pipeline::mp4::{find_box, top_level_box_budgeted, ID3V1_GENRES};
+    let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+    // Seek over media payloads, including when the movie header follows the samples.
+    let moov = top_level_box_budgeted(path, b"moov", yolo)?;
+    let movie_duration = mp4_mvhd(&moov, 0, moov.len())
+        .filter(|&(scale, ticks)| scale > 0 && ticks > 0 && ticks != u64::MAX)
+        .map(|(scale, ticks)| ticks as f64 / f64::from(scale));
     if selection.descriptive || selection.cover_art {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(tags) = crate::audio_track_splitter::mp4_audio::read_mp4_tags(&bytes) {
-                fold_track_tags(&tags, descriptive);
+        let udta = find_box(&moov, b"udta");
+        fn meta(bytes: &[u8]) -> Option<&[u8]> {
+            crate::media_pipeline::mp4::find_box(bytes, b"meta")?.get(4..)
+        }
+        for parent in [udta, udta.and_then(meta), meta(&moov)]
+            .into_iter()
+            .flatten()
+        {
+            let Some(items) = find_box(parent, b"ilst") else {
+                continue;
+            };
+            let mut tags = crate::audio_track_splitter::tags::TrackTags::default();
+            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, items);
+            fold_track_tags(&tags, descriptive);
+            if selection.cover_art {
                 if let Some(picture) = tags.cover {
                     cover.push(cover_art_from_bytes(&picture.mime, &picture.data));
                 }
             }
+            if selection.descriptive {
+                mp4_ilst_extras(parent, 0, parent.len(), descriptive, ID3V1_GENRES);
+            }
         }
+    }
+
+    if selection.descriptive {
         if let Ok(meta) = crate::media_pipeline::mp4::read_mp4_metadata(path) {
             if descriptive.genre.is_none() {
-                descriptive.genre = meta
-                    .genre
-                    .filter(|text| !text.trim().is_empty());
+                descriptive.genre = meta.genre.filter(|text| !text.trim().is_empty());
             }
             if descriptive.collection.is_none() {
-                descriptive.collection = meta
-                    .collection
-                    .filter(|text| !text.trim().is_empty());
+                descriptive.collection = meta.collection.filter(|text| !text.trim().is_empty());
             }
             if descriptive.title.is_none() {
                 descriptive.title = meta.title.filter(|text| !text.trim().is_empty());
@@ -3469,7 +3673,7 @@ fn fill_mp4(
                     if !descriptive.people.contains(&name) {
                         descriptive.people.push(name);
                     }
-            }
+                }
             }
             for (name, value) in &meta.tags {
                 apply_tag_key(descriptive, name, value);
@@ -3493,8 +3697,7 @@ fn fill_mp4(
         }
     }
     if selection.technical || selection.streams {
-        let yolo = crate::memory_budget::effective_config().mode.is_yolo();
-        match crate::media_pipeline::mp4::read_tracks_budgeted(path, yolo) {
+        match crate::media_pipeline::mp4::tracks_from_header_budgeted(&moov, yolo) {
             Ok(budgeted) => {
                 for (index, track) in budgeted.tracks().iter().enumerate() {
                     let kind = if &track.handler == b"vide" {
@@ -3524,11 +3727,15 @@ fn fill_mp4(
                     if kind == "video" {
                         technical.width = Some(track.width);
                         technical.height = Some(track.height);
-                        technical.video_codec.get_or_insert_with(|| track.codec.clone());
+                        technical
+                            .video_codec
+                            .get_or_insert_with(|| track.codec.clone());
                     } else if kind == "audio" && technical.sample_rate_hz.is_none() {
                         technical.sample_rate_hz = Some(track.sample_rate);
                         technical.channels = Some(u32::from(track.channels));
-                        technical.audio_codec.get_or_insert_with(|| track.codec.clone());
+                        technical
+                            .audio_codec
+                            .get_or_insert_with(|| track.codec.clone());
                     }
                     if kind != "other" {
                         streams.push(Stream {
@@ -3547,50 +3754,17 @@ fn fill_mp4(
                         });
                     }
                     if let Some(seconds) = duration {
-                        technical.duration_seconds =
-                            Some(technical.duration_seconds.map_or(seconds, |best| best.max(seconds)));
-                    }
-                }
-            }
-            Err(_) => {}
-        }
-        // The movie header's own duration is the container's truth, and the
-        // item list carries the extra tags. Both live below the movie box.
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some((moov_at, moov_end)) = mp4_find(&bytes, 0, bytes.len(), b"moov") {
-                if let Some((timescale, duration)) = mp4_mvhd(&bytes, moov_at, moov_end) {
-                    if timescale > 0 && duration > 0 {
-                        let seconds = duration as f64 / timescale as f64;
-                        if seconds > 0.0 {
-                            technical.duration_seconds = Some(seconds);
-                        }
-                    }
-                }
-                if selection.descriptive {
-                    // The item list sits under udta, sometimes under udta/meta.
-                    let ilst_parent =
-                        mp4_find(&bytes, moov_at, moov_end, b"udta").and_then(|(udta_at, udta_end)| {
-                            if mp4_find(&bytes, udta_at, udta_end, b"ilst").is_some() {
-                                return Some((udta_at, udta_end));
-                            }
-                            mp4_find(&bytes, udta_at, udta_end, b"meta")
-                                .and_then(|(meta_at, meta_end)| {
-                                    mp4_find(&bytes, meta_at + 4, meta_end, b"ilst")
-                                        .map(|_| (meta_at + 4, meta_end))
-                                })
-                        });
-                    if let Some((parent_at, parent_end)) = ilst_parent {
-                        mp4_ilst_extras(
-                            &bytes,
-                            parent_at,
-                            parent_end,
-                            descriptive,
-                            crate::media_pipeline::mp4::ID3V1_GENRES,
+                        technical.duration_seconds = Some(
+                            technical
+                                .duration_seconds
+                                .map_or(seconds, |best| best.max(seconds)),
                         );
                     }
                 }
             }
+            Err(error) => return Err(error),
         }
+        technical.duration_seconds = movie_duration.or(technical.duration_seconds);
     }
     Ok(())
 }
@@ -3633,22 +3807,21 @@ fn fill_mkv(
                     None
                 }
             };
-            let duration = if meta.timestamp_scale > 0 && track.default_duration_ns > 0 {
-                Some(track.default_duration_ns as f64
-                    / meta.timestamp_scale as f64
-                    / 1e6)
-            } else {
-                None
-            };
+            // DefaultDuration is the cadence of one frame, not the track length.
+            let duration = None;
             if kind == "video" {
                 technical.width = Some(track.width);
                 technical.height = Some(track.height);
-                technical.video_codec.get_or_insert_with(|| track.codec_id.clone());
+                technical
+                    .video_codec
+                    .get_or_insert_with(|| track.codec_id.clone());
             } else if kind == "audio" && technical.sample_rate_hz.is_none() {
                 technical.sample_rate_hz = Some(track.sample_rate);
                 technical.channels = Some(u32::from(track.channels));
                 technical.bit_depth = Some(u32::from(track.bit_depth));
-                technical.audio_codec.get_or_insert_with(|| track.codec_id.clone());
+                technical
+                    .audio_codec
+                    .get_or_insert_with(|| track.codec_id.clone());
             }
             if kind != "other" {
                 streams.push(Stream {
@@ -3656,8 +3829,7 @@ fn fill_mkv(
                     kind: kind.to_owned(),
                     codec: track.codec_id.clone(),
                     language,
-                    name: (!track.name.trim().is_empty())
-                        .then(|| track.name.trim().to_owned()),
+                    name: (!track.name.trim().is_empty()).then(|| track.name.trim().to_owned()),
                     width: (kind == "video").then_some(track.width),
                     height: (kind == "video").then_some(track.height),
                     sample_rate_hz: (kind == "audio").then_some(track.sample_rate),
@@ -3672,8 +3844,7 @@ fn fill_mkv(
         for mark in &meta.chapters {
             chapters.push(Chapter {
                 start_seconds: mark.start_ms as f64 / 1000.0,
-                end_seconds: (mark.end_ms > mark.start_ms)
-                    .then(|| mark.end_ms as f64 / 1000.0),
+                end_seconds: (mark.end_ms > mark.start_ms).then(|| mark.end_ms as f64 / 1000.0),
                 title: (!mark.label.trim().is_empty()).then(|| mark.label.trim().to_owned()),
             });
         }
@@ -3688,7 +3859,9 @@ fn fill_mkv(
             } else {
                 attachment.mime_type.trim().to_owned()
             };
-            cover.push(cover_art_from_bytes(&mime, &attachment.data));
+            if mime.starts_with("image/") {
+                cover.push(cover_art_from_bytes(&mime, &attachment.data));
+            }
         }
     }
     Ok(())
@@ -3706,9 +3879,7 @@ fn detect_image_mime(data: &[u8]) -> String {
         "image/webp".to_owned()
     } else if data.len() >= 2 && &data[0..2] == b"BM" {
         "image/bmp".to_owned()
-    } else if data.len() >= 4
-        && (matches!(&data[0..4], b"II\x2a\x00" | b"MM\x00\x2a"))
-    {
+    } else if data.len() >= 4 && (matches!(&data[0..4], b"II\x2a\x00" | b"MM\x00\x2a")) {
         "image/tiff".to_owned()
     } else {
         "application/octet-stream".to_owned()
@@ -3727,98 +3898,82 @@ fn fill_bytes(
     streams: &mut Vec<Stream>,
 ) -> R<()> {
     match container {
-        Container::Mp3 => {
+        Container::Mp3 | Container::Aac => {
             // The ID3 tag carries the descriptive record, the chapters and
             // the cover art; the MPEG frame walk carries the stream facts.
-            let mut chap_raw: Vec<(u32, u32, Option<String>)> = Vec::new();
-            let mut id3_cover: Option<CoverArt> = None;
             if selection.descriptive || selection.cover_art || selection.chapters {
-                read_id3v2(bytes, descriptive, &mut chap_raw, &mut id3_cover);
-                if let Some(art) = id3_cover {
-                    cover.push(art);
-                }
+                embedded_id3(bytes, descriptive, chapters, cover);
             }
-            let mut bitrate_hint: Option<u32> = None;
-            if selection.technical || selection.streams {
-                let start = id3_audio_start(bytes);
-                if let Some((sample_rate, channels, duration, _frames, bitrate)) =
-                    mpeg_frame_walk(bytes, start)
-                {
-                    technical.sample_rate_hz = Some(sample_rate);
-                    technical.channels = Some(channels);
-                    technical.audio_codec = Some("mp3".to_owned());
-                    technical.duration_seconds = Some(duration);
-                    streams.push(Stream {
-                        index: 0,
-                        kind: "audio".to_owned(),
-                        codec: "mp3".to_owned(),
-                        language: None,
-                        name: None,
-                        width: None,
-                        height: None,
-                        sample_rate_hz: Some(sample_rate),
-                        channels: Some(channels),
-                        bit_depth: None,
-                        duration_seconds: Some(duration),
-                    });
-                    let audio_bytes = bytes.len().saturating_sub(start);
-                    if duration > 0.0 && audio_bytes > 0 {
-                        bitrate_hint = Some((audio_bytes as f64 * 8.0 / duration) as u32);
-                    } else if bitrate > 0 {
-                        bitrate_hint = Some(bitrate);
-                    }
-                } else if let Some(first) = parse_mpeg_frame(bytes, start) {
-                    // The frame walk failed; the first frame's Xing, Info or
-                    // VBRI header may still declare the file's frame count.
-                    let window_end = (start + 260).min(bytes.len());
-                    if let Some((_marker, at)) = xing_frame_offset(
-                        &bytes[start..window_end],
-                        first.sample_rate,
-                        first.version,
-                        first.layer,
-                        first.channels,
-                    ) {
-                        if let Some((Some(frames), _byte_count)) =
-                            xing_counts(&bytes[start..window_end], at)
-                        {
-                            let duration = f64::from(frames)
-                                * f64::from(first.samples_per_frame)
-                                / f64::from(first.sample_rate);
-                            technical.sample_rate_hz = Some(first.sample_rate);
-                            technical.channels = Some(first.channels);
-                            technical.audio_codec = Some("mp3".to_owned());
-                            technical.duration_seconds = Some(duration);
-                            streams.push(Stream {
-                                index: 0,
-                                kind: "audio".to_owned(),
-                                codec: "mp3".to_owned(),
-                                language: None,
-                                name: None,
-                                width: None,
-                                height: None,
-                                sample_rate_hz: Some(first.sample_rate),
-                                channels: Some(first.channels),
-                                bit_depth: None,
-                                duration_seconds: Some(duration),
-                            });
-                            if first.bitrate_bps > 0 {
-                                bitrate_hint = Some(first.bitrate_bps);
+            let start = id3_audio_start(bytes);
+            if container == Container::Aac {
+                read_aac(bytes, technical, streams)?;
+            } else {
+                let first = parse_mpeg_frame(bytes, start);
+                if first.is_none() && start == 0 {
+                    return Err("media_metadata: no MPEG audio frame or ID3 tag".into());
+                }
+                let codec = match first.as_ref().map(|frame| frame.layer) {
+                    Some(1) => "mp1",
+                    Some(2) => "mp2",
+                    _ => "mp3",
+                };
+                if selection.technical || selection.streams {
+                    if let Some((sample_rate, channels, duration, _frames, _bitrate)) =
+                        mpeg_frame_walk(bytes, start)
+                    {
+                        technical.sample_rate_hz = Some(sample_rate);
+                        technical.channels = Some(channels);
+                        technical.audio_codec = Some(codec.to_owned());
+                        technical.duration_seconds = Some(duration);
+                        streams.push(Stream {
+                            index: 0,
+                            kind: "audio".to_owned(),
+                            codec: codec.to_owned(),
+                            language: None,
+                            name: None,
+                            width: None,
+                            height: None,
+                            sample_rate_hz: Some(sample_rate),
+                            channels: Some(channels),
+                            bit_depth: None,
+                            duration_seconds: Some(duration),
+                        });
+                    } else if let Some(first) = parse_mpeg_frame(bytes, start) {
+                        // The frame walk failed; the first frame's Xing, Info or
+                        // VBRI header may still declare the file's frame count.
+                        let window_end = (start + 260).min(bytes.len());
+                        if let Some((_marker, at)) = xing_frame_offset(
+                            &bytes[start..window_end],
+                            first.sample_rate,
+                            first.version,
+                            first.layer,
+                            first.channels,
+                        ) {
+                            if let Some((Some(frames), _byte_count)) =
+                                xing_counts(&bytes[start..window_end], at)
+                            {
+                                let duration = f64::from(frames)
+                                    * f64::from(first.samples_per_frame)
+                                    / f64::from(first.sample_rate);
+                                technical.sample_rate_hz = Some(first.sample_rate);
+                                technical.channels = Some(first.channels);
+                                technical.audio_codec = Some(codec.to_owned());
+                                technical.duration_seconds = Some(duration);
+                                streams.push(Stream {
+                                    index: 0,
+                                    kind: "audio".to_owned(),
+                                    codec: codec.to_owned(),
+                                    language: None,
+                                    name: None,
+                                    width: None,
+                                    height: None,
+                                    sample_rate_hz: Some(first.sample_rate),
+                                    channels: Some(first.channels),
+                                    bit_depth: None,
+                                    duration_seconds: Some(duration),
+                                });
                             }
                         }
-                    }
-                }
-            }
-            if selection.chapters && !chap_raw.is_empty() {
-                let file_size = bytes.len();
-                for (start_raw, end_raw, title) in chap_raw {
-                    if let Some((start, stop)) =
-                        chap_seconds((start_raw, end_raw), file_size, bitrate_hint)
-                    {
-                        chapters.push(Chapter {
-                            start_seconds: start,
-                            end_seconds: (stop > start).then_some(stop),
-                            title,
-                        });
                     }
                 }
             }
@@ -3826,18 +3981,7 @@ fn fill_bytes(
         }
         Container::Flac => {
             let mut cover_slot: Option<CoverArt> = None;
-            let result = if selection.descriptive || selection.cover_art {
-                read_flac(bytes, descriptive, &mut cover_slot, technical, streams)
-            } else {
-                // The stream facts still carry the technical record.
-                read_flac(
-                    bytes,
-                    &mut Descriptive::default(),
-                    &mut cover_slot,
-                    technical,
-                    streams,
-                )
-            };
+            let result = read_flac(bytes, descriptive, &mut cover_slot, technical, streams);
             if let Some(art) = cover_slot {
                 cover.push(art);
             }
@@ -3845,27 +3989,17 @@ fn fill_bytes(
         }
         Container::OggVorbis | Container::OggOpus | Container::OggFlac => {
             let mut cover_slot: Option<CoverArt> = None;
-            let result = if selection.descriptive || selection.cover_art {
-                read_ogg(bytes, descriptive, &mut cover_slot, technical, streams)
-            } else {
-                read_ogg(
-                    bytes,
-                    &mut Descriptive::default(),
-                    &mut cover_slot,
-                    technical,
-                    streams,
-                )
-            };
+            let result = read_ogg(bytes, descriptive, &mut cover_slot, technical, streams);
             if let Some(art) = cover_slot {
                 cover.push(art);
             }
             result
         }
-        Container::Wav => read_wav(bytes, descriptive, technical, streams),
-        Container::Aiff => read_aiff(bytes, descriptive, technical, streams),
+        Container::Wav => read_wav(bytes, descriptive, technical, streams, chapters, cover),
+        Container::Aiff => read_aiff(bytes, descriptive, technical, streams, chapters, cover),
         Container::Avi => read_avi(bytes, descriptive, technical, streams),
         Container::Asf => read_asf(bytes, descriptive, technical, streams),
-        Container::MpegTs => read_mpeg_ts(bytes, streams),
+
         Container::Flv => read_flv(bytes, technical, streams),
         Container::Amr => read_amr(bytes, technical, streams),
         Container::Jpeg => {
@@ -3944,8 +4078,8 @@ fn collect_files(root: &Path, extensions: &[&'static str]) -> R<Vec<std::path::P
         let entries = std::fs::read_dir(&directory)
             .map_err(|e| format!("media_metadata: reading {}: {e}", directory.display()))?;
         for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("media_metadata: reading {}: {e}", directory.display()))?;
+            let entry = entry
+                .map_err(|e| format!("media_metadata: reading {}: {e}", directory.display()))?;
             let path = entry.path();
             let file_type = entry
                 .file_type()
@@ -3956,7 +4090,8 @@ fn collect_files(root: &Path, extensions: &[&'static str]) -> R<Vec<std::path::P
             }
             if file_type.is_dir() {
                 directories.push(path);
-            } else if file_type.is_file() && crate::media_organizer::is_media_with(&path, extensions)
+            } else if file_type.is_file()
+                && crate::media_organizer::is_media_with(&path, extensions)
             {
                 files.push(path);
             }
@@ -3979,7 +4114,10 @@ fn probe_files_parallel(
     }
     let pool_size = workers.max(1).min(files.len());
     if pool_size <= 1 {
-        return files.iter().map(|path| probe_one(path, selection)).collect();
+        return files
+            .iter()
+            .map(|path| probe_one(path, selection))
+            .collect();
     }
 
     let cursor = AtomicUsize::new(0);
@@ -4050,9 +4188,10 @@ fn probe_one(path: &Path, selection: &FieldSelection) -> ExtractedMetadata {
 /// Reads one whole-number request field.
 fn integer_field(value: &Value, key: &str) -> R<i64> {
     match value {
-        Value::Number(number) => number.as_i64().filter(|value| *value >= 0).ok_or_else(|| {
-            format!("The media metadata {key} must be a whole number of 0 or more")
-        }),
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| format!("The media metadata {key} must be a whole number of 0 or more")),
         other => Err(format!(
             "The media metadata {key} must be a whole number, not {}",
             match other {
@@ -4098,10 +4237,19 @@ pub fn operation(input: &Value) -> R<Value> {
         None | Some(Value::Null) => crate::library_search::resolve_workers(None),
         Some(value) => {
             let count = integer_field(value, "workers")?;
-            usize::try_from(count)
-                .map_err(|_| "The media metadata workers exceeds address space".to_owned())?
+            let requested = usize::try_from(count)
+                .map_err(|_| "The media metadata workers exceeds address space".to_owned())?;
+            crate::library_search::resolve_workers(Some(requested))
         }
     };
+    for key in ["path", "root"] {
+        if input
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(format!("The media metadata {key} must be text"));
+        }
+    }
     let named_path = input
         .get("path")
         .and_then(Value::as_str)
@@ -4132,7 +4280,10 @@ pub fn operation(input: &Value) -> R<Value> {
         }
         (None, Some(root)) => {
             if !root.is_dir() {
-                return Err(format!("media_metadata: no such directory {}", root.display()));
+                return Err(format!(
+                    "media_metadata: no such directory {}",
+                    root.display()
+                ));
             }
             let extensions = recognized_extensions();
             (root.to_path_buf(), collect_files(root, &extensions)?)
@@ -4228,9 +4379,7 @@ mod tests {
         out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
         out.extend_from_slice(&height.to_be_bytes());
         out.extend_from_slice(&width.to_be_bytes());
-        out.extend_from_slice(&[
-            0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
-        ]);
+        out.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
         out.extend_from_slice(&[0xff, 0xd9]);
         out
     }
@@ -4314,10 +4463,8 @@ mod tests {
         comm.extend_from_slice(&2u16.to_be_bytes()); // channels
         comm.extend_from_slice(&44100u32.to_be_bytes()); // sample frames
         comm.extend_from_slice(&16u16.to_be_bytes()); // bit depth
-        // 44100 Hz as an 80-bit IEEE extended value.
-        comm.extend_from_slice(&[
-            0x40, 0x0e, 0xac, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ]);
+                                                      // 44100 Hz as an 80-bit IEEE extended value.
+        comm.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let mut chunks = b"COMM".to_vec();
         chunks.extend_from_slice(&(comm.len() as u32).to_be_bytes());
         chunks.extend_from_slice(&comm);
@@ -4369,6 +4516,9 @@ mod tests {
             ("COMPOSER", "Flac Composer"),
             ("TRACKNUMBER", "7"),
             ("DATE", "2024-05-01"),
+            ("CHAPTER001", "00:00:00.000"),
+            ("CHAPTER001NAME", "Opening"),
+            ("CHAPTER002", "00:00:01.250"),
         ]);
         // The PICTURE block carries one small JPEG cover.
         let mut picture = Vec::new();
@@ -4451,8 +4601,8 @@ mod tests {
         tiff.extend_from_slice(&0x2a00u16.to_le_bytes());
         tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
         tiff.extend_from_slice(&2u16.to_le_bytes()); // two entries
-        // The string data starts after the directory: 2 + 2*12 + 4 = 30 bytes
-        // past the IFD start, i.e. at TIFF offset 38.
+                                                     // The string data starts after the directory: 2 + 2*12 + 4 = 30 bytes
+                                                     // past the IFD start, i.e. at TIFF offset 38.
         tiff.extend_from_slice(&0x013b_u16.to_le_bytes()); // Artist
         tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
         tiff.extend_from_slice(&17u32.to_le_bytes()); // "Exif Test Artist\0"
@@ -4472,9 +4622,7 @@ mod tests {
         out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
         out.extend_from_slice(&240u16.to_be_bytes());
         out.extend_from_slice(&320u16.to_be_bytes());
-        out.extend_from_slice(&[
-            0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
-        ]);
+        out.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
         out.extend_from_slice(&[0xff, 0xd9]);
         out
     }
@@ -4619,6 +4767,10 @@ mod tests {
         assert_eq!(descriptive.composer.as_deref(), Some("Flac Composer"));
         assert_eq!(descriptive.track_number, Some(7));
         assert_eq!(descriptive.year, Some(2024));
+        let chapters = found.chapters.unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title.as_deref(), Some("Opening"));
+        assert_eq!(chapters[0].end_seconds, Some(1.25));
         let technical = found.technical.unwrap();
         assert_eq!(technical.sample_rate_hz, Some(44100));
         assert_eq!(technical.channels, Some(2));
@@ -4638,6 +4790,7 @@ mod tests {
     fn ogg_opus_extraction_reads_identification_and_comments() {
         let found = extract_bytes("test.opus", &build_ogg_opus());
         assert_eq!(found.container, "ogg_opus");
+        assert_eq!(found.streams.unwrap()[0].codec, "opus");
         assert!(found.errors.is_empty(), "{:?}", found.errors);
         let descriptive = found.descriptive.unwrap();
         assert_eq!(descriptive.title.as_deref(), Some("Opus Test Title"));
@@ -4652,6 +4805,61 @@ mod tests {
         assert!(
             (duration - (96000.0 - 312.0) / 48000.0).abs() < 1e-3,
             "{duration}"
+        );
+    }
+
+    #[test]
+    fn ogg_flac_reads_the_mapping_header_and_unlabelled_stream() {
+        let mut mapping = b"\x7fFLAC\x01\x00\x00\x01".to_vec();
+        mapping.extend_from_slice(&build_flac()[..42]);
+        let comments = vorbis_comment_body(&[("TITLE", "River")]);
+        let mut block = vec![0x84, 0, 0, comments.len() as u8];
+        block.extend(comments);
+        let mut media = ogg_page(0, 1, 0, &mapping);
+        media.extend(ogg_page(0, 1, 1, &block));
+        let result = extract_bytes("album.oga", &media);
+        assert!(result.ok(), "{:?}", result.errors);
+        assert_eq!(result.descriptive.unwrap().title.as_deref(), Some("River"));
+        assert_eq!(result.technical.unwrap().duration_seconds, Some(2.0));
+        let streams = result.streams.unwrap();
+        assert_eq!(streams[0].sample_rate_hz, Some(44100));
+        assert_eq!(streams[0].channels, Some(2));
+        assert_eq!(streams[0].language, None);
+    }
+
+    #[test]
+    fn wave_cues_labels_and_embedded_art_are_read_together() {
+        let mut wav = build_wav();
+        let mut cue = vec![0; 28];
+        cue[..4].copy_from_slice(&1u32.to_le_bytes());
+        cue[4..8].copy_from_slice(&7u32.to_le_bytes());
+        cue[12..16].copy_from_slice(b"data");
+        cue[24..].copy_from_slice(&11025u32.to_le_bytes());
+        let id3 = build_mp3();
+        let label = b"adtllabl\x0a\0\0\0\x07\0\0\0Start\0";
+        for (id, body) in [
+            (b"cue ", cue.as_slice()),
+            (b"LIST", &label[..]),
+            (b"id3 ", &id3[..id3_audio_start(&id3)]),
+        ] {
+            wav.extend(id);
+            wav.extend((body.len() as u32).to_le_bytes());
+            wav.extend(body);
+            if body.len() % 2 == 1 {
+                wav.push(0);
+            }
+        }
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        let found = extract_bytes("cue.wav", &wav);
+        assert_eq!(found.cover_art.unwrap().len(), 1);
+        let chapters = found.chapters.unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].start_seconds, 0.25);
+        assert_eq!(chapters[1].title.as_deref(), Some("Start"));
+        assert_eq!(
+            aiff_pascal_text(b"Plain text").as_deref(),
+            Some("Plain text")
         );
     }
 
@@ -4709,6 +4917,72 @@ mod tests {
     }
 
     #[test]
+    fn avi_and_asf_read_audio_format_tags_and_declared_timing() {
+        assert_eq!(avi_codec(&[0; 4], Some(1)), "pcm");
+        let mut avi = b"RIFF\0\0\0\0AVI strh\x38\0\0\0auds".to_vec();
+        avi.extend([0; 52]);
+        avi.extend(b"strf\x0e\0\0\0\x01\0\x02\0");
+        avi.extend(48000u32.to_le_bytes());
+        avi.extend([0; 6]);
+        let size = (avi.len() - 8) as u32;
+        avi[4..8].copy_from_slice(&size.to_le_bytes());
+        let audio = extract_bytes("sound.avi", &avi).streams.unwrap();
+        assert_eq!(audio[0].codec, "pcm");
+        assert_eq!(audio[0].bit_depth, None);
+        let mut asf = ASF_HEADER.to_vec();
+        asf.extend(174u64.to_le_bytes());
+        asf.extend([2, 0, 0, 0, 1, 2]);
+        asf.extend(ASF_FILE_PROPERTIES);
+        asf.extend(104u64.to_le_bytes());
+        let mut props = [0; 80];
+        props[40..48].copy_from_slice(&35_000_000u64.to_le_bytes());
+        props[56..64].copy_from_slice(&500u64.to_le_bytes());
+        asf.extend(props);
+        asf.extend([
+            0x33, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce,
+            0x6c,
+        ]);
+        asf.extend(40u64.to_le_bytes());
+        asf.extend([6, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'H', 0, b'i', 0, 0, 0]);
+        let info = extract_bytes("movie.asf", &asf);
+        assert_eq!(info.technical.unwrap().duration_seconds, Some(3.0));
+        assert_eq!(info.descriptive.unwrap().title.as_deref(), Some("Hi"));
+    }
+
+    #[test]
+    fn compressed_png_text_after_image_data_maps_to_catalog_fields() {
+        let mut png = build_png();
+        for (kind, payload) in [
+            (b"IDAT", Vec::new()),
+            (
+                b"zTXt",
+                [
+                    b"Author\0\0".as_slice(),
+                    &disc_library::png_encoder::deflate(b"Ren\xe9", 6, 1),
+                ]
+                .concat(),
+            ),
+            (
+                b"iTXt",
+                [
+                    b"Description\0\x01\0en\0\0".as_slice(),
+                    &disc_library::png_encoder::deflate("Dawn ☀".as_bytes(), 6, 1),
+                ]
+                .concat(),
+            ),
+        ] {
+            png.extend((payload.len() as u32).to_be_bytes());
+            png.extend(kind);
+            png.extend(payload);
+            png.extend([0; 4]);
+        }
+        let info = extract_bytes("image.png", &png).descriptive.unwrap();
+        assert_eq!(info.title.as_deref(), Some("Png Test Title"));
+        assert_eq!(info.artist.as_deref(), Some("René"));
+        assert_eq!(info.comment.as_deref(), Some("Dawn ☀"));
+    }
+
+    #[test]
     fn png_extraction_reads_ihdr_and_text_chunks() {
         let found = extract_bytes("test.png", &build_png());
         assert_eq!(found.container, "png");
@@ -4718,7 +4992,12 @@ mod tests {
         assert_eq!(technical.height, Some(240));
         assert_eq!(technical.bit_depth, Some(8));
         assert_eq!(
-            found.descriptive.unwrap().tags.get("Title").map(String::as_str),
+            found
+                .descriptive
+                .unwrap()
+                .tags
+                .get("Title")
+                .map(String::as_str),
             Some("Png Test Title")
         );
     }
@@ -4735,8 +5014,14 @@ mod tests {
             detect_container(Path::new("notes.xyz"), b"RIFF\x00\x00\x00\x00WAVE"),
             Container::Wav
         );
-        assert_eq!(detect_container(Path::new("notes.xyz"), b"nothing"), Container::Unknown);
-        assert_eq!(detect_container(Path::new("x.flac"), b"fLaC\x00\x00\x00\""), Container::Flac);
+        assert_eq!(
+            detect_container(Path::new("notes.xyz"), b"nothing"),
+            Container::Unknown
+        );
+        assert_eq!(
+            detect_container(Path::new("x.flac"), b"fLaC\x00\x00\x00\""),
+            Container::Flac
+        );
     }
 
     #[test]
@@ -4746,11 +5031,17 @@ mod tests {
         let found = probe_one(&broken, &FieldSelection::all());
         assert!(!found.ok());
         assert_eq!(found.container, "wav");
-        assert!(found.errors.iter().any(|error| error.contains("not a RIFF WAVE file")));
+        assert!(found
+            .errors
+            .iter()
+            .any(|error| error.contains("not a RIFF WAVE file")));
         let missing = probe_one(&dir.join("missing.mp3"), &FieldSelection::all());
         assert!(!missing.ok());
         assert_eq!(missing.container, "unknown");
-        assert!(missing.errors.iter().any(|error| error.contains("media_metadata:")));
+        assert!(missing
+            .errors
+            .iter()
+            .any(|error| error.contains("media_metadata:")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4758,8 +5049,8 @@ mod tests {
     fn recognized_extensions_cover_audio_video_and_images() {
         let extensions = recognized_extensions();
         for expected in [
-            "mp3", "flac", "wav", "ogg", "opus", "m4a", "mp4", "mkv", "jpg", "jpeg", "png",
-            "webp", "gif", "bmp", "tiff",
+            "mp3", "flac", "wav", "ogg", "opus", "m4a", "mp4", "mkv", "jpg", "jpeg", "png", "webp",
+            "gif", "bmp", "tiff",
         ] {
             assert!(extensions.contains(&expected), "missing {expected}");
         }
@@ -4784,6 +5075,55 @@ mod tests {
     }
 
     #[test]
+    fn chapter_timestamps_use_milliseconds_and_nested_titles() {
+        let mut chapter = b"intro\0".to_vec();
+        for n in [256u32, 1024, u32::MAX, u32::MAX] {
+            chapter.extend(n.to_be_bytes());
+        }
+        chapter.extend(id3v23_text(b"TIT2", "Opening"));
+        assert_eq!(
+            chap_chapter(&chapter, 3),
+            Some((256, 1024, Some("Opening".into())))
+        );
+        assert!(chap_chapter(b"unterminated", 3).is_none());
+        assert!(chap_chapter(b"truncated\0\x01", 3).is_none());
+        let mut media = build_mp3();
+        let chapter = media.windows(6).position(|v| v == b"owner\0").unwrap() + 6;
+        media[chapter..chapter + 4].copy_from_slice(&256u32.to_be_bytes());
+        media[chapter + 4..chapter + 8].copy_from_slice(&1024u32.to_be_bytes());
+        let found = extract_bytes("times.mp3", &media);
+        let chapters = found.chapters.unwrap();
+        assert_eq!(chapters[0].start_seconds, 0.256);
+        assert_eq!(chapters[0].end_seconds, Some(1.024));
+    }
+
+    #[test]
+    fn container_signatures_and_malformed_headers_are_scoped() {
+        let path = Path::new("sample.bin");
+        for (head, kind) in [
+            (&b"ID3\x03"[..], Container::Mp3),
+            (b"BM\0\0", Container::Bmp),
+            (b"#!AMR\n", Container::Amr),
+            (b"\x89PNG\r\n\x1a\n", Container::Png),
+            (b"\xff\xf1\x50\x80", Container::Aac),
+        ] {
+            assert_eq!(detect_container(path, head), kind);
+        }
+        assert_eq!(detect_container(path, &[0x47; 376]), Container::Unknown);
+        assert!(!extract_bytes("bad.mp4", b"invalid").ok());
+        assert!(!extract_bytes("bad.mp3", b"invalid").ok());
+        assert!(!extract_bytes("bad.aac", b"\xff\xf1\x50\x80\x00\x00\x00").ok());
+        assert!(!extract_bytes("bad.ts", b"invalid").ok());
+        let mut header = [0u8; 26];
+        header[..2].copy_from_slice(b"BM");
+        header[14] = 40;
+        assert!(!extract_bytes("short.bmp", &header).ok());
+        assert!(!extract_bytes("bad.bin", b"invalid").ok());
+        let invalid = b"\0\0\0\x01mvhd\0\0\0\0\0\0\0\0";
+        assert_eq!(mp4_mvhd(invalid, 0, invalid.len()), None);
+    }
+
+    #[test]
     fn operation_walks_a_root_with_workers_and_field_selection() {
         let _lock = test_env_lock();
         let dir = TestDataDir::new("media-metadata-operation");
@@ -4791,6 +5131,12 @@ mod tests {
         write(&dir.path, "sub/two.flac", &build_flac());
         write(&dir.path, "notes.txt", b"not media");
         write(&dir.path, ".hidden.wav", &build_wav());
+        let automatic = operation(&json!({"root": dir.path, "workers": 0})).unwrap();
+        assert_eq!(
+            automatic["workers"],
+            crate::library_search::resolve_workers(None)
+        );
+        assert!(automatic["workers"].as_u64().unwrap() > 0);
         let report = operation(&json!({
             "root": dir.path.display().to_string(),
             "fields": "descriptive,technical",
@@ -4843,6 +5189,7 @@ mod tests {
     fn operation_rejects_missing_inputs_and_bad_selections() {
         let _lock = test_env_lock();
         let dir = TestDataDir::new("media-metadata-errors");
+        assert!(operation(&json!({"path": 42, "root": dir.path})).is_err());
         let err = operation(&json!({})).unwrap_err();
         assert!(err.contains("provide a path or a root"), "{err}");
         let err = operation(&json!({"root": dir.path.join("missing").display().to_string()}))
@@ -4854,7 +5201,10 @@ mod tests {
         let path = write(&dir.path, "bad.wav", b"GARBAGE");
         let path_text = path.display().to_string();
         let err = operation(&json!({"path": path_text, "fields": "nonsense"})).unwrap_err();
-        assert!(err.contains("Unknown media metadata field \"nonsense\""), "{err}");
+        assert!(
+            err.contains("Unknown media metadata field \"nonsense\""),
+            "{err}"
+        );
         let err = operation(&json!({"path": path_text, "workers": -1})).unwrap_err();
         assert!(err.contains("workers"), "{err}");
         let err = operation(&json!({"path": path_text, "fields": 5})).unwrap_err();

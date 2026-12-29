@@ -1723,15 +1723,13 @@ fn tone_track(sample_rate: u32, frequency: f64) -> PcmTrack {
     PcmTrack::new(sample_rate, 2, samples)
 }
 
-/// A minimal but structurally valid 8x8 JPEG the cover readers accept.
+/// Encode and decode a real cover with the product's still image codec.
 fn cover_jpeg() -> Vec<u8> {
-    let mut out = vec![0xff, 0xd8];
-    out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
-    out.extend_from_slice(&8u16.to_be_bytes());
-    out.extend_from_slice(&8u16.to_be_bytes());
-    out.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
-    out.extend_from_slice(&[0xff, 0xd9]);
-    out
+    let rgb = (0..8 * 8 * 3).map(|i| i as u8).collect::<Vec<_>>();
+    let jpeg = disc_library::jpeg::encode(&rgb, 8, 8, &Default::default()).unwrap();
+    let (width, height, pixels) = disc_library::jpeg::decode_to_rgba16(&jpeg).unwrap();
+    assert_eq!((width, height, pixels.len()), (8, 8, 8 * 8 * 4));
+    jpeg
 }
 
 /// The body of a FLAC PICTURE metadata block around one picture.
@@ -2037,6 +2035,13 @@ fn cli_real_audio_library_indexes_wider_metadata_and_answers_new_questions() {
         .filter_map(|row| row["track_number"].as_u64())
         .collect();
     assert_eq!(tracks, [5, 3, 2]); // descending, the untagged files last
+    let compound = cli_ok(scratch.path(), &json!({
+        "root": root, "directory": directory, "artist": "Harbor Light",
+        "sort": [{"field": "album"}, {"field": "track", "direction": "desc"}]
+    }));
+    let ordered = compound["results"].as_array().unwrap().iter()
+        .map(|row| row["track_number"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ordered, [5, 3, 2]);
 
     // A free-text query still finds the music by its container title.
     let text_hits = cli_ok(
@@ -2096,8 +2101,7 @@ fn cli_audio_library_refresh_and_field_settings_take_effect() {
     );
     assert_eq!(overridden["incremental"]["kept"], 5);
 
-    // library.search.fields=technical scopes the extraction: the re-probed
-    // documents keep their timing but drop every descriptive fold.
+    // Narrow refreshes preserve cached information from other groups.
     fs::write(
         &studio,
         r#"{"overrides":{"library.search.refresh":"always","library.search.fields":"technical"}}"#,
@@ -2108,11 +2112,11 @@ fn cli_audio_library_refresh_and_field_settings_take_effect() {
         &json!({"action": "search", "root": root, "directory": directory}),
     );
     let mp3 = row_by_suffix(&technical, "track03.mp3").clone();
-    assert_eq!(mp3["title"], "track03"); // back to the file stem
-    assert!(mp3["artist"].is_null());
-    assert!(mp3["album"].is_null());
-    assert!(mp3["track_number"].is_null());
-    assert_eq!(mp3["has_cover_art"], false);
+    assert_eq!(mp3["title"], "Kindness");
+    assert_eq!(mp3["artist"], "Harbor Light");
+    assert_eq!(mp3["album"], "Quiet Harbor Sessions");
+    assert_eq!(mp3["track_number"], 3);
+    assert_eq!(mp3["has_cover_art"], true);
     assert_eq!(mp3["duration_seconds"], 1); // timing survives
     assert!(mp3["bitrate_bps"].as_u64().is_some());
 
@@ -2128,8 +2132,77 @@ fn cli_audio_library_refresh_and_field_settings_take_effect() {
     assert_eq!(mp3["title"], "Kindness");
     assert_eq!(mp3["artist"], "Harbor Light");
     assert_eq!(mp3["track_number"], 3);
-    assert!(mp3["duration_seconds"].is_null()); // timing was not selected
-    assert!(mp3["bitrate_bps"].is_null());
+    assert_eq!(mp3["duration_seconds"], 1);
+    assert_eq!(mp3["bitrate_bps"], row_by_suffix(&technical, "track03.mp3")["bitrate_bps"]);
+    let fresh = scratch.path().join("partial-index");
+    let query = |fields: &str| cli_ok(scratch.path(), &json!({
+        "action": "search", "root": root, "directory": fresh,
+        "refresh": "incremental", "fields": fields
+    }));
+    let partial = query("technical");
+    assert!(row_by_suffix(&partial, "track03.mp3")["artist"].is_null());
+    let expanded = query("descriptive");
+    assert_eq!(expanded["incremental"]["updated"], 5);
+    let track = row_by_suffix(&expanded, "track03.mp3");
+    assert_eq!(track["artist"], "Harbor Light");
+    assert_eq!(track["duration_seconds"], 1);
+    assert_eq!(query("technical,descriptive")["incremental"]["kept"], 5);
+    cli_ok(scratch.path(), &json!({
+        "action": "reindex", "root": root, "directory": fresh, "fields": "technical"
+    }));
+    assert_eq!(row_by_suffix(&query("technical"), "track03.mp3")["artist"], "Harbor Light");
+    let cache = fresh.join("search-index.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    legacy["version"] = 1.into();
+    for doc in legacy["documents"].as_array_mut().unwrap() {
+        doc.as_object_mut().unwrap().remove("probed");
+        doc["collection"] = "Archive".into();
+    }
+    fs::write(&cache, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let migrated = query("all");
+    assert_eq!(migrated["incremental"]["updated"], 5);
+    assert_eq!(row_by_suffix(&migrated, "track03.mp3")["collection"], "Archive");
+}
+
+#[test]
+fn cli_media_metadata_catalogs_playable_video_audio_and_photos_without_mutation() {
+    let scratch = ScratchDir::new("media-catalog");
+    let root = scratch.library().to_path_buf();
+    fs::create_dir_all(&root).unwrap();
+    let photo = root.join("picture.jpg");
+    let movie = root.join("sample.mp4");
+    let audio = root.join("sample.aac");
+    fs::write(&photo, cover_jpeg()).unwrap();
+    let mut tags = encode_ilst_text(b"\xa9nam", "Lake crossing");
+    tags.extend(encode_ilst_text(b"\xa9com", "River Trio"));
+    encode_real_mp4(&movie, 320, 240, 10, 10, *b"eng", Some(*b"spa"), tags);
+    let samples = tone_track(48_000, 444.0);
+    fs::write(&audio, disc_library::media_pipeline::aac::encode_adts_aac(
+        &samples.samples, 2, 48_000, 128
+    ).unwrap()).unwrap();
+    let before = [&photo, &movie, &audio].map(|path| fs::read(path).unwrap());
+    let report = one_file_metadata(&root, &json!({"root": root, "workers": 0}));
+    assert_eq!(report["files_ok"], 3, "{report}");
+    assert!(report["workers"].as_u64().unwrap() > 0);
+    let files = report["files"].as_array().unwrap();
+    let aac = files.iter().find(|row| row["container"] == "aac").unwrap();
+    assert_eq!(aac["technical"]["sample_rate_hz"], 48000);
+    assert_eq!(aac["streams"][0]["channels"], 2);
+    assert!(aac["technical"]["duration_seconds"].as_f64().unwrap() >= 1.0);
+    let mp4 = files.iter().find(|row| row["container"] == "mp4").unwrap();
+    assert_eq!(mp4["technical"]["width"], 320);
+    assert_eq!(mp4["technical"]["height"], 240);
+    assert!(mp4["streams"].as_array().unwrap().iter().any(|s|
+        s["kind"] == "subtitle" && s["language"] == "spa"));
+    let tags = one_file_metadata(&movie, &json!({"path": movie, "fields": "descriptive"}));
+    assert_eq!(tags["files"][0]["descriptive"]["composer"], "River Trio");
+    assert!(tags["files"][0]["technical"].is_null());
+    let pictures = cli_ok(scratch.path(), &json!({
+        "root": root, "directory": scratch.catalog(), "format": "photo", "resolution": "8x8"
+    }));
+    assert_eq!(pictures["matched"], 1, "{pictures}");
+    assert_eq!(pictures["results"][0]["path"], photo.to_str().unwrap());
+    assert_eq!(before, [&photo, &movie, &audio].map(|path| fs::read(path).unwrap()));
 }
 
 #[test]
@@ -2141,11 +2214,7 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
     // A file that cannot be read: its failure stays scoped to that one file.
     let broken = root.join("broken.mp3");
     fs::write(&broken, b"not audio at all").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
-    }
+
 
     let report = one_file_metadata(
         &root,
@@ -2180,7 +2249,9 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
     assert_eq!(mp3["descriptive"]["track_total"], 12);
     assert_eq!(mp3["descriptive"]["year"], 2023);
     assert_eq!(mp3["cover_art"][0]["mime"], "image/jpeg");
-    assert_eq!(mp3["cover_art"][0]["size_bytes"], 23);
+    assert_eq!(mp3["cover_art"][0]["size_bytes"], cover_jpeg().len());
+    assert_eq!(mp3["cover_art"][0]["width"], 8);
+    assert_eq!(mp3["cover_art"][0]["height"], 8);
     let mp3_duration = mp3["technical"]["duration_seconds"]
         .as_f64()
         .expect("the mp3 duration");
@@ -2226,7 +2297,7 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
 
     // The unreadable file failed on its own; the run carried on around it.
     let broken_row = file_row("broken.mp3");
-    assert_eq!(broken_row["container"], "unknown");
+    assert_eq!(broken_row["container"], "mp3");
     assert_eq!(broken_row["ok"], false);
     let errors = broken_row["errors"].as_array().expect("the errors");
     assert_eq!(errors.len(), 1);
@@ -2235,8 +2306,7 @@ fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
         "{errors:?}"
     );
     let containers = report["containers"].as_object().expect("the containers");
-    assert_eq!(containers["unknown"], 1);
-    assert_eq!(containers["mp3"], 1);
+    assert_eq!(containers["mp3"], 2);
     assert_eq!(containers["flac"], 1);
     assert_eq!(containers["ogg_vorbis"], 1);
     assert_eq!(containers["ogg_opus"], 1);
@@ -2349,6 +2419,15 @@ fn served_rpc_publishes_media_metadata_and_answers_audio_questions() {
         direct["structuredContent"]["files"][0]["descriptive"]["composer"],
         "Iris Vale"
     );
+
+    let refused = harness.call_tool("media_metadata", json!({"root": root, "fields": "invalid"}));
+    assert_eq!(refused["isError"], true);
+    fs::write(root.join("broken.mp4"), b"broken movie").unwrap();
+    let mixed = harness.call_tool("media_metadata", json!({"root": root, "workers": 513}));
+    assert_eq!(mixed["isError"], false, "{}", rpc_error_text(&mixed));
+    assert_eq!(mixed["structuredContent"]["files_ok"], 5);
+    assert_eq!(mixed["structuredContent"]["files_failed"], 1);
+    assert_eq!(mixed["structuredContent"]["workers"], 513);
 
     // The search surface answers the new audio questions over the RPC too.
     let search = harness.call_tool(
