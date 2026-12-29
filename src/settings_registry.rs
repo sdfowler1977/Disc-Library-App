@@ -8272,11 +8272,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
-    // pixel-verification window and tolerance).
+    // Hardware video decoding runtime controls (Windows D3D11VA H.264/HEVC/AV1
+    // and Linux Vulkan Video H.264/AV1 + startup pixel-verification window and
+    // tolerance).
     entries.push(descriptor(
         "hardware_decode.enabled",
-        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        "Enable hardware video decoding (Windows D3D11VA H.264/HEVC/AV1 and Vulkan Video H.264/AV1)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -8286,7 +8287,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "hardware_decode.av1_enabled",
-        "Enable Vulkan Video AV1 hardware decoding",
+        "Enable AV1 hardware decoding (Windows D3D11VA and Vulkan Video)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -11190,7 +11191,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "vp8",
                 "prores",
                 "prores_proxy",
+                "prores_422_proxy",
                 "prores_lt",
+                "prores_422_lt",
                 "prores_422",
                 "prores_422_hq",
                 "prores_hq",

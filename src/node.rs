@@ -252,7 +252,7 @@ fn process(
     }
     // The whole picture is decoded again, so a file that holds only a part of
     // the film is refused.
-    let pictures = crate::media_pipeline::analysis::count_decoded_frames(&dest)?;
+    let pictures = crate::media_pipeline::video_track::count_decoded_frames(&dest)?;
     if pictures == 0 || ((pictures as f64 / rate) - duration).abs() > 1.0 {
         return Err("Output picture count mismatch".into());
     }
